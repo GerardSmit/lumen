@@ -114,6 +114,7 @@ fn ipc_fd(fd: f64) -> Result<i32, OpError> {
         Err(NativeError::type_error("IPC descriptor must be an integer of at least 3").into())
     }
 }
+#[cfg(unix)]
 fn ipc_failure() -> NativeError {
     let error = std::io::Error::last_os_error();
     NativeError::runtime(format!("IPC descriptor: {error}"))
@@ -1077,9 +1078,13 @@ fn wire_child_realm(
         .rev()
         .find(|(key, _)| key == "LUMEN_FORK_IPC_FD" || key == "NODE_CHANNEL_FD")
         .and_then(|(_, value)| value.parse::<usize>().ok());
+    #[cfg_attr(windows, allow(unused_mut))] // mutated only by the unix stdio-pipe setup below
     let mut extra = HashMap::new();
+    #[cfg_attr(windows, allow(unused_mut))] // mutated only by the unix stdio-pipe setup below
     let mut owned_fds = Vec::new();
+    #[cfg_attr(windows, allow(unused_mut))] // mutated only by the unix stdio-pipe setup below
     let mut resources: Vec<Box<dyn Send>> = Vec::new();
+    #[cfg_attr(windows, allow(unused_mut))] // mutated only by the unix stdio-pipe setup below
     let mut ipc_fd = None;
     for (slot, kind) in stdio.iter().enumerate().skip(3) {
         if kind != "pipe" && kind != "ipc" {
@@ -1923,7 +1928,7 @@ mod bindings {
         }
         #[cfg(not(unix))]
         {
-            let _ = fd;
+            let _ = (ctx, fd);
             Err(NativeError::runtime(
                 "Dedicated subprocess IPC is currently supported on Unix only",
             )
@@ -1987,7 +1992,7 @@ mod bindings {
         }
         #[cfg(not(unix))]
         {
-            let _ = fd;
+            let _ = (ctx, fd);
             Err(NativeError::runtime(
                 "Dedicated subprocess IPC is currently supported on Unix only",
             )

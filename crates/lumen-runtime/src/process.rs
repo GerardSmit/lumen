@@ -811,7 +811,7 @@ fn os_kill(ctx: &mut Ctx, pid: i32, sig: i32) -> Result<(), NativeError> {
     if pid < 0 {
         return Err(kill_error("EINVAL", uv_errno("EINVAL")));
     }
-    let os_error = |ctx: &mut Ctx, e: i32| match e {
+    let os_error = |_ctx: &mut Ctx, e: i32| match e {
         ERROR_INVALID_PARAMETER => kill_error("ESRCH", uv_errno("ESRCH")),
         ERROR_ACCESS_DENIED => kill_error("EPERM", uv_errno("EPERM")),
         _ => kill_error("UNKNOWN", uv_errno("UNKNOWN")),
@@ -1012,7 +1012,7 @@ mod os {
         0.0
     }
     pub(super) fn execve(
-        ctx: &mut Ctx,
+        _ctx: &mut Ctx,
         _path: &str,
         _argv: &str,
         _env: &str,
@@ -1030,22 +1030,22 @@ mod os {
     pub(super) fn user_name_of(_uid: u32) -> Option<String> {
         None
     }
-    pub(super) fn setuid(ctx: &mut Ctx, _id: u32) -> Result<(), NativeError> {
+    pub(super) fn setuid(_ctx: &mut Ctx, _id: u32) -> Result<(), NativeError> {
         Err(NativeError::runtime(
             "setuid is not supported on this platform",
         ))
     }
-    pub(super) fn seteuid(ctx: &mut Ctx, _id: u32) -> Result<(), NativeError> {
+    pub(super) fn seteuid(_ctx: &mut Ctx, _id: u32) -> Result<(), NativeError> {
         Err(NativeError::runtime(
             "seteuid is not supported on this platform",
         ))
     }
-    pub(super) fn setgid(ctx: &mut Ctx, _id: u32) -> Result<(), NativeError> {
+    pub(super) fn setgid(_ctx: &mut Ctx, _id: u32) -> Result<(), NativeError> {
         Err(NativeError::runtime(
             "setgid is not supported on this platform",
         ))
     }
-    pub(super) fn setegid(ctx: &mut Ctx, _id: u32) -> Result<(), NativeError> {
+    pub(super) fn setegid(_ctx: &mut Ctx, _id: u32) -> Result<(), NativeError> {
         Err(NativeError::runtime(
             "setegid is not supported on this platform",
         ))
@@ -1053,12 +1053,12 @@ mod os {
     pub(super) fn getgroups(_ctx: &mut Ctx) -> Result<Vec<f64>, NativeError> {
         Ok(Vec::new())
     }
-    pub(super) fn setgroups(ctx: &mut Ctx, _text: &str) -> Result<(), NativeError> {
+    pub(super) fn setgroups(_ctx: &mut Ctx, _text: &str) -> Result<(), NativeError> {
         Err(NativeError::runtime(
             "setgroups is not supported on this platform",
         ))
     }
-    pub(super) fn initgroups(ctx: &mut Ctx, _user: &str, _group: u32) -> Result<(), NativeError> {
+    pub(super) fn initgroups(_ctx: &mut Ctx, _user: &str, _group: u32) -> Result<(), NativeError> {
         Err(NativeError::runtime(
             "initgroups is not supported on this platform",
         ))

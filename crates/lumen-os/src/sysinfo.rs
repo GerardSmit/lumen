@@ -56,7 +56,7 @@ pub fn resource_usage() -> R<ResourceUsage> {
     let mut io = win::IoCounters::default();
     // SAFETY: the pseudo-handle needs no closing; every out pointer is a live struct.
     unsafe {
-        let process = win::GetCurrentProcess();
+        let process = win::GetCurrentProcess() as isize;
         win::GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user);
         win::GetProcessIoCounters(process, &mut io);
     }
@@ -429,7 +429,8 @@ mod win {
 
     #[link(name = "kernel32")]
     extern "system" {
-        pub fn GetCurrentProcess() -> isize;
+        // Declared like jitmem.rs's (a pointer); call sites cast the pseudo-handle to `isize`.
+        pub fn GetCurrentProcess() -> *mut u8;
         pub fn GetProcessTimes(
             process: isize,
             creation: *mut FileTime,
@@ -453,7 +454,7 @@ mod win {
             ..Default::default()
         };
         // SAFETY: the pseudo-handle needs no closing; `memory` carries its size.
-        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut memory, memory.cb) };
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess() as isize, &mut memory, memory.cb) };
         memory
     }
 

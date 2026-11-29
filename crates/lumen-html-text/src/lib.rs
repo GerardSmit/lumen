@@ -1660,6 +1660,7 @@ impl FontSet {
             .find(|&index|index<self.faces.len() && self.unicode_ranges[index].is_none()).expect("platform fallback validated")
     }
 
+    #[cfg(test)]
     fn cluster_face(&self, cluster: &str, order: &[usize]) -> (usize,bool) {
         self.cluster_face_with(cluster,order,None)
     }
@@ -3837,6 +3838,7 @@ variation_advances: VariationGlyphCache::new(),
 
     /// Applies the macOS ascent adjustment browsers give the classic Times, Helvetica and
     /// Courier platform faces.
+    #[cfg(feature = "system-fonts")]
     pub(crate) fn with_classic_mac_ascent(mut self) -> Self {
         self.classic_mac_ascent = true;
         self

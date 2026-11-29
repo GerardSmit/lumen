@@ -67,10 +67,10 @@ pub mod x64 {
         use core::arch::x86_64::__cpuid_count;
         // SAFETY: CPUID exists on every x86_64 CPU; leaves above the reported maximum are
         // not read.
-        let (max, max_ext) = unsafe { (__cpuid_count(0, 0).eax, __cpuid_count(0x8000_0000, 0).eax) };
-        let leaf1 = unsafe { __cpuid_count(1, 0) }.ecx;
-        let leaf7 = if max >= 7 { unsafe { __cpuid_count(7, 0) }.ebx } else { 0 };
-        let ext1 = if max_ext >= 0x8000_0001 { unsafe { __cpuid_count(0x8000_0001, 0) }.ecx } else { 0 };
+        let (max, max_ext) = (__cpuid_count(0, 0).eax, __cpuid_count(0x8000_0000, 0).eax);
+        let leaf1 = __cpuid_count(1, 0).ecx;
+        let leaf7 = if max >= 7 { __cpuid_count(7, 0).ebx } else { 0 };
+        let ext1 = if max_ext >= 0x8000_0001 { __cpuid_count(0x8000_0001, 0).ecx } else { 0 };
         let bit = |word: u32, index: u32, feature: u64| if word & (1 << index) != 0 { feature } else { 0 };
         bit(ext1, 5, LZCNT)
             | bit(leaf7, 3, BMI1)

@@ -479,19 +479,6 @@ pub(crate) fn image_threshold(style: &Style) -> f32 {
     }
 }
 
-/// The computed `<image>` of `shape-outside` and its reference box, when the
-/// property selects an image rather than a basic shape.
-pub(crate) fn image_source(style: &Style) -> Option<(String, &'static str)> {
-    let stored = extra_props::stored(style, "shape-outside")?;
-    match parse(Prop::ShapeOutside, &stored, Env::new(static_length_context()))? {
-        Parsed::Path(value) => match &value.source {
-            Source::Image { computed, .. } => Some((computed.clone(), value.effective_box(Prop::ShapeOutside))),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 /// The `url()` of a computed image value, if it is one.
 pub(crate) fn image_url(computed: &str) -> Option<Arc<str>> {
     background_url(computed.trim())

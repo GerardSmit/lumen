@@ -24,6 +24,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
+use crate::win_pipe::Overlapped;
+
 type HANDLE = *mut c_void;
 type BOOL = i32;
 type DWORD = u32;
@@ -99,14 +101,6 @@ struct PROCESS_INFORMATION {
     dwThreadId: DWORD,
 }
 
-#[repr(C)]
-struct OVERLAPPED {
-    Internal: usize,
-    InternalHigh: usize,
-    Offset: DWORD,
-    OffsetHigh: DWORD,
-    hEvent: HANDLE,
-}
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -128,6 +122,8 @@ extern "system" {
         sa: *mut SECURITY_ATTRIBUTES,
         size: DWORD,
     ) -> BOOL;
+    // These seven match the declarations in win_pipe.rs (handles as `isize`, opaque pointers as
+    // `*mut c_void`) so the two blocks agree; call sites cast to and from `HANDLE`.
     fn CreateNamedPipeW(
         name: *const u16,
         open_mode: DWORD,
@@ -136,33 +132,33 @@ extern "system" {
         out_size: DWORD,
         in_size: DWORD,
         timeout: DWORD,
-        sa: *mut SECURITY_ATTRIBUTES,
-    ) -> HANDLE;
+        sa: *mut c_void,
+    ) -> isize;
     fn CreateFileW(
         name: *const u16,
         access: DWORD,
         share: DWORD,
-        sa: *mut SECURITY_ATTRIBUTES,
+        sa: *mut c_void,
         disposition: DWORD,
         flags: DWORD,
-        template: HANDLE,
-    ) -> HANDLE;
-    fn ReadFile(h: HANDLE, buf: *mut u8, n: DWORD, read: *mut DWORD, ov: *mut OVERLAPPED) -> BOOL;
+        template: isize,
+    ) -> isize;
+    fn ReadFile(h: isize, buf: *mut c_void, n: DWORD, read: *mut DWORD, ov: *mut Overlapped) -> BOOL;
     fn WriteFile(
-        h: HANDLE,
-        buf: *const u8,
+        h: isize,
+        buf: *const c_void,
         n: DWORD,
         written: *mut DWORD,
-        ov: *mut OVERLAPPED,
+        ov: *mut Overlapped,
     ) -> BOOL;
-    fn GetOverlappedResult(h: HANDLE, ov: *mut OVERLAPPED, n: *mut DWORD, wait: BOOL) -> BOOL;
+    fn GetOverlappedResult(h: isize, ov: *mut Overlapped, n: *mut DWORD, wait: BOOL) -> BOOL;
     fn CreateEventW(
-        sa: *mut SECURITY_ATTRIBUTES,
+        sa: *mut c_void,
         manual: BOOL,
         initial: BOOL,
         name: *const u16,
-    ) -> HANDLE;
-    fn CloseHandle(h: HANDLE) -> BOOL;
+    ) -> isize;
+    fn CloseHandle(h: isize) -> BOOL;
     fn GetStdHandle(which: DWORD) -> HANDLE;
     fn GetCurrentProcess() -> HANDLE;
     fn GetCurrentProcessId() -> DWORD;
@@ -213,7 +209,7 @@ impl Drop for Owned {
     fn drop(&mut self) {
         if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
             // SAFETY: we own this handle and close it exactly once.
-            unsafe { CloseHandle(self.0) };
+            unsafe { CloseHandle(self.0 as isize) };
         }
     }
 }
@@ -236,7 +232,7 @@ struct OvHalf {
 impl OvHalf {
     fn new(pipe: Arc<Owned>) -> io::Result<OvHalf> {
         // SAFETY: plain Win32 call; a manual-reset event, initially unsignalled.
-        let ev = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
+        let ev = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) } as HANDLE;
         if ev.is_null() {
             return Err(last_error());
         }
@@ -249,21 +245,21 @@ impl OvHalf {
     /// Issue one overlapped transfer and wait for it. Broken/disconnected pipe reads as EOF.
     fn transfer(&self, read: bool, buf: *mut u8, len: usize) -> io::Result<usize> {
         let len = len.min(u32::MAX as usize) as DWORD;
-        let mut ov = OVERLAPPED {
-            Internal: 0,
-            InternalHigh: 0,
-            Offset: 0,
-            OffsetHigh: 0,
-            hEvent: self.event.0,
+        let mut ov = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            event: self.event.0 as isize,
         };
         let mut n: DWORD = 0;
         // SAFETY: `buf` is valid for `len` bytes and `ov` outlives the operation (we wait for it
         // with GetOverlappedResult before returning).
         let ok = unsafe {
             if read {
-                ReadFile(self.pipe.0, buf, len, std::ptr::null_mut(), &mut ov)
+                ReadFile(self.pipe.0 as isize, buf.cast(), len, std::ptr::null_mut(), &mut ov)
             } else {
-                WriteFile(self.pipe.0, buf, len, std::ptr::null_mut(), &mut ov)
+                WriteFile(self.pipe.0 as isize, buf.cast_const().cast(), len, std::ptr::null_mut(), &mut ov)
             }
         };
         if ok == 0 {
@@ -273,7 +269,7 @@ impl OvHalf {
             }
         }
         // SAFETY: waits for the operation started above on the same OVERLAPPED.
-        if unsafe { GetOverlappedResult(self.pipe.0, &mut ov, &mut n, 1) } == 0 {
+        if unsafe { GetOverlappedResult(self.pipe.0 as isize, &mut ov, &mut n, 1) } == 0 {
             return eof_or(last_error());
         }
         Ok(n as usize)
@@ -341,7 +337,7 @@ fn duplex_pipe() -> io::Result<(PipeReader, PipeWriter, Owned)> {
             0,
             std::ptr::null_mut(),
         )
-    };
+    } as HANDLE;
     if server == INVALID_HANDLE_VALUE {
         return Err(last_error());
     }
@@ -353,12 +349,12 @@ fn duplex_pipe() -> io::Result<(PipeReader, PipeWriter, Owned)> {
             wname.as_ptr(),
             GENERIC_READ | GENERIC_WRITE,
             0,
-            &mut sa,
+            (&mut sa as *mut SECURITY_ATTRIBUTES).cast(),
             OPEN_EXISTING,
             0,
-            std::ptr::null_mut(),
+            0,
         )
-    };
+    } as HANDLE;
     if client == INVALID_HANDLE_VALUE {
         return Err(last_error());
     }
@@ -542,12 +538,12 @@ fn std_slot(kind: &str, fd: u32) -> io::Result<StdSlot> {
                     name.as_ptr(),
                     GENERIC_READ | GENERIC_WRITE,
                     FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    &mut sa,
+                    (&mut sa as *mut SECURITY_ATTRIBUTES).cast(),
                     OPEN_EXISTING,
                     0,
-                    std::ptr::null_mut(),
+                    0,
                 )
-            };
+            } as HANDLE;
             if h == INVALID_HANDLE_VALUE {
                 return Err(last_error());
             }
@@ -573,10 +569,10 @@ fn std_slot(kind: &str, fd: u32) -> io::Result<StdSlot> {
                     1,
                     DUPLICATE_SAME_ACCESS,
                 );
-                CloseHandle(child_src);
+                CloseHandle(child_src as isize);
                 if dup_ok == 0 {
                     let e = last_error();
-                    CloseHandle(parent);
+                    CloseHandle(parent as isize);
                     return Err(e);
                 }
                 Ok(StdSlot::Pipe {
@@ -739,7 +735,7 @@ pub fn spawn(spec: &SpawnSpec) -> io::Result<Spawned> {
         return Err(last_error());
     }
     // SAFETY: the thread handle is ours and unused.
-    unsafe { CloseHandle(pi.hThread) };
+    unsafe { CloseHandle(pi.hThread as isize) };
     // The child's ends drop here (closed in the parent), so EOF propagates when the child exits.
     drop(extra_child);
 

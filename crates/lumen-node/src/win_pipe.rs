@@ -40,12 +40,12 @@ const ERROR_IO_PENDING: i32 = 997;
 const ERROR_SEM_TIMEOUT: i32 = 121;
 
 #[repr(C)]
-struct Overlapped {
-    internal: usize,
-    internal_high: usize,
-    offset: u32,
-    offset_high: u32,
-    event: Handle,
+pub(crate) struct Overlapped {
+    pub(crate) internal: usize,
+    pub(crate) internal_high: usize,
+    pub(crate) offset: u32,
+    pub(crate) offset_high: u32,
+    pub(crate) event: Handle,
 }
 
 // win_spawn.rs declares some of these with its own handle/pointer types.
