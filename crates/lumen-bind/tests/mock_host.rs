@@ -335,6 +335,112 @@ fn invoke(ctx: &mut MockCtx, f: &V, this: &V, args: &[V], kw: &[(&str, V)]) -> R
     e(ctx, this, args, &kw)
 }
 
+impl RecordHost for Mock {
+    fn kind(_: &Cx<'_>, v: &V) -> Kind {
+        match v {
+            V::Nil => Kind::None,
+            V::Num(_) | V::Int(_) => Kind::Number,
+            V::Bool(_) => Kind::Bool,
+            V::Str(_) => Kind::Str,
+            V::Bytes(_) => Kind::Bytes,
+            V::List(_) => Kind::List,
+            V::Map(_) => Kind::Record,
+            V::Obj(_) | V::Fn(_) => Kind::Other,
+        }
+    }
+    fn field(_: &Cx<'_>, v: &V, name: Field, _: Slot) -> Result<Option<V>, String> {
+        Ok(Some(v.get(name.snake)).filter(|f| !matches!(f, V::Nil)))
+    }
+    fn record(_: &mut MockCtx, names: &[Field], values: &[V]) -> Result<V, String> {
+        Ok(V::Map(names.iter().zip(values).map(|(n, v)| (n.snake.to_string(), v.clone())).collect()))
+    }
+}
+
+/// A struct read from a record (missing fields keep their default) or from 2 numbers.
+#[derive(Default, Debug, PartialEq)]
+struct Size {
+    width: f64,
+    height: f64,
+}
+
+const SIZE_FIELDS: [Field; 2] = [Field::new("width", "width"), Field::new("height", "height")];
+
+impl<'a, H: RecordHost> FromArg<'a, H> for Size {
+    fn from_arg(cx: &'a H::Cx<'_>, v: &'a H::Value, at: Slot) -> Result<Size, H::Error> {
+        let mut out = Size::default();
+        match H::kind(cx, v) {
+            Kind::Record => {
+                if let Some(f) = H::field(cx, v, SIZE_FIELDS[0], at)? {
+                    out.width = H::to_f64(cx, &f, at)?;
+                }
+                if let Some(f) = H::field(cx, v, SIZE_FIELDS[1], at)? {
+                    out.height = H::to_f64(cx, &f, at)?;
+                }
+                Ok(out)
+            }
+            Kind::Bytes => {
+                let v = <View<f64> as FromArg<H>>::from_arg(cx, v, at)?;
+                match *v {
+                    [width, height] => Ok(Size { width, height }),
+                    _ => Err(H::arg_error(cx, at, "needs 2 numbers")),
+                }
+            }
+            _ => Err(H::arg_error(cx, at, "must be a record or a buffer of 2 f64s")),
+        }
+    }
+}
+
+impl<H: RecordHost> IntoRet<H> for Size {
+    fn into_ret(self, ctx: &mut H::Ctx) -> Result<H::Value, H::Error> {
+        let values = [H::from_f64(ctx, self.width), H::from_f64(ctx, self.height)];
+        H::record(ctx, &SIZE_FIELDS, &values)
+    }
+}
+
+#[lumen_bind::module(name = "rec")]
+mod rec {
+    use super::*;
+
+    #[op]
+    pub fn area(s: Size) -> f64 {
+        s.width * s.height
+    }
+
+    #[op]
+    pub fn doubled(s: Size) -> Size {
+        Size { width: s.width * 2.0, height: s.height * 2.0 }
+    }
+
+    #[op]
+    pub fn total(v: View<f32>) -> (f64, bool) {
+        (v.iter().map(|x| f64::from(*x)).sum(), v.is_borrowed())
+    }
+}
+
+#[test]
+fn records_and_views() {
+    let mut ctx = MockCtx::default();
+    let m = <Mock as Host>::module_object::<rec::Module>(&mut ctx).unwrap();
+    let rec = V::Map(vec![("width".into(), V::Num(3.0)), ("height".into(), V::Num(4.0))]);
+    assert_eq!(invoke(&mut ctx, &m.get("area"), &V::Nil, &[rec.clone()], &[]).unwrap().num(), 12.0);
+    let partial = V::Map(vec![("height".into(), V::Num(4.0))]);
+    assert_eq!(invoke(&mut ctx, &m.get("area"), &V::Nil, &[partial], &[]).unwrap().num(), 0.0);
+    let doubled = invoke(&mut ctx, &m.get("doubled"), &V::Nil, &[rec], &[]).unwrap();
+    assert_eq!((doubled.get("width").num(), doubled.get("height").num()), (6.0, 8.0));
+
+    let f64s: Vec<u8> = [5.0f64, 2.0].iter().flat_map(|x| x.to_le_bytes()).collect();
+    assert_eq!(invoke(&mut ctx, &m.get("area"), &V::Nil, &[V::Bytes(f64s)], &[]).unwrap().num(), 10.0);
+    let e = invoke(&mut ctx, &m.get("area"), &V::Nil, &[V::Str("x".into())], &[]).unwrap_err();
+    assert!(e.contains("argument 1: must be a record"), "{e}");
+
+    let f32s: Vec<u8> = [1.5f32, 2.5, 3.0].iter().flat_map(|x| x.to_le_bytes()).collect();
+    let r = invoke(&mut ctx, &m.get("total"), &V::Nil, &[V::Bytes(f32s)], &[]).unwrap();
+    let V::List(r) = r else { panic!("a tuple") };
+    assert_eq!(r[0].num(), 7.0);
+    let e = invoke(&mut ctx, &m.get("total"), &V::Nil, &[V::Bytes(vec![0; 5])], &[]).unwrap_err();
+    assert!(e.contains("4-byte elements"), "{e}");
+}
+
 #[lumen_bind::module(name = "geo")]
 mod geo {
     use super::*;

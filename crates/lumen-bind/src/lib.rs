@@ -197,6 +197,13 @@
 //! realm's own intrinsics. Recursive walkers call `check_native_stack_for_host` per level.
 //! `lumen_host::structured_clone` is the reference user.
 //!
+//! # Records and typed views
+//! [`RecordHost`] (optional, like [`StateHost`]) reads a struct argument field by field from a
+//! script record and builds records for results, with no intermediate tree; [`View<T>`] /
+//! [`ViewMut<T>`] borrow a byte buffer as `&[T]` / `&mut [T]` of a [`Pod`] type (a
+//! `Float32Array` as `&[f32]`). A declaration using them is exposed to the hosts that implement
+//! `RecordHost` (JS today; see `record.rs` for how lumen-py would).
+//!
 //! # Implementing a host
 //! Implement [`Host`]: value / error / context types, the argument primitives (`to_f64`,
 //! `to_str`, `to_bytes`, ...), the result primitives (`from_f64`, `from_list`, ...), `bind`
@@ -207,6 +214,7 @@
 mod convert;
 mod desc;
 mod host;
+mod record;
 mod trace;
 
 pub use convert::{
@@ -222,6 +230,7 @@ pub use host::{
     ModuleItems, Native, SpawnHost, State, StateHost, This,
 };
 pub use lumen_bind_macros::{class, methods, module, op};
+pub use record::{Field, Kind, Pod, RecordHost, View, ViewMut, cast_slice, cast_slice_mut};
 pub use lumen_common::bigint::BigInt;
 pub use lumen_common::native::{Data, ErrorKind, NativeError, NativeResult};
 pub use trace::{Trace, Visit};

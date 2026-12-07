@@ -380,7 +380,7 @@ pub fn doc_of(toks: &[TokenTree]) -> Option<String> {
 // ---- types ------------------------------------------------------------------------------------
 
 /// Types that carry a lifetime parameter and may be written without it.
-const LIFETIME_TYPES: &[&str] = &["Cow", "SyncFn", "KwArgs", "PyBuffer"];
+const LIFETIME_TYPES: &[&str] = &["Cow", "SyncFn", "KwArgs", "PyBuffer", "View", "ViewMut"];
 
 /// How [`render`] treats lifetimes.
 #[derive(Clone, Copy, PartialEq, Eq)]

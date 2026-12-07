@@ -42,8 +42,8 @@ use crate::value::{
 };
 pub use lumen_bind::Slot;
 use lumen_bind::{
-    BigInt, Class, ClassDesc, ConstItem, Elem, FnDesc, FnItem, FromArg, Host, IntKind, IntoError, IntoRet, Make, Methods,
-    Module, ModuleItems, Native, NextRet, Owner, Role, ScalarEntry, SpawnHost, State, StateHost,
+    BigInt, Field, Kind, Class, ClassDesc, ConstItem, Elem, FnDesc, FnItem, FromArg, Host, IntKind, IntoError, IntoRet, Make, Methods,
+    Module, ModuleItems, Native, NextRet, Owner, RecordHost, Role, ScalarEntry, SpawnHost, State, StateHost,
     flags,
 };
 use lumen_common::buffer::{Snapshot, StoreSlot};
@@ -1799,6 +1799,54 @@ impl Host for JsHost {
         let ns = ctx.new_object();
         install_items(ctx, &ns, ModuleItems::of::<M>())?;
         Ok(Value::Obj(ns))
+    }
+}
+
+/// Records are plain objects read and built under the camelCase field names.
+impl RecordHost for JsHost {
+    fn kind(cx: &ArgCx<'_>, v: &Value) -> Kind {
+        match v {
+            Value::Undefined | Value::Empty | Value::Null => Kind::None,
+            Value::Bool(_) => Kind::Bool,
+            Value::Num(_) => Kind::Number,
+            Value::BigInt(_) => Kind::BigInt,
+            Value::Str(_) => Kind::Str,
+            Value::Sym(_) => Kind::Other,
+            Value::Obj(o) => {
+                if o.borrow().exotic.is_array() {
+                    Kind::List
+                } else if v.is_callable() {
+                    Kind::Other
+                } else if matches!(resolve_view(cx.interp(), v), Ok(_) | Err(ViewErr::Detached)) {
+                    Kind::Bytes
+                } else {
+                    Kind::Record
+                }
+            }
+        }
+    }
+
+    /// `v[name.camel]` through `[[Get]]` (getters and proxies run); `undefined` is absent.
+    fn field(cx: &ArgCx<'_>, v: &Value, name: Field, _: Slot) -> Result<Option<Value>, Value> {
+        cx.before_js();
+        // SAFETY: the reference dies before `cx` is used again.
+        let value = unsafe { cx.interp_mut() }.get_member(v, name.camel).map_err(abrupt_value)?;
+        Ok((!matches!(value, Value::Undefined)).then_some(value))
+    }
+
+    fn record(ctx: &mut Interp, names: &[Field], values: &[Value]) -> Result<Value, Value> {
+        let object = ctx.new_object();
+        {
+            let mut o = object.borrow_mut();
+            for (name, value) in names.iter().zip(values) {
+                o.props.insert(name.camel, Property::plain(value.clone()));
+            }
+        }
+        Ok(Value::Obj(object))
+    }
+
+    fn arg_error(cx: &ArgCx<'_>, at: Slot, what: &str) -> Value {
+        cx.type_error(at, what)
     }
 }
 
