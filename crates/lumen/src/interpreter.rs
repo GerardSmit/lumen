@@ -1228,6 +1228,9 @@ pub struct Interp {
     /// Embedder host state (typed slots + resource table); see [`crate::host`]. Reached from
     /// native fns via [`Interp::op_state`] — the only way, since `NativeFn` cannot capture.
     pub(crate) host_state: crate::host::OpState,
+    /// Own-data-property cache of record field reads by bound natives (`RecordHost::field`).
+    #[cfg(feature = "embed")]
+    pub(crate) record_fields: crate::embed_convert::FieldCache,
     /// Jobs native mutation sinks enqueued without borrowing the interpreter; see
     /// [`Interp::deferred_microtasks`].
     #[cfg_attr(not(feature = "embed"), allow(dead_code))]
@@ -2175,6 +2178,8 @@ impl Interp {
             microtasks: std::collections::VecDeque::new(),
             async_context: Value::Undefined,
             host_state: Default::default(),
+            #[cfg(feature = "embed")]
+            record_fields: Default::default(),
             deferred_microtask_queue: None,
             generators: Default::default(),
             gc_next: GC_TRIGGER,

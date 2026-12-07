@@ -1858,14 +1858,23 @@ impl RecordHost for JsHost {
     }
 
     /// `v[name.camel]` through `[[Get]]` (getters and proxies run); `undefined` is absent.
+    /// Inlined into the caller's conversion code: the cache hit is a few loads, and the result
+    /// does not round-trip through memory.
+    #[inline]
     fn field(cx: &ArgCx<'_>, v: &Value, name: Field, _: Slot) -> Result<Option<Value>, Value> {
-        cx.before_js();
-        // SAFETY: the reference dies before `cx` is used again.
-        let value = unsafe { cx.interp_mut() }.get_member(v, name.camel).map_err(abrupt_value)?;
+        let value = match cx.interp().record_fields.get(v, name.camel) {
+            Some(value) => value,
+            None => field_slow(cx, v, name.camel)?,
+        };
         Ok((!matches!(value, Value::Undefined)).then_some(value))
     }
 
     fn record(ctx: &mut Interp, names: &[Field], values: &[Value]) -> Result<Value, Value> {
+        if names.len() == values.len() {
+            if let Some(t) = record_template(ctx, names) {
+                return Ok(ctx.make_plain_object_templated(&t.props, &t.keys, values.iter().cloned()));
+            }
+        }
         let object = ctx.new_object();
         {
             let mut o = object.borrow_mut();
@@ -1879,6 +1888,115 @@ impl RecordHost for JsHost {
     fn arg_error(cx: &ArgCx<'_>, at: Slot, what: &str) -> Value {
         cx.type_error(at, what)
     }
+}
+
+#[inline(never)]
+fn field_slow(cx: &ArgCx<'_>, v: &Value, name: &'static str) -> Result<Value, Value> {
+    cx.before_js();
+    // SAFETY: the reference dies before `cx` is used again.
+    let value = unsafe { cx.interp_mut() }.get_member(v, name).map_err(abrupt_value)?;
+    cx.interp().record_fields.fill(v, name);
+    Ok(value)
+}
+
+/// Where record fields were last found, so a native reading `{x, y, z}` arguments skips
+/// `[[Get]]`: per field name (by the address of its `&'static str`, direct-mapped), the shape of
+/// a plain object holding it as an own data property and its slot. A shape fixes the keys at
+/// each slot, so a matching shape proves the slot still holds that name (the value and the
+/// data/accessor kind are read live), exactly like the bytecode property caches.
+pub(crate) struct FieldCache([Cell<(usize, usize, u32, u32)>; FIELD_CACHE_WAYS]);
+
+const FIELD_CACHE_WAYS: usize = 64;
+
+impl Default for FieldCache {
+    fn default() -> Self {
+        FieldCache(std::array::from_fn(|_| Cell::new((0, 0, 0, 0))))
+    }
+}
+
+impl FieldCache {
+    #[inline]
+    fn way(&self, name: &'static str) -> &Cell<(usize, usize, u32, u32)> {
+        let p = name.as_ptr() as usize;
+        &self.0[(p ^ (p >> 6)) % FIELD_CACHE_WAYS]
+    }
+
+    /// The field's value when the cache proves where it is (`None`: ask `[[Get]]`).
+    #[inline]
+    fn get(&self, v: &Value, name: &'static str) -> Option<Value> {
+        let Value::Obj(o) = v else { return None };
+        let (p, len, shape, slot) = self.way(name).get();
+        if p != name.as_ptr() as usize || len != name.len() {
+            return None;
+        }
+        let b = o.borrow();
+        if !matches!(b.exotic, Exotic::None) || !b.ic_plain.get() || b.props.shape() != shape {
+            return None;
+        }
+        let e = b.props.entry_at(slot as usize)?;
+        (!e.accessor()).then(|| e.value())
+    }
+
+    /// Remember where `name` is in `v` when it is an own data property of a plain object.
+    fn fill(&self, v: &Value, name: &'static str) {
+        let Value::Obj(o) = v else { return };
+        let Ok(b) = o.try_borrow() else { return };
+        if !matches!(b.exotic, Exotic::None) || !b.ic_plain.get() {
+            return;
+        }
+        let Some(slot) = b.props.slot_of(name) else { return };
+        if b.props.entry_at(slot).is_some_and(|e| !e.accessor()) {
+            self.way(name).set((name.as_ptr() as usize, name.len(), b.props.shape(), slot as u32));
+        }
+    }
+}
+
+/// The shared shape of the records built from one field list ([`RecordHost::record`]), so each
+/// record is one allocation with its entries in slot order (no key hashing, no transitions).
+struct RecordTemplate {
+    /// The camelCase names' addresses: `Field` names are `&'static str`, so equal addresses mean
+    /// equal names, and the list a cached template was made for can be recognised cheaply.
+    names: Box<[usize]>,
+    keys: Box<[Rc<str>]>,
+    props: std::cell::OnceCell<crate::value::Props>,
+}
+
+/// Templates by field-list address and length (verified against the names on every use: the
+/// list itself need not be `'static`).
+#[derive(Default)]
+struct RecordTemplates(FastMap<(usize, usize), Rc<RecordTemplate>>);
+
+/// The template for `names`; `None` for an empty list or one with a repeated name (those take
+/// the insertion path, which has the duplicate semantics).
+fn record_template(ctx: &mut Interp, names: &[Field]) -> Option<Rc<RecordTemplate>> {
+    if names.is_empty() {
+        return None;
+    }
+    let key = (names.as_ptr() as usize, names.len());
+    let same = |t: &RecordTemplate| {
+        t.names.iter().zip(names).all(|(&a, f)| a == f.camel.as_ptr() as usize)
+            && t.keys.iter().zip(names).all(|(k, f)| k.len() == f.camel.len())
+    };
+    if let Some(t) = ctx.host_state.get::<RecordTemplates>().and_then(|m| m.0.get(&key)) {
+        if same(t) {
+            return Some(t.clone());
+        }
+    }
+    let mut sorted: Vec<&str> = names.iter().map(|f| f.camel).collect();
+    sorted.sort_unstable();
+    if sorted.windows(2).any(|w| w[0] == w[1]) {
+        return None;
+    }
+    let t = Rc::new(RecordTemplate {
+        names: names.iter().map(|f| f.camel.as_ptr() as usize).collect(),
+        keys: names.iter().map(|f| Rc::from(f.camel)).collect(),
+        props: std::cell::OnceCell::new(),
+    });
+    if ctx.host_state.get::<RecordTemplates>().is_none() {
+        ctx.host_state.put(RecordTemplates::default());
+    }
+    ctx.host_state.get_mut::<RecordTemplates>()?.0.insert(key, t.clone());
+    Some(t)
 }
 
 impl StateHost for JsHost {
