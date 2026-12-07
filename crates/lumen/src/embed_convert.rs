@@ -155,12 +155,44 @@ pub(crate) struct Scratch {
     more_borrows: Vec<ByteBorrow>,
     lent: Vec<(usize, StoreSlot)>,
     strs: Vec<LStr>,
-    vals: Vec<Box<[Value]>>,
+    /// Element copies of array arguments; borrows point into their heap buffers.
+    vals: Vec<Vec<Value>>,
+    /// Emptied `vals` buffers for the next array argument.
+    spare_vals: Vec<Vec<Value>>,
+    /// Backing words of `temp_slice` storage, and emptied ones for reuse.
+    words: Vec<Vec<u64>>,
+    spare_words: Vec<Vec<u64>>,
     copies: Vec<Box<[u8]>>,
     shared_writes: Vec<SharedWriteback>,
     shared_guards: Vec<(u64, SharedByteGuard)>,
     guards: Vec<ClassBorrowGuard>,
     new_target: Option<Value>,
+}
+
+impl Scratch {
+    /// Empty everything for reuse, keeping the buffers of moderate size.
+    fn reset(&mut self) {
+        const KEEP_VALS: usize = 1 << 16;
+        self.more_borrows.clear();
+        self.strs.clear();
+        for mut v in self.vals.drain(..) {
+            v.clear();
+            if v.capacity() <= KEEP_VALS && self.spare_vals.len() < 4 {
+                self.spare_vals.push(v);
+            }
+        }
+        for mut w in self.words.drain(..) {
+            w.clear();
+            if w.capacity() <= KEEP_VALS && self.spare_words.len() < 4 {
+                self.spare_words.push(w);
+            }
+        }
+        self.copies.clear();
+        self.shared_writes.clear();
+        self.shared_guards.clear();
+        self.guards.clear();
+        self.new_target = None;
+    }
 }
 
 const UNDEF: &Value = &Value::Undefined;
@@ -269,7 +301,13 @@ impl<'s> ArgCx<'s> {
         // by scratch elements, never into the `Scratch` struct or its vectors' buffers.
         let mut p = self.scratch.get();
         if p.is_null() {
-            p = Box::into_raw(Box::<Scratch>::default());
+            // SAFETY: no `&mut Interp` derived from this context is live (checked first).
+            let spare = if self.in_ctx.get() {
+                None
+            } else {
+                unsafe { (*self.interp).arg_scratch.take() }
+            };
+            p = Box::into_raw(spare.unwrap_or_default());
             self.scratch.set(p);
         }
         unsafe { &mut *p }
@@ -1029,6 +1067,12 @@ impl ArgCx<'_> {
                     ctx.array_buffers.entry(key).or_insert(buf);
                 }
             }
+            s.reset();
+            // SAFETY: as above.
+            let ctx = unsafe { &mut *self.interp };
+            if ctx.arg_scratch.is_none() {
+                ctx.arg_scratch = Some(s);
+            }
         }
     }
 }
@@ -1484,6 +1528,29 @@ impl ArgCx<'_> {
 
     /// The elements of a JS Array (reads go through `[[Get]]`, so getters run), held until the
     /// call returns.
+    /// `n` default `T`s held by the call's scratch (see `Host::temp_slice`).
+    #[allow(clippy::mut_from_ref)]
+    fn temp_slice<T: Copy + Default + 'static>(&self, n: usize) -> Option<&mut [T]> {
+        if align_of::<T>() > align_of::<u64>() {
+            return None;
+        }
+        let words = n.checked_mul(size_of::<T>())?.div_ceil(size_of::<u64>());
+        let s = self.scratch();
+        let mut buf = s.spare_words.pop().unwrap_or_default();
+        buf.resize(words, 0);
+        let p = buf.as_mut_ptr().cast::<T>();
+        s.words.push(buf);
+        // SAFETY: the words are 8-aligned (enough for `T`) and cover `n` `T`s; the vector moves
+        // into scratch without moving its buffer and nothing else touches it until the context
+        // drops. Each element is written before the slice is formed; `T: Copy` needs no drop.
+        unsafe {
+            for k in 0..n {
+                p.add(k).write(T::default());
+            }
+            Some(std::slice::from_raw_parts_mut(p, n))
+        }
+    }
+
     fn array_items(&self, v: &Value, at: Slot) -> Result<&[Value], Value> {
         let is_array = matches!(v, Value::Obj(o) if o.borrow().exotic.is_array());
         if !is_array {
@@ -1491,16 +1558,17 @@ impl ArgCx<'_> {
         }
         // A pristine packed array has no accessors or holes: reading its elements directly is
         // what `[[Get]]` would observe, without running script code or formatting index keys.
-        let mut packed = Vec::new();
+        let mut packed = self.scratch().spare_vals.pop().unwrap_or_default();
         if crate::bytecode::iter_fast::array_packed(self.interp(), v, usize::MAX, |x| packed.push(x)) {
-            let s = self.scratch();
-            s.vals.push(packed.into_boxed_slice());
-            let p: *const [Value] = &**s.vals.last().unwrap();
-            // SAFETY: the boxed slice is owned by scratch until the context drops.
+            let p: *const [Value] = &*packed;
+            // SAFETY: the vector moves into scratch without moving its buffer, and stays there
+            // unchanged until the context drops.
+            self.scratch().vals.push(packed);
             return Ok(unsafe { &*p });
         }
+        self.scratch().spare_vals.push(packed);
         self.before_js();
-        let items: Box<[Value]> = {
+        let items: Vec<Value> = {
             let ctx = unsafe { self.interp_mut() };
             let len = ctx.get_member(v, "length").map_err(abrupt_value)?;
             let len = match len {
@@ -1511,12 +1579,11 @@ impl ArgCx<'_> {
             for k in 0..len {
                 items.push(ctx.get_member(v, &k.to_string()).map_err(abrupt_value)?);
             }
-            items.into_boxed_slice()
+            items
         };
-        let s = self.scratch();
-        s.vals.push(items);
-        let p: *const [Value] = &**s.vals.last().unwrap();
-        // SAFETY: the boxed slice is owned by scratch until the context drops.
+        let p: *const [Value] = &*items;
+        // SAFETY: as above.
+        self.scratch().vals.push(items);
         Ok(unsafe { &*p })
     }
 }
@@ -1753,6 +1820,10 @@ impl Host for JsHost {
 
     fn to_seq<'c>(cx: &'c ArgCx<'_>, v: &'c Value, at: Slot) -> Result<&'c [Value], Value> {
         cx.array_items(v, at)
+    }
+
+    fn temp_slice<'c, T: Copy + Default + 'static>(cx: &'c ArgCx<'_>, n: usize) -> Option<&'c mut [T]> {
+        cx.temp_slice(n)
     }
 
     fn class_ref<'c, T: Class>(cx: &'c ArgCx<'_>, v: &'c Value, at: Slot) -> Result<&'c T, Value> {

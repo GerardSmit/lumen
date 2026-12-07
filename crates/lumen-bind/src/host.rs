@@ -151,6 +151,18 @@ pub trait Host: Sized + 'static {
         v: &'c Self::Value,
         at: Slot,
     ) -> Result<&'c [Self::Value], Self::Error>;
+    /// `n` default `T`s in storage `cx` holds until the call returns, for an argument converted
+    /// element by element (no heap allocation per call where the host reuses the storage).
+    /// `None` where the host has no such storage or cannot align `T`; build a `Vec` instead.
+    #[allow(clippy::mut_from_ref)]
+    #[inline(always)]
+    fn temp_slice<'c, T: Copy + Default + 'static>(
+        cx: &'c Self::Cx<'_>,
+        n: usize,
+    ) -> Option<&'c mut [T]> {
+        let _ = (cx, n);
+        None
+    }
     /// A `#[class]` instance, borrowed shared until the call returns.
     fn class_ref<'c, T: Class>(
         cx: &'c Self::Cx<'_>,

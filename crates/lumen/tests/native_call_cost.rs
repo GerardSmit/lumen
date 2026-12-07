@@ -79,9 +79,22 @@ impl<H: RecordHost> IntoRet<H> for Vec3 {
     }
 }
 
+/// An array argument read element by element (`H::to_seq`) without building a vector.
+pub struct SeqSum(f64);
+
+impl<'a, H: lumen_bind::Host> FromArg<'a, H> for SeqSum {
+    fn from_arg(cx: &'a H::Cx<'_>, v: &'a H::Value, at: Slot) -> Result<SeqSum, H::Error> {
+        let mut sum = 0.0;
+        for (k, x) in H::to_seq(cx, v, at)?.iter().enumerate() {
+            sum += H::to_f64(cx, x, at.elem(k as u32))?;
+        }
+        Ok(SeqSum(sum))
+    }
+}
+
 #[lumen_bind::module(name = "host")]
 pub mod host {
-    use super::Vec3;
+    use super::{SeqSum, Vec3};
     #[op]
     pub fn vsum(v: Vec3) -> f64 {
         v.x + v.y + v.z
@@ -101,6 +114,10 @@ pub mod host {
     #[op]
     pub fn add4(a: f64, b: f64, c: f64, d: f64) -> f64 {
         a + b + c + d
+    }
+    #[op]
+    pub fn asum(v: SeqSum) -> f64 {
+        v.0
     }
     #[op]
     pub fn sum3(v: &[u8]) -> f64 {
@@ -144,7 +161,7 @@ fn native_calls_do_not_allocate() {
     eval(
         &mut e,
         "globalThis.v = new Float32Array([1, 2, 3]); globalThis.f = function (x) { return x; };
-         globalThis.p = { x: 1, y: 2, z: 3 };",
+         globalThis.p = { x: 1, y: 2, z: 3 }; globalThis.a = [1, 2, 3, 4, 5, 6, 7, 8];",
     );
     let cases = [
         ("load Math (no call)", "Math;"),
@@ -157,6 +174,7 @@ fn native_calls_do_not_allocate() {
         ("host.alive(i)", "host.alive(i);"),
         ("host.add4(i, 1, 2, 3)", "host.add4(i, 1, 2, 3);"),
         ("host.sum3(v)", "host.sum3(v);"),
+        ("host.asum([8 numbers])", "host.asum(a);"),
         ("host.vsum({x, y, z})", "host.vsum(p);"),
         ("host.vmake(i) -> {x, y, z}", "host.vmake(i);"),
     ];

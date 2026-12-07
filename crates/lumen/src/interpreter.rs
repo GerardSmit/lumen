@@ -1236,6 +1236,9 @@ pub struct Interp {
     /// Own-data-property cache of record field reads by bound natives (`RecordHost::field`).
     #[cfg(feature = "embed")]
     pub(crate) record_fields: crate::embed_convert::FieldCache,
+    /// A spare per-call scratch of bound natives, kept with its buffers between calls.
+    #[cfg(feature = "embed")]
+    pub(crate) arg_scratch: Option<Box<crate::embed_convert::Scratch>>,
     /// Jobs native mutation sinks enqueued without borrowing the interpreter; see
     /// [`Interp::deferred_microtasks`].
     #[cfg_attr(not(feature = "embed"), allow(dead_code))]
@@ -2187,6 +2190,8 @@ impl Interp {
             arg_bufs: Vec::new(),
             #[cfg(feature = "embed")]
             record_fields: Default::default(),
+            #[cfg(feature = "embed")]
+            arg_scratch: None,
             deferred_microtask_queue: None,
             generators: Default::default(),
             gc_next: GC_TRIGGER,
