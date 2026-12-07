@@ -960,7 +960,8 @@ impl Drop for ArgCx<'_> {
         // Fast path: plain-value ops never allocate scratch.
         if !self.scratch.get().is_null() {
             self.drop_scratch();
-        } else {
+        } else if self.first_guard.get_mut().is_some() {
+            // Tested first: `take` copies the whole (mostly unwritten) option out.
             self.first_guard.get_mut().take();
         }
         if self.operation_end.take().is_some() {
@@ -1392,10 +1393,12 @@ fn run_entry(
     if matches!(desc.role, Role::Constructor) {
         return run_construct(ctx, this, args, desc, call);
     }
-    let cx = ArgCx::new(ctx, &this, args, desc);
-    let result = call(&cx);
-    let operation_end = cx.operation_end.take();
-    drop(cx);
+    // A block rather than `drop(cx)`: moving the context into `drop` copies all of it.
+    let (result, operation_end) = {
+        let cx = ArgCx::new(ctx, &this, args, desc);
+        let result = call(&cx);
+        (result, cx.operation_end.take())
+    };
     if let Some(end) = operation_end { end(ctx); }
     flush_deferred_microtasks(ctx);
     result
@@ -1418,11 +1421,12 @@ fn run_construct(
         return Err(ctx.make_error("TypeError", msg));
     }
     let nt = ctx.new_target.clone();
-    let cx = ArgCx::new(ctx, &this, args, desc);
-    cx.scratch().new_target = Some(nt);
-    let result = call(&cx);
-    let operation_end = cx.operation_end.take();
-    drop(cx);
+    let (result, operation_end) = {
+        let cx = ArgCx::new(ctx, &this, args, desc);
+        cx.scratch().new_target = Some(nt);
+        let result = call(&cx);
+        (result, cx.operation_end.take())
+    };
     if let Some(end) = operation_end { end(ctx); }
     flush_deferred_microtasks(ctx);
     result
@@ -1636,6 +1640,17 @@ impl Host for JsHost {
             let n = Self::to_f64(cx, v, at)?;
             Ok(crate::eval::to_int32(n) as i128)
         } else {
+            // A Number holding an integer in range (handles, counts): exact through `i64`,
+            // without `int64`'s out-of-line call and float-to-`i128` conversion.
+            if let Value::Num(n) = v {
+                let k = *n as i64;
+                if k as f64 == *n && k.unsigned_abs() <= 9007199254740991 {
+                    let k = k as i128;
+                    if k >= kind.min() && k <= kind.max() {
+                        return Ok(k);
+                    }
+                }
+            }
             cx.int64(v, at, kind.min(), kind.max())
         }
     }
@@ -1717,30 +1732,36 @@ impl Host for JsHost {
 
     #[inline(always)]
     fn unit(_: &mut Interp) -> Value {
-        Value::Undefined
+        // SAFETY: tag 0 is `undefined` (see `value_from_words`).
+        unsafe { crate::value::value_from_words(0, 0) }
     }
 
     /// `Option::None` is `undefined`; return [`Nullable`] for a JS `null`.
     #[inline(always)]
     fn none(_: &mut Interp) -> Value {
-        Value::Undefined
+        // SAFETY: as in `unit`.
+        unsafe { crate::value::value_from_words(0, 0) }
     }
 
     #[inline(always)]
     fn from_bool(_: &mut Interp, b: bool) -> Value {
-        Value::Bool(b)
+        // Built as two words, so the result moves as one store (see `value_from_words`).
+        // SAFETY: tag 3 with the bool in byte 1 is `Value::Bool`.
+        unsafe { crate::value::value_from_words(3 | (b as u64) << 8, 0) }
     }
 
     #[inline(always)]
     fn from_f64(_: &mut Interp, x: f64) -> Value {
-        Value::Num(x)
+        // SAFETY: tag 4 with the bits at 8 is `Value::Num`.
+        unsafe { crate::value::value_from_words(4, x.to_bits()) }
     }
 
     /// A Number; beyond ±(2^53-1) a RangeError (return `BigInt` / `BigI64` for a BigInt).
     #[inline(always)]
     fn from_int(ctx: &mut Interp, n: i128) -> Result<Value, Value> {
         if n.abs() <= 9007199254740991 {
-            Ok(Value::Num(n as f64))
+            // SAFETY: as in `from_f64`.
+            Ok(unsafe { crate::value::value_from_words(4, (n as f64).to_bits()) })
         } else {
             Err(ctx.make_error(
                 "RangeError",
@@ -2263,13 +2284,20 @@ impl OpError {
     }
 }
 
+#[inline]
 pub(crate) fn flush_deferred_microtasks(ctx: &mut Interp) {
+    match &ctx.deferred_microtask_queue {
+        Some(queue) if !queue.borrow().is_empty() => flush_deferred_microtasks_slow(ctx),
+        _ => {}
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn flush_deferred_microtasks_slow(ctx: &mut Interp) {
     let Some(queue) = &ctx.deferred_microtask_queue else {
         return;
     };
-    if queue.borrow().is_empty() {
-        return;
-    }
     let pending = std::mem::take(&mut *queue.borrow_mut());
     for callback in pending {
         ctx.queue_microtask(callback);
