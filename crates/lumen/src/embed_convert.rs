@@ -1461,6 +1461,16 @@ impl ArgCx<'_> {
         if !is_array {
             return Err(self.type_error(at, "must be an array"));
         }
+        // A pristine packed array has no accessors or holes: reading its elements directly is
+        // what `[[Get]]` would observe, without running script code or formatting index keys.
+        let mut packed = Vec::new();
+        if crate::bytecode::iter_fast::array_packed(self.interp(), v, usize::MAX, |x| packed.push(x)) {
+            let s = self.scratch();
+            s.vals.push(packed.into_boxed_slice());
+            let p: *const [Value] = &**s.vals.last().unwrap();
+            // SAFETY: the boxed slice is owned by scratch until the context drops.
+            return Ok(unsafe { &*p });
+        }
         self.before_js();
         let items: Box<[Value]> = {
             let ctx = unsafe { self.interp_mut() };
