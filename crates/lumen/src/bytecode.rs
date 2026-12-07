@@ -1636,6 +1636,18 @@ pub(crate) struct InlineCallee {
     class_fields: bool,
 }
 
+/// The native behind `callee` when a VM call op can call it directly
+/// ([`Interp::call_native_fast`]): a plain native in a single-realm engine, other than the
+/// `call`/`apply` adaptors (the call ops inline user functions through those).
+#[inline(always)]
+fn direct_native(i: &Interp, callee: &Value) -> Option<crate::value::NativeFn> {
+    let f = i.leaf_native(callee)?;
+    let a = f as usize;
+    (a != crate::builtins::nf_function_call as crate::value::NativeFn as usize
+        && a != crate::builtins::nf_function_apply as crate::value::NativeFn as usize)
+        .then_some(f)
+}
+
 /// Whether `f` is the built-in native `nf` (a `Function.prototype.call`-style adaptor).
 #[inline]
 fn is_native_fn(f: &Value, nf: crate::value::NativeFn) -> bool {
@@ -2357,6 +2369,26 @@ fn run_vm_frames<const ONE: bool>(
                     jit_entry!();
                     continue;
                 }
+            }
+        };
+    }
+    // A call whose callee at `stack[$at - 1]` is a plain native (see [`direct_native`]): the
+    // receiver moves out of its slot instead of being cloned, the callee stays on the stack
+    // (keeping the function alive) and is never cloned, and the arguments are the borrowed
+    // window `stack[$at..]`. The native cannot reach this frame's `Vec` (a call back into JS
+    // runs on its own stack), so the window stays valid until it returns.
+    macro_rules! try_native_call {
+        ($at:expr, $has_this:expr) => {
+            if let Some(f) = direct_native(i, &stack[$at - 1]) {
+                let this = if $has_this {
+                    std::mem::take(&mut stack[$at - 2])
+                } else {
+                    Value::Undefined
+                };
+                let v = i.call_native_fast(f, this, &stack[$at..])?;
+                stack.truncate($at - 1 - $has_this as usize);
+                stack.push(v);
+                continue;
             }
         };
     }
@@ -3342,6 +3374,7 @@ fn run_vm_frames<const ONE: bool>(
             Op::Call(argc) => {
                 i.cur_site = crate::interpreter::frames::SITE_PC | (*pc - 1) as u32;
                 let at = stack.len() - argc as usize;
+                try_native_call!(at, false);
                 try_inline_call!(at, false);
                 let callee = stack[at - 1].clone();
                 // `await f()`: an async callee may skip its promise (see `note_await_call`).
@@ -3375,6 +3408,7 @@ fn run_vm_frames<const ONE: bool>(
             Op::CallWithThis(argc) => {
                 i.cur_site = crate::interpreter::frames::SITE_PC | (*pc - 1) as u32;
                 let at = stack.len() - argc as usize;
+                try_native_call!(at, true);
                 try_inline_call!(at, true);
                 // `f.call(thisArg, ...args)` with an inlinable user `f` (old-style inheritance,
                 // transpiled classes): rewrite the window `[f, call, thisArg, args..]` to the

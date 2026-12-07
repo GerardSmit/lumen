@@ -7012,7 +7012,10 @@ impl Interp {
             return Err(e);
         }
         let saved_ctor = std::mem::replace(&mut self.constructing, false);
-        let saved_nt = std::mem::replace(&mut self.new_target, Value::Undefined);
+        // Usually `new.target` is already `undefined` (a call from a plain function body): then
+        // there is nothing to save, only to reset should the native have left it set.
+        let saved_nt = (!matches!(self.new_target, Value::Undefined))
+            .then(|| std::mem::replace(&mut self.new_target, Value::Undefined));
         // The builtin-caller tag and frame record (see `dispatch_native`).
         let site = self.cur_site;
         let held = frames::hold_receiver(&this);
@@ -7029,7 +7032,13 @@ impl Interp {
         let mut r = f(scope.interp(), this, args).map_err(Abrupt::Throw);
         drop(scope);
         self.constructing = saved_ctor;
-        self.new_target = saved_nt;
+        match saved_nt {
+            Some(nt) => self.new_target = nt,
+            None if !matches!(self.new_target, Value::Undefined) => {
+                self.new_target = Value::Undefined
+            }
+            None => {}
+        }
         // `call`'s trampoline (a native that ran a tail call through `call_inner`).
         while r.is_ok() {
             match self.pending_tail.take() {
