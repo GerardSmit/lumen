@@ -46,7 +46,7 @@ use lumen_bind::{
     Module, ModuleItems, Native, NextRet, Owner, RecordHost, Role, ScalarEntry, SpawnHost, State, StateHost,
     flags,
 };
-use lumen_common::buffer::{Snapshot, StoreSlot};
+use lumen_common::buffer::{ByteStore, Snapshot, StoreSlot};
 use lumen_common::native::{Data, NativeError};
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
@@ -449,17 +449,24 @@ impl<'s> ArgCx<'s> {
         at: Slot,
         mutable: bool,
     ) -> Result<(*mut u8, usize), Value> {
-        let (key, off, len) = match resolve_view(self.interp(), v) {
+        let (key, off, len, store) = match resolve_view_at(self.interp(), v) {
             Ok(r) => r,
             Err(ViewErr::Detached) if self.scratch_ref().is_some_and(|s| !s.lent.is_empty()) => {
                 // Possibly a buffer this call already lent out (a second view of it).
-                self.resolve_with_lent(v)
-                    .map_err(|e| self.view_error(e, at))?
+                let (key, off, len) = self
+                    .resolve_with_lent(v)
+                    .map_err(|e| self.view_error(e, at))?;
+                (key, off, len, std::ptr::null())
             }
             Err(e) => return Err(self.view_error(e, at)),
         };
         let i = self.interp();
-        if let Some(&id) = i.shared_buffers.get(&key) {
+        let shared = if i.shared_buffers.is_empty() {
+            None
+        } else {
+            i.shared_buffers.get(&key).copied()
+        };
+        if let Some(id) = shared {
             let end = off
                 .checked_add(len)
                 .ok_or_else(|| self.type_error(at, "SharedArrayBuffer view is out of range"))?;
@@ -575,7 +582,12 @@ impl<'s> ArgCx<'s> {
                 })
                 .unwrap_or(false)
         };
-        if mutable && (i.buffer_immutable(key) || lent_readonly()) {
+        // SAFETY: `array_buffers` has not changed since `resolve_view_at`.
+        let readonly = match unsafe { store.as_ref() } {
+            Some(s) => s.is_readonly(),
+            None => i.buffer_immutable(key),
+        };
+        if mutable && (readonly || lent_readonly()) {
             return Err(self.type_error(at, "is backed by an immutable ArrayBuffer"));
         }
         // Alias check + base-pointer reuse against earlier borrows of the same buffer.
@@ -605,9 +617,11 @@ impl<'s> ArgCx<'s> {
                         Some(p) => p,
                         None => return Err(self.view_error(ViewErr::Detached, at)),
                     }
+                } else if let Some(s) = unsafe { store.as_ref() } {
+                    // SAFETY: as above; nothing was lent since.
+                    s.as_ptr()
                 } else {
-                    let ctx = unsafe { self.interp_mut() };
-                    match ctx.array_buffers.get(&key) {
+                    match i.array_buffers.get(&key) {
                         Some(b) => b.as_ptr(),
                         None => return Err(self.view_error(ViewErr::Detached, at)),
                     }
@@ -1026,31 +1040,41 @@ enum ViewErr {
 
 /// `(buffer key, byte offset, byte length)` of an ArrayBuffer / TypedArray / DataView.
 fn resolve_view(i: &Interp, v: &Value) -> Result<(usize, usize, usize), ViewErr> {
+    resolve_view_at(i, v).map(|(key, off, len, _)| (key, off, len))
+}
+
+/// [`resolve_view`] plus the buffer's store, valid until `array_buffers` next changes.
+#[inline]
+fn resolve_view_at(
+    i: &Interp,
+    v: &Value,
+) -> Result<(usize, usize, usize, *const ByteStore), ViewErr> {
     let Value::Obj(o) = v else {
         return Err(ViewErr::NotView);
     };
     let p = Gc::as_ptr(o) as usize;
-    if let Some(info) = i.typed_arrays.get(&p) {
-        let info: TaInfo = *info;
-        let len = i.ta_len(&info).ok_or(ViewErr::Detached)?;
-        return Ok((info.buffer, info.offset, len * info.kind.elsize()));
+    if let Some(info) = i.ta_info_cached(p) {
+        let store: &ByteStore = i.array_buffers.get(&info.buffer).ok_or(ViewErr::Detached)?;
+        let len = Interp::ta_len_in(&info, store.len()).ok_or(ViewErr::Detached)?;
+        return Ok((info.buffer, info.offset, len * info.kind.elsize(), store));
     }
     if let Some(&(b, off, len, track)) = i.data_views.get(&p) {
-        let buflen = i.array_buffers.get(&b).ok_or(ViewErr::Detached)?.len();
+        let store: &ByteStore = i.array_buffers.get(&b).ok_or(ViewErr::Detached)?;
+        let buflen = store.len();
         return if track {
             if off > buflen {
                 Err(ViewErr::Detached)
             } else {
-                Ok((b, off, buflen - off))
+                Ok((b, off, buflen - off, store))
             }
         } else if off + len > buflen {
             Err(ViewErr::Detached)
         } else {
-            Ok((b, off, len))
+            Ok((b, off, len, store))
         };
     }
     if let Some(b) = i.array_buffers.get(&p) {
-        return Ok((p, 0, b.len()));
+        return Ok((p, 0, b.len(), &**b));
     }
     if o.borrow().props.contains("\u{0}ab_max_byte_length") {
         return Err(ViewErr::Detached);
@@ -1861,7 +1885,9 @@ impl RecordHost for JsHost {
                     Kind::List
                 } else if v.is_callable() {
                     Kind::Other
-                } else if matches!(resolve_view(cx.interp(), v), Ok(_) | Err(ViewErr::Detached)) {
+                } else if cx.interp().ta_info_cached(Gc::as_ptr(o) as usize).is_some()
+                    || matches!(resolve_view(cx.interp(), v), Ok(_) | Err(ViewErr::Detached))
+                {
                     Kind::Bytes
                 } else {
                     Kind::Record

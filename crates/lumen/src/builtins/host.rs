@@ -80,6 +80,7 @@ fn make_262(it: &mut Interp, realm_global: Option<Value>) -> Value {
                 .filter(|(_, info)| info.buffer == p)
                 .map(|(k, _)| *k)
                 .collect();
+            i.ta_cache_clear();
             for vp in views {
                 if let Some(info) = i.typed_arrays.get_mut(&vp) {
                     info.len = 0;

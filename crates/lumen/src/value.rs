@@ -2408,6 +2408,12 @@ pub struct TaInfo {
     pub track: bool,
 }
 
+impl Default for TaInfo {
+    fn default() -> TaInfo {
+        TaInfo { buffer: 0, offset: 0, len: 0, kind: TaKind::U8, track: false }
+    }
+}
+
 /// How a property key relates to a TypedArray's integer-indexed exotic behavior.
 pub enum TaIndex {
     /// A valid in-range element index.

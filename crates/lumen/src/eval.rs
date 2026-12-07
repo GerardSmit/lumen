@@ -5589,6 +5589,7 @@ impl Interp {
                         if let Some(v) = self.map_data.remove(&sp) {
                             self.map_data.insert(dp, v);
                         }
+                        self.ta_cache_clear();
                         if let Some(v) = self.typed_arrays.remove(&sp) {
                             dst.borrow().ic_plain.set(false);
                             self.typed_arrays.insert(dp, v);

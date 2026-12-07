@@ -1144,6 +1144,9 @@ pub struct Interp {
     pub(crate) agent: Option<Box<AgentChannels>>,
     /// TypedArray view state, keyed by the typed-array object's pointer.
     pub(crate) typed_arrays: crate::fasthash::FastMap<usize, TaInfo>,
+    /// Recently read `typed_arrays` entries, for repeated lookups of the same views (native
+    /// byte-slice arguments). Cleared whenever an existing entry changes or a sweep may free a key.
+    ta_cache: [std::cell::Cell<(usize, TaInfo)>; 2],
     /// Object pointers of async generator instances (the AsyncGenerator brand).
     pub(crate) async_gens: std::collections::HashSet<usize>,
     /// The global environment's [[VarNames]]: names declared by `var`/function in global code, for
@@ -2156,6 +2159,7 @@ impl Interp {
             agent_park: None,
             agent: None,
             typed_arrays: Default::default(),
+            ta_cache: Default::default(),
             async_gens: std::collections::HashSet::new(),
             global_var_names: std::collections::HashSet::new(),
             gc_pins: Default::default(),
@@ -6354,6 +6358,28 @@ impl Interp {
     /// A TypedArray's *current* element length, or `None` if it's out of bounds (a fixed-length view
     /// whose resizable buffer shrank below its range) or its buffer is detached. A length-tracking
     /// view recomputes its length from the buffer's current size.
+    /// `typed_arrays[p]` through a two-entry cache.
+    #[inline]
+    pub(crate) fn ta_info_cached(&self, p: usize) -> Option<TaInfo> {
+        let slot = &self.ta_cache[((p >> 4) ^ (p >> 9)) & 1];
+        let (key, info) = slot.get();
+        if key == p {
+            return Some(info);
+        }
+        let info = *self.typed_arrays.get(&p)?;
+        slot.set((p, info));
+        Some(info)
+    }
+
+    /// Forget [`ta_info_cached`](Self::ta_info_cached) results; call after changing or removing
+    /// a `typed_arrays` entry.
+    #[inline]
+    pub(crate) fn ta_cache_clear(&self) {
+        for slot in &self.ta_cache {
+            slot.set(Default::default());
+        }
+    }
+
     pub(crate) fn ta_len(&self, info: &TaInfo) -> Option<usize> {
         let buflen = self.array_buffers.get(&info.buffer)?.len();
         Self::ta_len_in(info, buflen)

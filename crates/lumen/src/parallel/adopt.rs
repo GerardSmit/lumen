@@ -109,6 +109,7 @@ impl Interp {
             }));
         self.map_data.extend(parcel.side.maps.drain());
         self.typed_arrays.extend(parcel.side.typed.drain());
+        self.ta_cache_clear();
         self.ta_buffer.extend(parcel.side.ta_buffer.drain());
         self.data_views.extend(parcel.side.views.drain());
         self.regexps.extend(parcel.side.regexps.drain());

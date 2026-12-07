@@ -725,6 +725,7 @@ impl Interp {
         #[cfg(feature = "embed")]
         crate::embed_convert::sweep_host_class_cache(self, &garbage);
         self.lang.sweep_intrinsics(&garbage);
+        self.ta_cache_clear();
         for o in &garbage {
             let ptr = Gc::as_ptr(o) as usize;
             #[cfg(feature = "embed")]
