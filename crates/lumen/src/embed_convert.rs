@@ -1577,6 +1577,19 @@ impl Host for JsHost {
     #[inline(always)]
     fn bind<'c, const N: usize>(cx: &'c ArgCx<'_>) -> Result<[Option<&'c Value>; N], Value> {
         let mut slots = [None; N];
+        // Every named parameter passed positionally and none `undefined` (the usual call): each
+        // slot is its argument, whatever the parameters' defaults.
+        let args = cx.args;
+        if N <= cx.desc.max_pos as usize
+            && args.len() >= N
+            && args.len() >= cx.desc.min_pos as usize
+            && args[..N].iter().all(|v| !matches!(v, Value::Undefined))
+        {
+            for (slot, v) in slots.iter_mut().zip(args) {
+                *slot = Some(v);
+            }
+            return Ok(slots);
+        }
         bind_slots(cx, &mut slots)?;
         Ok(slots)
     }
