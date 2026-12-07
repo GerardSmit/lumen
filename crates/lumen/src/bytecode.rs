@@ -2678,6 +2678,18 @@ fn run_vm_frames<const ONE: bool>(
             }
             Op::LoadName(n, c) => {
                 let v = chunk.load_name_ic(i, env, n, c)?;
+                // `name.method(...)`: run the following GetMethod in this dispatch when its
+                // cache hits (single-stepping and feedback recording see the ops apart).
+                if let (false, Op::GetMethod(_, mc)) = (ONE, ops[*pc]) {
+                    if !crate::feedback::recording() {
+                        if let Some(m) = Interp::ic_data_hit(&v, chunk.caches.at(mc as usize)) {
+                            *pc += 1;
+                            stack.push(v);
+                            stack.push(m);
+                            continue;
+                        }
+                    }
+                }
                 stack.push(v);
             }
             Op::StoreName(n) => {

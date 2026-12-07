@@ -149,6 +149,8 @@ fn native_calls_do_not_allocate() {
     let cases = [
         ("load Math (no call)", "Math;"),
         ("load Math.abs (no call)", "Math.abs;"),
+        ("load host.count (no call)", "host.count;"),
+        ("load p.x (no call)", "p.x;"),
         ("Math.abs(i)", "Math.abs(i);"),
         ("plain JS f(i)", "f(i);"),
         ("host.count()", "host.count();"),
