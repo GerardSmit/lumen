@@ -2680,7 +2680,7 @@ fn run_vm_frames<const ONE: bool>(
                 let v = chunk.load_name_ic(i, env, n, c)?;
                 // `name.method(...)`: run the following GetMethod in this dispatch when its
                 // cache hits (single-stepping and feedback recording see the ops apart).
-                if let (false, Op::GetMethod(_, mc)) = (ONE, ops[*pc]) {
+                if let (false, Some(&Op::GetMethod(_, mc))) = (ONE, ops.get(*pc)) {
                     if !crate::feedback::recording() {
                         if let Some(m) = Interp::ic_data_hit(&v, chunk.caches.at(mc as usize)) {
                             *pc += 1;
