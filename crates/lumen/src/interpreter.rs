@@ -1228,6 +1228,8 @@ pub struct Interp {
     /// Embedder host state (typed slots + resource table); see [`crate::host`]. Reached from
     /// native fns via [`Interp::op_state`] — the only way, since `NativeFn` cannot capture.
     pub(crate) host_state: crate::host::OpState,
+    /// Spare argument vectors for the tree-walker's calls (see `eval_call`).
+    pub(crate) arg_bufs: Vec<Vec<Value>>,
     /// Own-data-property cache of record field reads by bound natives (`RecordHost::field`).
     #[cfg(feature = "embed")]
     pub(crate) record_fields: crate::embed_convert::FieldCache,
@@ -2178,6 +2180,7 @@ impl Interp {
             microtasks: std::collections::VecDeque::new(),
             async_context: Value::Undefined,
             host_state: Default::default(),
+            arg_bufs: Vec::new(),
             #[cfg(feature = "embed")]
             record_fields: Default::default(),
             deferred_microtask_queue: None,

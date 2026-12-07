@@ -3260,6 +3260,16 @@ impl Interp {
 
     fn eval_args(&mut self, args: &[ArrayElem], env: &Env) -> Result<Vec<Value>, Abrupt> {
         let mut out = Vec::new();
+        self.eval_args_into(args, env, &mut out)?;
+        Ok(out)
+    }
+
+    fn eval_args_into(
+        &mut self,
+        args: &[ArrayElem],
+        env: &Env,
+        out: &mut Vec<Value>,
+    ) -> Result<(), Abrupt> {
         for a in args {
             match a {
                 ArrayElem::Item(e) => out.push(self.eval(e, env)?),
@@ -3270,7 +3280,7 @@ impl Interp {
                 ArrayElem::Hole => out.push(Value::Undefined),
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Freeze an object in place (non-extensible, all own props non-writable/non-configurable).
@@ -3651,13 +3661,20 @@ impl Interp {
             self.short_circuit = true;
             return Ok(Value::Undefined);
         }
-        let argv = self.eval_args(args, env)?;
+        // The arguments go into a pooled buffer: a call allocates nothing for them.
+        let mut argv = self.arg_bufs.pop().unwrap_or_default();
+        self.eval_args_into(args, env, &mut argv)?;
         self.cur_site = pos;
         if !func.is_callable() {
             let desc = describe_callee(callee);
             return Err(self.throw("TypeError", format!("{desc} is not a function")));
         }
-        self.call(func, this, &argv)
+        let r = self.call(func, this, &argv);
+        argv.clear();
+        if argv.capacity() <= 64 && self.arg_bufs.len() < 64 {
+            self.arg_bufs.push(argv);
+        }
+        r
     }
 
     /// `await v`: if `v` is a promise, drain microtasks to settle it, then return its value (or
