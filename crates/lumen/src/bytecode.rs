@@ -2658,14 +2658,18 @@ fn run_vm_frames<const ONE: bool>(
             }
             Op::LoadThis => stack.push(this_val.clone()),
             Op::LoadLexicalThis => stack.push(i.lexical_this(env)?),
+            // The receiver is read in place and the result overwrites it: popping it into a
+            // local and pushing the result moves both values through stack temporaries.
             Op::GetProp(n, c) => {
-                let obj = pop!();
                 let cache = chunk.caches.at(c as usize);
-                let v = match Interp::ic_data_hit(&obj, cache) {
+                let v = match Interp::ic_data_hit(stack.peek(0), cache) {
                     Some(v) => v,
-                    None => i.get_prop_ic(&obj, &chunk.names[n as usize], cache)?,
+                    None => {
+                        let obj = stack.peek(0).clone();
+                        i.get_prop_ic(&obj, &chunk.names[n as usize], cache)?
+                    }
                 };
-                stack.push(v);
+                vm_regs::set_slot(unsafe { &mut *stack.top_ptr(0) }, v);
             }
             Op::GetPropThis(n, c) => {
                 let cache = chunk.caches.at(c as usize);
@@ -3068,13 +3072,14 @@ fn run_vm_frames<const ONE: bool>(
                 stack.push(b);
             }
             Op::GetMethod(n, c) => {
-                let obj = pop!();
                 let cache = chunk.caches.at(c as usize);
-                let m = match Interp::ic_data_hit(&obj, cache) {
+                let m = match Interp::ic_data_hit(stack.peek(0), cache) {
                     Some(m) => m,
-                    None => i.get_prop_ic(&obj, &chunk.names[n as usize], cache)?,
+                    None => {
+                        let obj = stack.peek(0).clone();
+                        i.get_prop_ic(&obj, &chunk.names[n as usize], cache)?
+                    }
                 };
-                stack.push(obj);
                 stack.push(m);
             }
             Op::GetMethodElem => {

@@ -560,6 +560,17 @@ pub(crate) unsafe fn value_from_words(tag: u64, payload: u64) -> Value {
     // 32-bit hosts keep a `Bool` at byte 8 with every other payload (see `Value`).
     #[cfg(target_pointer_width = "32")]
     let (tag, payload) = if tag & 0xff == 3 { (3, (tag >> 8) & 1) } else { (tag, payload) };
+    // One vector register: wherever the value is then stored (a returned `Value`, a push), it
+    // is one 16-byte store. Two word stores make the next full-width load miss forwarding.
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::_mm_set_epi64x;
+        std::mem::transmute::<std::arch::x86_64::__m128i, Value>(_mm_set_epi64x(
+            payload as i64,
+            tag as i64,
+        ))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
     std::mem::transmute::<[u64; 2], Value>([tag, payload])
 }
 

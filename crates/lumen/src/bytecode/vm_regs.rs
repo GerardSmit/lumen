@@ -197,8 +197,13 @@ impl VmStack {
     /// Drop the top value (inline fast path for the refcount-free tags).
     #[inline(always)]
     pub(super) fn discard(&mut self) {
-        let v = self.pop_val();
-        drop_fast(v);
+        if self.sp == self.base {
+            underflow();
+        }
+        unsafe {
+            self.sp = self.sp.sub(1);
+            drop_slot(self.sp);
+        }
     }
 
     #[inline(always)]
@@ -234,7 +239,7 @@ impl VmStack {
         while self.len() > n {
             unsafe {
                 self.sp = self.sp.sub(1);
-                drop_fast(std::ptr::read(self.sp));
+                drop_slot(self.sp);
             }
         }
     }
@@ -280,6 +285,20 @@ impl<I: std::slice::SliceIndex<[Value]>> std::ops::IndexMut<I> for VmStack {
     #[inline(always)]
     fn index_mut(&mut self, i: I) -> &mut I::Output {
         &mut self.as_mut_slice()[i]
+    }
+}
+
+/// Drop the value at `p` in place, reading only its tag first. Moving it out to drop it copies
+/// it through a stack temporary piecewise (tag, then bytes 1..16), and reloading those pieces
+/// misses store forwarding.
+///
+/// # Safety
+/// `p` points to an initialized `Value` that is not used again.
+#[inline(always)]
+pub(super) unsafe fn drop_slot(p: *mut Value) {
+    // `repr(u8)`: the tag byte is at offset 0; tags `0..=4` own nothing.
+    if *(p as *const u8) > 4 {
+        std::ptr::drop_in_place(p);
     }
 }
 
