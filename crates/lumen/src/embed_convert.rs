@@ -1242,6 +1242,12 @@ impl Interp {
     /// Copy the current bytes of a genuine, non-shared BufferSource.
     /// Uses internal view brands and ranges, without reading author properties.
     /// Detached, out-of-bounds, shared and non-buffer objects return `None`.
+    /// The elements of a plain packed Array (no holes or accessors, `Array.prototype` unchanged)
+    /// pushed onto `out` without running script code; `false` (nothing pushed) for anything else.
+    pub fn packed_array_values(&self, value: &Value, out: &mut Vec<Value>) -> bool {
+        crate::bytecode::iter_fast::array_packed(self, value, usize::MAX, |v| out.push(v))
+    }
+
     pub fn buffer_source_bytes(&self, value: &Value) -> Option<Vec<u8>> {
         let (buffer, offset, length) = resolve_view(self, value).ok()?;
         if self.shared_buffers.contains_key(&buffer) {

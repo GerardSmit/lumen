@@ -4571,14 +4571,14 @@ impl Interp {
         // stub cache (unbounded polymorphism), then re-derive into way 1 with the older ways
         // demoted.
         for k in 0..crate::bytecode::PROP_IC_WAYS {
-            if let Some(v) = self.ic_shape_probe(head, name, self.ic_way(cache, k).get(), false) {
+            if let Some(v) = self.ic_shape_probe(head, name, self.ic_way(cache, k).get(), false, false) {
                 return Some(v);
             }
         }
         let shape = unsafe { (*head).borrow().props.shape() };
         let e = self.stub_entry(shape, name);
         if e.name == name.as_ptr() as usize && e.st.recv_shape == shape {
-            if let Some(v) = self.ic_shape_probe(head, name, e.st, false) {
+            if let Some(v) = self.ic_shape_probe(head, name, e.st, false, false) {
                 // Promote into the site (demoting the other ways): the next access hits
                 // way-first.
                 self.ic_insert(cache, e.st);
@@ -4601,7 +4601,7 @@ impl Interp {
         for k in 0..crate::bytecode::PROP_IC_WAYS {
             let st = self.ic_way(cache, k).get();
             if st.depth < 0x80 && st.depth & crate::bytecode::IC_GETTER != 0 {
-                if let Some(g) = self.ic_shape_probe(head, name, st, true) {
+                if let Some(g) = self.ic_shape_probe(head, name, st, true, false) {
                     return Some(g);
                 }
             }
@@ -4645,13 +4645,15 @@ impl Interp {
     /// `None` = miss (no side effects): arrays-as-holders, deeper chains, accessors.
     #[inline(always)]
     ///
-    /// `getter`: probe a getter state instead (the result is the getter function to call).
+    /// `getter`: probe an accessor state instead (the result is the getter function to call, or
+    /// with `setter` the setter: a set site's `IC_GETTER` states cache setters).
     fn ic_shape_probe(
         &self,
         head: *const crate::value::ObjCell,
         name: &str,
         st: crate::bytecode::IcState,
         getter: bool,
+        setter: bool,
     ) -> Option<Value> {
         use crate::bytecode::{IC_ABSENT, IC_ARR_KEYCHK, IC_EMPTY, IC_GETTER};
         let _ = IC_EMPTY;
@@ -4659,6 +4661,7 @@ impl Interp {
         let read = |p: &crate::value::Property| -> Option<Value> {
             match (getter, p.accessor()) {
                 (false, false) => Some(p.value()),
+                (true, true) if setter => p.setter().cloned(),
                 (true, true) => p.getter().cloned(),
                 _ => None,
             }
@@ -4934,8 +4937,67 @@ impl Interp {
             {
                 return Ok(());
             }
+            if let Some(setter) = self.try_ic_setter(o, name, cache) {
+                self.call(setter, base.clone(), std::slice::from_ref(&v))?;
+                return Ok(());
+            }
         }
         self.set_member(base, name, v)
+    }
+
+    /// The setter `o.<name> = v` calls, from the site's setter states (`IC_GETTER` on a set site),
+    /// or by filling one when the receiver is a plain ordinary object without an own `name`
+    /// whose immediate prototype holds `name` as an accessor with a setter: the shape of a class
+    /// instance and an accessor (a decorated `accessor` field) on its class's prototype.
+    fn try_ic_setter(
+        &self,
+        o: &Gc,
+        name: &Rc<str>,
+        cache: &std::cell::Cell<crate::bytecode::IcState>,
+    ) -> Option<Value> {
+        use crate::bytecode::{IcState, IC_GETTER};
+        let head = Gc::as_ptr(o);
+        for k in 0..crate::bytecode::PROP_IC_WAYS {
+            let st = self.ic_way(cache, k).get();
+            if st.depth < 0x80 && st.depth & IC_GETTER != 0 {
+                if let Some(s) = self.ic_shape_probe(head, name, st, true, true) {
+                    return Some(s);
+                }
+            }
+        }
+        if name.as_bytes().first().is_some_and(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let b = o.try_borrow().ok()?;
+        if !matches!(b.exotic, Exotic::None) || !b.ic_plain.get() || b.props.slot_of(name).is_some() {
+            return None;
+        }
+        let recv_shape = b.props.shape();
+        let proto = b.proto.clone()?;
+        drop(b);
+        let pb = proto.try_borrow().ok()?;
+        if !matches!(pb.exotic, Exotic::None) || !pb.ic_plain.get() {
+            return None;
+        }
+        let slot = pb.props.slot_of(name)?;
+        let p = pb.props.entry_at(slot)?;
+        if !p.accessor() {
+            return None;
+        }
+        let setter = p.setter().cloned()?;
+        self.ic_insert(
+            cache,
+            IcState {
+                depth: 1 | IC_GETTER,
+                slot: slot as u32,
+                recv_shape,
+                holder_shape: pb.props.shape(),
+                mid_ok: 0,
+                mid_shape: 0,
+                mid2_shape: 0,
+            },
+        );
+        Some(setter)
     }
 
     /// The `SetProp` inline-cache fast path; `false` means "take the slow path". Writes cache
