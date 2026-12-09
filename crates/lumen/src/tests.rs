@@ -5070,6 +5070,21 @@ fn decorators_runtime() {
         "#),
         "true"
     );
+    // context.metadata: one object per decorated class, inherited from the parent's
+    // Symbol.metadata and installed on the class; undecorated classes get none.
+    assert_eq!(
+        run(r#"
+            function f(t, ctx){ ctx.metadata[ctx.name] = ctx.kind; }
+            function c(t, ctx){ ctx.metadata.cls = ctx.name; }
+            @c class A { @f accessor x = 1; @f m(){} }
+            class B extends A { @f static y = 2; }
+            class D {}
+            const a = A[Symbol.metadata], b = B[Symbol.metadata];
+            [a.x, a.m, a.cls, b.y, b.x, Object.getPrototypeOf(b) === a, Object.hasOwn(b, 'x'),
+             Object.getOwnPropertyDescriptor(A, Symbol.metadata).writable, D[Symbol.metadata]].join()
+        "#),
+        "accessor,method,A,field,accessor,true,false,false,"
+    );
     // Class decorator replaces the class.
     assert_eq!(
         run(r#"

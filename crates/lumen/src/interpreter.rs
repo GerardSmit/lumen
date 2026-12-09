@@ -1360,6 +1360,8 @@ pub struct Interp {
     /// Scratch collector for `context.addInitializer(fn)` calls during decorator application; drained
     /// after each decorator runs.
     pub(crate) decorator_initializers: Vec<Value>,
+    /// The `context.metadata` object of the class whose decorators are being applied.
+    pub(crate) decorator_metadata: Option<Gc>,
     /// Annex B.3.3 web-compat function hoisting: block/if-position function declarations (in sloppy
     /// code) whose names got a function-scope `var` binding, keyed by AST pointer. When such a
     /// declaration is *evaluated*, the block binding's value is copied into the var binding. The
@@ -2238,6 +2240,7 @@ impl Interp {
             using_stack: Vec::new(),
             accessor_seq: 0,
             decorator_initializers: Vec::new(),
+            decorator_metadata: None,
             annexb_fn_sync: Default::default(),
             deferred_ns: Default::default(),
             str_key_ic: StrKeyIc::new(),

@@ -4671,6 +4671,22 @@ impl Interp {
         };
         let derived = parent.is_some();
 
+        // Decorator metadata: one object per decorated class, inheriting from the parent class's
+        // `Symbol.metadata` (TC39 decorator metadata).
+        let decorated = !class.decorators.is_empty() || class.members.iter().any(|m| !m.decorators.is_empty());
+        let metadata_key = if decorated { crate::builtins::well_known_key(self, "metadata") } else { None };
+        let saved_metadata = self.decorator_metadata.take();
+        if let Some(key) = &metadata_key {
+            let inherited = match &ctor_parent {
+                Some(p) => match self.get_member(p, key)? {
+                    Value::Obj(o) => Some(o),
+                    _ => None,
+                },
+                None => None,
+            };
+            self.decorator_metadata = Some(Object::new(inherited));
+        }
+
         let proto = Object::new(proto_parent.clone());
 
         // The constructor: explicit member, or a synthesized default. Either way its rendered
@@ -5103,6 +5119,10 @@ impl Interp {
                 &mut static_inits,
             )?;
         }
+        if let (Some(key), Some(meta), Value::Obj(c)) = (&metadata_key, self.decorator_metadata.take(), &class_value) {
+            c.borrow_mut().props.insert(&**key, Property::data(Value::Obj(meta), false, false, true));
+        }
+        self.decorator_metadata = saved_metadata;
         // Static element initializers and class initializers run with `this` = the class.
         for init in &static_inits {
             self.call(init.clone(), class_value.clone(), &[])?;
@@ -5226,8 +5246,8 @@ impl Interp {
                 .insert("access", Property::plain(Value::Obj(access)));
             b.props
                 .insert("addInitializer", Property::plain(Value::Obj(add_init)));
-            b.props
-                .insert("metadata", Property::plain(Value::Undefined));
+            let metadata = self.decorator_metadata.clone().map_or(Value::Undefined, Value::Obj);
+            b.props.insert("metadata", Property::plain(metadata));
         }
         cv
     }
