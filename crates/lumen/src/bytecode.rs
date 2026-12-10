@@ -1903,6 +1903,10 @@ unsafe fn enter_frame(
         construct,
         extra: None,
     });
+    #[cfg(feature = "profiler")]
+    if i.call_trace.is_some() {
+        i.trace_enter();
+    }
     let chunk = &*c.chunk;
     let this_val = if chunk.uses_this() {
         i.bind_compiled_this_flags(c.strict, chunk, this, construct)
@@ -2083,6 +2087,10 @@ fn leave_frame(i: &mut Interp, f: &mut InlineFrame) {
     // Pop the reflection frame reading only its `extra` word (the frame was written field by
     // field; a whole-record read would stall on store forwarding).
     let n = i.fn_frames.len() - 1;
+    #[cfg(feature = "profiler")]
+    if i.call_trace.is_some() {
+        i.trace_exit(n + 1);
+    }
     i.cur_site = i.fn_frames[n].caller_site;
     if i.fn_frames[n].extra.is_some() {
         i.fn_frames.truncate(n);

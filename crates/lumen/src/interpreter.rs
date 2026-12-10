@@ -328,6 +328,8 @@ impl Interp {
     }
 }
 
+#[cfg(feature = "profiler")]
+mod call_trace;
 mod cpu_sample;
 pub(crate) mod frames;
 pub(crate) mod stack_trace;
@@ -1293,6 +1295,10 @@ pub struct Interp {
     /// strict). Backs the legacy SpiderMonkey `fn.caller` / `fn.arguments` reflection.
     pub(crate) fn_frames: Vec<FnFrame>,
     pub(crate) cpu_prof: Option<Box<crate::cpuprof::Profile>>,
+    /// The running call trace (see [`crate::calltrace`]); every frame push and pop outside JIT
+    /// code tests it.
+    #[cfg(feature = "profiler")]
+    pub(crate) call_trace: Option<Box<crate::calltrace::CallTrace>>,
     /// Newest pending JIT direct-call record (a `jit::JitFrame` on a shadow stack; 0 = none):
     /// frames native code called directly keep their `fn_frames` entry lazily, linked from
     /// here, logically above every `fn_frames` entry. Push to `fn_frames` only after
@@ -2213,6 +2219,8 @@ impl Interp {
             super_call_ok: false,
             fn_frames: Vec::new(),
             cpu_prof: None,
+            #[cfg(feature = "profiler")]
+            call_trace: None,
             jit_frames: 0,
             jit_shadow: None,
             jit_stats: std::cell::Cell::new(crate::JitStats::default()),
@@ -8043,9 +8051,17 @@ impl Interp {
             construct: is_construct,
             extra: None,
         });
+        #[cfg(feature = "profiler")]
+        if self.call_trace.is_some() {
+            self.trace_enter();
+        }
         let r = self.with_script_entry(|i| {
             i.call_user_inner(func, closure, this, args, is_construct, fn_obj)
         });
+        #[cfg(feature = "profiler")]
+        if self.call_trace.is_some() {
+            self.trace_exit(self.fn_frames.len());
+        }
         if let Some(f) = self.fn_frames.pop() {
             self.cur_site = f.caller_site;
         }

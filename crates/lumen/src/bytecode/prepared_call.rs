@@ -296,6 +296,10 @@ fn call_compiled_prepared(
         construct: false,
         extra: None,
     });
+    #[cfg(feature = "profiler")]
+    if i.call_trace.is_some() {
+        i.trace_enter();
+    }
     let this_val = if chunk.uses_this() {
         i.bind_compiled_this_flags(c.strict, chunk, this.clone(), false)
     } else {
@@ -351,6 +355,10 @@ fn call_compiled_prepared(
     i.tco_ok = saved_tco;
     i.in_field_init_code = saved_field_init;
     i.in_async_gen_body = saved_agb;
+    #[cfg(feature = "profiler")]
+    if i.call_trace.is_some() {
+        i.trace_exit(i.fn_frames.len());
+    }
     if let Some(f) = i.fn_frames.pop() {
         i.cur_site = f.caller_site;
     }

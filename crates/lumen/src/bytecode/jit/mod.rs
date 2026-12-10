@@ -2808,6 +2808,11 @@ pub(crate) use super::seed::{seed_raw, Seed};
 #[inline(always)]
 pub(crate) fn direct_ready(i: &mut Interp, chunk: &Chunk) -> bool {
     let entry = chunk.jit.dentry.get();
+    // A call trace keeps every call in the interpreter (see `crate::calltrace`).
+    #[cfg(feature = "profiler")]
+    if i.call_trace.is_some() {
+        return false;
+    }
     // SAFETY: the shadow stack belongs to the exclusively running interpreter.
     entry != 0
         && unsafe {

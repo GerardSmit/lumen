@@ -939,6 +939,10 @@ impl Interp {
                     construct: false,
                     extra: None,
                 });
+                #[cfg(feature = "profiler")]
+                if self.call_trace.is_some() {
+                    self.trace_enter();
+                }
                 // The handle keeps the callee alive while the frame is up (`FnFrame::fn_ptr`).
                 Some((depth, ptr, Some(g)))
             }
@@ -948,6 +952,10 @@ impl Interp {
 
     pub(crate) fn leave_resume_frame(&mut self, pushed: Option<(usize, usize, Option<Gc>)>) {
         if let Some((depth, ptr, keep)) = pushed {
+            #[cfg(feature = "profiler")]
+            if ptr != 0 && self.call_trace.is_some() {
+                self.trace_exit(depth + 1);
+            }
             self.pop_pushed_frame(depth, ptr);
             drop(keep);
         }

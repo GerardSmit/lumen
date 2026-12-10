@@ -14,7 +14,15 @@
 //! While the profiler is on, JIT loops reach their safepoint every [`JIT_BUDGET`] turns instead
 //! of every `SAFEPOINT_BUDGET`; the full collector check still runs only on every 16th of them.
 //!
-//! Disabled cost: one relaxed load of a global flag at those safepoints.
+//! The sampler thread runs while at least one profile exists in the process and sleeps
+//! otherwise ([`crate::Engine::stop_cpu_profile`]); it ticks at the rate of the latest profile
+//! started. Disabled cost (no profile anywhere): one relaxed load of a global flag at those
+//! safepoints.
+//!
+//! An embedder can take the samples out as they come ([`crate::Engine::take_cpu_samples`]):
+//! interned frames plus the stacks recorded since the previous take, so it can split a profile
+//! by whatever brackets it runs JS in ([`crate::Engine::sample_cpu_now`] and
+//! [`crate::Engine::discard_cpu_ticks`] at the boundaries).
 //!
 //! ## Limits
 //! Samples land at safepoints, so time is credited to the stack of the next safepoint. A callee
@@ -23,12 +31,12 @@
 //! than [`MAX_WEIGHT`] ticks (a long native call, a blocking wait) is credited as `MAX_WEIGHT`.
 //! Ticks and phases are per thread: engines profiled on different threads do not mix.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 
 /// What the engine thread is doing when it cannot take a sample itself.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -58,9 +66,16 @@ const _: () = assert!(JIT_BUDGET & 0xff == 0);
 
 const MAX_WEIGHT: u32 = 16;
 
+/// Some profile exists in the process (the sampler ticks).
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static SAMPLER: std::sync::Once = std::sync::Once::new();
 static SLOTS: Mutex<Vec<Weak<Slot>>> = Mutex::new(Vec::new());
+/// Profiles alive in the process; guarded by `WAKE`'s mutex for the 0 <-> 1 transitions.
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static PERIOD_NS: AtomicU64 = AtomicU64::new(1_000_000);
+static WAKE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+/// Periods the sampler's latest wake counted (more than 1 when the OS timer is coarser than the rate).
+static WAKE_TICKS: AtomicU32 = AtomicU32::new(1);
 
 /// The sampler's view of one profiled engine thread.
 #[derive(Default)]
@@ -68,6 +83,8 @@ pub(crate) struct Slot {
     ticks: AtomicU32,
     phase: AtomicU8,
     phase_ticks: [AtomicU64; 7],
+    /// Profiles alive on the thread; the sampler skips a thread with none.
+    profiles: AtomicU32,
 }
 
 thread_local! {
@@ -93,7 +110,7 @@ fn thread_slot() -> Arc<Slot> {
     })
 }
 
-/// Whether a profiler was ever started in this process.
+/// Whether a profile is running anywhere in the process.
 #[inline(always)]
 pub(crate) fn enabled() -> bool {
     ENABLED.load(Relaxed)
@@ -112,9 +129,17 @@ fn slot_pending() -> bool {
 }
 
 pub(crate) fn take_ticks() -> u32 {
+    // When the OS wakes the sampler less often than the rate asks, each wake counts the periods
+    // that passed: allow a sample at least two wakes' worth.
+    let cap = MAX_WEIGHT.max(2 * WAKE_TICKS.load(Relaxed));
     with_slot(|s| s.ticks.swap(0, Relaxed))
         .unwrap_or(0)
-        .min(MAX_WEIGHT)
+        .min(cap)
+}
+
+/// The rate the sampler ticks at now.
+pub fn sampling_hz() -> u32 {
+    (1_000_000_000 / PERIOD_NS.load(Relaxed).max(1)) as u32
 }
 
 /// Marks the engine thread as busy in `phase` until dropped; its ticks are counted under the
@@ -136,40 +161,79 @@ impl Drop for PhaseGuard {
     }
 }
 
-fn start_sampler(hz: u32) {
+/// Counts a new profile: sets the rate, wakes (or starts) the sampler.
+fn profile_started(hz: u32) {
+    PERIOD_NS.store(1_000_000_000 / hz.clamp(1, 20_000) as u64, Relaxed);
+    {
+        let _g = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+        ACTIVE.fetch_add(1, Relaxed);
+        ENABLED.store(true, Relaxed);
+    }
+    WAKE.1.notify_all();
     SAMPLER.call_once(|| {
-        let period = std::time::Duration::from_nanos(1_000_000_000 / hz.clamp(1, 20_000) as u64);
         let spawned = std::thread::Builder::new()
             .name("lumen-cpuprof".into())
-            .spawn(move || {
-                let mut next = std::time::Instant::now() + period;
-                loop {
-                    let now = std::time::Instant::now();
-                    if next > now {
-                        std::thread::sleep(next - now);
-                    }
-                    next += period;
-                    let now = std::time::Instant::now();
-                    if next < now {
-                        next = now + period;
-                    }
-                    let slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-                    for slot in slots.iter().filter_map(Weak::upgrade) {
-                        match slot.phase.load(Relaxed) {
-                            0 => {
-                                slot.ticks.fetch_add(1, Relaxed);
-                            }
-                            p => {
-                                slot.phase_ticks[p as usize].fetch_add(1, Relaxed);
-                            }
-                        }
-                    }
-                }
-            });
-        if spawned.is_ok() {
-            ENABLED.store(true, Relaxed);
+            .spawn(sampler_loop);
+        if spawned.is_err() {
+            let _g = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+            ENABLED.store(false, Relaxed);
         }
     });
+}
+
+fn profile_stopped() {
+    let _g = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+    if ACTIVE.fetch_sub(1, Relaxed) == 1 {
+        ENABLED.store(false, Relaxed);
+    }
+}
+
+/// Ticks once a period; a tick is a period of wall time, so a wake that came late (the OS
+/// timer is coarser than the period) counts every period that passed since the previous one.
+fn sampler_loop() {
+    let mut last = std::time::Instant::now();
+    let mut carry: u64 = 0;
+    loop {
+        if ACTIVE.load(Relaxed) == 0 {
+            let mut g = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+            while ACTIVE.load(Relaxed) == 0 {
+                g = WAKE.1.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+            last = std::time::Instant::now();
+            carry = 0;
+        }
+        let period = PERIOD_NS.load(Relaxed).max(1);
+        let due = last + std::time::Duration::from_nanos(period.saturating_sub(carry));
+        let now = std::time::Instant::now();
+        if due > now {
+            std::thread::sleep(due - now);
+        }
+        let now = std::time::Instant::now();
+        carry += now.saturating_duration_since(last).as_nanos() as u64;
+        last = now;
+        let n = (carry / period).min(u32::MAX as u64 / 4) as u32;
+        if n == 0 {
+            continue;
+        }
+        carry -= n as u64 * period;
+        // A wake after a long stall (a suspended process) is not hours of samples.
+        let n = n.min(1_000);
+        WAKE_TICKS.store(n, Relaxed);
+        let slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in slots.iter().filter_map(Weak::upgrade) {
+            if slot.profiles.load(Relaxed) == 0 {
+                continue;
+            }
+            match slot.phase.load(Relaxed) {
+                0 => {
+                    slot.ticks.fetch_add(n, Relaxed);
+                }
+                p => {
+                    slot.phase_ticks[p as usize].fetch_add(n as u64, Relaxed);
+                }
+            }
+        }
+    }
 }
 
 /// One interned function (or script) frame.
@@ -193,6 +257,123 @@ impl Frame {
             (false, l) => format!("{name} ({}:{l}:{})", self.file, self.col),
         }
     }
+
+    pub(crate) fn info(&self) -> FrameInfo {
+        FrameInfo {
+            name: self.name.clone(),
+            file: self.file.clone(),
+            line: self.line,
+            column: self.col,
+        }
+    }
+}
+
+/// A function (or script, or pseudo-frame such as `(gc)`) as the profilers report it: the name
+/// (`(anonymous)` when it has none), the file and the 1-based line and column where its text
+/// starts (empty and 0 when unknown).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FrameInfo {
+    pub name: String,
+    pub file: String,
+    pub line: u32,
+    pub column: u32,
+}
+
+/// Frames interned by a key (a function's address), numbered from 0 in interning order.
+pub(crate) struct FrameTable {
+    frames: Vec<Frame>,
+    by_key: HashMap<usize, u32>,
+    pins: Vec<Rc<dyn std::any::Any>>,
+    /// Frames already handed to the embedder by a take.
+    reported: usize,
+}
+
+impl FrameTable {
+    pub(crate) fn new() -> FrameTable {
+        FrameTable {
+            frames: Vec::new(),
+            by_key: HashMap::new(),
+            pins: Vec::new(),
+            reported: 0,
+        }
+    }
+
+    pub(crate) fn lookup(&self, key: usize) -> Option<u32> {
+        self.by_key.get(&key).copied()
+    }
+
+    /// Intern `frame` under `key`; `pin` keeps whatever `key` is the address of alive, so the
+    /// address cannot be reused by another function while the table exists.
+    pub(crate) fn intern(&mut self, key: usize, frame: Frame, pin: Option<Rc<dyn std::any::Any>>) -> u32 {
+        let id = self.frames.len() as u32;
+        self.frames.push(frame);
+        self.by_key.insert(key, id);
+        self.pins.extend(pin);
+        id
+    }
+
+    fn push_plain(&mut self, name: &str) -> u32 {
+        let id = self.frames.len() as u32;
+        self.frames.push(Frame {
+            name: name.into(),
+            file: String::new(),
+            line: 0,
+            col: 0,
+        });
+        id
+    }
+
+    fn get(&self, id: u32) -> &Frame {
+        &self.frames[id as usize]
+    }
+
+    /// The frames interned since the previous call: `(id of the first, their infos)`.
+    pub(crate) fn take_new(&mut self, out: &mut Vec<FrameInfo>) -> u32 {
+        let first = self.reported;
+        out.extend(self.frames[first..].iter().map(Frame::info));
+        self.reported = self.frames.len();
+        first as u32
+    }
+}
+
+/// Samples taken out of a profile by [`crate::Engine::take_cpu_samples`].
+#[derive(Clone, Debug, Default)]
+pub struct CpuSamples {
+    /// The sampling rate while they were taken (a sample stands for `1 / hz` seconds).
+    pub hz: u32,
+    /// The id of `frames[0]`: frames are numbered per profile, and each take reports only the
+    /// frames interned since the previous one.
+    pub first_frame: u32,
+    pub frames: Vec<FrameInfo>,
+    /// The frame ids of every stack, back to back.
+    pub ids: Vec<u32>,
+    pub stacks: Vec<CpuStack>,
+}
+
+impl CpuSamples {
+    pub fn clear(&mut self) {
+        self.hz = 0;
+        self.first_frame = 0;
+        self.frames.clear();
+        self.ids.clear();
+        self.stacks.clear();
+    }
+
+    /// The frame ids of `stack`, outermost first.
+    pub fn stack(&self, stack: &CpuStack) -> &[u32] {
+        &self.ids[stack.start as usize..(stack.start + stack.len) as usize]
+    }
+}
+
+/// One distinct stack: `ids[start..start + len]` of [`CpuSamples`], outermost frame first,
+/// sampled `ticks` times. An empty stack is time with no JS frame on the stack (in natives the
+/// host called directly, or between the host's calls); a stack of one pseudo-frame (`(gc)`, …)
+/// is time the engine spent in that phase.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CpuStack {
+    pub start: u32,
+    pub len: u32,
+    pub ticks: u64,
 }
 
 /// The samples of one engine.
@@ -201,9 +382,8 @@ pub(crate) struct Profile {
     pub(crate) auto_write: bool,
     hz: u32,
     slot: Arc<Slot>,
-    frames: Vec<Frame>,
-    by_key: HashMap<usize, u32>,
-    pins: Vec<Rc<dyn std::any::Any>>,
+    pub(crate) table: FrameTable,
+    phase_frames: [u32; 7],
     pub(crate) stack: Vec<u32>,
     folded: HashMap<Vec<u32>, u64>,
     lines: HashMap<(u32, u32), u64>,
@@ -212,56 +392,32 @@ pub(crate) struct Profile {
 
 impl Profile {
     pub(crate) fn new(path: Option<PathBuf>, hz: u32) -> Profile {
-        start_sampler(hz);
         let slot = thread_slot();
         slot.ticks.store(0, Relaxed);
         for t in &slot.phase_ticks {
             t.store(0, Relaxed);
         }
-        let mut p = Profile {
+        slot.profiles.fetch_add(1, Relaxed);
+        profile_started(hz);
+        let mut table = FrameTable::new();
+        table.push_plain("(root)");
+        table.push_plain("(unknown)");
+        Profile {
             path,
             auto_write: false,
             hz,
             slot,
-            frames: Vec::new(),
-            by_key: HashMap::new(),
-            pins: Vec::new(),
+            table,
+            phase_frames: [0; 7],
             stack: Vec::new(),
             folded: HashMap::new(),
             lines: HashMap::new(),
             samples: 0,
-        };
-        p.frames.push(Frame {
-            name: "(root)".into(),
-            file: String::new(),
-            line: 0,
-            col: 0,
-        });
-        p.frames.push(Frame {
-            name: "(unknown)".into(),
-            file: String::new(),
-            line: 0,
-            col: 0,
-        });
-        p
+        }
     }
 
     pub(crate) fn unknown(&self) -> u32 {
         1
-    }
-
-    pub(crate) fn lookup(&self, key: usize) -> Option<u32> {
-        self.by_key.get(&key).copied()
-    }
-
-    /// Intern `frame` under `key`; `pin` keeps whatever `key` is the address of alive, so the
-    /// address cannot be reused by another function while the profile exists.
-    pub(crate) fn intern(&mut self, key: usize, frame: Frame, pin: Option<Rc<dyn std::any::Any>>) -> u32 {
-        let id = self.frames.len() as u32;
-        self.frames.push(frame);
-        self.by_key.insert(key, id);
-        self.pins.extend(pin);
-        id
     }
 
     /// Record `ticks` samples of the stack in `self.stack` (outermost first).
@@ -286,13 +442,54 @@ impl Profile {
         self.samples > 0 || self.slot.phase_ticks.iter().any(|t| t.load(Relaxed) > 0)
     }
 
+    /// Drop the ticks counted but not yet recorded, and the phase ticks not yet taken.
+    pub(crate) fn discard_ticks(&mut self) {
+        self.slot.ticks.store(0, Relaxed);
+        for t in &self.slot.phase_ticks {
+            t.store(0, Relaxed);
+        }
+    }
+
+    /// Move the stacks recorded so far (and the phase ticks) into `out`; the profile keeps its
+    /// frames and goes on recording from empty.
+    pub(crate) fn take(&mut self, out: &mut CpuSamples) {
+        out.clear();
+        out.hz = sampling_hz();
+        for (p, t) in self.slot.phase_ticks.iter().enumerate().skip(1) {
+            let n = t.swap(0, Relaxed);
+            if n == 0 {
+                continue;
+            }
+            if self.phase_frames[p] == 0 {
+                self.phase_frames[p] = self.table.push_plain(PHASE_NAMES[p]);
+            }
+            out.stacks.push(CpuStack {
+                start: out.ids.len() as u32,
+                len: 1,
+                ticks: n,
+            });
+            out.ids.push(self.phase_frames[p]);
+        }
+        for (stack, n) in self.folded.drain() {
+            let ids: &[u32] = if stack.as_slice() == [0] { &[] } else { &stack };
+            out.stacks.push(CpuStack {
+                start: out.ids.len() as u32,
+                len: ids.len() as u32,
+                ticks: n,
+            });
+            out.ids.extend_from_slice(ids);
+        }
+        self.lines.clear();
+        out.first_frame = self.table.take_new(&mut out.frames);
+    }
+
     fn label_stacks(&self) -> Vec<(Vec<String>, u64)> {
         let mut out: Vec<(Vec<String>, u64)> = self
             .folded
             .iter()
             .map(|(s, &n)| {
                 (
-                    s.iter().map(|&id| self.frames[id as usize].label()).collect(),
+                    s.iter().map(|&id| self.table.get(id).label()).collect(),
                     n,
                 )
             })
@@ -324,7 +521,7 @@ impl Profile {
         let mut rows: Vec<(String, u32, u64)> = self
             .lines
             .iter()
-            .map(|(&(f, l), &n)| (self.frames[f as usize].label(), l, n))
+            .map(|(&(f, l), &n)| (self.table.get(f).label(), l, n))
             .collect();
         rows.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)).then(a.1.cmp(&b.1)));
         let mut s = String::new();
@@ -386,5 +583,12 @@ impl Profile {
             eprintln!("[cpuprof] could not write {}", path.display());
             None
         }
+    }
+}
+
+impl Drop for Profile {
+    fn drop(&mut self) {
+        self.slot.profiles.fetch_sub(1, Relaxed);
+        profile_stopped();
     }
 }

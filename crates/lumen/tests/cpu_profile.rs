@@ -107,3 +107,60 @@ fn disabled_profiler_produces_nothing() {
     assert!(engine.cpu_profile_folded().is_none());
     assert!(engine.write_cpu_profile().is_none());
 }
+
+#[test]
+fn taken_samples_name_the_functions_and_restart_empty() {
+    let mut engine = Engine::new();
+    engine.start_cpu_profile(None, HZ);
+    run(&mut engine);
+    let mut out = lumen::cpuprof::CpuSamples::default();
+    assert!(engine.take_cpu_samples(&mut out));
+    assert!(out.hz > 0);
+    let name = |out: &lumen::cpuprof::CpuSamples, id: u32| out.frames[(id - out.first_frame) as usize].name.clone();
+    let inner: u64 = out
+        .stacks
+        .iter()
+        .filter(|s| out.stack(s).last().is_some_and(|&f| name(&out, f) == "inner"))
+        .map(|s| s.ticks)
+        .sum();
+    assert!(inner > 0, "{out:?}");
+    let frame = out.frames.iter().find(|f| f.name == "inner").unwrap();
+    assert_eq!((frame.line, frame.column), (2, 1), "where `function inner` starts");
+    let reported = out.first_frame + out.frames.len() as u32;
+    assert!(engine.take_cpu_samples(&mut out));
+    assert!(out.stacks.iter().all(|s| s.ticks < 4), "a take empties the profile: {out:?}");
+    assert_eq!(out.first_frame, reported, "frames are reported once");
+    assert!(engine.stop_cpu_profile());
+    assert!(!engine.cpu_profile_running());
+    assert!(!engine.take_cpu_samples(&mut out));
+    assert!(!engine.stop_cpu_profile());
+}
+
+#[test]
+fn discarded_ticks_are_not_credited_to_the_next_stack() {
+    let mut engine = Engine::new();
+    engine.start_cpu_profile(None, HZ);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    engine.discard_cpu_ticks();
+    engine.sample_cpu_now();
+    let mut out = lumen::cpuprof::CpuSamples::default();
+    engine.take_cpu_samples(&mut out);
+    assert!(out.stacks.iter().map(|s| s.ticks).sum::<u64>() <= 1, "{out:?}");
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    engine.sample_cpu_now();
+    engine.take_cpu_samples(&mut out);
+    assert_eq!(out.stacks.len(), 1, "{out:?}");
+    assert_eq!(out.stacks[0].len, 0, "no JS on the stack: an empty stack");
+    assert!(out.stacks[0].ticks >= 1);
+}
+
+#[test]
+fn function_info_matches_the_sampled_frame() {
+    let mut engine = Engine::new();
+    let f = engine.eval_value("\n  function named() {}\n  named").unwrap().ok().expect("no throw");
+    let info = engine.ctx().function_info(&f).unwrap();
+    assert_eq!((info.name.as_str(), info.line, info.column), ("named", 2, 3));
+    let arrow = engine.eval_value("(() => () => 1)()").unwrap().ok().expect("no throw");
+    assert_eq!(engine.ctx().function_info(&arrow).unwrap().name, "(anonymous)");
+    assert!(engine.ctx().function_info(&lumen::embed::Value::Num(1.0)).is_none());
+}

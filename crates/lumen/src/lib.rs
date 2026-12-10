@@ -54,6 +54,8 @@ mod snapshot_cjs;
 pub use lumen_common::fastalloc;
 pub use lumen_common::limits;
 pub mod gc_log;
+#[cfg(feature = "profiler")]
+pub mod calltrace;
 pub mod cpuprof;
 use lumen_common::fasthash;
 mod host;
@@ -696,6 +698,49 @@ impl Engine {
     /// The folded stacks recorded so far (`frame;frame;frame count`, outermost first).
     pub fn cpu_profile_folded(&self) -> Option<String> {
         self.interp.cpu_profile_folded()
+    }
+
+    /// Stop this engine's profile without writing it; the process's sampler thread sleeps
+    /// while no profile runs. `false` when none was running.
+    pub fn stop_cpu_profile(&mut self) -> bool {
+        self.interp.stop_cpu_profile()
+    }
+
+    /// Whether a profile runs on this engine (started by the host or by `LUMEN_CPU_PROF`).
+    pub fn cpu_profile_running(&self) -> bool {
+        self.interp.cpu_profile_running()
+    }
+
+    /// Record the ticks counted since the last safepoint against the current stack.
+    pub fn sample_cpu_now(&mut self) {
+        self.interp.sample_cpu_now()
+    }
+
+    /// Drop the ticks counted but not yet recorded (time spent outside JS).
+    pub fn discard_cpu_ticks(&mut self) {
+        self.interp.discard_cpu_ticks()
+    }
+
+    /// Move the stacks recorded since the previous take into `out` (see [`cpuprof::CpuSamples`]).
+    pub fn take_cpu_samples(&mut self, out: &mut cpuprof::CpuSamples) -> bool {
+        self.interp.take_cpu_samples(out)
+    }
+
+    /// Measure every JS function call until [`Engine::stop_call_trace`] (see [`calltrace`]).
+    #[cfg(feature = "profiler")]
+    pub fn start_call_trace(&mut self) {
+        self.interp.start_call_trace()
+    }
+
+    #[cfg(feature = "profiler")]
+    pub fn stop_call_trace(&mut self) -> bool {
+        self.interp.stop_call_trace()
+    }
+
+    /// Move the call paths measured since the previous take into `out`.
+    #[cfg(feature = "profiler")]
+    pub fn take_call_trace(&mut self, out: &mut calltrace::CallTraceTake) -> bool {
+        self.interp.take_call_trace(out)
     }
 
     /// Run `src` as a spawned `$262.agent`: the agent may block in `Atomics.wait`, receives
