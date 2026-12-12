@@ -320,7 +320,7 @@ pub fn trace_filter(cat: Option<u8>, every: usize) {
     stats::TRACE_EVERY.store(every.max(1), Relaxed);
 }
 
-/// Slab chunks mapped outside the allocator (see `value::heap::chunk_alloc`).
+/// Slab chunks mapped outside the allocator (see `lumen_vm::heap`'s `chunk_alloc`).
 #[cfg(feature = "mem-stats")]
 pub fn note_slab(delta: isize) {
     stats::cat_add(CAT_SLAB, delta);

@@ -11,7 +11,7 @@ use super::{Callable, Exotic, Property, with_gc_state};
 #[derive(Default, Debug)]
 pub(crate) struct HeapWalk {
     /// Per slot class: `(chunks, used slots, slots ever handed out, slot size)`.
-    pub slab: [(usize, usize, usize, usize); super::heap::CLASSES],
+    pub slab: [(usize, usize, usize, usize); lumen_vm::heap::MAX_CLASSES],
     pub objects: usize,
     pub user_fns: usize,
     /// Owned property entries (len, capacity) — shared template blocks excluded.

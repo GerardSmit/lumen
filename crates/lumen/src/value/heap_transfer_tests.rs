@@ -39,12 +39,10 @@ fn absorb_preserves_addresses_and_rehomes_free_lists() {
             kept.push(object);
         }
     }
-    assert_eq!(parcel.counters.live().get(), 2000);
+    assert_eq!(parcel.heap.live_objects(), 2000);
     let _entered = Enter::new(receiver.clone());
     let existing = Object::new(None);
-    receiver.heap.absorb(&parcel.heap, receiver.counters.live());
-    receiver.counters.live()
-        .set(receiver.counters.live().get() + parcel.counters.live().replace(0));
+    receiver.heap.absorb(&parcel.heap);
     assert_eq!(parcel.heap.chunk_count(), 0);
     assert_eq!(live_objects(), 2001);
     assert!(
@@ -129,9 +127,7 @@ fn remapped_shapes_survive_interpreter_bytecode_and_collection() {
         shared_again.borrow().props.shape
     );
     assert_ne!(shared.borrow().props.shape, owned.borrow().props.shape);
-    receiver.heap.absorb(&parcel.heap, receiver.counters.live());
-    receiver.counters.live()
-        .set(receiver.counters.live().get() + parcel.counters.live().replace(0));
+    receiver.heap.absorb(&parcel.heap);
     drop(parcel);
     let global = engine.interp.global.clone();
     set_data(&global, "parcel", Value::Obj(shared));
@@ -199,23 +195,23 @@ fn getters_run_in_sender_heap_and_partial_parcel_cleans_up() {
         let _entered = Enter::new(parcel.clone());
         Object::new(None)
     };
-    let before = sender.counters.live().get();
+    let before = sender.heap.live_objects();
     let copied = engine
         .interp
         .get_member(&graph, "value")
         .unwrap_or_else(|_| panic!("getter failed"));
     assert!(
-        sender.counters.live().get() > before,
+        sender.heap.live_objects() > before,
         "getter allocation stayed in sender"
     );
-    assert_eq!(parcel.counters.live().get(), 1);
+    assert_eq!(parcel.heap.live_objects(), 1);
     {
         let _entered = Enter::new(parcel.clone());
         set_data(&root, "value", copied);
     }
     assert!(engine.interp.get_member(&graph, "fail").is_err());
     assert_eq!(
-        parcel.counters.live().get(),
+        parcel.heap.live_objects(),
         1,
         "throwing getter did not allocate in parcel"
     );
@@ -389,7 +385,7 @@ fn release_unused_heap_returns_chunks_and_pages_and_allocation_continues() {
     assert!(gc_heap_chunks() <= chunks_full);
     // Without page release (granule 0, e.g. Windows) only whole chunks go back, and the
     // survivors pin every chunk here.
-    if heap::granule() != 0 {
+    if lumen_vm::heap::release_granule() != 0 {
         assert!(released.slab_bytes > 0);
         assert!(gc_released_slab_bytes() > 0);
     }

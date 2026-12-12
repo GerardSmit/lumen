@@ -3877,7 +3877,7 @@ impl Interp {
         }
         if ctor {
             // The fn <-> prototype cycle: freed by refcount once both are unreachable.
-            Gc::mark_fn_proto_pair(f, &proto);
+            mark_fn_proto_pair(f, &proto);
         }
         let mut b = f.borrow_mut();
         let at = b.props.prototype_slot().expect("prototype slot") as usize;
@@ -4002,7 +4002,7 @@ impl Interp {
             .set_value(Value::Obj(proto.clone()));
         b.ic_plain.set(true);
         drop(b);
-        Gc::mark_fn_proto_pair(o, &proto);
+        mark_fn_proto_pair(o, &proto);
         true
     }
 

@@ -1,48 +1,101 @@
 //! Heap edges for cycle collection, visited in place: no handle is cloned and no property value
-//! is materialized.
-use super::{Callable, Gc, JsPacked, Object, Property, Props, Value};
+//! is materialized. `Object`'s [`GcPayload`] impl is here: what the shared collector
+//! (`lumen_vm::collect`) traces and clears.
+use super::{heap, Callable, Exotic, Gc, GcBox, JsPacked, Object, Property, Props, Value};
+use lumen_vm::heap::{GcPayload, Visitor};
 use std::mem::ManuallyDrop;
 
+// SAFETY: `gc_internal` is the object's `GcScratch`; the slot sizes are the JS slot classes,
+// each holding a whole `GcBox` and its tail (see `value::heap`).
+unsafe impl GcPayload for Object {
+    const SCRATCH_OFFSET: usize = std::mem::offset_of!(Object, gc_internal);
+    const SLOT_SIZES: &'static [usize] = &heap::SLOT_SIZES;
+    const SLOT_ALIGN: usize = heap::SLOT_ALIGN_ALL;
+    const LAST_BUT_ONE: bool = true;
+
+    /// The head edges (prototype, call behavior) at `from == 0`, then property slots
+    /// `from..from + limit` (packed elements, then entries).
+    #[inline]
+    fn trace<V: Visitor<Self>>(&self, from: usize, limit: usize, v: &mut V) -> Option<usize> {
+        if from == 0 {
+            visit_object_head(self, v);
+        }
+        self.props.visit_object_refs(from, limit, &mut |c| v.strong(c))
+    }
+
+    fn clear(&mut self) {
+        self.props.clear();
+        self.proto = None;
+        self.call = Callable::None;
+        self.exotic = Exotic::None;
+    }
+
+    #[inline(always)]
+    unsafe fn drop_in_box(this: *mut Self) -> bool {
+        Object::drop_in_box(this)
+    }
+
+    unsafe fn last_but_one(this: *mut GcBox) {
+        super::fn_pair_release(this)
+    }
+}
+
 /// Visit the edges an object holds outside its property map: its prototype and the objects its
-/// call behavior references. With `reachable`, also the edges that keep a referent reachable
-/// without being a reference this object owns (see `Callable::Resolver` below): marking asks
-/// for those, reference counting must not.
-pub(crate) fn visit_object_head(object: &Object, reachable: bool, f: &mut impl FnMut(&Gc)) {
+/// call behavior references.
+fn visit_object_head<V: Visitor<Object>>(object: &Object, v: &mut V) {
     if let Some(proto) = &object.proto {
-        f(proto);
+        v.strong(proto);
     }
     match &object.call {
         Callable::Bound(bound) => {
-            f(&bound.target);
+            v.strong(&bound.target);
             if let Value::Obj(object) = &bound.this {
-                f(object);
+                v.strong(object);
             }
             for argument in &bound.args {
                 if let Value::Obj(object) = argument {
-                    f(object);
+                    v.strong(object);
                 }
             }
         }
         // A promise's result and pending reactions are heap edges (its suspended coroutine, if
         // any, is not traced: what it holds counts as external, i.e. roots).
-        Callable::Promise(slot) => slot.visit_object_refs(f),
+        Callable::Promise(slot) => slot.visit_object_refs(&mut |c| v.strong(c)),
         // The pair shares one cell holding a single reference: only the resolve function counts
         // it, so the count never exceeds the promise's real reference count. Either function
         // keeps the promise reachable, though: a live reject function must not leave it
         // unmarked because its resolve function died in a cycle.
-        Callable::Resolver(cell, resolve) if *resolve || reachable => {
+        Callable::Resolver(cell, resolve) => {
             if let Value::Obj(object) = &cell.promise {
-                f(object);
+                if *resolve {
+                    v.strong(object);
+                } else {
+                    v.reach(object);
+                }
             }
         }
         _ => {}
     }
 }
 
-/// Visit every edge of `object`. The caller must not mutate it meanwhile.
+/// Every counted edge of `object` (what the collector's count phase sees). The caller must not
+/// mutate it meanwhile.
+#[cfg(test)]
 pub(crate) fn visit_object_refs(object: &Object, f: &mut impl FnMut(&Gc)) {
-    visit_object_head(object, false, f);
-    object.props.visit_object_refs(0, usize::MAX, f);
+    struct Counted<F>(F);
+    impl<F: FnMut(&Gc)> Visitor<Object> for Counted<F> {
+        fn strong(&mut self, target: &GcBox) {
+            (self.0)(&ManuallyDrop::new(unsafe { Gc::from_raw(target) }));
+        }
+        fn weak(&mut self, target: &GcBox) {
+            self.strong(target);
+        }
+        fn guarded(&mut self, target: &GcBox, _guard: &GcBox) {
+            self.strong(target);
+        }
+        fn reach(&mut self, _target: &GcBox) {}
+    }
+    object.trace(0, usize::MAX, &mut Counted(f));
 }
 
 impl Props {
