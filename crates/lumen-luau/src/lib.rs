@@ -2,6 +2,8 @@
 //! runtime is built on the shared VM core in `lumen-vm` (see `docs/lumen-vm.md`).
 
 pub mod ast;
+pub mod compile;
+pub mod extops;
 pub mod lexer;
 pub mod parser;
 

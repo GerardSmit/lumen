@@ -1,0 +1,77 @@
+//! Luau's extension opcodes in the shared bytecode (`lumen_vm::bytecode`, range
+//! [`EXT_BASE`]`..=255`): what the compiler (`compile`) emits beyond the core ops, for the
+//! runtime's `Lang::ext` to execute.
+//!
+//! Every op is an `Abc` word (`R(x)` is register `x` of the frame, `K(x)` constant `x`),
+//! optionally followed by one auxiliary word. The builder does not verify extension operands;
+//! the compiler reserves every register they name in the frame.
+//!
+//! | op | words | semantics |
+//! |---|---|---|
+//! | [`NEW_TABLE`] `A` | 2 | `R(A) = {}`; aux: array size hint in bits 16..32, hash size hint in bits 0..16 (saturated) |
+//! | [`SET_LIST`] `A B C` | 2 | `R(A)[aux + i] = R(B + i)` for `i in 0..C-1` (raw stores); `C == 0`: up to the top (after a multret call or `...`); aux: the first array index (1-based) |
+//! | [`TO_STRING`] `A B` | 1 | `R(A) = tostring(R(B))` as string interpolation converts (`luaL_tolstring`, honouring `__tostring`, which must return a string) |
+//! | [`NEW_CLASS`] `A B C` | 2 | `R(A) =` a new class named `K(aux)`, superclass `R(B)` (`B == 255`: none), open when bit 0 of `C` is set. The class is under construction until [`SEAL_CLASS`] |
+//! | [`CLASS_FIELD`] `A B` | 2 | declare instance property `K(aux)` on the class `R(A)` under construction; `B` is the [visibility](VIS_PUBLIC) |
+//! | [`CLASS_METHOD`] `A B C` | 2 | define method `K(aux)` of the class `R(A)` under construction as the function `R(C)`; `B` is the [visibility](VIS_PUBLIC) |
+//! | [`SEAL_CLASS`] `A` | 1 | finish the class `R(A)` (a missing `__init` gets the default constructor); after this it can be instantiated and no longer changes |
+//!
+//! A class declaration compiles to `NEW_CLASS`, one `CLASS_FIELD` per property, one
+//! `CLASS_METHOD` per method (each method's closure is created right before it, after
+//! `NEW_CLASS`, so methods may capture the class), then `SEAL_CLASS`; the class object is then
+//! stored to its binding. Instantiation (`C { x = 1 }`, `C(...)`) is an ordinary `Call` on the
+//! class object, and member access ordinary indexing: the runtime implements both.
+//!
+//! Not extension ops: comparisons use only `Eq` / `Ne` / `Lt` / `Le` (`a > b` compiles as
+//! `b < a`, `a >= b` as `b <= a`, after evaluating `a` then `b`; `Ne` is `not (a == b)`);
+//! `typeof` and the standard library are natives; generic `for` over `pairs` / `ipairs` / `next`
+//! / tables takes the core `ForGenCall` with `Lang::iter_prep` / `iter_next` fast paths.
+
+use lumen_vm::bytecode::EXT_BASE;
+
+pub const NEW_TABLE: u8 = EXT_BASE;
+pub const SET_LIST: u8 = EXT_BASE + 1;
+pub const TO_STRING: u8 = EXT_BASE + 2;
+pub const NEW_CLASS: u8 = EXT_BASE + 3;
+pub const CLASS_FIELD: u8 = EXT_BASE + 4;
+pub const CLASS_METHOD: u8 = EXT_BASE + 5;
+pub const SEAL_CLASS: u8 = EXT_BASE + 6;
+
+/// Class member visibility ([`CLASS_FIELD`] / [`CLASS_METHOD`] `B`).
+pub const VIS_PUBLIC: u8 = 0;
+pub const VIS_PRIVATE: u8 = 1;
+
+/// [`NEW_CLASS`] `B` without a superclass.
+pub const NO_SUPER: u8 = 255;
+
+/// [`NEW_CLASS`] `C` bit: the class is `open`.
+pub const CLASS_OPEN: u8 = 1;
+
+/// Words of the extension instruction `op` (for `Lang::ext_len`); 0 for an opcode Luau does not
+/// define.
+pub const fn ext_len(op: u8) -> usize {
+    match op {
+        NEW_TABLE | SET_LIST | NEW_CLASS | CLASS_FIELD | CLASS_METHOD => 2,
+        TO_STRING | SEAL_CLASS => 1,
+        _ => 0,
+    }
+}
+
+/// The name of an extension opcode (disassembly).
+pub const fn name(op: u8) -> Option<&'static str> {
+    Some(match op {
+        NEW_TABLE => "NewTable",
+        SET_LIST => "SetList",
+        TO_STRING => "ToString",
+        NEW_CLASS => "NewClass",
+        CLASS_FIELD => "ClassField",
+        CLASS_METHOD => "ClassMethod",
+        SEAL_CLASS => "SealClass",
+        _ => return None,
+    })
+}
+
+/// The [`NEW_TABLE`] aux word for the size hints.
+pub fn table_sizes(array: usize, hash: usize) -> u32 {
+    (array.min(0xffff) as u32) << 16 | hash.min(0xffff) as u32
+}
