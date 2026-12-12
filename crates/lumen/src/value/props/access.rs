@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 impl Props {
     /// The named-entry slot for `key`: a scan of the shape's key list for small shapes (≤
-    /// [`super::shapes::INDEX_THRESHOLD`] keys — most objects), else the shape's shared hash
+    /// [`lumen_vm::table::shapes::INDEX_THRESHOLD`] keys — most objects), else the shape's shared hash
     /// index. Never finds an element-region entry — those are keyed by the dense sidecar (see
     /// [`Props::slot_of`]).
     #[inline(always)]
@@ -104,10 +104,10 @@ impl Props {
     }
 
     /// [`Props::slot_of`] for the existence check before an insert (see
-    /// [`Shape::find_for_insert`]).
+    /// [`super::shapes::find_for_insert`]).
     #[inline]
     pub(super) fn slot_of_for_insert(&self, key: &str) -> Option<usize> {
-        self.slot_of_by(key, Shape::find_for_insert)
+        self.slot_of_by(key, super::shapes::find_for_insert)
     }
 
     #[inline(always)]

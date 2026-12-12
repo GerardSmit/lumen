@@ -1,19 +1,15 @@
-//! Named property maps and their shared dense side storage.
-use crate::value::{Property, Value};
-pub(in crate::value) use entries::EntryVec;
-pub(in crate::value) use packed_vec::PackedVec;
+//! Named property maps and their shared dense side storage. The containers themselves (entry
+//! vector, shapes, packed and classic element storage) are `lumen_vm::table`'s; this module
+//! holds the JS semantics on top (attributes, accessors, array `length`, canonical-index keys).
+use crate::value::{PackedValue, Property, Value};
 use shapes::SHAPE_EMPTY;
 use std::rc::Rc;
-pub(in crate::value) use storage::{DenseBuffers, DenseStorage};
 mod access;
 mod array_builder;
 mod elements;
-mod entries;
 mod mirror;
 mod mutation;
-mod packed_vec;
 mod shapes;
-mod storage;
 #[cfg(test)]
 mod tests;
 pub(in crate::value) use shapes::{Shape, ShapeTable, array_length_shape};
@@ -113,25 +109,19 @@ pub struct Props {
     pub(in crate::value) ctor_capacity: std::cell::Cell<u8>,
 }
 
-/// See [`Props::mirror`].
-pub(crate) const MIRROR_OK: u8 = 1;
-pub(crate) const MIRROR_NO_HOLES: u8 = 2;
-/// Every non-hole mirror value is an exact i32 (bit-identical through an i32 round trip, which
-/// also excludes -0.0).
-pub(crate) const MIRROR_ALL_I32: u8 = 4;
-/// The mirror's hole sentinel: a quiet-NaN payload no arithmetic produces. A user CAN craft
-/// this exact bit pattern (typed-array punning), so the write paths refuse to mirror it — it is
-/// never stored as data, which is what makes reading it back as "absent" sound.
-pub(crate) const MIRROR_HOLE: u64 = 0x7FF8_DEAD_0000_0001;
+/// A property map's values (see [`lumen_vm::table::EntryVec`]).
+pub(in crate::value) type EntryVec = lumen_vm::table::EntryVec<Property>;
+/// Packed array elements: one NaN-boxed word each, plain data properties or holes.
+pub(in crate::value) type PackedVec = lumen_vm::table::PackedVec<PackedValue>;
+pub(in crate::value) type DenseBuffers = lumen_vm::table::DenseBuffers<PackedValue>;
+pub(in crate::value) type DenseStorage = lumen_vm::table::DenseStorage<PackedValue>;
+type Classic = lumen_vm::table::Classic;
 
-/// Exact-i32 (and not -0.0): the value survives an i32 round trip bit-identically.
-#[inline]
-pub(crate) fn f64_exact_i32(f: f64) -> bool {
-    (f as i32 as f64).to_bits() == f.to_bits()
-}
-
-/// `elems` hole marker (also caps how many entries dense slots can address).
-pub(super) const NO_SLOT: u32 = u32::MAX;
+// Mirror flags and hole sentinel: see `Props::mirror` and `lumen_vm::table::Classic`.
+pub(crate) use lumen_vm::table::{MIRROR_ALL_I32, MIRROR_HOLE, MIRROR_NO_HOLES, MIRROR_OK};
+pub(crate) use lumen_vm::table::f64_exact_i32;
+// `elems` hole marker (also caps how many entries dense slots can address).
+pub(super) use lumen_vm::table::NO_SLOT;
 
 /// Byte offsets the optimizing tier's inline element / `length` reads rely on
 /// (`bytecode::jit::layout`): `offset_of!` facts plus one measured `Rc<Shape>` distance (std's
@@ -149,7 +139,7 @@ pub(crate) struct PropsLayout {
     pub shape: usize,
     /// `Option<Rc<Shape>>`: one word, null = the empty shape.
     pub shape_rc: usize,
-    /// From the `Rc<Shape>` handle word to the shape's `u32` `len_slot` memo.
+    /// From the `Rc<Shape>` handle word to the shape's `u32` `length` slot memo (`special[LENGTH]`).
     pub shape_len_slot: usize,
     /// From the `Rc<Shape>` handle word to its strong count (a `usize`).
     pub shape_strong: usize,
@@ -175,7 +165,17 @@ const _: () = {
     // Each is one nullable pointer word.
     assert!(std::mem::size_of::<Option<Rc<Shape>>>() == std::mem::size_of::<usize>());
     assert!(std::mem::size_of::<DenseStorage>() == std::mem::size_of::<usize>());
-    assert!(std::mem::size_of::<Option<Box<storage::Classic>>>() == std::mem::size_of::<usize>());
+    assert!(std::mem::size_of::<Option<Box<Classic>>>() == std::mem::size_of::<usize>());
+    // In-box element slots follow the buffers directly.
+    assert!(std::mem::size_of::<DenseBuffers>() % std::mem::align_of::<PackedValue>() == 0);
+    // The JIT reads these at fixed offsets (`bytecode::jit::layout`).
+    assert!(lumen_vm::table::entry_vec::ENTRY_VEC_PTR == 0);
+    assert!(lumen_vm::table::entry_vec::ENTRY_VEC_LEN == std::mem::size_of::<usize>());
+    assert!(lumen_vm::table::entry_vec::ENTRY_VEC_CAP == std::mem::size_of::<usize>() + 4);
+    assert!(lumen_vm::table::packed_vec::PACKED_PTR == 0);
+    assert!(lumen_vm::table::packed_vec::PACKED_LEN == std::mem::size_of::<usize>());
+    assert!(lumen_vm::table::DENSE_BOXED == 1);
+    assert!(lumen_vm::table::entry_vec::INLINE_FLAG == 1 << 31);
 };
 
 /// See [`PropsLayout`]. `None` when the `Rc<Shape>` probe is inconclusive.
@@ -185,11 +185,12 @@ pub(crate) fn jit_props_layout() -> Option<PropsLayout> {
     let mut probe = Props::new();
     probe.insert("length", Property::plain(Value::Num(0.0)));
     let rc = probe.shape_rc.as_ref()?;
-    if rc.len_slot != 0 {
+    if rc.special[shapes::LENGTH] != 0 {
         return None;
     }
     let word = unsafe { *(rc as *const Rc<Shape> as *const usize) };
-    let shape_len_slot = (std::ptr::addr_of!(rc.len_slot) as usize).wrapping_sub(word);
+    let shape_len_slot =
+        (std::ptr::addr_of!(rc.special[shapes::LENGTH]) as usize).wrapping_sub(word);
     if shape_len_slot > 4096 {
         return None;
     }
@@ -210,23 +211,23 @@ pub(crate) fn jit_props_layout() -> Option<PropsLayout> {
         }
     };
     Some(PropsLayout {
-        entries_ptr: offset_of!(Props, entries) + entries::ENTRY_VEC_PTR,
-        entries_len: offset_of!(Props, entries) + entries::ENTRY_VEC_LEN,
-        entries_cap: offset_of!(Props, entries) + entries::ENTRY_VEC_CAP,
-        cap_slots: !entries::INLINE_FLAG,
+        entries_ptr: offset_of!(Props, entries) + lumen_vm::table::entry_vec::ENTRY_VEC_PTR,
+        entries_len: offset_of!(Props, entries) + lumen_vm::table::entry_vec::ENTRY_VEC_LEN,
+        entries_cap: offset_of!(Props, entries) + lumen_vm::table::entry_vec::ENTRY_VEC_CAP,
+        cap_slots: !lumen_vm::table::entry_vec::INLINE_FLAG,
         shape: offset_of!(Props, shape),
         shape_rc: offset_of!(Props, shape_rc),
         shape_len_slot,
         shape_strong,
         proto_flag: offset_of!(Props, proto_flag),
         elems: offset_of!(Props, elems),
-        elems_tag: storage::DENSE_BOXED,
-        packed_ptr: offset_of!(storage::DenseBuffers, packed) + packed_vec::PACKED_PTR,
-        packed_len: offset_of!(storage::DenseBuffers, packed) + packed_vec::PACKED_LEN,
-        dense_classic: offset_of!(storage::DenseBuffers, classic),
-        classic_elems: offset_of!(storage::Classic, elems),
-        classic_mirror: offset_of!(storage::Classic, mirror),
-        classic_mirror_flags: offset_of!(storage::Classic, mirror_flags),
+        elems_tag: lumen_vm::table::DENSE_BOXED,
+        packed_ptr: offset_of!(DenseBuffers, packed) + lumen_vm::table::packed_vec::PACKED_PTR,
+        packed_len: offset_of!(DenseBuffers, packed) + lumen_vm::table::packed_vec::PACKED_LEN,
+        dense_classic: offset_of!(DenseBuffers, classic),
+        classic_elems: offset_of!(Classic, elems),
+        classic_mirror: offset_of!(Classic, mirror),
+        classic_mirror_flags: offset_of!(Classic, mirror_flags),
     })
 }
 

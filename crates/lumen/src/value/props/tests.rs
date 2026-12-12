@@ -1,5 +1,6 @@
 use super::Props;
-use super::shapes::{INDEX_THRESHOLD, OWNED_THRESHOLD};
+use super::shapes::OWNED_THRESHOLD;
+use lumen_vm::table::shapes::INDEX_THRESHOLD;
 use crate::value::{Property, Value};
 
 fn num(n: f64) -> Property {
@@ -477,4 +478,16 @@ fn inserting_an_existing_key_on_a_large_shared_shape_overwrites() {
     assert_eq!(p.shape(), shape);
     assert_eq!(value_of(&p, "e10"), 105.0);
     assert_eq!(p.slot_of("e10"), Some(10));
+}
+
+// 64-bit malloc-class budget; 32-bit layouts are smaller (`Props` is 28 bytes there).
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn object_header_fits_the_96_byte_malloc_class() {
+    use std::mem::size_of;
+    assert_eq!(size_of::<super::EntryVec>(), 16);
+    assert_eq!(size_of::<crate::value::Props>(), 40);
+    assert_eq!(size_of::<crate::value::Exotic>(), 1);
+    assert_eq!(size_of::<crate::value::Callable>(), 16);
+    assert!(size_of::<crate::value::Object>() <= 72);
 }
