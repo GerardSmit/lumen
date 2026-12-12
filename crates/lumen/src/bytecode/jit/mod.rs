@@ -234,15 +234,18 @@ pub(crate) fn safepoint_budget() -> i64 {
 const _: () = assert!(std::mem::size_of::<Value>() == VALUE_SIZE as usize);
 
 /// `size_of::<Value>()`.
-pub(crate) const VALUE_SIZE: i32 = 16;
+pub(crate) const VALUE_SIZE: i32 = lumen_vm::value::VALUE_LAYOUT.size as i32;
 /// Offset of the `Bool` byte in a `Value`: byte 1 under 64-bit hosts' `repr(u8)`, the payload
 /// byte under 32-bit hosts' `repr(C, u8)` (see `Value`).
-#[cfg(target_pointer_width = "64")]
-pub(crate) const VALUE_BOOL: i32 = 1;
-#[cfg(not(target_pointer_width = "64"))]
-pub(crate) const VALUE_BOOL: i32 = 8;
+pub(crate) const VALUE_BOOL: i32 = lumen_vm::value::VALUE_LAYOUT.bool_offset as i32;
 /// Offset of the f64 / pointer payload in a `Value`.
-pub(crate) const VALUE_PAYLOAD: i32 = 8;
+pub(crate) const VALUE_PAYLOAD: i32 = lumen_vm::value::VALUE_LAYOUT.payload_offset as i32;
+const _: () = assert!(
+    VALUE_SIZE == 16
+        && VALUE_PAYLOAD == 8
+        && lumen_vm::value::VALUE_LAYOUT.tag_offset == 0
+        && VALUE_BOOL == if cfg!(target_pointer_width = "64") { 1 } else { 8 }
+);
 
 pub(crate) const TAG_UNDEFINED: u8 = 0;
 pub(crate) const TAG_EMPTY: u8 = 1;

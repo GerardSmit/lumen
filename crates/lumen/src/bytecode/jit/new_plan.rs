@@ -8,7 +8,7 @@
 use super::*;
 use crate::bytecode::ctor_plan::{CtorPlan, PlanSrc};
 use crate::value::{
-    Property, PACK_BIGINT, PACK_BOOL, PACK_EMPTY, PACK_NULL, PACK_OBJ, PACK_STR, PACK_SYM,
+    JsPack, Property, PACK_BIGINT, PACK_BOOL, PACK_EMPTY, PACK_NULL, PACK_OBJ, PACK_STR, PACK_SYM,
     PACK_UNDEFINED,
 };
 use lumen_codegen::{BinaryOp, IntCC, MemKind, Type, Value as V};
@@ -121,17 +121,21 @@ pub(crate) unsafe extern "C" fn new_plan_helper(
 }
 
 /// `PackedValue` tag bits by `Value` tag (see `layout`).
-static PACK_BY_TAG: [u64; 9] = [
-    PACK_UNDEFINED,
-    PACK_EMPTY,
-    PACK_NULL,
-    PACK_BOOL,
-    0,
-    PACK_BIGINT,
-    PACK_STR,
-    PACK_SYM,
-    PACK_OBJ,
-];
+static PACK_BY_TAG: [u64; 9] = JsPack::BY_TAG;
+const _: () = {
+    let t = JsPack::BY_TAG;
+    assert!(
+        t[0] == PACK_UNDEFINED
+            && t[1] == PACK_EMPTY
+            && t[2] == PACK_NULL
+            && t[3] == PACK_BOOL
+            && t[4] == 0
+            && t[5] == PACK_BIGINT
+            && t[6] == PACK_STR
+            && t[7] == PACK_SYM
+            && t[8] == PACK_OBJ
+    );
+};
 const _: () = assert!(
     TAG_UNDEFINED == 0
         && TAG_EMPTY == 1

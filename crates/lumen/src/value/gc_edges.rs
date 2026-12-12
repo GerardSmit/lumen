@@ -1,6 +1,6 @@
 //! Heap edges for cycle collection, visited in place: no handle is cloned and no property value
 //! is materialized.
-use super::{Callable, Gc, Object, Property, Props, Value};
+use super::{Callable, Gc, JsPacked, Object, Property, Props, Value};
 use std::mem::ManuallyDrop;
 
 /// Visit the edges an object holds outside its property map: its prototype and the objects its

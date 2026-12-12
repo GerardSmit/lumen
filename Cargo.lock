@@ -1325,6 +1325,7 @@ dependencies = [
  "lumen-common",
  "lumen-crypto",
  "lumen-os",
+ "lumen-vm",
 ]
 
 [[package]]

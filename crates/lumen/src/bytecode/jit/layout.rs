@@ -44,8 +44,8 @@
 use super::{PTR, PTR_MEM, TAG_OBJ, TAG_STR, VALUE_PAYLOAD};
 use crate::bytecode::{Chunk, PROP_IC_WAYS};
 use crate::value::{
-    Exotic, Object, Property, MIRROR_ALL_I32, MIRROR_HOLE, MIRROR_OK, PACK_BIGINT, PACK_BOOL,
-    PACK_CANON_NAN, PACK_EMPTY, PACK_NULL, PACK_OBJ, PACK_PAYLOAD, PACK_STR, PACK_SYM, PACK_UNDEFINED,
+    Exotic, JsPack, Object, Property, MIRROR_ALL_I32, MIRROR_HOLE, MIRROR_OK, PACK_BIGINT,
+    PACK_BOOL, PACK_EMPTY, PACK_NULL, PACK_OBJ, PACK_STR, PACK_SYM, PACK_UNDEFINED,
     PROPERTY_META_OFFSET, PROPERTY_PACKED_OFFSET, PROP_ACCESSOR, PROP_PLAIN, PROP_WRITABLE,
 };
 use lumen_codegen::{
@@ -58,6 +58,17 @@ use std::sync::OnceLock;
 const PTR_U32: MemKind = MemKind::I64U32;
 #[cfg(target_pointer_width = "32")]
 const PTR_U32: MemKind = MemKind::I32;
+
+const JS_PACK: lumen_vm::value::PackLayoutInfo = <JsPack as lumen_vm::value::PackSpec>::LAYOUT;
+const PACK_PAYLOAD: u64 = JS_PACK.payload_mask;
+const PACK_CANON_NAN: u64 = JS_PACK.canon_nan;
+const _: () = assert!(
+    PACK_PAYLOAD == 0x0000_ffff_ffff_ffff
+        && PACK_CANON_NAN == 0x7ff8_0000_0000_0000
+        && JS_PACK.tag_shift == 48
+        && JS_PACK.word_size == 8
+        && JS_PACK.hole == PACK_EMPTY
+);
 
 // The NaN-box tags, as the top 16 bits of a property's value word. Numbers are every word whose
 // top 16 bits, sign masked off, lie below the first tag (`PACK_UNDEFINED`); the one negative

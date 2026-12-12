@@ -414,7 +414,7 @@ fn prop_obj_box(p: Option<PropRef<'_>>) -> Option<*mut GcBox> {
     if p.accessor() || p.packed.tag() != PACK_OBJ {
         return None;
     }
-    Some((p.packed.0 & PACK_PAYLOAD) as *mut GcBox)
+    Some(p.packed.payload() as *mut GcBox)
 }
 
 /// See [`Gc::mark_fn_proto_pair`]. `p` (flagged) just dropped to one strong reference. Only
@@ -549,75 +549,10 @@ pub type NativeFn = fn(&mut Interp, Value, &[Value]) -> Result<Value, Value>;
 /// an N-API C callback together with its `void*` and module handle.
 pub type NativeClosure = dyn Fn(&mut Interp, Value, &[Value]) -> Result<Value, Value>;
 
-/// A `Value` from its two words: the tag byte (plus a `Bool`'s value in byte 1) and the
-/// payload (a handle's pointer zero-extended, or a `Num`'s bits).
-///
-/// # Safety
-/// `tag`/`payload` must spell a valid `Value` whose payload handle (if any) the caller owns.
-#[inline(always)]
-pub(crate) unsafe fn value_from_words(tag: u64, payload: u64) -> Value {
-    const { assert!(cfg!(target_endian = "little") && std::mem::size_of::<Value>() == 16) };
-    // 32-bit hosts keep a `Bool` at byte 8 with every other payload (see `Value`).
-    #[cfg(target_pointer_width = "32")]
-    let (tag, payload) = if tag & 0xff == 3 { (3, (tag >> 8) & 1) } else { (tag, payload) };
-    // One vector register: wherever the value is then stored (a returned `Value`, a push), it
-    // is one 16-byte store. Two word stores make the next full-width load miss forwarding.
-    #[cfg(target_arch = "x86_64")]
-    {
-        use std::arch::x86_64::_mm_set_epi64x;
-        std::mem::transmute::<std::arch::x86_64::__m128i, Value>(_mm_set_epi64x(
-            payload as i64,
-            tag as i64,
-        ))
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    std::mem::transmute::<[u64; 2], Value>([tag, payload])
-}
-
-/// Move the `Value` out of `*p` (leaving `undefined`) with two word loads. JIT code stores a
-/// value's tag and payload separately, and a single 16-byte reload of such a slot can't be
-/// store-forwarded (see [`push_value`]); two 8-byte loads can.
-///
-/// # Safety
-/// `p` must point to a valid, owned `Value`.
-#[inline(always)]
-pub(crate) unsafe fn take_value_words(p: *mut Value) -> Value {
-    let w = p as *mut u64;
-    let (tag, payload) = (
-        std::ptr::read_volatile(w),
-        std::ptr::read_volatile(w.add(1)),
-    );
-    std::ptr::write_volatile(w, 0);
-    // Raw words, not `value_from_words`: on 32-bit hosts a `Bool` is already at byte 8.
-    std::mem::transmute::<[u64; 2], Value>([tag, payload])
-}
-
-/// `out.push(v)` as one full-width store. `Vec::push` keeps the value in a stack temporary
-/// across its grow check and then copies it with one 16-byte load, which can't be forwarded
-/// from the separate tag and payload stores that built it: every push stalls for the stores to
-/// retire (about 7 ns). Moving the bits out first lets them stay in registers.
-#[inline(always)]
-pub(crate) fn push_value(out: &mut Vec<Value>, v: Value) {
-    const _: () = assert!(std::mem::size_of::<Value>() == 16);
-    let bits: std::mem::MaybeUninit<[u64; 2]> = unsafe { std::mem::transmute(v) };
-    if out.len() == out.capacity() {
-        grow_values(out);
-    }
-    unsafe {
-        let n = out.len();
-        out.as_mut_ptr()
-            .add(n)
-            .cast::<std::mem::MaybeUninit<[u64; 2]>>()
-            .write(bits);
-        out.set_len(n + 1);
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn grow_values(out: &mut Vec<Value>) {
-    out.reserve(1);
-}
+// The store-forwarding-friendly `Value` word helpers (see `lumen_vm::value`).
+#[cfg(feature = "embed")]
+pub(crate) use lumen_vm::value::from_words as value_from_words;
+pub(crate) use lumen_vm::value::{push as push_value, take_words as take_value_words};
 
 /// The engine value. A primitive representation with fixed discriminants gives it a *defined*
 /// layout: tag byte at offset 0, payload at offset 8. Tags 0..=4 are the trivially-copyable
@@ -669,13 +604,18 @@ impl Clone for Value {
     }
 }
 
+// SAFETY: see `Value`: 16 bytes, tag byte at 0, payloads at 8 (a `Bool` at
+// `VALUE_BOOL_OFFSET`), every handle one counted pointer, `Undefined` = 0.
+unsafe impl lumen_vm::value::VmValue for Value {
+    const BOOL_TAG: u8 = 3;
+}
+lumen_vm::assert_value_layout!(Value, num: Value::Num(-1.5), bool: Value::Bool(true));
+
 // NaN-boxed storage used for long-lived property values. Execution still uses the ergonomic
 // `Value` enum while the migration is staged; packing at the heap boundary cuts each ordinary
 // property by eight bytes without coupling the experiment to every interpreter pattern match.
-#[repr(transparent)]
-pub(crate) struct PackedValue(u64);
+pub(crate) type PackedValue = lumen_vm::value::Packed<JsPack>;
 
-pub(crate) const PACK_PAYLOAD: u64 = 0x0000_ffff_ffff_ffff;
 pub(crate) const PACK_UNDEFINED: u64 = 0x7ff9_0000_0000_0000;
 pub(crate) const PACK_EMPTY: u64 = 0x7ffa_0000_0000_0000;
 pub(crate) const PACK_NULL: u64 = 0x7ffb_0000_0000_0000;
@@ -684,185 +624,50 @@ pub(crate) const PACK_BIGINT: u64 = 0x7ffd_0000_0000_0000;
 pub(crate) const PACK_STR: u64 = 0x7ffe_0000_0000_0000;
 pub(crate) const PACK_SYM: u64 = 0x7fff_0000_0000_0000;
 pub(crate) const PACK_OBJ: u64 = 0xfff9_0000_0000_0000;
-pub(crate) const PACK_CANON_NAN: u64 = 0x7ff8_0000_0000_0000;
 
-impl PackedValue {
-    #[inline(always)]
-    fn tag(&self) -> u64 {
-        self.0 & !PACK_PAYLOAD
+lumen_vm::pack_spec! {
+    /// The NaN-box tag table of [`Value`].
+    pub(crate) enum JsPack for Value {
+        hole: PACK_EMPTY,
+        immediates: {
+            Undefined = 0 => PACK_UNDEFINED,
+            Empty = 1 => PACK_EMPTY,
+            Null = 2 => PACK_NULL,
+        },
+        bool: Bool = 3 => PACK_BOOL,
+        number: Num = 4,
+        handles: {
+            BigInt(crate::bigint::JsBigInt) = 5 => PACK_BIGINT,
+            Str(crate::lstr::LStr) = 6 => PACK_STR,
+            Sym(Rc<SymbolData>) = 7 => PACK_SYM,
+            Obj(Gc) = 8 => PACK_OBJ,
+        },
+        is_handle: |bits| {
+            // PACK_BIGINT/STR/SYM are 0x7ffd..=0x7fff in the top 16 bits; PACK_OBJ is 0xfff9.
+            let top = bits >> 48;
+            top >= (PACK_BIGINT >> 48) && top <= (PACK_SYM >> 48) || top == PACK_OBJ >> 48
+        },
     }
+}
 
-    /// The payload word of a one-pointer handle (`Gc`, `LStr`, `Rc<_>`, `JsBigInt`), taking
-    /// ownership of it. Every such handle is exactly one pointer wide and its address fits the
-    /// 48-bit NaN-box payload (user-space pointers on every supported target).
-    #[inline(always)]
-    unsafe fn into_word<T>(value: T) -> u64 {
-        const { assert!(std::mem::size_of::<T>() == std::mem::size_of::<usize>()) };
-        let word = std::mem::transmute_copy::<T, usize>(&std::mem::ManuallyDrop::new(value)) as u64;
-        debug_assert_eq!(
-            word & !PACK_PAYLOAD,
-            0,
-            "pointer does not fit NaN-box payload"
-        );
-        word
-    }
-
-    /// Reinterpret the payload as a `T` that the caller takes ownership of.
-    #[inline(always)]
-    unsafe fn read_word<T>(&self) -> T {
-        const { assert!(std::mem::size_of::<T>() == std::mem::size_of::<usize>()) };
-        let word = (self.0 & PACK_PAYLOAD) as usize;
-        std::mem::transmute_copy::<usize, T>(&word)
-    }
-
-    #[inline(always)]
-    unsafe fn clone_word<T: Clone>(&self) -> T {
-        let value = std::mem::ManuallyDrop::new(unsafe { self.read_word::<T>() });
-        T::clone(&value)
-    }
-
-    #[inline(always)]
-    unsafe fn drop_word<T>(&mut self) {
-        drop(unsafe { self.read_word::<T>() });
-    }
-
-    #[inline(always)]
-    pub(crate) fn pack(value: Value) -> PackedValue {
-        let bits = match value {
-            Value::Undefined => PACK_UNDEFINED,
-            Value::Empty => PACK_EMPTY,
-            Value::Null => PACK_NULL,
-            Value::Bool(v) => PACK_BOOL | v as u64,
-            Value::Num(v) => {
-                if v.is_nan() {
-                    PACK_CANON_NAN
-                } else {
-                    v.to_bits()
-                }
-            }
-            Value::BigInt(v) => PACK_BIGINT | unsafe { Self::into_word(v) },
-            Value::Str(v) => PACK_STR | unsafe { Self::into_word(v) },
-            Value::Sym(v) => PACK_SYM | unsafe { Self::into_word(v) },
-            Value::Obj(v) => PACK_OBJ | unsafe { Self::into_word(v) },
-        };
-        PackedValue(bits)
-    }
-
-    /// The number held, if any (no handle is touched).
-    #[inline(always)]
-    pub(crate) fn as_num(&self) -> Option<f64> {
-        match self.tag() {
-            PACK_UNDEFINED | PACK_EMPTY | PACK_NULL | PACK_BOOL | PACK_BIGINT | PACK_STR
-            | PACK_SYM | PACK_OBJ => None,
-            _ => Some(f64::from_bits(self.0)),
-        }
-    }
-
+/// Object queries on a packed word.
+pub(crate) trait JsPacked {
     /// The object this holds, as [`Gc::as_ptr`] gives it (no refcount traffic).
-    #[inline(always)]
-    pub(crate) fn obj_ptr(&self) -> Option<*const ObjCell> {
-        (self.tag() == PACK_OBJ).then(|| {
-            // SAFETY: an object payload is a live `Gc` word; the handle is only borrowed.
-            let g = std::mem::ManuallyDrop::new(unsafe { self.read_word::<Gc>() });
-            Gc::as_ptr(&g)
-        })
-    }
-
+    fn obj_ptr(&self) -> Option<*const ObjCell>;
     /// Whether this holds exactly the object `g` (no refcount traffic).
+    fn is_obj(&self, g: &Gc) -> bool;
+}
+
+impl JsPacked for PackedValue {
     #[inline(always)]
-    pub(crate) fn is_obj(&self, g: &Gc) -> bool {
-        self.tag() == PACK_OBJ
-            && self.0 & PACK_PAYLOAD == unsafe { std::mem::transmute_copy::<Gc, usize>(g) } as u64
+    fn obj_ptr(&self) -> Option<*const ObjCell> {
+        // SAFETY: an object payload is a live `Gc` word; the handle is only borrowed.
+        unsafe { self.handle::<Gc>(PACK_OBJ) }.map(|g| Gc::as_ptr(&g))
     }
 
     #[inline(always)]
-    pub(crate) fn unpack(&self) -> Value {
-        // Built as two words and converted at once: a per-variant enum construction stores
-        // the tag byte and the payload separately into a temporary, and the 16-byte copy out
-        // of it then stalls on store forwarding (see `push_value`).
-        let (tag, payload) = match self.tag() {
-            PACK_UNDEFINED => (0, 0),
-            PACK_EMPTY => (1, 0),
-            PACK_NULL => (2, 0),
-            PACK_BOOL => (3 | (self.0 & 1) << 8, 0),
-            PACK_BIGINT => (5, unsafe { self.clone_bits::<crate::bigint::JsBigInt>() }),
-            PACK_STR => (6, unsafe { self.clone_bits::<crate::lstr::LStr>() }),
-            PACK_SYM => (7, unsafe { self.clone_bits::<Rc<SymbolData>>() }),
-            PACK_OBJ => (8, unsafe { self.clone_bits::<Gc>() }),
-            _ => (4, self.0),
-        };
-        // SAFETY: `Value` is `repr(u8)` with the tag byte at 0 (discriminants fixed above) and
-        // every payload at 8 (a `bool` at byte 1); the payload word is an owned handle.
-        unsafe { value_from_words(tag, payload) }
-    }
-
-    /// The payload handle after a refcount increment, as its bit pattern (owned by the caller).
-    #[inline(always)]
-    unsafe fn clone_bits<T: Clone>(&self) -> u64 {
-        let value = std::mem::ManuallyDrop::new(unsafe { self.clone_word::<T>() });
-        std::mem::transmute_copy::<T, usize>(&value) as u64
-    }
-
-    /// Consume the packed owner without a refcount round trip. Pointer payload bits become the
-    /// returned `Value`'s ownership; `ManuallyDrop` prevents this container from releasing them.
-    #[inline(always)]
-    pub(crate) fn into_value(self) -> Value {
-        let this = std::mem::ManuallyDrop::new(self);
-        let (tag, payload) = match this.tag() {
-            PACK_UNDEFINED => (0, 0),
-            PACK_EMPTY => (1, 0),
-            PACK_NULL => (2, 0),
-            PACK_BOOL => (3 | (this.0 & 1) << 8, 0),
-            PACK_BIGINT => (5, this.0 & PACK_PAYLOAD),
-            PACK_STR => (6, this.0 & PACK_PAYLOAD),
-            PACK_SYM => (7, this.0 & PACK_PAYLOAD),
-            PACK_OBJ => (8, this.0 & PACK_PAYLOAD),
-            _ => (4, this.0),
-        };
-        // SAFETY: as `unpack`; the payload's ownership moves out of `this`.
-        unsafe { value_from_words(tag, payload) }
-    }
-
-    /// Whether this word holds a counted reference (anything that needs a drop).
-    #[inline(always)]
-    fn is_ref(&self) -> bool {
-        // PACK_BIGINT/STR/SYM are 0x7ffd..=0x7fff in the top 16 bits; PACK_OBJ is 0xfff9.
-        let top = self.0 >> 48;
-        top >= (PACK_BIGINT >> 48) && top <= (PACK_SYM >> 48) || top == PACK_OBJ >> 48
-    }
-
-    #[inline(always)]
-    pub(crate) fn bits(&self) -> u64 {
-        self.0
-    }
-
-    /// Whether this is the `Empty` marker (a packed element hole).
-    #[inline(always)]
-    pub(crate) fn is_hole(&self) -> bool {
-        self.0 == PACK_EMPTY
-    }
-
-    /// Whether dropping this word releases a handle.
-    #[inline(always)]
-    pub(crate) fn needs_drop(&self) -> bool {
-        self.is_ref()
-    }
-
-    /// The word `pack` would produce for `value`, leaving `value` the owner of its handle.
-    #[inline(always)]
-    pub(crate) fn bits_of(value: &Value) -> u64 {
-        // SAFETY: `pack` moves the bitwise copy's handle into the word without a refcount
-        // change, and `ManuallyDrop` keeps that duplicate from being released.
-        std::mem::ManuallyDrop::new(Self::pack(unsafe { std::ptr::read(value) })).0
-    }
-
-    /// A `Value` view of this slot that borrows its handle rather than counting a reference.
-    #[inline(always)]
-    pub(crate) fn get(&self) -> PackedRef<'_> {
-        PackedRef(
-            std::mem::ManuallyDrop::new(PackedValue(self.0).into_value()),
-            std::marker::PhantomData,
-        )
+    fn is_obj(&self, g: &Gc) -> bool {
+        self.holds_word(PACK_OBJ, unsafe { std::mem::transmute_copy::<Gc, usize>(g) } as u64)
     }
 }
 
@@ -889,7 +694,8 @@ impl<'a> PropRef<'a> {
     pub(crate) fn elem(w: &'a PackedValue) -> PropRef<'a> {
         PropRef(
             std::mem::ManuallyDrop::new(Property {
-                packed: PackedValue(w.0),
+                // SAFETY: a bitwise copy that is never dropped, borrowed no longer than `w`.
+                packed: unsafe { PackedValue::from_bits(w.bits()) },
                 meta: PROP_PLAIN,
             }),
             std::marker::PhantomData,
@@ -904,61 +710,6 @@ impl std::ops::Deref for PropRef<'_> {
         &self.0
     }
 }
-
-/// See [`PackedValue::get`]. Cloning through the `Deref` counts a reference as usual.
-pub(crate) struct PackedRef<'a>(
-    std::mem::ManuallyDrop<Value>,
-    std::marker::PhantomData<&'a PackedValue>,
-);
-
-impl std::ops::Deref for PackedRef<'_> {
-    type Target = Value;
-    #[inline(always)]
-    fn deref(&self) -> &Value {
-        &self.0
-    }
-}
-
-impl Clone for PackedValue {
-    /// The same bits, after the payload handle's refcount increment (if it has one).
-    #[inline(always)]
-    fn clone(&self) -> Self {
-        unsafe {
-            match self.tag() {
-                PACK_BIGINT => std::mem::forget(self.clone_word::<crate::bigint::JsBigInt>()),
-                PACK_STR => std::mem::forget(self.clone_word::<crate::lstr::LStr>()),
-                PACK_SYM => std::mem::forget(self.clone_word::<Rc<SymbolData>>()),
-                PACK_OBJ => std::mem::forget(self.clone_word::<Gc>()),
-                _ => {}
-            }
-        }
-        PackedValue(self.0)
-    }
-}
-
-impl Drop for PackedValue {
-    #[inline(always)]
-    fn drop(&mut self) {
-        if !self.is_ref() {
-            return;
-        }
-        self.drop_ref();
-    }
-}
-
-impl PackedValue {
-    #[inline]
-    fn drop_ref(&mut self) {
-        match self.tag() {
-            PACK_BIGINT => unsafe { self.drop_word::<crate::bigint::JsBigInt>() },
-            PACK_STR => unsafe { self.drop_word::<crate::lstr::LStr>() },
-            PACK_SYM => unsafe { self.drop_word::<Rc<SymbolData>>() },
-            PACK_OBJ => unsafe { self.drop_word::<Gc>() },
-            _ => {}
-        }
-    }
-}
-
 #[cfg(test)]
 mod packed_value_tests {
     use super::*;
@@ -2654,7 +2405,8 @@ impl Property {
             return Err(self);
         }
         let me = std::mem::ManuallyDrop::new(self);
-        Ok(PackedValue(me.packed.0))
+        // SAFETY: the word's handle moves out of the forgotten property.
+        Ok(unsafe { PackedValue::from_bits(me.packed.bits()) })
     }
 
     /// The plain data property for packed element word `w`.
@@ -2669,7 +2421,8 @@ impl Property {
     #[inline]
     pub(crate) fn set_num_over_num(&mut self, n: f64) {
         debug_assert!(self.packed.as_num().is_some() && !n.is_nan());
-        self.packed = PackedValue(n.to_bits());
+        // SAFETY: a non-NaN number word holds no handle.
+        self.packed = unsafe { PackedValue::from_bits(n.to_bits()) };
     }
     #[inline]
     pub(crate) fn set_value(&mut self, value: Value) {
