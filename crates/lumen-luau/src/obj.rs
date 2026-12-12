@@ -18,7 +18,8 @@ pub type NativeFn = fn(&mut Runtime, &[Value], &mut Vec<Value>) -> Result<(), Lu
 
 /// A Luau function: the dispatch loop's closure (prototype and upvalues; a captured-and-assigned
 /// local is an [`ObjKind::Upval`] cell held as a `Value::Userdata`) and the function's
-/// environment table. Prototypes are not traced: their constants never hold heap objects.
+/// environment table. Prototypes are not traced: the heap objects their constants hold (class
+/// objects, resolved imports) count as roots.
 ///
 /// `repr(C)` with the closure first: the loop hands hooks a `&Closure`, and [`LuauFn::of`]
 /// recovers the function object from it.
@@ -129,6 +130,8 @@ pub enum ObjKind {
     Thread(Thread),
     Buffer(Buffer),
     Upval(Upval),
+    Class(crate::class::LuauClass),
+    Object(crate::class::LuauObject),
 }
 
 /// The heap payload.
@@ -191,6 +194,16 @@ unsafe impl GcPayload for Obj {
             }
             ObjKind::Buffer(_) => {}
             ObjKind::Upval(u) => val(&u.value, v),
+            ObjKind::Class(c) => {
+                for g in c.sup.iter().chain(&c.meta).chain(&c.inst_meta) {
+                    v.strong(g);
+                }
+                c.statics.iter().for_each(|x| val(x, v));
+            }
+            ObjKind::Object(o) => {
+                v.strong(&o.class);
+                o.members.iter().for_each(|x| val(x, v));
+            }
         }
         None
     }
@@ -215,6 +228,13 @@ unsafe impl GcPayload for Obj {
             }
             ObjKind::Buffer(_) => {}
             ObjKind::Upval(u) => u.value = Value::Nil,
+            ObjKind::Class(c) => {
+                c.sup = None;
+                c.meta = None;
+                c.inst_meta = None;
+                drop(std::mem::take(&mut c.statics));
+            }
+            ObjKind::Object(o) => drop(std::mem::take(&mut o.members)),
         }
     }
 

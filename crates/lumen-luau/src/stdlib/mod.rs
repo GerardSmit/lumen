@@ -63,6 +63,7 @@ pub fn open_all(rt: &mut Runtime) {
         crate::lang::open_coroutine(rt);
         install_module::<debug::debug::Module>(rt, Some("debug"))?;
         install_module::<os::os::Module>(rt, Some("os"))?;
+        install_module::<crate::class::classlib::Module>(rt, Some("class"))?;
         vector::open(rt)?;
         Ok(())
     })();

@@ -18,6 +18,7 @@ pub const MAX_TAG_LOOP: usize = 100;
 pub fn metatable(rt: &Runtime, v: &Value) -> Option<Gc<Obj>> {
     match v {
         Value::Table(_) | Value::Userdata(_) => own_metatable(v),
+        Value::Class(_) | Value::Object(_) => crate::class::metatable_of(v),
         _ => rt.type_meta[v.tag() as usize].clone(),
     }
 }
@@ -251,12 +252,12 @@ pub fn eq(rt: &mut Runtime, a: &Value, b: &Value) -> LResult<bool> {
     if a.tag() != b.tag() {
         return Ok(false);
     }
-    if !matches!(a, Value::Table(_) | Value::Userdata(_)) {
+    if !matches!(a, Value::Table(_) | Value::Userdata(_) | Value::Object(_)) {
         return Ok(a.raw_eq(b));
     }
     // `__eq` runs even for the same object (`luaV_equalval`).
     let raw = a.raw_eq(b);
-    let (m1, m2) = (own_metatable(a), own_metatable(b));
+    let (m1, m2) = (metatable(rt, a), metatable(rt, b));
     let Some(m1) = m1 else { return Ok(raw) };
     let tm1 = table(&m1).get_tm(Tm::Eq);
     if tm1.is_nil() {
@@ -371,6 +372,9 @@ pub fn index_error(rt: &Runtime, t: &Value, k: &Value) -> LuauError {
 pub fn index(rt: &mut Runtime, t: &Value, k: &Value) -> LResult<Value> {
     let mut cur = t.clone();
     for _ in 0..MAX_TAG_LOOP {
+        if matches!(cur, Value::Object(_) | Value::Class(_)) {
+            return crate::class::index(rt, &cur, k);
+        }
         let tm = if let Value::Table(g) = &cur {
             let (v, meta) = {
                 let tb = table(g);
@@ -408,6 +412,9 @@ pub fn index(rt: &mut Runtime, t: &Value, k: &Value) -> LResult<Value> {
 pub fn set_index(rt: &mut Runtime, t: &Value, k: &Value, v: Value) -> LResult<()> {
     let mut cur = t.clone();
     for _ in 0..MAX_TAG_LOOP {
+        if let Value::Object(_) = cur {
+            return crate::class::set_index(rt, &cur, k, v);
+        }
         let tm = if let Value::Table(g) = &cur {
             let (present, meta, readonly) = {
                 let tb = table(g);

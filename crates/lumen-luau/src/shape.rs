@@ -17,10 +17,17 @@ const MAX_LOOP_BOUND: f64 = 16.0;
 /// A local, identified across functions: its function's address and its id.
 type LocalKey = (usize, LocalId);
 
-pub fn predict(main: &FuncBody) -> Shapes {
+/// Chunk-wide facts the compiler needs before compiling: table shapes and the globals the chunk
+/// assigns (upstream's `Global::Written`, which blocks imports).
+pub struct Analysis {
+    pub shapes: Shapes,
+    pub written: HashSet<Rc<str>>,
+}
+
+pub fn analyze(main: &FuncBody) -> Analysis {
     let mut v = Visitor::default();
     v.func(main, Vec::new());
-    v.shapes
+    Analysis { shapes: v.shapes, written: v.written }
 }
 
 #[derive(Default)]
@@ -29,6 +36,7 @@ struct Visitor {
     tables: HashMap<LocalKey, usize>,
     fields: HashSet<(usize, Rc<[u8]>)>,
     loops: HashMap<LocalKey, u32>,
+    written: HashSet<Rc<str>>,
     /// Per open function: its address and where each of its upvalues lives.
     stack: Vec<(usize, Vec<Option<LocalKey>>)>,
 }
@@ -63,6 +71,9 @@ impl Visitor {
     }
 
     fn assign(&mut self, target: &Expr) {
+        if let ExprKind::Global(n) = &target.kind {
+            self.written.insert(n.clone());
+        }
         let ExprKind::Index(obj, key) = &target.kind else { return };
         let Some(t) = self.local_key(obj).and_then(|k| self.tables.get(&k).copied()) else {
             return;
@@ -113,6 +124,9 @@ impl Visitor {
                 exprs.iter().for_each(|e| self.expr(e));
             }
             Stat::Compound { target, expr, .. } => {
+                if let ExprKind::Global(n) = &target.kind {
+                    self.written.insert(n.clone());
+                }
                 self.expr(target);
                 self.expr(expr);
             }
@@ -135,6 +149,9 @@ impl Visitor {
                 }
             }
             Stat::Class(c) => {
+                if let ClassTarget::Assign(Expr { kind: ExprKind::Global(n), .. }) = &c.target {
+                    self.written.insert(n.clone());
+                }
                 if let Some(e) = &c.extends {
                     self.expr(e);
                 }
@@ -216,10 +233,11 @@ impl Visitor {
                 self.expr(f);
                 args.iter().for_each(|e| self.expr(e));
             }
-            ExprKind::Method(o, _, args) => {
+            ExprKind::Method(o, _, args) | ExprKind::PrivateMethod(o, _, args) => {
                 self.expr(o);
                 args.iter().for_each(|e| self.expr(e));
             }
+            ExprKind::Private(o, _) => self.expr(o),
             ExprKind::IfElse(arms, else_) => {
                 for (_, c, v) in arms {
                     self.expr(c);

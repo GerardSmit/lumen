@@ -112,17 +112,21 @@ pub mod env {
 
     #[op]
     pub fn getfenv(rt: &mut LuauCtx, f: Option<Value>) -> LResult<Value> {
-        Ok(match target(rt, f, "getfenv")? {
-            Target::Thread => Value::Table(rt.globals.clone()),
+        let env = match target(rt, f, "getfenv")? {
+            Target::Thread => rt.globals.clone(),
             Target::Func(f) => match env_of(&f) {
-                Some(Some(e)) => Value::Table(e),
-                _ => Value::Table(rt.globals.clone()),
+                Some(Some(e)) => e,
+                _ => rt.globals.clone(),
             },
-        })
+        };
+        // The environment may now change behind the imports resolved from it.
+        table_mut(&env).safeenv = false;
+        Ok(Value::Table(env))
     }
 
     #[op]
     pub fn setfenv(rt: &mut LuauCtx, f: Value, t: TableArg) -> LResult<Value> {
+        table_mut(&t.0).safeenv = false;
         match target(rt, Some(f), "setfenv")? {
             Target::Thread => {
                 rt.globals = t.0;

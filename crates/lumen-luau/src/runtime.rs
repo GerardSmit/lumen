@@ -35,7 +35,7 @@ pub struct Runtime {
     pub globals: Gc<Obj>,
     pub registry: Gc<Obj>,
     /// Metatables of the types without their own (`string` has one), by `Value` tag.
-    pub type_meta: [Option<Gc<Obj>>; 11],
+    pub type_meta: [Option<Gc<Obj>>; 13],
     pub call_hook: Option<CallHook>,
     pub where_hook: Option<WhereHook>,
     /// Where `print` writes.

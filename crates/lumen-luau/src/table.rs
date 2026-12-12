@@ -150,6 +150,8 @@ pub struct Table {
     pub meta: Option<Gc<Obj>>,
     /// `table.freeze`.
     pub readonly: bool,
+    /// As a function environment, imports resolved at load stay valid (`safeenv`).
+    pub safeenv: bool,
     /// Bit per event up to [`Tm::Eq`]: known absent from this table (as a metatable).
     tm_absent: Cell<u8>,
     /// `__mode` of the metatable, refreshed before each collection.
@@ -781,6 +783,7 @@ impl Table {
             lastfree: Cell::new(if self.nodes.is_empty() { 0 } else { self.lastfree.get() }),
             meta: self.meta.clone(),
             readonly: false,
+            safeenv: false,
             tm_absent: Cell::new(0),
             mode: 0,
         };

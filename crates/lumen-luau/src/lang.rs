@@ -94,6 +94,10 @@ impl CompileTarget for Runtime {
         Value::str(s)
     }
 
+    fn class_const(shape: &crate::compile::ClassShape<'_>) -> Value {
+        crate::class::from_shape(shape)
+    }
+
     fn proto_data(info: &FuncInfo<'_>) -> ProtoInfo {
         ProtoInfo {
             src: chunk_id(info.chunk).into(),
@@ -280,6 +284,7 @@ impl Runtime {
             }
         }
         table_mut(&self.globals).readonly = true;
+        table_mut(&self.globals).safeenv = true;
         let mut mt = Table::new();
         mt.set_str("__index", Value::Table(self.globals.clone()));
         mt.readonly = true;
@@ -288,6 +293,7 @@ impl Runtime {
         let Value::Table(g) = crate::obj::new_table(g) else { unreachable!() };
         self.globals = g.clone();
         table_mut(&g).set_str("_G", Value::Table(g.clone()));
+        table_mut(&g).safeenv = true;
     }
 }
 
@@ -330,9 +336,61 @@ impl Runtime {
     /// Compile `src` as a function in the current global environment.
     pub fn load(&mut self, src: &[u8], chunk: &str) -> LResult<Value> {
         let body = crate::parser::parse(src, chunk).map_err(|e| compile_error(chunk, e.line, &e.msg))?;
-        let p = compile_with::<Runtime>(&body, chunk, &self.compile_opts)
+        let mut p = compile_with::<Runtime>(&body, chunk, &self.compile_opts)
             .map_err(|e| compile_error(chunk, e.line, &e.msg))?;
-        Ok(new_function(p, Vec::new(), Some(self.globals.clone())))
+        let env = self.globals.clone();
+        if table(&env).safeenv {
+            self.resolve_imports(&mut p, &env);
+        }
+        Ok(new_function(p, Vec::new(), Some(env)))
+    }
+
+    /// Resolve the chunk's imports into their cache constants, as `luau_load` does for a safe
+    /// environment (`resolveImportSafe`: errors and `nil` links give `nil`).
+    fn resolve_imports(&mut self, p: &mut Rc<Proto<Runtime>>, env: &Gc<Obj>) {
+        // Children first, then each distinct import of the prototype, as `luau_load` meets them.
+        fn imports(p: &Proto<Runtime>) -> Vec<(usize, usize)> {
+            let mut out: Vec<(usize, usize)> = Vec::new();
+            for (_, i) in p.insns() {
+                if i.opcode() == extops::GET_IMPORT && !out.iter().any(|&(k, _)| k == i.aux as usize) {
+                    out.push((i.aux as usize, i.c()));
+                }
+            }
+            out
+        }
+        fn collect(p: &Proto<Runtime>, out: &mut Vec<Vec<Value>>) {
+            for q in p.protos.iter() {
+                collect(q, out);
+            }
+            for (k, n) in imports(p) {
+                out.push(p.consts[k + 1..=k + n].to_vec());
+            }
+        }
+        fn write(p: &mut Rc<Proto<Runtime>>, vals: &mut impl Iterator<Item = Value>) {
+            let Some(p) = Rc::get_mut(p) else { return };
+            for q in p.protos.iter_mut() {
+                write(q, vals);
+            }
+            for (k, _) in imports(p) {
+                p.consts[k] = vals.next().unwrap_or_default();
+            }
+        }
+        let mut found = Vec::new();
+        collect(p, &mut found);
+        let vals: Vec<Value> = found
+            .into_iter()
+            .map(|names| {
+                let mut v = Value::Table(env.clone());
+                for n in &names {
+                    v = match ops::index(self, &v, n) {
+                        Ok(Value::Nil) | Err(_) => return Value::Nil,
+                        Ok(x) => x,
+                    };
+                }
+                v
+            })
+            .collect();
+        write(p, &mut vals.into_iter());
     }
 
     /// Run `f(args...)` as the main thread (upstream runs scripts with `lua_resume`, so they are
@@ -734,7 +792,9 @@ impl Lang for Runtime {
                     match (a, b) {
                         // `__eq` runs even for the same object (`luaV_equalval`).
                         (Value::Table(x), Value::Table(y)) if table(x).meta.is_none() => Gc::ptr_eq(x, y),
-                        (Value::Table(_), Value::Table(_)) | (Value::Userdata(_), Value::Userdata(_)) => return None,
+                        (Value::Table(_), Value::Table(_))
+                        | (Value::Userdata(_), Value::Userdata(_))
+                        | (Value::Object(_), Value::Object(_)) => return None,
                         _ => a.raw_eq(b),
                     }
                 };
@@ -1126,6 +1186,7 @@ impl Lang for Runtime {
         self.th = th;
         let mt = match &f {
             Value::Table(_) | Value::Userdata(_) => own_metatable(&f),
+            Value::Object(_) => crate::class::metatable_of(&f),
             _ => None,
         };
         if let Some(mt) = &mt {
@@ -1231,7 +1292,23 @@ impl Lang for Runtime {
                 };
                 th.set_slot(r(i.a()), Value::Str(s));
             }
-            extops::NEW_CLASS | extops::CLASS_FIELD | extops::CLASS_METHOD | extops::SEAL_CLASS => {
+            extops::GET_IMPORT => {
+                let k = i.aux as usize;
+                let env = env_of(cx.closure).cloned().unwrap_or_else(|| self.globals.clone());
+                let cached = &cx.proto.consts[k];
+                if !cached.is_nil() && table(&env).safeenv {
+                    th.set_slot(r(i.a()), cached.clone());
+                } else {
+                    self.th = th;
+                    let mut v = Value::Table(env);
+                    for n in &cx.proto.consts[k + 1..=k + i.c()] {
+                        let x = ops::index(self, &v, n);
+                        v = self.lr(x)?;
+                    }
+                    th.set_slot(r(i.a()), v);
+                }
+            }
+            extops::NEW_CLASS | extops::CLASS_METHOD | extops::GET_PRIVATE | extops::SET_PRIVATE => {
                 self.th = th;
                 return crate::class::ext(self, th, &cx).map_err(|e| self.raise(e));
             }

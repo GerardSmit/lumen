@@ -7,7 +7,7 @@ basic pass
 bitwise pass
 buffers pass
 calls pass
-classes fail out of scope for now: user-defined classes runtime (LUA_TCLASS/LUA_TOBJECT) not implemented; compiler parses classes, class.rs raises "classes are not supported yet"
+classes pass
 clear pass
 closure pass
 constructs pass
@@ -22,13 +22,13 @@ errors pass
 events pass
 exceptions pass
 explicit_type_instantiations pass
-gc fail line 265: upstream resolves GETIMPORT chains at load time in a safeenv (gcimport.value __index runs inside loadstring); Lumen compiles globals as GETGLOBAL+GETFIELD with no load-time import resolution
+gc pass
 ifelseexpr pass
 iflocal pass
 interrupt pass
 iter pass
 iter_fenv pass
-jit_inliner fail uses user-defined classes (line 143), whose runtime is not implemented
+jit_inliner pass
 lazyload pass
 literals pass
 locals pass
