@@ -270,11 +270,15 @@ impl FromIterator<(Value, Value)> for CollectionData {
 }
 
 fn key_hash(key: &Value) -> u64 {
+    if let Value::Str(v) = key {
+        // The string caches its (seeded) hash; spread its 32 bits over the probe and tag bits.
+        return u64::from(v.cached_hash()).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
     // Seeded (see `fasthash`), so scripts cannot precompute colliding keys. Keys of different
     // types may share a hash input; `same_key` tells them apart.
     let mut hash = FxHasher::default();
     match key {
-        Value::Str(v) => hash.write(v.as_str().as_bytes()),
+        Value::Str(_) => unreachable!(),
         Value::Num(n) => {
             let bits = if n.is_nan() {
                 f64::NAN.to_bits()
