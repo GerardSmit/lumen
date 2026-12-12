@@ -89,6 +89,7 @@ pub mod native;
 pub mod pointer;
 pub mod pem;
 pub mod pickle;
+pub mod printf;
 pub mod pypath;
 pub mod pytime;
 pub mod regex;
