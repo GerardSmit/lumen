@@ -509,8 +509,14 @@ pub(super) fn dispatch<L: Lang>(
                 }
                 macro_rules! arith {
                     ($aop:expr, $y:expr) => {{
-                        let (x, y) = (regs.add(b_of(w)), $y);
-                        tri!(step::arith(lang, th, &mut regs, a_of(w), $aop, x, y, at!()));
+                        let (x, y) = (regs.add(b_of(w)) as *const L::Value, $y);
+                        // The fast path leaves the arm directly: merging it with the slow path's
+                        // exit costs the whole loop (worse register allocation).
+                        if let Some(v) = step::arith_fast::<L>($aop, &*x, &*y) {
+                            set!(a_of(w), v);
+                            continue;
+                        }
+                        tri!(step::arith_miss(lang, th, &mut regs, a_of(w), $aop, x, y, at!()));
                     }};
                 }
                 macro_rules! cmp_val {
@@ -523,7 +529,10 @@ pub(super) fn dispatch<L: Lang>(
                         let aux = *ip;
                         ip = ip.add(1);
                         let y = (aux & 0xff) as usize;
-                        let t = tri!(step::compare_truth(lang, th, &mut regs, $cop, a_of(w), y, at!()));
+                        let t = match step::cmp_fast::<L>($cop, &r!(a_of(w)), &r!(y)) {
+                            Some(t) => t,
+                            None => tri!(step::compare_truth_miss(lang, th, &mut regs, $cop, a_of(w), y, at!())),
+                        };
                         if t != (aux & CMP_NEGATE != 0) {
                             jump!(w);
                         }

@@ -132,6 +132,22 @@ unsafe fn settle<L: Lang>(th: &mut Thread<L>, regs: &mut *mut L::Value, a: usize
     Ok(())
 }
 
+/// `x op y` on numbers (then integers) without calling back.
+#[inline(always)]
+pub(super) fn arith_fast<L: Lang>(op: ArithOp, x: &L::Value, y: &L::Value) -> Option<L::Value> {
+    if let (Some(p), Some(q)) = (L::num(x), L::num(y)) {
+        if let Some(z) = L::arith_num(op, p, q) {
+            return Some(L::from_num(z));
+        }
+    }
+    if L::HAS_INT {
+        if let (Some(p), Some(q)) = (L::int(x), L::int(y)) {
+            return L::arith_int(op, p, q);
+        }
+    }
+    None
+}
+
 /// `R(a) = x op y` (an arithmetic op; `y` a register or a constant).
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
@@ -145,22 +161,29 @@ pub(super) unsafe fn arith<L: Lang>(
     y: *const L::Value,
     at: impl FnOnce() -> usize,
 ) -> Done<L::Value> {
-    let (x, y) = (&*x, &*y);
-    if let (Some(p), Some(q)) = (L::num(x), L::num(y)) {
-        if let Some(z) = L::arith_num(op, p, q) {
-            put::<L>((*regs).add(a), L::from_num(z));
-            return Ok(());
+    match arith_fast::<L>(op, &*x, &*y) {
+        Some(v) => {
+            put::<L>((*regs).add(a), v);
+            Ok(())
         }
+        None => arith_miss(lang, th, regs, a, op, x, y, at),
     }
-    if L::HAS_INT {
-        if let (Some(p), Some(q)) = (L::int(x), L::int(y)) {
-            if let Some(v) = L::arith_int(op, p, q) {
-                put::<L>((*regs).add(a), v);
-                return Ok(());
-            }
-        }
-    }
-    let v = arith_slow(lang, th, at(), op, x.clone(), y.clone());
+}
+
+/// [`arith`] after [`arith_fast`] declined: the language's slow path.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(super) unsafe fn arith_miss<L: Lang>(
+    lang: &mut L,
+    th: &mut Thread<L>,
+    regs: &mut *mut L::Value,
+    a: usize,
+    op: ArithOp,
+    x: *const L::Value,
+    y: *const L::Value,
+    at: impl FnOnce() -> usize,
+) -> Done<L::Value> {
+    let v = arith_slow(lang, th, at(), op, (*x).clone(), (*y).clone());
     settle(th, regs, a, v)
 }
 
@@ -238,11 +261,25 @@ pub(super) unsafe fn compare_truth<L: Lang>(
     y: usize,
     at: impl FnOnce() -> usize,
 ) -> Result<bool, L::Value> {
-    let (x, y) = (&*(*regs).add(x), &*(*regs).add(y));
-    if let Some(t) = cmp_fast::<L>(op, x, y) {
-        return Ok(t);
+    match cmp_fast::<L>(op, &*(*regs).add(x), &*(*regs).add(y)) {
+        Some(t) => Ok(t),
+        None => compare_truth_miss(lang, th, regs, op, x, y, at),
     }
-    let t = cmp_truth_slow(lang, th, at(), op, x.clone(), y.clone());
+}
+
+/// [`compare_truth`] after [`cmp_fast`] declined: the language's slow path.
+#[inline(always)]
+pub(super) unsafe fn compare_truth_miss<L: Lang>(
+    lang: &mut L,
+    th: &mut Thread<L>,
+    regs: &mut *mut L::Value,
+    op: CmpOp,
+    x: usize,
+    y: usize,
+    at: impl FnOnce() -> usize,
+) -> Result<bool, L::Value> {
+    let (x, y) = ((*(*regs).add(x)).clone(), (*(*regs).add(y)).clone());
+    let t = cmp_truth_slow(lang, th, at(), op, x, y);
     *regs = regs_of(th);
     t
 }

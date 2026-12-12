@@ -297,7 +297,7 @@ impl Lang for Toy {
     }
     #[inline(always)]
     fn trivial(v: &Value) -> bool {
-        matches!(v, Value::Nil | Value::Bool(_) | Value::Num(_) | Value::Int(_))
+        matches!(v, Value::Nil | Value::Bool(_) | Value::Num(_)) || (TOY_INT && matches!(v, Value::Int(_)))
     }
     #[inline(always)]
     fn is_nil(v: &Value) -> bool {
@@ -367,7 +367,7 @@ impl Lang for Toy {
 
     #[inline(always)]
     fn truthy(v: &Value) -> Option<bool> {
-        Some(!matches!(v, Value::Nil | Value::Bool(false) | Value::Int(0)))
+        Some(!(matches!(v, Value::Nil | Value::Bool(false)) || (TOY_INT && matches!(v, Value::Int(0)))))
     }
 
     #[inline]
