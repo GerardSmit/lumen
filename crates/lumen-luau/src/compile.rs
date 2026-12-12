@@ -56,6 +56,8 @@ pub struct FuncInfo<'a> {
     pub name: &'a str,
     /// The line it is defined on (0 for the main chunk).
     pub line: u32,
+    /// The name is inferred from where the function is stored, not written in its declaration.
+    pub hinted: bool,
     pub main: bool,
     /// Attributes (`@native`, `@checked`, ...).
     pub attrs: &'a [Rc<str>],
@@ -97,11 +99,13 @@ pub struct Options {
     /// Compile `return f(...)` as a tail call. Off by default: upstream Luau never does (stack
     /// traces and `error` levels keep every frame).
     pub tail_calls: bool,
+    /// Count how often statements (1) and expressions too (2) run, for `getcoverage` (`lua_CompileOptions::coverageLevel`).
+    pub coverage_level: u8,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { tail_calls: false }
+        Options { tail_calls: false, coverage_level: 0 }
     }
 }
 
@@ -350,6 +354,7 @@ impl<'a, L: CompileTarget> Func<'a, L> {
             name: self.name,
             line: f.line,
             main: self.main,
+            hinted: f.name.is_empty() && !self.name.is_empty() && !self.main,
             attrs: &f.attrs,
             native: f.attrs.iter().any(|a| &**a == "native"),
             upvals: f.upvals.iter().map(|(n, _)| n.clone()).collect(),
@@ -639,6 +644,9 @@ impl<'a, L: CompileTarget> Func<'a, L> {
     /// is done (when it is a local, the expression may still read it).
     fn expr_to(&mut self, e: &Expr, t: u8, temp: bool) -> R<()> {
         self.at(e.line);
+        if self.opts.coverage_level >= 2 && e.line != 0 {
+            self.b.ext(extops::COVERAGE, 0, 0, 0);
+        }
         if let Some(c) = self.const_of(e) {
             self.load_const(t, &c);
             return Ok(());
@@ -1426,6 +1434,12 @@ impl<'a, L: CompileTarget> Func<'a, L> {
 
     fn stat(&mut self, s: &Stat) -> R<()> {
         let start = self.free;
+        if self.opts.coverage_level >= 1 {
+            if let Some(line) = stat_line(s) {
+                self.at(line);
+                self.b.ext(extops::COVERAGE, 0, 0, 0);
+            }
+        }
         match s {
             Stat::Expr(e) => {
                 self.at(e.line);
@@ -2031,4 +2045,25 @@ fn expr_locals(e: &Expr, out: &mut Vec<LocalId>) {
         }
         _ => {}
     }
+}
+
+/// The line a statement starts on, for the coverage counter in front of it (blocks and type
+/// aliases have none).
+fn stat_line(s: &Stat) -> Option<u32> {
+    match s {
+        Stat::Expr(e) => Some(e.line),
+        Stat::Local { line, .. }
+        | Stat::Assign { line, .. }
+        | Stat::Compound { line, .. }
+        | Stat::NumFor { line, .. }
+        | Stat::GenFor { line, .. }
+        | Stat::Function { line, .. }
+        | Stat::Return { line, .. } => Some(*line),
+        Stat::Break(line) | Stat::Continue(line) => Some(*line),
+        Stat::LocalFunction { func, .. } => Some(func.line),
+        Stat::While { cond, .. } => Some(cond.line),
+        Stat::If { conds, .. } => conds.first().map(|a| a.cond.line),
+        Stat::Do(_) | Stat::Repeat { .. } | Stat::Class(_) => None,
+    }
+    .filter(|&l| l != 0)
 }

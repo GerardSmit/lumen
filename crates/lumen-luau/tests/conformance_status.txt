@@ -1,5 +1,5 @@
 # Expected status of the vendored conformance scripts (`tests/conformance.rs`):
-# `name pass|fail reason`.
+# `name pass|fail|skip reason` (skip: upstream runs the script only with native code generation).
 apicalls pass
 assert pass
 attrib pass
@@ -12,12 +12,12 @@ clear pass
 closure pass
 constructs pass
 coroutine pass
-coroutinehost fail out of scope: C host API (hostresume drives lua_resume from C++ with host-side yields)
-coverage fail out of scope: coverage instrumentation (getcoverage, compiler coverageLevel + lua_getcoverage)
-cyield fail out of scope: C++ test natives that yield with continuations (singleYield, multipleYields, ...), C API
+coroutinehost pass
+coverage pass
+cyield pass
 datetime pass
 debug pass
-debugger fail out of scope: debugger C API (breakpoint, single-step, lua_singlestep/lua_breakpoint callbacks)
+debugger fail needs dispatch-loop debugging support Lumen lacks: line breakpoints (LOP_BREAK: patch an instruction and re-execute the original), a per-instruction single-step hook, lua_getlocal / lua_getargument over live frames (register to local-name debug info), and lua_break suspending a running thread with the interrupted coroutine resumed by the host; each is a change to the lumen-vm loop that must cost nothing when disabled
 errors pass
 events pass
 exceptions pass
@@ -34,10 +34,10 @@ literals pass
 locals pass
 math pass
 move pass
-native fail out of scope: asserts is_native() (needs native code generation)
-native_atomic_calls fail out of scope: native codegen test hooks (C++ natives for atomic calls)
-native_types fail out of scope: asserts is_native() for typed functions (needs native code generation)
-native_userdata fail out of scope: C++ userdata types (vec2, mat3, ...) registered with codegen userdata type info
+native skip upstream runs it only when native code generation is supported and enabled (`if (!codegen || !luau_codegen_supported()) return;`); every is_native() check needs it
+native_atomic_calls skip upstream runs it only with native code generation (members have no metatable fallback, so they only work natively)
+native_types skip upstream runs it only when native code generation is supported and enabled; every is_native() check needs it
+native_userdata pass
 ndebug_upvalues pass
 pcall pass
 pm pass
@@ -50,9 +50,9 @@ strings pass
 tables pass
 tmerror pass
 tpack pass
-types fail out of scope: compiler type-info (bytecode type annotations, LBC_TYPE_*) checked through the C API
-udata_direct fail out of scope: C++ userdata (vec2) with direct property access callbacks
-userdata fail out of scope: C++ userdata types (int64, vec2) from the test host
+types fail the RTTI global is built from the type checker's builtin definitions (Luau::Frontend + registerBuiltinGlobals, populateRTTI); Lumen has no type checker or builtin type definitions to compare the globals against
+udata_direct pass
+userdata pass
 utf8 pass
 vararg pass
 vector pass

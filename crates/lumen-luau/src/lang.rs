@@ -40,6 +40,8 @@ pub struct ProtoInfo {
     pub builtin: bool,
     /// The main function of a chunk (unnamed in traces).
     pub main: bool,
+    /// The name was inferred from where the function is stored (upstream records no name).
+    pub hinted: bool,
 }
 
 /// An inline-cache cell: the hash position (plus one) a string key was last found at.
@@ -104,6 +106,7 @@ impl CompileTarget for Runtime {
             line: info.line,
             builtin: false,
             main: info.main,
+            hinted: info.hinted,
         }
     }
 }
@@ -126,10 +129,11 @@ fn builtin_data() -> ProtoInfo {
         line: 0,
         builtin: true,
         main: false,
+        hinted: false,
     }
 }
 
-fn finish(b: Builder<Runtime>) -> Rc<Proto<Runtime>> {
+pub(crate) fn finish(b: Builder<Runtime>) -> Rc<Proto<Runtime>> {
     Rc::new(b.finish(builtin_data()).expect("built-in bytecode verifies"))
 }
 
@@ -192,7 +196,7 @@ fn native_entry<N: lumen_bind::Native<crate::bind::Luau>>(name: &'static str) ->
 
 /// `coroutine.resume(co, ...)` / `coroutine.close(co)`: `start(co, ...)`, then each finalizer
 /// the coroutine left (protected; an error ends the chain), then the stored result.
-fn finishing_proto(name: &str, vararg: bool, start: Value) -> Rc<Proto<Runtime>> {
+pub fn finishing_proto(name: &str, vararg: bool, start: Value) -> Rc<Proto<Runtime>> {
     use crate::stdlib::coroutine as co;
     let mut b = Builder::<Runtime>::new(name, 1, vararg);
     let k_start = b.konst(start);
@@ -1291,6 +1295,9 @@ impl Lang for Runtime {
                     }
                 };
                 th.set_slot(r(i.a()), Value::Str(s));
+            }
+            extops::COVERAGE => {
+                *self.coverage.entry((cx.proto as *const Proto<Runtime> as usize, cx.pc as u32)).or_insert(0) += 1;
             }
             extops::GET_IMPORT => {
                 let k = i.aux as usize;

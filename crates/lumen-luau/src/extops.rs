@@ -16,6 +16,7 @@
 //! | [`GET_PRIVATE`] `A B C` | 2 | `R(A) =` the private member of `R(B)` declared by the class `R(C)`; aux: the index among that class's own private fields (or private methods with bit 8), bit 9 ([`PRIVATE_NAMECALL`]) also sets `R(A + 1) = R(B)` |
 //! | [`SET_PRIVATE`] `A B C` | 2 | store `R(A)` in the private field of `R(B)` declared by the class `R(C)`; aux as for [`GET_PRIVATE`] |
 //! | [`GET_IMPORT`] `A C` | 2 | `R(A) =` the global `K(aux + 1)`, indexed by `K(aux + 2)` and `K(aux + 3)` for `C` = 2, 3 (`luaV_getimport`); `K(aux)` caches the value resolved when the chunk was loaded into a safe environment, used while the closure's environment stays safe |
+//! | [`COVERAGE`] | 1 | count one execution of this instruction for `Runtime::coverage` (compiled in only with `Options::coverage_level`) |
 //!
 //! A class declaration compiles to `NEW_CLASS`, a copy of the class into a hidden local (the
 //! `C` operand of private accesses in methods), then one `CLASS_METHOD` per method, each closure
@@ -38,6 +39,7 @@ pub const CLASS_METHOD: u8 = EXT_BASE + 4;
 pub const GET_PRIVATE: u8 = EXT_BASE + 5;
 pub const SET_PRIVATE: u8 = EXT_BASE + 6;
 pub const GET_IMPORT: u8 = EXT_BASE + 7;
+pub const COVERAGE: u8 = EXT_BASE + 8;
 
 /// [`GET_PRIVATE`] aux bits: a private method (not a field), and the namecall form.
 pub const PRIVATE_STATIC: u32 = 1 << 8;
@@ -58,7 +60,7 @@ pub const CLASS_OPEN: u8 = 1;
 pub const fn ext_len(op: u8) -> usize {
     match op {
         NEW_TABLE | SET_LIST | NEW_CLASS | CLASS_METHOD | GET_PRIVATE | SET_PRIVATE | GET_IMPORT => 2,
-        TO_STRING => 1,
+        TO_STRING | COVERAGE => 1,
         _ => 0,
     }
 }
@@ -74,6 +76,7 @@ pub const fn name(op: u8) -> Option<&'static str> {
         GET_PRIVATE => "GetPrivate",
         SET_PRIVATE => "SetPrivate",
         GET_IMPORT => "GetImport",
+        COVERAGE => "Coverage",
         _ => return None,
     })
 }

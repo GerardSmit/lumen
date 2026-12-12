@@ -19,6 +19,7 @@ pub mod runtime;
 pub mod stdlib;
 pub mod table;
 pub mod value;
+pub mod yieldable;
 
 pub use error::{LResult, LuauError};
 pub use runtime::{LuauCtx, Runtime};

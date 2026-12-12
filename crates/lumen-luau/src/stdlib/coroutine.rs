@@ -116,7 +116,7 @@ pub mod coroutine {
 /// results on it.
 const MAX_C_STACK: usize = 8000;
 
-fn start_finishing(co: &Gc<Obj>, status: &'static str, args: Vec<Value>, result: Vec<Value>) {
+pub fn start_finishing(co: &Gc<Obj>, status: &'static str, args: Vec<Value>, result: Vec<Value>) {
     if let ObjKind::Thread(t) = &mut co.borrow_mut().kind {
         let left = if t.status == CoStatus::Dead { std::mem::take(&mut t.finalizers) } else { Vec::new() };
         t.finishing = Some(Finishing { status, args, left, result });

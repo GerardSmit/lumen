@@ -3,7 +3,9 @@
 //! functions of upstream's runner. A script passes when it returns `"OK"`.
 //!
 //! `tests/conformance_status.txt` records the expected status of every script
-//! (`name pass|fail reason`). The test fails when a script listed as passing fails (or a script
+//! (`name pass|fail|skip reason`). A script marked `skip` is one upstream's own runner skips in
+//! this configuration (it needs native code generation); it is not run.
+//! The test fails when a script listed as passing fails (or a script
 //! is missing from the list) and reports scripts that newly pass. `LUAU_CONFORMANCE_UPDATE=1`
 //! rewrites the list from this run (keeping the reasons of scripts that still fail).
 
@@ -55,7 +57,7 @@ fn run(script: &Path) -> Result<(), String> {
     })
 }
 
-fn parse_status(text: &str) -> BTreeMap<String, (bool, String)> {
+fn parse_status(text: &str) -> BTreeMap<String, (String, String)> {
     let mut m = BTreeMap::new();
     for line in text.lines() {
         let line = line.trim();
@@ -64,7 +66,7 @@ fn parse_status(text: &str) -> BTreeMap<String, (bool, String)> {
         }
         let mut it = line.splitn(3, ' ');
         let (Some(name), Some(st)) = (it.next(), it.next()) else { continue };
-        m.insert(name.to_string(), (st == "pass", it.next().unwrap_or("").to_string()));
+        m.insert(name.to_string(), (st.to_string(), it.next().unwrap_or("").to_string()));
     }
     m
 }
@@ -80,6 +82,12 @@ fn conformance() {
     let status_path = dir().join("conformance_status.txt");
     let expected = parse_status(&std::fs::read_to_string(&status_path).unwrap_or_default());
 
+    let is_skipped = |p: &PathBuf| {
+        let name = p.file_stem().unwrap().to_string_lossy();
+        expected.get(&*name).is_some_and(|(st, _)| st == "skip")
+    };
+    let skipped: Vec<PathBuf> = scripts.iter().filter(|p| is_skipped(p)).cloned().collect();
+    scripts.retain(|p| !is_skipped(p));
     let queue = Arc::new(Mutex::new(scripts.clone()));
     let results = Arc::new(Mutex::new(BTreeMap::new()));
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
@@ -103,19 +111,19 @@ fn conformance() {
     let mut newly = Vec::new();
     let mut pass = 0;
     for (name, r) in &results {
-        let was = expected.get(name);
+        let was = expected.get(name).map(|(st, _)| st.as_str());
         match (r, was) {
-            (Ok(()), Some((true, _))) => pass += 1,
+            (Ok(()), Some("pass")) => pass += 1,
             (Ok(()), _) => {
                 pass += 1;
                 newly.push(name.clone());
             }
-            (Err(e), Some((true, _))) => regressions.push(format!("{name}: {e}")),
+            (Err(e), Some("pass")) => regressions.push(format!("{name}: {e}")),
             (Err(e), None) => regressions.push(format!("{name} (not in the status list): {e}")),
-            (Err(_), Some((false, _))) => {}
+            (Err(_), Some(_)) => {}
         }
     }
-    println!("conformance: {pass}/{} scripts pass", results.len());
+    println!("conformance: {pass}/{} scripts pass, {} skipped", results.len(), skipped.len());
     for n in &newly {
         println!("newly passing: {n}");
     }
@@ -128,14 +136,19 @@ fn conformance() {
     if std::env::var_os("LUAU_CONFORMANCE_UPDATE").is_some() {
         let mut out = String::from(
             "# Expected status of the vendored conformance scripts (`tests/conformance.rs`):\n\
-             # `name pass|fail reason`.\n",
+             # `name pass|fail|skip reason`.\n",
         );
+        for p in &skipped {
+            let name = p.file_stem().unwrap().to_string_lossy().into_owned();
+            let why = expected.get(&name).map_or("", |(_, w)| w.as_str());
+            out += &format!("{name} skip {why}\n");
+        }
         for (name, r) in &results {
             match r {
                 Ok(()) => out += &format!("{name} pass\n"),
                 Err(e) => {
                     let reason = match expected.get(name) {
-                        Some((false, why)) if !why.is_empty() && !why.starts_with("error:") => why.clone(),
+                        Some((st, why)) if st == "fail" && !why.is_empty() && !why.starts_with("error:") => why.clone(),
                         _ => format!("error: {e}"),
                     };
                     out += &format!("{name} fail {reason}\n");

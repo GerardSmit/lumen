@@ -1,12 +1,16 @@
 //! The host functions upstream's conformance runner (`tests/Conformance.test.cpp`,
 //! `runConformance`) gives each script, for `lumen-luau --conformance`.
 
+mod cfuncs;
+mod udata;
+
 use lumen_luau::bind::Multi;
 use lumen_luau::error::{LResult, LuauError};
 use lumen_luau::obj::{new_native, new_table};
 use lumen_luau::table::Table;
 use lumen_luau::value::Vec3;
 use lumen_luau::{LuauCtx, Runtime, Value};
+use std::rc::Rc;
 
 fn native<N: lumen_bind::Native<lumen_luau::bind::Luau>>(name: &'static str) -> Value {
     new_native(name, <lumen_luau::bind::Luau as lumen_bind::Host>::entry::<N>(), Vec::new())
@@ -165,6 +169,23 @@ pub fn setup(rt: &mut Runtime, name: &str) {
     }
     match name {
         "vector.luau" => setup_vector_helpers(rt),
+        "userdata.luau" => udata::install(rt, &[("int64", "int64")]),
+        "native_userdata.luau" | "udata_direct.luau" => {
+            setup_vector_helpers(rt);
+            udata::install(rt, &[("vec2", "vec2"), ("vertex", "vertex")]);
+        }
+        "cyield.luau" => {
+            for (n, f) in cfuncs::cyield_globals() {
+                rt.set_global(n, f);
+            }
+        }
+        "coroutinehost.luau" => {
+            lumen_luau::bind::install_module::<cfuncs::coroutine_host::Module>(rt, None).expect("coroutine host");
+        }
+        "coverage.luau" => {
+            rt.compile_opts.coverage_level = 2;
+            rt.set_global("getcoverage", native::<getcoverage::Op>("getcoverage"));
+        }
         "iter.luau" => rt.set_global("cYieldingIterator", native::<c_yielding_iterator::Op>("cYieldingIterator")),
         _ => {}
     }
@@ -178,5 +199,57 @@ pub fn ndebug_upvalues_yield(rt: &mut Runtime) -> LResult<()> {
     match lumen_luau::lang::upvalue(&f, 0) {
         Some(Value::Num(n)) if n == 5.0 => Ok(()),
         v => Err(LuauError::thrown(Value::str(format!("upvalue 1 is {v:?}, expected 5")))),
+    }
+}
+
+/// `getcoverage(f)`: one table per function of `f` (itself first, then its nested functions in
+/// order) with `name`, `linedefined`, `depth` and the hit count of every line that has a
+/// counter (`lua_getcoverage`).
+#[lumen_bind::op(name = "getcoverage")]
+fn getcoverage(rt: &mut LuauCtx, f: Value) -> LResult<Value> {
+    let proto = match &f {
+        Value::Function(g) => match &g.borrow().kind {
+            lumen_luau::obj::ObjKind::Closure(c) => Some(c.cl.proto.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(proto) = proto else {
+        return Err(LuauError::rt(format!(
+            "invalid argument #1 to 'getcoverage' (function expected, got {})",
+            f.type_name()
+        )));
+    };
+    let mut out = Vec::new();
+    coverage_of(rt, &proto, 0, &mut out);
+    Ok(new_table(Table::from_array(out)))
+}
+
+type Proto = lumen_vm::bytecode::Proto<Runtime>;
+
+fn coverage_of(rt: &Runtime, p: &Rc<Proto>, depth: usize, out: &mut Vec<Value>) {
+    let key = Rc::as_ptr(p) as usize;
+    let mut t = Table::new();
+    if !p.name.is_empty() && !p.data.hinted {
+        t.set_str("name", Value::str(&*p.name));
+    }
+    t.set_str("linedefined", Value::Num(p.data.line as f64));
+    t.set_str("depth", Value::Num(depth as f64));
+    let mut hits: std::collections::BTreeMap<u32, u32> = Default::default();
+    let mut pc = 0;
+    while let Some(insn) = p.insn(pc) {
+        if insn.opcode() == lumen_luau::extops::COVERAGE {
+            let n = rt.coverage.get(&(key, pc as u32)).copied().unwrap_or(0);
+            let e = hits.entry(p.line_at(pc)).or_insert(0);
+            *e = (*e).max(n);
+        }
+        pc += insn.len as usize;
+    }
+    for (line, n) in hits {
+        t.set_int(line as i64, Value::Num(n as f64));
+    }
+    out.push(new_table(t));
+    for c in p.protos.iter() {
+        coverage_of(rt, c, depth + 1, out);
     }
 }
