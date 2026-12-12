@@ -235,28 +235,27 @@ pub fn eq(rt: &mut Runtime, a: &Value, b: &Value) -> LResult<bool> {
     if a.tag() != b.tag() {
         return Ok(false);
     }
-    if a.raw_eq(b) {
-        return Ok(true);
-    }
     if !matches!(a, Value::Table(_) | Value::Userdata(_)) {
-        return Ok(false);
+        return Ok(a.raw_eq(b));
     }
+    // `__eq` runs even for the same object (`luaV_equalval`).
+    let raw = a.raw_eq(b);
     let (m1, m2) = (own_metatable(a), own_metatable(b));
-    let Some(m1) = m1 else { return Ok(false) };
+    let Some(m1) = m1 else { return Ok(raw) };
     let tm1 = table(&m1).get_tm(Tm::Eq);
     if tm1.is_nil() {
-        return Ok(false);
+        return Ok(raw);
     }
     let tm = match m2 {
         Some(m2) if Gc::ptr_eq(&m1, &m2) => tm1,
         Some(m2) => {
             let tm2 = table(&m2).get_tm(Tm::Eq);
             if tm2.is_nil() || !tm1.raw_eq(&tm2) {
-                return Ok(false);
+                return Ok(raw);
             }
             tm1
         }
-        None => return Ok(false),
+        None => return Ok(raw),
     };
     Ok(first_result(rt, &tm, &[a.clone(), b.clone()])?.truthy())
 }

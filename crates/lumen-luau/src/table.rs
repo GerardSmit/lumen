@@ -9,7 +9,7 @@
 use crate::obj::Obj;
 use crate::value::{slot_obj, str_key_hash, Slot, Value};
 use lumen_vm::heap::{Gc, GcBox, Visitor};
-use lumen_vm::string::StrCore;
+use lumen_vm::string::{ByteStr, StrCore};
 use lumen_vm::table::{OrderedMap, PackedVec};
 use std::cell::Cell;
 
@@ -216,6 +216,50 @@ impl Table {
         pos.and_then(|p| self.hash.get(p)).map_or(Value::Nil, |e| e.val.clone())
     }
 
+    /// The hash position of the string key `name`, trying `hint` (a position it was found at
+    /// before, plus one; updated) first: the dispatch loop's field and global inline caches.
+    #[inline]
+    fn str_pos(&self, name: &ByteStr, hint: &Cell<u32>) -> Option<usize> {
+        let same = |k: &Value| matches!(k, Value::Str(ks) if ByteStr::ptr_eq(ks, name) || ks.as_bytes() == name.as_bytes());
+        let h = hint.get() as usize;
+        if h != 0 {
+            if let Some(e) = self.hash.get(h - 1) {
+                if same(&e.key) {
+                    return Some(h - 1);
+                }
+            }
+        }
+        if self.hash.is_empty() {
+            return None;
+        }
+        let p = self.hash.find(str_key_hash(name.cached_hash()), same)?;
+        hint.set(p as u32 + 1);
+        Some(p)
+    }
+
+    /// `t[name]` for a string key, through the inline cache `hint` (see `str_pos`).
+    #[inline]
+    pub fn get_str_hint(&self, name: &ByteStr, hint: &Cell<u32>) -> Value {
+        match self.str_pos(name, hint) {
+            Some(p) => self.hash.get(p).map_or(Value::Nil, |e| e.val.clone()),
+            None => Value::Nil,
+        }
+    }
+
+    /// `rawset(t, name, v)` for a string key, through the inline cache `hint`.
+    #[inline]
+    pub fn set_str_hint(&mut self, name: &ByteStr, v: Value, hint: &Cell<u32>) -> Result<(), KeyError> {
+        if !v.is_nil() {
+            if let Some(p) = self.str_pos(name, hint) {
+                if let Some(slot) = self.hash.val_mut(p) {
+                    *slot = v;
+                    return Ok(());
+                }
+            }
+        }
+        self.set(Value::Str(name.clone()), v)
+    }
+
     /// The metamethod `tm` of this table used as a metatable (`nil` when absent), with the
     /// absence of the cached events remembered until the table is next written.
     pub fn get_tm(&self, tm: Tm) -> Value {
@@ -305,11 +349,16 @@ impl Table {
     }
 
     /// `table.clear`: drop every entry, keep the metatable.
+    /// Remove every entry, keeping the array part's size (as `luaH_clear`).
     pub fn clear(&mut self) {
+        let n = self.arr.len();
         let arr = std::mem::take(&mut self.arr);
         let hash = self.hash.take_all();
         self.tm_absent.set(0);
         drop((arr, hash));
+        for _ in 0..n {
+            self.arr.push(Slot::pack(Value::Nil));
+        }
     }
 
     /// A shallow copy (`table.clone`): entries and metatable, not `readonly`.
@@ -452,10 +501,9 @@ impl Table {
                 None => {}
             }
             if let Some(val) = e.val.as_obj() {
+                // Luau has no ephemerons: a weak-keyed table's values are strong (`traversetable`).
                 if weak_v {
                     v.weak(val)
-                } else if let (true, Some(k)) = (weak_k, ko) {
-                    v.guarded(val, k)
                 } else {
                     v.strong(val)
                 }
@@ -501,6 +549,7 @@ impl Table {
     pub(crate) fn clear_refs(&mut self) {
         let meta = self.meta.take();
         self.clear();
+        self.arr = Default::default();
         drop(meta);
     }
 }

@@ -10,6 +10,8 @@ pub enum ErrKind {
     Runtime,
     /// A value thrown by `error(v, level)`, already positioned as `error` asked.
     Thrown,
+    /// An error passing out of a Luau call made by a native: positioned and traced already.
+    Passing,
 }
 
 #[derive(Clone, Debug)]

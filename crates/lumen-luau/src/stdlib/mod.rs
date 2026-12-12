@@ -1,17 +1,6 @@
-//! The standard library, every native declared through `lumen_bind`.
-//!
-//! Not here (they need the dispatch loop): `pcall`, `xpcall`, `coroutine.*`, `getfenv` /
-//! `setfenv`, `debug.*`, `os.*`, `require`, `loadstring`. What the loop has to provide for them:
-//! - `pcall(f, ...)`: a protected boundary that catches the `LuauError` of `Runtime::call_into`,
-//!   unwinds the frames above it and returns `false, err.value`; yielding across it needs a
-//!   continuation frame (Luau's `luaB_pcallcont`).
-//! - `xpcall(f, h, ...)`: as `pcall`, but runs `h(err)` at the error point, before unwinding (so
-//!   `debug.traceback` sees the failing frames); an error inside `h` is `"error in error
-//!   handling"`.
-//! - `coroutine.*`: a frame stack per `ObjKind::Thread` (`lumen_vm` exec coroutines) with
-//!   resume / yield, status, `wrap` (errors propagate with position), `isyieldable`, `running`
-//!   and `close`.
-//! - `error(msg, level)` positions: `Runtime::where_hook`.
+//! The standard library, every native declared through `lumen_bind`. `pcall` and `xpcall` are
+//! built-in bytecode (`lang`), so coroutines yield across them; `coroutine`, `debug` and the
+//! environment functions (`env`) work on the dispatch loop's threads and frames.
 
 #[allow(clippy::module_inception)]
 pub mod base;
@@ -19,6 +8,10 @@ pub mod base;
 pub mod bit32;
 #[allow(clippy::module_inception)]
 pub mod buffer;
+pub mod coroutine;
+pub mod debug;
+pub mod env;
+pub mod os;
 #[allow(clippy::module_inception)]
 pub mod math;
 pub mod pack;
@@ -45,9 +38,13 @@ pub fn open_base(rt: &mut Runtime) -> LResult<()> {
     rt.set_global("_VERSION", Value::str("Luau"));
     let next = rt.get_global("next");
     let inext = new_native("inext", Luau::entry::<base::inext::Op>(), Vec::new());
+    rt.next_fn = next.as_obj().cloned();
+    rt.inext_fn = inext.as_obj().cloned();
     let mut reg = table_mut(&rt.registry);
     reg.set_str("next", next);
     reg.set_str("inext", inext);
+    drop(reg);
+    crate::lang::open_protected(rt);
     Ok(())
 }
 
@@ -61,6 +58,11 @@ pub fn open_all(rt: &mut Runtime) {
         install_module::<table::table_lib::Module>(rt, Some("table"))?;
         install_module::<utf8::utf8::Module>(rt, Some("utf8"))?;
         install_module::<buffer::buffer::Module>(rt, Some("buffer"))?;
+        install_module::<env::env::Module>(rt, None)?;
+        install_module::<coroutine::coroutine::Module>(rt, Some("coroutine"))?;
+        crate::lang::open_coroutine(rt);
+        install_module::<debug::debug::Module>(rt, Some("debug"))?;
+        install_module::<os::os::Module>(rt, Some("os"))?;
         vector::open(rt)?;
         Ok(())
     })();

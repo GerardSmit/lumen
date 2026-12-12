@@ -246,7 +246,7 @@ pub mod base {
     }
 
     #[op]
-    pub fn gcinfo() -> f64 {
-        (crate::obj::live_objects().max(0) as f64 * 64.0 / 1024.0).floor()
+    pub fn gcinfo(rt: &mut LuauCtx) -> f64 {
+        (rt.heap_bytes() / 1024) as f64
     }
 }

@@ -9,30 +9,44 @@ use crate::value::Value;
 use lumen_common::buffer::ByteStore;
 use lumen_vm::collect::{collect, CollectHost, Stats};
 use lumen_vm::heap::{Gc, GcBox, GcPayload, GcScratch, Heap, Ref, RefMut, Visitor};
+use lumen_vm::bytecode::{Closure as VmClosure, Thread as VmThread};
 use std::any::Any;
 use std::rc::Rc;
-
 
 /// A native function: the arguments, and the vector its results go to (cleared by the caller).
 pub type NativeFn = fn(&mut Runtime, &[Value], &mut Vec<Value>) -> Result<(), LuauError>;
 
-/// What the bytecode side keeps per function prototype; opaque here. Prototypes are shared
-/// by many closures and are not traced: their constants must not hold heap objects (Luau's
-/// constants are nil, booleans, numbers, strings and vectors).
-pub trait FuncProto: Any {
-    /// The function's debug name, if it has one.
-    fn debug_name(&self) -> Option<&str> {
-        None
-    }
-    fn as_any(&self) -> &dyn Any;
+/// A Luau function: the dispatch loop's closure (prototype and upvalues; a captured-and-assigned
+/// local is an [`ObjKind::Upval`] cell held as a `Value::Userdata`) and the function's
+/// environment table. Prototypes are not traced: their constants never hold heap objects.
+///
+/// `repr(C)` with the closure first: the loop hands hooks a `&Closure`, and [`LuauFn::of`]
+/// recovers the function object from it.
+#[repr(C)]
+pub struct LuauFn {
+    pub cl: VmClosure<Runtime>,
+    pub env: Option<Gc<Obj>>,
 }
 
-/// A Luau function: its prototype, upvalue cells ([`ObjKind::Upval`] objects, shared between
-/// closures) and environment table.
-pub struct Closure {
-    pub proto: Rc<dyn FuncProto>,
-    pub upvals: Vec<Gc<Obj>>,
-    pub env: Option<Gc<Obj>>,
+impl LuauFn {
+    /// The function object around a closure the loop runs.
+    ///
+    /// # Safety
+    /// `cl` is the `cl` field of a live `LuauFn` (every closure the loop sees is one:
+    /// `Lang::callee` hands out no other).
+    #[inline(always)]
+    pub unsafe fn of(cl: &VmClosure<Runtime>) -> &LuauFn {
+        &*(cl as *const VmClosure<Runtime> as *const LuauFn)
+    }
+
+    /// Replace the environment (`setfenv`).
+    ///
+    /// # Safety
+    /// As [`LuauFn::of`]; no reference to the old environment field is live.
+    pub unsafe fn set_env(cl: &VmClosure<Runtime>, env: Gc<Obj>) {
+        let f = cl as *const VmClosure<Runtime> as *mut LuauFn;
+        (*f).env = Some(env);
+    }
 }
 
 /// A native function object, with values it keeps between calls (`gmatch`'s state).
@@ -53,11 +67,47 @@ pub struct Userdata {
     pub data: Box<dyn Any>,
 }
 
-/// A coroutine. The frames belong to the dispatch loop (`data`, untraced); values it parks
-/// for the collector to see go in `values`.
+/// Where a coroutine is (`coroutine.status` tells "running" from "normal" by the resume chain).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoStatus {
+    /// Created, never resumed.
+    Fresh,
+    Suspended,
+    /// Being resumed: its frames are out of the object, with the resumer.
+    Active,
+    Dead,
+}
+
+/// A coroutine: its body, and its frames (the dispatch loop's thread) while it is suspended.
+/// The parked stack is not traced: the values on it hold references the collector counts as
+/// roots.
 pub struct Thread {
-    pub values: Vec<Value>,
-    pub data: Option<Box<dyn Any>>,
+    pub func: Value,
+    pub status: CoStatus,
+    pub th: Option<Box<VmThread<Runtime>>>,
+    /// The error that killed it (`coroutine.close` returns it).
+    pub err: Option<Value>,
+    /// `coroutine.finally` callbacks, in registration order (they run last first).
+    pub finalizers: Vec<Value>,
+    /// The finalizers being run by the `coroutine.resume` / `coroutine.close` that ended it.
+    pub finishing: Option<Finishing>,
+    /// The continuation of the native that suspended it ([`crate::Runtime::yield_with`]).
+    pub cont: Option<crate::runtime::Cont>,
+    /// The frames (function, line; innermost first) it had when an error killed it, for
+    /// `debug.traceback` and `debug.info` (upstream keeps a dead coroutine's stack).
+    pub dead_frames: Vec<(Value, u32)>,
+}
+
+/// A `coroutine.resume` / `coroutine.close` running the finalizers of the coroutine it ended.
+pub struct Finishing {
+    /// "finished", "error" or "cancelled".
+    pub status: &'static str,
+    /// The values passed to each finalizer after the status.
+    pub args: Vec<Value>,
+    /// The callbacks left, run from the end.
+    pub left: Vec<Value>,
+    /// What the resume / close returns.
+    pub result: Vec<Value>,
 }
 
 /// A fixed-size byte buffer over the shared byte store (so it can be handed to other
@@ -73,7 +123,7 @@ pub struct Upval {
 
 pub enum ObjKind {
     Table(Table),
-    Closure(Closure),
+    Closure(LuauFn),
     Native(NativeFunc),
     Userdata(Userdata),
     Thread(Thread),
@@ -111,7 +161,7 @@ unsafe impl GcPayload for Obj {
         match &self.kind {
             ObjKind::Table(t) => return t.trace(from, limit, v),
             ObjKind::Closure(c) => {
-                c.upvals.iter().for_each(|u| v.strong(u));
+                c.cl.upvals.iter().for_each(|u| val(u, v));
                 if let Some(e) = &c.env {
                     v.strong(e);
                 }
@@ -122,7 +172,23 @@ unsafe impl GcPayload for Obj {
                     v.strong(m);
                 }
             }
-            ObjKind::Thread(t) => t.values.iter().for_each(|x| val(x, v)),
+            ObjKind::Thread(t) => {
+                val(&t.func, v);
+                if let Some(e) = &t.err {
+                    val(e, v);
+                }
+                for f in &t.finalizers {
+                    val(f, v);
+                }
+                for (f, _) in &t.dead_frames {
+                    val(f, v);
+                }
+                if let Some(fin) = &t.finishing {
+                    for x in fin.args.iter().chain(&fin.left).chain(&fin.result) {
+                        val(x, v);
+                    }
+                }
+            }
             ObjKind::Buffer(_) => {}
             ObjKind::Upval(u) => val(&u.value, v),
         }
@@ -133,14 +199,19 @@ unsafe impl GcPayload for Obj {
         match &mut self.kind {
             ObjKind::Table(t) => t.clear_refs(),
             ObjKind::Closure(c) => {
-                drop(std::mem::take(&mut c.upvals));
+                drop(std::mem::take(&mut c.cl.upvals));
                 c.env = None;
             }
             ObjKind::Native(n) => drop(std::mem::take(&mut n.upvals)),
             ObjKind::Userdata(u) => u.meta = None,
             ObjKind::Thread(t) => {
-                drop(std::mem::take(&mut t.values));
-                t.data = None;
+                t.func = Value::Nil;
+                t.err = None;
+                t.finalizers.clear();
+                t.finishing = None;
+                t.cont = None;
+                t.dead_frames.clear();
+                t.th = None;
             }
             ObjKind::Buffer(_) => {}
             ObjKind::Upval(u) => u.value = Value::Nil,
@@ -293,7 +364,8 @@ fn mode_of(meta: &Gc<Obj>) -> u8 {
 }
 
 /// Run the shared cycle collector over the current thread's heap. Weak tables (`__mode`) drop
-/// entries whose key or value was collected; weak-keyed entries are ephemerons.
+/// entries whose key or value was collected; as in Luau, the values of a weak-keyed table are
+/// strong (no ephemerons).
 pub fn collect_garbage() -> Stats {
     LuauHeap::with(|s| {
         s.heap.for_each_live_gc(|g| {

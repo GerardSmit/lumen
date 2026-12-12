@@ -1,0 +1,60 @@
+# Expected status of the vendored conformance scripts (`tests/conformance.rs`):
+# `name pass|fail reason`.
+apicalls pass
+assert pass
+attrib pass
+basic fail error: basic.luau:249: assertion failed!
+bitwise pass
+buffers fail error: buffers.luau:128: attempt to call a nil value
+calls pass
+classes fail error: classes.luau:19: classes are not supported yet
+clear pass
+closure pass
+constructs pass
+coroutine pass
+coroutinehost fail error: coroutinehost.luau:22: attempt to call a nil value
+coverage fail error: coverage.luau:49: attempt to call a nil value
+cyield fail error: cyield.luau:27: invalid argument #1 to 'wrap' (function expected, got nil)
+datetime pass
+debug pass
+debugger fail error: debugger.luau:11: attempt to call a nil value
+errors pass
+events pass
+exceptions pass
+explicit_type_instantiations pass
+gc fail error: gc.luau:265: assertion failed!
+ifelseexpr pass
+iflocal pass
+interrupt pass
+iter pass
+iter_fenv pass
+jit_inliner fail error: jit_inliner.luau:143: classes are not supported yet
+lazyload pass
+literals pass
+locals pass
+math pass
+move pass
+native fail error: native.luau:594: assertion failed!
+native_atomic_calls fail error: native_atomic_calls.luau:17: attempt to call a nil value
+native_types fail error: native_types.luau:6: assertion failed!
+native_userdata fail error: native_userdata.luau:23: attempt to call a nil value
+ndebug_upvalues fail error: thread yielded unexpectedly
+pcall pass
+pm pass
+promotion pass
+safeenv pass
+sort pass
+strconv pass
+stringinterp pass
+strings pass
+tables fail error: tables.luau:842: assertion failed!
+tmerror pass
+tpack pass
+types fail error: types.luau:50: _G missing from type information
+udata_direct fail error: udata_direct.luau:9: attempt to call a nil value
+userdata fail error: userdata.luau:7: attempt to call a nil value
+utf8 pass
+vararg pass
+vector pass
+vector_library pass
+whilelocal pass

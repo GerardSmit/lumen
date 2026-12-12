@@ -264,6 +264,19 @@ pub trait Lang: Sized + 'static {
     /// Concatenate the `n` values at slots `first..first + n` of the thread.
     fn concat(&mut self, th: &mut Thread<Self>, first: usize, n: usize) -> Result<Self::Value, Self::Value>;
 
+    /// A collection point, after `Concat` and `NewClosure` have stored their result (so a
+    /// collector the language runs here sees the overwritten register, as Lua's
+    /// `luaC_checkGC` does). Must not touch the thread.
+    #[inline(always)]
+    fn gc_step(&mut self) {}
+
+    /// A numeric `for` operand that is not a number, as the number the language converts it to
+    /// (Lua and Luau read numeric strings); `None` raises [`VmError::ForLoop`].
+    fn for_coerce(&mut self, v: &Self::Value) -> Option<f64> {
+        let _ = v;
+        None
+    }
+
     // ---- tables -------------------------------------------------------------------------
 
     #[inline]
@@ -355,12 +368,56 @@ pub trait Lang: Sized + 'static {
         ic: &Cell<Self::Ic>,
     ) -> Result<(), Self::Value>;
 
+    /// `GetGlobal` run by closure `cl`, for languages whose globals depend on the function
+    /// (Luau `getfenv` / `setfenv`). Defaults to [`Lang::get_global_fast`].
+    #[inline(always)]
+    fn get_global_fast_in(&mut self, cl: &Closure<Self>, name: &Self::Value, ic: &Cell<Self::Ic>) -> Option<Self::Value> {
+        let _ = cl;
+        self.get_global_fast(name, ic)
+    }
+    /// [`Lang::get_global_slow`] run by closure `cl`.
+    fn get_global_slow_in(
+        &mut self,
+        th: &mut Thread<Self>,
+        cl: &Closure<Self>,
+        name: &Self::Value,
+        ic: &Cell<Self::Ic>,
+    ) -> Result<Self::Value, Self::Value> {
+        let _ = cl;
+        self.get_global_slow(th, name, ic)
+    }
+    /// `SetGlobal` run by closure `cl`. Defaults to [`Lang::set_global_fast`].
+    #[inline(always)]
+    fn set_global_fast_in(&mut self, cl: &Closure<Self>, name: &Self::Value, val: &Self::Value, ic: &Cell<Self::Ic>) -> bool {
+        let _ = cl;
+        self.set_global_fast(name, val, ic)
+    }
+    /// [`Lang::set_global_slow`] run by closure `cl`.
+    fn set_global_slow_in(
+        &mut self,
+        th: &mut Thread<Self>,
+        cl: &Closure<Self>,
+        name: &Self::Value,
+        val: Self::Value,
+        ic: &Cell<Self::Ic>,
+    ) -> Result<(), Self::Value> {
+        let _ = cl;
+        self.set_global_slow(th, name, val, ic)
+    }
+
     // ---- cells and closures -------------------------------------------------------------
 
     fn new_cell(&mut self, v: Self::Value) -> Self::Value;
     fn cell_get(cell: &Self::Value) -> Self::Value;
     fn cell_set(cell: &Self::Value, v: Self::Value);
     fn new_closure(&mut self, c: Closure<Self>) -> Self::Value;
+    /// `NewClosure` run by closure `parent` (a language whose functions inherit state from their
+    /// creator, such as Luau's environment). Defaults to [`Lang::new_closure`].
+    #[inline(always)]
+    fn new_closure_in(&mut self, parent: &Closure<Self>, c: Closure<Self>) -> Self::Value {
+        let _ = parent;
+        self.new_closure(c)
+    }
 
     // ---- calls --------------------------------------------------------------------------
 

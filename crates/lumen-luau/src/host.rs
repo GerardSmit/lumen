@@ -1,0 +1,172 @@
+//! The host functions upstream's conformance runner (`tests/Conformance.test.cpp`,
+//! `runConformance`) gives each script, for `lumen-luau --conformance`.
+
+use lumen_luau::bind::Multi;
+use lumen_luau::error::{LResult, LuauError};
+use lumen_luau::obj::{new_native, new_table};
+use lumen_luau::table::Table;
+use lumen_luau::value::Vec3;
+use lumen_luau::{LuauCtx, Runtime, Value};
+
+fn native<N: lumen_bind::Native<lumen_luau::bind::Luau>>(name: &'static str) -> Value {
+    new_native(name, <lumen_luau::bind::Luau as lumen_bind::Host>::entry::<N>(), Vec::new())
+}
+
+/// `luaL_checkvector` in a function pushed without a name.
+fn check_vec(v: Option<&Value>, n: usize) -> LResult<Vec3> {
+    match v {
+        Some(Value::Vector(v)) => Ok(*v),
+        None => Err(LuauError::rt(format!("missing argument #{n} (vector expected)"))),
+        Some(o) => Err(LuauError::rt(format!("invalid argument #{n} (vector expected, got {})", o.type_name()))),
+    }
+}
+
+fn dot(a: Vec3, b: Vec3) -> f64 {
+    (a.x * b.x + a.y * b.y + a.z * b.z) as f64
+}
+
+/// `lua_vector_dot`.
+#[lumen_bind::op(name = "Dot")]
+fn vector_dot(#[varargs] args: &[Value]) -> LResult<f64> {
+    Ok(dot(check_vec(args.first(), 1)?, check_vec(args.get(1), 2)?))
+}
+
+/// `lua_vector_index`: `Magnitude`, `Unit`, `Dot`, and the components.
+#[lumen_bind::op(name = "__index")]
+fn vector_index(#[varargs] args: &[Value]) -> LResult<Value> {
+    let v = check_vec(args.first(), 1)?;
+    let name = match args.get(1) {
+        Some(Value::Str(s)) => String::from_utf8_lossy(s.as_bytes()).into_owned(),
+        _ => return Err(LuauError::rt("invalid argument #2 (string expected)")),
+    };
+    let mag = (v.x * v.x + v.y * v.y + v.z * v.z).sqrt();
+    Ok(match name.as_str() {
+        "Magnitude" => Value::Num(mag as f64),
+        "Unit" => Value::Vector(v.map(|c| c * (1.0 / mag))),
+        "Dot" => native::<vector_dot::Op>("Dot"),
+        "x" | "X" => Value::Num(v.x as f64),
+        "y" | "Y" => Value::Num(v.y as f64),
+        "z" | "Z" => Value::Num(v.z as f64),
+        n => return Err(LuauError::rt(format!("{n} is not a valid member of vector"))),
+    })
+}
+
+/// `lua_vector_namecall`: `Dot` and `Cross`.
+#[lumen_bind::op(name = "__namecall")]
+fn vector_namecall(rt: &mut LuauCtx, #[varargs] args: &[Value]) -> LResult<Value> {
+    let atom = rt.namecall_atom().map(|s| s.as_bytes().to_vec());
+    match atom.as_deref() {
+        Some(b"Dot") => Ok(Value::Num(dot(check_vec(args.first(), 1)?, check_vec(args.get(1), 2)?))),
+        Some(b"Cross") => {
+            let (a, b) = (check_vec(args.first(), 1)?, check_vec(args.get(1), 2)?);
+            Ok(Value::Vector(Vec3::new(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)))
+        }
+        _ => Err(LuauError::rt(format!(
+            "{} is not a valid method of vector",
+            args.first().map_or("nil".into(), |v| lumen_luau::ops::default_tostring(v))
+        ))),
+    }
+}
+
+/// `setupVectorHelpers`: a read-only vector metatable with `__index` and `__namecall`.
+fn setup_vector_helpers(rt: &mut Runtime) {
+    let mut mt = Table::new();
+    mt.set_str("__index", native::<vector_index::Op>("__index"));
+    mt.set_str("__namecall", native::<vector_namecall::Op>("__namecall"));
+    mt.readonly = true;
+    if let Value::Table(g) = new_table(mt) {
+        rt.type_meta[Value::Vector(Vec3::default()).tag() as usize] = Some(g);
+    }
+}
+
+/// `cYieldingIterator(max, index)`: ends at `max`, else yields `index + 1` and, resumed,
+/// returns `index + 1, index + 1` (a C continuation).
+#[lumen_bind::op(name = "cYieldingIterator")]
+fn c_yielding_iterator(rt: &mut LuauCtx, max: f64, index: f64) -> Multi {
+    if index >= max {
+        return Multi(Vec::new());
+    }
+    let next = Value::Num(index + 1.0);
+    let r = next.clone();
+    rt.yield_with(Box::new(move |_, _| Ok(vec![r.clone(), r])));
+    Multi(vec![next])
+}
+
+#[lumen_bind::module(name = "_G")]
+pub mod conformance {
+    use super::*;
+
+    /// `print` is silenced unless the runner is verbose.
+    #[op]
+    pub fn print(#[varargs] args: &[Value]) {
+        let _ = args;
+    }
+
+    /// The interpreter never runs natively compiled code.
+    #[op]
+    pub fn is_native() -> bool {
+        false
+    }
+
+    /// Without code generation the check is waived.
+    #[op]
+    pub fn is_native_if_supported() -> bool {
+        true
+    }
+
+    /// Light userdata from a number or an object's identity (`tables.luau`).
+    #[op]
+    pub fn makelud(v: Value) -> Value {
+        match v {
+            Value::Num(n) => Value::LightUserdata(0, n as u32 as usize),
+            v => Value::LightUserdata(0, v.identity()),
+        }
+    }
+
+    /// The largest allocation that succeeds (`reallocSizeLimit`; 0: the default 8 MiB).
+    #[op]
+    pub fn setallocationlimit(rt: &mut LuauCtx, n: f64) {
+        rt.alloc_limit = if n as usize == 0 { DEFAULT_ALLOC_LIMIT } else { n as usize };
+    }
+
+    #[op]
+    pub fn setblockallocations(on: bool) {
+        let _ = on;
+    }
+
+    /// A native that raises (`pcall.luau`).
+    #[op]
+    pub fn cxxthrow() -> LResult<()> {
+        Err(LuauError::rt("oops"))
+    }
+
+    /// Resume coroutine `co` with `err` raised at its suspension point (`lua_resumeerror`).
+    #[op]
+    pub fn resumeerror(rt: &mut LuauCtx, co: Value, err: Value) -> LResult<Multi> {
+        let Value::Thread(g) = co else {
+            return Err(LuauError::rt("invalid argument #1 to 'resumeerror' (thread expected)"));
+        };
+        let _ = lumen_luau::lang::resume_error(rt, &g, err);
+        Ok(Multi(Vec::new()))
+    }
+}
+
+/// `limitedRealloc`'s default limit.
+const DEFAULT_ALLOC_LIMIT: usize = 8 << 20;
+
+/// Set up `rt` as `runConformance` does for script `name`.
+pub fn setup(rt: &mut Runtime, name: &str) {
+    if matches!(name, "pcall.luau" | "tables.luau") {
+        rt.alloc_limit = DEFAULT_ALLOC_LIMIT;
+    }
+    lumen_luau::bind::install_module::<conformance::Module>(rt, None).expect("host functions");
+    if cfg!(debug_assertions) {
+        rt.set_global("limitedstack", Value::Bool(true));
+    }
+    match name {
+        "vector.luau" => setup_vector_helpers(rt),
+        "iter.luau" => rt.set_global("cYieldingIterator", native::<c_yielding_iterator::Op>("cYieldingIterator")),
+        _ => {}
+    }
+    rt.set_global("maxcstack", Value::Num(8000.0));
+}

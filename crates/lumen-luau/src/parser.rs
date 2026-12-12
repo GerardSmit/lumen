@@ -280,6 +280,8 @@ impl Parser {
             if let Some(s) = self.statement()? {
                 stats.push(s);
             }
+            // One optional `;` ends a statement; an empty statement is an error (as upstream).
+            self.check(&Tok::Semi);
         }
         Ok(Block { stats })
     }
@@ -302,10 +304,6 @@ impl Parser {
     fn statement(&mut self) -> P<Option<Stat>> {
         let line = self.line();
         let s = match self.peek().clone() {
-            Tok::Semi => {
-                self.advance();
-                return Ok(None);
-            }
             Tok::If => self.if_stat()?,
             Tok::While => {
                 self.advance();
@@ -956,12 +954,12 @@ impl Parser {
             Tok::LBrace => return self.table(),
             Tok::Function => {
                 self.advance();
-                ExprKind::Function(self.func_body("anonymous".into(), false, line, Vec::new())?)
+                ExprKind::Function(self.func_body("".into(), false, line, Vec::new())?)
             }
             Tok::Attr(_) | Tok::AttrOpen => {
                 let attrs = self.attributes()?;
                 self.expect(Tok::Function, "after attribute")?;
-                ExprKind::Function(self.func_body("anonymous".into(), false, line, attrs)?)
+                ExprKind::Function(self.func_body("".into(), false, line, attrs)?)
             }
             Tok::If => return self.if_expr(),
             _ => return self.suffixed_expr(),
@@ -1123,7 +1121,12 @@ impl Parser {
                 let kl = self.line();
                 let n = self.name()?;
                 self.advance();
-                let v = self.expr()?;
+                let mut v = self.expr()?;
+                if let ExprKind::Function(f) = &mut v.kind {
+                    if let Some(f) = Rc::get_mut(f) {
+                        f.name = n.clone();
+                    }
+                }
                 fields.push(TableField::Pair(Expr { kind: ExprKind::Str(n.as_bytes().into()), line: kl }, v));
             } else {
                 fields.push(TableField::Item(self.expr()?));

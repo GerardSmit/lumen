@@ -1,0 +1,1355 @@
+//! The Luau runtime as the language of the shared dispatch loop (`lumen_vm::bytecode`): fast
+//! hooks over tables, strings and numbers with inline caches; slow hooks through `ops`; Luau
+//! functions, upvalue cells and coroutines on the runtime heap; natives through
+//! `Runtime::call_into`'s protocol; `pcall` / `xpcall` as built-in bytecode (so a coroutine can
+//! yield across them, as in Luau); error positions and tracebacks as upstream reports them.
+//!
+//! Error positions: a runtime error (`luaG_runerror`, `luaL_error`) raised by an operation of a
+//! Luau frame or by a native it calls gets that frame's `chunk:line: ` when the loop sees it
+//! raised (`Lang::throw_at`); `error(v, level)` positions itself through [`where_hook`]; an error
+//! coming back out of a Luau call a native made (`ErrKind::Passing`) is left as it is. The
+//! built-in bytecode functions count as C functions: no position, `[C]` in traces.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use lumen_vm::bytecode::{
+    self as bc, ArithOp, Builder, CallOther, Callee, Closure, CmpOp, ExtCtx, ExtFlow, Exit, ForPart,
+    IterStep, Lang, NativeCall, NativeRet, Op, Proto, Site, VmError,
+};
+use lumen_vm::exec::{IcSlot, Suspend};
+use lumen_vm::heap::Gc;
+use lumen_vm::string::ByteStr;
+
+use crate::compile::{compile_with, CompileTarget, FuncInfo};
+use crate::error::{ErrKind, LResult, LuauError};
+use crate::extops;
+use crate::obj::{alloc, own_metatable, table, table_mut, CoStatus, LuauFn, Obj, ObjKind, Upval};
+use crate::ops;
+use crate::runtime::{Runtime, VmThread, MAX_CALLS, MAX_NATIVE_DEPTH};
+use crate::table::{Table, Tm};
+use crate::value::Value;
+
+/// What a prototype carries for positions and traces.
+pub struct ProtoInfo {
+    /// `luaO_chunkid` of the chunk name (`script` in `script:line:`).
+    pub src: Rc<str>,
+    /// The line the function is defined on.
+    pub line: u32,
+    /// A built-in written in bytecode: a C function as far as positions and traces go.
+    pub builtin: bool,
+    /// The main function of a chunk (unnamed in traces).
+    pub main: bool,
+}
+
+/// An inline-cache cell: the hash position (plus one) a string key was last found at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct Ic(u32);
+
+impl IcSlot for Ic {
+    const EMPTY: Ic = Ic(0);
+}
+
+#[inline(always)]
+fn hint(ic: &Cell<Ic>) -> &Cell<u32> {
+    // SAFETY: `Ic` is a transparent `u32`.
+    unsafe { &*(ic as *const Cell<Ic> as *const Cell<u32>) }
+}
+
+/// The payload of `g`, without a borrow guard.
+///
+/// # Safety
+/// No mutable borrow of the object is live while the reference is used.
+#[inline(always)]
+unsafe fn payload(g: &Gc<Obj>) -> &Obj {
+    &*(**g).as_ptr()
+}
+
+/// `luaO_chunkid`: how a chunk name shows in positions.
+pub fn chunk_id(name: &str) -> String {
+    const BUF: usize = 256;
+    let b = name.as_bytes();
+    let lossy = |s: &[u8]| String::from_utf8_lossy(s).into_owned();
+    match b.first() {
+        Some(b'=') if b.len() <= BUF => lossy(&b[1..]),
+        Some(b'=') => lossy(&b[1..BUF]),
+        Some(b'@') if b.len() <= BUF => lossy(&b[1..]),
+        Some(b'@') => format!("...{}", lossy(&b[b.len() - (BUF - 4)..])),
+        _ => {
+            let len = b.iter().position(|&c| c == b'\n' || c == b'\r').unwrap_or(b.len());
+            let max = BUF - "[string \"...\"]".len() - 1;
+            let len = len.min(max);
+            if len < b.len() {
+                format!("[string \"{}...\"]", lossy(&b[..len]))
+            } else {
+                format!("[string \"{name}\"]")
+            }
+        }
+    }
+}
+
+impl CompileTarget for Runtime {
+    fn str_const(s: &[u8]) -> Value {
+        Value::str(s)
+    }
+
+    fn proto_data(info: &FuncInfo<'_>) -> ProtoInfo {
+        ProtoInfo {
+            src: chunk_id(info.chunk).into(),
+            line: info.line,
+            builtin: false,
+            main: info.main,
+        }
+    }
+}
+
+// ---- built-ins in bytecode -----------------------------------------------------------------------
+
+/// The prototypes of the built-ins written in bytecode.
+pub struct LibProtos {
+    pub pcall: Rc<Proto<Runtime>>,
+    pub xpcall: Rc<Proto<Runtime>>,
+    /// `function(...) return U0(...) end`: runs a native as a coroutine body.
+    pub tramp: Rc<Proto<Runtime>>,
+    pub co_resume: Rc<Proto<Runtime>>,
+    pub co_close: Rc<Proto<Runtime>>,
+}
+
+fn builtin_data() -> ProtoInfo {
+    ProtoInfo {
+        src: "[C]".into(),
+        line: 0,
+        builtin: true,
+        main: false,
+    }
+}
+
+fn finish(b: Builder<Runtime>) -> Rc<Proto<Runtime>> {
+    Rc::new(b.finish(builtin_data()).expect("built-in bytecode verifies"))
+}
+
+impl LibProtos {
+    pub fn new() -> LibProtos {
+        // pcall(f, ...): R0 = f.
+        let mut b = Builder::<Runtime>::new("pcall", 1, true);
+        let h = b.jump(Op::PushHandler, 1);
+        b.abc(Op::Move, 1, 0, 0);
+        b.abc(Op::Varargs, 2, 0, 0);
+        b.abc(Op::Call, 1, 0, 0);
+        b.abc(Op::PopHandler, 0, 0, 0);
+        b.abc(Op::LoadBool, 0, 1, 0);
+        b.abc(Op::Return, 0, 0, 0);
+        b.here(h).expect("short branch");
+        b.abc(Op::LoadBool, 0, 0, 0);
+        b.abc(Op::Return, 0, 3, 0);
+        b.reserve(3);
+        let pcall = finish(b);
+
+        // xpcall(f, h, ...): R0 = f, R1 = h. `throw_at` runs the handler where the error is raised
+        // (the stack still intact) and replaces the error with its result.
+        let mut b = Builder::<Runtime>::new("xpcall", 2, true);
+        let check = b.konst(native_entry::<xpcall_check::Op>("xpcall"));
+        b.load_k(2, check);
+        b.abc(Op::Move, 3, 1, 0);
+        b.abc(Op::Call, 2, 2, 1);
+        let h = b.jump(Op::PushHandler, 2);
+        b.abc(Op::Move, 2, 0, 0);
+        b.abc(Op::Varargs, 3, 0, 0);
+        b.abc(Op::Call, 2, 0, 0);
+        b.abc(Op::PopHandler, 0, 0, 0);
+        b.abc(Op::LoadBool, 1, 1, 0);
+        b.abc(Op::Return, 1, 0, 0);
+        b.here(h).expect("short branch");
+        b.abc(Op::Move, 3, 2, 0);
+        b.abc(Op::LoadBool, 2, 0, 0);
+        b.abc(Op::Return, 2, 3, 0);
+        b.reserve(4);
+        let xpcall = finish(b);
+
+        let mut b = Builder::<Runtime>::new("", 0, true);
+        b.upvals(1);
+        b.abc(Op::GetUpval, 0, 0, 0);
+        b.abc(Op::Varargs, 1, 0, 0);
+        b.abc(Op::Call, 0, 0, 0);
+        b.abc(Op::Return, 0, 0, 0);
+        b.reserve(2);
+        let tramp = finish(b);
+        use crate::stdlib::coroutine as co;
+        let co_resume = finishing_proto("resume", true, native_entry::<co::resume_start::Op>("resume"));
+        let co_close = finishing_proto("close", false, native_entry::<co::close_start::Op>("close"));
+        LibProtos { pcall, xpcall, tramp, co_resume, co_close }
+    }
+}
+
+fn native_entry<N: lumen_bind::Native<crate::bind::Luau>>(name: &'static str) -> Value {
+    crate::obj::new_native(name, <crate::bind::Luau as lumen_bind::Host>::entry::<N>(), Vec::new())
+}
+
+/// `coroutine.resume(co, ...)` / `coroutine.close(co)`: `start(co, ...)`, then each finalizer
+/// the coroutine left (protected; an error ends the chain), then the stored result.
+fn finishing_proto(name: &str, vararg: bool, start: Value) -> Rc<Proto<Runtime>> {
+    use crate::stdlib::coroutine as co;
+    let mut b = Builder::<Runtime>::new(name, 1, vararg);
+    let k_start = b.konst(start);
+    let k_next = b.konst(native_entry::<co::finish_next::Op>("finalize"));
+    let k_err = b.konst(native_entry::<co::finish_error::Op>("finalize"));
+    let k_res = b.konst(native_entry::<co::finish_result::Op>("finalize"));
+    b.load_k(1, k_start);
+    b.abc(Op::Move, 2, 0, 0);
+    if vararg {
+        b.abc(Op::Varargs, 3, 0, 0);
+        b.abc(Op::Call, 1, 0, 1);
+    } else {
+        b.abc(Op::Call, 1, 2, 1);
+    }
+    let top = b.pc();
+    b.load_k(1, k_next);
+    b.abc(Op::Move, 2, 0, 0);
+    b.abc(Op::Call, 1, 2, 0);
+    let done = b.jump(Op::JumpIfNot, 1);
+    let catch = b.jump(Op::PushHandler, 2);
+    b.abc(Op::Call, 2, 0, 1);
+    b.abc(Op::PopHandler, 0, 0, 0);
+    b.jump_to(Op::JumpBack, 0, None, top).expect("short branch");
+    b.here(catch).expect("short branch");
+    b.abc(Op::Move, 5, 2, 0);
+    b.abc(Op::Move, 4, 0, 0);
+    b.load_k(3, k_err);
+    b.abc(Op::Call, 3, 3, 1);
+    b.jump_to(Op::JumpBack, 0, None, top).expect("short branch");
+    b.here(done).expect("short branch");
+    b.load_k(1, k_res);
+    b.abc(Op::Move, 2, 0, 0);
+    b.abc(Op::Call, 1, 2, 0);
+    b.abc(Op::Return, 1, 0, 0);
+    b.reserve(6);
+    finish(b)
+}
+
+impl Default for LibProtos {
+    fn default() -> Self {
+        LibProtos::new()
+    }
+}
+
+/// A function object running `proto` with `upvals` in environment `env`.
+pub fn new_function(proto: Rc<Proto<Runtime>>, upvals: Vec<Value>, env: Option<Gc<Obj>>) -> Value {
+    Value::Function(alloc(ObjKind::Closure(LuauFn {
+        cl: Closure {
+            proto,
+            upvals: upvals.into_boxed_slice(),
+        },
+        env,
+    })))
+}
+
+/// Install `pcall` and `xpcall`.
+pub fn open_protected(rt: &mut Runtime) {
+    let lib = rt.lib.as_ref().expect("built-ins");
+    let (p, x) = (lib.pcall.clone(), lib.xpcall.clone());
+    rt.set_global("pcall", new_function(p, Vec::new(), None));
+    rt.set_global("xpcall", new_function(x, Vec::new(), None));
+}
+
+/// Install the bytecode `coroutine.resume` and `coroutine.close`.
+pub fn open_coroutine(rt: &mut Runtime) {
+    let lib = rt.lib.as_ref().expect("built-ins");
+    let (r, c) = (lib.co_resume.clone(), lib.co_close.clone());
+    if let Value::Table(t) = rt.get_global("coroutine") {
+        let mut t = crate::obj::table_mut(&t);
+        t.set_str("resume", new_function(r, Vec::new(), None));
+        t.set_str("close", new_function(c, Vec::new(), None));
+    }
+}
+
+impl Runtime {
+    /// `luaL_sandbox` then `luaL_sandboxthread`: the library tables, the built-in metatables and
+    /// the global table become read-only, and scripts get a fresh writable global table that
+    /// reads through to it (`_G` is the new table).
+    pub fn sandbox(&mut self) {
+        let libs = table(&self.globals).entries();
+        for (_, v) in libs {
+            if let Value::Table(t) = v {
+                table_mut(&t).readonly = true;
+            }
+        }
+        for m in self.type_meta.iter().flatten() {
+            if let ObjKind::Table(t) = &mut m.borrow_mut().kind {
+                t.readonly = true;
+            }
+        }
+        table_mut(&self.globals).readonly = true;
+        let mut mt = Table::new();
+        mt.set_str("__index", Value::Table(self.globals.clone()));
+        mt.readonly = true;
+        let mut g = Table::new();
+        g.meta = Some(crate::obj::alloc(ObjKind::Table(mt)));
+        let Value::Table(g) = crate::obj::new_table(g) else { unreachable!() };
+        self.globals = g.clone();
+        table_mut(&g).set_str("_G", Value::Table(g.clone()));
+    }
+}
+
+// ---- errors, positions, traces -------------------------------------------------------------------
+
+impl Runtime {
+    /// The thread the loop runs on now.
+    #[inline]
+    pub(crate) fn thread(&self) -> &VmThread {
+        // SAFETY: `th` is the live current thread (the main one or a resumed coroutine's).
+        unsafe { &*self.th }
+    }
+
+    #[inline]
+    pub(crate) fn thread_mut(&mut self) -> &mut VmThread {
+        // SAFETY: as for `thread`; natives run while the loop does not touch the thread.
+        unsafe { &mut *self.th }
+    }
+
+    /// An error from a native or an operation, as the value the loop throws.
+    #[inline]
+    fn raise(&mut self, e: LuauError) -> Value {
+        if e.kind != ErrKind::Passing {
+            self.trace.clear();
+        }
+        self.err_kind = e.kind;
+        e.value
+    }
+
+    #[inline]
+    fn lr<T>(&mut self, r: LResult<T>) -> Result<T, Value> {
+        r.map_err(|e| self.raise(e))
+    }
+
+    /// The frames of the running thread, innermost first.
+    pub fn frames(&self) -> Vec<FrameRef<'_>> {
+        frames_of(self.thread())
+    }
+
+    /// Compile `src` as a function in the current global environment.
+    pub fn load(&mut self, src: &[u8], chunk: &str) -> LResult<Value> {
+        let body = crate::parser::parse(src, chunk).map_err(|e| compile_error(chunk, e.line, &e.msg))?;
+        let p = compile_with::<Runtime>(&body, chunk, &self.compile_opts)
+            .map_err(|e| compile_error(chunk, e.line, &e.msg))?;
+        Ok(new_function(p, Vec::new(), Some(self.globals.clone())))
+    }
+
+    /// Run `f(args...)` as the main coroutine (upstream runs scripts with `lua_resume`, so they
+    /// are yieldable and `coroutine.running()` is their thread).
+    pub fn run_main(&mut self, f: Value, args: &[Value]) -> LResult<Vec<Value>> {
+        let co = new_coroutine(f);
+        let Value::Thread(g) = &co else { unreachable!() };
+        let prev = self.main_co.replace(g.clone());
+        let r = resume(self, g, args);
+        self.main_co = prev;
+        match r {
+            Ok(v) => {
+                if co_status(g) == CoStatus::Suspended {
+                    return Err(LuauError::thrown(Value::str("thread yielded unexpectedly")));
+                }
+                Ok(v)
+            }
+            Err(e) => Err(LuauError::thrown(e)),
+        }
+    }
+}
+
+/// A frame of a thread: the function value, its closure and the instruction it runs.
+pub struct FrameRef<'a> {
+    pub func: Value,
+    pub cl: &'a Closure<Runtime>,
+    pub pc: usize,
+}
+
+impl FrameRef<'_> {
+    pub fn line(&self) -> u32 {
+        self.cl.proto.line_at(self.pc)
+    }
+    pub fn builtin(&self) -> bool {
+        self.cl.proto.data.builtin
+    }
+}
+
+/// The frames of `th`, innermost first (a running thread's innermost frame has its pc past
+/// the instruction it runs).
+pub fn frames_of(th: &VmThread) -> Vec<FrameRef<'_>> {
+    let running = th.running();
+    th.frames()
+        .enumerate()
+        .map(|(i, f)| FrameRef {
+            func: th.slot(f.func).clone(),
+            cl: f.closure,
+            pc: if i == 0 && running { f.pc.saturating_sub(1) } else { f.pc },
+        })
+        .collect()
+}
+
+fn compile_error(chunk: &str, line: u32, msg: &str) -> LuauError {
+    LuauError::thrown(Value::str(format!("{}:{line}: {msg}", chunk_id(chunk))))
+}
+
+/// The trace line of a frame (`lua_debugtrace`).
+pub(crate) fn trace_line(p: &Proto<Runtime>, line: u32) -> String {
+    let d = &p.data;
+    let mut s = d.src.to_string();
+    if !d.builtin && line > 0 {
+        s += &format!(":{line}");
+    }
+    if !p.name.is_empty() && !d.main {
+        s += " function ";
+        s += &p.name;
+    }
+    s
+}
+
+/// `luaL_where(level)`: level 1 is the function that called the running native.
+pub fn where_hook(rt: &Runtime, level: u32) -> String {
+    if level == 0 {
+        return String::new();
+    }
+    match rt.frames().get(level as usize - 1) {
+        Some(f) if !f.builtin() => {
+            let line = f.line();
+            if line > 0 {
+                format!("{}:{line}: ", f.cl.proto.data.src)
+            } else {
+                String::new()
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+/// Run a Luau closure for `Runtime::call_into`, on the running thread above everything live.
+pub fn call_hook(rt: &mut Runtime, f: &Value, args: &[Value], out: &mut Vec<Value>) -> LResult<()> {
+    if rt.cnest >= MAX_NATIVE_DEPTH {
+        return Err(LuauError::rt("C stack overflow"));
+    }
+    rt.cnest += 1;
+    let th = rt.th;
+    let in_native = std::mem::replace(&mut rt.in_native, false);
+    // SAFETY: `th` is the live current thread; nothing else uses it while the call runs.
+    let r = bc::call(rt, unsafe { &mut *th }, f.clone(), args);
+    rt.in_native = in_native;
+    rt.cnest -= 1;
+    rt.th = th;
+    // SAFETY: as above.
+    let t = unsafe { &mut *th };
+    match r {
+        Ok(rets) => {
+            out.extend_from_slice(t.rets(rets));
+            t.pop_rets(rets);
+            Ok(())
+        }
+        Err(e) => Err(LuauError {
+            value: e,
+            kind: ErrKind::Passing,
+        }),
+    }
+}
+
+// ---- coroutines ----------------------------------------------------------------------------------
+
+pub fn new_coroutine(f: Value) -> Value {
+    Value::Thread(alloc(ObjKind::Thread(crate::obj::Thread {
+        func: f,
+        status: CoStatus::Fresh,
+        th: None,
+        err: None,
+        finalizers: Vec::new(),
+        finishing: None,
+        cont: None,
+        dead_frames: Vec::new(),
+    })))
+}
+
+pub fn co_status(g: &Gc<Obj>) -> CoStatus {
+    match &g.borrow().kind {
+        ObjKind::Thread(t) => t.status,
+        _ => CoStatus::Dead,
+    }
+}
+
+/// `coroutine.status`.
+pub fn co_status_name(rt: &Runtime, g: &Gc<Obj>) -> &'static str {
+    match co_status(g) {
+        CoStatus::Fresh | CoStatus::Suspended => "suspended",
+        CoStatus::Dead => "dead",
+        CoStatus::Active => {
+            if rt.co_stack.last().is_some_and(|c| Gc::ptr_eq(c, g)) {
+                "running"
+            } else {
+                "normal"
+            }
+        }
+    }
+}
+
+/// Resume coroutine `g` with `args`: its yielded or returned values, or the error that killed
+/// it (also for a coroutine that cannot be resumed: `cannot resume dead coroutine`).
+pub fn resume(rt: &mut Runtime, g: &Gc<Obj>, args: &[Value]) -> Result<Vec<Value>, Value> {
+    let (status, func, th, cont) = {
+        let mut o = g.borrow_mut();
+        let ObjKind::Thread(t) = &mut o.kind else {
+            return Err(Value::str("cannot resume non-coroutine"));
+        };
+        let s = t.status;
+        if !matches!(s, CoStatus::Fresh | CoStatus::Suspended) {
+            drop(o);
+            return Err(Value::str(format!("cannot resume {} coroutine", co_status_name(rt, g))));
+        }
+        t.status = CoStatus::Active;
+        (s, t.func.clone(), t.th.take(), t.cont.take())
+    };
+    let mut th = th.unwrap_or_else(|| {
+        let mut t = Box::new(VmThread::new());
+        t.set_yieldable(true);
+        t.set_max_depth(MAX_CALLS);
+        t
+    });
+    rt.dead_frames.clear();
+    let prev = rt.th;
+    rt.co_stack.push(g.clone());
+    rt.th = &mut *th;
+    let r = if status == CoStatus::Fresh {
+        let f = match &func {
+            Value::Function(fg) if matches!(&fg.borrow().kind, ObjKind::Native(_)) => {
+                let tramp = rt.lib.as_ref().expect("built-ins").tramp.clone();
+                new_function(tramp, vec![func.clone()], None)
+            }
+            _ => func,
+        };
+        match th.prepare(rt, f, args) {
+            Ok(()) => bc::run(rt, &mut th, None),
+            Err(e) => Err(e),
+        }
+    } else {
+        match rt.pending_resume_error.take() {
+            Some(e) => {
+                rt.err_kind = ErrKind::Thrown;
+                bc::run(rt, &mut th, Some(e))
+            }
+            None => match cont.map(|c| c(rt, args)) {
+                Some(Err(e)) => {
+                    rt.err_kind = e.kind;
+                    bc::run(rt, &mut th, Some(e.value))
+                }
+                Some(Ok(vals)) => {
+                    th.deliver_resume(&vals);
+                    bc::run(rt, &mut th, None)
+                }
+                None => {
+                    th.deliver_resume(args);
+                    bc::run(rt, &mut th, None)
+                }
+            },
+        }
+    };
+    rt.th = prev;
+    rt.co_stack.pop();
+    let cont = rt.yield_cont.take();
+    let (status, res) = match r {
+        Ok(Exit::Return(n)) => {
+            let top = th.top();
+            let vals = (top - n..top).map(|i| th.slot(i).clone()).collect();
+            (CoStatus::Dead, Ok(vals))
+        }
+        Ok(Exit::Suspend(Suspend::Yield(_))) => (CoStatus::Suspended, Ok(std::mem::take(&mut rt.yielded))),
+        Ok(Exit::Suspend(_)) => (CoStatus::Dead, Err(Value::str("unexpected suspension"))),
+        Err(e) => (CoStatus::Dead, Err(e)),
+    };
+    let mut o = g.borrow_mut();
+    if let ObjKind::Thread(t) = &mut o.kind {
+        t.status = status;
+        if status == CoStatus::Suspended {
+            t.th = Some(th);
+            t.cont = cont;
+        } else {
+            th.reset();
+            if let Err(e) = &res {
+                t.err = Some(e.clone());
+                t.dead_frames = std::mem::take(&mut rt.dead_frames);
+            }
+        }
+    }
+    res
+}
+
+/// `coroutine.close`: `Ok(None)` closed cleanly, `Ok(Some(err))` it had died with `err`.
+pub fn close(rt: &Runtime, g: &Gc<Obj>) -> LResult<Option<Value>> {
+    let st = co_status(g);
+    if st == CoStatus::Active {
+        return Err(LuauError::rt(format!("cannot close {} coroutine", co_status_name(rt, g))));
+    }
+    let mut o = g.borrow_mut();
+    let ObjKind::Thread(t) = &mut o.kind else { return Ok(None) };
+    let had_th = t.th.take();
+    let err = t.err.take();
+    t.status = CoStatus::Dead;
+    drop(o);
+    drop(had_th);
+    Ok(err)
+}
+
+// ---- the language --------------------------------------------------------------------------------
+
+#[inline(always)]
+fn env_of(cl: &Closure<Runtime>) -> Option<&Gc<Obj>> {
+    // SAFETY: every closure the loop runs is a `LuauFn`'s.
+    unsafe { LuauFn::of(cl) }.env.as_ref()
+}
+
+impl Runtime {
+    fn env_value(&self, cl: &Closure<Runtime>) -> Value {
+        Value::Table(env_of(cl).cloned().unwrap_or_else(|| self.globals.clone()))
+    }
+
+    fn method_error(&self, obj: &Value, name: &Value) -> LuauError {
+        let n = match name {
+            Value::Str(s) => String::from_utf8_lossy(s).into_owned(),
+            v => ops::default_tostring(v),
+        };
+        LuauError::rt(format!(
+            "attempt to call missing method '{n}' of {}",
+            ops::type_name(self, obj)
+        ))
+    }
+
+    fn iter_error(&self, v: &Value) -> LuauError {
+        LuauError::rt(format!("attempt to iterate over a {} value", ops::type_name(self, v)))
+    }
+
+    #[inline]
+    fn is_native(v: &Value, f: &Option<Gc<Obj>>) -> bool {
+        matches!((v, f), (Value::Function(a), Some(b)) if Gc::ptr_eq(a, b))
+    }
+}
+
+/// Write the loop variables of a generic `for` (`vals`, then nils up to `nv`).
+fn put_vars(th: &mut VmThread, a: usize, nv: usize, vals: [Value; 2]) {
+    let [k, v] = vals;
+    th.set_slot(a + 3, k);
+    if nv >= 2 {
+        th.set_slot(a + 4, v);
+    }
+    for i in 2..nv {
+        th.set_slot(a + 3 + i, Value::Nil);
+    }
+}
+
+impl Lang for Runtime {
+    type Value = Value;
+    type Ic = Ic;
+    type ProtoData = ProtoInfo;
+
+    #[inline(always)]
+    fn num(v: &Value) -> Option<f64> {
+        match v {
+            Value::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+    #[inline(always)]
+    fn from_num(n: f64) -> Value {
+        Value::Num(n)
+    }
+    #[inline(always)]
+    fn from_bool(b: bool) -> Value {
+        Value::Bool(b)
+    }
+    #[inline(always)]
+    fn trivial(v: &Value) -> bool {
+        matches!(v.tag(), 0..=3 | 8)
+    }
+    #[inline(always)]
+    fn is_nil(v: &Value) -> bool {
+        v.is_nil()
+    }
+
+    #[inline(always)]
+    fn arith_num(op: ArithOp, a: f64, b: f64) -> Option<f64> {
+        Some(match op {
+            ArithOp::Add => a + b,
+            ArithOp::Sub => a - b,
+            ArithOp::Mul => a * b,
+            ArithOp::Div => a / b,
+            ArithOp::IDiv => ops::num_idiv(a, b),
+            ArithOp::Mod => ops::num_mod(a, b),
+            ArithOp::Pow => a.powf(b),
+        })
+    }
+
+    fn arith_slow(&mut self, th: &mut VmThread, op: ArithOp, a: Value, b: Value) -> Result<Value, Value> {
+        self.th = th;
+        let tm = match op {
+            ArithOp::Add => Tm::Add,
+            ArithOp::Sub => Tm::Sub,
+            ArithOp::Mul => Tm::Mul,
+            ArithOp::Div => Tm::Div,
+            ArithOp::IDiv => Tm::IDiv,
+            ArithOp::Mod => Tm::Mod,
+            ArithOp::Pow => Tm::Pow,
+        };
+        let r = ops::arith(self, tm, &a, &b);
+        self.lr(r)
+    }
+
+    fn neg_slow(&mut self, th: &mut VmThread, a: Value) -> Result<Value, Value> {
+        self.th = th;
+        let r = ops::unm(self, &a);
+        self.lr(r)
+    }
+
+    #[inline]
+    fn compare_fast(op: CmpOp, a: &Value, b: &Value) -> Option<bool> {
+        match op {
+            CmpOp::Eq | CmpOp::Ne => {
+                let eq = if a.tag() != b.tag() {
+                    false
+                } else {
+                    match (a, b) {
+                        // `__eq` runs even for the same object (`luaV_equalval`).
+                        (Value::Table(x), Value::Table(y)) if table(x).meta.is_none() => Gc::ptr_eq(x, y),
+                        (Value::Table(_), Value::Table(_)) | (Value::Userdata(_), Value::Userdata(_)) => return None,
+                        _ => a.raw_eq(b),
+                    }
+                };
+                Some(eq == (op == CmpOp::Eq))
+            }
+            _ => match (a, b) {
+                (Value::Str(x), Value::Str(y)) => {
+                    let (x, y) = (x.as_bytes(), y.as_bytes());
+                    Some(match op {
+                        CmpOp::Lt => x < y,
+                        CmpOp::Le => x <= y,
+                        CmpOp::Gt => x > y,
+                        _ => x >= y,
+                    })
+                }
+                _ => None,
+            },
+        }
+    }
+
+    fn compare_slow(&mut self, th: &mut VmThread, op: CmpOp, a: Value, b: Value) -> Result<Value, Value> {
+        self.compare_truth_slow(th, op, a, b).map(Value::Bool)
+    }
+
+    fn compare_truth_slow(&mut self, th: &mut VmThread, op: CmpOp, a: Value, b: Value) -> Result<bool, Value> {
+        self.th = th;
+        let r = match op {
+            CmpOp::Eq => ops::eq(self, &a, &b),
+            CmpOp::Ne => ops::eq(self, &a, &b).map(|t| !t),
+            CmpOp::Lt => ops::lt(self, &a, &b),
+            CmpOp::Le => ops::le(self, &a, &b),
+            CmpOp::Gt => ops::lt(self, &b, &a),
+            CmpOp::Ge => ops::le(self, &b, &a),
+        };
+        self.lr(r)
+    }
+
+    #[inline(always)]
+    fn truthy(v: &Value) -> Option<bool> {
+        Some(v.truthy())
+    }
+
+    #[inline]
+    fn len_fast(&mut self, v: &Value) -> Option<Value> {
+        match v {
+            Value::Str(s) => Some(Value::Num(s.len() as f64)),
+            Value::Table(g) => {
+                let t = table(g);
+                if t.meta.is_none() {
+                    Some(Value::Num(t.len() as f64))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn len_slow(&mut self, th: &mut VmThread, v: Value) -> Result<Value, Value> {
+        self.th = th;
+        let r = ops::len(self, &v);
+        self.lr(r)
+    }
+
+    #[inline(always)]
+    fn gc_step(&mut self) {
+        self.gc_check();
+    }
+
+    fn concat(&mut self, th: &mut VmThread, first: usize, n: usize) -> Result<Value, Value> {
+        if n == 2 {
+            if let (Value::Str(a), Value::Str(b)) = (th.slot(first), th.slot(first + 1)) {
+                let s = ByteStr::join(a, b);
+                self.gc_debt(s.len());
+                return Ok(Value::Str(s));
+            }
+        }
+        let vals: Vec<Value> = (first..first + n).map(|i| th.slot(i).clone()).collect();
+        self.th = th;
+        let r = ops::concat_all(self, &vals);
+        if let Ok(Value::Str(s)) = &r {
+            self.gc_debt(s.len());
+        }
+        self.lr(r)
+    }
+
+    // ---- tables ---------------------------------------------------------------------------------
+
+    #[inline]
+    fn get_index_fast(&mut self, obj: &Value, key: &Value) -> Option<Value> {
+        if let Value::Table(g) = obj {
+            let t = table(g);
+            let v = t.get(key);
+            if !v.is_nil() || t.meta.is_none() {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    fn get_index_slow(&mut self, th: &mut VmThread, obj: Value, key: Value) -> Result<Value, Value> {
+        self.th = th;
+        let r = ops::index(self, &obj, &key);
+        self.lr(r)
+    }
+
+    #[inline]
+    fn set_index_fast(&mut self, obj: &Value, key: &Value, val: &Value) -> bool {
+        if let Value::Table(g) = obj {
+            let mut t = table_mut(g);
+            if t.readonly || t.meta.is_some() {
+                return false;
+            }
+            return t.set(key.clone(), val.clone()).is_ok();
+        }
+        false
+    }
+
+    fn set_index_slow(&mut self, th: &mut VmThread, obj: Value, key: Value, val: Value) -> Result<(), Value> {
+        self.th = th;
+        let r = ops::set_index(self, &obj, &key, val);
+        self.lr(r)
+    }
+
+    #[inline]
+    fn get_field_fast(&mut self, obj: &Value, name: &Value, ic: &Cell<Ic>) -> Option<Value> {
+        if let (Value::Table(g), Value::Str(k)) = (obj, name) {
+            let t = table(g);
+            let v = t.get_str_hint(k, hint(ic));
+            if !v.is_nil() || t.meta.is_none() {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    fn get_field_slow(&mut self, th: &mut VmThread, obj: Value, name: &Value, _: &Cell<Ic>) -> Result<Value, Value> {
+        self.th = th;
+        let r = ops::index(self, &obj, name);
+        self.lr(r)
+    }
+
+    #[inline]
+    fn set_field_fast(&mut self, obj: &Value, name: &Value, val: &Value, ic: &Cell<Ic>) -> bool {
+        if let (Value::Table(g), Value::Str(k)) = (obj, name) {
+            let mut t = table_mut(g);
+            if t.readonly || t.meta.is_some() {
+                return false;
+            }
+            return t.set_str_hint(k, val.clone(), hint(ic)).is_ok();
+        }
+        false
+    }
+
+    fn set_field_slow(
+        &mut self,
+        th: &mut VmThread,
+        obj: Value,
+        name: &Value,
+        val: Value,
+        _: &Cell<Ic>,
+    ) -> Result<(), Value> {
+        self.th = th;
+        let r = ops::set_index(self, &obj, name, val);
+        self.lr(r)
+    }
+
+    #[inline]
+    fn get_method_fast(&mut self, obj: &Value, name: &Value, ic: &Cell<Ic>) -> Option<Value> {
+        let Value::Str(k) = name else { return None };
+        let v = match obj {
+            Value::Table(g) => table(g).get_str_hint(k, hint(ic)),
+            Value::Str(_) => {
+                let mt = self.type_meta[4].as_ref()?;
+                let idx = table(mt).get_tm(Tm::Index);
+                match &idx {
+                    Value::Table(lib) => table(lib).get_str_hint(k, hint(ic)),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        (!v.is_nil()).then_some(v)
+    }
+
+    fn get_method_slow(&mut self, th: &mut VmThread, obj: Value, name: &Value, _: &Cell<Ic>) -> Result<Value, Value> {
+        self.th = th;
+        if !matches!(obj, Value::Table(_)) {
+            let tm = ops::get_tm(self, &obj, Tm::Namecall);
+            if !tm.is_nil() {
+                // `__namecall` (non-table receivers): call it with the method name as the
+                // namecall atom ([`Runtime::namecall_atom`]).
+                return Ok(crate::obj::new_native("namecall", namecall_bound, vec![tm, name.clone()]));
+            }
+        }
+        let r = match ops::index(self, &obj, name) {
+            Ok(Value::Nil) => Err(self.method_error(&obj, name)),
+            r => r,
+        };
+        self.lr(r)
+    }
+
+    fn get_global_fast(&mut self, name: &Value, ic: &Cell<Ic>) -> Option<Value> {
+        let g = self.globals.clone();
+        self.get_field_fast(&Value::Table(g), name, ic)
+    }
+
+    fn get_global_slow(&mut self, th: &mut VmThread, name: &Value, ic: &Cell<Ic>) -> Result<Value, Value> {
+        let g = Value::Table(self.globals.clone());
+        self.get_field_slow(th, g, name, ic)
+    }
+
+    fn set_global_slow(&mut self, th: &mut VmThread, name: &Value, val: Value, ic: &Cell<Ic>) -> Result<(), Value> {
+        let g = Value::Table(self.globals.clone());
+        self.set_field_slow(th, g, name, val, ic)
+    }
+
+    #[inline(always)]
+    fn get_global_fast_in(&mut self, cl: &Closure<Self>, name: &Value, ic: &Cell<Ic>) -> Option<Value> {
+        let (Some(env), Value::Str(k)) = (env_of(cl), name) else {
+            return None;
+        };
+        let t = table(env);
+        let v = t.get_str_hint(k, hint(ic));
+        if !v.is_nil() || t.meta.is_none() {
+            return Some(v);
+        }
+        None
+    }
+
+    fn get_global_slow_in(&mut self, th: &mut VmThread, cl: &Closure<Self>, name: &Value, _: &Cell<Ic>) -> Result<Value, Value> {
+        self.th = th;
+        let env = self.env_value(cl);
+        let r = ops::index(self, &env, name);
+        self.lr(r)
+    }
+
+    #[inline(always)]
+    fn set_global_fast_in(&mut self, cl: &Closure<Self>, name: &Value, val: &Value, ic: &Cell<Ic>) -> bool {
+        match env_of(cl) {
+            Some(env) => {
+                let env = Value::Table(env.clone());
+                self.set_field_fast(&env, name, val, ic)
+            }
+            None => false,
+        }
+    }
+
+    fn set_global_slow_in(
+        &mut self,
+        th: &mut VmThread,
+        cl: &Closure<Self>,
+        name: &Value,
+        val: Value,
+        _: &Cell<Ic>,
+    ) -> Result<(), Value> {
+        self.th = th;
+        let env = self.env_value(cl);
+        let r = ops::set_index(self, &env, name, val);
+        self.lr(r)
+    }
+
+    // ---- cells and closures -------------------------------------------------------------------
+
+    fn new_cell(&mut self, v: Value) -> Value {
+        Value::Userdata(alloc(ObjKind::Upval(Upval { value: v })))
+    }
+
+    #[inline(always)]
+    fn cell_get(cell: &Value) -> Value {
+        if let Value::Userdata(g) = cell {
+            // SAFETY: cells are only touched by the loop, never borrowed across a hook.
+            if let ObjKind::Upval(u) = unsafe { &payload(g).kind } {
+                return u.value.clone();
+            }
+        }
+        Value::Nil
+    }
+
+    #[inline(always)]
+    fn cell_set(cell: &Value, v: Value) {
+        if let Value::Userdata(g) = cell {
+            // SAFETY: as `cell_get`.
+            if let ObjKind::Upval(u) = unsafe { &mut (*(**g).as_ptr()).kind } {
+                u.value = v;
+            }
+        }
+    }
+
+    fn new_closure(&mut self, c: Closure<Self>) -> Value {
+        self.gc_debt(64);
+        let env = Some(self.globals.clone());
+        Value::Function(alloc(ObjKind::Closure(LuauFn { cl: c, env })))
+    }
+
+    fn new_closure_in(&mut self, parent: &Closure<Self>, c: Closure<Self>) -> Value {
+        self.gc_debt(64);
+        let env = env_of(parent).cloned().or_else(|| Some(self.globals.clone()));
+        Value::Function(alloc(ObjKind::Closure(LuauFn { cl: c, env })))
+    }
+
+    // ---- calls ----------------------------------------------------------------------------------
+
+    #[inline(always)]
+    fn callee(v: &Value) -> Callee<'_, Self> {
+        if let Value::Function(g) = v {
+            // SAFETY: a function object never changes kind; `v` keeps it alive.
+            match unsafe { &payload(g).kind } {
+                ObjKind::Closure(f) => Callee::Closure(&f.cl),
+                _ => Callee::Native,
+            }
+        } else {
+            Callee::Other
+        }
+    }
+
+    fn call_native(&mut self, th: &mut VmThread, call: NativeCall) -> Result<NativeRet, Value> {
+        self.th = th;
+        let Value::Function(g) = th.slot(call.func) else {
+            unreachable!("call_native on a non-function")
+        };
+        let g = g.clone();
+        // SAFETY: a native function object is never mutably borrowed across a call.
+        let (nf, name) = match unsafe { &payload(&g).kind } {
+            ObjKind::Native(n) => (n.f, n.name),
+            _ => unreachable!("call_native on a Luau function"),
+        };
+        let mut args = self.bufs.pop().unwrap_or_default();
+        args.extend_from_slice(th.args(&call));
+        let mut out = self.bufs.pop().unwrap_or_default();
+        let prev = self.callee.replace(g);
+        let prev_native = std::mem::replace(&mut self.in_native, true);
+        let r = nf(self, &args, &mut out);
+        self.in_native = prev_native;
+        self.callee = prev;
+        args.clear();
+        self.bufs.push(args);
+        let res = match r {
+            Ok(()) => {
+                if std::mem::take(&mut self.yield_req) {
+                    self.yielded = std::mem::take(&mut out);
+                    Ok(NativeRet::Yield(0))
+                } else {
+                    let n = out.len();
+                    for v in out.drain(..) {
+                        th.push(v);
+                    }
+                    Ok(NativeRet::Return(n))
+                }
+            }
+            Err(e) => {
+                if e.kind != ErrKind::Passing {
+                    self.trace.clear();
+                    self.trace.push(format!("[C] function {name}"));
+                    self.trace_native = true;
+                }
+                self.err_kind = e.kind;
+                Err(e.value)
+            }
+        };
+        self.bufs.push(out);
+        res
+    }
+
+    fn call_other(&mut self, th: &mut VmThread, call: NativeCall) -> Result<CallOther, Value> {
+        self.th = th;
+        let f = th.slot(call.func).clone();
+        let tm = ops::get_tm(self, &f, Tm::Call);
+        if tm.is_nil() {
+            return Err(self.vm_error(VmError::NotCallable(&f)));
+        }
+        let first = call.first();
+        for i in (0..call.nargs).rev() {
+            let v = th.slot(first + i).clone();
+            th.set_slot(first + i + 1, v);
+        }
+        th.set_slot(first, f);
+        th.set_callee(&call, tm);
+        Ok(CallOther::Retry { nargs: call.nargs + 1 })
+    }
+
+    // ---- generic for --------------------------------------------------------------------------
+
+    fn iter_prep(&mut self, th: &mut VmThread, a: usize) -> Result<(), Value> {
+        let f = th.slot(a).clone();
+        if matches!(f, Value::Function(_)) {
+            return Ok(());
+        }
+        self.th = th;
+        let mt = match &f {
+            Value::Table(_) | Value::Userdata(_) => own_metatable(&f),
+            _ => None,
+        };
+        if let Some(mt) = &mt {
+            let it = table(mt).get_tm(Tm::Iter);
+            if !it.is_nil() {
+                let r = self.call(&it, std::slice::from_ref(&f));
+                let mut vals = self.lr(r)?.into_iter();
+                let g = vals.next().unwrap_or_default();
+                if g.is_nil() {
+                    let e = LuauError::rt("attempt to call a nil value");
+                    return Err(self.raise(e));
+                }
+                th.set_slot(a, g);
+                th.set_slot(a + 1, vals.next().unwrap_or_default());
+                th.set_slot(a + 2, vals.next().unwrap_or_default());
+                return Ok(());
+            }
+            if !table(mt).get_tm(Tm::Call).is_nil() {
+                return Ok(());
+            }
+        }
+        if let Value::Table(_) = f {
+            th.set_slot(a + 1, f);
+            th.set_slot(a + 2, Value::Nil);
+            th.set_slot(a, Value::Nil);
+            return Ok(());
+        }
+        let e = self.iter_error(&f);
+        Err(self.raise(e))
+    }
+
+    #[inline]
+    fn iter_next(&mut self, th: &mut VmThread, a: usize, nv: usize) -> Result<IterStep, Value> {
+        let g = th.slot(a);
+        let builtin = g.is_nil() || Runtime::is_native(g, &self.next_fn);
+        if builtin {
+            let Value::Table(t) = th.slot(a + 1) else {
+                return Ok(IterStep::Call);
+            };
+            let r = table(t).next(th.slot(a + 2));
+            return match r {
+                Ok(Some((k, v))) => {
+                    put_vars(th, a, nv, [k, v]);
+                    Ok(IterStep::Values)
+                }
+                Ok(None) => Ok(IterStep::Done),
+                Err(()) => {
+                    let e = LuauError::rt("invalid key to 'next'");
+                    Err(self.raise(e))
+                }
+            };
+        }
+        if Runtime::is_native(g, &self.inext_fn) {
+            let (Value::Table(t), Value::Num(i)) = (th.slot(a + 1), th.slot(a + 2)) else {
+                return Ok(IterStep::Call);
+            };
+            let i = *i as i64 + 1;
+            let v = table(t).get_int(i);
+            if v.is_nil() {
+                return Ok(IterStep::Done);
+            }
+            put_vars(th, a, nv, [Value::Num(i as f64), v]);
+            return Ok(IterStep::Values);
+        }
+        Ok(IterStep::Call)
+    }
+
+    // ---- extension ops --------------------------------------------------------------------------
+
+    fn ext_len(op: u8, _: u32) -> usize {
+        extops::ext_len(op)
+    }
+
+    fn ext(&mut self, th: &mut VmThread, cx: ExtCtx<'_, Self>) -> Result<ExtFlow<Value>, Value> {
+        let i = cx.insn;
+        let r = |x: usize| cx.base + x;
+        match i.opcode() {
+            extops::NEW_TABLE => {
+                let (na, nh) = ((i.aux >> 16) as usize, (i.aux & 0xffff) as usize);
+                self.gc_debt(64 + 16 * (na + nh));
+                th.set_slot(r(i.a()), crate::obj::new_table(Table::with_capacity(na, nh)));
+                self.gc_check();
+            }
+            extops::SET_LIST => {
+                let Value::Table(t) = th.slot(r(i.a())).clone() else {
+                    unreachable!("SET_LIST on a non-table")
+                };
+                let n = if i.c() == 0 { th.top() - r(i.b()) } else { i.c() - 1 };
+                let mut tb = table_mut(&t);
+                for j in 0..n {
+                    let v = th.slot(r(i.b()) + j).clone();
+                    tb.set_int(i.aux as i64 + j as i64, v);
+                }
+            }
+            extops::TO_STRING => {
+                let v = th.slot(r(i.b())).clone();
+                let s = match v {
+                    Value::Str(s) => s,
+                    v => {
+                        self.th = th;
+                        let r = ops::tostring(self, &v);
+                        self.lr(r)?
+                    }
+                };
+                th.set_slot(r(i.a()), Value::Str(s));
+            }
+            extops::NEW_CLASS | extops::CLASS_FIELD | extops::CLASS_METHOD | extops::SEAL_CLASS => {
+                self.th = th;
+                return crate::class::ext(self, th, &cx).map_err(|e| self.raise(e));
+            }
+            op => return Err(self.vm_error(VmError::BadOp(op))),
+        }
+        Ok(ExtFlow::Next)
+    }
+
+    // ---- errors ---------------------------------------------------------------------------------
+
+    fn for_coerce(&mut self, v: &Value) -> Option<f64> {
+        crate::ops::to_number(v)
+    }
+
+    fn vm_error(&mut self, e: VmError<'_, Value>) -> Value {
+        self.err_kind = ErrKind::Runtime;
+        self.trace.clear();
+        Value::str(match e {
+            VmError::StackOverflow => "stack overflow".to_string(),
+            VmError::NotCallable(v) => format!("attempt to call a {} value", ops::type_name(self, v)),
+            VmError::ForLoop(p, v) => format!(
+                "invalid 'for' {} (number expected, got {})",
+                match p {
+                    ForPart::Initial => "initial value",
+                    ForPart::Limit => "limit",
+                    ForPart::Step => "step",
+                },
+                ops::type_name(self, v)
+            ),
+            VmError::YieldOutside => {
+                if self.thread().yieldable() {
+                    "attempt to yield across metamethod/C-call boundary".to_string()
+                } else {
+                    "attempt to yield from outside a coroutine".to_string()
+                }
+            }
+            VmError::BadOp(op) => format!("invalid opcode {op}"),
+        })
+    }
+
+    fn throw_at(&mut self, exc: &mut Value, at: Site<'_, Self>) {
+        let line = at.line();
+        if at.raised {
+            let fresh = self.err_kind != ErrKind::Passing;
+            if fresh && !std::mem::take(&mut self.trace_native) {
+                self.trace.clear();
+            }
+            if self.err_kind == ErrKind::Runtime && !at.proto.data.builtin {
+                if let Value::Str(s) = exc {
+                    let pre = format!("{}:{line}: ", at.proto.data.src);
+                    *exc = Value::Str(ByteStr::concat2(pre.as_bytes(), s.as_bytes()));
+                }
+            }
+            self.err_kind = ErrKind::Passing;
+            if self.trace.len() < 64 {
+                self.trace.push(trace_line(at.proto, line));
+            }
+            if fresh {
+                xpcall_handler(self, exc);
+            }
+            if fresh && self.thread().catcher().is_none() && !self.co_stack.is_empty() {
+                self.dead_frames = frames_of(self.thread()).iter().take(200).map(|f| (f.func.clone(), f.line())).collect();
+            }
+        } else if self.trace.len() < 64 {
+            self.trace.push(trace_line(at.proto, line));
+        }
+    }
+}
+
+
+/// Resume coroutine `g` raising `err` at its suspension point (`lua_resumeerror`).
+pub fn resume_error(rt: &mut Runtime, g: &Gc<Obj>, err: Value) -> Result<Vec<Value>, Value> {
+    rt.pending_resume_error = Some(err);
+    resume(rt, g, &[])
+}
+
+/// When the error `exc`, just raised, will be caught by an `xpcall`, run its handler now (as
+/// upstream does before the stack unwinds) and replace `exc` with the handler's first result,
+/// or with "error in error handling" when the handler fails. The handler runs as a nested call,
+/// so it cannot yield, and errors inside it do not run it again.
+fn xpcall_handler(rt: &mut Runtime, exc: &mut Value) {
+    let th = rt.thread();
+    let Some((fi, 0)) = th.catcher() else { return };
+    let Some(f) = th.frames().nth(fi) else { return };
+    let Some(lib) = rt.lib.as_ref() else { return };
+    if !std::ptr::eq(f.proto, Rc::as_ptr(&lib.xpcall)) || rt.xp_active.contains(&f.base) {
+        return;
+    }
+    let base = f.base;
+    let handler = th.slot(base + 1).clone();
+    let trace = rt.trace.len();
+    let th = rt.th;
+    // Room past the call limit, so a handler runs after a stack overflow (as upstream).
+    // SAFETY: `th` is the live current thread.
+    unsafe { (*th).set_max_depth(MAX_CALLS + 200 * (rt.xp_active.len() as u32 + 1)) };
+    rt.xp_active.push(base);
+    let mut out = Vec::new();
+    let r = call_hook(rt, &handler, std::slice::from_ref(exc), &mut out);
+    rt.xp_active.pop();
+    unsafe { (*th).set_max_depth(MAX_CALLS + 200 * rt.xp_active.len() as u32) };
+    rt.trace.truncate(trace);
+    rt.err_kind = ErrKind::Passing;
+    *exc = match r {
+        Ok(()) => out.into_iter().next().unwrap_or_default(),
+        // Out of memory again keeps its status (and message), as upstream.
+        Err(e) if is_oom(exc) && is_oom(&e.value) => e.value,
+        Err(_) => Value::str("error in error handling"),
+    };
+}
+
+/// `xpcall`'s check of its handler argument (a nil handler counts as missing).
+#[lumen_bind::op(name = "xpcall")]
+fn xpcall_check(h: Value) -> LResult<()> {
+    match h {
+        Value::Function(_) => Ok(()),
+        Value::Nil => Err(LuauError::rt("missing argument #2 to 'xpcall' (function expected)")),
+        o => Err(LuauError::rt(format!(
+            "invalid argument #2 to 'xpcall' (function expected, got {})",
+            o.type_name()
+        ))),
+    }
+}
+
+fn is_oom(v: &Value) -> bool {
+    matches!(v, Value::Str(s) if s.as_bytes() == b"not enough memory")
+}
+
+/// The method `get_method_slow` returns for a `__namecall` receiver: upvalues `[tm, name]`.
+fn namecall_bound(rt: &mut Runtime, args: &[Value], out: &mut Vec<Value>) -> LResult<()> {
+    let ups = rt.callee_upvals();
+    let (Some(tm), Some(Value::Str(name))) = (ups.first(), ups.get(1)) else { return Ok(()) };
+    let prev = rt.namecall.replace(name.clone());
+    let r = rt.call_into(tm, args, out);
+    rt.namecall = prev;
+    r
+}
+
+impl Runtime {
+    /// The method name of the `__namecall` call running (`lua_namecallatom`).
+    pub fn namecall_atom(&self) -> Option<&ByteStr> {
+        self.namecall.as_ref()
+    }
+}

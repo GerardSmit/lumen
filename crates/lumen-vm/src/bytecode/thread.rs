@@ -48,6 +48,12 @@ impl<L: Lang> Frame<L> {
 /// A frame as stack walkers see it.
 pub struct FrameInfo<'a, L: Lang> {
     pub proto: &'a Proto<L>,
+    /// The function the frame runs.
+    pub closure: &'a Closure<L>,
+    /// The slot holding the function value.
+    pub func: usize,
+    /// The frame's register 0 (absolute slot).
+    pub base: usize,
     /// The instruction it runs (for callers: their call instruction).
     pub pc: usize,
 }
@@ -140,6 +146,16 @@ impl<L: Lang> Thread<L> {
         self.yieldable = on;
     }
 
+    /// Whether `Yield` may suspend this thread.
+    pub fn yieldable(&self) -> bool {
+        self.yieldable
+    }
+
+    /// Dispatch loops running on this thread (a yield only suspends from the outermost).
+    pub fn nest(&self) -> u32 {
+        self.nest
+    }
+
     /// Active frames.
     #[inline]
     pub fn depth(&self) -> usize {
@@ -155,12 +171,24 @@ impl<L: Lang> Thread<L> {
     pub fn frames(&self) -> impl Iterator<Item = FrameInfo<'_, L>> + '_ {
         self.frames.iter().rev().enumerate().map(move |(i, f)| FrameInfo {
             proto: f.proto(),
+            // SAFETY: the closure lives while the frame does.
+            closure: unsafe { &*f.closure },
+            func: f.func as usize,
+            base: f.base as usize,
             pc: if i == 0 && self.nest != 0 {
                 f.pc as usize
             } else {
                 (f.pc as usize).saturating_sub(1)
             },
         })
+    }
+
+    /// The handler a throw would reach first: the frame owning it (0 = innermost, as in
+    /// [`frames`](Self::frames)) and its index among that frame's handlers (0 = outermost).
+    pub fn catcher(&self) -> Option<(usize, usize)> {
+        let h = self.handlers.len().checked_sub(1)?;
+        let (i, f) = self.frames.iter().rev().enumerate().find(|(_, f)| (f.handlers as usize) <= h)?;
+        Some((i, h - f.handlers as usize))
     }
 
     #[inline(always)]
@@ -175,6 +203,16 @@ impl<L: Lang> Thread<L> {
     fn grow(&mut self, len: usize) {
         let n = len.max(self.stack.len() * 2).max(64);
         self.stack.resize_with(n, Default::default);
+    }
+
+    /// Reset the slots above the top to the default value. Called from a native, they are dead
+    /// (the caller's temporaries past the call window); a collector run then no longer sees
+    /// the objects they held.
+    pub fn clear_above_top(&mut self) {
+        let top = self.top;
+        for v in &mut self.stack[top..] {
+            *v = Default::default();
+        }
     }
 
     /// Slot `i` (any slot below the stack length).
@@ -315,6 +353,25 @@ impl<L: Lang> Thread<L> {
         self.clear(f.func as usize, hi);
         self.top = f.func as usize;
         f
+    }
+
+    /// Write exactly `vals` (none included) at the parked suspension point, as a caller wanting
+    /// the suspension's result count sees them; for [`run`] after a `Yield`. (`Resume::Next`
+    /// always delivers at least one value.)
+    pub fn deliver_resume(&mut self, vals: &[L::Value]) {
+        let Some((dst, want)) = self.resume.take() else {
+            return;
+        };
+        self.extra.clear();
+        let n = vals.len();
+        let count = if want < 0 { n } else { want as usize };
+        self.ensure(dst + count.max(n));
+        for i in 0..count {
+            self.stack[dst + i] = vals.get(i).cloned().unwrap_or_default();
+        }
+        if want < 0 {
+            self.top = dst + n;
+        }
     }
 
     /// Write resume values at the parked suspension point.

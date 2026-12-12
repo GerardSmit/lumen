@@ -20,7 +20,7 @@
 //!   by bit pattern, so `-0` and NaN survive).
 //! - Branches use 16-bit offsets; a function whose branches do not fit is compiled again with
 //!   inverted conditions over 24-bit `JumpX` trampolines.
-//! - `return f(...)` is a `TailCall` (see [`Options::tail_calls`]).
+//! - `return f(...)` is a `TailCall` only with [`Options::tail_calls`] (off by default, as upstream).
 //! - The main chunk's `export` bindings are stored into a fresh table at the end of the chunk,
 //!   frozen with `table.freeze` and returned (as upstream Luau does).
 
@@ -78,14 +78,14 @@ impl std::error::Error for CompileError {}
 
 #[derive(Clone, Debug)]
 pub struct Options {
-    /// Compile `return f(...)` as a tail call. Upstream Luau never does (stack traces and
-    /// `error` levels keep every frame); turn this off to match that exactly.
+    /// Compile `return f(...)` as a tail call. Off by default: upstream Luau never does (stack
+    /// traces and `error` levels keep every frame).
     pub tail_calls: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { tail_calls: true }
+        Options { tail_calls: false }
     }
 }
 

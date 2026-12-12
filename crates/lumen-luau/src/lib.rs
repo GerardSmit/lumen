@@ -8,7 +8,9 @@ pub mod lexer;
 pub mod parser;
 
 pub mod bind;
+pub mod class;
 pub mod error;
+pub mod lang;
 pub mod number;
 pub mod obj;
 pub mod ops;
