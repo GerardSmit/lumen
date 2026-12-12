@@ -180,7 +180,8 @@ pub(super) unsafe fn ret_move<L: Lang>(
 }
 
 /// Pop the innermost frame returning `n` values from slot `src`: the frame and the count placed
-/// for its caller (the caller sets `top`).
+/// for its caller. `top` ends after the results: everything above is cleared, and a stale `top`
+/// would make every later return clear up to it again.
 ///
 /// # Safety
 /// A frame is on the stack; `src..src + n` are in the stack.
@@ -190,6 +191,7 @@ pub(super) unsafe fn pop_return<L: Lang>(th: &mut Thread<L>, src: usize, n: usiz
     th.handlers.truncate(f.handlers as usize);
     let hi = (f.extent as usize).max(th.top.min(th.stack.len()));
     let count = ret_move(th, src, n, f.func as usize, f.want, hi);
+    th.top = f.func as usize + count;
     (f, count)
 }
 

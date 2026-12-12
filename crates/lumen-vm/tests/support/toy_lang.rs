@@ -101,6 +101,8 @@ impl IcSlot for ToyIc {
 pub const EXT_ADDI: u8 = EXT_BASE;
 pub const EXT_JNIL: u8 = EXT_BASE + 1;
 pub const EXT_AWAIT: u8 = EXT_BASE + 2;
+/// `R(A) = top` (the thread's top slot, as a number).
+pub const EXT_TOP: u8 = EXT_BASE + 3;
 
 /// When prototypes compile: eager in the `*_jit` test binaries (the suite again with every
 /// prototype compiled at its first entry), else as `LUMEN_VM_JIT` says.
@@ -601,6 +603,10 @@ impl Lang for Toy {
                 dst: i.a() as u8,
                 want: 1,
             }),
+            EXT_TOP => {
+                th.set_slot(cx.base + i.a(), Value::Num(th.top() as f64));
+                Ok(ExtFlow::Next)
+            }
             op => Err(self.vm_error(VmError::BadOp(op))),
         }
     }

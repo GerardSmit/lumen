@@ -405,6 +405,30 @@ fn varargs() {
     assert_eq!(ok(&mut toy, &fwd, &args), [num(300.0)]);
 }
 
+/// A return to a caller wanting a fixed count leaves `top` after the results, not where the
+/// callee's arguments ended: every later return clears up to `top`, so a stale one made deep
+/// recursion with many arguments quadratic.
+#[test]
+fn fixed_count_return_resets_top() {
+    let mut toy = Toy::default();
+    let mut b = Builder::<Toy>::new("one", 0, true);
+    b.load_int(0, 1).unwrap();
+    b.abc(Op::Return, 0, 2, 0);
+    let one = func(build(b));
+    // outer(...): local x = one(...); return top
+    let mut b = Builder::<Toy>::new("outer", 0, true);
+    let k = b.konst(one);
+    b.load_k(0, k);
+    b.abc(Op::Varargs, 1, 0, 0);
+    b.abc(Op::Call, 0, 0, 2);
+    b.ext(EXT_TOP, 1, 0, 0);
+    b.abc(Op::Return, 1, 2, 0);
+    let outer = func(build(b));
+    let args: Vec<Value> = (0..300).map(|i| num(i as f64)).collect();
+    // `outer` sits at slot 0 with its 300 arguments below its base; `x` is its register 0.
+    assert_eq!(ok(&mut toy, &outer, &args), [num(302.0)]);
+}
+
 // ---- closures and upvalues -----------------------------------------------------------------
 
 #[test]

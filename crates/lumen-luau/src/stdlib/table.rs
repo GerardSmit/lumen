@@ -4,7 +4,7 @@ use crate::bind::{AnyArg, FuncArg, Multi, TableArg};
 use crate::error::{LResult, LuauError};
 use crate::obj::{new_table, table, table_mut, Obj};
 use crate::ops;
-use crate::runtime::{LuauCtx, Runtime};
+use crate::runtime::{LuauCtx, Runtime, MAX_STACK_SLOTS};
 use crate::table::Table;
 use crate::value::Value;
 use lumen_vm::heap::Gc;
@@ -27,14 +27,15 @@ fn seti(t: &Gc<Obj>, i: i64, v: Value) -> LResult<()> {
 }
 
 /// `unpack(t, i, j)` (shared by the global `unpack`).
-pub fn unpack_range(t: &Gc<Obj>, i: Option<i32>, e: Option<i32>) -> LResult<Multi> {
+pub fn unpack_range(rt: &Runtime, t: &Gc<Obj>, i: Option<i32>, e: Option<i32>) -> LResult<Multi> {
     let i = i.unwrap_or(1) as i64;
     let e = e.map_or_else(|| len(t), |e| e as i64);
     if i > e {
         return Ok(Multi(Vec::new()));
     }
     let n = (e - i) as u64;
-    if n >= i32::MAX as u64 || n + 1 >= 8000 {
+    // `lua_checkstack`: at most `LUAI_MAXCSTACK` results, and room on the thread's stack.
+    if n >= i32::MAX as u64 || n + 1 >= 8000 || rt.thread().top() + n as usize + 1 > MAX_STACK_SLOTS {
         return Err(LuauError::rt("too many results to unpack"));
     }
     let tb = table(t);
@@ -381,8 +382,8 @@ pub mod table_lib {
     }
 
     #[op]
-    pub fn unpack(t: TableArg, i: Option<i32>, j: Option<i32>) -> LResult<Multi> {
-        unpack_range(&t.0, i, j)
+    pub fn unpack(rt: &mut LuauCtx, t: TableArg, i: Option<i32>, j: Option<i32>) -> LResult<Multi> {
+        unpack_range(rt, &t.0, i, j)
     }
 
     #[op]

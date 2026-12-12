@@ -12,7 +12,21 @@ mod host;
 
 use lumen_luau::{Runtime, Value};
 
+/// Deep recursion in Luau nests native frames (metamethods, natives calling functions, coroutine
+/// resumes, the parser), up to the counted limits; a debug build's frames need more than the
+/// default main-thread stack for them.
 fn main() {
+    let worker = std::thread::Builder::new()
+        .name("lumen-luau".to_string())
+        .stack_size(lumen_common::stack::MAIN_THREAD_STACK_SIZE)
+        .spawn(real_main)
+        .expect("spawn main thread");
+    if worker.join().is_err() {
+        std::process::exit(101);
+    }
+}
+
+fn real_main() {
     let mut args = std::env::args().skip(1).peekable();
     let conformance = args.peek().is_some_and(|a| a == "--conformance");
     if conformance {

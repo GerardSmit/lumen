@@ -29,6 +29,9 @@ pub const MAX_NATIVE_DEPTH: u32 = 200;
 /// the thread's base.
 pub const MAX_CALLS: u32 = 19999;
 
+/// The most slots a thread's stack holds: upstream's `MAX_STACK_SIZE` (1 GiB of values).
+pub const MAX_STACK_SLOTS: usize = (1024 / 16) * 1024 * 1024;
+
 /// The runtime state (`lua_State` plus its global state). Natives take it as `&mut LuauCtx`.
 pub struct Runtime {
     /// The global table of the running thread (`getfenv(0)`), and of chunks loaded from now on.
@@ -97,8 +100,11 @@ pub struct Runtime {
     pub(crate) inext_fn: Option<Gc<Obj>>,
     /// Whether the code running is a native (a native it calls has no Luau caller to blame).
     pub(crate) in_native: bool,
-    /// Nested dispatch loops (natives and metamethods calling Luau).
+    /// Nested calls from Rust (natives and metamethods calling functions, coroutine resumes):
+    /// upstream's `nCcalls`, counted against [`MAX_NATIVE_DEPTH`].
     pub(crate) cnest: u32,
+    /// The error being raised is a "C stack overflow" (see [`Runtime::enter_ccall`]).
+    pub(crate) cstack_overflow: bool,
     /// Argument / result vectors for native calls, reused.
     pub(crate) bufs: Vec<Vec<Value>>,
     /// Built-in functions written in bytecode (`pcall`, `xpcall`, the native trampoline).
@@ -171,6 +177,7 @@ impl Runtime {
             inext_fn: None,
             in_native: false,
             cnest: 0,
+            cstack_overflow: false,
             bufs: Vec::new(),
             lib: None,
             compile_opts: crate::compile::Options::default(),
@@ -207,9 +214,7 @@ impl Runtime {
             };
             return match native {
                 Some(nf) => {
-                    if self.depth >= MAX_NATIVE_DEPTH {
-                        return Err(LuauError::rt("C stack overflow"));
-                    }
+                    self.enter_ccall()?;
                     self.depth += 1;
                     let prev = self.callee.replace(g.clone());
                     let from_native = std::mem::replace(&mut self.in_native, true);
@@ -217,6 +222,7 @@ impl Runtime {
                     self.in_native = from_native;
                     self.callee = prev;
                     self.depth -= 1;
+                    self.cnest -= 1;
                     if std::mem::take(&mut self.yield_req) {
                         return Err(LuauError::rt("attempt to yield across metamethod/C-call boundary"));
                     }
@@ -279,6 +285,23 @@ impl Runtime {
     /// `luaL_where(level)`.
     pub fn where_(&self, level: u32) -> String {
         self.where_hook.map_or(String::new(), |h| h(self, level))
+    }
+
+    /// Count a call from Rust (`luaD_call`'s `++nCcalls` and `luaD_checkCstack`): reaching
+    /// [`MAX_NATIVE_DEPTH`] is a "C stack overflow"; an error handler may go past it, up to
+    /// upstream's hard limit of an eighth more, then it fails with "error in error handling".
+    /// The caller decrements `cnest` when the call returns.
+    pub(crate) fn enter_ccall(&mut self) -> LResult<()> {
+        let n = self.cnest + 1;
+        if n == MAX_NATIVE_DEPTH {
+            self.cstack_overflow = true;
+            return Err(LuauError::rt("C stack overflow"));
+        }
+        if n >= MAX_NATIVE_DEPTH + (MAX_NATIVE_DEPTH >> 3) {
+            return Err(LuauError::thrown(Value::str("error in error handling")));
+        }
+        self.cnest = n;
+        Ok(())
     }
 
     /// Whether the running native was called by another native.

@@ -4,7 +4,7 @@
 use crate::bind::{Multi, TableArg};
 use crate::error::{LResult, LuauError};
 use crate::lang::FrameRef;
-use crate::obj::{new_table, table, table_mut, LuauFn, Obj, ObjKind};
+use crate::obj::{new_table, table, table_mut, Obj, ObjKind};
 use crate::runtime::{LuauCtx, Runtime};
 use crate::table::Table;
 use crate::value::Value;
@@ -137,10 +137,11 @@ pub mod env {
                     return Err(LuauError::rt("'setfenv' cannot change environment of given object"));
                 }
                 if let Value::Function(g) = &f {
-                    if let ObjKind::Closure(c) = &g.borrow().kind {
-                        // SAFETY: `c` is a live function object's closure; nothing holds its env.
-                        unsafe { LuauFn::set_env(&c.cl, t.0) };
-                    }
+                    let old = match &mut g.borrow_mut().kind {
+                        ObjKind::Closure(c) => c.env.replace(t.0),
+                        _ => None,
+                    };
+                    drop(old);
                 }
                 Ok(f)
             }

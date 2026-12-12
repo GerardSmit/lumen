@@ -164,9 +164,8 @@ pub fn setup(rt: &mut Runtime, name: &str) {
         rt.set_alloc_limit(DEFAULT_ALLOC_LIMIT);
     }
     lumen_luau::bind::install_module::<conformance::Module>(rt, None).expect("host functions");
-    if cfg!(debug_assertions) {
-        rt.set_global("limitedstack", Value::Bool(true));
-    }
+    // `limitedstack` stays unset in every profile: the call limits are counts, not native stack
+    // headroom, and `main` runs on a stack large enough for them in a debug build too.
     match name {
         "vector.luau" => setup_vector_helpers(rt),
         "userdata.luau" => udata::install(rt, &[("int64", "int64")]),
