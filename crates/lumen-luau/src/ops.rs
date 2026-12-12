@@ -203,6 +203,22 @@ pub fn concat(rt: &mut Runtime, a: &Value, b: &Value) -> LResult<Value> {
 /// `v1 .. v2 .. ... .. vn` (`luaV_concat`): right to left, runs of strings / numbers joined at
 /// once, `__concat` for the rest.
 pub fn concat_all(rt: &mut Runtime, vals: &[Value]) -> LResult<Value> {
+    if vals.iter().all(|v| matches!(v, Value::Str(_) | Value::Num(_))) {
+        let mut out = String::new();
+        let mut bytes: Vec<u8> = Vec::new();
+        for v in vals {
+            match v {
+                Value::Str(s) => bytes.extend_from_slice(s.as_bytes()),
+                Value::Num(n) => {
+                    out.clear();
+                    crate::number::push_num(&mut out, *n);
+                    bytes.extend_from_slice(out.as_bytes());
+                }
+                _ => unreachable!(),
+            }
+        }
+        return Ok(Value::str(bytes));
+    }
     let Some(mut acc) = vals.last().cloned() else {
         return Ok(Value::str(""));
     };
@@ -408,7 +424,7 @@ pub fn set_index(rt: &mut Runtime, t: &Value, k: &Value, v: Value) -> LResult<()
                 }
                 return table_mut(g)
                     .set(k.clone(), v)
-                    .map_err(|e| LuauError::rt(e.message()));
+                    .map_err(|e| e.error());
             }
             tm
         } else {
@@ -433,7 +449,7 @@ pub fn raw_set(t: &Gc<Obj>, k: Value, v: Value) -> LResult<()> {
     if tb.readonly {
         return Err(LuauError::rt("attempt to modify a readonly table"));
     }
-    tb.set(k, v).map_err(|e| LuauError::rt(e.message()))
+    tb.set(k, v).map_err(|e| e.error())
 }
 
 // ---- tostring ------------------------------------------------------------------------------------

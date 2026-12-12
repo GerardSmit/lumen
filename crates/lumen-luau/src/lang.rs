@@ -335,22 +335,45 @@ impl Runtime {
         Ok(new_function(p, Vec::new(), Some(self.globals.clone())))
     }
 
-    /// Run `f(args...)` as the main coroutine (upstream runs scripts with `lua_resume`, so they
-    /// are yieldable and `coroutine.running()` is their thread).
+    /// Run `f(args...)` as the main thread (upstream runs scripts with `lua_resume`, so they are
+    /// yieldable; `coroutine.running()` is nil there as on upstream's main thread). A yield out
+    /// of it is an error.
     pub fn run_main(&mut self, f: Value, args: &[Value]) -> LResult<Vec<Value>> {
+        self.run_main_with(f, args, |_| Err(LuauError::thrown(Value::str("thread yielded unexpectedly"))))
+    }
+
+    /// [`Runtime::run_main`], calling `on_yield` each time the script yields (with the main
+    /// thread suspended, so its frames can be inspected) and then resuming it with no values.
+    pub fn run_main_with(
+        &mut self,
+        f: Value,
+        args: &[Value],
+        mut on_yield: impl FnMut(&mut Runtime) -> LResult<()>,
+    ) -> LResult<Vec<Value>> {
         let co = new_coroutine(f);
         let Value::Thread(g) = &co else { unreachable!() };
         let prev = self.main_co.replace(g.clone());
-        let r = resume(self, g, args);
-        self.main_co = prev;
-        match r {
-            Ok(v) => {
-                if co_status(g) == CoStatus::Suspended {
-                    return Err(LuauError::thrown(Value::str("thread yielded unexpectedly")));
-                }
-                Ok(v)
+        let mut r = resume(self, g, args);
+        while r.is_ok() && co_status(g) == CoStatus::Suspended {
+            if let Err(e) = on_yield(self) {
+                self.main_co = prev;
+                return Err(e);
             }
-            Err(e) => Err(LuauError::thrown(e)),
+            r = resume(self, g, &[]);
+        }
+        self.main_co = prev;
+        r.map_err(LuauError::thrown)
+    }
+
+    /// The suspended main thread's frames (function, line), innermost first, for an
+    /// [`Runtime::run_main_with`] callback.
+    pub fn main_frames(&self) -> Vec<(Value, u32)> {
+        let Some(g) = &self.main_co else { return Vec::new() };
+        match &g.borrow().kind {
+            ObjKind::Thread(t) => t.th.as_ref().map_or_else(Vec::new, |th| {
+                frames_of(th).iter().map(|f| (f.func.clone(), f.line())).collect()
+            }),
+            _ => Vec::new(),
         }
     }
 }
@@ -1191,10 +1214,9 @@ impl Lang for Runtime {
                     unreachable!("SET_LIST on a non-table")
                 };
                 let n = if i.c() == 0 { th.top() - r(i.b()) } else { i.c() - 1 };
-                let mut tb = table_mut(&t);
-                for j in 0..n {
-                    let v = th.slot(r(i.b()) + j).clone();
-                    tb.set_int(i.aux as i64 + j as i64, v);
+                if n > 0 {
+                    let vals = (0..n).map(|j| th.slot(r(i.b()) + j).clone());
+                    table_mut(&t).set_list(i.aux as usize, vals);
                 }
             }
             extops::TO_STRING => {
@@ -1352,4 +1374,22 @@ impl Runtime {
     pub fn namecall_atom(&self) -> Option<&ByteStr> {
         self.namecall.as_ref()
     }
+}
+
+/// Upvalue `i` (0-based) of function `f`, read through its cell (`lua_getupvalue`); `None` for
+/// natives and out-of-range indices.
+pub fn upvalue(f: &Value, i: usize) -> Option<Value> {
+    let Value::Function(g) = f else { return None };
+    let v = match &g.borrow().kind {
+        ObjKind::Closure(c) => c.cl.upvals.get(i)?.clone(),
+        ObjKind::Native(n) => n.upvals.get(i)?.clone(),
+        _ => return None,
+    };
+    Some(match &v {
+        Value::Userdata(u) => match &u.borrow().kind {
+            ObjKind::Upval(c) => c.value.clone(),
+            _ => v.clone(),
+        },
+        _ => v,
+    })
 }

@@ -195,7 +195,12 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
   `iter_prep` / `iter_next` (generic `for` fast paths; `IterStep::Call` falls back to calling
   the generator), `ext` (`ExtCtx` → `ExtFlow::{Next, Jump, Suspend}`), `vm_error(VmError)`,
   `throw_at(exc, Site)` (once where raised, once per caller frame passed: positions,
-  tracebacks), `catchable`, `hot_entry` / `hot_backedge` (tier hooks), `frame_pool`.
+  tracebacks), `catchable`, `hot_entry` / `hot_backedge` (tier hooks), `frame_pool`. Defaulted
+  hooks a language may override: `get/set_global_fast_in` / `_slow_in` and `new_closure_in`
+  (per-closure environments, `getfenv`/`setfenv`), `for_coerce` (numeric `for` operands that
+  convert to numbers), `gc_step` (a collection point after allocating stores: `Concat`,
+  `NewClosure`). `Thread` exposes `FrameInfo { closure, func, base, .. }`, `yieldable`, `nest`,
+  `deliver_resume`, `catcher` (the handler a throw would land in) and `clear_above_top`.
 - **Execution**: `Thread<L>` is one register stack (a callee's registers start right after its
   arguments, so calls copy nothing), the frame stack, `exec::HandlerStack`, and the coroutine
   transfer state. `call(lang, th, f, args) -> Rets` (and `call1`) runs a call to completion,

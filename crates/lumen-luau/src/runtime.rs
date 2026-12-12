@@ -73,7 +73,7 @@ pub struct Runtime {
     pub(crate) trace_native: bool,
     /// The largest single allocation `table.create` may make, in bytes (0: no limit). Upstream's
     /// conformance runner fails large reallocations to test out-of-memory errors.
-    pub alloc_limit: usize,
+    pub(crate) alloc_limit: usize,
     /// Allocation (in bytes, roughly) since the last automatic collection; the loop's hooks
     /// collect once it passes `gc_threshold` ([`Runtime::gc_debt`]).
     pub(crate) gc_debt: usize,
@@ -314,6 +314,12 @@ impl Drop for Runtime {
 }
 
 impl Runtime {
+    /// The largest single allocation that succeeds (0: unlimited), as a host's limited allocator.
+    pub fn set_alloc_limit(&mut self, bytes: usize) {
+        self.alloc_limit = bytes;
+        crate::table::set_alloc_limit(bytes);
+    }
+
     /// Fail with upstream's out-of-memory error when `bytes` exceeds [`Runtime::alloc_limit`].
     pub fn check_alloc(&self, bytes: usize) -> LResult<()> {
         if self.alloc_limit != 0 && bytes > self.alloc_limit {

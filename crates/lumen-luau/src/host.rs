@@ -126,7 +126,7 @@ pub mod conformance {
     /// The largest allocation that succeeds (`reallocSizeLimit`; 0: the default 8 MiB).
     #[op]
     pub fn setallocationlimit(rt: &mut LuauCtx, n: f64) {
-        rt.alloc_limit = if n as usize == 0 { DEFAULT_ALLOC_LIMIT } else { n as usize };
+        rt.set_alloc_limit(if n as usize == 0 { DEFAULT_ALLOC_LIMIT } else { n as usize });
     }
 
     #[op]
@@ -157,7 +157,7 @@ const DEFAULT_ALLOC_LIMIT: usize = 8 << 20;
 /// Set up `rt` as `runConformance` does for script `name`.
 pub fn setup(rt: &mut Runtime, name: &str) {
     if matches!(name, "pcall.luau" | "tables.luau") {
-        rt.alloc_limit = DEFAULT_ALLOC_LIMIT;
+        rt.set_alloc_limit(DEFAULT_ALLOC_LIMIT);
     }
     lumen_luau::bind::install_module::<conformance::Module>(rt, None).expect("host functions");
     if cfg!(debug_assertions) {
@@ -169,4 +169,14 @@ pub fn setup(rt: &mut Runtime, name: &str) {
         _ => {}
     }
     rt.set_global("maxcstack", Value::Num(8000.0));
+}
+
+/// `ndebug_upvalues.luau`: at the yield, the yielding function's first upvalue is 5.
+pub fn ndebug_upvalues_yield(rt: &mut Runtime) -> LResult<()> {
+    let frames = rt.main_frames();
+    let f = frames.first().map(|(f, _)| f.clone()).unwrap_or_default();
+    match lumen_luau::lang::upvalue(&f, 0) {
+        Some(Value::Num(n)) if n == 5.0 => Ok(()),
+        v => Err(LuauError::thrown(Value::str(format!("upvalue 1 is {v:?}, expected 5")))),
+    }
 }

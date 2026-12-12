@@ -106,7 +106,8 @@ pub fn compile_with<L: CompileTarget>(
         cell: vec![false; chunk.upvals.len()],
         konst: vec![None; chunk.upvals.len()],
     };
-    compile_func::<L>(chunk, chunk_name, chunk_name, opts, &up, true)
+    let shapes = crate::shape::predict(chunk);
+    compile_func::<L>(chunk, chunk_name, chunk_name, opts, &shapes, &up, true)
 }
 
 /// Parse and compile source text.
@@ -198,13 +199,14 @@ fn compile_func<L: CompileTarget>(
     name: &str,
     chunk: &str,
     opts: &Options,
+    shapes: &crate::shape::Shapes,
     up: &Upvals,
     main: bool,
 ) -> Result<Rc<Proto<L>>, CompileError> {
-    match Func::<L>::new(f, name, chunk, opts, up, main, false).run() {
+    match Func::<L>::new(f, name, chunk, opts, shapes, up, main, false).run() {
         Ok(p) => Ok(p),
         Err(Fail::Err(e)) => Err(e),
-        Err(Fail::Far) => match Func::<L>::new(f, name, chunk, opts, up, main, true).run() {
+        Err(Fail::Far) => match Func::<L>::new(f, name, chunk, opts, shapes, up, main, true).run() {
             Ok(p) => Ok(p),
             Err(Fail::Err(e)) => Err(e),
             Err(Fail::Far) => Err(CompileError {
@@ -237,6 +239,7 @@ struct Func<'a, L: CompileTarget> {
     name: &'a str,
     chunk: &'a str,
     opts: &'a Options,
+    shapes: &'a crate::shape::Shapes,
     main: bool,
     far: bool,
     reg: Vec<u8>,
@@ -255,6 +258,7 @@ impl<'a, L: CompileTarget> Func<'a, L> {
         name: &'a str,
         chunk: &'a str,
         opts: &'a Options,
+        shapes: &'a crate::shape::Shapes,
         up: &'a Upvals,
         main: bool,
         far: bool,
@@ -266,6 +270,7 @@ impl<'a, L: CompileTarget> Func<'a, L> {
             name,
             chunk,
             opts,
+            shapes,
             main,
             far,
             reg: vec![NO_REG; f.locals.len()],
@@ -585,10 +590,10 @@ impl<'a, L: CompileTarget> Func<'a, L> {
             ExprKind::Function(f) => self.closure(f, None, t, e.line)?,
             ExprKind::Table(fields) => {
                 if temp {
-                    self.table(fields, t, e.line)?;
+                    self.table(e, fields, t, e.line)?;
                 } else {
                     let r = self.alloc(1, e.line)?;
-                    self.table(fields, r, e.line)?;
+                    self.table(e, fields, r, e.line)?;
                     self.mov(t, r);
                 }
             }
@@ -822,17 +827,55 @@ impl<'a, L: CompileTarget> Func<'a, L> {
         Ok(())
     }
 
-    fn table(&mut self, fields: &[TableField], t: u8, line: u32) -> R<()> {
-        let items = fields
+    /// The `(array, hash)` sizes upstream's compiler allocates a table constructor with.
+    fn table_alloc(&self, e: &Expr, fields: &[TableField]) -> (usize, usize) {
+        if fields.is_empty() {
+            let s = self.shapes.get(&(e as *const Expr as usize)).copied().unwrap_or_default();
+            return (s.0 as usize, s.1 as usize);
+        }
+        let items = fields.iter().filter(|f| matches!(f, TableField::Item(_))).count();
+        let mut hash = fields.len() - items;
+        let str_key = |k: &Expr| matches!(k.kind, ExprKind::Str(_));
+        let records = fields
             .iter()
-            .filter(|f| matches!(f, TableField::Item(_)))
+            .filter(|f| matches!(f, TableField::Pair(k, _) if str_key(k)))
             .count();
-        let pairs = fields.len() - items;
-        let multi_tail = matches!(fields.last(), Some(TableField::Item(e)) if e.is_multi());
-        let array = if multi_tail { items - 1 } else { items };
+        let mut index = 0usize;
+        if items == 0 && hash > 0 {
+            for f in fields {
+                if let TableField::Pair(k, _) = f {
+                    if self.const_of(k) == Some(Const::Num((index + 1) as f64)) {
+                        index += 1;
+                    }
+                }
+            }
+            if hash == records + index {
+                hash = records;
+            } else {
+                index = 0;
+            }
+        }
+        if items == 0 && index == 0 && hash == records && (1..=32).contains(&records) {
+            // A template table (`DUPTABLE`) is sized by its distinct keys.
+            let mut seen: Vec<&[u8]> = Vec::new();
+            for f in fields {
+                if let TableField::Pair(Expr { kind: ExprKind::Str(s), .. }, _) = f {
+                    if !seen.contains(&&s[..]) {
+                        seen.push(s);
+                    }
+                }
+            }
+            return (0, seen.len());
+        }
+        let vararg_tail = matches!(fields.last(), Some(TableField::Item(Expr { kind: ExprKind::Vararg, .. })));
+        (items - vararg_tail as usize + index, hash)
+    }
+
+    fn table(&mut self, e: &Expr, fields: &[TableField], t: u8, line: u32) -> R<()> {
+        let (array, hash) = self.table_alloc(e, fields);
         self.at(line);
         self.b.ext(extops::NEW_TABLE, t, 0, 0);
-        self.b.aux(extops::table_sizes(array, pairs));
+        self.b.aux(extops::table_sizes(array, hash));
         let start = self.free;
         let mut index = 1usize;
         let mut pending = 0usize;
@@ -1133,6 +1176,7 @@ impl<'a, L: CompileTarget> Func<'a, L> {
             name.unwrap_or(&f.name),
             self.chunk,
             self.opts,
+            self.shapes,
             &up,
             false,
         )?;

@@ -55,7 +55,10 @@ fn main() {
         return;
     }
     let script_args: Vec<Value> = args.map(Value::str).collect();
-    let r = rt.load(&src, &chunk).and_then(|f| rt.run_main(f, &script_args));
+    let r = rt.load(&src, &chunk).and_then(|f| match host_yield(conformance, &chunk) {
+        Some(cb) => rt.run_main_with(f, &script_args, cb),
+        None => rt.run_main(f, &script_args),
+    });
     match r {
         Ok(vals) if conformance => match vals.first() {
             Some(Value::Str(s)) if s.as_bytes() == b"OK" => println!("OK"),
@@ -84,5 +87,16 @@ fn print_protos(p: &lumen_vm::bytecode::Proto<Runtime>) {
     print!("{}", p.disassemble());
     for c in p.protos.iter() {
         print_protos(c);
+    }
+}
+
+/// The yield callback upstream's runner passes for a conformance script, if any.
+fn host_yield(conformance: bool, chunk: &str) -> Option<fn(&mut Runtime) -> lumen_luau::LResult<()>> {
+    if !conformance {
+        return None;
+    }
+    match chunk {
+        "=ndebug_upvalues.luau" => Some(host::ndebug_upvalues_yield),
+        _ => None,
     }
 }
