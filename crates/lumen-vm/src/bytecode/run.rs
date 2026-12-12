@@ -10,6 +10,7 @@
 use std::ptr;
 
 use super::insn::{a_of, b_of, c_of, d_of, e_of, op_of, Insn};
+use super::jit::{self, JitMode, Outcome};
 use super::lang::{CallOther, Callee, ExtCtx, ExtFlow, ForPart, IterStep, NativeCall, NativeRet, Site, VmError};
 use super::op::{ArithOp, CmpOp, Op, CAPTURE_REG, CMP_NEGATE, EXT_BASE};
 use super::thread::{Frame, Thread};
@@ -25,6 +26,7 @@ pub enum Exit<V> {
 }
 
 /// Push a frame for closure `c` whose window starts at slot `func` with `nargs` arguments.
+/// Returns whether to run the callee.s native code (see [`jit`]).
 ///
 /// # Safety
 /// `c` is the closure held by the value in slot `func`; the window is inside the stack.
@@ -36,7 +38,7 @@ pub(super) unsafe fn enter<L: Lang>(
     func: usize,
     nargs: usize,
     want: i32,
-) -> Result<(), L::Value> {
+) -> Result<bool, L::Value> {
     let p: &Proto<L> = &(*c).proto;
     let depth = th.frames.len() as u32 + 1;
     if over_depth(depth, th.max_depth, &mut th.limit) {
@@ -66,10 +68,40 @@ pub(super) unsafe fn enter<L: Lang>(
         handlers: th.handlers.len() as u32,
         want,
     });
-    if p.tier.entry_due(|| false) {
-        hot_entry(lang, p);
+    if p.tier.entry_due(|| eager(lang)) {
+        return Ok(entry_hook(lang, th, p));
     }
-    Ok(())
+    Ok(false)
+}
+
+/// Whether prototypes compile at their first entry or backedge.
+#[inline(always)]
+fn eager<L: Lang>(lang: &L) -> bool {
+    L::JIT.is_some() && lang.jit_mode() == JitMode::Eager
+}
+
+#[inline(always)]
+fn entry_hook<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) -> bool {
+    if L::JIT.is_some() && p.tier.fstate.get() == crate::exec::tier::FS_CODE {
+        return true;
+    }
+    if L::JIT.is_none() {
+        hot_entry(lang, p);
+        false
+    } else {
+        jit::on_entry(lang, th, p)
+    }
+}
+
+/// The native entry to take at loop header `pc` (0: none).
+#[inline(always)]
+fn backedge_hook<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, pc: usize) -> u32 {
+    if L::JIT.is_none() {
+        hot_backedge(lang, p, pc);
+        0
+    } else {
+        jit::on_backedge(lang, th, p, pc)
+    }
 }
 
 /// A vararg callee's frame starts above all its arguments; the fixed parameters move up and the
@@ -137,6 +169,20 @@ pub(super) unsafe fn ret_move<L: Lang>(
         *s.add(i) = Default::default();
     }
     count
+}
+
+/// Pop the innermost frame returning `n` values from slot `src`: the frame and the count placed
+/// for its caller (the caller sets `top`).
+///
+/// # Safety
+/// A frame is on the stack; `src..src + n` are in the stack.
+#[inline(always)]
+pub(super) unsafe fn pop_return<L: Lang>(th: &mut Thread<L>, src: usize, n: usize) -> (Frame<L>, usize) {
+    let f = th.frames.pop().unwrap_unchecked();
+    th.handlers.truncate(f.handlers as usize);
+    let hi = (f.extent as usize).max(th.top.min(th.stack.len()));
+    let count = ret_move(th, src, n, f.func as usize, f.want, hi);
+    (f, count)
 }
 
 /// Overwrite `*slot`, skipping drop glue for a trivial old value.
@@ -236,7 +282,7 @@ fn num_or_int<L: Lang>(v: &L::Value) -> Option<f64> {
 
 /// A comparison without calling back: numbers, integers, then the language's fast hook.
 #[inline(always)]
-fn cmp_fast<L: Lang>(op: CmpOp, x: &L::Value, y: &L::Value) -> Option<bool> {
+pub(super) fn cmp_fast<L: Lang>(op: CmpOp, x: &L::Value, y: &L::Value) -> Option<bool> {
     if let (Some(p), Some(q)) = (L::num(x), L::num(y)) {
         return Some(op.num(p, q));
     }
@@ -264,7 +310,7 @@ fn for_error<L: Lang>(lang: &mut L, regs: &[L::Value]) -> L::Value {
 
 #[cold]
 #[inline(never)]
-fn native<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, nargs: usize) -> Result<NativeRet, L::Value> {
+pub(super) fn native<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, nargs: usize) -> Result<NativeRet, L::Value> {
     th.floor = func + 1;
     th.top = func + 1 + nargs;
     lang.call_native(th, NativeCall { func, nargs })
@@ -272,7 +318,7 @@ fn native<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, nargs: usize) 
 
 #[cold]
 #[inline(never)]
-fn other<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, nargs: usize) -> Result<CallOther, L::Value> {
+pub(super) fn other<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, nargs: usize) -> Result<CallOther, L::Value> {
     th.floor = func + 1;
     th.top = func + 1 + nargs;
     lang.call_other(th, NativeCall { func, nargs })
@@ -280,7 +326,7 @@ fn other<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, nargs: usize) -
 
 /// A native's results (the top `n` slots) placed at `func` for a caller wanting `want`.
 #[inline]
-unsafe fn finish_native<L: Lang>(th: &mut Thread<L>, func: usize, n: usize, want: i32) {
+pub(super) unsafe fn finish_native<L: Lang>(th: &mut Thread<L>, func: usize, n: usize, want: i32) {
     let top = th.top;
     let n = n.min(top - func);
     let count = ret_move(th, top - n, n, func, want, top);
@@ -356,17 +402,25 @@ impl<L: Lang> FrameOps<()> for Unwinder<'_, L> {
 
 /// A throw at instruction `pc` of the innermost frame: `Ok` once a handler of this run caught
 /// it (the catching frame is innermost, its pc at the handler), `Err` with the stop frame
-/// popped when none did.
+/// popped when none did. `raised`: the instruction raised it (else it came out of a callee
+/// run outside this loop: native code's calls).
 #[cold]
 #[inline(never)]
-fn throw<L: Lang>(lang: &mut L, th: &mut Thread<L>, stop: usize, mut exc: L::Value, pc: usize) -> Result<(), L::Value> {
+fn throw<L: Lang>(
+    lang: &mut L,
+    th: &mut Thread<L>,
+    stop: usize,
+    mut exc: L::Value,
+    pc: usize,
+    raised: bool,
+) -> Result<(), L::Value> {
     let f = *th.frames.last().expect("frame");
     lang.throw_at(
         &mut exc,
         Site {
             proto: f.proto(),
             pc,
-            raised: true,
+            raised,
         },
     );
     if !L::catchable(&exc) {
@@ -391,18 +445,18 @@ fn throw<L: Lang>(lang: &mut L, th: &mut Thread<L>, stop: usize, mut exc: L::Val
     }
 }
 
-/// Run the innermost frame of `th` until frame `stop` returns or the thread suspends.
+/// Run the innermost frame of `th` until frame `stop` returns or the thread suspends, first
+/// throwing `pending` `(exception, pc, raised)` there (see [`throw`]). `jit_entry`:
+/// the frame was just entered and its native code is to run (see [`enter`]).
 #[inline(never)]
 pub(super) fn dispatch<L: Lang>(
     lang: &mut L,
     th: &mut Thread<L>,
     stop: usize,
-    pending: Option<L::Value>,
+    mut pending: Option<(L::Value, usize, bool)>,
+    jit_entry: bool,
 ) -> Result<Exit<L::Value>, L::Value> {
-    let mut pending: Option<(L::Value, usize)> = pending.map(|e| {
-        let pc = th.frames.last().map_or(0, |f| (f.pc as usize).saturating_sub(1));
-        (e, pc)
-    });
+    let mut start_native = jit_entry;
     // Only the instruction pointer, registers, constants and closure live in locals (they stay
     // in machine registers); everything else is re-derived from the frame on slower paths.
     let mut cl: *const Closure<L>;
@@ -489,16 +543,6 @@ pub(super) fn dispatch<L: Lang>(
             ip = ip.offset(d_of($w))
         };
     }
-    macro_rules! backedge {
-        () => {
-            if (*proto!()).tier.backedge_due(|| false) {
-                save!(pc!());
-                hot_backedge(lang, &*proto!(), pc!());
-                reload!();
-            }
-        };
-    }
-
     // SAFETY (whole loop): `Builder::finish` verified every register operand against
     // `max_stack`, every constant / upvalue / prototype / IC index, every branch target, and
     // that code cannot run past its end; `enter` sized the stack to the frame's extent, and
@@ -507,10 +551,54 @@ pub(super) fn dispatch<L: Lang>(
     // call or unwind changes.
     unsafe {
         'outer: loop {
-            if let Some((e, at)) = pending.take() {
-                throw(lang, th, stop, e, at)?;
+            // Return `$n` values from slot `$src` out of the innermost frame.
+            macro_rules! ret {
+                ($src:expr, $n:expr) => {{
+                    let (f, count) = pop_return(th, $src, $n);
+                    if th.frames.len() == stop {
+                        th.top = f.func as usize + count;
+                        return Ok(Exit::Return(count));
+                    }
+                    if f.want < 0 {
+                        th.top = f.func as usize + count;
+                    }
+                    load!();
+                }};
+            }
+            // Run the innermost frame's native code from entry `$k` (its pc saved).
+            macro_rules! native {
+                ($k:expr) => {{
+                    match jit::run(lang, th, $k) {
+                        Outcome::Resume => load!(),
+                        Outcome::Return(src, n) => ret!(src, n),
+                        Outcome::Throw(e, at, raised) => {
+                            pending = Some((e, at, raised));
+                            continue 'outer;
+                        }
+                    }
+                }};
+            }
+            macro_rules! backedge {
+                () => {
+                    if (*proto!()).tier.backedge_due(|| eager(lang)) {
+                        save!(pc!());
+                        let k = backedge_hook(lang, th, &*proto!(), pc!());
+                        if k != 0 {
+                            native!(k);
+                        } else {
+                            reload!();
+                        }
+                    }
+                };
+            }
+            if let Some((e, at, raised)) = pending.take() {
+                throw(lang, th, stop, e, at, raised)?;
             }
             load!();
+            if start_native {
+                start_native = false;
+                native!(0);
+            }
             loop {
                 let w = *ip;
                 ip = ip.add(1);
@@ -521,7 +609,7 @@ pub(super) fn dispatch<L: Lang>(
                             Err(e) => {
                                 let at = (*proto!()).insn_start(pc!() - 1);
                                 save!(at);
-                                pending = Some((e, at));
+                                pending = Some((e, at, true));
                                 continue 'outer;
                             }
                         }
@@ -623,8 +711,11 @@ pub(super) fn dispatch<L: Lang>(
                             match L::callee(&*th.stack.as_ptr().add(func)) {
                                 Callee::Closure(c) => {
                                     let c = c as *const Closure<L>;
-                                    tri!(enter(lang, th, c, func, nargs, want));
+                                    let nat = tri!(enter(lang, th, c, func, nargs, want));
                                     load!();
+                                    if nat {
+                                        native!(0);
+                                    }
                                     break;
                                 }
                                 Callee::Native => match tri!(native(lang, th, func, nargs)) {
@@ -656,25 +747,6 @@ pub(super) fn dispatch<L: Lang>(
                         }
                     }};
                 }
-                // Return `$n` values from slot `$src` out of the innermost frame.
-                macro_rules! ret {
-                    ($src:expr, $n:expr) => {{
-                        let (src, n): (usize, usize) = ($src, $n);
-                        let f = th.frames.pop().unwrap_unchecked();
-                        th.handlers.truncate(f.handlers as usize);
-                        let hi = (f.extent as usize).max(th.top.min(th.stack.len()));
-                        let count = ret_move(th, src, n, f.func as usize, f.want, hi);
-                        if th.frames.len() == stop {
-                            th.top = f.func as usize + count;
-                            return Ok(Exit::Return(count));
-                        }
-                        if f.want < 0 {
-                            th.top = f.func as usize + count;
-                        }
-                        load!();
-                    }};
-                }
-
                 let op = op_of(w);
                 if op >= EXT_BASE {
                     let start = pc!() - 1;
@@ -969,11 +1041,18 @@ pub(super) fn dispatch<L: Lang>(
                                     }
                                     let hi = (f.extent as usize).max(func + 1 + nargs);
                                     th.clear(dst + 1 + nargs, hi);
-                                    if let Err(e) = enter(lang, th, c, dst, nargs, f.want) {
-                                        th.frames.push(f);
-                                        tri!(Err(e));
+                                    match enter(lang, th, c, dst, nargs, f.want) {
+                                        Ok(nat) => {
+                                            load!();
+                                            if nat {
+                                                native!(0);
+                                            }
+                                        }
+                                        Err(e) => {
+                                            th.frames.push(f);
+                                            tri!(Err::<(), _>(e));
+                                        }
                                     }
-                                    load!();
                                     break;
                                 }
                                 Callee::Native => match tri!(native(lang, th, func, nargs)) {

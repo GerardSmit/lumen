@@ -8,6 +8,7 @@ mod coro;
 mod frame;
 mod guard;
 mod ic;
+pub mod native;
 pub mod tier;
 
 pub use coro::{Body, Coroutine, Delivery, Resumable, Resume, State, Suspend};

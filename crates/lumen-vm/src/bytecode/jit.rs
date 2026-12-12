@@ -1,0 +1,601 @@
+//! The shared JIT front end: a prototype of the shared register bytecode compiles to
+//! `lumen-codegen` IR (one native function per prototype, with an entry at pc 0 and one at every
+//! loop header), and the dispatch loop's tier hooks enter it at function entry or by on-stack
+//! replacement at a loop header. Every language on the loop gets it by describing its values in a
+//! [`JitSpec`] (`Lang::JIT`).
+//!
+//! # Contract
+//!
+//! **Native signature.** `extern "C" fn(frame: *mut Frame<L>) -> u64`, where [`Frame`] is
+//! `exec::JitFrame` with a [`Ctx`] (the language and thread) as the interpreter state, the
+//! prototype as the code unit and a [`Tail`]. `frame.resume` selects the entry: 0 is pc 0,
+//! `k` the `k`-th loop header of `Native::osr`.
+//!
+//! **Registers.** The frame's registers stay where the interpreter keeps them
+//! (`frame.slots`, reloaded after every helper call: a helper may grow the stack). A register
+//! whose writes all produce numbers (or all booleans) lives unboxed in an SSA variable; its slot
+//! then holds a trivially droppable value. Every other register lives in its slot and is read
+//! and written there, with the language's reference counting. Unboxed registers live at an
+//! entry are guarded there (`EXIT_ENTRY_FAIL` before anything ran on a mismatch); numeric ops on
+//! boxed operands guard the operand kinds and exit to the interpreter at the op's pc
+//! (speculation; `DEOPT_LIMIT` exits at one pc widen it to the generic path on recompile).
+//!
+//! **Exits** return `exec::tier::exit(pc, kind)` after writing every unboxed register back:
+//! `EXIT_RESUME` (continue interpreting at `pc`), `EXIT_RETURN` (run the `Return` at `pc`),
+//! `EXIT_THROW` (throw `frame.exception` at `pc`; `tail.raised == 0` when it came out of a
+//! bytecode callee) and `EXIT_ENTRY_FAIL`.
+//!
+//! **Helpers** are `extern "C"` functions generic over the language ([`helpers`]): they take the
+//! frame and the op's pc, run the interpreter's semantics for that op through the language's
+//! hooks, and return a status (`STATUS_OK`, `STATUS_THROW` with the exception in
+//! `frame.exception`, or [`STATUS_DEOPT`]: nothing was done, continue in the interpreter at the
+//! op). Calls run callees through a nested dispatch loop; on coroutine threads (a callee may
+//! yield) and when the native stack runs low they deopt instead, and the interpreter makes the
+//! call in its own loop.
+//!
+//! **Not compiled** (exits to the interpreter): `TailCall`, `Varargs`, `Yield`, and extension
+//! ops unless `Lang::jit_ext` lowers them to a helper call. Languages with integers
+//! (`Lang::HAS_INT`) are not compiled yet.
+
+mod analyze;
+mod helpers;
+mod translate;
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
+
+use super::insn::{a_of, b_of};
+use super::op::ArithOp;
+use super::thread::Thread;
+use super::{Insn, Lang, Proto};
+use crate::exec::native;
+use crate::exec::tier::{
+    exit_kind, exit_pc, note_deopt, CompileSlot, Starvation, EXIT_ENTRY_FAIL, EXIT_RESUME,
+    EXIT_RETURN, EXIT_THROW, FN_CALLS_PER_OP, FS_CODE, FS_COLD, FS_COMPILING, FS_DEAD,
+    FS_PENDING, MAX_COMPILES, MAX_ENTRY_FAILS, STARVED_BACKOFF,
+};
+use crate::exec::{JitFrame, SAFEPOINT_BUDGET};
+use crate::value::VALUE_LAYOUT;
+
+/// A helper status: nothing was done; continue in the interpreter at the op's pc.
+pub const STATUS_DEOPT: u32 = 2;
+
+/// Truthiness of the values of one tag ([`JitSpec::truth`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Truth {
+    True,
+    False,
+    /// The `bool` payload.
+    Bool,
+    /// A number: true unless it is zero (NaN is true).
+    Nonzero,
+    /// A number: true unless it is zero or NaN.
+    NonzeroNotNan,
+    /// Ask `Lang::truthy` (and `Lang::truthy_slow`) through a helper.
+    Slow,
+}
+
+/// Handles native code may count inline ([`JitSpec::rc`]): the strong count of the object a
+/// handle payload points to is the `u64` (`wide`) or `u32` at `offset`; a `sticky` count stays
+/// at its maximum. The last reference is always released by a helper (`Drop` runs in Rust).
+#[derive(Clone, Copy, Debug)]
+pub struct RcSpec {
+    /// Tags (bit `t`) whose payload is such a handle.
+    pub tags: u64,
+    pub offset: i32,
+    pub wide: bool,
+    pub sticky: bool,
+}
+
+/// What the shared JIT needs to know about a language's values (`Lang::JIT`). Values follow the
+/// layout contract of `value` (`VALUE_LAYOUT`): the tag byte, a number's `f64` and a handle's
+/// pointer at the payload offset, a `bool` at `bool_offset`. Every tag is below 64.
+#[derive(Clone, Copy, Debug)]
+pub struct JitSpec {
+    /// The tag of numbers: `Lang::num` is `Some` exactly for it, and `Lang::from_num` makes it.
+    pub num_tag: u8,
+    /// The tag of `Default::default()`, which `LoadNil` writes and `Lang::is_nil` tests.
+    pub nil_tag: u8,
+    /// Tags (bit `t`) whose values have no drop glue and copy as bits (`Lang::trivial`).
+    pub trivial: u64,
+    /// Truthiness by tag; tags past the end are [`Truth::Slow`].
+    pub truth: &'static [Truth],
+    /// Operators `Lang::arith_num` computes as plain IEEE arithmetic (always `Some`): inlined.
+    /// The others call `Lang::arith_num` through a helper.
+    pub ieee: &'static [ArithOp],
+    /// Inline reference counting, if the language's handles allow it.
+    pub rc: Option<RcSpec>,
+    /// Cells native code reads inline, if their layout allows it.
+    pub cell: Option<CellSpec>,
+}
+
+/// Cells (`Lang::new_cell`) whose value native code reads in place ([`JitSpec::cell`]):
+/// `Lang::cell_get` of a value with tag `tag` is a clone of the value at its handle payload plus
+/// `offset()` (a function: it may have to measure a layout Rust does not fix).
+#[derive(Clone, Copy, Debug)]
+pub struct CellSpec {
+    pub tag: u8,
+    pub offset: fn() -> i32,
+}
+
+impl JitSpec {
+    fn truth_of(&self, tag: u8) -> Truth {
+        self.truth.get(tag as usize).copied().unwrap_or(Truth::Slow)
+    }
+
+    fn is_ieee(&self, op: ArithOp) -> bool {
+        self.ieee.contains(&op)
+    }
+}
+
+/// Whether and when prototypes compile (`Lang::jit_mode`). `LUMEN_VM_JIT` selects it for
+/// languages that keep the default: `0` / `off`, `eager` (compile at the first entry or
+/// backedge), `background` (compile on the background thread), anything else `On`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JitMode {
+    Off,
+    /// Compile hot prototypes (call and backedge counters), synchronously.
+    On,
+    /// Compile every prototype at its first entry or loop backedge.
+    Eager,
+    /// As `On`, compiling on the background thread.
+    Background,
+}
+
+impl JitMode {
+    /// The mode `LUMEN_VM_JIT` asks for (read once).
+    pub fn from_env() -> JitMode {
+        static MODE: OnceLock<JitMode> = OnceLock::new();
+        *MODE.get_or_init(|| match std::env::var("LUMEN_VM_JIT").as_deref() {
+            Ok("0" | "off") => JitMode::Off,
+            Ok("eager") => JitMode::Eager,
+            Ok("background") => JitMode::Background,
+            _ => JitMode::On,
+        })
+    }
+}
+
+/// How native code runs an extension instruction (`Lang::jit_ext`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtJit {
+    /// Exit to the interpreter at the instruction.
+    Deopt,
+    /// Call `Lang::ext` through a helper. Every register it writes is in `writes` (`(first,
+    /// count)`), it never suspends, and it only continues at the next instruction or at
+    /// `branch`.
+    Call {
+        writes: Option<(u8, u8)>,
+        branch: Option<usize>,
+    },
+}
+
+/// The interpreter state a frame's helpers reach: the language and the thread.
+pub struct Ctx<L: Lang> {
+    pub(super) lang: *mut L,
+    pub(super) th: *mut Thread<L>,
+}
+
+/// The shared JIT's part of a [`Frame`].
+#[repr(C)]
+pub struct Tail {
+    /// Operands and result of `Lang::arith_num` calls.
+    pub scratch: [f64; 2],
+    /// The running closure's upvalues.
+    pub upvals: *const u8,
+    /// 0 when the exception of an `EXIT_THROW` came out of a bytecode callee (it passed this
+    /// frame rather than being raised by its op).
+    pub raised: u64,
+}
+
+/// The frame native code runs against.
+pub type Frame<L> = JitFrame<<L as Lang>::Value, Ctx<L>, Proto<L>, Tail>;
+
+/// Header offsets: equal for every language (the value is 16 bytes with 8-byte alignment).
+mod off {
+    use super::Tail;
+    use crate::exec::JitFrame;
+    use std::mem::offset_of;
+
+    #[repr(C, align(8))]
+    struct V16([u8; 16]);
+    type F = JitFrame<V16, (), (), Tail>;
+
+    pub(super) const EXCEPTION: i32 = offset_of!(F, exception) as i32;
+    pub(super) const SLOTS: i32 = offset_of!(F, slots) as i32;
+    pub(super) const CONSTS: i32 = offset_of!(F, consts) as i32;
+    pub(super) const RESUME: i32 = offset_of!(F, resume) as i32;
+    const TAIL: usize = offset_of!(F, tail);
+    pub(super) const SCRATCH: i32 = (TAIL + offset_of!(Tail, scratch)) as i32;
+    pub(super) const UPVALS: i32 = (TAIL + offset_of!(Tail, upvals)) as i32;
+    const _: () = assert!(EXCEPTION == 0);
+}
+
+const _: () = assert!(VALUE_LAYOUT.size == 16 && VALUE_LAYOUT.tag_offset == 0);
+
+/// One compiled prototype.
+pub(super) struct Native {
+    _keep: Box<dyn std::any::Any>,
+    entry: usize,
+    /// Loop header pcs: entry `k` (`frame.resume`) is `osr[k - 1]`.
+    osr: Vec<u32>,
+    /// Pcs of speculation guards (their resume exits count toward widening), sorted.
+    guarded: Vec<u32>,
+    /// Per entry: the unboxed registers live there and whether each is a number (else a bool).
+    entries: Vec<Vec<(u8, bool)>>,
+}
+
+impl Native {
+    fn osr_entry(&self, pc: usize) -> u32 {
+        self.osr
+            .iter()
+            .position(|&h| h as usize == pc)
+            .map_or(0, |k| k as u32 + 1)
+    }
+}
+
+/// A compile in flight on the background thread.
+struct Pending {
+    slot: Arc<CompileSlot<Result<native::Payload, String>>>,
+    rest: translate::Rest,
+    generation: u32,
+}
+
+/// Per-prototype JIT state (`Proto::jit`).
+#[derive(Default)]
+pub struct ProtoJit {
+    native: RefCell<Option<Rc<Native>>>,
+    compiles: Cell<u32>,
+    entry_fails: Cell<u32>,
+    deopts: RefCell<Vec<(u32, u32)>>,
+    /// Pcs whose speculation failed too often: they take the generic path.
+    widen_pcs: RefCell<Vec<u32>>,
+    /// Registers that stay boxed (their entry guards failed).
+    widen_regs: Cell<[u64; 4]>,
+    starved: Cell<Starvation>,
+    pending: RefCell<Option<Pending>>,
+}
+
+impl ProtoJit {
+    /// Whether native code is installed.
+    pub fn has_code(&self) -> bool {
+        self.native.borrow().is_some()
+    }
+
+    /// Compiles so far.
+    pub fn compiles(&self) -> u32 {
+        self.compiles.get()
+    }
+}
+
+fn log_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LUMEN_VM_JIT_LOG").is_some())
+}
+
+#[inline(always)]
+fn enabled<L: Lang>(lang: &L) -> bool {
+    L::JIT.is_some() && !L::HAS_INT && native::HAS_BACKEND && lang.jit_mode() != JitMode::Off
+}
+
+/// The frame entry counter of `p` fired (the frame is pushed, at pc 0): whether to run its
+/// native code now, compiling it first when it is due.
+#[cold]
+#[inline(never)]
+pub(super) fn on_entry<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) -> bool {
+    let st = p.tier.fstate.get();
+    if st != FS_CODE {
+        lang.hot_entry(p);
+    }
+    if !enabled(lang) {
+        return false;
+    }
+    match st {
+        FS_CODE => return true,
+        FS_DEAD => return false,
+        FS_COMPILING => {
+            poll(p);
+            return p.tier.fstate.get() == FS_CODE;
+        }
+        _ => {}
+    }
+    let mode = lang.jit_mode();
+    let calls = p.tier.calls.get();
+    let hot = calls >= FN_CALLS_PER_OP.saturating_mul(p.code.len() as u32);
+    if mode == JitMode::Eager || st == FS_PENDING || hot {
+        compile(lang, th, p, None);
+    }
+    p.tier.fstate.get() == FS_CODE
+}
+
+/// A backedge counter of `p` fired with the frame at loop header `pc`: the native entry to take
+/// there (0: keep interpreting), compiling first when due.
+#[cold]
+#[inline(never)]
+pub(super) fn on_backedge<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, pc: usize) -> u32 {
+    if !p.tier.has_code.get() {
+        lang.hot_backedge(p, pc);
+    }
+    if !enabled(lang) {
+        return 0;
+    }
+    match p.tier.fstate.get() {
+        FS_DEAD => return 0,
+        FS_COMPILING => poll(p),
+        FS_CODE => {}
+        _ => compile(lang, th, p, Some(pc)),
+    }
+    match &*p.jit.native.borrow() {
+        Some(n) => n.osr_entry(pc),
+        None => 0,
+    }
+}
+
+/// How a run of native code ended.
+pub(super) enum Outcome<V> {
+    /// Continue interpreting at the frame's pc.
+    Resume,
+    /// Return `n` values from slot `src` out of the frame.
+    Return(usize, usize),
+    /// Throw at instruction `pc`; `raised` unless it came out of a bytecode callee.
+    Throw(V, usize, bool),
+}
+
+/// Run the innermost frame's native code from entry `entry` (0: pc 0, `k`: the `k`-th loop
+/// header, with the frame's pc saved there).
+#[inline(never)]
+pub(super) fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32) -> Outcome<L::Value> {
+    // SAFETY: called with a frame on the stack.
+    let f = unsafe { *th.frames.last().unwrap_unchecked() };
+    let p: &Proto<L> = f.proto();
+    let Some(native) = p.jit.native.borrow().clone() else {
+        return Outcome::Resume;
+    };
+    let base = f.base as usize;
+    let mut ctx = Ctx {
+        lang: lang as *mut L,
+        th: th as *mut Thread<L>,
+    };
+    // SAFETY: the closure lives while its frame does.
+    let upvals = unsafe { (*f.closure).upvals.as_ptr() } as *const u8;
+    let mut jf: Frame<L> = JitFrame {
+        exception: Default::default(),
+        budget: SAFEPOINT_BUDGET,
+        // SAFETY: `enter` sized the stack to the frame's extent.
+        slots: unsafe { (*ctx.th).stack.as_mut_ptr().add(base) },
+        exit_depth: 0,
+        consts: p.consts.as_ptr(),
+        exit_hset: 0,
+        stack: std::ptr::null_mut(),
+        canon: 0,
+        interp: &mut ctx,
+        resume: entry as u64,
+        chunk: p,
+        pad2: 0,
+        tail: Tail {
+            scratch: [0.0; 2],
+            upvals,
+            raised: 1,
+        },
+    };
+    // SAFETY: the code was generated for this signature and `native` keeps it alive; helpers
+    // reach the language and thread only through `ctx` while it runs.
+    let word = unsafe {
+        let code = std::mem::transmute::<usize, native::Entry<Frame<L>>>(native.entry);
+        code(&mut jf)
+    };
+    let pc = exit_pc(word);
+    match exit_kind(word) {
+        EXIT_RESUME => {
+            // SAFETY: native code returns with its frame innermost.
+            unsafe { th.frames.last_mut().unwrap_unchecked().pc = pc as u32 };
+            if native.guarded.binary_search(&(pc as u32)).is_ok()
+                && note_deopt(&mut p.jit.deopts.borrow_mut(), pc)
+            {
+                p.jit.widen_pcs.borrow_mut().push(pc as u32);
+                retire(p, "deopts");
+            }
+            Outcome::Resume
+        }
+        EXIT_RETURN => {
+            let w = p.code[pc];
+            let src = base + a_of(w);
+            let b = b_of(w);
+            let n = if b != 0 { b - 1 } else { th.top.saturating_sub(src) };
+            Outcome::Return(src, n)
+        }
+        EXIT_THROW => {
+            let e = std::mem::take(&mut jf.exception);
+            // SAFETY: as above.
+            unsafe { th.frames.last_mut().unwrap_unchecked().pc = pc as u32 };
+            Outcome::Throw(e, pc, jf.tail.raised != 0)
+        }
+        _ => {
+            debug_assert_eq!(exit_kind(word), EXIT_ENTRY_FAIL);
+            entry_failed::<L>(th, p, &native, entry as usize, base);
+            Outcome::Resume
+        }
+    }
+}
+
+/// An entry guard failed: widen the registers whose values did not match, and recompile once
+/// it keeps happening.
+#[cold]
+fn entry_failed<L: Lang>(th: &Thread<L>, p: &Proto<L>, native: &Native, entry: usize, base: usize) {
+    let spec = L::JIT.expect("jit spec");
+    let mut wide = p.jit.widen_regs.get();
+    for &(r, num) in native.entries.get(entry).map_or(&[][..], |v| &v[..]) {
+        let v = &th.stack[base + r as usize];
+        let ok = match analyze::kind_of::<L>(&spec, v) {
+            analyze::Kind::Num => num,
+            analyze::Kind::Bool => !num,
+            _ => false,
+        };
+        if !ok {
+            wide[r as usize / 64] |= 1 << (r % 64);
+        }
+    }
+    p.jit.widen_regs.set(wide);
+    let n = p.jit.entry_fails.get() + 1;
+    p.jit.entry_fails.set(n);
+    if n >= MAX_ENTRY_FAILS {
+        retire(p, "entry guards");
+    }
+}
+
+/// Drop `p`'s native code (running activations keep their `Rc`) and let the tier state decide
+/// whether it compiles again.
+fn retire<L: Lang>(p: &Proto<L>, why: &str) {
+    if log_enabled() {
+        eprintln!("[vm-jit] retire {} ({why})", p.name);
+    }
+    p.jit.native.replace(None);
+    p.jit.entry_fails.set(0);
+    p.jit.deopts.borrow_mut().clear();
+    p.tier.has_code.set(false);
+    p.tier.retired(p.jit.compiles.get(), false);
+}
+
+/// Translate `p` and compile it (here, or on the background thread). `header`: the loop header
+/// whose backedge asked (its live registers' current values pick their kinds).
+fn compile<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, header: Option<usize>) {
+    let j = &p.jit;
+    if j.compiles.get() >= MAX_COMPILES {
+        p.tier.fstate.set(FS_DEAD);
+        return;
+    }
+    let now = p.tier.calls.get().wrapping_add(p.tier.ticks.get());
+    let starved = j.starved.get();
+    if starved.waits(now, lumen_os::jitmem::exec_freed_generation) {
+        return;
+    }
+    j.compiles.set(j.compiles.get() + 1);
+    // SAFETY: called with `p`'s frame innermost.
+    let f = unsafe { *th.frames.last().unwrap_unchecked() };
+    let regs = &th.stack[f.base as usize..f.extent as usize];
+    let hints = translate::Hints {
+        regs,
+        header,
+        widen_pcs: j.widen_pcs.borrow().clone(),
+        widen_regs: j.widen_regs.get(),
+    };
+    let built = match translate::build(p, &hints) {
+        Ok(b) => b,
+        Err(e) => {
+            if log_enabled() {
+                eprintln!("[vm-jit] {}: not compiled: {e}", p.name);
+            }
+            p.tier.fstate.set(FS_DEAD);
+            return;
+        }
+    };
+    let (func, rest) = built;
+    let cfg = native::config(16, None, None);
+    if lang.jit_mode() == JitMode::Background && native::worker::available() {
+        let slot = Arc::new(CompileSlot::default());
+        let s2 = slot.clone();
+        let job: native::worker::Job = Box::new(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| generate(func, &cfg)))
+                .unwrap_or_else(|_| Err("background compile panicked".into()));
+            s2.publish(r);
+        });
+        if let Err(job) = native::worker::send(job) {
+            job();
+        }
+        j.pending.replace(Some(Pending {
+            slot,
+            rest,
+            generation: p.tier.generation.get(),
+        }));
+        p.tier.fstate.set(FS_COMPILING);
+        return;
+    }
+    let slot = CompileSlot::default();
+    slot.publish(generate(func, &cfg));
+    let generated = slot.take().unwrap_or_else(|| Err("compile lost its result".into()));
+    install(p, generated, rest, &cfg);
+}
+
+/// The pure half of a compile.
+fn generate(mut func: lumen_codegen::Function, cfg: &native::Config) -> Result<native::Payload, String> {
+    lumen_codegen::verify::verify(&func).map_err(|e| format!("verify: {e}"))?;
+    lumen_codegen::opt::optimize(&mut func);
+    if std::env::var_os("LUMEN_VM_JIT_DUMP").is_some() {
+        eprintln!("{func}");
+    }
+    lumen_codegen::verify::verify(&func).map_err(|e| format!("verify after optimize: {e}"))?;
+    native::generate(func, cfg)
+}
+
+/// A background compile finished: install it (when `p` was not reset meanwhile).
+fn poll<L: Lang>(p: &Proto<L>) {
+    let done = p.jit.pending.borrow().as_ref().is_some_and(|q| q.slot.is_done());
+    if !done {
+        return;
+    }
+    let Some(q) = p.jit.pending.replace(None) else {
+        return;
+    };
+    if q.generation != p.tier.generation.get() {
+        p.tier.fstate.set(FS_COLD);
+        return;
+    }
+    let generated = q.slot.take().unwrap_or_else(|| Err("compile lost its result".into()));
+    install(p, generated, q.rest, &native::config(16, None, None));
+}
+
+fn install<L: Lang>(
+    p: &Proto<L>,
+    generated: Result<native::Payload, String>,
+    rest: translate::Rest,
+    cfg: &native::Config,
+) {
+    let loaded = generated.and_then(|payload| {
+        let externs = &rest.externs;
+        native::load(
+            payload,
+            cfg,
+            &|id, _| externs.get(id as usize).copied(),
+            &mut |_| false,
+        )
+    });
+    match loaded {
+        Ok(l) => {
+            if log_enabled() {
+                eprintln!("[vm-jit] {}: {} bytes, {} loop entries", p.name, l.len, rest.osr.len());
+            }
+            let mut s = p.jit.starved.get();
+            s.clear();
+            p.jit.starved.set(s);
+            p.jit.native.replace(Some(Rc::new(Native {
+                _keep: l.keep,
+                entry: l.entry,
+                osr: rest.osr,
+                guarded: rest.guarded,
+                entries: rest.entries,
+            })));
+            p.jit.entry_fails.set(0);
+            p.tier.fstate.set(FS_CODE);
+            p.tier.has_code.set(true);
+        }
+        Err(e) if e == lumen_os::jitmem::EXEC_EXHAUSTED => {
+            let mut s = p.jit.starved.get();
+            let now = p.tier.calls.get().wrapping_add(p.tier.ticks.get());
+            s.fail(now, STARVED_BACKOFF, lumen_os::jitmem::exec_freed_generation());
+            p.jit.starved.set(s);
+            p.jit.compiles.set(p.jit.compiles.get().saturating_sub(1));
+            p.tier.fstate.set(FS_COLD);
+        }
+        Err(e) => {
+            if log_enabled() {
+                eprintln!("[vm-jit] {}: compile failed: {e}", p.name);
+            }
+            p.tier.fstate.set(FS_DEAD);
+        }
+    }
+}
+
+/// The instruction at `pc` of `p` (verified code).
+fn insn_at<L: Lang>(p: &Proto<L>, pc: usize) -> Insn {
+    p.insn(pc).expect("verified instruction")
+}

@@ -13,7 +13,8 @@
 
 use std::cell::Cell;
 
-use super::op::{ArithOp, CmpOp};
+use super::jit::{ExtJit, JitMode, JitSpec};
+use super::op::{ArithOp, CmpOp, Op};
 use super::{Closure, Insn, Proto, Thread};
 use crate::exec::{IcSlot, Suspend};
 use crate::value::VmValue;
@@ -435,5 +436,28 @@ pub trait Lang: Sized + 'static {
     /// Where finished threads give their buffers back.
     fn frame_pool(&mut self) -> Option<&mut crate::exec::FramePool<Self::Value>> {
         None
+    }
+
+    // ---- JIT ----------------------------------------------------------------------------
+
+    /// How the shared JIT front end reads this language's values (see [`JitSpec`]); `None`
+    /// keeps every prototype interpreted (the tier hooks still run).
+    const JIT: Option<JitSpec> = None;
+    /// Whether and when prototypes compile; read at frame entries, so keep it cheap.
+    #[inline(always)]
+    fn jit_mode(&self) -> JitMode {
+        JitMode::from_env()
+    }
+    /// How native code runs extension instruction `insn`; the default exits to the
+    /// interpreter at its pc.
+    fn jit_ext(insn: &Insn) -> ExtJit {
+        let _ = insn;
+        ExtJit::Deopt
+    }
+    /// Whether the slow paths of core op `op` run as helper calls from native code (the
+    /// default) or exit to the interpreter.
+    fn jit_helper(op: Op) -> bool {
+        let _ = op;
+        true
     }
 }

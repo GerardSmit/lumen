@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
 
+use lumen_vm::bytecode::jit::{CellSpec, JitMode, JitSpec, RcSpec, Truth};
 use lumen_vm::bytecode::*;
 use lumen_vm::exec::{Coroutine, FramePool, IcSlot, Suspend};
 use lumen_vm::value::VmValue;
@@ -101,6 +102,37 @@ pub const EXT_ADDI: u8 = EXT_BASE;
 pub const EXT_JNIL: u8 = EXT_BASE + 1;
 pub const EXT_AWAIT: u8 = EXT_BASE + 2;
 
+/// When prototypes compile: eager in the `*_jit` test binaries (the suite again with every
+/// prototype compiled at its first entry), else as `LUMEN_VM_JIT` says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToyJit(pub JitMode);
+
+impl Default for ToyJit {
+    fn default() -> Self {
+        ToyJit(if env!("CARGO_CRATE_NAME").ends_with("_jit") {
+            JitMode::Eager
+        } else {
+            JitMode::from_env()
+        })
+    }
+}
+
+/// Where a `Value::Cell`'s value sits relative to the `Rc` pointer in its payload (`RefCell`'s
+/// layout is Rust's choice, so measure it).
+fn cell_offset() -> i32 {
+    let rc = Rc::new(RefCell::new(Value::Nil));
+    let value = rc.as_ptr() as usize;
+    let v = Value::Cell(rc);
+    // SAFETY: a handle's pointer is the payload word at offset 8.
+    let bits = unsafe { *((&v as *const Value as *const u8).add(8) as *const usize) };
+    (value - bits) as i32
+}
+
+/// Whether this binary forces eager compilation.
+pub fn jit_eager() -> bool {
+    ToyJit::default().0 == JitMode::Eager
+}
+
 #[derive(Default)]
 pub struct Toy {
     pub globals: Vec<Value>,
@@ -111,6 +143,7 @@ pub struct Toy {
     pub hot_entries: u32,
     pub hot_backedges: u32,
     pub global_misses: u32,
+    pub jit: ToyJit,
 }
 
 fn err(msg: impl Into<String>) -> Value {
@@ -159,6 +192,30 @@ impl Lang for Toy {
     type Value = Value;
     type Ic = ToyIc;
     type ProtoData = ();
+
+    const JIT: Option<JitSpec> = Some(JitSpec {
+        num_tag: 2,
+        nil_tag: 0,
+        trivial: 1 << 0 | 1 << 1 | 1 << 2 | 1 << 5,
+        truth: &[Truth::False, Truth::Bool, Truth::True, Truth::True, Truth::True, Truth::True, Truth::True, Truth::True, Truth::True],
+        ieee: &[ArithOp::Add, ArithOp::Sub, ArithOp::Mul, ArithOp::Div],
+        // `Rc`: the strong count is the first word of the allocation the pointer names.
+        rc: Some(RcSpec {
+            tags: 1 << 3 | 1 << 4 | 1 << 6 | 1 << 7 | 1 << 8,
+            offset: 0,
+            wide: true,
+            sticky: false,
+        }),
+        cell: Some(CellSpec {
+            tag: 7,
+            offset: cell_offset,
+        }),
+    });
+
+    #[inline(always)]
+    fn jit_mode(&self) -> JitMode {
+        self.jit.0
+    }
 
     #[inline(always)]
     fn num(v: &Value) -> Option<f64> {

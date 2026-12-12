@@ -1688,6 +1688,7 @@ dependencies = [
 name = "lumen-vm"
 version = "0.1.3"
 dependencies = [
+ "lumen-codegen",
  "lumen-common",
  "lumen-os",
 ]
