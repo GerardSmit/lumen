@@ -5,7 +5,9 @@
 //! arguments are ignored, as Lua does; an explicit `nil` for an optional parameter takes its
 //! default. A tuple result (and [`Multi`]) is multiple returns, `()` returns nothing. The
 //! receiver `This<T>` is the first argument (the `:` call's self), so a method's arguments
-//! count from `#2` in errors. [`lumen_bind::Index`] is 1-based. Errors are Luau errors with
+//! count from `#2` in errors. `#[proto(..)]` members become metamethods: `repr`/`str`, `len`, `eq`,
+//! `lt`, `le`, `call`, `setitem` (`__newindex`), `add`, `sub`, `mul`, `truediv`, `floordiv`, `mod`,
+//! `pow`, `neg`; `getitem` is `__index` consulted after the methods. [`lumen_bind::Index`] is 1-based. Errors are Luau errors with
 //! `luaL_argerror`'s wording.
 
 use crate::error::{LResult, LuauError};
@@ -522,12 +524,14 @@ impl Host for Luau {
         T::members(&mut members);
         let mut methods = Table::new();
         let mut mt = Table::new();
+        let mut getitem = None;
         for m in members.iter().filter(|m| m.desc.exposed_to(Self::NAME)) {
             let name = m.desc.fixed_name(Self::NAME).unwrap_or(m.desc.name);
             let f = new_native(name, m.entry, Vec::new());
             match m.desc.role {
                 Role::Constructor => methods.set_str("new", f),
                 Role::Setter => methods.set_str(&format!("set_{name}"), f),
+                Role::Proto("getitem") => getitem = getitem.or(Some(f)),
                 Role::Proto(p) => {
                     let event = match p {
                         "repr" | "str" => "__tostring",
@@ -536,6 +540,15 @@ impl Host for Luau {
                         "lt" => "__lt",
                         "le" => "__le",
                         "call" => "__call",
+                        "setitem" => "__newindex",
+                        "add" => "__add",
+                        "sub" => "__sub",
+                        "mul" => "__mul",
+                        "truediv" => "__div",
+                        "floordiv" => "__idiv",
+                        "mod" => "__mod",
+                        "pow" => "__pow",
+                        "neg" => "__unm",
                         _ => continue,
                     };
                     if mt.get_str(event.as_bytes()).is_nil() {
@@ -546,7 +559,11 @@ impl Host for Luau {
             }
         }
         let methods = new_table(methods);
-        mt.set_str("__index", methods.clone());
+        let index = match getitem {
+            Some(g) => new_native("__index", <Self as Host>::entry::<class_index::Op>(), vec![methods.clone(), g]),
+            None => methods.clone(),
+        };
+        mt.set_str("__index", index);
         mt.set_str("__type", Value::str(T::DESC.name_for(Self::NAME)));
         let mt = alloc(ObjKind::Table(mt));
         ctx.class_meta.insert(TypeId::of::<T>(), mt);
@@ -576,6 +593,17 @@ impl Host for Luau {
         }
         Ok(m)
     }
+}
+
+/// `__index` of a class with a `#[proto(getitem)]`: the methods first, then the item getter.
+#[lumen_bind::op(name = "__index")]
+fn class_index(rt: &mut crate::runtime::LuauCtx, this: Value, key: Value) -> LResult<Value> {
+    let ups = rt.callee_upvals();
+    let found = crate::ops::index(rt, &ups[0], &key)?;
+    if !found.is_nil() {
+        return Ok(found);
+    }
+    Ok(rt.call(&ups[1], &[this, key])?.into_iter().next().unwrap_or_default())
 }
 
 /// Install module `M` as the global `name` (or merge its functions into the globals when

@@ -84,6 +84,10 @@ pub struct Runtime {
     pub(crate) gc_work: usize,
     /// The continuation of a native yielding through [`Runtime::yield_with`].
     pub(crate) yield_cont: Option<Cont>,
+    /// What a wrapped native asked to do after it returns ([`crate::yieldable`]).
+    pub(crate) pending_next: Option<crate::yieldable::Next>,
+    /// How many times each coverage instruction ran, by prototype address and pc.
+    pub coverage: std::collections::HashMap<(usize, u32), u32>,
     /// [`Runtime::namecall_atom`].
     pub(crate) namecall: Option<lumen_vm::string::ByteStr>,
     /// The frames of the coroutine an uncaught error is leaving (`obj::Thread::dead_frames`).
@@ -159,6 +163,8 @@ impl Runtime {
             gc_stopped: false,
             gc_work: 0,
             yield_cont: None,
+            pending_next: None,
+            coverage: std::collections::HashMap::new(),
             namecall: None,
             dead_frames: Vec::new(),
             next_fn: None,
