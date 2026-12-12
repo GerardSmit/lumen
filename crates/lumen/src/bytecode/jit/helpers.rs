@@ -1323,11 +1323,11 @@ pub(crate) unsafe extern "C" fn generic(f: *mut JitFrame, pc: u32, base: u32, de
         }
     }
     let i = &mut *(*f).interp;
-    let env = &*(*f).env;
-    let this_val = &*(*f).this_val;
+    let env = &*(*f).tail.env;
+    let this_val = &*(*f).tail.this_val;
     let slots = std::slice::from_raw_parts_mut((*f).slots, chunk.n_slots);
     // A pooled buffer: this runs once per generic op on a hot loop's slow path.
-    let (spare, mut stack) = i.vm_pool.pop().unwrap_or_default();
+    let (spare, mut stack) = i.vm_pool.take();
     stack.clear();
     for d in base..depth {
         stack.push(std::ptr::replace((*f).stack.add(d), Value::Undefined));
@@ -1359,9 +1359,7 @@ pub(crate) unsafe extern "C" fn generic(f: *mut JitFrame, pc: u32, base: u32, de
     for (d, v) in stack.drain(..).take(keep).enumerate() {
         std::ptr::write((*f).stack.add(base + d), v);
     }
-    if i.vm_pool.len() < 64 {
-        i.vm_pool.push((spare, stack));
-    }
+    i.vm_pool.give(spare, stack);
     match r {
         Ok(_) => STATUS_OK,
         Err(e) => fail(f, e),
@@ -1430,7 +1428,7 @@ unsafe fn name_binding(
 
 pub(crate) unsafe extern "C" fn name_ptr(f: *mut JitFrame, n: u32, c: u32) -> *const Value {
     let chunk = &*(*f).chunk;
-    let env = &*(*f).env;
+    let env = &*(*f).tail.env;
     if c as usize >= chunk.name_caches.len() || n as usize >= chunk.names.len() {
         return std::ptr::null();
     }
@@ -1451,7 +1449,7 @@ pub(crate) unsafe extern "C" fn name_ptr(f: *mut JitFrame, n: u32, c: u32) -> *c
 
 pub(crate) unsafe extern "C" fn name_ptr_w(f: *mut JitFrame, n: u32, c: u32) -> *mut Value {
     let chunk = &*(*f).chunk;
-    let env = &*(*f).env;
+    let env = &*(*f).tail.env;
     if c as usize >= chunk.name_caches.len() || n as usize >= chunk.names.len() {
         return std::ptr::null_mut();
     }
@@ -1468,7 +1466,7 @@ pub(crate) unsafe extern "C" fn glob_ptr(
     c: u32,
 ) -> *mut crate::value::Property {
     let chunk = &*(*f).chunk;
-    let env = &*(*f).env;
+    let env = &*(*f).tail.env;
     let i = &*(*f).interp;
     if c as usize >= chunk.name_caches.len() || n as usize >= chunk.names.len() {
         return std::ptr::null_mut();
@@ -1671,7 +1669,7 @@ pub(crate) unsafe extern "C" fn cap_ptr(f: *mut JitFrame, n: u32) -> *mut Value 
     if n as usize >= chunk.names.len() {
         return std::ptr::null_mut();
     }
-    let env = &*(*f).env;
+    let env = &*(*f).tail.env;
     let bd = chunk.cap_binding_ptr(env, n);
     if (*bd).initialized {
         &mut (*bd).value
@@ -1690,7 +1688,7 @@ pub(crate) unsafe extern "C" fn load_name(
     dst: *mut Value,
 ) -> u32 {
     let chunk = &*(*f).chunk;
-    let env = &*(*f).env;
+    let env = &*(*f).tail.env;
     let i = &mut *(*f).interp;
     if let Some(v) = chunk
         .name_ic_hit(i, env, c)
@@ -1715,7 +1713,7 @@ pub(crate) unsafe extern "C" fn load_name_for_call(
     dst: *mut Value,
 ) -> u32 {
     let chunk = &*(*f).chunk;
-    let env = &*(*f).env;
+    let env = &*(*f).tail.env;
     let i = &mut *(*f).interp;
     // A depth-0 cache hit/fill can't have come through a `with` object: `this` is undefined.
     if let Some(v) = chunk
@@ -1743,7 +1741,7 @@ pub(crate) unsafe extern "C" fn store_name(
     src: *mut Value,
 ) -> u32 {
     let chunk = &*(*f).chunk;
-    let env = &*(*f).env;
+    let env = &*(*f).tail.env;
     let v = std::ptr::replace(src, Value::Undefined);
     match chunk.store_name_ic(&mut *(*f).interp, env, n, c, v) {
         Ok(()) => STATUS_OK,
@@ -1758,7 +1756,7 @@ pub(crate) unsafe extern "C" fn store_cap(
     init: u32,
 ) -> u32 {
     let chunk = &*(*f).chunk;
-    let env = &*(*f).env;
+    let env = &*(*f).tail.env;
     let v = std::ptr::replace(src, Value::Undefined);
     match chunk.store_cap_ic(&mut *(*f).interp, env, n, v, init != 0) {
         Ok(()) => STATUS_OK,
@@ -2223,7 +2221,7 @@ unsafe fn call_frame(
         clear(0);
         return Err(e);
     }
-    let mut rec = i.vm_frame_one.pop().unwrap_or_default();
+    let mut rec = i.vm_frame_one.take().unwrap_or_default();
     let seed = enter_frame(i, &mut rec, callee, this, instance.clone(), c, args, argc, true);
     clear(seed);
     let r = {
@@ -2252,9 +2250,7 @@ unsafe fn call_frame(
         (r, _) => r,
     };
     leave_frame(i, &mut rec);
-    if i.vm_frame_one.len() < 64 {
-        i.vm_frame_one.push(rec);
-    }
+    i.vm_frame_one.put(rec);
     let mut r = match r {
         Ok(VmStep::Done(v)) => Ok(v),
         Ok(VmStep::Await(_)) => Err(i.throw("TypeError", "compiled code awaited in a call")),
@@ -2675,7 +2671,7 @@ pub(crate) fn intrinsic_probe(
 }
 
 unsafe fn math_check(f: *mut JitFrame, pc: usize) -> Option<()> {
-    intrinsic_site(&*(*f).interp, &*(*f).chunk, &*(*f).env, pc).map(|_| ())
+    intrinsic_site(&*(*f).interp, &*(*f).chunk, &*(*f).tail.env, pc).map(|_| ())
 }
 
 pub(crate) unsafe extern "C" fn math_guard(f: *mut JitFrame, pc: u32) -> u32 {
@@ -2721,7 +2717,7 @@ pub(crate) unsafe extern "C" fn str_static_slow(
     dst: *mut Value,
 ) -> u32 {
     let i = &mut *(*f).interp;
-    let Some((recv, callee)) = intrinsic_site(i, &*(*f).chunk, &*(*f).env, pc as usize) else {
+    let Some((recv, callee)) = intrinsic_site(i, &*(*f).chunk, &*(*f).tail.env, pc as usize) else {
         let e = i.throw("TypeError", "compiled code used a bad String intrinsic");
         return fail(f, e);
     };
@@ -3234,7 +3230,7 @@ pub(crate) fn site_callee(i: &Interp, chunk: &Chunk, env: &Env, pc: usize) -> Op
 
 pub(crate) unsafe extern "C" fn fast_guard(f: *mut JitFrame, pc: u32, expect: *const ()) -> u32 {
     let chunk = &*(*f).chunk;
-    let env = &*(*f).env;
+    let env = &*(*f).tail.env;
     let i = &*(*f).interp;
     // The common free-name callee, compared in place (no clone of the function object).
     if let Some(&Op::LoadNameForCall(_, c)) = chunk.ops.get(pc as usize) {
@@ -3651,8 +3647,8 @@ unsafe fn ta_view_code(f: *mut JitFrame, v: *const Value, write: u32) -> u32 {
     } else {
         buf.as_ptr_ro() as *mut u8
     };
-    (*f).ta_data = base.add(info.offset);
-    (*f).ta_len = len;
+    (*f).tail.ta_data = base.add(info.offset);
+    (*f).tail.ta_len = len;
     code
 }
 
@@ -3667,8 +3663,8 @@ pub(crate) unsafe extern "C" fn dv_view(f: *mut JitFrame, v: *const Value, pc: u
     };
     match crate::builtins::dataview::dv_jit_view(&mut *(*f).interp, o, name) {
         Some((data, len)) => {
-            (*f).ta_data = data;
-            (*f).ta_len = len;
+            (*f).tail.ta_data = data;
+            (*f).tail.ta_len = len;
             1
         }
         None => 0,
@@ -3741,15 +3737,15 @@ pub(crate) unsafe fn finish_exit(
 ) -> Result<Value, Abrupt> {
     use crate::bytecode::{drive_vm, VmStep};
     let chunk = &*(*nf).chunk;
-    let env = &*(*nf).env;
-    let this_val = &*(*nf).this_val;
+    let env = &*(*nf).tail.env;
+    let this_val = &*(*nf).tail.this_val;
     let slots = std::slice::from_raw_parts_mut((*nf).slots, chunk.n_slots);
     let area = (*nf).stack;
     let native = super::find_native(chunk, entry);
     // Exits of replaced code are not counted against the current code.
     let current = chunk.jit.dentry.get() == entry;
-    let kind = word & 0xff;
-    let exit_pc = (word >> 8) as usize;
+    let kind = exit_kind(word);
+    let exit_pc = exit_pc(word);
     let depth = (*nf).exit_depth as usize;
     let mut stack: Vec<Value> = Vec::new();
     let mut pc = 0usize;
@@ -3839,7 +3835,7 @@ pub(crate) unsafe fn finish_exit(
 
 pub(crate) unsafe extern "C" fn name_word(f: *mut JitFrame, n: u32, c: u32) -> usize {
     let chunk = &*(*f).chunk;
-    let env = &*(*f).env;
+    let env = &*(*f).tail.env;
     let i = &*(*f).interp;
     match name_value(i, chunk, env, n, c) {
         // The payload word as a `Value` stores it (what call sites compare).
@@ -3871,8 +3867,8 @@ pub(crate) unsafe extern "C" fn inline_finish(
     site: *const super::InlineSite,
 ) -> u32 {
     let chunk = &*(*nf).chunk;
-    let pc = (word >> 8) as usize;
-    if word & 0xff == EXIT_RESUME {
+    let pc = exit_pc(word);
+    if exit_kind(word) == EXIT_RESUME {
         super::count_exit(chunk, pc, "inlined");
         if !matches!(chunk.ops.get(pc), Some(Op::Throw)) {
             super::inline_note(&*site);
@@ -3902,11 +3898,11 @@ pub(crate) unsafe extern "C" fn inline_commit(nf: *mut JitFrame, s: *const super
     (*nf).stack = slots.add(s.n_slots);
     (*nf).consts = s.consts as *const Value;
     (*nf).chunk = s.chunk as *const crate::bytecode::Chunk;
-    (*nf).shadow = super::shadow(i);
+    (*nf).tail.shadow = super::shadow(i);
     std::ptr::write(std::ptr::addr_of_mut!((*nf).exception), Value::Undefined);
     (*nf).exit_hset = 0;
     if s.eager & super::FL_ENV == 0 {
-        (*nf).env = (*(s.cell as *const super::SiteCell)).env as *const Env;
+        (*nf).tail.env = (*(s.cell as *const super::SiteCell)).env as *const Env;
     }
     if s.eager & super::FL_BUDGET == 0 {
         (*nf).budget = super::safepoint_budget();
@@ -3917,7 +3913,7 @@ pub(crate) unsafe extern "C" fn inline_commit(nf: *mut JitFrame, s: *const super
     if s.eager & super::FL_THIS == 0 {
         // A `Value::Undefined` at a fixed address, as the site's `this` of calls without one.
         static UNDEFINED: [u64; 2] = [0, 0];
-        (*nf).this_val = UNDEFINED.as_ptr() as *const Value;
+        (*nf).tail.this_val = UNDEFINED.as_ptr() as *const Value;
     }
     i.depth += 1;
     (*save).strict = std::mem::replace(&mut i.strict, s.strict);
@@ -3931,7 +3927,7 @@ pub(crate) unsafe extern "C" fn inline_commit(nf: *mut JitFrame, s: *const super
             std::mem::take(&mut i.new_target),
         );
     }
-    (*(*nf).shadow).top = save as usize + s.size.get();
+    (*(*nf).tail.shadow).top = save as usize + s.size.get();
     (*rec).fn_ptr = (*(s.cell as *const super::SiteCell)).fn_ptr;
     (*rec).coro = i.cur_coro;
     (*rec).flags = if s.strict { REC_STRICT } else { 0 };
@@ -3953,7 +3949,7 @@ pub(crate) unsafe extern "C" fn inline_uncommit(nf: *mut JitFrame, s: *const sup
         i.fn_frames.pop();
     }
     i.jit_frames = (*rec).link;
-    (*(*nf).shadow).top = save as usize;
+    (*(*nf).tail.shadow).top = save as usize;
     if !s.arrow {
         // (The callee left `new.target` `undefined`, see `build::call`.)
         i.new_target = std::ptr::replace(
@@ -4284,7 +4280,7 @@ unsafe fn frame_slots<'a>(f: *mut JitFrame) -> &'a mut [Value] {
 
 pub(crate) unsafe extern "C" fn blk_new(f: *mut JitFrame, dst: u32, parent: u32) {
     use crate::bytecode::block_env;
-    block_env::new_env(&*(*f).env, frame_slots(f), dst as u16, parent as u16);
+    block_env::new_env(&*(*f).tail.env, frame_slots(f), dst as u16, parent as u16);
 }
 
 pub(crate) unsafe extern "C" fn blk_copy(f: *mut JitFrame, s: u32) {
@@ -4407,7 +4403,7 @@ pub(crate) unsafe extern "C" fn make_closure(
     dst: *mut Value,
 ) {
     let i = &mut *(*f).interp;
-    let v = crate::bytecode::make_closure(i, &*(*f).chunk, fidx, name, &*(*f).env);
+    let v = crate::bytecode::make_closure(i, &*(*f).chunk, fidx, name, &*(*f).tail.env);
     std::ptr::write(dst, v);
 }
 

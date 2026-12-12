@@ -40,7 +40,7 @@ fn dead_chunks() -> usize {
             .borrow()
             .iter()
             .filter_map(std::rc::Weak::upgrade)
-            .filter(|chunk| chunk.jit.fstate.get() == FS_DEAD)
+            .filter(|chunk| chunk.jit.tier.fstate.get() == FS_DEAD)
             .count()
     })
 }

@@ -120,8 +120,13 @@ pub(crate) fn pending_frames(_: &Interp) -> Vec<FnFrame> {
 
 pub(crate) fn evict_coro_frames(_: &mut Interp, _: u32) {}
 
-#[derive(Default)]
 pub(crate) struct EngineJit;
+
+impl EngineJit {
+    pub(crate) fn new(_trim_generation: u64) -> EngineJit {
+        EngineJit
+    }
+}
 
 #[inline(always)]
 pub(crate) fn trim_check(_: &Interp) {}

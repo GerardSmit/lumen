@@ -13,6 +13,8 @@ license.workspace = true
 lumen-codegen = { path = "../lumen-codegen", optional = true }
 lumen-common = { path = "../lumen-common", features = ["deflate"] }
 lumen-os = { path = "../lumen-os" }
+# The shared VM core (frames, handlers, coroutines, tier state, IC pages); see docs/lumen-vm.md.
+lumen-vm = { path = "../lumen-vm" }
 # Ed25519 verification of signed native images (`aot-native`); no asymmetric backends needed.
 lumen-crypto = { path = "../lumen-crypto", default-features = false, features = ["signatures-only"], optional = true }
 # The language-neutral binding framework (`#[lumen_bind::op]`, `#[class]`, `#[module]`); the

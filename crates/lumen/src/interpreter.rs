@@ -963,13 +963,13 @@ pub struct Interp {
     pub(crate) tier_threshold: u32,
     /// Recycled (slots, operand stack) buffers for bytecode-VM activations, so a hot call tree
     /// doesn't allocate two `Vec`s per call (see `bytecode::run`).
-    pub(crate) vm_pool: Vec<(Vec<Value>, Vec<Value>)>,
+    pub(crate) vm_pool: lumen_vm::exec::FramePool<Value>,
     /// Recycled inline-frame stacks for `bytecode::drive_vm` (bytecode→bytecode calls run as
     /// frames on the caller's loop), so a root run doesn't allocate one per call tree.
-    pub(crate) vm_frame_pool: Vec<Vec<crate::bytecode::InlineFrame>>,
+    pub(crate) vm_frame_pool: lumen_vm::exec::Pool<Vec<crate::bytecode::InlineFrame>, 16>,
     /// Recycled single frame records for `bytecode::call_compiled` (`Interp::call`'s shortcut),
     /// boxed so taking and returning one moves a pointer rather than the record.
-    pub(crate) vm_frame_one: Vec<Box<crate::bytecode::InlineFrame>>,
+    pub(crate) vm_frame_one: lumen_vm::exec::Pool<Box<crate::bytecode::InlineFrame>, 64>,
     /// Megamorphic stub cache: a global open-addressed table keyed by (receiver shape, site name
     /// pointer) holding the last derived [`crate::bytecode::IcState`] for that pair. Probed when
     /// both of a site's ways miss, so a site rotating through more receiver shapes than it has
@@ -2143,9 +2143,9 @@ impl Interp {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(if cfg!(target_arch = "wasm32") { 0 } else { 8 }),
-            vm_pool: Vec::new(),
-            vm_frame_pool: Vec::new(),
-            vm_frame_one: Vec::new(),
+            vm_pool: lumen_vm::exec::FramePool::new(),
+            vm_frame_pool: lumen_vm::exec::Pool::new(),
+            vm_frame_one: lumen_vm::exec::Pool::new(),
             stub_cache: std::cell::RefCell::new(
                 vec![std::cell::Cell::new(StubEntry::default()); STUB_CACHE_MIN].into_boxed_slice(),
             ),
@@ -2224,7 +2224,7 @@ impl Interp {
             jit_frames: 0,
             jit_shadow: None,
             jit_stats: std::cell::Cell::new(crate::JitStats::default()),
-            jit_evict: crate::bytecode::jit::EngineJit::default(),
+            jit_evict: crate::bytecode::jit::EngineJit::new(lumen_os::jitmem::exec_trim_generation()),
             #[cfg(feature = "bench")]
             jit_compilations: std::cell::RefCell::new(Vec::new()),
             jit_mode: crate::JitMode::Hot,
@@ -4625,8 +4625,8 @@ impl Interp {
         cache: &'a std::cell::Cell<crate::bytecode::IcState>,
         k: usize,
     ) -> &'a std::cell::Cell<crate::bytecode::IcState> {
-        debug_assert!(k < crate::bytecode::PROP_IC_WAYS);
-        unsafe { &*(cache as *const std::cell::Cell<crate::bytecode::IcState>).add(k) }
+        // SAFETY: `cache` is a site's first way (see `Compiler::new_cache`) and `k` a way index.
+        unsafe { crate::bytecode::PropCaches::way(cache, k) }
     }
 
     /// Install `st` as way 1 of the site, demoting the existing ways one step (LRU-ish: a site
@@ -4637,10 +4637,8 @@ impl Interp {
         cache: &std::cell::Cell<crate::bytecode::IcState>,
         st: crate::bytecode::IcState,
     ) {
-        for k in (1..crate::bytecode::PROP_IC_WAYS).rev() {
-            self.ic_way(cache, k).set(self.ic_way(cache, k - 1).get());
-        }
-        cache.set(st);
+        // SAFETY: as `ic_way`.
+        unsafe { crate::bytecode::PropCaches::insert(cache, st) }
     }
 
     /// One way's shape fast path: a `depth == 0` (own), `depth == 1` (immediate-prototype, e.g.
@@ -7045,9 +7043,9 @@ impl Interp {
     /// remaining headroom.
     #[inline]
     pub(crate) fn stack_guard(&mut self) -> bool {
-        match crate::stack::headroom() {
-            Some(room) => {
-                self.depth_limit = crate::stack::depth_cap(self.depth, room, self.max_depth);
+        match lumen_vm::exec::depth_ceiling(self.depth, self.max_depth) {
+            Some(limit) => {
+                self.depth_limit = limit;
                 false
             }
             None => true,
@@ -7115,7 +7113,7 @@ impl Interp {
         args: &[Value],
     ) -> Result<Value, Abrupt> {
         self.depth += 1;
-        if self.depth > self.max_depth || (self.depth >= self.depth_limit && self.stack_guard()) {
+        if lumen_vm::exec::over_depth(self.depth, self.max_depth, &mut self.depth_limit) {
             self.depth -= 1;
             return Err(self.throw("RangeError", "Maximum call stack size exceeded"));
         }

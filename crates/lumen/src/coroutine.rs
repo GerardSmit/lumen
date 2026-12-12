@@ -27,33 +27,74 @@ use std::sync::Mutex;
 
 use crate::interpreter::Interp;
 use crate::value::Value;
+use lumen_vm::exec::Resumable;
 
-/// Driver → generator: resume the body.
-pub enum Resume {
-    /// `next(v)` — the `yield` expression evaluates to `v`.
-    Next(Value),
-    /// `return(v)` — inject a return completion at the suspended `yield`.
-    Return(Value),
-    /// `throw(e)` — inject a throw at the suspended `yield`.
-    Throw(Value),
+/// Driver → generator: resume the body (`next(v)`, `return(v)`, `throw(e)` at the suspended
+/// `yield` / `await`).
+pub type Resume = lumen_vm::exec::Resume<Value>;
+
+/// Generator → driver: the body parked (`yield v`, `await v`) or finished (`Done`, `Throw`).
+pub type Suspend = lumen_vm::exec::Suspend<Value>;
+
+/// A [`Resume`] crossing to a coroutine thread. It carries `Value`s (which hold non-`Send`
+/// `Rc`s); the transfer is sound because of the strict ping-pong: a value is produced on one
+/// side only after the other side has parked, so it is never touched on two threads at once.
+struct Handoff(Resume);
+unsafe impl Send for Handoff {}
+
+/// Where a suspended JS body (bytecode [`VmCoro`](crate::bytecode::VmCoro) or ahead-of-time
+/// native code) is parked, from the op at or before its pc.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Parked {
+    /// Before the first statement of a generator (or an async body not yet started).
+    Start,
+    /// At an `await`: the resume value is the settled result.
+    Await,
+    /// At a `yield`: the resume pushes `[received, returning]`.
+    Yield,
+    /// At a `yield*` step: the resume pushes `[received, mode]` and re-runs it.
+    Delegate,
 }
 
-// `Resume`/`Suspend` carry `Value`s (which hold non-`Send` `Rc`s). Transferring them across the
-// channel is sound because of the strict ping-pong: a value is produced on one side only after the
-// other side has parked, so it is never touched on two threads at once.
-unsafe impl Send for Resume {}
-unsafe impl Send for Suspend {}
-
-/// Generator → driver: the body parked or finished.
-pub enum Suspend {
-    /// `yield v` — parked, produced `v` (a generator value).
-    Yield(Value),
-    /// `await v` — parked waiting for `v` to settle (async functions/generators).
-    Await(Value),
-    /// The body ran to completion / `return v`.
-    Done(Value),
-    /// The body threw `e` and it escaped.
-    Throw(Value),
+/// Deliver `signal` to a body that has run before and is parked at `parked`: push what its
+/// resume op expects onto its operand stack, raise a throw at the suspension (a rejected await,
+/// `gen.throw(e)`), or complete it without running (`return(v)` outside a `yield`).
+pub(crate) fn deliver(
+    parked: Parked,
+    signal: Resume,
+    stack: &mut Vec<Value>,
+) -> lumen_vm::exec::Delivery<Value> {
+    use lumen_vm::exec::Delivery;
+    let run = Delivery::Run {
+        pending_throw: None,
+    };
+    match signal {
+        Resume::Next(v) => {
+            match parked {
+                Parked::Yield => stack.extend([v, Value::Bool(false)]),
+                Parked::Delegate => stack.extend([v, Value::Num(0.0)]),
+                // The settled value of the await we parked at.
+                _ => stack.push(v),
+            }
+            run
+        }
+        Resume::Throw(e) if parked == Parked::Delegate => {
+            stack.extend([e, Value::Num(1.0)]);
+            run
+        }
+        Resume::Throw(e) => Delivery::Run {
+            pending_throw: Some(e),
+        },
+        Resume::Return(v) if parked == Parked::Yield => {
+            stack.extend([v, Value::Bool(true)]);
+            run
+        }
+        Resume::Return(v) if parked == Parked::Delegate => {
+            stack.extend([v, Value::Num(2.0)]);
+            run
+        }
+        Resume::Return(v) => Delivery::Finish(Suspend::Done(v)),
+    }
 }
 
 /// A `*mut Interp` carried to the generator thread. Sound only under the strict ping-pong handoff:
@@ -78,7 +119,7 @@ unsafe impl Send for WorkerMessage {}
 /// The generator-thread side of the channels, kept in the worker thread's TLS.
 struct Yielder {
     suspend_tx: Sender<WorkerMessage>,
-    resume_rx: Receiver<Resume>,
+    resume_rx: Receiver<Handoff>,
 }
 
 thread_local! {
@@ -105,8 +146,8 @@ pub fn in_async_gen() -> bool {
 
 /// The driver side of one coroutine, stored on the generator object in `Interp.generators`. Either
 /// an OS-thread-backed coroutine (generators, and async bodies the bytecode compiler declined) or a
-/// bytecode [`VmCoro`](crate::bytecode::VmCoro) (async bodies that compile) — both drive the same
-/// way, so `drive_async`/`drive_generator` are agnostic.
+/// frame-based one (bytecode [`VmCoro`](crate::bytecode::VmCoro), ahead-of-time native code) —
+/// all implement [`lumen_vm::exec::Resumable`], so `drive_async`/`drive_generator` are agnostic.
 pub enum Coroutine {
     Thread(ThreadCoro),
     Vm(crate::bytecode::VmCoro),
@@ -162,27 +203,51 @@ impl Coroutine {
     #[inline]
     pub fn done(&self) -> bool {
         match self {
-            Coroutine::Thread(c) => c.done,
-            Coroutine::Vm(c) => c.done,
+            Coroutine::Thread(c) => c.done(),
+            Coroutine::Vm(c) => c.done(),
             #[cfg(feature = "aot-native")]
-            Coroutine::Native(c) => c.done,
+            Coroutine::Native(c) => c.done(),
         }
     }
     /// Whether the first resume has happened (distinguishes suspendedStart from a suspended yield).
     #[inline]
     pub fn started(&self) -> bool {
         match self {
-            Coroutine::Thread(c) => c.started,
-            Coroutine::Vm(c) => c.started,
+            Coroutine::Thread(c) => c.started(),
+            Coroutine::Vm(c) => c.started(),
             #[cfg(feature = "aot-native")]
-            Coroutine::Native(c) => c.started,
+            Coroutine::Native(c) => c.started(),
         }
+    }
+}
+
+impl Resumable<Interp, Value> for crate::bytecode::VmCoro {
+    fn resume(&mut self, i: &mut Interp, signal: Resume) -> Suspend {
+        crate::bytecode::VmCoro::resume(self, i, signal)
+    }
+    fn done(&self) -> bool {
+        crate::bytecode::VmCoro::done(self)
+    }
+    fn started(&self) -> bool {
+        crate::bytecode::VmCoro::started(self)
+    }
+}
+
+impl Resumable<Interp, Value> for ThreadCoro {
+    fn resume(&mut self, i: &mut Interp, signal: Resume) -> Suspend {
+        ThreadCoro::resume(self, i, signal)
+    }
+    fn done(&self) -> bool {
+        self.done
+    }
+    fn started(&self) -> bool {
+        self.started
     }
 }
 
 /// An OS-thread-backed coroutine (a pooled worker runs the body; see [`spawn_coroutine`]).
 pub struct ThreadCoro {
-    resume_tx: Sender<Resume>,
+    resume_tx: Sender<Handoff>,
     suspend_rx: Receiver<WorkerMessage>,
     /// Set once the body has finished (Done/Throw); further resumes are no-ops.
     pub done: bool,
@@ -244,7 +309,7 @@ impl ThreadCoro {
         // clock counts them, so they are taken out.
         let timed = (saved_coro == 0).then(std::time::Instant::now);
         let mut on_driver = std::time::Duration::ZERO;
-        let _ = self.resume_tx.send(signal);
+        let _ = self.resume_tx.send(Handoff(signal));
         let s = loop {
             match self.suspend_rx.recv() {
                 Ok(WorkerMessage::DriverCall(call)) => {
@@ -259,7 +324,7 @@ impl ThreadCoro {
                     if let Some(started) = call_started {
                         on_driver += started.elapsed();
                     }
-                    if self.resume_tx.send(reply).is_err() {
+                    if self.resume_tx.send(Handoff(reply)).is_err() {
                         break Err(std::sync::mpsc::RecvError);
                     }
                 }
@@ -322,7 +387,7 @@ fn park_message(i: &mut Interp, msg: WorkerMessage) -> Resume {
         receive_after_quiet_trim(&yl.resume_rx, || false)
     });
     match resumed {
-        Ok(r) => {
+        Ok(Handoff(r)) => {
             i.strict = gen_strict;
             i.depth = gen_depth;
             i.depth_limit = 0;
@@ -391,7 +456,7 @@ struct Job {
     /// The driver's `Symbol.for` registry (see `interpreter::sym_for_enter`).
     syms: DriverTable,
     body: SendBody,
-    resume_rx: Receiver<Resume>,
+    resume_rx: Receiver<Handoff>,
     suspend_tx: Sender<WorkerMessage>,
 }
 
@@ -702,7 +767,7 @@ fn run_job(job: Job) {
         }
         // The first `next(v)`'s argument is unobservable; release it before the body runs, not
         // after the final handoff, when the driver is running again.
-        Ok(Resume::Next(v)) => {
+        Ok(Handoff(Resume::Next(v))) => {
             drop(v);
             let interp = unsafe { &mut *ptr.0 };
             body(interp)
@@ -711,11 +776,11 @@ fn run_job(job: Job) {
         // captures here, into the driver's registry and while the driver is parked — left to the
         // end of this function they would drop after the handoff (racing the driver) and after
         // `_restore` (tombstoning the worker's registry, leaving the driver's slots dangling).
-        Ok(Resume::Return(v)) => {
+        Ok(Handoff(Resume::Return(v))) => {
             drop(body);
             Suspend::Done(v)
         }
-        Ok(Resume::Throw(e)) => {
+        Ok(Handoff(Resume::Throw(e))) => {
             drop(body);
             Suspend::Throw(e)
         }
@@ -728,7 +793,7 @@ fn run_job(job: Job) {
 /// Spawn a coroutine over `body` on a pooled worker, parked until its first [`Coroutine::resume`].
 /// `Err` when the platform cannot spawn threads (wasm32).
 pub fn spawn_coroutine(interp: *mut Interp, body: SendBody) -> std::io::Result<Coroutine> {
-    let (resume_tx, resume_rx) = channel::<Resume>();
+    let (resume_tx, resume_rx) = channel::<Handoff>();
     let (suspend_tx, suspend_rx) = channel::<WorkerMessage>();
     let worker = get_worker()?;
     let job = Job {
