@@ -1,0 +1,653 @@
+//! A toy language on the shared bytecode loop: numbers, booleans, strings, closures, natives,
+//! simple tables, cells and coroutines. Shared by the bytecode tests and benchmark.
+
+#![allow(dead_code)]
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::fmt;
+use std::rc::Rc;
+
+use lumen_vm::bytecode::*;
+use lumen_vm::exec::{Coroutine, FramePool, IcSlot, Suspend};
+use lumen_vm::value::VmValue;
+
+pub type NativeFn = fn(&mut Toy, &mut Thread<Toy>, NativeCall) -> Result<NativeRet, Value>;
+
+#[repr(u8)]
+#[derive(Clone, Default)]
+pub enum Value {
+    #[default]
+    Nil = 0,
+    Bool(bool) = 1,
+    Num(f64) = 2,
+    Str(Rc<String>) = 3,
+    Func(Rc<Closure<Toy>>) = 4,
+    Native(NativeFn) = 5,
+    Table(Rc<RefCell<Table>>) = 6,
+    Cell(Rc<RefCell<Value>>) = 7,
+    Co(Rc<RefCell<Coroutine<Thread<Toy>>>>) = 8,
+}
+
+// SAFETY: `repr(u8)` with fixed discriminants, payloads at offset 8, one-pointer handles,
+// `Nil` (tag 0) has no payload.
+unsafe impl VmValue for Value {
+    const BOOL_TAG: u8 = 1;
+}
+lumen_vm::assert_value_layout!(Value, num: Value::Num(-1.5), bool: Value::Bool(true));
+
+impl Value {
+    pub fn str(s: &str) -> Value {
+        Value::Str(Rc::new(s.to_string()))
+    }
+    pub fn table() -> Value {
+        Value::Table(Rc::new(RefCell::new(Table::default())))
+    }
+    pub fn num(&self) -> f64 {
+        match self {
+            Value::Num(n) => *n,
+            v => panic!("not a number: {v:?}"),
+        }
+    }
+}
+
+impl PartialEq for Value {
+    fn eq(&self, o: &Value) -> bool {
+        match (self, o) {
+            (Value::Nil, Value::Nil) => true,
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Num(a), Value::Num(b)) => a == b,
+            (Value::Str(a), Value::Str(b)) => a == b,
+            (Value::Func(a), Value::Func(b)) => Rc::ptr_eq(a, b),
+            (Value::Native(a), Value::Native(b)) => *a as usize == *b as usize,
+            (Value::Table(a), Value::Table(b)) => Rc::ptr_eq(a, b),
+            (Value::Cell(a), Value::Cell(b)) => Rc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl fmt::Debug for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Value::Nil => write!(f, "nil"),
+            Value::Bool(b) => write!(f, "{b}"),
+            Value::Num(n) => write!(f, "{n}"),
+            Value::Str(s) => write!(f, "{s:?}"),
+            Value::Func(c) => write!(f, "function {}", c.proto.name),
+            Value::Native(_) => write!(f, "native"),
+            Value::Table(_) => write!(f, "table"),
+            Value::Cell(c) => write!(f, "cell({:?})", c.borrow()),
+            Value::Co(_) => write!(f, "coroutine"),
+        }
+    }
+}
+
+/// Positional items (keys `0..`) and string keys.
+#[derive(Default)]
+pub struct Table {
+    pub arr: Vec<Value>,
+    pub map: HashMap<String, Value>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToyIc(pub u32);
+
+impl IcSlot for ToyIc {
+    const EMPTY: ToyIc = ToyIc(0);
+}
+
+pub const EXT_ADDI: u8 = EXT_BASE;
+pub const EXT_JNIL: u8 = EXT_BASE + 1;
+pub const EXT_AWAIT: u8 = EXT_BASE + 2;
+
+#[derive(Default)]
+pub struct Toy {
+    pub globals: Vec<Value>,
+    pub global_names: HashMap<String, usize>,
+    /// `(function, line, raised)` per `throw_at`.
+    pub trace: Vec<(String, u32, bool)>,
+    pub pool: FramePool<Value>,
+    pub hot_entries: u32,
+    pub hot_backedges: u32,
+    pub global_misses: u32,
+}
+
+fn err(msg: impl Into<String>) -> Value {
+    Value::Str(Rc::new(msg.into()))
+}
+
+fn key_str(v: &Value) -> Option<&str> {
+    match v {
+        Value::Str(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+fn index(v: &Value) -> Option<usize> {
+    match v {
+        Value::Num(n) if *n >= 0.0 && n.fract() == 0.0 => Some(*n as usize),
+        _ => None,
+    }
+}
+
+fn to_text(v: &Value) -> Option<String> {
+    match v {
+        Value::Str(s) => Some(s.to_string()),
+        Value::Num(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+impl Toy {
+    pub fn set_global(&mut self, name: &str, v: Value) {
+        match self.global_names.get(name) {
+            Some(&i) => self.globals[i] = v,
+            None => {
+                self.global_names.insert(name.to_string(), self.globals.len());
+                self.globals.push(v);
+            }
+        }
+    }
+
+    pub fn global(&self, name: &str) -> Value {
+        self.global_names.get(name).map_or(Value::Nil, |&i| self.globals[i].clone())
+    }
+}
+
+impl Lang for Toy {
+    type Value = Value;
+    type Ic = ToyIc;
+    type ProtoData = ();
+
+    #[inline(always)]
+    fn num(v: &Value) -> Option<f64> {
+        match v {
+            Value::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+    #[inline(always)]
+    fn from_num(n: f64) -> Value {
+        Value::Num(n)
+    }
+    #[inline(always)]
+    fn from_bool(b: bool) -> Value {
+        Value::Bool(b)
+    }
+    #[inline(always)]
+    fn trivial(v: &Value) -> bool {
+        matches!(v, Value::Nil | Value::Bool(_) | Value::Num(_))
+    }
+    #[inline(always)]
+    fn is_nil(v: &Value) -> bool {
+        matches!(v, Value::Nil)
+    }
+
+    fn arith_slow(&mut self, th: &mut Thread<Toy>, op: ArithOp, a: Value, b: Value) -> Result<Value, Value> {
+        if let (ArithOp::Add, Value::Str(x), Value::Str(y)) = (op, &a, &b) {
+            return Ok(Value::str(&format!("{x}{y}")));
+        }
+        if let Value::Table(t) = &a {
+            let f = t.borrow().map.get("add").cloned();
+            if let Some(f) = f {
+                return call1(self, th, f, &[a.clone(), b]);
+            }
+        }
+        Err(err(format!("attempt to perform arithmetic ({op:?}) on {a:?} and {b:?}")))
+    }
+
+    fn neg_slow(&mut self, _: &mut Thread<Toy>, a: Value) -> Result<Value, Value> {
+        Err(err(format!("attempt to negate {a:?}")))
+    }
+
+    #[inline]
+    fn compare_fast(op: CmpOp, a: &Value, b: &Value) -> Option<bool> {
+        let eq = match (a, b) {
+            (Value::Nil, Value::Nil) => true,
+            (Value::Bool(x), Value::Bool(y)) => x == y,
+            (Value::Str(x), Value::Str(y)) => x == y,
+            _ => return None,
+        };
+        match op {
+            CmpOp::Eq => Some(eq),
+            CmpOp::Ne => Some(!eq),
+            _ => None,
+        }
+    }
+
+    fn compare_slow(&mut self, _: &mut Thread<Toy>, op: CmpOp, a: Value, b: Value) -> Result<Value, Value> {
+        let r = match (op, &a, &b) {
+            (CmpOp::Eq, _, _) => a == b,
+            (CmpOp::Ne, _, _) => a != b,
+            (_, Value::Str(x), Value::Str(y)) => match op {
+                CmpOp::Lt => x < y,
+                CmpOp::Le => x <= y,
+                CmpOp::Gt => x > y,
+                _ => x >= y,
+            },
+            _ => return Err(err(format!("attempt to compare {a:?} with {b:?}"))),
+        };
+        Ok(Value::Bool(r))
+    }
+
+    #[inline(always)]
+    fn truthy(v: &Value) -> Option<bool> {
+        Some(!matches!(v, Value::Nil | Value::Bool(false)))
+    }
+
+    #[inline]
+    fn len_fast(&mut self, v: &Value) -> Option<Value> {
+        match v {
+            Value::Str(s) => Some(Value::Num(s.len() as f64)),
+            Value::Table(t) => Some(Value::Num(t.borrow().arr.len() as f64)),
+            _ => None,
+        }
+    }
+
+    fn len_slow(&mut self, _: &mut Thread<Toy>, v: Value) -> Result<Value, Value> {
+        Err(err(format!("attempt to get length of {v:?}")))
+    }
+
+    fn concat(&mut self, th: &mut Thread<Toy>, first: usize, n: usize) -> Result<Value, Value> {
+        let mut s = String::new();
+        for i in first..first + n {
+            match to_text(th.slot(i)) {
+                Some(t) => s += &t,
+                None => return Err(err(format!("attempt to concatenate {:?}", th.slot(i)))),
+            }
+        }
+        Ok(Value::str(&s))
+    }
+
+    #[inline]
+    fn get_index_fast(&mut self, obj: &Value, key: &Value) -> Option<Value> {
+        let Value::Table(t) = obj else { return None };
+        let t = t.borrow();
+        match (index(key), key_str(key)) {
+            (Some(i), _) => Some(t.arr.get(i).cloned().unwrap_or_default()),
+            (_, Some(k)) => Some(t.map.get(k).cloned().unwrap_or_default()),
+            _ => None,
+        }
+    }
+
+    fn get_index_slow(&mut self, _: &mut Thread<Toy>, obj: Value, key: Value) -> Result<Value, Value> {
+        Err(err(format!("attempt to index {obj:?} with {key:?}")))
+    }
+
+    #[inline]
+    fn set_index_fast(&mut self, obj: &Value, key: &Value, val: &Value) -> bool {
+        let Value::Table(t) = obj else { return false };
+        let mut t = t.borrow_mut();
+        match (index(key), key_str(key)) {
+            (Some(i), _) => {
+                if i >= t.arr.len() {
+                    t.arr.resize(i + 1, Value::Nil);
+                }
+                t.arr[i] = val.clone();
+                true
+            }
+            (_, Some(k)) => {
+                t.map.insert(k.to_string(), val.clone());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn set_index_slow(&mut self, _: &mut Thread<Toy>, obj: Value, key: Value, _: Value) -> Result<(), Value> {
+        Err(err(format!("attempt to index {obj:?} with {key:?}")))
+    }
+
+    #[inline]
+    fn get_field_fast(&mut self, obj: &Value, name: &Value, _: &Cell<ToyIc>) -> Option<Value> {
+        self.get_index_fast(obj, name)
+    }
+
+    fn get_field_slow(&mut self, th: &mut Thread<Toy>, obj: Value, name: &Value, _: &Cell<ToyIc>) -> Result<Value, Value> {
+        self.get_index_slow(th, obj, name.clone())
+    }
+
+    #[inline]
+    fn set_field_fast(&mut self, obj: &Value, name: &Value, val: &Value, _: &Cell<ToyIc>) -> bool {
+        self.set_index_fast(obj, name, val)
+    }
+
+    fn set_field_slow(
+        &mut self,
+        th: &mut Thread<Toy>,
+        obj: Value,
+        name: &Value,
+        val: Value,
+        _: &Cell<ToyIc>,
+    ) -> Result<(), Value> {
+        self.set_index_slow(th, obj, name.clone(), val)
+    }
+
+    #[inline]
+    fn get_global_fast(&mut self, _: &Value, ic: &Cell<ToyIc>) -> Option<Value> {
+        let i = ic.get().0;
+        (i != 0).then(|| self.globals[i as usize - 1].clone())
+    }
+
+    fn get_global_slow(&mut self, _: &mut Thread<Toy>, name: &Value, ic: &Cell<ToyIc>) -> Result<Value, Value> {
+        self.global_misses += 1;
+        let name = key_str(name).unwrap_or("");
+        match self.global_names.get(name) {
+            Some(&i) => {
+                ic.set(ToyIc(i as u32 + 1));
+                Ok(self.globals[i].clone())
+            }
+            None => Ok(Value::Nil),
+        }
+    }
+
+    #[inline]
+    fn set_global_fast(&mut self, _: &Value, val: &Value, ic: &Cell<ToyIc>) -> bool {
+        let i = ic.get().0;
+        if i == 0 {
+            return false;
+        }
+        self.globals[i as usize - 1] = val.clone();
+        true
+    }
+
+    fn set_global_slow(&mut self, _: &mut Thread<Toy>, name: &Value, val: Value, ic: &Cell<ToyIc>) -> Result<(), Value> {
+        self.global_misses += 1;
+        let name = key_str(name).unwrap_or("").to_string();
+        self.set_global(&name, val);
+        ic.set(ToyIc(self.global_names[&name] as u32 + 1));
+        Ok(())
+    }
+
+    fn new_cell(&mut self, v: Value) -> Value {
+        Value::Cell(Rc::new(RefCell::new(v)))
+    }
+
+    #[inline(always)]
+    fn cell_get(cell: &Value) -> Value {
+        match cell {
+            Value::Cell(c) => c.borrow().clone(),
+            _ => Value::Nil,
+        }
+    }
+
+    #[inline(always)]
+    fn cell_set(cell: &Value, v: Value) {
+        if let Value::Cell(c) = cell {
+            *c.borrow_mut() = v;
+        }
+    }
+
+    fn new_closure(&mut self, c: Closure<Toy>) -> Value {
+        Value::Func(Rc::new(c))
+    }
+
+    #[inline(always)]
+    fn callee(v: &Value) -> Callee<'_, Toy> {
+        match v {
+            Value::Func(c) => Callee::Closure(c),
+            Value::Native(_) => Callee::Native,
+            _ => Callee::Other,
+        }
+    }
+
+    fn call_native(&mut self, th: &mut Thread<Toy>, call: NativeCall) -> Result<NativeRet, Value> {
+        let Value::Native(f) = th.slot(call.func) else {
+            unreachable!()
+        };
+        let f = *f;
+        f(self, th, call)
+    }
+
+    fn call_other(&mut self, th: &mut Thread<Toy>, call: NativeCall) -> Result<CallOther, Value> {
+        let callee = th.slot(call.func).clone();
+        let f = match &callee {
+            Value::Table(t) => t.borrow().map.get("call").cloned(),
+            _ => None,
+        };
+        let Some(f) = f else {
+            return Err(self.vm_error(VmError::NotCallable(&callee)));
+        };
+        // `t(args...)` becomes `t.call(t, args...)`.
+        th.push(Value::Nil);
+        for i in (0..call.nargs).rev() {
+            let v = th.slot(call.first() + i).clone();
+            th.set_slot(call.first() + i + 1, v);
+        }
+        th.set_slot(call.first(), callee);
+        th.set_callee(&call, f);
+        Ok(CallOther::Retry { nargs: call.nargs + 1 })
+    }
+
+    fn iter_next(&mut self, th: &mut Thread<Toy>, a: usize, _: usize) -> Result<IterStep, Value> {
+        let Value::Table(t) = th.slot(a) else {
+            return Ok(IterStep::Call);
+        };
+        let t = t.clone();
+        let i = match th.slot(a + 2) {
+            Value::Num(n) => *n as usize + 1,
+            _ => 0,
+        };
+        let t = t.borrow();
+        if i >= t.arr.len() {
+            return Ok(IterStep::Done);
+        }
+        th.set_slot(a + 3, Value::Num(i as f64));
+        th.set_slot(a + 4, t.arr[i].clone());
+        Ok(IterStep::Values)
+    }
+
+    fn ext_len(op: u8, _: u32) -> usize {
+        if op == EXT_JNIL {
+            2
+        } else {
+            1
+        }
+    }
+
+    fn ext(&mut self, th: &mut Thread<Toy>, cx: ExtCtx<'_, Toy>) -> Result<ExtFlow<Value>, Value> {
+        let i = cx.insn;
+        match i.opcode() {
+            // R(A) = R(B) + C
+            EXT_ADDI => {
+                let v = th.slot(cx.base + i.b()).num() + i.c() as f64;
+                th.set_slot(cx.base + i.a(), Value::Num(v));
+                Ok(ExtFlow::Next)
+            }
+            // if R(A) == nil then goto aux
+            EXT_JNIL => Ok(if matches!(th.slot(cx.base + i.a()), Value::Nil) {
+                ExtFlow::Jump(i.aux as usize)
+            } else {
+                ExtFlow::Next
+            }),
+            // R(A) = await R(B)
+            EXT_AWAIT => Ok(ExtFlow::Suspend {
+                s: Suspend::Await(th.slot(cx.base + i.b()).clone()),
+                dst: i.a() as u8,
+                want: 1,
+            }),
+            op => Err(self.vm_error(VmError::BadOp(op))),
+        }
+    }
+
+    fn vm_error(&mut self, e: VmError<'_, Value>) -> Value {
+        err(match e {
+            VmError::StackOverflow => "stack overflow".to_string(),
+            VmError::NotCallable(v) => format!("attempt to call {v:?}"),
+            VmError::ForLoop(p, v) => format!("'for' {p:?} value must be a number, got {v:?}"),
+            VmError::YieldOutside => "attempt to yield outside a coroutine".to_string(),
+            VmError::BadOp(op) => format!("bad opcode {op}"),
+        })
+    }
+
+    fn throw_at(&mut self, _: &mut Value, at: Site<'_, Toy>) {
+        self.trace.push((at.proto.name.to_string(), at.line(), at.raised));
+    }
+
+    fn hot_entry(&mut self, _: &Proto<Toy>) {
+        self.hot_entries += 1;
+    }
+
+    fn hot_backedge(&mut self, _: &Proto<Toy>, _: usize) {
+        self.hot_backedges += 1;
+    }
+
+    fn frame_pool(&mut self) -> Option<&mut FramePool<Value>> {
+        Some(&mut self.pool)
+    }
+}
+
+// ---- natives -------------------------------------------------------------------------------
+
+/// `error(v)`: throw `v`.
+pub fn n_error(_: &mut Toy, th: &mut Thread<Toy>, c: NativeCall) -> Result<NativeRet, Value> {
+    Err(th.arg(&c, 0).cloned().unwrap_or_default())
+}
+
+/// `sumdiff(a, b)`: `a + b, a - b`.
+pub fn n_sumdiff(_: &mut Toy, th: &mut Thread<Toy>, c: NativeCall) -> Result<NativeRet, Value> {
+    let (a, b) = (th.args(&c)[0].num(), th.args(&c)[1].num());
+    th.push(Value::Num(a + b));
+    th.push(Value::Num(a - b));
+    Ok(NativeRet::Return(2))
+}
+
+/// `count(...)`: the number of arguments.
+pub fn n_count(_: &mut Toy, th: &mut Thread<Toy>, c: NativeCall) -> Result<NativeRet, Value> {
+    th.push(Value::Num(c.nargs as f64));
+    Ok(NativeRet::Return(1))
+}
+
+/// `yield(...)`: suspend the coroutine yielding the arguments.
+pub fn n_yield(_: &mut Toy, th: &mut Thread<Toy>, c: NativeCall) -> Result<NativeRet, Value> {
+    let args = th.args(&c).to_vec();
+    for a in args {
+        th.push(a);
+    }
+    Ok(NativeRet::Yield(c.nargs))
+}
+
+/// `apply(f, x)`: `f(x)` through a reentrant call.
+pub fn n_apply(toy: &mut Toy, th: &mut Thread<Toy>, c: NativeCall) -> Result<NativeRet, Value> {
+    let (f, x) = (th.args(&c)[0].clone(), th.args(&c)[1].clone());
+    let v = call1(toy, th, f, &[x])?;
+    th.push(v);
+    Ok(NativeRet::Return(1))
+}
+
+// ---- assembly helpers ----------------------------------------------------------------------
+
+pub fn build(b: Builder<Toy>) -> Rc<Proto<Toy>> {
+    match b.finish(()) {
+        Ok(p) => Rc::new(p),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+pub fn func(p: Rc<Proto<Toy>>) -> Value {
+    Value::Func(Rc::new(Closure {
+        proto: p,
+        upvals: Box::new([]),
+    }))
+}
+
+pub fn num(n: f64) -> Value {
+    Value::Num(n)
+}
+
+/// Run `f(args...)` on a fresh thread, returning all results.
+pub fn run_fn(toy: &mut Toy, f: Value, args: &[Value]) -> Result<Vec<Value>, Value> {
+    let mut th = Thread::new();
+    let r = call(toy, &mut th, f, args)?;
+    let v = th.rets(r).to_vec();
+    th.pop_rets(r);
+    Ok(v)
+}
+
+/// `fib(n)`: `if n < 2 then return n end return fib(n - 1) + fib(n - 2)` with `fib` in upvalue
+/// cell 0.
+pub fn fib_proto() -> Rc<Proto<Toy>> {
+    let mut b = Builder::<Toy>::new("fib", 1, false);
+    b.upvals(1);
+    let one = b.konst(num(1.0));
+    let two = b.konst(num(2.0));
+    b.load_int(1, 2).unwrap();
+    let small = b.cmp_jump(Op::JumpIfLt, 0, 1, false);
+    b.abc(Op::GetUpvalCell, 1, 0, 0);
+    b.abc(Op::SubK, 2, 0, one as u8);
+    b.abc(Op::Call, 1, 2, 2);
+    b.abc(Op::GetUpvalCell, 2, 0, 0);
+    b.abc(Op::SubK, 3, 0, two as u8);
+    b.abc(Op::Call, 2, 2, 2);
+    b.abc(Op::Add, 1, 1, 2);
+    b.abc(Op::Return, 1, 2, 0);
+    b.here(small).unwrap();
+    b.abc(Op::Return, 0, 2, 0);
+    build(b)
+}
+
+/// A closure `fib` capturing itself through a cell.
+pub fn fib_closure(toy: &mut Toy) -> Value {
+    let cell = toy.new_cell(Value::Nil);
+    let f = Value::Func(Rc::new(Closure {
+        proto: fib_proto(),
+        upvals: Box::new([cell.clone()]),
+    }));
+    Toy::cell_set(&cell, f.clone());
+    f
+}
+
+/// `function(n) local s = 0; for i = 1, n do s = s + i end; return s end`
+pub fn sum_loop() -> Value {
+    let mut b = Builder::<Toy>::new("sum", 1, false);
+    b.load_int(1, 0).unwrap();
+    b.abc(Op::Move, 2, 0, 0);
+    b.load_int(3, 1).unwrap();
+    b.load_int(4, 1).unwrap();
+    // R2 limit, R3 step, R4 index
+    let exit = b.jump(Op::ForNPrep, 2);
+    let body = b.pc();
+    b.abc(Op::Add, 1, 1, 4);
+    b.jump_to(Op::ForNLoop, 2, None, body).unwrap();
+    b.here(exit).unwrap();
+    b.abc(Op::Return, 1, 2, 0);
+    func(build(b))
+}
+
+/// `function(n) local f = make(1); local s = 0; for i = 1, n do s = f(s) end; return s end`
+/// where `make(k)` returns `function(x) return x + k end` (`k` captured by value).
+pub fn closure_loop() -> Value {
+    let mut add = Builder::<Toy>::new("add", 1, false);
+    add.upvals(1);
+    add.abc(Op::GetUpval, 1, 0, 0);
+    add.abc(Op::Add, 1, 0, 1);
+    add.abc(Op::Return, 1, 2, 0);
+    let add = build(add);
+
+    let mut make = Builder::<Toy>::new("make", 1, false);
+    let child = make.child(add);
+    make.closure(1, child, &[(CAPTURE_REG, 0)]);
+    make.abc(Op::Return, 1, 2, 0);
+    let make = build(make);
+
+    let mut b = Builder::<Toy>::new("closure_loop", 1, false);
+    let mk = b.child(make);
+    b.closure(1, mk, &[]);
+    b.load_int(2, 1).unwrap();
+    b.abc(Op::Call, 1, 2, 2); // R1 = make(1)
+    b.load_int(2, 0).unwrap(); // s
+    b.abc(Op::Move, 3, 0, 0);
+    b.load_int(4, 1).unwrap();
+    b.load_int(5, 1).unwrap();
+    let exit = b.jump(Op::ForNPrep, 3);
+    let body = b.pc();
+    b.abc(Op::Move, 6, 1, 0);
+    b.abc(Op::Move, 7, 2, 0);
+    b.abc(Op::Call, 6, 2, 2);
+    b.abc(Op::Move, 2, 6, 0);
+    b.jump_to(Op::ForNLoop, 3, None, body).unwrap();
+    b.here(exit).unwrap();
+    b.abc(Op::Return, 2, 2, 0);
+    func(build(b))
+}

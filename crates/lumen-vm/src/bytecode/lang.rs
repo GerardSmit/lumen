@@ -1,0 +1,439 @@
+//! The `Lang` trait: everything the shared dispatch loop asks of a language.
+//!
+//! Hooks come in two kinds. **Fast hooks** (`*_fast`, the number accessors, `truthy`) take
+//! borrowed operands and no thread: they cannot call back into the VM, and the loop calls them
+//! inline (implement them `#[inline]`). **Slow hooks** (`*_slow`, `concat`, the call and
+//! iteration hooks) take the thread and owned operands: they may run language code
+//! (metamethods, dunders) through [`call`](super::call). The loop calls slow hooks from
+//! `#[cold]` paths and reloads its register view after each.
+//!
+//! A hook that gets the thread may push values and make reentrant calls above the running frame.
+//! Extension ops and the iteration hooks may also write the frame's registers
+//! ([`Thread::set_slot`] at or above `base`); nothing may write below them.
+
+use std::cell::Cell;
+
+use super::op::{ArithOp, CmpOp};
+use super::{Closure, Insn, Proto, Thread};
+use crate::exec::{IcSlot, Suspend};
+use crate::value::VmValue;
+
+/// A call into a native (or a not-directly-callable value): the callee is at slot `func` of the
+/// thread, its `nargs` arguments follow it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeCall {
+    pub func: usize,
+    pub nargs: usize,
+}
+
+impl NativeCall {
+    /// The slot of argument 0.
+    #[inline]
+    pub fn first(&self) -> usize {
+        self.func + 1
+    }
+}
+
+/// How a native call ended. Its values are the top `n` slots of the thread (pushed with
+/// [`Thread::push`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeRet {
+    /// Returned `n` values.
+    Return(usize),
+    /// Suspend the coroutine yielding `n` values (Luau's `coroutine.yield`). The resume values
+    /// become the call's results.
+    Yield(usize),
+}
+
+/// [`Lang::call_other`]: how a call to a value that is neither a closure nor a native went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallOther {
+    /// Handled like a native: `n` values on top of the thread.
+    Return(usize),
+    /// The language rewrote the call window (e.g. `__call`: the metamethod into `func`, the
+    /// object inserted as argument 0); call again with `nargs` arguments.
+    Retry { nargs: usize },
+}
+
+/// [`Lang::callee`]: what kind of function a value is.
+pub enum Callee<'a, L: Lang> {
+    /// A bytecode function: the loop pushes a frame and keeps running in it.
+    Closure(&'a Closure<L>),
+    /// A native: [`Lang::call_native`].
+    Native,
+    /// Anything else: [`Lang::call_other`].
+    Other,
+}
+
+/// [`Lang::iter_next`]: one step of a generic `for`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IterStep {
+    /// The loop variables were written.
+    Values,
+    /// The iteration is over.
+    Done,
+    /// No fast path: call the generator `R(A)(R(A+1), R(A+2))`.
+    Call,
+}
+
+/// [`Lang::ext`]: how an extension op continues.
+pub enum ExtFlow<V> {
+    /// The next instruction.
+    Next,
+    /// The instruction at this pc of the same prototype (must start an instruction).
+    Jump(usize),
+    /// Suspend the coroutine (`Yield` / `Await`); the resume values land in registers
+    /// `dst..` (`want` of them, or all with `want < 0`).
+    Suspend { s: Suspend<V>, dst: u8, want: i32 },
+}
+
+/// Where an extension op runs.
+pub struct ExtCtx<'a, L: Lang> {
+    pub proto: &'a Proto<L>,
+    pub closure: &'a Closure<L>,
+    /// The frame's register 0 (absolute slot).
+    pub base: usize,
+    /// The instruction's pc.
+    pub pc: usize,
+    pub insn: Insn,
+}
+
+/// Which numeric `for` operand was not a number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForPart {
+    Initial,
+    Limit,
+    Step,
+}
+
+/// An error the loop itself raises; [`Lang::vm_error`] turns it into a thrown value.
+pub enum VmError<'a, V> {
+    /// Past the depth limit, or the native stack is exhausted.
+    StackOverflow,
+    /// Calling a value that is not callable ([`Lang::call_other`]'s default).
+    NotCallable(&'a V),
+    /// A numeric `for` operand is not a number.
+    ForLoop(ForPart, &'a V),
+    /// A yield outside a coroutine, or across a native call.
+    YieldOutside,
+    /// An extension opcode the language does not handle, or one that jumped out of its code.
+    BadOp(u8),
+}
+
+/// Where a thrown value passes ([`Lang::throw_at`]).
+pub struct Site<'a, L: Lang> {
+    pub proto: &'a Proto<L>,
+    /// The instruction (for a caller: its call instruction).
+    pub pc: usize,
+    /// The frame's own instruction raised it (as opposed to a callee frame it passed up from).
+    pub raised: bool,
+}
+
+impl<L: Lang> Site<'_, L> {
+    pub fn line(&self) -> u32 {
+        self.proto.line_at(self.pc)
+    }
+}
+
+/// A language running on the shared loop. See the module docs for fast and slow hooks.
+pub trait Lang: Sized + 'static {
+    /// The value type. `Default` is the empty value (nil / None / undefined) the loop fills
+    /// fresh registers and missing arguments with.
+    type Value: VmValue + Clone + Default;
+    /// Per-site inline-cache state.
+    type Ic: IcSlot;
+    /// Language data on each prototype.
+    type ProtoData;
+
+    /// Integers are a number kind of their own (Python): arithmetic and compares try
+    /// [`Lang::int`] after [`Lang::num`].
+    const HAS_INT: bool = false;
+
+    // ---- numbers and truthiness ---------------------------------------------------------
+
+    /// The float a value holds, if it is one.
+    fn num(v: &Self::Value) -> Option<f64>;
+    fn from_num(n: f64) -> Self::Value;
+    /// The integer a value holds, if it is one (only read when [`Lang::HAS_INT`]).
+    #[inline]
+    fn int(v: &Self::Value) -> Option<i64> {
+        let _ = v;
+        None
+    }
+    /// `LoadInt` and integer results.
+    #[inline]
+    fn from_int(i: i64) -> Self::Value {
+        Self::from_num(i as f64)
+    }
+    fn from_bool(b: bool) -> Self::Value;
+    /// `v` has no drop glue and clones as a bit copy (nil, booleans, numbers): the loop then
+    /// overwrites and copies it without the per-tag drop and clone code.
+    #[inline(always)]
+    fn trivial(v: &Self::Value) -> bool {
+        let _ = v;
+        false
+    }
+    /// The value that ends a generic `for`.
+    fn is_nil(v: &Self::Value) -> bool;
+
+    /// Float arithmetic; `None` defers to [`Lang::arith_slow`]. The default is Lua's (floor
+    /// division and floored modulo).
+    #[inline(always)]
+    fn arith_num(op: ArithOp, a: f64, b: f64) -> Option<f64> {
+        Some(match op {
+            ArithOp::Add => a + b,
+            ArithOp::Sub => a - b,
+            ArithOp::Mul => a * b,
+            ArithOp::Div => a / b,
+            ArithOp::IDiv => (a / b).floor(),
+            ArithOp::Mod => {
+                if b.is_infinite() && a.is_finite() {
+                    if (a >= 0.0) == (b > 0.0) {
+                        a
+                    } else {
+                        b
+                    }
+                } else {
+                    a - (a / b).floor() * b
+                }
+            }
+            ArithOp::Pow => a.powf(b),
+        })
+    }
+    /// Integer arithmetic (only with [`Lang::HAS_INT`]); `None` defers to the slow path.
+    #[inline(always)]
+    fn arith_int(op: ArithOp, a: i64, b: i64) -> Option<Self::Value> {
+        let _ = (op, a, b);
+        None
+    }
+    /// Arithmetic on anything else (coercion, metamethods, dunders, errors).
+    fn arith_slow(
+        &mut self,
+        th: &mut Thread<Self>,
+        op: ArithOp,
+        a: Self::Value,
+        b: Self::Value,
+    ) -> Result<Self::Value, Self::Value>;
+    /// Unary minus on a non-number.
+    fn neg_slow(&mut self, th: &mut Thread<Self>, a: Self::Value) -> Result<Self::Value, Self::Value>;
+
+    /// A comparison of two non-numbers without calling back (e.g. identity, nil == nil);
+    /// `None` defers to the slow path.
+    #[inline]
+    fn compare_fast(op: CmpOp, a: &Self::Value, b: &Self::Value) -> Option<bool> {
+        let _ = (op, a, b);
+        None
+    }
+    /// A comparison producing a value (Python's rich compare may return any object).
+    fn compare_slow(
+        &mut self,
+        th: &mut Thread<Self>,
+        op: CmpOp,
+        a: Self::Value,
+        b: Self::Value,
+    ) -> Result<Self::Value, Self::Value>;
+    /// A comparison as a branch condition.
+    fn compare_truth_slow(
+        &mut self,
+        th: &mut Thread<Self>,
+        op: CmpOp,
+        a: Self::Value,
+        b: Self::Value,
+    ) -> Result<bool, Self::Value> {
+        let v = self.compare_slow(th, op, a, b)?;
+        match Self::truthy(&v) {
+            Some(t) => Ok(t),
+            None => self.truthy_slow(th, v),
+        }
+    }
+
+    /// Truthiness without calling back; `None` defers to [`Lang::truthy_slow`] (`__bool__`).
+    fn truthy(v: &Self::Value) -> Option<bool>;
+    fn truthy_slow(&mut self, th: &mut Thread<Self>, v: Self::Value) -> Result<bool, Self::Value> {
+        let _ = th;
+        Ok(Self::truthy(&v).unwrap_or(true))
+    }
+
+    /// `#v` without calling back.
+    #[inline]
+    fn len_fast(&mut self, v: &Self::Value) -> Option<Self::Value> {
+        let _ = v;
+        None
+    }
+    fn len_slow(&mut self, th: &mut Thread<Self>, v: Self::Value) -> Result<Self::Value, Self::Value>;
+    /// Concatenate the `n` values at slots `first..first + n` of the thread.
+    fn concat(&mut self, th: &mut Thread<Self>, first: usize, n: usize) -> Result<Self::Value, Self::Value>;
+
+    // ---- tables -------------------------------------------------------------------------
+
+    #[inline]
+    fn get_index_fast(&mut self, obj: &Self::Value, key: &Self::Value) -> Option<Self::Value> {
+        let _ = (obj, key);
+        None
+    }
+    fn get_index_slow(
+        &mut self,
+        th: &mut Thread<Self>,
+        obj: Self::Value,
+        key: Self::Value,
+    ) -> Result<Self::Value, Self::Value>;
+    /// Whether the store was done.
+    #[inline]
+    fn set_index_fast(&mut self, obj: &Self::Value, key: &Self::Value, val: &Self::Value) -> bool {
+        let _ = (obj, key, val);
+        false
+    }
+    fn set_index_slow(
+        &mut self,
+        th: &mut Thread<Self>,
+        obj: Self::Value,
+        key: Self::Value,
+        val: Self::Value,
+    ) -> Result<(), Self::Value>;
+
+    /// `obj.name` with the site's IC (its first way; see [`IcPages::way`](crate::exec::IcPages::way)).
+    #[inline]
+    fn get_field_fast(&mut self, obj: &Self::Value, name: &Self::Value, ic: &Cell<Self::Ic>) -> Option<Self::Value> {
+        let _ = (obj, name, ic);
+        None
+    }
+    fn get_field_slow(
+        &mut self,
+        th: &mut Thread<Self>,
+        obj: Self::Value,
+        name: &Self::Value,
+        ic: &Cell<Self::Ic>,
+    ) -> Result<Self::Value, Self::Value>;
+    #[inline]
+    fn set_field_fast(&mut self, obj: &Self::Value, name: &Self::Value, val: &Self::Value, ic: &Cell<Self::Ic>) -> bool {
+        let _ = (obj, name, val, ic);
+        false
+    }
+    fn set_field_slow(
+        &mut self,
+        th: &mut Thread<Self>,
+        obj: Self::Value,
+        name: &Self::Value,
+        val: Self::Value,
+        ic: &Cell<Self::Ic>,
+    ) -> Result<(), Self::Value>;
+    /// The method of an `obj:name(...)` call (Luau `NAMECALL`, Python `LOAD_METHOD`).
+    #[inline]
+    fn get_method_fast(&mut self, obj: &Self::Value, name: &Self::Value, ic: &Cell<Self::Ic>) -> Option<Self::Value> {
+        self.get_field_fast(obj, name, ic)
+    }
+    fn get_method_slow(
+        &mut self,
+        th: &mut Thread<Self>,
+        obj: Self::Value,
+        name: &Self::Value,
+        ic: &Cell<Self::Ic>,
+    ) -> Result<Self::Value, Self::Value> {
+        self.get_field_slow(th, obj, name, ic)
+    }
+    #[inline]
+    fn get_global_fast(&mut self, name: &Self::Value, ic: &Cell<Self::Ic>) -> Option<Self::Value> {
+        let _ = (name, ic);
+        None
+    }
+    fn get_global_slow(
+        &mut self,
+        th: &mut Thread<Self>,
+        name: &Self::Value,
+        ic: &Cell<Self::Ic>,
+    ) -> Result<Self::Value, Self::Value>;
+    #[inline]
+    fn set_global_fast(&mut self, name: &Self::Value, val: &Self::Value, ic: &Cell<Self::Ic>) -> bool {
+        let _ = (name, val, ic);
+        false
+    }
+    fn set_global_slow(
+        &mut self,
+        th: &mut Thread<Self>,
+        name: &Self::Value,
+        val: Self::Value,
+        ic: &Cell<Self::Ic>,
+    ) -> Result<(), Self::Value>;
+
+    // ---- cells and closures -------------------------------------------------------------
+
+    fn new_cell(&mut self, v: Self::Value) -> Self::Value;
+    fn cell_get(cell: &Self::Value) -> Self::Value;
+    fn cell_set(cell: &Self::Value, v: Self::Value);
+    fn new_closure(&mut self, c: Closure<Self>) -> Self::Value;
+
+    // ---- calls --------------------------------------------------------------------------
+
+    /// What kind of function `v` is. The closure must live in a heap object `v` keeps alive (the
+    /// loop holds the reference while the value sits in a stack slot that may move).
+    fn callee(v: &Self::Value) -> Callee<'_, Self>;
+    /// Call the native at `call.func`: read the arguments with [`Thread::args`], push the
+    /// results with [`Thread::push`].
+    fn call_native(&mut self, th: &mut Thread<Self>, call: NativeCall) -> Result<NativeRet, Self::Value>;
+    /// Call a value of kind [`Callee::Other`] (`__call`, `__call__`); the default throws
+    /// [`VmError::NotCallable`].
+    fn call_other(&mut self, th: &mut Thread<Self>, call: NativeCall) -> Result<CallOther, Self::Value> {
+        let f = th.slot(call.func).clone();
+        Err(self.vm_error(VmError::NotCallable(&f)))
+    }
+
+    // ---- generic for --------------------------------------------------------------------
+
+    /// The generic `for` prologue on slots `a..a + 3` (Python: `iter()`, Luau: `__iter` and
+    /// table iteration).
+    fn iter_prep(&mut self, th: &mut Thread<Self>, a: usize) -> Result<(), Self::Value> {
+        let _ = (th, a);
+        Ok(())
+    }
+    /// One iteration step writing slots `a + 3..a + 3 + nvars`, or [`IterStep::Call`].
+    #[inline]
+    fn iter_next(&mut self, th: &mut Thread<Self>, a: usize, nvars: usize) -> Result<IterStep, Self::Value> {
+        let _ = (th, a, nvars);
+        Ok(IterStep::Call)
+    }
+
+    // ---- extension ops ------------------------------------------------------------------
+
+    /// Words of the extension instruction whose first word is `word` (for the decoder).
+    fn ext_len(op: u8, word: u32) -> usize {
+        let _ = (op, word);
+        1
+    }
+    /// Run an extension instruction.
+    fn ext(&mut self, th: &mut Thread<Self>, cx: ExtCtx<'_, Self>) -> Result<ExtFlow<Self::Value>, Self::Value> {
+        let _ = th;
+        Err(self.vm_error(VmError::BadOp(cx.insn.opcode())))
+    }
+
+    // ---- errors -------------------------------------------------------------------------
+
+    fn vm_error(&mut self, e: VmError<'_, Self::Value>) -> Self::Value;
+    /// A thrown value passes a frame: once where it was raised, then once per caller frame it
+    /// propagates into (attach a position, extend a traceback).
+    #[inline]
+    fn throw_at(&mut self, exc: &mut Self::Value, at: Site<'_, Self>) {
+        let _ = (exc, at);
+    }
+    /// Whether handlers may catch `exc` (an engine termination may not).
+    #[inline]
+    fn catchable(exc: &Self::Value) -> bool {
+        let _ = exc;
+        true
+    }
+
+    // ---- tiering ------------------------------------------------------------------------
+
+    /// A prototype's entry counter asks for a look ([`TierCounters::entry_due`](crate::exec::tier::TierCounters::entry_due)).
+    fn hot_entry(&mut self, proto: &Proto<Self>) {
+        let _ = proto;
+    }
+    /// A loop backedge counter asks for a look; `pc` is the loop head.
+    fn hot_backedge(&mut self, proto: &Proto<Self>, pc: usize) {
+        let _ = (proto, pc);
+    }
+
+    /// Where finished threads give their buffers back.
+    fn frame_pool(&mut self) -> Option<&mut crate::exec::FramePool<Self::Value>> {
+        None
+    }
+}

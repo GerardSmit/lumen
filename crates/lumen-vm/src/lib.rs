@@ -2,6 +2,7 @@
 //! in `lumen-luau`) builds on these pieces and keeps only its semantics: its `Value` enum, its
 //! object payload, its bytecode and dispatch loop, and its builtins. See `docs/lumen-vm.md`.
 
+pub mod bytecode;
 pub mod collect;
 pub mod exec;
 pub mod heap;

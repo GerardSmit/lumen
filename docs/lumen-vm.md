@@ -144,13 +144,77 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
 - `depth_ceiling` / `over_depth`: the call-depth guard over `lumen_common::stack`.
 
 ### `bytecode`
-- Register instruction encoding (32-bit words, wide forms), core op set, extension op range,
-  constant pools, line / pc tables, IC slot numbering.
-- `trait Lang`: value type, number fast-path checks, slow paths per core op, extension-op handler,
-  call protocol for natives.
-- `run<L: Lang>(frame)`: the dispatch loop, built on `exec` frames, handlers and coroutines.
-- `jit`: core-op translator to `lumen-codegen` IR, unbox / guard / exit, OSR, refcount and
-  string / dense-array lowering; `Lang::lower_ext` for extension ops.
+- **Encoding** (`op`, `insn`): 32-bit words, opcode in the low byte; formats `Abc` (8-bit `A`,
+  `B`, `C`), `Ad` (signed 16-bit `D`), `E` (signed 24-bit). Large operands take extra words:
+  `LoadKX` (32-bit constant), `JumpX` (24-bit offset), and the keyed ops (`GetField`, `SetField`,
+  `Method`, `GetGlobal`, `SetGlobal`), whose aux word is `k | ic << 16`, or two words (`k`,
+  `ic`) when `C == 1`. Compare-and-jumps carry the second register and a negate bit
+  (`CMP_NEGATE`) in an aux word. `NewClosure` is followed by one `Capture` word per upvalue
+  (`CAPTURE_REG` / `CAPTURE_UPVAL`). Branch offsets are relative to the next instruction.
+  Opcodes `0..Op::COUNT` are core, `EXT_BASE (128)..=255` the language's (`Lang::ext_len` gives
+  their length).
+- **Core ops**: `Nop Move LoadNil LoadBool LoadInt LoadK LoadKX`; `GetUpval GetUpvalCell
+  SetUpvalCell NewCell GetCell SetCell NewClosure Capture`; `GetGlobal SetGlobal GetIndex SetIndex
+  GetField SetField Method`; `Add Sub Mul Div IDiv Mod Pow` and their `…K` constant forms, `Neg Not
+  Len Concat`; `Eq Ne Lt Le Gt Ge` (value results); `Jump JumpBack JumpX JumpIf JumpIfNot
+  JumpIfEq JumpIfNe JumpIfLt JumpIfLe JumpIfGt JumpIfGe`; `Call TailCall Return Varargs`
+  (Lua conventions: `B == 0` / `C == 0` mean "up to the top" / "all results"); `ForNPrep
+  ForNLoop ForGenPrep ForGenCall ForGenLoop`; `PushHandler PopHandler`; `Yield`.
+  Every comparison is its own op, since languages differ in how `>` relates to `<` and `!=`
+  to `==`. `OpInfo` (format, aux, `flags::{JUMP, TERM, BACK, IC, CALL, SLOW}`) describes each.
+- **Locals and closures**: registers are locals; a captured-and-assigned local lives in a cell
+  (`NewCell` at its declaration, so each loop iteration gets a fresh one; `GetCell` / `SetCell`
+  in its own frame, `GetUpvalCell` / `SetUpvalCell` in closures). Locals captured but never
+  assigned are captured by value. Cells and function objects are language values
+  (`Lang::new_cell`, `Lang::new_closure`) so the language's collector traces them; the
+  function object embeds `Closure<L> { proto, upvals }`.
+- **`Proto<L>`**: `code`, `consts`, child `protos`, `lines` (`(pc, line)` runs, `line_at`),
+  `ics: IcPages<L::Ic, IC_WAYS>` (slot `s` owns cells `s * IC_WAYS..`; `Proto::ic(s)` is its
+  first way), `tier: TierCounters`, `nparams`, `vararg`, `max_stack`, `nupvals`, `name`,
+  `data: L::ProtoData`. Only `Builder::finish` makes one, after verifying every register,
+  constant, upvalue, child and IC operand, every branch target (instruction starts are kept as
+  a bitmap) and that code cannot run off its end: the loop reads operands unchecked.
+  `Builder` emits words (`abc`, `ad`, `ext`, `aux`, `load_k`, `load_int`, `keyed` (numbers IC
+  slots in order), `closure`, `jump` / `cmp_jump` / `jump_far` + `patch` / `here`, `jump_to`) and
+  computes `max_stack`.
+- **JIT-facing decoder**: `decode::<L>(code, pc) -> Insn` (word, aux words, length; `a/b/c/d/e`,
+  `k`, `ic`, `target(pc)`), `Proto::insns()` iterator, `Proto::insn`, `is_start`, `insn_start`,
+  `disassemble`, `Op::info`.
+- **`trait Lang`**: `type Value: VmValue + Clone + Default` (default = nil), `type Ic: IcSlot`,
+  `type ProtoData`, `const HAS_INT`. Fast hooks (borrowed operands, no thread, inlined): `num`,
+  `int`, `from_num`, `from_int`, `from_bool`, `is_nil`, `trivial` (no drop glue, bit copy: lets
+  the loop skip per-tag drop / clone code), `truthy`, `arith_num` (default: Lua semantics),
+  `arith_int`, `compare_fast`, `len_fast`, `get_index_fast`, `set_index_fast`, `get_field_fast`,
+  `set_field_fast`, `get_method_fast`, `get_global_fast`, `set_global_fast`, `cell_get`,
+  `cell_set`, `callee` (`Closure` / `Native` / `Other`). Slow hooks (thread + owned operands,
+  may re-enter the VM through `call`): `arith_slow`, `neg_slow`, `compare_slow`,
+  `compare_truth_slow`, `truthy_slow`, `len_slow`, `concat`, `get/set_index_slow`,
+  `get/set_field_slow`, `get_method_slow`, `get/set_global_slow`, `call_native` (arguments via
+  `Thread::args`, results pushed, `NativeRet::Return(n)` / `Yield(n)`), `call_other`
+  (`__call` / `__call__`: `CallOther::Return(n)` or rewrite the window and `Retry`),
+  `iter_prep` / `iter_next` (generic `for` fast paths; `IterStep::Call` falls back to calling
+  the generator), `ext` (`ExtCtx` → `ExtFlow::{Next, Jump, Suspend}`), `vm_error(VmError)`,
+  `throw_at(exc, Site)` (once where raised, once per caller frame passed: positions,
+  tracebacks), `catchable`, `hot_entry` / `hot_backedge` (tier hooks), `frame_pool`.
+- **Execution**: `Thread<L>` is one register stack (a callee's registers start right after its
+  arguments, so calls copy nothing), the frame stack, `exec::HandlerStack`, and the coroutine
+  transfer state. `call(lang, th, f, args) -> Rets` (and `call1`) runs a call to completion,
+  re-entrantly from natives and slow hooks; `run(lang, th, pending)` resumes a parked thread;
+  `coroutine(lang, f, args) -> exec::Coroutine<Thread<L>>` (`Thread` implements `exec::Body`; a
+  coroutine parks its whole frame stack; `Thread::out` / `extra_mut` carry multiple yielded /
+  resume values). The dispatch loop (`run::dispatch`, monomorphized per `Lang`) keeps the
+  instruction pointer, register pointer, constants and closure in locals, switches frames for
+  bytecode calls without native recursion, inlines fast paths, and sends every slow path through
+  a `#[cold]` wrapper. Throws unwind through `exec::unwind` (`Handler { catch_pc, stack_depth:
+  the catch register }`); the frame depth is guarded by `exec::over_depth` and reentry by
+  `exec::depth_ceiling`; `TierCounters::entry_due` / `backedge_due` run at frame entry and at
+  `JumpBack` / `ForNLoop` / `ForGenLoop`.
+- **Performance** (toy language of `crates/lumen-vm/tests/support/toy.rs`, `cargo bench -p
+  lumen-vm --bench bytecode --profile fast`, against `crates/lumen` at `--profile fast` with
+  `LUMEN_NO_JIT=1` on the same programs, Windows x86-64): fib(30) 105 ms vs 225-231 ms; a 10M-turn
+  numeric loop 44 ms vs 124-130 ms; 1M closure calls 50 ms vs 93 ms.
+- `jit` (next): core-op translator to `lumen-codegen` IR over the decoder, unbox / guard / exit,
+  OSR, refcount and string / dense-array lowering; a `Lang` hook lowers extension ops.
 
 ## Phases
 
