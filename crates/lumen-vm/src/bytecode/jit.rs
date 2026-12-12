@@ -35,7 +35,12 @@
 //!
 //! **Not compiled** (exits to the interpreter): `TailCall`, `Varargs`, `Yield`, and extension
 //! ops unless `Lang::jit_ext` lowers them to a helper call. Languages with integers
-//! (`Lang::HAS_INT`) are not compiled yet.
+//! (`Lang::HAS_INT`) compile when their spec names the integer tag ([`JitSpec::int_tag`]).
+//!
+//! **Calls** to a closure whose prototype has native code ([`JitSpec::call`]) push the callee's
+//! frame inline and call its code on a frame of the thread's slab ([`Slab`]); a callee that
+//! returns what its caller wants pops its own frame (`EXIT_DONE`). A callee that exits any other
+//! way stays innermost: its callers exit after it and the interpreter continues them in order.
 
 mod analyze;
 mod helpers;
@@ -119,6 +124,11 @@ pub struct JitSpec {
     pub cell: Option<CellSpec>,
     /// Function values native code calls directly, if their layout allows it.
     pub call: Option<CallSpec>,
+    /// The tag of integers (only with `Lang::HAS_INT`; `None` leaves such languages
+    /// interpreted): `Lang::int` is `Some` exactly for it, with the `i64` at the payload offset;
+    /// `Lang::from_int` makes it; `Lang::arith_int` of `Add`, `Sub` and `Mul` is the integer result
+    /// whenever it does not overflow; `Truth::Nonzero` for the tag tests the integer.
+    pub int_tag: Option<u8>,
 }
 
 /// Function values whose compiled callees native code calls directly ([`JitSpec::call`]): values
@@ -303,8 +313,8 @@ pub(super) struct Native {
     osr: Vec<u32>,
     /// Pcs of speculation guards (their resume exits count toward widening), sorted.
     guarded: Vec<u32>,
-    /// Per entry: the unboxed registers live there and whether each is a number (else a bool).
-    entries: Vec<Vec<(u8, bool)>>,
+    /// Per entry: the unboxed registers live there and their kinds.
+    entries: Vec<Vec<(u8, analyze::Kind)>>,
 }
 
 impl Native {
@@ -364,7 +374,7 @@ fn log_enabled() -> bool {
 
 #[inline(always)]
 fn enabled<L: Lang>(lang: &L) -> bool {
-    L::JIT.is_some() && !L::HAS_INT && native::HAS_BACKEND && lang.jit_mode() != JitMode::Off
+    L::JIT.is_some_and(|s| !L::HAS_INT || s.int_tag.is_some()) && native::HAS_BACKEND && lang.jit_mode() != JitMode::Off
 }
 
 /// The frame entry counter of `p` fired (the frame is pushed, at pc 0): whether to run its
@@ -526,13 +536,9 @@ pub(super) fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32) -> Outc
 fn entry_failed<L: Lang>(th: &Thread<L>, p: &Proto<L>, native: &Native, entry: usize, base: usize) {
     let spec = L::JIT.expect("jit spec");
     let mut wide = p.jit.widen_regs.get();
-    for &(r, num) in native.entries.get(entry).map_or(&[][..], |v| &v[..]) {
+    for &(r, kind) in native.entries.get(entry).map_or(&[][..], |v| &v[..]) {
         let v = &th.stack[base + r as usize];
-        let ok = match analyze::kind_of::<L>(&spec, v) {
-            analyze::Kind::Num => num,
-            analyze::Kind::Bool => !num,
-            _ => false,
-        };
+        let ok = analyze::kind_of::<L>(&spec, v) == kind;
         if !ok {
             wide[r as usize / 64] |= 1 << (r % 64);
         }

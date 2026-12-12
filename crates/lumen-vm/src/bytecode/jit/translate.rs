@@ -1,7 +1,7 @@
 //! Bytecode → `lumen-codegen` IR for one prototype (see the contract in the module above).
 
 use lumen_codegen::{
-    AliasClass, BinaryOp, Block, ConvOp, FloatCC, FuncRef, Function, FunctionBuilder, IntCC, MemFlags,
+    AliasClass, BinaryOp, Block, CheckedOp, ConvOp, FloatCC, FuncRef, Function, FunctionBuilder, IntCC, MemFlags,
     MemKind, Signature, Type, UnaryOp, Value as V, Variable,
 };
 
@@ -39,7 +39,7 @@ pub(crate) struct Rest {
     pub externs: Vec<u64>,
     pub osr: Vec<u32>,
     pub guarded: Vec<u32>,
-    pub entries: Vec<Vec<(u8, bool)>>,
+    pub entries: Vec<Vec<(u8, Kind)>>,
 }
 
 /// Where a boxed value is copied from.
@@ -76,8 +76,8 @@ struct Tr<'a, 'f, L: Lang> {
 
 pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(Function, Rest), String> {
     let spec = L::JIT.ok_or("no JIT spec")?;
-    if L::HAS_INT {
-        return Err("integer languages are not compiled yet".into());
+    if L::HAS_INT && spec.int_tag.is_none() {
+        return Err("no integer tag".into());
     }
     let mut widen = h.widen_pcs.clone();
     widen.sort_unstable();
@@ -104,6 +104,7 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
         .iter()
         .map(|k| match k {
             Kind::Num => Some(fb.declare_var(Type::F64)),
+            Kind::Int => Some(fb.declare_var(Type::I64)),
             Kind::Bool => Some(fb.declare_var(Type::I32)),
             _ => None,
         })
@@ -202,6 +203,19 @@ impl<L: Lang> Tr<'_, '_, L> {
         let s = self.slots();
         self.fb.store(MemKind::F64, s, v, Self::roff(r) + PAYLOAD);
         let tag = self.spec.num_tag;
+        self.store_tag(r, tag);
+    }
+    fn payload_i64(&mut self, r: usize) -> V {
+        let s = self.slots();
+        self.fb.load(MemKind::I64, s, Self::roff(r) + PAYLOAD)
+    }
+    fn int_tag(&self) -> u8 {
+        self.spec.int_tag.expect("int tag")
+    }
+    fn raw_int(&mut self, r: usize, v: V) {
+        let s = self.slots();
+        self.fb.store(MemKind::I64, s, v, Self::roff(r) + PAYLOAD);
+        let tag = self.int_tag();
         self.store_tag(r, tag);
     }
     fn raw_bool(&mut self, r: usize, v: V) {
@@ -336,10 +350,10 @@ impl<L: Lang> Tr<'_, '_, L> {
     fn sync(&mut self, r: usize) {
         let Some(var) = self.vars[r] else { return };
         let v = self.fb.use_var(var);
-        if self.kind(r) == Kind::Num {
-            self.raw_num(r, v);
-        } else {
-            self.raw_bool(r, v);
+        match self.kind(r) {
+            Kind::Num => self.raw_num(r, v),
+            Kind::Int => self.raw_int(r, v),
+            _ => self.raw_bool(r, v),
         }
     }
     fn sync_set(&mut self, s: &RegSet) {
@@ -349,9 +363,14 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
         }
     }
-    /// A numeric operand: the unboxed value, or a boxed slot guarded to hold a number.
+    /// A numeric operand: the unboxed value (an integer converted), or a boxed slot guarded to
+    /// hold a number.
     fn num_in(&mut self, r: usize, pc: usize) -> V {
         match self.vars[r] {
+            Some(var) if self.kind(r) == Kind::Int => {
+                let i = self.fb.use_var(var);
+                self.fb.convert(ConvOp::FromSint, Type::F64, i)
+            }
             Some(var) => self.fb.use_var(var),
             None => {
                 let t = self.tag(r);
@@ -359,6 +378,37 @@ impl<L: Lang> Tr<'_, '_, L> {
                 self.deopt_unless(ok, pc);
                 self.payload_f64(r)
             }
+        }
+    }
+    /// An integer operand: the unboxed value, or a boxed slot guarded to hold an integer.
+    fn int_in(&mut self, r: usize, pc: usize) -> V {
+        match self.vars[r] {
+            Some(var) => self.fb.use_var(var),
+            None => {
+                let t = self.tag(r);
+                let ok = self.is_tag(t, self.int_tag());
+                self.deopt_unless(ok, pc);
+                self.payload_i64(r)
+            }
+        }
+    }
+    fn store_int(&mut self, r: usize, v: V) -> Result<(), String> {
+        match (self.vars[r], self.kind(r)) {
+            (Some(var), Kind::Int) => self.fb.def_var(var, v),
+            (None, _) => {
+                self.drop_reg(r);
+                self.raw_int(r, v);
+            }
+            _ => return Err(format!("register {r}: an integer into another kind")),
+        }
+        Ok(())
+    }
+    /// Store unboxed value `v` of kind `k` into register `r`.
+    fn store_kind(&mut self, r: usize, k: Kind, v: V) -> Result<(), String> {
+        match k {
+            Kind::Num => self.store_num(r, v),
+            Kind::Int => self.store_int(r, v),
+            _ => self.store_bool(r, v),
         }
     }
     fn store_num(&mut self, r: usize, v: V) -> Result<(), String> {
@@ -537,6 +587,10 @@ impl<L: Lang> Tr<'_, '_, L> {
     fn truth(&mut self, r: usize, pc: usize) -> V {
         match (self.vars[r], self.kind(r)) {
             (Some(v), Kind::Bool) => return self.fb.use_var(v),
+            (Some(v), Kind::Int) => {
+                let x = self.fb.use_var(v);
+                return self.int_truth(x);
+            }
             (Some(v), _) => {
                 let x = self.fb.use_var(v);
                 if let Some(t) = self.num_truth(x) {
@@ -594,11 +648,33 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.fb.jump(join, &[v]);
             self.fb.switch_to_block(next);
         }
+        if let Some(it) = spec.int_tag.filter(|&t| spec.truth_of(t) == Truth::Nonzero) {
+            let is_i = self.is_tag(t, it);
+            let ib = self.fb.create_block();
+            let next = self.fb.create_block();
+            self.fb.brif(is_i, ib, &[], next, &[]);
+            self.fb.switch_to_block(ib);
+            let x = self.payload_i64(r);
+            let v = self.int_truth(x);
+            self.fb.jump(join, &[v]);
+            self.fb.switch_to_block(next);
+        }
         let st = self.call_pc(helpers::h_truthy::<L> as helpers::H2<L> as usize, pc, Some(r as u32));
         self.throw_if_two(st, pc);
         self.fb.jump(join, &[st]);
         self.fb.switch_to_block(join);
         res
+    }
+    /// Truthiness of an unboxed integer as I32 0 / 1.
+    fn int_truth(&mut self, x: V) -> V {
+        match self.spec.truth_of(self.int_tag()) {
+            Truth::Nonzero => {
+                let z = self.i64c(0);
+                self.fb.icmp(IntCC::Ne, x, z)
+            }
+            Truth::False => self.i32c(0),
+            _ => self.i32c(1),
+        }
     }
     fn num_truth(&mut self, x: V) -> Option<V> {
         Some(match self.spec.truth_of(self.spec.num_tag) {
@@ -643,7 +719,7 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// The entry dispatch on `frame.resume` and one entry block per entry: guard the unboxed
     /// registers live there, release whatever non-trivial value the slots of the others hold.
-    fn entries(&mut self) -> Vec<Vec<(u8, bool)>> {
+    fn entries(&mut self) -> Vec<Vec<(u8, Kind)>> {
         let pcs: Vec<usize> = std::iter::once(0).chain(self.an.headers.iter().copied()).collect();
         let blocks: Vec<Block> = pcs.iter().map(|_| self.fb.create_block()).collect();
         let resume = self.fb.load(MemKind::I64, self.frame, off::RESUME);
@@ -658,25 +734,35 @@ impl<L: Lang> Tr<'_, '_, L> {
             let fail = self.fb.create_block();
             for r in 0..self.vars.len() {
                 let Some(var) = self.vars[r] else { continue };
-                let num = self.kind(r) == Kind::Num;
+                let kind = self.kind(r);
                 if live.contains(r) {
-                    regs.push((r as u8, num));
+                    regs.push((r as u8, kind));
                     let t = self.tag(r);
-                    let want = if num { self.spec.num_tag } else { <L::Value as VmValue>::BOOL_TAG };
+                    let want = match kind {
+                        Kind::Num => self.spec.num_tag,
+                        Kind::Int => self.int_tag(),
+                        _ => <L::Value as VmValue>::BOOL_TAG,
+                    };
                     let ok = self.is_tag(t, want);
                     let cont = self.fb.create_block();
                     self.fb.brif(ok, cont, &[], fail, &[]);
                     self.fb.switch_to_block(cont);
-                    let v = if num {
-                        self.payload_f64(r)
-                    } else {
-                        let s = self.slots();
-                        self.fb.load(MemKind::I32U8, s, Self::roff(r) + BOOL)
+                    let v = match kind {
+                        Kind::Num => self.payload_f64(r),
+                        Kind::Int => self.payload_i64(r),
+                        _ => {
+                            let s = self.slots();
+                            self.fb.load(MemKind::I32U8, s, Self::roff(r) + BOOL)
+                        }
                     };
                     self.fb.def_var(var, v);
                 } else {
                     self.drop_reg(r);
-                    let z = if num { self.fb.f64const(0.0) } else { self.i32c(0) };
+                    let z = match kind {
+                        Kind::Num => self.fb.f64const(0.0),
+                        Kind::Int => self.i64c(0),
+                        _ => self.i32c(0),
+                    };
                     self.fb.def_var(var, z);
                 }
             }
@@ -728,20 +814,9 @@ impl<L: Lang> Tr<'_, '_, L> {
         match op {
             Op::Nop | Op::Capture => {}
             Op::Move => match (self.vars[a], self.vars[b]) {
-                (Some(_), Some(vb)) => {
+                (Some(_), Some(vb)) | (None, Some(vb)) => {
                     let v = self.fb.use_var(vb);
-                    match self.kind(a) {
-                        Kind::Num => self.store_num(a, v)?,
-                        _ => self.store_bool(a, v)?,
-                    }
-                }
-                (None, Some(vb)) => {
-                    let v = self.fb.use_var(vb);
-                    if self.kind(b) == Kind::Num {
-                        self.store_num(a, v)?;
-                    } else {
-                        self.store_bool(a, v)?;
-                    }
+                    self.store_kind(a, self.kind(b), v)?;
                 }
                 (None, None) => self.move_boxed(a, Src::Reg(b), pc, Fallback::Move(a, b)),
                 (Some(_), None) => return Err(format!("move of boxed {b} into unboxed {a}")),
@@ -762,9 +837,15 @@ impl<L: Lang> Tr<'_, '_, L> {
                 }
             }
             Op::LoadInt => {
-                let x = L::num(&L::from_int(insn.d() as i64)).ok_or("LoadInt makes no number")?;
-                let v = self.fb.f64const(x);
-                self.store_num(a, v)?;
+                let k = L::from_int(insn.d() as i64);
+                if let Some(i) = analyze::int_const::<L>(&self.spec, &k) {
+                    let v = self.i64c(i);
+                    self.store_int(a, v)?;
+                } else {
+                    let x = L::num(&k).ok_or("LoadInt makes no number")?;
+                    let v = self.fb.f64const(x);
+                    self.store_num(a, v)?;
+                }
             }
             Op::LoadK | Op::LoadKX => {
                 let k = if op == Op::LoadK { insn.du() } else { insn.aux as usize };
@@ -773,10 +854,16 @@ impl<L: Lang> Tr<'_, '_, L> {
                         let v = self.fb.f64const(x);
                         self.store_num(a, v)?;
                     }
-                    None => {
-                        self.boxed(a)?;
-                        self.move_boxed(a, Src::Const(k), pc, Fallback::Op);
-                    }
+                    None => match analyze::int_const::<L>(&self.spec, &self.p.consts[k]) {
+                        Some(i) => {
+                            let v = self.i64c(i);
+                            self.store_int(a, v)?;
+                        }
+                        None => {
+                            self.boxed(a)?;
+                            self.move_boxed(a, Src::Const(k), pc, Fallback::Op);
+                        }
+                    },
                 }
             }
             Op::GetUpval => {
@@ -820,6 +907,9 @@ impl<L: Lang> Tr<'_, '_, L> {
             Op::Add | Op::Sub | Op::Mul | Op::Div | Op::IDiv | Op::Mod | Op::Pow | Op::AddK | Op::SubK
             | Op::MulK | Op::DivK | Op::IDivK | Op::ModK | Op::PowK | Op::Neg => {
                 let widened = self.widened(pc);
+                if analyze::arith_int(self.p, &self.spec, insn, &self.an.kinds, widened) {
+                    return self.int_arith(pc, op, a, b, c);
+                }
                 if !analyze::arith_numeric(self.p, insn, &self.an.kinds, widened) {
                     return self.generic(pc, insn);
                 }
@@ -865,13 +955,18 @@ impl<L: Lang> Tr<'_, '_, L> {
             Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge => {
                 let cc = fcc(CmpOp::of(op).ok_or("cmp")?);
                 let widened = self.widened(pc);
+                if !widened && analyze::cmp_unboxed(insn, &self.an.kinds) && self.kind(b) == Kind::Int {
+                    let (x, y) = (self.int_in(b, pc), self.int_in(c, pc));
+                    let z = self.fb.icmp(icc(CmpOp::of(op).ok_or("cmp")?), x, y);
+                    return self.store_bool(a, z);
+                }
                 if !widened && analyze::cmp_unboxed(insn, &self.an.kinds) {
                     let x = self.num_in(b, pc);
                     let y = self.num_in(c, pc);
                     let z = self.fb.fcmp(cc, x, y);
                     return self.store_bool(a, z);
                 }
-                if widened || self.kind(b) == Kind::Bool || self.kind(c) == Kind::Bool {
+                if widened || self.unboxed_other(b) || self.unboxed_other(c) {
                     return self.generic(pc, insn);
                 }
                 self.boxed(a)?;
@@ -907,7 +1002,10 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let t = if self.kind(a) == Kind::Num && self.kind(y) == Kind::Num {
                     let (xv, yv) = (self.num_in(a, pc), self.num_in(y, pc));
                     self.fb.fcmp(cc, xv, yv)
-                } else if self.kind(a) != Kind::Bool && self.kind(y) != Kind::Bool {
+                } else if self.kind(a) == Kind::Int && self.kind(y) == Kind::Int {
+                    let (xv, yv) = (self.int_in(a, pc), self.int_in(y, pc));
+                    self.fb.icmp(icc(CmpOp::of(op).ok_or("cmp")?), xv, yv)
+                } else if !self.unboxed_other(a) && !self.unboxed_other(y) {
                     let (fast, slow) = self.num_pair_split(a, y);
                     let join = self.fb.create_block();
                     let res = self.fb.append_block_param(join, Type::I32);
@@ -956,6 +1054,29 @@ impl<L: Lang> Tr<'_, '_, L> {
                 }
             }
             Op::TailCall | Op::Varargs | Op::Yield => self.exit(pc, EXIT_RESUME),
+            Op::ForNPrep if analyze::int_loop(&self.an.kinds, a) && self.kind(a + 2) == Kind::Int => {
+                let lim = self.int_in(a, pc);
+                let step = self.int_in(a + 1, pc);
+                let i = self.int_in(a + 2, pc);
+                let go = self.int_in_range(step, i, lim);
+                self.branch(go, next, insn.target(pc).ok_or("for target")?);
+            }
+            Op::ForNLoop if analyze::int_loop(&self.an.kinds, a) && self.kind(a + 2) == Kind::Int => {
+                let lim = self.int_in(a, pc);
+                let step = self.int_in(a + 1, pc);
+                let i = self.int_in(a + 2, pc);
+                let (n, ov) = self.checked_i64(CheckedOp::IaddOv, i, step);
+                let out = self.block_at(next);
+                let no = self.fb.create_block();
+                self.fb.brif(ov, out, &[], no, &[]);
+                self.fb.switch_to_block(no);
+                let go = self.int_in_range(step, n, lim);
+                let cont = self.fb.create_block();
+                self.fb.brif(go, cont, &[], out, &[]);
+                self.fb.switch_to_block(cont);
+                self.store_int(a + 2, n)?;
+                self.goto(insn.target(pc).ok_or("for target")?);
+            }
             Op::ForNPrep => {
                 let lim = self.num_in(a, pc);
                 let step = self.num_in(a + 1, pc);
@@ -1012,6 +1133,88 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
         }
         Ok(())
+    }
+
+    /// `l op r` on I64, wrapping, and whether it overflowed (I32 0 / 1). A product counts as
+    /// overflowing unless both operands fit in 32 bits.
+    fn checked_i64(&mut self, op: CheckedOp, l: V, r: V) -> (V, V) {
+        let zero = self.i64c(0);
+        let (z, neg) = match op {
+            CheckedOp::IaddOv => {
+                let z = self.fb.binary(BinaryOp::Iadd, l, r);
+                let a = self.fb.binary(BinaryOp::Bxor, l, z);
+                let b = self.fb.binary(BinaryOp::Bxor, r, z);
+                (z, self.fb.binary(BinaryOp::Band, a, b))
+            }
+            CheckedOp::IsubOv => {
+                let z = self.fb.binary(BinaryOp::Isub, l, r);
+                let a = self.fb.binary(BinaryOp::Bxor, l, r);
+                let b = self.fb.binary(BinaryOp::Bxor, l, z);
+                (z, self.fb.binary(BinaryOp::Band, a, b))
+            }
+            CheckedOp::ImulOv => {
+                let z = self.fb.binary(BinaryOp::Imul, l, r);
+                let bias = self.i64c(1 << 31);
+                let max = self.i64c(u32::MAX as i64);
+                let mut wide = None;
+                for v in [l, r] {
+                    let biased = self.fb.binary(BinaryOp::Iadd, v, bias);
+                    let ne = self.fb.icmp(IntCC::Ugt, biased, max);
+                    wide = Some(match wide {
+                        None => ne,
+                        Some(w) => self.fb.binary(BinaryOp::Bor, w, ne),
+                    });
+                }
+                return (z, wide.expect("operands"));
+            }
+        };
+        (z, self.fb.icmp(IntCC::Slt, neg, zero))
+    }
+
+    /// [`Tr::in_range`] on integers.
+    fn int_in_range(&mut self, step: V, i: V, lim: V) -> V {
+        let z = self.i64c(0);
+        let up = self.fb.icmp(IntCC::Sgt, step, z);
+        let le = self.fb.icmp(IntCC::Sle, i, lim);
+        let ge = self.fb.icmp(IntCC::Sge, i, lim);
+        self.fb.select(up, le, ge)
+    }
+
+    /// An unboxed register that is not a number (a bool or an integer): no inline float path.
+    fn unboxed_other(&self, r: usize) -> bool {
+        matches!(self.kind(r), Kind::Bool | Kind::Int)
+    }
+
+    /// `R(a) = R(b) op R(c) / K(c)` (`Add`, `Sub`, `Mul`, their constant forms, `Neg`) on
+    /// integers; an overflow resumes the interpreter at the op, which takes the slow path.
+    fn int_arith(&mut self, pc: usize, op: Op, a: usize, b: usize, c: usize) -> Result<(), String> {
+        let x = self.int_in(b, pc);
+        let (cop, y) = match op {
+            Op::Neg => {
+                let z = self.i64c(0);
+                (CheckedOp::IsubOv, Some((z, x)))
+            }
+            _ => {
+                let y = if analyze::is_k(op) {
+                    let k = analyze::int_const::<L>(&self.spec, &self.p.consts[c]).ok_or("constant operand")?;
+                    self.i64c(k)
+                } else {
+                    self.int_in(c, pc)
+                };
+                let cop = match op {
+                    Op::Add | Op::AddK => CheckedOp::IaddOv,
+                    Op::Sub | Op::SubK => CheckedOp::IsubOv,
+                    _ => CheckedOp::ImulOv,
+                };
+                (cop, Some((x, y)))
+            }
+        };
+        let (l, r) = y.expect("operands");
+        let (z, ov) = self.checked_i64(cop, l, r);
+        let one = self.i32c(1);
+        let ok = self.fb.binary(BinaryOp::Bxor, ov, one);
+        self.deopt_unless(ok, pc);
+        self.store_int(a, z)
     }
 
     /// `step > 0 ? i <= lim : i >= lim` as I32.
@@ -1105,6 +1308,17 @@ enum Fallback {
     Op,
     /// `R(dst) = R(src)`.
     Move(usize, usize),
+}
+
+fn icc(c: CmpOp) -> IntCC {
+    match c {
+        CmpOp::Eq => IntCC::Eq,
+        CmpOp::Ne => IntCC::Ne,
+        CmpOp::Lt => IntCC::Slt,
+        CmpOp::Le => IntCC::Sle,
+        CmpOp::Gt => IntCC::Sgt,
+        CmpOp::Ge => IntCC::Sge,
+    }
 }
 
 fn fcc(c: CmpOp) -> FloatCC {
@@ -1395,9 +1609,13 @@ impl<L: Lang> Tr<'_, '_, L> {
             match self.vars[src] {
                 Some(var) => {
                     let v = self.fb.use_var(var);
-                    if self.kind(src) == Kind::Num {
-                        self.fb.store(MemKind::F64, s, v, dst * VS + PAYLOAD);
-                        let t = self.i32c(self.spec.num_tag as i64);
+                    if matches!(self.kind(src), Kind::Num | Kind::Int) {
+                        let (mk, tag) = match self.kind(src) {
+                            Kind::Num => (MemKind::F64, self.spec.num_tag),
+                            _ => (MemKind::I64, self.int_tag()),
+                        };
+                        self.fb.store(mk, s, v, dst * VS + PAYLOAD);
+                        let t = self.i32c(tag as i64);
                         self.fb.store(MemKind::I32U8, s, t, dst * VS);
                     } else {
                         self.fb.store(MemKind::I32U8, s, v, dst * VS + BOOL);

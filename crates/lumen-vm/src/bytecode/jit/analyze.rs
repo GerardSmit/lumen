@@ -15,6 +15,8 @@ pub(crate) enum Kind {
     /// Not written anywhere (yet, during the fixpoint).
     Undef,
     Num,
+    /// An integer (`JitSpec::int_tag`).
+    Int,
     Bool,
     /// In its slot.
     Boxed,
@@ -84,6 +86,8 @@ pub(crate) fn kind_of<L: Lang>(spec: &JitSpec, v: &L::Value) -> Kind {
     let tag = unsafe { *(v as *const L::Value as *const u8) };
     if tag == spec.num_tag {
         Kind::Num
+    } else if spec.int_tag == Some(tag) {
+        Kind::Int
     } else if tag == <L::Value as VmValue>::BOOL_TAG {
         Kind::Bool
     } else {
@@ -95,7 +99,8 @@ pub(crate) fn kind_of<L: Lang>(spec: &JitSpec, v: &L::Value) -> Kind {
 /// result): not widened, no boolean operand, a numeric constant.
 pub(crate) fn arith_numeric<L: Lang>(p: &Proto<L>, insn: &Insn, kinds: &[Kind], widened: bool) -> bool {
     let Some(op) = insn.op() else { return false };
-    if widened || kinds[insn.b()] == Kind::Bool {
+    let num_ok = |k: Kind| !matches!(k, Kind::Bool | Kind::Int);
+    if widened || !num_ok(kinds[insn.b()]) {
         return false;
     }
     if op == Op::Neg {
@@ -104,7 +109,31 @@ pub(crate) fn arith_numeric<L: Lang>(p: &Proto<L>, insn: &Insn, kinds: &[Kind], 
     if is_k(op) {
         L::num(&p.consts[insn.c()]).is_some()
     } else {
-        kinds[insn.c()] != Kind::Bool
+        num_ok(kinds[insn.c()])
+    }
+}
+
+/// Whether arithmetic op `insn` at `pc` takes the inline integer path (overflow checked, an
+/// integer result): `Add`, `Sub`, `Mul` or `Neg` of integer registers and constants.
+pub(crate) fn arith_int<L: Lang>(p: &Proto<L>, spec: &JitSpec, insn: &Insn, kinds: &[Kind], widened: bool) -> bool {
+    let Some(op) = insn.op() else { return false };
+    if widened || spec.int_tag.is_none() || kinds[insn.b()] != Kind::Int {
+        return false;
+    }
+    match op {
+        Op::Neg => true,
+        Op::Add | Op::Sub | Op::Mul => kinds[insn.c()] == Kind::Int,
+        Op::AddK | Op::SubK | Op::MulK => int_const::<L>(spec, &p.consts[insn.c()]).is_some(),
+        _ => false,
+    }
+}
+
+/// The integer `v` holds, if the JIT keeps integers unboxed.
+pub(crate) fn int_const<L: Lang>(spec: &JitSpec, v: &L::Value) -> Option<i64> {
+    if L::HAS_INT && spec.int_tag.is_some() {
+        L::int(v)
+    } else {
+        None
     }
 }
 
@@ -114,7 +143,8 @@ pub(crate) fn is_k(op: Op) -> bool {
 
 /// A value comparison producing an unboxed boolean: both operands are unboxed numbers.
 pub(crate) fn cmp_unboxed(insn: &Insn, kinds: &[Kind]) -> bool {
-    kinds[insn.b()] == Kind::Num && kinds[insn.c()] == Kind::Num
+    let (x, y) = (kinds[insn.b()], kinds[insn.c()]);
+    x == y && matches!(x, Kind::Num | Kind::Int)
 }
 
 pub(crate) struct Analysis {
@@ -294,6 +324,7 @@ fn writes<L: Lang>(
     p: &Proto<L>,
     pc: usize,
     insn: &Insn,
+    spec: &JitSpec,
     kinds: &[Kind],
     widen: &[u32],
     live_out: &RegSet,
@@ -331,23 +362,33 @@ fn writes<L: Lang>(
         Op::Move => out.push((a, kinds[b])),
         Op::LoadNil => boxed_range(out, a, a + b + 1),
         Op::LoadBool | Op::Not => out.push((a, Kind::Bool)),
-        Op::LoadInt => {
-            let num = L::num(&L::from_int(insn.d() as i64)).is_some();
-            out.push((a, if num { Kind::Num } else { Kind::Boxed }));
-        }
+        Op::LoadInt => out.push((a, const_kind::<L>(spec, &L::from_int(insn.d() as i64)))),
         Op::LoadK | Op::LoadKX => {
             let k = if op == Op::LoadK { insn.du() } else { insn.aux as usize };
-            out.push((a, if L::num(&p.consts[k]).is_some() { Kind::Num } else { Kind::Boxed }));
+            out.push((a, const_kind::<L>(spec, &p.consts[k])));
         }
         Op::GetUpval | Op::GetUpvalCell | Op::NewCell | Op::GetCell | Op::NewClosure | Op::GetGlobal
         | Op::GetIndex | Op::GetField | Op::Len | Op::Concat => out.push((a, Kind::Boxed)),
         Op::Method => boxed_range(out, a, a + 2),
         Op::Add | Op::Sub | Op::Mul | Op::Div | Op::IDiv | Op::Mod | Op::Pow | Op::AddK | Op::SubK
         | Op::MulK | Op::DivK | Op::IDivK | Op::ModK | Op::PowK | Op::Neg => {
-            let num = arith_numeric(p, insn, kinds, widened);
-            out.push((a, if num { Kind::Num } else { Kind::Boxed }));
+            // An operand of a kind not known yet: decided in a later round.
+            if kinds[b] == Kind::Undef || (op != Op::Neg && !is_k(op) && kinds[c] == Kind::Undef) {
+                return;
+            }
+            let k = if arith_int(p, spec, insn, kinds, widened) {
+                Kind::Int
+            } else if arith_numeric(p, insn, kinds, widened) {
+                Kind::Num
+            } else {
+                Kind::Boxed
+            };
+            out.push((a, k));
         }
         Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge => {
+            if kinds[b] == Kind::Undef || kinds[c] == Kind::Undef {
+                return;
+            }
             let unboxed = cmp_unboxed(insn, kinds) && !widened;
             out.push((a, if unboxed { Kind::Bool } else { Kind::Boxed }));
         }
@@ -368,7 +409,13 @@ fn writes<L: Lang>(
             }
         }
         Op::PushHandler => out.push((a, Kind::Boxed)),
-        Op::ForNLoop => out.push((a + 2, Kind::Num)),
+        Op::ForNLoop => {
+            if spec.int_tag.is_none() {
+                out.push((a + 2, Kind::Num));
+            } else if kinds[a] != Kind::Undef && kinds[a + 1] != Kind::Undef {
+                out.push((a + 2, if int_loop(kinds, a) { Kind::Int } else { Kind::Num }));
+            }
+        }
         Op::ForGenPrep => boxed_range(out, a, a + 3),
         Op::ForGenCall => {
             boxed_range(out, a + 3, a + 3 + c.max(1));
@@ -522,7 +569,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: &Assume<'_,
         let mut next = base.clone();
         for (k, (pc, i)) in insns.iter().enumerate() {
             w.clear();
-            writes(p, *pc, i, &kinds, assume.widen_pcs, &live_out[k], &mut w);
+            writes(p, *pc, i, spec, &kinds, assume.widen_pcs, &live_out[k], &mut w);
             for &(r, kind) in &w {
                 if r < n {
                     next[r] = next[r].join(kind);
@@ -555,4 +602,21 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: &Assume<'_,
         live_in,
         kinds,
     })
+}
+
+/// The kind a constant loads as.
+fn const_kind<L: Lang>(spec: &JitSpec, v: &L::Value) -> Kind {
+    if L::num(v).is_some() {
+        Kind::Num
+    } else if int_const::<L>(spec, v).is_some() {
+        Kind::Int
+    } else {
+        Kind::Boxed
+    }
+}
+
+/// A numeric `for` at `a` counts in integers: limit and step are integers, and so is the counter
+/// (unless not yet known, during the fixpoint).
+pub(crate) fn int_loop(kinds: &[Kind], a: usize) -> bool {
+    kinds[a] == Kind::Int && kinds[a + 1] == Kind::Int && matches!(kinds[a + 2], Kind::Int | Kind::Undef)
 }
