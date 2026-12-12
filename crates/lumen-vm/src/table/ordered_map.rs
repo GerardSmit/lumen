@@ -486,11 +486,7 @@ impl<K, V> OrderedMap<K, V> {
     /// collector reports the references dead keys still hold).
     #[inline]
     pub fn key_at(&self, pos: usize) -> Option<&K> {
-        match self.entries.get(pos)? {
-            Slot::Live(e) => Some(&e.key),
-            Slot::Dead { key, .. } => Some(key),
-            Slot::Free => None,
-        }
+        self.entries.get(pos)?.key()
     }
 
     #[inline]
