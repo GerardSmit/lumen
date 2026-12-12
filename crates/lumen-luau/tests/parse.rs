@@ -42,3 +42,24 @@ fn errors() {
     bad("local function f() return ... end", "Cannot use '...' outside of a vararg function");
     bad("f() x", "Incomplete statement");
 }
+
+/// Every vendored conformance script parses.
+#[test]
+fn conformance_scripts_parse() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/conformance");
+    let mut failures = Vec::new();
+    let mut n = 0;
+    for e in std::fs::read_dir(&dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.extension().is_none_or(|x| x != "luau") {
+            continue;
+        }
+        n += 1;
+        let src = std::fs::read(&p).unwrap();
+        if let Err(err) = parse(&src, "t") {
+            failures.push(format!("{}:{}: {}", p.file_name().unwrap().to_string_lossy(), err.line, err.msg));
+        }
+    }
+    assert!(n > 50);
+    assert!(failures.is_empty(), "{} of {n} failed:\n{}", failures.len(), failures.join("\n"));
+}

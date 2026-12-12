@@ -79,8 +79,8 @@ pub enum ExprKind {
     Method(Box<Expr>, Rc<str>, Vec<Expr>),
     /// `(e)`: truncates a multi-value expression to one value.
     Paren(Box<Expr>),
-    /// `if c then a elseif c2 then b else d`
-    IfElse(Vec<(Expr, Expr)>, Box<Expr>),
+    /// `if c then a elseif c2 then b else d`; an arm may bind its condition (`if local x = c then x`).
+    IfElse(Vec<(Option<LocalId>, Expr, Expr)>, Box<Expr>),
 }
 
 impl Expr {
@@ -109,10 +109,13 @@ pub enum Stat {
     Assign { targets: Vec<Expr>, exprs: Vec<Expr>, line: Line },
     Compound { target: Expr, op: BinOp, expr: Expr, line: Line },
     Do(Block),
-    While { cond: Expr, body: Block },
+    /// `while local x = e do`: `bind` is the local the condition value is stored in.
+    While { bind: Option<LocalId>, cond: Expr, body: Block },
     /// The condition sees the body's locals.
     Repeat { body: Block, cond: Expr },
-    If { conds: Vec<(Expr, Block)>, else_: Option<Block> },
+    /// `if local x = e then`: an arm may bind its condition value to a local seen only by its block.
+    If { conds: Vec<IfArm>, else_: Option<Block> },
+    Class(Box<ClassDecl>),
     NumFor { var: LocalId, start: Expr, limit: Expr, step: Option<Expr>, body: Block, line: Line },
     GenFor { vars: Vec<LocalId>, exprs: Vec<Expr>, body: Block, line: Line },
     /// `function a.b.c()` / `function a:m()`: `target` is the assignment target.
@@ -130,6 +133,8 @@ pub struct LocalInfo {
     pub captured: bool,
     /// Assigned after its declaration.
     pub assigned: bool,
+    /// Declared with `const` (or as a class / export binding): assignment is a syntax error.
+    pub constant: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -152,4 +157,47 @@ pub struct FuncBody {
     pub upvals: Vec<(Rc<str>, UpvalSource)>,
     /// `@native`, `@checked`, ...: accepted, no effect on behaviour.
     pub attrs: Vec<Rc<str>>,
+    /// The main chunk's `export` bindings, in declaration order (the module's exports).
+    pub exports: Vec<LocalId>,
+}
+
+#[derive(Debug)]
+pub struct IfArm {
+    pub bind: Option<LocalId>,
+    pub cond: Expr,
+    pub block: Block,
+}
+
+/// Where a class declaration stores the class object.
+#[derive(Debug)]
+pub enum ClassTarget {
+    /// `local class C` / `const class C` / `export class C`
+    Local(LocalId),
+    /// `class C`: assigns an existing local, upvalue or global.
+    Assign(Expr),
+}
+
+#[derive(Debug)]
+pub struct ClassField {
+    pub name: Rc<str>,
+    pub public: bool,
+}
+
+#[derive(Debug)]
+pub struct ClassMethod {
+    pub name: Rc<str>,
+    pub public: bool,
+    pub func: Rc<FuncBody>,
+}
+
+/// `[open] class Name [extends Base] ... end`
+#[derive(Debug)]
+pub struct ClassDecl {
+    pub name: Rc<str>,
+    pub target: ClassTarget,
+    pub open: bool,
+    pub extends: Option<Expr>,
+    pub fields: Vec<ClassField>,
+    pub methods: Vec<ClassMethod>,
+    pub line: Line,
 }

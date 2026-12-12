@@ -524,9 +524,6 @@ impl<'a> Lexer<'a> {
             b'\n' => {
                 self.line += 1;
                 out.push(b'\n');
-                if self.peek(0) == b'\r' {
-                    self.pos += 1;
-                }
             }
             b'\r' => {
                 self.line += 1;
@@ -588,7 +585,8 @@ impl<'a> Lexer<'a> {
                 }
                 out.push(v as u8);
             }
-            _ => return self.err("Invalid escape sequence"),
+            // Any other escaped character stands for itself (Luau's lexer).
+            _ => out.push(c),
         }
         Ok(())
     }

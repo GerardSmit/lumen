@@ -26,12 +26,13 @@ struct Parser {
     funcs: Vec<FuncState>,
     /// Loop nesting of the current function, for `break` / `continue` checks.
     loops: Vec<u32>,
+    exports: Vec<LocalId>,
 }
 
 /// Parses a chunk: the main function (vararg, no parameters).
 pub fn parse(src: &[u8], chunk_name: &str) -> P<Rc<FuncBody>> {
     let toks = tokenize(src).map_err(|e| SyntaxError { line: e.line, msg: e.msg })?;
-    let mut p = Parser { toks, pos: 0, funcs: Vec::new(), loops: vec![0] };
+    let mut p = Parser { toks, pos: 0, funcs: Vec::new(), loops: vec![0], exports: Vec::new() };
     p.open_func(true);
     let body = p.block()?;
     if p.peek() != &Tok::Eof {
@@ -47,6 +48,7 @@ pub fn parse(src: &[u8], chunk_name: &str) -> P<Rc<FuncBody>> {
         locals: fs.locals,
         upvals: fs.upvals,
         attrs: Vec::new(),
+        exports: std::mem::take(&mut p.exports),
     }))
 }
 
@@ -180,7 +182,7 @@ impl Parser {
     /// Creates a local (not yet in scope).
     fn new_local(&mut self, name: Rc<str>) -> LocalId {
         let fs = self.fs();
-        fs.locals.push(LocalInfo { name, captured: false, assigned: false });
+        fs.locals.push(LocalInfo { name, captured: false, assigned: false, constant: false });
         (fs.locals.len() - 1) as LocalId
     }
 
@@ -307,13 +309,15 @@ impl Parser {
             Tok::If => self.if_stat()?,
             Tok::While => {
                 self.advance();
+                let bind = self.cond_binding("while local")?;
                 let cond = self.expr()?;
                 self.expect(Tok::Do, "when parsing while loop")?;
                 self.open_scope();
+                let bind = bind.map(|(n, constant)| self.declare_now(n, constant));
                 let body = self.loop_body()?;
                 self.close_scope();
                 self.expect_match(Tok::End, "while", line)?;
-                Stat::While { cond, body }
+                Stat::While { bind, cond, body }
             }
             Tok::Do => {
                 self.advance();
@@ -337,11 +341,28 @@ impl Parser {
             }
             Tok::Local => {
                 self.advance();
-                if self.check(&Tok::Function) {
-                    self.local_function(Vec::new())?
-                } else {
-                    self.local_stat(line)?
-                }
+                self.local_decl(line, Vec::new(), false)?
+            }
+            Tok::Name(n) if &*n == "const" && matches!(self.peek_at(1), Tok::Name(_) | Tok::Function) => {
+                self.advance();
+                self.local_decl(line, Vec::new(), true)?
+            }
+            Tok::Name(n) if &*n == "class" && matches!(self.peek_at(1), Tok::Name(_)) => {
+                self.advance();
+                self.class_stat(line, None, false)?
+            }
+            Tok::Name(n) if &*n == "open" && matches!(self.peek_at(1), Tok::Name(c) if &**c == "class") => {
+                self.advance();
+                self.advance();
+                self.class_stat(line, None, true)?
+            }
+            Tok::Name(n)
+                if &*n == "export"
+                    && (matches!(self.peek_at(1), Tok::Local | Tok::Function)
+                        || matches!(self.peek_at(1), Tok::Name(t) if matches!(&**t, "const" | "class" | "open"))) =>
+            {
+                self.advance();
+                self.export_stat(line, Vec::new())?
             }
             Tok::Attr(_) | Tok::AttrOpen => {
                 let attrs = self.attributes()?;
@@ -349,10 +370,18 @@ impl Parser {
                     self.function_stat(line, attrs)?
                 } else if self.peek() == &Tok::Local && self.peek_at(1) == &Tok::Function {
                     self.advance();
+                    self.local_decl(line, attrs, false)?
+                } else if self.is_name("const") && self.peek_at(1) == &Tok::Function {
                     self.advance();
-                    self.local_function(attrs)?
+                    self.local_decl(line, attrs, true)?
+                } else if self.is_name("export") {
+                    self.advance();
+                    self.export_stat(line, attrs)?
                 } else {
-                    return self.err_expected("'function' after attribute");
+                    return self.err(format!(
+                        "Expected 'function', 'local function', 'const function', 'declare function' or a function type declaration after attribute, but got {} instead",
+                        self.peek().describe()
+                    ));
                 }
             }
             Tok::Break => {
@@ -454,20 +483,13 @@ impl Parser {
     fn if_stat(&mut self) -> P<Stat> {
         let line = self.line();
         self.advance();
-        let mut conds = Vec::new();
-        let cond = self.expr()?;
-        self.expect(Tok::Then, "when parsing if statement")?;
-        let b = self.scoped_block()?;
-        conds.push((cond, b));
+        let mut conds = vec![self.if_arm()?];
         let mut else_ = None;
         loop {
             match self.peek() {
                 Tok::Elseif => {
                     self.advance();
-                    let c = self.expr()?;
-                    self.expect(Tok::Then, "when parsing if statement")?;
-                    let b = self.scoped_block()?;
-                    conds.push((c, b));
+                    conds.push(self.if_arm()?);
                 }
                 Tok::Else => {
                     self.advance();
@@ -482,6 +504,41 @@ impl Parser {
             }
         }
         Ok(Stat::If { conds, else_ })
+    }
+
+    /// `cond then block` after `if` / `elseif`, with an optional `local x =` / `const x =` binding.
+    fn if_arm(&mut self) -> P<IfArm> {
+        let bind = self.cond_binding("if local")?;
+        let cond = self.expr()?;
+        self.expect(Tok::Then, "when parsing if statement")?;
+        self.open_scope();
+        let bind = bind.map(|(n, constant)| self.declare_now(n, constant));
+        let block = self.block();
+        self.close_scope();
+        Ok(IfArm { bind, cond, block: block? })
+    }
+
+    /// `local x =` / `const x =` at the start of an `if` / `while` condition.
+    fn cond_binding(&mut self, what: &str) -> P<Option<(Rc<str>, bool)>> {
+        let constant = self.is_name("const") && matches!(self.peek_at(1), Tok::Name(_));
+        if self.peek() != &Tok::Local && !constant {
+            return Ok(None);
+        }
+        self.advance();
+        let n = self.binding()?;
+        if self.peek() == &Tok::Comma {
+            return self.err(format!("Expected '=' after variable name in '{what}', got ','; only a single binding is allowed"));
+        }
+        self.expect(Tok::Assign, &format!("when parsing {what} declaration"))?;
+        Ok(Some((n, constant)))
+    }
+
+    /// Creates a local and brings it into scope.
+    fn declare_now(&mut self, name: Rc<str>, constant: bool) -> LocalId {
+        let id = self.new_local(name);
+        self.fs().locals[id as usize].constant = constant;
+        self.activate(id);
+        id
     }
 
     fn binding(&mut self) -> P<Rc<str>> {
@@ -554,34 +611,159 @@ impl Parser {
                 _ => break,
             }
         }
+        if matches!(target.kind, ExprKind::Local(_) | ExprKind::Upval(_)) {
+            self.check_assignable(&target)?;
+        }
         let short: Rc<str> = full.rsplit(['.', ':']).next().unwrap_or(&full).into();
         let func = self.func_body(short, method, line, attrs)?;
         self.mark_assigned(&target);
         Ok(Stat::Function { target, func, line })
     }
 
-    fn local_function(&mut self, attrs: Vec<Rc<str>>) -> P<Stat> {
+    /// After `local` / `const`: a function, a class or a variable list.
+    fn local_decl(&mut self, line: u32, attrs: Vec<Rc<str>>, constant: bool) -> P<Stat> {
+        if self.check(&Tok::Function) {
+            return self.local_function(attrs, constant);
+        }
+        let open = self.is_name("open") && matches!(self.peek_at(1), Tok::Name(c) if &**c == "class");
+        if open || (self.is_name("class") && matches!(self.peek_at(1), Tok::Name(_))) {
+            if !attrs.is_empty() {
+                return self.err("Attributes are not supported on class declarations");
+            }
+            if open {
+                self.advance();
+            }
+            self.advance();
+            return self.class_stat(line, Some(constant), open);
+        }
+        if !attrs.is_empty() {
+            return self.err_expected("'function' after attribute");
+        }
+        self.local_stat(line, constant)
+    }
+
+    fn local_function(&mut self, attrs: Vec<Rc<str>>, constant: bool) -> P<Stat> {
         let line = self.line();
         let n = self.name()?;
         let id = self.new_local(n.clone());
         // The closure is created before it is stored, so a self-reference needs a cell.
         self.fs().locals[id as usize].assigned = true;
+        self.fs().locals[id as usize].constant = constant;
         self.activate(id);
         let func = self.func_body(n, false, line, attrs)?;
         Ok(Stat::LocalFunction { id, func })
     }
 
-    fn local_stat(&mut self, line: u32) -> P<Stat> {
+    fn local_stat(&mut self, line: u32, constant: bool) -> P<Stat> {
         let mut names = vec![self.binding()?];
         while self.check(&Tok::Comma) {
             names.push(self.binding()?);
         }
         let exprs = if self.check(&Tok::Assign) { self.exprlist()? } else { Vec::new() };
+        if constant && !exprs.last().is_some_and(|e| e.is_multi()) && exprs.len() != names.len() {
+            return Err(SyntaxError { line, msg: "Missing initializer in const declaration".into() });
+        }
         let ids: Vec<LocalId> = names.into_iter().map(|n| self.new_local(n)).collect();
         for &id in &ids {
+            self.fs().locals[id as usize].constant = constant;
             self.activate(id);
         }
         Ok(Stat::Local { ids, exprs, line })
+    }
+
+    /// After `export`: a `local` / `const` / `function` / `class` declaration whose bindings
+    /// become the module's exports.
+    fn export_stat(&mut self, line: u32, attrs: Vec<Rc<str>>) -> P<Stat> {
+        if self.funcs.len() != 1 || self.fs().scopes.len() != 1 {
+            return self.err("'export' may only be applied to top-level statements");
+        }
+        let s = if self.check(&Tok::Local) {
+            self.local_decl(line, attrs, false)?
+        } else if self.is_name("const") {
+            self.advance();
+            self.local_decl(line, attrs, true)?
+        } else if self.check(&Tok::Function) {
+            self.local_function(attrs, true)?
+        } else {
+            self.local_decl(line, attrs, true)?
+        };
+        let ids = match &s {
+            Stat::Local { ids, .. } => ids.clone(),
+            Stat::LocalFunction { id, .. } => vec![*id],
+            Stat::Class(c) => match c.target {
+                ClassTarget::Local(id) => vec![id],
+                ClassTarget::Assign(_) => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        for id in ids {
+            let name = self.fs().locals[id as usize].name.clone();
+            if self.exports.iter().any(|&e| self.funcs[0].locals[e as usize].name == name) {
+                return self.err(format!("Duplicate exported identifier '{name}'"));
+            }
+            self.exports.push(id);
+        }
+        Ok(s)
+    }
+
+    /// `class Name [extends Base] members end`, after the `class` keyword. `local`: `None` for the
+    /// assignment form, `Some(constant)` for `local` / `const` / `export` classes.
+    fn class_stat(&mut self, line: u32, local: Option<bool>, open: bool) -> P<Stat> {
+        let nline = self.line();
+        let name = self.name()?;
+        let extends = if self.is_name("extends") {
+            self.advance();
+            Some(self.suffixed_expr()?)
+        } else {
+            None
+        };
+        let target = match local {
+            Some(constant) => ClassTarget::Local(self.declare_now(name.clone(), constant)),
+            None => {
+                let e = Expr { kind: self.resolve(name.clone()), line: nline };
+                self.check_assignable(&e)?;
+                self.mark_assigned(&e);
+                ClassTarget::Assign(e)
+            }
+        };
+        let mut fields = Vec::new();
+        let mut methods: Vec<ClassMethod> = Vec::new();
+        while !matches!(self.peek(), Tok::End | Tok::Eof) {
+            let access = if self.is_name("public") {
+                self.advance();
+                Some(true)
+            } else if self.is_name("private") {
+                self.advance();
+                Some(false)
+            } else {
+                None
+            };
+            if self.check(&Tok::Function) {
+                let mline = self.line();
+                let m = self.name()?;
+                if fields.iter().any(|f: &ClassField| f.name == m) || methods.iter().any(|x| x.name == m) {
+                    return self.err(format!("Duplicate class member '{m}'"));
+                }
+                let func = self.func_body(m.clone(), false, mline, Vec::new())?;
+                methods.push(ClassMethod { name: m, public: access.unwrap_or(true), func });
+            } else if let Some(public) = access {
+                let f = self.name()?;
+                if self.check(&Tok::Colon) {
+                    self.skip_type()?;
+                }
+                if f.starts_with("__") {
+                    return self.err("Class properties cannot start with '__'");
+                }
+                if fields.iter().any(|x: &ClassField| x.name == f) || methods.iter().any(|x| x.name == f) {
+                    return self.err(format!("Duplicate class member '{f}'"));
+                }
+                fields.push(ClassField { name: f, public });
+            } else {
+                return self.err_expected("'public', 'private' or 'function' in class body");
+            }
+        }
+        self.expect_match(Tok::End, "class", line)?;
+        Ok(Stat::Class(Box::new(ClassDecl { name, target, open, extends, fields, methods, line })))
     }
 
     fn expr_stat(&mut self) -> P<Stat> {
@@ -619,9 +801,26 @@ impl Parser {
     }
 
     fn check_assignable(&self, e: &Expr) -> P<()> {
-        match e.kind {
-            ExprKind::Local(_) | ExprKind::Upval(_) | ExprKind::Global(_) | ExprKind::Index(..) => Ok(()),
-            _ => Err(SyntaxError { line: e.line, msg: "Assigned expression must be a variable or a field".into() }),
+        let level = self.funcs.len() - 1;
+        let local = match e.kind {
+            ExprKind::Local(id) => Some(&self.funcs[level].locals[id as usize]),
+            ExprKind::Upval(i) => Some(self.upval_local(level, i)),
+            ExprKind::Global(_) | ExprKind::Index(..) => None,
+            _ => return Err(SyntaxError { line: e.line, msg: "Assigned expression must be a variable or a field".into() }),
+        };
+        match local {
+            Some(l) if l.constant => {
+                Err(SyntaxError { line: e.line, msg: format!("Variable '{}' is constant and may not be reassigned", l.name) })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The local an upvalue of function `level` ultimately refers to.
+    fn upval_local(&self, level: usize, idx: u32) -> &LocalInfo {
+        match self.funcs[level].upvals[idx as usize].1 {
+            UpvalSource::Local(id) => &self.funcs[level - 1].locals[id as usize],
+            UpvalSource::Upval(j) => self.upval_local(level - 1, j),
         }
     }
 
@@ -667,7 +866,7 @@ impl Parser {
         self.expect_match(Tok::End, "function", line)?;
         self.loops.pop();
         let fs = self.funcs.pop().unwrap_or_else(|| unreachable!());
-        Ok(Rc::new(FuncBody { name, params, vararg, body, line, locals: fs.locals, upvals: fs.upvals, attrs }))
+        Ok(Rc::new(FuncBody { name, params, vararg, body, line, locals: fs.locals, upvals: fs.upvals, attrs, exports: Vec::new() }))
     }
 
     // ---- expressions -------------------------------------------------------------------------
@@ -775,10 +974,14 @@ impl Parser {
         self.advance();
         let mut arms = Vec::new();
         loop {
+            let bind = self.cond_binding("if local")?;
             let c = self.expr()?;
             self.expect(Tok::Then, "when parsing if expression")?;
-            let v = self.expr()?;
-            arms.push((c, v));
+            self.open_scope();
+            let bind = bind.map(|(n, constant)| self.declare_now(n, constant));
+            let v = self.expr();
+            self.close_scope();
+            arms.push((bind, c, v?));
             if self.check(&Tok::Elseif) {
                 continue;
             }
@@ -852,9 +1055,19 @@ impl Parser {
                     self.expect(Tok::RBracket, "")?;
                     e = Expr { kind: ExprKind::Index(Box::new(e), Box::new(k)), line };
                 }
+                Tok::Lt if self.peek_at(1) == &Tok::Lt => {
+                    // `f<<T>>(...)`: explicit type instantiation, no runtime effect.
+                    self.skip_explicit_type_args()?;
+                    if !matches!(self.peek(), Tok::LParen | Tok::Str(_) | Tok::LBrace | Tok::InterpSimple(_)) {
+                        return self.err_expected("'(', '{' or <string> after explicit type instantiation");
+                    }
+                }
                 Tok::Colon => {
                     self.advance();
                     let n = self.name()?;
+                    if self.peek() == &Tok::Lt && self.peek_at(1) == &Tok::Lt {
+                        self.skip_explicit_type_args()?;
+                    }
                     let args = self.call_args()?;
                     e = Expr { kind: ExprKind::Method(Box::new(e), n, args), line };
                 }
@@ -972,7 +1185,10 @@ impl Parser {
         if self.check(&Tok::Dots) {
             return self.skip_type();
         }
-        self.skip_type()
+        self.skip_type()?;
+        // A generic pack `T...`.
+        self.check(&Tok::Dots);
+        Ok(())
     }
 
     fn skip_type(&mut self) -> P<()> {
@@ -1016,6 +1232,28 @@ impl Parser {
             }
         }
         self.expect_type_close()
+    }
+
+    /// `<<T, U...>>` of an explicit type instantiation.
+    fn skip_explicit_type_args(&mut self) -> P<()> {
+        self.advance();
+        self.advance();
+        loop {
+            if self.peek() == &Tok::Gt {
+                break;
+            }
+            if self.check(&Tok::Dots) {
+                self.skip_type()?;
+            } else {
+                self.skip_type()?;
+                self.check(&Tok::Dots);
+            }
+            if !self.check(&Tok::Comma) {
+                break;
+            }
+        }
+        self.expect(Tok::Gt, "when parsing explicit type instantiation")?;
+        self.expect(Tok::Gt, "when parsing explicit type instantiation")
     }
 
     /// `>` closing a type argument list; `>=` / `>>` never appear as tokens here.
