@@ -18,6 +18,7 @@
 //! keeps its key findable by [`OrderedMap::next_after_key`] until the next compaction.
 
 use std::cell::Cell;
+use std::mem::MaybeUninit;
 
 /// Entry count up to which a map has no index and lookups scan the entries.
 pub const LINEAR_MAX: usize = 8;
@@ -30,12 +31,22 @@ const DUMMY: u32 = u32::MAX - 1;
 const TAG_EMPTY: u8 = 0;
 const TAG_DUMMY: u8 = 1;
 
+/// The top two bits of a slot's stored hash hold its state, so a slot is no larger than its
+/// entry. Hashes are masked to the remaining bits on the way in (stored hashes are masked too).
+const STATE_SHIFT: u32 = 62;
+const HASH_MASK: u64 = (1 << STATE_SHIFT) - 1;
+const LIVE: u64 = 0;
+const DEAD: u64 = 1 << STATE_SHIFT;
+const FREE: u64 = 2 << STATE_SHIFT;
+
 #[inline]
 fn tag_of(hash: u64) -> u8 {
-    (hash >> 57) as u8 + 2
+    ((hash >> 55) & 0x7f) as u8 + 2
 }
 
+/// A live entry. `hash` is the caller's hash masked to its low 62 bits.
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct Entry<K, V> {
     pub hash: u64,
     pub key: K,
@@ -62,25 +73,152 @@ pub enum Lookup<K> {
     Slow(Vec<(usize, K)>),
 }
 
-#[derive(Clone, Debug)]
-enum Slot<K, V> {
-    Live(Entry<K, V>),
-    /// Removed by [`OrderedMap::remove_keep_key`]: the index still points here so the key can be
-    /// resumed from, but lookups skip it.
-    Dead {
-        hash: u64,
-        key: K,
-    },
-    /// Removed: a tombstone holding nothing.
-    Free,
+/// One position: live (key and value set), dead (removed by [`OrderedMap::remove_keep_key`]:
+/// key set, still indexed so it can be resumed from) or free (a tombstone holding nothing).
+/// Same layout as [`Entry`], so a live slot is handed out as one.
+#[repr(C)]
+struct Slot<K, V> {
+    meta: u64,
+    key: MaybeUninit<K>,
+    val: MaybeUninit<V>,
 }
 
 impl<K, V> Slot<K, V> {
     #[inline]
+    fn new_live(hash: u64, key: K, val: V) -> Self {
+        Slot {
+            meta: hash,
+            key: MaybeUninit::new(key),
+            val: MaybeUninit::new(val),
+        }
+    }
+    #[inline]
+    fn state(&self) -> u64 {
+        self.meta & !HASH_MASK
+    }
+    #[inline]
+    fn hash(&self) -> u64 {
+        self.meta & HASH_MASK
+    }
+    #[inline]
+    fn is_live(&self) -> bool {
+        self.state() == LIVE
+    }
+    #[inline]
     fn live(&self) -> Option<&Entry<K, V>> {
-        match self {
-            Slot::Live(e) => Some(e),
-            _ => None,
+        if self.is_live() {
+            // SAFETY: same `repr(C)` layout, and a live slot has both fields initialised.
+            Some(unsafe { &*(self as *const Self as *const Entry<K, V>) })
+        } else {
+            None
+        }
+    }
+    #[inline]
+    fn live_mut(&mut self) -> Option<&mut Entry<K, V>> {
+        if self.is_live() {
+            // SAFETY: as `live`.
+            Some(unsafe { &mut *(self as *mut Self as *mut Entry<K, V>) })
+        } else {
+            None
+        }
+    }
+    /// The key of a live or dead slot.
+    #[inline]
+    fn key(&self) -> Option<&K> {
+        if self.state() == FREE {
+            None
+        } else {
+            // SAFETY: live and dead slots hold a key.
+            Some(unsafe { self.key.assume_init_ref() })
+        }
+    }
+    /// Take a live slot's entry, leaving it free.
+    #[inline]
+    fn take_live(&mut self) -> Entry<K, V> {
+        debug_assert!(self.is_live());
+        let hash = self.hash();
+        self.meta = FREE;
+        // SAFETY: the slot was live; marking it free first means neither field is dropped again.
+        unsafe {
+            Entry {
+                hash,
+                key: self.key.assume_init_read(),
+                val: self.val.assume_init_read(),
+            }
+        }
+    }
+    /// Turn a live slot dead, returning its value.
+    #[inline]
+    fn kill_keep_key(&mut self) -> V {
+        debug_assert!(self.is_live());
+        self.meta = self.hash() | DEAD;
+        // SAFETY: the slot was live; as dead it no longer owns the value.
+        unsafe { self.val.assume_init_read() }
+    }
+    /// Drop a dead slot's key, leaving it free.
+    #[inline]
+    fn free_dead(&mut self) {
+        debug_assert!(self.state() == DEAD);
+        self.meta = FREE;
+        // SAFETY: the slot was dead (key set); it is free now, so the key is dropped once.
+        unsafe { self.key.assume_init_drop() };
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<Slot<u64, u64>>() == 24);
+const _: () = assert!(std::mem::size_of::<Slot<u64, ()>>() == 16);
+
+impl<K, V> Drop for Slot<K, V> {
+    fn drop(&mut self) {
+        // SAFETY: the state says which fields are initialised.
+        unsafe {
+            match self.state() {
+                LIVE => {
+                    self.key.assume_init_drop();
+                    self.val.assume_init_drop();
+                }
+                DEAD => self.key.assume_init_drop(),
+                _ => {}
+            }
+        }
+    }
+}
+
+impl<K: Clone, V: Clone> Clone for Slot<K, V> {
+    fn clone(&self) -> Self {
+        // SAFETY: the state says which fields are initialised.
+        unsafe {
+            match self.state() {
+                LIVE => Slot::new_live(
+                    self.meta,
+                    self.key.assume_init_ref().clone(),
+                    self.val.assume_init_ref().clone(),
+                ),
+                DEAD => Slot {
+                    meta: self.meta,
+                    key: MaybeUninit::new(self.key.assume_init_ref().clone()),
+                    val: MaybeUninit::uninit(),
+                },
+                _ => Slot {
+                    meta: FREE,
+                    key: MaybeUninit::uninit(),
+                    val: MaybeUninit::uninit(),
+                },
+            }
+        }
+    }
+}
+
+impl<K: std::fmt::Debug, V: std::fmt::Debug> std::fmt::Debug for Slot<K, V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (self.live(), self.key()) {
+            (Some(e), _) => e.fmt(f),
+            (None, Some(k)) => f
+                .debug_struct("Dead")
+                .field("hash", &self.hash())
+                .field("key", k)
+                .finish(),
+            _ => f.write_str("Free"),
         }
     }
 }
@@ -193,16 +331,16 @@ impl<K, V> OrderedMap<K, V> {
 
     #[inline]
     pub fn val_mut(&mut self, pos: usize) -> Option<&mut V> {
-        match self.entries.get_mut(pos) {
-            Some(Slot::Live(e)) => Some(&mut e.val),
-            _ => None,
-        }
+        self.entries
+            .get_mut(pos)
+            .and_then(Slot::live_mut)
+            .map(|e| &mut e.val)
     }
 
     /// The first live position at or after `pos`.
     pub fn next_live(&self, mut pos: usize) -> Option<usize> {
         while pos < self.entries.len() {
-            if matches!(self.entries[pos], Slot::Live(_)) {
+            if self.entries[pos].is_live() {
                 return Some(pos);
             }
             pos += 1;
@@ -213,7 +351,7 @@ impl<K, V> OrderedMap<K, V> {
     pub fn last_live(&self) -> Option<usize> {
         (0..self.entries.len())
             .rev()
-            .find(|&i| matches!(self.entries[i], Slot::Live(_)))
+            .find(|&i| self.entries[i].is_live())
     }
 
     /// Live entries in insertion order.
@@ -265,10 +403,11 @@ impl<K, V> OrderedMap<K, V> {
     where
         K: Clone,
     {
+        let hash = hash & HASH_MASK;
         let mut found = None;
         let mut slow: Vec<(usize, K)> = Vec::new();
-        self.probe(hash, |i, s| match s {
-            Slot::Live(e) if e.hash == hash => match eq(&e.key) {
+        self.probe(hash, |i, s| match s.live() {
+            Some(e) if e.hash == hash => match eq(&e.key) {
                 KeyEq::Equal => {
                     found = Some(i);
                     true
@@ -291,11 +430,12 @@ impl<K, V> OrderedMap<K, V> {
     /// The live entry whose key `matches` (no slow path: for keys compared natively).
     #[inline]
     pub fn find(&self, hash: u64, mut matches: impl FnMut(&K) -> bool) -> Option<usize> {
+        let hash = hash & HASH_MASK;
         if self.indices.is_empty() {
-            return self.entries.iter().position(|s| match s {
-                Slot::Live(e) => e.hash == hash && matches(&e.key),
-                _ => false,
-            });
+            return self
+                .entries
+                .iter()
+                .position(|s| s.meta == hash && matches(unsafe { s.key.assume_init_ref() }));
         }
         let mask = self.indices.len() - 1;
         let mut slot = (hash as usize) & mask;
@@ -308,10 +448,10 @@ impl<K, V> OrderedMap<K, V> {
             }
             if t == tag {
                 let ix = self.indices[slot] as usize;
-                if let Slot::Live(e) = &self.entries[ix] {
-                    if e.hash == hash && matches(&e.key) {
-                        return Some(ix);
-                    }
+                let s = &self.entries[ix];
+                // SAFETY: `meta == hash` (state bits zero) means the slot is live.
+                if s.meta == hash && matches(unsafe { s.key.assume_init_ref() }) {
+                    return Some(ix);
                 }
             }
             slot = probe_next(slot, &mut perturb, mask);
@@ -327,13 +467,10 @@ impl<K, V> OrderedMap<K, V> {
         hash: u64,
         mut matches: impl FnMut(&K) -> bool,
     ) -> Result<Option<usize>, ()> {
+        let hash = hash & HASH_MASK;
         let mut found = None;
         self.probe(hash, |i, s| {
-            let hit = match s {
-                Slot::Live(e) => e.hash == hash && matches(&e.key),
-                Slot::Dead { hash: h, key } => *h == hash && matches(key),
-                Slot::Free => false,
-            };
+            let hit = s.hash() == hash && s.key().is_some_and(&mut matches);
             if hit {
                 found = Some(i);
             }
@@ -358,11 +495,11 @@ impl<K, V> OrderedMap<K, V> {
         if self.live != self.entries.len() {
             let mut kept = Vec::with_capacity(self.live);
             for (pos, e) in self.entries.iter().enumerate() {
-                if matches!(e, Slot::Live(_)) {
+                if e.is_live() {
                     kept.push(self.seq_offset(pos));
                 }
             }
-            self.entries.retain(|e| matches!(e, Slot::Live(_)));
+            self.entries.retain(Slot::is_live);
             self.dead = 0;
             self.generation = self.generation.wrapping_add(1);
             self.seqs = Vec::new();
@@ -386,8 +523,8 @@ impl<K, V> OrderedMap<K, V> {
             let mut indices = vec![EMPTY; cap];
             let mut tags = vec![TAG_EMPTY; cap];
             for (i, e) in self.entries.iter().enumerate() {
-                if let Slot::Live(e) = e {
-                    Self::place(&mut indices, &mut tags, e.hash, i as u32);
+                if e.is_live() {
+                    Self::place(&mut indices, &mut tags, e.hash(), i as u32);
                 }
             }
             self.indices = indices;
@@ -405,6 +542,7 @@ impl<K, V> OrderedMap<K, V> {
 
     /// Append a key the caller knows is absent; returns its position.
     pub fn insert_new(&mut self, hash: u64, key: K, val: V) -> usize {
+        let hash = hash & HASH_MASK;
         let n = self.entries.len() + 1;
         if n > LINEAR_MAX && (self.indices.is_empty() || n * 3 > self.indices.len() * 2) {
             self.rebuild(1);
@@ -420,7 +558,7 @@ impl<K, V> OrderedMap<K, V> {
         self.next_seq += 1;
         let idx = self.entries.len();
         assert!(idx < DUMMY as usize, "ordered map exceeds u32 positions");
-        self.entries.push(Slot::Live(Entry { hash, key, val }));
+        self.entries.push(Slot::new_live(hash, key, val));
         if !self.indices.is_empty() {
             Self::place(&mut self.indices, &mut self.tags, hash, idx as u32);
         }
@@ -453,21 +591,19 @@ impl<K, V> OrderedMap<K, V> {
     /// the last live entry of a map with no resumable keys resets it.
     pub fn remove(&mut self, pos: usize) -> Option<Entry<K, V>> {
         let slot = self.entries.get_mut(pos)?;
-        let was_dead = match slot {
-            Slot::Live(_) => false,
-            Slot::Dead { .. } => true,
-            Slot::Free => return None,
-        };
-        let old = std::mem::replace(slot, Slot::Free);
-        if was_dead {
-            // A resumable key going for good: unlink it too.
-            if let Slot::Dead { hash, .. } = old {
+        match slot.state() {
+            LIVE => {}
+            DEAD => {
+                // A resumable key going for good: unlink it too.
+                let hash = slot.hash();
+                slot.free_dead();
                 self.dead -= 1;
                 self.unindex(pos, hash);
+                return None;
             }
-            return None;
+            _ => return None,
         }
-        let Slot::Live(e) = old else { unreachable!() };
+        let e = slot.take_live();
         self.live -= 1;
         self.unindex(pos, e.hash);
         if self.live == 0 && self.dead == 0 {
@@ -485,19 +621,13 @@ impl<K, V> OrderedMap<K, V> {
     /// field during traversal). Returns the value.
     pub fn remove_keep_key(&mut self, pos: usize) -> Option<V> {
         let slot = self.entries.get_mut(pos)?;
-        if !matches!(slot, Slot::Live(_)) {
+        if !slot.is_live() {
             return None;
         }
-        let Slot::Live(e) = std::mem::replace(slot, Slot::Free) else {
-            unreachable!()
-        };
-        *slot = Slot::Dead {
-            hash: e.hash,
-            key: e.key,
-        };
+        let v = slot.kill_keep_key();
         self.live -= 1;
         self.dead += 1;
-        Some(e.val)
+        Some(v)
     }
 
     #[inline]
@@ -559,7 +689,7 @@ impl<K, V> OrderedMap<K, V> {
         let mut pos = start;
         let entry = loop {
             match self.entries.get(pos) {
-                Some(Slot::Live(e)) => break e,
+                Some(s) if s.is_live() => break s.live()?,
                 Some(_) => pos += 1,
                 None => {
                     *cursor = (*cursor).max(self.next_seq);
