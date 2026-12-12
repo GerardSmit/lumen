@@ -13,6 +13,8 @@ license.workspace = true
 lumen-codegen = { path = "../lumen-codegen", optional = true }
 lumen-common = { path = "../lumen-common", features = ["deflate"] }
 lumen-os = { path = "../lumen-os" }
+# The shared VM core: the object heap (`Gc`, slab) and the cycle collector.
+lumen-vm = { path = "../lumen-vm" }
 # Ed25519 verification of signed native images (`aot-native`); no asymmetric backends needed.
 lumen-crypto = { path = "../lumen-crypto", default-features = false, features = ["signatures-only"], optional = true }
 # The language-neutral binding framework (`#[lumen_bind::op]`, `#[class]`, `#[module]`); the
@@ -51,7 +53,7 @@ bench = ["compiler"]
 # free-list-cached bytes). They sit on the allocation fast path, so they are off by default; the
 # rest of the report (OS counters, system-heap summary, the engine's per-category walk) works
 # without this feature.
-mem-stats = ["lumen-common/mem-stats"]
+mem-stats = ["lumen-common/mem-stats", "lumen-vm/mem-stats"]
 # Call tracing (`lumen::calltrace`: exact per-call-path counts and times for an embedder's
 # profiler). Its hooks sit on every function entry and exit outside JIT code, so they are
 # compiled out unless this feature is on.

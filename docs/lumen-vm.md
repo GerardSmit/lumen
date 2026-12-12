@@ -43,34 +43,50 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
 ## Modules and their contracts
 
 ### `heap`
-- `GcBox<T>` (`repr(C)`: header then `T`), `Gc<T>` (one pointer, `Clone` = strong increment),
+- `GcBox<T>` (alias `ObjCell<T>`; `repr(C)`: `u32` strong, `u16` weak with `WEAK_FLAG`, `u16`
+  borrow, then `T` at offset 8), `Gc<T>` (one pointer, `Clone` = strong increment),
   `WeakGc<T>`, `Ref` / `RefMut` with the borrow state in the header, `BorrowError`,
-  `BorrowMutError`.
-- `trait GcPayload: Sized + 'static`:
-  - `fn trace(&self, v: &mut Visit<'_>)`: report every edge, typed `strong` / `weak` /
-    `guarded(target, guard)` (the edge kinds of `lumen_common::cycle::Edge`).
+  `BorrowMutError`. Strong and weak counts saturate (sticky). `GcBox::<T>::VALUE_OFFSET` /
+  `STRONG_OFFSET` / `WEAK_OFFSET` / `BORROW_OFFSET` are the JIT layout constants; JS pins them
+  with `const` assertions.
+- `unsafe trait GcPayload: Sized + 'static`:
+  - `fn trace<V: Visitor<Self>>(&self, from, limit, v) -> Option<usize>`: report edges at
+    positions `from..from + limit` (head edges at `from == 0`), typed `strong` / `weak` /
+    `guarded(target, guard)` (the edge kinds of `lumen_common::cycle::Edge`) or `reach`
+    (uncounted, keeps the target reachable: JS's promise resolver pair). Returns where to resume,
+    so a huge payload is marked in bounded steps. `Visitor` is monomorphized per phase.
   - `fn clear(&mut self)`: drop the payload's references (the object is garbage).
-  - Slot-class description for inline tails (JS uses inline property / element slots; other
-    payloads use none).
-  - Optional fast teardown hook (JS `drop_in_box`), and an optional "last strong but one" hook
-    (JS's `FN_PAIR_FLAG` stays implementable through it).
-- Collector scratch (`gc_internal`) lives in the box, not in the payload.
-- Slab heap: chunks, free lists per slot class, trim / release, Windows reserve / commit,
-  `absorb`, enumeration of live boxes.
-- `GcState`: per-thread heap state with explicit `take` / `put` so Python can move it with the
-  GIL (its `TlsBundle`) and JS coroutine workers can enter it.
-- Deferred drop (bounded recursion depth, pending queue), counters (`LiveCount`, `HeapStats`).
-- Layout constants for the JIT (`GC_VALUE_OFFSET` etc.) derived per `T`.
+  - `fn sweep_weak(&mut self, is_garbage)`: drop weak / guarded edges into the garbage.
+  - `SLOT_SIZES` / `SLOT_ALIGN`: slot classes with inline tails (JS: inline property / element
+    slots; default: the bare box only). Checked at compile time.
+  - `unsafe fn drop_in_box` (JS fast teardown) and `LAST_BUT_ONE` + `unsafe fn last_but_one`
+    (called as a box carrying `WEAK_FLAG` drops to one strong reference: JS's `FN_PAIR_FLAG`).
+  - `SCRATCH_OFFSET`: where the payload keeps the collector's `GcScratch` word. The scratch is
+    owned and typed by `lumen-vm` but sits in the payload's padding: the header is the 8-byte
+    JIT contract (value at offset 8), and a field after the payload would cost 8 bytes per JS
+    object.
+- `Heap<T>`: the slab (256 KiB size-aligned chunks, one class-wide free list per slot class,
+  trim / release, Windows reserve / commit, `absorb`, live enumeration, purge after refcount
+  frees) and its `RealmCounters` (`LiveCount`, chunks, coroutine time; `HeapStats` reads them
+  from any thread). `unsafe fn new`: a heap must not move once it allocated.
+- `thread_state!`: declares the per-thread binding of a language's heap state type (`with`,
+  `take` / `put` so Python can move it with the GIL, `swap` so JS coroutine workers enter their
+  driver's heap, `handle`, `alive`).
+- Deferred drop: bounded recursion depth, one pending queue for every payload type.
 
 ### `collect`
-- `fn collect<T: GcPayload, H: CollectHost<T>>(host: &mut H, heap: &mut ...) -> Stats`.
-- Phases: count internal edges over every live box (scratch in the box header), roots
+- `fn collect<T: GcPayload, H: CollectHost<T>>(heap: &Heap<T>, host: &mut H) -> Stats`.
+- Phases: count internal edges over every live box (scratch in the box), roots
   (`strong > internal`, plus `host.extra_roots`), mark (strong edges; guarded edges once their
-  guard is marked, to a fixpoint; weak edges never), `host.weak_pass(is_dead)`, finalizers
-  (`host.finalize(garbage)` then a resurrection recheck), then clear every garbage payload while
-  holding it, drop.
-- `CollectHost<T>`: `extra_roots`, `extra_edges` (side tables, JS scopes), `weak_pass`,
-  `finalize`, `evict(garbage)` (side tables keyed by address), `after_sweep`.
+  guard is marked; weak edges never; host node kinds through `mark_step` and conditional edges
+  through `fixpoint`, to a fixpoint), `host.weak_pass`, hold the garbage, `sweep_weak` on
+  reachable weak holders, finalizers (`host.finalize(garbage)` when `H::FINALIZES`, then a
+  resurrection recheck over payload edges), `evict_all` / `evict`, clear every garbage payload
+  while holding it, drop, trim.
+- `CollectHost<T>` (every hook optional): `count_node` / `extra_edges` (side tables, JS
+  scopes), `extra_roots`, `trace_node`, `mark_step`, `fixpoint`, `weak_pass`, `finalize`,
+  `evict_all`, `evict`, `after_clear`, `after_drop`, `after_sweep`, `reset_scratch`,
+  `record_parents`. `Counter` / `Marker` are the visitors a host feeds edges to.
 - Generational schedule from `lumen_common::cycle::Generations`.
 
 ### `value`

@@ -5,407 +5,73 @@
 use crate::ast::Function;
 use crate::interpreter::{Env, Interp};
 use lumen_common::buffer::{self, ByteOrder, ElemKind};
-use std::cell::{Cell, RefCell, UnsafeCell};
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::atomic::Ordering::Relaxed;
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize};
 use std::sync::Arc;
 
-/// A handle to a heap object. Opaque on purpose: every engine site goes through this API rather
-/// than `Rc`/`RefCell` directly, so the storage underneath can move to a traced heap without
-/// touching call sites (see `docs/gc.md`).
-///
-/// The box is lumen's own, laid out like std's `RcBox` — `{strong, weak, value}`. Semantics match
-/// `Rc`: the strong owners collectively
-/// hold one implicit weak count, the value drops when `strong` reaches zero and the allocation is
-/// freed when `weak` does.
-#[repr(transparent)]
-pub struct Gc(std::ptr::NonNull<GcBox>);
-
-/// The object box: an 8-byte header — `u32` strong count, `u16` weak count (with
-/// [`FN_PAIR_FLAG`]) and `u16` borrow state — followed by the [`Object`]. It doubles as the
-/// object's cell: [`ObjCell::borrow`] / [`ObjCell::borrow_mut`] work like `RefCell`'s, with the
-/// borrow flag living in the header instead of a word of its own.
-#[repr(C)]
-pub struct ObjCell {
-    pub(in crate::value) strong: Cell<u32>,
-    pub(in crate::value) weak: Cell<u16>,
-    borrow: Cell<u16>,
-    value: UnsafeCell<Object>,
-}
+/// A handle to a heap object: [`lumen_vm::heap::Gc`] over the JS [`Object`] payload. Opaque on
+/// purpose: every engine site goes through this API rather than the box directly, so the storage
+/// underneath can move to a traced heap without touching call sites (see `docs/gc.md`).
+pub type Gc = lumen_vm::heap::Gc<Object>;
+/// A non-owning [`Gc`]: upgrades while the object is alive.
+pub type WeakGc = lumen_vm::heap::WeakGc<Object>;
+/// The object box: the 8-byte header (strong, weak with [`FN_PAIR_FLAG`], borrow state)
+/// followed by the [`Object`]. It doubles as the object's cell (`borrow` / `borrow_mut`).
+pub type ObjCell = lumen_vm::heap::GcBox<Object>;
 use ObjCell as GcBox;
-
-/// A strong count at this value never changes again: an object with 2^32 references is
-/// immortal rather than wrapping into a premature free.
-pub(crate) const STRONG_STICKY: u32 = u32::MAX;
-/// Weak count bits of [`ObjCell::weak`]; a count at the mask never changes again (the box is
-/// never freed rather than freed under a live weak handle).
-pub(crate) const WEAK_MASK: u16 = 0x7fff;
-/// The borrow state of a mutably borrowed cell; shared borrows count up from 1.
-pub(crate) const BORROW_MUT: u16 = 0x8000;
-const BORROW_MAX: u16 = BORROW_MUT - 1;
+/// A mutable borrow of an object, released on drop.
+pub type RefMut<'a> = lumen_vm::heap::RefMut<'a, Object>;
+pub(crate) use lumen_vm::heap::{BORROW_MUT, STRONG_STICKY, WEAK_MASK};
 
 /// Byte offset from the stored handle word to the object.
-pub(crate) const GC_VALUE_OFFSET: usize = std::mem::offset_of!(GcBox, value);
+pub(crate) const GC_VALUE_OFFSET: usize = ObjCell::VALUE_OFFSET;
 /// Byte offset from the stored handle word to the strong count (a `u32`; the JIT's inline
 /// retain / release: a handle whose count stays above zero needs nothing else).
-pub(crate) const GC_STRONG_OFFSET: usize = std::mem::offset_of!(GcBox, strong);
+pub(crate) const GC_STRONG_OFFSET: usize = ObjCell::STRONG_OFFSET;
 /// The weak count's offset (a `u16` carrying [`FN_PAIR_FLAG`]; the JIT's inline release
 /// checks it).
-pub(crate) const GC_WEAK_OFFSET: usize = std::mem::offset_of!(GcBox, weak);
+pub(crate) const GC_WEAK_OFFSET: usize = ObjCell::WEAK_OFFSET;
 /// The borrow state's offset (a `u16`: 0 free, [`BORROW_MUT`] mutably borrowed, else the
 /// number of shared borrows).
-pub(crate) const GC_BORROW_OFFSET: usize = std::mem::offset_of!(GcBox, borrow);
+pub(crate) const GC_BORROW_OFFSET: usize = ObjCell::BORROW_OFFSET;
+// The JIT's generated code bakes these in.
+const _: () = assert!(GC_STRONG_OFFSET == 0 && GC_WEAK_OFFSET == 4 && GC_BORROW_OFFSET == 6);
+const _: () = assert!(GC_VALUE_OFFSET == 8);
 const _: () = assert!(std::mem::size_of::<GcBox>() == 8 + std::mem::size_of::<Object>());
+const _: () = assert!(BORROW_MUT == 0x8000 && STRONG_STICKY == u32::MAX && WEAK_MASK == 0x7fff);
+const _: () = assert!(std::mem::size_of::<Gc>() == std::mem::size_of::<usize>());
 
-/// Returned by [`ObjCell::try_borrow`] when the object is mutably borrowed.
-#[derive(Debug)]
-pub struct BorrowError;
-/// Returned by [`ObjCell::try_borrow_mut`] when the object is borrowed.
-#[derive(Debug)]
-pub struct BorrowMutError;
-
-/// A shared borrow of an object, released on drop.
-pub struct Ref<'a>(&'a ObjCell);
-/// A mutable borrow of an object, released on drop.
-pub struct RefMut<'a>(&'a ObjCell);
-
-impl ObjCell {
-    #[inline(always)]
-    fn new(o: Object) -> ObjCell {
-        ObjCell {
-            strong: Cell::new(1),
-            weak: Cell::new(1),
-            borrow: Cell::new(0),
-            value: UnsafeCell::new(o),
-        }
-    }
-    #[inline]
-    pub fn try_borrow(&self) -> Result<Ref<'_>, BorrowError> {
-        let b = self.borrow.get();
-        if b >= BORROW_MAX {
-            return Err(BorrowError);
-        }
-        self.borrow.set(b + 1);
-        Ok(Ref(self))
-    }
-    #[inline]
-    #[track_caller]
-    pub fn borrow(&self) -> Ref<'_> {
-        match self.try_borrow() {
-            Ok(r) => r,
-            Err(_) => borrow_panic(),
-        }
-    }
-    #[inline]
-    pub fn try_borrow_mut(&self) -> Result<RefMut<'_>, BorrowMutError> {
-        if self.borrow.get() != 0 {
-            return Err(BorrowMutError);
-        }
-        self.borrow.set(BORROW_MUT);
-        Ok(RefMut(self))
-    }
-    #[inline]
-    #[track_caller]
-    pub fn borrow_mut(&self) -> RefMut<'_> {
-        match self.try_borrow_mut() {
-            Ok(r) => r,
-            Err(_) => borrow_mut_panic(),
-        }
-    }
-    /// # Safety
-    /// The returned reference must not outlive a mutable borrow of the object.
-    #[inline]
-    pub unsafe fn try_borrow_unguarded(&self) -> Result<&Object, BorrowError> {
-        if self.borrow.get() >= BORROW_MUT {
-            return Err(BorrowError);
-        }
-        Ok(&*self.value.get())
-    }
-    /// The object, unchecked (the caller upholds the borrow rules).
-    #[inline]
-    pub fn as_ptr(&self) -> *mut Object {
-        self.value.get()
-    }
-
-    #[inline]
-    fn gc_scratch(&self) -> &Cell<u32> {
-        // SAFETY: only the scratch cell is referenced, never the rest of the object, so this
-        // is valid whatever borrow state the object is in.
-        unsafe { &*std::ptr::addr_of!((*self.value.get()).gc_internal) }
-    }
-    #[inline]
-    pub(crate) fn gc_marked(&self) -> bool {
-        self.gc_scratch().get() & GC_MARK != 0
-    }
-    #[inline]
-    pub(crate) fn gc_set_mark(&self) {
-        let c = self.gc_scratch();
-        c.set(c.get() | GC_MARK);
-    }
-    #[inline]
-    pub(crate) fn gc_refs(&self) -> u32 {
-        self.gc_scratch().get() & !GC_MARK
-    }
-    #[inline]
-    pub(crate) fn gc_add_ref(&self) {
-        let c = self.gc_scratch();
-        c.set(c.get() + 1);
-    }
-    #[inline]
-    pub(crate) fn gc_reset(&self) {
-        self.gc_scratch().set(0);
-    }
-}
-
-#[cold]
-#[inline(never)]
-#[track_caller]
-fn borrow_panic() -> ! {
-    panic!("object already mutably borrowed")
-}
-#[cold]
-#[inline(never)]
-#[track_caller]
-fn borrow_mut_panic() -> ! {
-    panic!("object already borrowed")
-}
-
-impl std::ops::Deref for Ref<'_> {
-    type Target = Object;
-    #[inline(always)]
-    fn deref(&self) -> &Object {
-        unsafe { &*self.0.value.get() }
-    }
-}
-impl Drop for Ref<'_> {
-    #[inline(always)]
-    fn drop(&mut self) {
-        self.0.borrow.set(self.0.borrow.get() - 1);
-    }
-}
-impl std::ops::Deref for RefMut<'_> {
-    type Target = Object;
-    #[inline(always)]
-    fn deref(&self) -> &Object {
-        unsafe { &*self.0.value.get() }
-    }
-}
-impl std::ops::DerefMut for RefMut<'_> {
-    #[inline(always)]
-    fn deref_mut(&mut self) -> &mut Object {
-        unsafe { &mut *self.0.value.get() }
-    }
-}
-impl Drop for RefMut<'_> {
-    #[inline(always)]
-    fn drop(&mut self) {
-        self.0.borrow.set(0);
-    }
-}
-
-/// A non-owning [`Gc`]: upgrades while the object is alive. `WeakGc::new()` holds a dangling
-/// sentinel (never dereferenced), as `std::rc::Weak::new` does.
-#[repr(transparent)]
-pub struct WeakGc(std::ptr::NonNull<GcBox>);
-
-const WEAK_DANGLING: usize = usize::MAX;
-
-impl Gc {
-    /// Place a new object in `state`'s slab. An inline class's box is followed by its property
-    /// slots, which the object's map adopts as its entry storage when its entries fit.
-    #[inline(always)]
-    fn alloc(state: &GcState, obj: Object, class: heap::SlotClass) -> Gc {
-        let p = state.heap.alloc(&state.counters, class);
-        unsafe {
-            p.write(ObjCell::new(obj));
-            if class != heap::SlotClass::Plain {
-                (*(*p).value.get())
-                    .props
-                    .entries
-                    .move_to_inline(heap::inline_props(p), class.inline_cap());
-            }
-            Gc(std::ptr::NonNull::new_unchecked(p))
-        }
-    }
-    #[inline]
-    fn inner(&self) -> &GcBox {
-        unsafe { self.0.as_ref() }
-    }
-    #[inline]
-    pub fn ptr_eq(a: &Gc, b: &Gc) -> bool {
-        a.0 == b.0
-    }
-    /// The address of the object cell — stable for the object's lifetime, usable as an identity.
-    #[inline]
-    pub fn as_ptr(this: &Gc) -> *const ObjCell {
-        this.0.as_ptr()
-    }
-    /// The handle word (the box address a `Value` payload holds; the JIT's layout offsets are
-    /// relative to it).
-    #[inline]
-    pub(crate) fn word(this: &Gc) -> usize {
-        this.0.as_ptr() as usize
-    }
-    #[inline]
-    pub fn downgrade(this: &Gc) -> WeakGc {
-        weak_bump(this.inner());
-        WeakGc(this.0)
-    }
-    #[inline]
-    pub fn strong_count(this: &Gc) -> usize {
-        this.inner().strong.get() as usize
-    }
-    /// Consume the handle into a raw cell pointer (see [`Gc::from_raw`]).
-    #[inline]
-    pub fn into_raw(this: Gc) -> *const ObjCell {
-        let p = Gc::as_ptr(&this);
-        std::mem::forget(this);
-        p
-    }
-    /// # Safety
-    /// `ptr` must come from [`Gc::into_raw`] (or [`Gc::as_ptr`] with a matching strong count).
-    #[inline]
-    pub unsafe fn from_raw(ptr: *const ObjCell) -> Gc {
-        Gc(std::ptr::NonNull::new_unchecked(ptr as *mut ObjCell))
-    }
-    /// # Safety
-    /// `ptr` must point at a live object cell obtained from [`Gc::as_ptr`] / [`Gc::into_raw`].
-    #[inline]
-    pub unsafe fn increment_strong_count(ptr: *const ObjCell) {
-        strong_bump(&*ptr);
-    }
-    /// # Safety
-    /// As [`Gc::increment_strong_count`], and the count being released must be owned.
-    #[inline]
-    pub unsafe fn decrement_strong_count(ptr: *const ObjCell) {
-        drop(Gc::from_raw(ptr));
-    }
-    #[inline]
-    pub fn get_mut(this: &mut Gc) -> Option<&mut ObjCell> {
-        let b = this.inner();
-        if b.strong.get() == 1 && b.weak.get() == 1 {
-            Some(unsafe { &mut *this.0.as_ptr() })
-        } else {
-            None
-        }
-    }
-}
-
-impl Clone for Gc {
-    #[inline]
-    fn clone(&self) -> Gc {
-        strong_bump(self.inner());
-        Gc(self.0)
-    }
-}
-
-impl Drop for Gc {
-    #[inline]
-    fn drop(&mut self) {
-        let b = self.inner();
-        let s = b.strong.get();
-        if s == STRONG_STICKY {
-            return;
-        }
-        let s = s - 1;
-        b.strong.set(s);
-        if s == 0 {
-            unsafe { gc_drop_slow(self.0) };
-        } else if s == 1 && b.weak.get() & FN_PAIR_FLAG != 0 {
-            unsafe { fn_pair_release(self.0) };
-        }
-    }
-}
-
-/// Nesting of [`gc_drop_slow`] beyond which a dying object's teardown is queued rather than run
-/// in place, so freeing a deeply nested structure (`a = [a]` a million times) takes bounded
-/// native stack.
-const DROP_NEST: u32 = 64;
-
-thread_local! {
-    static DROP_DEPTH: Cell<u32> = const { Cell::new(0) };
-    static DROP_PENDING: RefCell<Vec<std::ptr::NonNull<GcBox>>> = const { RefCell::new(Vec::new()) };
-}
-
-#[cold]
-#[inline(never)]
-unsafe fn gc_drop_slow(p: std::ptr::NonNull<GcBox>) {
-    // During thread teardown the queue may be gone: fall back to dropping in place.
-    let Ok(depth) = DROP_DEPTH.try_with(Cell::get) else {
-        return gc_drop_box(p);
-    };
-    if depth >= DROP_NEST && DROP_PENDING.try_with(|q| q.borrow_mut().push(p)).is_ok() {
-        return;
-    }
-    DROP_DEPTH.set(depth + 1);
-    gc_drop_box(p);
-    if depth == 0 {
-        while let Some(q) = DROP_PENDING
-            .try_with(|q| q.borrow_mut().pop())
-            .ok()
-            .flatten()
-        {
-            gc_drop_box(q);
-        }
-    }
-    DROP_DEPTH.set(depth);
-}
-
-unsafe fn gc_drop_box(p: std::ptr::NonNull<GcBox>) {
-    // The live count sits behind the chunk header, so a drop needs no thread-local lookup.
-    heap::note_dead(p.as_ptr());
-    let obj = (*p.as_ptr()).value.get();
-    if !Object::drop_in_box(obj) {
-        std::ptr::drop_in_place(obj);
-    }
-    // Release the strong owners' implicit weak reference. The pair flag lives in the weak
-    // word; clearing it here lets the count reach zero (the slot's free mark).
-    let b = &*p.as_ptr();
-    let w = b.weak.get() & WEAK_MASK;
-    if w == WEAK_MASK {
-        b.weak.set(WEAK_MASK);
-    } else if w == 1 {
-        heap::free(p.as_ptr());
-    } else {
-        b.weak.set(w - 1);
-    }
-}
-
+/// Place a new object in `state`'s slab. An inline class's box is followed by its property
+/// slots, which the object's map adopts as its entry storage when its entries fit.
 #[inline(always)]
-fn strong_bump(b: &ObjCell) {
-    let s = b.strong.get();
-    b.strong.set(s + (s != STRONG_STICKY) as u32);
-}
-
-#[inline(always)]
-fn weak_bump(b: &ObjCell) {
-    let w = b.weak.get();
-    if w & WEAK_MASK != WEAK_MASK {
-        b.weak.set(w + 1);
-    }
-}
-
-/// Top bit of [`ObjCell::weak`]: the box is one half of a function / fresh-`.prototype` pair
-/// (see [`Gc::mark_fn_proto_pair`]). A live box's weak word is never zero either way (so the
-/// slab's free-slot test is unaffected), and [`gc_drop_box`] clears it before the implicit
-/// weak is released.
-pub(crate) const FN_PAIR_FLAG: u16 = 1 << 15;
-
-impl Gc {
-    /// Flag a function object `f` and its freshly made `.prototype` `p` (whose `constructor`
-    /// is `f`) as a pair the reference count can free without the cycle collector: when either
-    /// drops to its last strong reference, [`fn_pair_release`] checks whether that reference is
-    /// the other's back-pointer — `f.prototype` holds `p`'s only reference and
-    /// `p.constructor` holds `f`'s — and if so cuts `f.prototype`, which frees both. Anything
-    /// else (a reassigned `prototype` or `constructor`, a live instance, a borrowed cell)
-    /// leaves the pair to the collector exactly as before.
-    pub(crate) fn mark_fn_proto_pair(f: &Gc, p: &Gc) {
-        for g in [f, p] {
-            let b = g.inner();
-            b.weak.set(b.weak.get() | FN_PAIR_FLAG);
+fn gc_alloc(state: &GcState, obj: Object, class: heap::SlotClass) -> Gc {
+    let p = state.heap.alloc(class as usize);
+    unsafe {
+        p.write(ObjCell::new(obj));
+        if class != heap::SlotClass::Plain {
+            (*(*p).as_ptr())
+                .props
+                .entries
+                .move_to_inline(heap::inline_props(p), class.inline_cap());
         }
+        Gc::from_raw(p)
     }
+}
+
+/// The weak word's payload flag ([`lumen_vm::heap::WEAK_FLAG`]): the box is one half of a
+/// function / fresh-`.prototype` pair (see [`mark_fn_proto_pair`]).
+pub(crate) const FN_PAIR_FLAG: u16 = lumen_vm::heap::WEAK_FLAG;
+
+/// Flag a function object `f` and its freshly made `.prototype` `p` (whose `constructor` is
+/// `f`) as a pair the reference count can free without the cycle collector: when either drops
+/// to its last strong reference, [`fn_pair_release`] checks whether that reference is the
+/// other's back-pointer — `f.prototype` holds `p`'s only reference and `p.constructor` holds
+/// `f`'s — and if so cuts `f.prototype`, which frees both. Anything else (a reassigned
+/// `prototype` or `constructor`, a live instance, a borrowed cell) leaves the pair to the
+/// collector exactly as before.
+pub(crate) fn mark_fn_proto_pair(f: &Gc, p: &Gc) {
+    f.set_flag();
+    p.set_flag();
 }
 
 /// The boxed object a data property's value refers to, without touching its count.
@@ -417,13 +83,12 @@ fn prop_obj_box(p: Option<PropRef<'_>>) -> Option<*mut GcBox> {
     Some((p.packed.0 & PACK_PAYLOAD) as *mut GcBox)
 }
 
-/// See [`Gc::mark_fn_proto_pair`]. `p` (flagged) just dropped to one strong reference. Only
-/// raw pointers are taken while checking, so no count moves until the cut.
+/// See [`mark_fn_proto_pair`]. `p` (flagged) just dropped to one strong reference. Only raw
+/// pointers are taken while checking, so no count moves until the cut.
 #[cold]
 #[inline(never)]
-unsafe fn fn_pair_release(p: std::ptr::NonNull<GcBox>) {
-    let p = p.as_ptr();
-    let unflag = |b: *mut GcBox| (*b).weak.set((*b).weak.get() & !FN_PAIR_FLAG);
+unsafe fn fn_pair_release(p: *mut GcBox) {
+    let unflag = |b: *mut GcBox| (*b).clear_flag();
     let Ok(pb) = (*p).try_borrow_mut() else {
         return;
     };
@@ -439,7 +104,7 @@ unsafe fn fn_pair_release(p: std::ptr::NonNull<GcBox>) {
         return;
     };
     drop(pb);
-    if q == p || (*q).weak.get() & FN_PAIR_FLAG == 0 {
+    if q == p || !(*q).flagged() {
         unflag(p);
         return;
     }
@@ -453,7 +118,7 @@ unsafe fn fn_pair_release(p: std::ptr::NonNull<GcBox>) {
     }
     drop(qb);
     // A closed island: each one's only strong reference is the other's back-pointer.
-    if (*p).strong.get() != 1 || (*q).strong.get() != 1 {
+    if (*p).strong() != 1 || (*q).strong() != 1 {
         return;
     }
     let f = if is_fn { p } else { q };
@@ -463,81 +128,6 @@ unsafe fn fn_pair_release(p: std::ptr::NonNull<GcBox>) {
     };
     // Dropping the prototype frees it, and its `constructor` then frees the function.
     drop(cut);
-}
-
-impl std::ops::Deref for Gc {
-    type Target = ObjCell;
-    #[inline]
-    fn deref(&self) -> &ObjCell {
-        self.inner()
-    }
-}
-
-impl WeakGc {
-    #[inline]
-    pub fn new() -> WeakGc {
-        WeakGc(unsafe { std::ptr::NonNull::new_unchecked(WEAK_DANGLING as *mut GcBox) })
-    }
-    #[inline]
-    fn inner(&self) -> Option<&GcBox> {
-        if self.0.as_ptr() as usize == WEAK_DANGLING {
-            None
-        } else {
-            Some(unsafe { self.0.as_ref() })
-        }
-    }
-    #[inline]
-    pub fn upgrade(&self) -> Option<Gc> {
-        let b = self.inner()?;
-        if b.strong.get() == 0 {
-            return None;
-        }
-        strong_bump(b);
-        Some(Gc(self.0))
-    }
-    #[inline]
-    pub fn as_ptr(&self) -> *const ObjCell {
-        self.0.as_ptr()
-    }
-    #[inline]
-    pub fn ptr_eq(&self, other: &WeakGc) -> bool {
-        self.0 == other.0
-    }
-    #[inline]
-    pub fn strong_count(&self) -> usize {
-        self.inner().map_or(0, |b| b.strong.get() as usize)
-    }
-}
-
-impl Clone for WeakGc {
-    #[inline]
-    fn clone(&self) -> WeakGc {
-        if let Some(b) = self.inner() {
-            weak_bump(b);
-        }
-        WeakGc(self.0)
-    }
-}
-
-impl Drop for WeakGc {
-    #[inline]
-    fn drop(&mut self) {
-        let Some(b) = self.inner() else { return };
-        let w = b.weak.get();
-        if w & WEAK_MASK == WEAK_MASK {
-            return;
-        }
-        b.weak.set(w - 1);
-        if w == 1 {
-            unsafe { heap::free(self.0.as_ptr()) };
-        }
-    }
-}
-
-impl Default for WeakGc {
-    fn default() -> WeakGc {
-        WeakGc::new()
-    }
 }
 
 /// A native (Rust-implemented) function. It can only throw (via `Err`), never break/return/continue,
@@ -995,24 +585,6 @@ mod packed_value_tests {
     }
 
     #[test]
-    fn saturated_counts_stick() {
-        let obj = Object::new(None);
-        obj.strong.set(STRONG_STICKY - 1);
-        let a = obj.clone();
-        assert_eq!(obj.strong.get(), STRONG_STICKY);
-        let b = obj.clone();
-        drop(a);
-        drop(b);
-        assert_eq!(obj.strong.get(), STRONG_STICKY);
-        obj.weak.set(WEAK_MASK - 1);
-        let w1 = Gc::downgrade(&obj);
-        let w2 = w1.clone();
-        drop(w1);
-        drop(w2);
-        assert_eq!(obj.weak.get() & WEAK_MASK, WEAK_MASK);
-    }
-
-    #[test]
     fn borrow_state_tracks_guards() {
         let obj = Object::new(None);
         {
@@ -1026,7 +598,7 @@ mod packed_value_tests {
             assert!(obj.try_borrow().is_err());
             assert!(obj.try_borrow_mut().is_err());
         }
-        assert_eq!(obj.borrow.get(), 0);
+        assert!(obj.try_borrow_mut().is_ok());
     }
 
     #[test]
@@ -1312,12 +884,10 @@ pub struct Object {
     pub(crate) ic_plain: Cell<bool>,
     /// The construct-time prototype handed to instances (`F.prototype`), cached for `new`.
     pub(crate) is_constructor: bool,
-    /// GC scratch: the internal-reference count (low bits) and mark bit ([`GC_MARK`]) while
-    /// collection runs; stale between collections (each one starts by resetting it).
-    gc_internal: Cell<u32>,
+    /// The collector's scratch word (see [`lumen_vm::heap::GcScratch`]), kept in the padding
+    /// after the flag bytes rather than in the box header.
+    gc_internal: lumen_vm::heap::GcScratch,
 }
-
-const GC_MARK: u32 = 1 << 31;
 
 impl Object {
     /// Fast teardown of a dying object whose property entries live in its box's inline slots
@@ -1330,7 +900,7 @@ impl Object {
     /// # Safety
     /// `this` is a dying object's cell contents (strong count zero), dropped exactly once.
     #[inline(always)]
-    unsafe fn drop_in_box(this: *mut Object) -> bool {
+    pub(crate) unsafe fn drop_in_box(this: *mut Object) -> bool {
         let o = &mut *this;
         if !matches!(o.call, Callable::None) || !o.props.entries.drop_inline_entries() {
             return false;
@@ -1519,7 +1089,7 @@ impl Object {
         assert!(template.fast_template(heap::INLINE_PROPS_WIDE) && values.len() == n);
         let class = heap::SlotClass::inline_for(n);
         with_gc_state(|state| unsafe {
-            let p = state.heap.alloc(&state.counters, class);
+            let p = state.heap.alloc(class as usize);
             let slots = heap::inline_props(p);
             // Values first (moved in, no refcount traffic), then the header over them. A
             // panicking iterator could only leak the slot, never expose a half-built box: the
@@ -1541,9 +1111,9 @@ impl Object {
                 extensible: true,
                 ic_plain: Cell::new(true),
                 is_constructor: false,
-                gc_internal: Cell::new(0),
+                gc_internal: lumen_vm::heap::GcScratch::new(),
             }));
-            Gc(std::ptr::NonNull::new_unchecked(p))
+            Gc::from_raw(p)
         })
     }
 
@@ -1571,7 +1141,7 @@ impl Object {
         let shape = props::array_length_shape();
         with_gc_state(|state| unsafe {
             let class = heap::SlotClass::array_for(len);
-            let p = state.heap.alloc(&state.counters, class);
+            let p = state.heap.alloc(class as usize);
             let named = heap::inline_props(p);
             named.write(array_length(len));
             let elems = props::DenseStorage::write_in_box(
@@ -1587,9 +1157,9 @@ impl Object {
                 extensible: true,
                 ic_plain: Cell::new(true),
                 is_constructor: false,
-                gc_internal: Cell::new(0),
+                gc_internal: lumen_vm::heap::GcScratch::new(),
             }));
-            Gc(std::ptr::NonNull::new_unchecked(p))
+            Gc::from_raw(p)
         })
     }
 
@@ -1699,7 +1269,7 @@ impl Object {
     ) -> Gc {
         let class = heap::SlotClass::array_for(len);
         let obj = Self::alloc_in(proto, shell, Exotic::Array, class);
-        let bx = obj.0.as_ptr();
+        let bx = Gc::as_ptr(&obj) as *mut GcBox;
         {
             let mut b = obj.borrow_mut();
             b.props.entries.extend_exact(named.into_iter());
@@ -1752,7 +1322,7 @@ impl Object {
     #[inline(always)]
     fn alloc_in(proto: Option<Gc>, props: Props, exotic: Exotic, class: heap::SlotClass) -> Gc {
         with_gc_state(|state| {
-            Gc::alloc(
+            gc_alloc(
                 state,
                 Object {
                     proto,
@@ -1762,7 +1332,7 @@ impl Object {
                     extensible: true,
                     ic_plain: Cell::new(true),
                         is_constructor: false,
-                    gc_internal: Cell::new(0),
+                    gc_internal: lumen_vm::heap::GcScratch::new(),
                 },
                 class,
             )
@@ -1771,9 +1341,9 @@ impl Object {
 }
 
 // The GC is a refcount-based cycle collector (lumen has no tracing GC). Every heap object lives
-// in its interpreter's slab (`heap::ObjHeap`), which the collector walks to enumerate objects;
-// the live count is maintained via Object::new / Drop. `Interp::gc_collect` reclaims objects
-// referenced only by other (also-unreachable) objects — see interpreter.rs.
+// in its interpreter's slab (`lumen_vm::heap::Heap`), which the collector walks to enumerate
+// objects; the live count is maintained via Object::new / Drop. `Interp::gc_collect` reclaims
+// objects referenced only by other (also-unreachable) objects — see `lumen_vm::collect`.
 
 /// One interpreter's heap bookkeeping: the object registry, the live count, and the scope
 /// registry (every `Scope` weakly, so the collector can see env-involving cycles).
@@ -1786,9 +1356,9 @@ impl Object {
 /// coroutine's strict ping-pong handoff is what makes sharing the (non-`Sync`) cells sound: at any
 /// instant exactly one of the threads that can reach this state is running.
 pub(crate) struct GcState {
-    heap: heap::ObjHeap,
-    /// The live count, slab size and coroutine time, shared with [`HeapStats`] handles.
-    counters: Arc<RealmCounters>,
+    /// The object slab and its counters (live objects, slab size, coroutine time), the latter
+    /// shared with [`HeapStats`] handles.
+    pub(crate) heap: lumen_vm::heap::Heap<Object>,
     scopes: RefCell<Vec<std::rc::Weak<RefCell<crate::interpreter::Scope>>>>,
     /// Every function the parser gave a lazy body, weakly: the collector's flush pass releases
     /// the bodies that went cold (see `Function::release_cold_body`). Dead entries are pruned by
@@ -1819,8 +1389,8 @@ unsafe impl Sync for GcState {}
 impl GcState {
     pub(crate) fn new() -> Arc<GcState> {
         Arc::new(GcState {
-            heap: heap::ObjHeap::new(),
-            counters: Arc::new(RealmCounters::default()),
+            // SAFETY: the heap is placed in its `Arc` before it allocates.
+            heap: unsafe { lumen_vm::heap::Heap::new() },
             scopes: RefCell::new(Vec::new()),
             lazy_fns: RefCell::new(Vec::new()),
             lazy_fns_next: Cell::new(LAZY_FNS_PRUNE_MIN),
@@ -1837,13 +1407,9 @@ impl GcState {
     pub(crate) fn absorb(&self, other: &GcState) {
         let mut shapes = std::collections::HashMap::new();
         other.heap.for_each_live(|pointer| unsafe {
-            (*(*pointer).value.get()).props.remap_shape(&mut shapes);
+            (*(*pointer).as_ptr()).props.remap_shape(&mut shapes);
         });
-        let live = self.counters.live();
-        self.heap.absorb(&other.heap, live);
-        live.set(live.get() + other.counters.live().replace(0));
-        self.counters.note_chunks(self.heap.chunk_count());
-        other.counters.note_chunks(0);
+        self.heap.absorb(&other.heap);
         self.scopes
             .borrow_mut()
             .append(&mut other.scopes.borrow_mut());
@@ -1853,191 +1419,87 @@ impl GcState {
     }
 }
 
-/// Owner of the state a thread allocates into; clears the [`GC_CUR`] fast pointer when the
-/// thread's locals are torn down, so a late drop sees "no state" instead of a freed one.
-struct GcStateOwner(RefCell<Arc<GcState>>);
-
-impl Drop for GcStateOwner {
-    fn drop(&mut self) {
-        let _ = GC_CUR.try_with(|c| c.set(std::ptr::null()));
-    }
-}
-
-thread_local! {
+lumen_vm::thread_state! {
     /// The state this thread allocates into. A driver thread owns its own; a coroutine worker
     /// points at its driver's for the duration of the job (`enter_gc_state`).
-    static GC_STATE: GcStateOwner = GcStateOwner(RefCell::new(GcState::new()));
-    /// `Arc::as_ptr` of `GC_STATE`'s current state, or null before first use / after teardown.
-    /// A const-initialized, destructor-free local: reading it is a plain TLS load, which is what
-    /// every allocation and shape transition pays (the owning `GC_STATE` needs a lazy-init and
-    /// destructor-state check per access).
-    static GC_CUR: Cell<*const GcState> = const { Cell::new(std::ptr::null()) };
-}
-
-#[cold]
-#[inline(never)]
-fn gc_state_init() -> *const GcState {
-    GC_STATE.with(|s| {
-        let p = Arc::as_ptr(&s.0.borrow());
-        GC_CUR.with(|c| c.set(p));
-        p
-    })
+    struct GcTls: GcState = GcState::new();
 }
 
 #[inline(always)]
 pub(in crate::value) fn with_gc_state<R>(f: impl FnOnce(&GcState) -> R) -> R {
-    let mut p = GC_CUR.with(|c| c.get());
-    if p.is_null() {
-        p = gc_state_init();
-    }
-    // SAFETY: `GC_CUR` always mirrors the `Arc` held by this thread's `GC_STATE` (updated by
-    // `enter_gc_state`, cleared by the owner's destructor), which keeps the state alive.
-    f(unsafe { &*p })
+    GcTls::with(f)
+}
+
+/// Run `f` on this thread's object heap (the collector's entry).
+pub(crate) fn with_gc_heap<R>(f: impl FnOnce(&lumen_vm::heap::Heap<Object>) -> R) -> R {
+    GcTls::with(|state| f(&state.heap))
 }
 
 /// Whether this thread's heap state is still reachable (false during thread-local teardown).
 pub(crate) fn gc_state_alive() -> bool {
-    GC_CUR.try_with(|_| ()).is_ok() && GC_STATE.try_with(|_| ()).is_ok()
+    GcTls::alive()
 }
 
 /// A handle to the state the current thread allocates into, for handing to a coroutine worker.
 pub(crate) fn gc_state_handle() -> Arc<GcState> {
-    GC_STATE.with(|s| s.0.borrow().clone())
+    GcTls::handle()
 }
 
 /// Make `state` the current thread's heap state, returning the previous one so the caller can
 /// restore it. Only called at quiescent points (between coroutine jobs), when no object on this
 /// thread is being allocated or dropped.
 pub(crate) fn enter_gc_state(state: Arc<GcState>) -> Arc<GcState> {
-    GC_STATE.with(|s| {
-        let p = Arc::as_ptr(&state);
-        let prev = std::mem::replace(&mut *s.0.borrow_mut(), state);
-        GC_CUR.with(|c| c.set(p));
-        prev
-    })
-}
-
-/// The live-object count of one heap. Only the thread currently running on the heap (see
-/// [`GcState`]) writes it, so a relaxed load and store (no read-modify-write) keep the
-/// allocation path as cheap as a plain cell while another thread may read it.
-pub(crate) struct LiveCount(AtomicI64);
-
-impl LiveCount {
-    pub(crate) const fn new(value: i64) -> Self {
-        Self(AtomicI64::new(value))
-    }
-    #[inline(always)]
-    pub(crate) fn get(&self) -> i64 {
-        self.0.load(Relaxed)
-    }
-    #[inline(always)]
-    pub(crate) fn set(&self, value: i64) {
-        self.0.store(value, Relaxed)
-    }
-    #[cfg(any(test, feature = "parallel"))]
-    pub(crate) fn replace(&self, value: i64) -> i64 {
-        self.0.swap(value, Relaxed)
-    }
-}
-
-/// O(1) counters of one heap state, written by the thread running on it and readable from any
-/// thread through [`HeapStats`]. Kept apart from [`GcState`] so a handle outliving the realm
-/// pins these few words, not the heap.
-#[derive(Default)]
-pub(crate) struct RealmCounters {
-    live: LiveCount,
-    /// Slab chunks mapped for this heap (each [`heap::CHUNK_BYTES`] of address space).
-    chunks: AtomicUsize,
-    /// Wall time coroutine bodies ran on pooled workers while the heap's own thread waited for
-    /// them (see `coroutine::ThreadCoro::resume`).
-    coroutine_nanos: AtomicU64,
-}
-
-impl Default for LiveCount {
-    fn default() -> Self {
-        Self::new(0)
-    }
-}
-
-impl RealmCounters {
-    pub(crate) fn live(&self) -> &LiveCount {
-        &self.live
-    }
-    #[inline]
-    pub(crate) fn chunk_added(&self) {
-        self.chunks.fetch_add(1, Relaxed);
-    }
-    fn note_chunks(&self, chunks: usize) {
-        self.chunks.store(chunks, Relaxed);
-    }
+    GcTls::swap(state)
 }
 
 /// Counts `elapsed` as coroutine time of the heap the calling thread runs on.
 pub(crate) fn note_coroutine_time(elapsed: std::time::Duration) {
     let nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
-    with_gc_state(|state| state.counters.coroutine_nanos.fetch_add(nanos, Relaxed));
+    with_gc_state(|state| state.heap.counters().add_coroutine_nanos(nanos));
 }
 
 /// A cheap, thread-safe view of one realm's heap: take it on the realm's own thread with
-/// [`HeapStats::current`], then read it from anywhere. Every read is a few relaxed atomic loads.
+/// [`HeapStats::current`], then read it from anywhere (it derefs to
+/// [`lumen_vm::heap::HeapStats`]: live objects, slab bytes, coroutine time). Every read is a few
+/// relaxed atomic loads.
 ///
 /// What it counts: objects in the realm's slab (including those allocated by its coroutine
 /// bodies, which run on the realm's heap) and the slab chunks holding them. Not counted: strings,
 /// element and property buffers past a box's inline slots, bytecode and native buffers, which
 /// come from the process allocator, and the heaps of worker threads and child realms.
 #[derive(Clone)]
-pub struct HeapStats(Arc<RealmCounters>);
+pub struct HeapStats(lumen_vm::heap::HeapStats);
 
 impl HeapStats {
     /// The heap the calling thread allocates into.
     pub fn current() -> HeapStats {
-        HeapStats(with_gc_state(|state| state.counters.clone()))
+        HeapStats(with_gc_state(|state| state.heap.stats()))
     }
-    /// Live objects right now (may lag one allocation behind on another thread).
-    pub fn live_objects(&self) -> i64 {
-        self.0.live.get()
-    }
-    /// Bytes of address space the object slab holds (whole chunks, used or spare).
-    pub fn slab_bytes(&self) -> u64 {
-        (self.0.chunks.load(Relaxed) as u64).saturating_mul(heap::CHUNK_BYTES as u64)
-    }
-    /// Total time coroutine bodies (generators, async functions) ran on pooled worker threads
-    /// for this heap, measured as wall time between handoffs: CPU time unless a body blocked.
-    pub fn coroutine_time(&self) -> std::time::Duration {
-        std::time::Duration::from_nanos(self.0.coroutine_nanos.load(Relaxed))
+}
+
+impl std::ops::Deref for HeapStats {
+    type Target = lumen_vm::heap::HeapStats;
+    fn deref(&self) -> &lumen_vm::heap::HeapStats {
+        &self.0
     }
 }
 
 /// Number of live heap objects right now.
 pub fn live_objects() -> i64 {
-    with_gc_state(|state| state.counters.live.get())
+    with_gc_state(|state| state.heap.live_objects())
 }
 
 /// Visit every currently-live heap object in place. `f` must not allocate, free or drop a
 /// handle to heap objects (cloning and dropping a clone it made is fine only while another
 /// owner exists).
-pub(crate) fn gc_for_each_live(mut f: impl FnMut(&Gc)) {
-    with_gc_state(|state| {
-        state.heap.for_each_live(|b| {
-            // SAFETY: a borrowed view of a live box; never dropped.
-            f(&std::mem::ManuallyDrop::new(unsafe {
-                Gc(std::ptr::NonNull::new_unchecked(b))
-            }))
-        });
-    })
+pub(crate) fn gc_for_each_live(f: impl FnMut(&Gc)) {
+    with_gc_state(|state| state.heap.for_each_live_gc(f))
 }
 
-/// Strong handles to every currently-live heap object. The slab borrow is held for the walk,
-/// and taking a handle only increments counts, so no object can disappear mid-walk.
+/// Strong handles to every currently-live heap object. Taking a handle only increments counts,
+/// so no object can disappear mid-walk.
 pub fn gc_snapshot() -> Vec<Gc> {
-    with_gc_state(|state| {
-        let mut live = Vec::with_capacity(state.counters.live.get().max(0) as usize);
-        state.heap.for_each_live(|b| unsafe {
-            strong_bump(&*b);
-            live.push(Gc(std::ptr::NonNull::new_unchecked(b)));
-        });
-        live
-    })
+    with_gc_state(|state| state.heap.snapshot())
 }
 
 /// Whether a collection that freed a lot may drain the allocator's thread cache now: at most
@@ -2060,20 +1522,6 @@ fn once_a_second(last: &'static std::thread::LocalKey<Cell<Option<std::time::Ins
     })
 }
 
-/// Return empty slab chunks to the system (after a sweep). A collection interval's worth of
-/// empty chunks (up to [`SPARE_CHUNKS`]) is kept for the next interval, since mapping and
-/// first-touch faulting fresh chunks every collection costs more than the sweep of a churning
-/// program; everything but one spare goes back at most once a second.
-pub(crate) fn gc_trim_heap() {
-    thread_local! {
-        static LAST: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
-    }
-    let keep = if once_a_second(&LAST) { 1 } else { SPARE_CHUNKS };
-    with_gc_state(|state| {
-        state.heap.trim(keep);
-        state.counters.note_chunks(state.heap.chunk_count());
-    });
-}
 
 /// A disposed-realm boundary will not immediately refill its empty parcel chunks.
 pub(crate) fn gc_trim_quiescent_heap() {
@@ -2106,15 +1554,11 @@ pub(crate) fn gc_compact_storage() -> usize {
 /// empty slab chunks and the free pages inside sparse ones back to the system.
 pub(crate) fn gc_release_unused_heap() -> HeapRelease {
     let slack_bytes = gc_compact_storage();
-    let slab_bytes = with_gc_state(|state| {
-        let bytes = state.heap.release_unused();
-        state.counters.note_chunks(state.heap.chunk_count());
-        bytes
-    });
+    let slab_bytes = with_gc_state(|state| state.heap.release_unused());
     HeapRelease { slack_bytes, slab_bytes }
 }
 
-/// Slab memory currently handed back page by page (see `ObjHeap::released_bytes`).
+/// Slab memory currently handed back page by page (see `Heap::released_bytes`).
 #[cfg(test)]
 pub(crate) fn gc_released_slab_bytes() -> usize {
     with_gc_state(|state| state.heap.released_bytes())
@@ -2122,23 +1566,16 @@ pub(crate) fn gc_released_slab_bytes() -> usize {
 
 /// Return empty slab chunks to the system once objects dying by reference count (no sweep,
 /// e.g. a big array dropped) have left more than [`SPARE_CHUNKS`] of them empty for a while
-/// (see `ObjHeap::trim_if_emptied`). Polled from the interpreter's safe points.
+/// (see `Heap::trim_if_emptied`). Polled from the interpreter's safe points.
 #[inline]
 pub(crate) fn gc_trim_emptied() {
-    if with_gc_state(|state| {
-        let trimmed = state.heap.trim_if_emptied(SPARE_CHUNKS);
-        if trimmed {
-            state.counters.note_chunks(state.heap.chunk_count());
-        }
-        trimmed
-    }) {
+    if with_gc_state(|state| state.heap.trim_if_emptied(SPARE_CHUNKS)) {
         #[cfg(not(target_arch = "wasm32"))]
         crate::fastalloc::release_free_pages();
     }
 }
 
-/// Empty 256 KiB slab chunks a heap keeps between full trims (16 MiB).
-const SPARE_CHUNKS: usize = 64;
+use lumen_vm::heap::SPARE_CHUNKS;
 
 /// Make a pending purge of empty slab chunks due now.
 #[cfg(test)]
