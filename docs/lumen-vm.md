@@ -12,7 +12,7 @@ each language keeps only what is its semantics.
 | Value layout contract and NaN-box packing (`PackSpec`), the JIT layout descriptor | The `Value` enum and its tag table |
 | String core: refcounted byte buffer header, in-place append, cons ropes, views, cached hash | Encoding layer: JS UTF-8 + UTF-16 index (`LStr`), Py code-point index, Luau raw bytes |
 | Containers: ordered hash map with pluggable hash / eq (slow-path re-entry), dense array storage (packed, holes, f64 mirror), hidden-class shapes generic over key | Which container a language object uses and its semantics (JS props + attributes, Py dict order + version tags, Luau array/hash split + metatables) |
-| Execution: frame pool, handler stack + unwind, frame-based suspension (`Coroutine`, `Resume` / `Suspend`), tier state machine, OSR / exit-word protocol, `JitFrame` header, inline-cache pages | Bytecode, compiler, dispatch loop, IC state semantics, JIT front end (bytecode → `lumen-codegen` IR) |
+| Execution: frame pool, handler stack + unwind, frame-based suspension (`Coroutine`, `Resume` / `Suspend`), tier state machine, OSR / exit-word protocol, `JitFrame` header, inline-cache pages, shared register bytecode + dispatch loop (`Lang` trait), shared JIT front end for core ops | Compiler to the shared bytecode, extension ops and their handlers, slow paths (coercion, metamethods, dunder protocol), IC state semantics, JIT lowering of extension ops |
 
 `lumen-codegen` stays its own crate (target-neutral SSA IR and backends); `lumen-vm` holds the
 VM side of the JIT contract. `lumen-common` stays OS-free algorithms; `lumen-vm` may depend on
@@ -31,8 +31,20 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
   `Vector`). Every language's `Value` follows one layout contract instead: 16 bytes, tag byte at
   offset 0, payload at offset 8 (also on 32-bit hosts), one-word refcounted handles. Packing to
   8-byte NaN-boxed slots is generic over a per-language tag table.
-- **No shared bytecode or dispatch loop.** Each language owns its instruction set and loop; the loop
-  calls the shared frame / handler / suspension / tier pieces.
+- **One shared bytecode and interpreter loop, extended per language.** A register instruction set
+  in `lumen_vm::bytecode`: core ops every language shares (moves, constants, number arithmetic and
+  compares with a per-language slow path, jumps, calls / returns / tail calls, closures and
+  upvalues, numeric and generic loops, handler push / pop, yield / resume, table get / set with IC
+  slots) plus an extension opcode range each language fills with its own ops (JS `typeof` / spread
+  / private names, Py `__add__` dispatch / `with` / comprehension helpers, Luau `NAMECALL` /
+  `FASTCALL` / metamethod ops). One dispatch loop is generic over a `Lang` trait (value type, slow
+  paths, extension-op handler); monomorphized per language so the slow-path calls inline. The
+  JIT front end is shared the same way: one translator for core ops, a per-language hook for
+  extension ops, all over `lumen-codegen`.
+- **Performance gate.** No language may get slower. JS moves onto the shared loop only when its
+  benchmarks (`cargo bench -p lumen --bench engine`, the v8-v7 / Octane / ARES-6 scripts) are on
+  par with the baseline recorded at `54992c94`; until then its current loop stays. Python moves
+  when its corpus timings are on par or better. Each step records before / after numbers.
 - **Coroutines are frame-based.** `exec::Coroutine` parks frames on the heap (as the JS bytecode
   tier's `VmCoro` and Python generators do). JS's OS-thread `ThreadCoro` stays in `crates/lumen`
   as the tree-walker's fallback only.
@@ -109,13 +121,24 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
 - `IcPages<S>`: lazily allocated per-site cache pages with way probing, generic over the state.
 - Call-depth / stack guard glue over `lumen_common::stack` and `lumen_common::limits`.
 
+### `bytecode`
+- Register instruction encoding (32-bit words, wide forms), core op set, extension op range,
+  constant pools, line / pc tables, IC slot numbering.
+- `trait Lang`: value type, number fast-path checks, slow paths per core op, extension-op handler,
+  call protocol for natives.
+- `run<L: Lang>(frame)`: the dispatch loop, built on `exec` frames, handlers and coroutines.
+- `jit`: core-op translator to `lumen-codegen` IR, unbox / guard / exit, OSR, refcount and
+  string / dense-array lowering; `Lang::lower_ext` for extension ops.
+
 ## Phases
 
 1. **Base (now).** Each module above is extracted from `crates/lumen` into `lumen-vm`, made generic,
    and JS switched to it through aliases. Python and Luau are not touched yet.
-2. **Ports.** Python moves onto `lumen-vm` (heap, collector, strings, `OrderedMap` for dict); JS drops
+2. **Shared bytecode.** `bytecode` module and loop; Luau compiles to it first (no legacy loop to
+   match), then Python, then JS behind the performance gate.
+3. **Ports.** Python moves onto `lumen-vm` (heap, collector, strings, `OrderedMap` for dict); JS drops
    whatever duplicates remain. Luau's runtime is built on `lumen-vm` from the start.
-3. **Conformance.** Luau's own conformance scripts (`tests/conformance/*.luau` of the upstream
+4. **Conformance.** Luau's own conformance scripts (`tests/conformance/*.luau` of the upstream
    repository) run unmodified; JS keeps test262, Python keeps its corpus and CPython tests.
 
 ## Working rules for the extraction
