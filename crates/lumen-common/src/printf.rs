@@ -162,7 +162,7 @@ pub fn exp_form(a: f64, prec: usize, alt: bool) -> String {
     format!("{}e{}{:02}", m, if ev < 0 { '-' } else { '+' }, ev.abs())
 }
 
-fn strip_zeros(s: &str) -> String {
+pub fn strip_zeros(s: &str) -> String {
     if s.contains('.') {
         s.trim_end_matches('0').trim_end_matches('.').to_string()
     } else {
@@ -172,16 +172,23 @@ fn strip_zeros(s: &str) -> String {
 
 /// `%g` of `|a|` with `prec` significant digits (0 counts as 1).
 pub fn general_form(a: f64, prec: usize, alt: bool) -> String {
+    general_form_with(a, prec, alt, 0)
+}
+
+/// [`general_form`] switching to the exponential form from exponent `p - shorten` up (Python's
+/// format with no type letter switches one digit earlier than `g`). A zero is only special for
+/// `shorten == 0`.
+pub fn general_form_with(a: f64, prec: usize, alt: bool, shorten: i32) -> String {
     let p = prec.max(1);
-    if a == 0.0 {
+    let (_, x) = significant(a, p, Mode::HalfEven);
+    if a == 0.0 && shorten == 0 {
         return if alt {
             format!("0.{}", "0".repeat(p - 1))
         } else {
             "0".into()
         };
     }
-    let (_, x) = significant(a, p, Mode::HalfEven);
-    if x >= -4 && x < p as i32 {
+    if x >= -4 && x < p as i32 - shorten {
         let s = fixed(a, (p as i32 - 1 - x).max(0) as usize, Mode::HalfEven);
         if alt {
             if s.contains('.') {

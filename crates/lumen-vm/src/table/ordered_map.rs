@@ -182,6 +182,7 @@ impl<K, V> OrderedMap<K, V> {
     }
 
     /// The first live position at or after `pos`.
+    #[inline]
     pub fn next_live(&self, mut pos: usize) -> Option<usize> {
         while pos < self.entries.len() {
             if matches!(self.entries[pos], Slot::Live(_)) {
@@ -239,6 +240,7 @@ impl<K, V> OrderedMap<K, V> {
     }
 
     /// The live entry for a key with hash `hash`, comparing candidates of equal hash with `eq`.
+    #[inline]
     pub fn lookup(&self, hash: u64, mut eq: impl FnMut(&K) -> KeyEq) -> Lookup<K>
     where
         K: Clone,
@@ -267,6 +269,7 @@ impl<K, V> OrderedMap<K, V> {
     }
 
     /// The live entry whose key `matches` (no slow path: for keys compared natively).
+    #[inline]
     pub fn find(&self, hash: u64, mut matches: impl FnMut(&K) -> bool) -> Option<usize> {
         let mut found = None;
         self.probe(hash, |i, s| match s {
@@ -340,6 +343,7 @@ impl<K, V> OrderedMap<K, V> {
     }
 
     /// Append a key the caller knows is absent; returns its position.
+    #[inline]
     pub fn insert_new(&mut self, hash: u64, key: K, val: V) -> usize {
         let n = self.entries.len() + 1;
         if n > LINEAR_MAX && (self.indices.is_empty() || n * 3 > self.indices.len() * 2) {
@@ -377,6 +381,7 @@ impl<K, V> OrderedMap<K, V> {
 
     /// Remove the live entry at `pos`, leaving a tombstone (positions stay stable). Removing
     /// the last live entry of a map with no resumable keys resets it.
+    #[inline]
     pub fn remove(&mut self, pos: usize) -> Option<Entry<K, V>> {
         let slot = self.entries.get_mut(pos)?;
         let was_dead = match slot {

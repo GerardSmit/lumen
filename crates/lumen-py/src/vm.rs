@@ -6,14 +6,10 @@ use crate::dict::PyDict;
 use crate::object::*;
 use crate::platform::{Platform, PlatformRef, StdPlatform};
 use lumen_common::limits::{HeapBudget, InterruptHandle};
+use lumen_vm::exec::{unwind as unwind_handlers, Handler, HandlerStack, Pool, SingleFrame};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
-
-pub struct Block {
-    pub handler: u32,
-    pub depth: u32,
-}
 
 pub struct Frame {
     pub code: Rc<Code>,
@@ -23,7 +19,7 @@ pub struct Frame {
     pub cells: Vec<Obj>,
     pub globals: Obj,
     pub names: Option<Obj>,
-    pub blocks: Vec<Block>,
+    pub blocks: HandlerStack,
     pub func: Option<Obj>,
     /// Identity of the frame: its frame object finds it again through this number.
     pub serial: u64,
@@ -183,6 +179,8 @@ impl NoMemory {
 
 pub struct Interp {
     pub frames: Vec<Frame>,
+    /// Recycled `(locals, operand stack)` buffers of finished frames.
+    pub frame_bufs: RefCell<Pool<(Vec<Option<Value>>, Vec<Value>), 64>>,
     pub types: Types,
     pub exc_types: BTreeMap<&'static str, Obj>,
     pub builtins: Obj,
@@ -270,6 +268,7 @@ impl Interp {
         let modules = Object::new(Kind::Dict(RefCell::new(PyDict::new())));
         let mut it = Interp {
             frames: Vec::new(),
+            frame_bufs: RefCell::new(Pool::new()),
             types,
             exc_types: BTreeMap::new(),
             builtins,
@@ -399,9 +398,15 @@ impl Interp {
         cells.extend(closure.iter().cloned());
         let serial = self.frame_serial.get() + 1;
         self.frame_serial.set(serial);
+        let (mut locals, stack) = self
+            .frame_bufs
+            .borrow_mut()
+            .take()
+            .unwrap_or_else(|| (Vec::new(), Vec::with_capacity(8)));
+        locals.resize(code.varnames.len(), None);
         Frame {
-            locals: vec![None; code.varnames.len()],
-            stack: Vec::with_capacity(8),
+            locals,
+            stack,
             pc: 0,
             blocks: Vec::new(),
             code,
@@ -454,6 +459,11 @@ impl Interp {
             frame.blocks.clear();
             let back = self.frames.len().checked_sub(1).map(|d| self.frame_object(d));
             crate::builtins::sysextra::bury_frame(frame, back);
+        } else {
+            let Frame { mut locals, mut stack, .. } = frame;
+            stack.clear();
+            locals.clear();
+            self.frame_bufs.borrow_mut().put((locals, stack));
         }
     }
 
@@ -523,10 +533,15 @@ impl Interp {
                 }
             }
             let fr = self.frames.last_mut().unwrap();
-            if let Some(block) = fr.blocks.pop() {
-                fr.stack.truncate(block.depth as usize);
-                fr.stack.push(Value::Obj(exc.clone()));
-                fr.pc = block.handler as usize;
+            let caught = unwind_handlers(
+                &mut SingleFrame {
+                    stack: &mut fr.stack,
+                    pc: &mut fr.pc,
+                    handlers: &mut fr.blocks,
+                },
+                Value::Obj(exc.clone()),
+            );
+            if caught.is_ok() {
                 if self.mon.active {
                     self.exception_event(crate::trace::ev::EXCEPTION_HANDLED, &exc);
                 }
@@ -586,6 +601,45 @@ impl Interp {
             toggle = !toggle;
         }
         d.borrow_mut().context = Some(h);
+    }
+
+    /// `s += x` on a local `s` that holds the only reference to an exact `str`: the next
+    /// instruction stores the result back into that local, so the local is released first and
+    /// the string grows in place (or is rebuilt with room to grow). `Err(a)` hands the operand
+    /// back when the pattern does not apply.
+    fn str_append_in_place(&mut self, a: Value, b: &Value) -> R<Result<Value, Value>> {
+        let Value::Obj(bo) = b else { return Ok(Err(a)) };
+        let Kind::Str(by) = &bo.kind else { return Ok(Err(a)) };
+        let mut ao = match a {
+            Value::Obj(o) if o.cls.is_none() && matches!(o.kind, Kind::Str(_)) => o,
+            a => return Ok(Err(a)),
+        };
+        let fr = self.frames.last_mut().unwrap();
+        let Some(Op::StoreFast(i)) = fr.code.ops.get(fr.pc) else {
+            return Ok(Err(Value::Obj(ao)));
+        };
+        let i = *i as usize;
+        match &fr.locals[i] {
+            Some(Value::Obj(l)) if Rc::ptr_eq(l, &ao) => {}
+            _ => return Ok(Err(Value::Obj(ao))),
+        }
+        let Kind::Str(ax) = &ao.kind else { unreachable!() };
+        let total = ax.s.len() + by.s.len();
+        if let Err(e) = self.check_str_len(total) {
+            return Err(e);
+        }
+        let fr = self.frames.last_mut().unwrap();
+        fr.locals[i] = None;
+        if let Some(o) = Rc::get_mut(&mut ao) {
+            if let Kind::Str(p) = &mut o.kind {
+                if p.append_in_place(by) {
+                    return Ok(Ok(Value::Obj(ao)));
+                }
+            }
+        }
+        let Kind::Str(ax) = &ao.kind else { unreachable!() };
+        let grown = PyStr::grown(ax, by);
+        Ok(Ok(Value::Obj(Object::new(Kind::Str(grown)))))
     }
 
     fn name_err(&mut self, name: &Obj) -> Obj {
@@ -916,7 +970,14 @@ impl Interp {
                 Op::Inplace(op) => {
                     let b = pop!();
                     let a = pop!();
-                    let v = self.inplace_op(op, a, &b)?;
+                    let v = match if op == BinOp::Add {
+                        self.str_append_in_place(a, &b)?
+                    } else {
+                        Err(a)
+                    } {
+                        Ok(v) => v,
+                        Err(a) => self.inplace_op(op, a, &b)?,
+                    };
                     push!(v);
                 }
                 Op::Unary(op) => {
@@ -1387,8 +1448,11 @@ impl Interp {
                 }
                 Op::SetupBlock(t) => {
                     let fr = fr!();
-                    let depth = fr.stack.len() as u32;
-                    fr.blocks.push(Block { handler: t, depth });
+                    let depth = fr.stack.len();
+                    fr.blocks.push(Handler {
+                        catch_pc: t as usize,
+                        stack_depth: depth,
+                    });
                 }
                 Op::PopBlock => {
                     fr!().blocks.pop();
@@ -1476,8 +1540,11 @@ impl Interp {
                     fr!().stack.push(exit);
                     let r = self.call(&enter, Vec::new(), Vec::new())?;
                     let fr = fr!();
-                    let depth = fr.stack.len() as u32;
-                    fr.blocks.push(Block { handler: t, depth });
+                    let depth = fr.stack.len();
+                    fr.blocks.push(Handler {
+                        catch_pc: t as usize,
+                        stack_depth: depth,
+                    });
                     fr.stack.push(r);
                 }
                 Op::BeforeAsyncWith => {

@@ -1633,6 +1633,7 @@ dependencies = [
  "lumen-common",
  "lumen-os",
  "lumen-tls",
+ "lumen-vm",
 ]
 
 [[package]]

@@ -5,7 +5,8 @@ use crate::num::{float_repr, to_num, Num};
 use crate::object::*;
 use crate::pyint::{BigInt, PyInt};
 use crate::vm::*;
-use lumen_common::float::format::{fixed, significant};
+use lumen_common::float::format::fixed;
+use lumen_common::printf;
 use lumen_common::rounding::Mode;
 
 pub use crate::repr::ascii_escape;
@@ -455,15 +456,15 @@ impl Interp {
         } else {
             match ty {
                 Some('f') | Some('F') => fixed(a, sp.precision.unwrap_or(6), Mode::HalfEven),
-                Some('e') | Some('E') => fmt_exp(a, sp.precision.unwrap_or(6), sp.alt),
+                Some('e') | Some('E') => printf::exp_form(a, sp.precision.unwrap_or(6), sp.alt),
                 Some('%') => fixed(a * 100.0, sp.precision.unwrap_or(6), Mode::HalfEven),
                 Some('g') | Some('G') | Some('n') => {
-                    fmt_general(a, sp.precision.unwrap_or(6), sp.alt)
+                    printf::general_form(a, sp.precision.unwrap_or(6), sp.alt)
                 }
                 _ => match sp.precision {
                     None => float_repr(a),
                     Some(p) => {
-                        let g = fmt_general_with(a, p, sp.alt, 1);
+                        let g = printf::general_form_with(a, p, sp.alt, 1);
                         if g.contains('.')
                             || g.contains('e')
                             || g.contains("inf")
@@ -746,64 +747,6 @@ impl Interp {
             spec
         };
         self.format_value(&value, &spec)
-    }
-}
-
-fn fmt_exp(a: f64, prec: usize, alt: bool) -> String {
-    let (digits, ev) = significant(a, prec + 1, Mode::HalfEven);
-    let mut m = digits[..1].to_string();
-    if prec > 0 || alt {
-        m.push('.');
-    }
-    m.push_str(&digits[1..]);
-    format!("{}e{}{:02}", m, if ev < 0 { '-' } else { '+' }, ev.abs())
-}
-
-fn fmt_general(a: f64, prec: usize, alt: bool) -> String {
-    fmt_general_with(a, prec, alt, 0)
-}
-
-/// `'g'` formatting; the exponential form is used from exponent `p - shorten` up (the format with
-/// no type letter switches one digit earlier than `'g'`).
-fn fmt_general_with(a: f64, prec: usize, alt: bool, shorten: i32) -> String {
-    let p = if prec == 0 { 1 } else { prec };
-    let (_, x) = significant(a, p, Mode::HalfEven);
-    if a == 0.0 && shorten == 0 {
-        return if alt {
-            format!("0.{}", "0".repeat(p - 1))
-        } else {
-            "0".into()
-        };
-    }
-    if x >= -4 && x < p as i32 - shorten {
-        let decimals = (p as i32 - 1 - x).max(0) as usize;
-        let s = fixed(a, decimals, Mode::HalfEven);
-        if alt {
-            if s.contains('.') {
-                s
-            } else {
-                s + "."
-            }
-        } else {
-            strip_zeros(&s)
-        }
-    } else {
-        let s = fmt_exp(a, p - 1, alt);
-        if alt {
-            s
-        } else {
-            let (m, e) = s.split_once('e').unwrap_or((&s, ""));
-            format!("{}e{}", strip_zeros(m), e)
-        }
-    }
-}
-
-fn strip_zeros(s: &str) -> String {
-    if s.contains('.') {
-        let t = s.trim_end_matches('0');
-        t.trim_end_matches('.').to_string()
-    } else {
-        s.to_string()
     }
 }
 

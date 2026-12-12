@@ -1156,13 +1156,10 @@ impl Interp {
                 "__name__" => return Ok(Some(Value::str(&g.name.borrow()))),
                 "__qualname__" => return Ok(Some(Value::str(&g.qualname.borrow()))),
                 "gi_running" | "cr_running" | "ag_running" => {
-                    return Ok(Some(Value::Bool(matches!(
-                        *g.state.borrow(),
-                        GenState::Running
-                    ))));
+                    return Ok(Some(Value::Bool(g.state.borrow().running())));
                 }
                 "gi_frame" | "cr_frame" | "ag_frame" => {
-                    let done = matches!(*g.state.borrow(), GenState::Done);
+                    let done = g.state.borrow().done();
                     return Ok(Some(if done {
                         Value::None
                     } else {
@@ -1170,11 +1167,11 @@ impl Interp {
                     }));
                 }
                 "gi_code" | "cr_code" | "ag_code" => {
-                    return Ok(Some(match &*g.state.borrow() {
-                        GenState::Created(f) | GenState::Suspended(f) => {
+                    return Ok(Some(match g.state.borrow().frame() {
+                        Some(f) => {
                             Value::Obj(crate::bytecode::Code::object(&f.code))
                         }
-                        _ => Value::None,
+                        None => Value::None,
                     }));
                 }
                 "gi_yieldfrom" | "cr_await" | "ag_await" => return Ok(Some(Value::None)),
