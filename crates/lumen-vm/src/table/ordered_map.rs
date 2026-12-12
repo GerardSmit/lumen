@@ -17,11 +17,23 @@
 //! `next(t, k)`, which resumes from a key, [`OrderedMap::remove_keep_key`] removes a value but
 //! keeps its key findable by [`OrderedMap::next_after_key`] until the next compaction.
 
+use std::cell::Cell;
+
 /// Entry count up to which a map has no index and lookups scan the entries.
 pub const LINEAR_MAX: usize = 8;
 
 const EMPTY: u32 = u32::MAX;
 const DUMMY: u32 = u32::MAX - 1;
+
+/// Tag bytes parallel to `indices`: a probe reads these first, so a slot holding another
+/// entry is rejected without touching the index or the entry.
+const TAG_EMPTY: u8 = 0;
+const TAG_DUMMY: u8 = 1;
+
+#[inline]
+fn tag_of(hash: u64) -> u8 {
+    (hash >> 57) as u8 + 2
+}
 
 #[derive(Clone, Debug)]
 pub struct Entry<K, V> {
@@ -55,7 +67,10 @@ enum Slot<K, V> {
     Live(Entry<K, V>),
     /// Removed by [`OrderedMap::remove_keep_key`]: the index still points here so the key can be
     /// resumed from, but lookups skip it.
-    Dead { hash: u64, key: K },
+    Dead {
+        hash: u64,
+        key: K,
+    },
     /// Removed: a tombstone holding nothing.
     Free,
 }
@@ -95,9 +110,18 @@ fn index_cap(n: usize) -> usize {
 pub struct OrderedMap<K, V> {
     entries: Vec<Slot<K, V>>,
     indices: Vec<u32>,
+    tags: Vec<u8>,
     live: usize,
     dead: usize,
     generation: u32,
+    seq_base: u64,
+    next_seq: u64,
+    /// Empty while the entry at position `p` has sequence number `seq_base + p`, else each
+    /// position's offset from `seq_base`.
+    seqs: Vec<u32>,
+    /// The last logical cursor [`OrderedMap::next_from_cursor`] returned and the position to
+    /// resume from, so stepping over sparse sequence numbers needs no search.
+    hint: Cell<(u64, usize)>,
 }
 
 impl<K, V> Default for OrderedMap<K, V> {
@@ -105,9 +129,14 @@ impl<K, V> Default for OrderedMap<K, V> {
         OrderedMap {
             entries: Vec::new(),
             indices: Vec::new(),
+            tags: Vec::new(),
             live: 0,
             dead: 0,
             generation: 0,
+            seq_base: 0,
+            next_seq: 0,
+            seqs: Vec::new(),
+            hint: Cell::new((u64::MAX, 0)),
         }
     }
 }
@@ -215,13 +244,17 @@ impl<K, V> OrderedMap<K, V> {
         let mask = self.indices.len() - 1;
         let mut slot = (hash as usize) & mask;
         let mut perturb = hash;
+        let tag = tag_of(hash);
         loop {
-            let ix = self.indices[slot];
-            if ix == EMPTY {
+            let t = self.tags[slot];
+            if t == TAG_EMPTY {
                 return;
             }
-            if ix != DUMMY && visit(ix as usize, &self.entries[ix as usize]) {
-                return;
+            if t == tag {
+                let ix = self.indices[slot] as usize;
+                if visit(ix, &self.entries[ix]) {
+                    return;
+                }
             }
             slot = probe_next(slot, &mut perturb, mask);
         }
@@ -256,16 +289,33 @@ impl<K, V> OrderedMap<K, V> {
     }
 
     /// The live entry whose key `matches` (no slow path: for keys compared natively).
+    #[inline]
     pub fn find(&self, hash: u64, mut matches: impl FnMut(&K) -> bool) -> Option<usize> {
-        let mut found = None;
-        self.probe(hash, |i, s| match s {
-            Slot::Live(e) if e.hash == hash && matches(&e.key) => {
-                found = Some(i);
-                true
+        if self.indices.is_empty() {
+            return self.entries.iter().position(|s| match s {
+                Slot::Live(e) => e.hash == hash && matches(&e.key),
+                _ => false,
+            });
+        }
+        let mask = self.indices.len() - 1;
+        let mut slot = (hash as usize) & mask;
+        let mut perturb = hash;
+        let tag = tag_of(hash);
+        loop {
+            let t = self.tags[slot];
+            if t == TAG_EMPTY {
+                return None;
             }
-            _ => false,
-        });
-        found
+            if t == tag {
+                let ix = self.indices[slot] as usize;
+                if let Slot::Live(e) = &self.entries[ix] {
+                    if e.hash == hash && matches(&e.key) {
+                        return Some(ix);
+                    }
+                }
+            }
+            slot = probe_next(slot, &mut perturb, mask);
+        }
     }
 
     /// The position after which `next(t, key)` resumes: the live or dead
@@ -292,34 +342,59 @@ impl<K, V> OrderedMap<K, V> {
         found.map(|i| self.next_live(i + 1)).ok_or(())
     }
 
-    fn place(indices: &mut [u32], hash: u64, idx: u32) {
+    fn place(indices: &mut [u32], tags: &mut [u8], hash: u64, idx: u32) {
         let mask = indices.len() - 1;
         let mut slot = (hash as usize) & mask;
         let mut perturb = hash;
-        while indices[slot] != EMPTY && indices[slot] != DUMMY {
+        while tags[slot] > TAG_DUMMY {
             slot = probe_next(slot, &mut perturb, mask);
         }
         indices[slot] = idx;
+        tags[slot] = tag_of(hash);
     }
 
     /// Drop tombstones and rebuild the index for the live entries plus `extra` more.
     fn rebuild(&mut self, extra: usize) {
         if self.live != self.entries.len() {
+            let mut kept = Vec::with_capacity(self.live);
+            for (pos, e) in self.entries.iter().enumerate() {
+                if matches!(e, Slot::Live(_)) {
+                    kept.push(self.seq_offset(pos));
+                }
+            }
             self.entries.retain(|e| matches!(e, Slot::Live(_)));
             self.dead = 0;
             self.generation = self.generation.wrapping_add(1);
+            self.seqs = Vec::new();
+            match (kept.first(), kept.last()) {
+                (Some(&first), Some(&last)) => {
+                    self.seq_base += first as u64;
+                    let consecutive = (last - first) as usize == kept.len() - 1
+                        && self.seq_base + kept.len() as u64 == self.next_seq;
+                    if !consecutive {
+                        kept.iter_mut().for_each(|seq| *seq -= first);
+                        self.seqs = kept;
+                    }
+                }
+                _ => self.seq_base = self.next_seq,
+            }
+            self.hint.set((u64::MAX, 0));
         }
         let n = self.entries.len() + extra;
         if n > LINEAR_MAX {
-            let mut indices = vec![EMPTY; index_cap(n)];
+            let cap = index_cap(n);
+            let mut indices = vec![EMPTY; cap];
+            let mut tags = vec![TAG_EMPTY; cap];
             for (i, e) in self.entries.iter().enumerate() {
                 if let Slot::Live(e) = e {
-                    Self::place(&mut indices, e.hash, i as u32);
+                    Self::place(&mut indices, &mut tags, e.hash, i as u32);
                 }
             }
             self.indices = indices;
+            self.tags = tags;
         } else {
             self.indices = Vec::new();
+            self.tags = Vec::new();
         }
     }
 
@@ -334,11 +409,20 @@ impl<K, V> OrderedMap<K, V> {
         if n > LINEAR_MAX && (self.indices.is_empty() || n * 3 > self.indices.len() * 2) {
             self.rebuild(1);
         }
+        if !self.seqs.is_empty() {
+            if self.next_seq - self.seq_base > u32::MAX as u64 {
+                self.rebase();
+            }
+            if !self.seqs.is_empty() {
+                self.seqs.push((self.next_seq - self.seq_base) as u32);
+            }
+        }
+        self.next_seq += 1;
         let idx = self.entries.len();
         assert!(idx < DUMMY as usize, "ordered map exceeds u32 positions");
         self.entries.push(Slot::Live(Entry { hash, key, val }));
         if !self.indices.is_empty() {
-            Self::place(&mut self.indices, hash, idx as u32);
+            Self::place(&mut self.indices, &mut self.tags, hash, idx as u32);
         }
         self.live += 1;
         idx
@@ -352,12 +436,13 @@ impl<K, V> OrderedMap<K, V> {
         let mask = self.indices.len() - 1;
         let mut slot = (hash as usize) & mask;
         let mut perturb = hash;
+        let tag = tag_of(hash);
         loop {
-            if self.indices[slot] == pos as u32 {
-                self.indices[slot] = DUMMY;
+            if self.tags[slot] == tag && self.indices[slot] == pos as u32 {
+                self.tags[slot] = TAG_DUMMY;
                 return;
             }
-            if self.indices[slot] == EMPTY {
+            if self.tags[slot] == TAG_EMPTY {
                 return;
             }
             slot = probe_next(slot, &mut perturb, mask);
@@ -388,7 +473,9 @@ impl<K, V> OrderedMap<K, V> {
         if self.live == 0 && self.dead == 0 {
             self.entries.clear();
             self.indices.clear();
+            self.tags.clear();
             self.generation = self.generation.wrapping_add(1);
+            self.reset_seqs();
         }
         Some(e)
     }
@@ -413,19 +500,117 @@ impl<K, V> OrderedMap<K, V> {
         Some(e.val)
     }
 
+    #[inline]
+    fn seq_offset(&self, pos: usize) -> u32 {
+        if self.seqs.is_empty() {
+            pos as u32
+        } else {
+            self.seqs[pos]
+        }
+    }
+
+    fn reset_seqs(&mut self) {
+        self.seq_base = self.next_seq;
+        self.seqs = Vec::new();
+        self.hint.set((u64::MAX, 0));
+    }
+
+    /// Keep sequence offsets within `u32`. Compaction moves `seq_base` up to the oldest entry.
+    #[cold]
+    fn rebase(&mut self) {
+        self.rebuild(1);
+        if !self.seqs.is_empty() && self.next_seq - self.seq_base > u32::MAX as u64 {
+            // An entry outlived 2^32 later insertions. Renumber densely: a cursor parked inside
+            // the map may then revisit or skip entries, but nothing else changes.
+            self.seq_base = self.next_seq - self.entries.len() as u64;
+            self.seqs = Vec::new();
+            self.hint.set((u64::MAX, 0));
+        }
+    }
+
+    /// The first position whose entry was inserted at or after sequence number `cursor`.
+    #[inline]
+    fn position_of_cursor(&self, cursor: u64) -> usize {
+        let len = self.entries.len();
+        if cursor <= self.seq_base {
+            return 0;
+        }
+        let target = cursor - self.seq_base;
+        if self.seqs.is_empty() {
+            return target.min(len as u64) as usize;
+        }
+        let (hint, pos) = self.hint.get();
+        if hint == cursor {
+            return pos;
+        }
+        // Offsets rise by at least one per position, so the answer is at most `target`.
+        let end = target.min(len as u64) as usize;
+        self.seqs[..end].partition_point(|&seq| (seq as u64) < target)
+    }
+
+    /// Logical iteration that survives every mutation, including compaction and
+    /// [`OrderedMap::clear`]: a cursor is a count of insertions (an iteration starts at 0).
+    /// Returns the next live entry at or after `cursor` with its position and advances the
+    /// cursor past it; at the end it moves the cursor past every insertion so far, so entries
+    /// added later are still visited by a cursor that was parked there.
+    #[inline]
+    pub fn next_from_cursor(&self, cursor: &mut u64) -> Option<(usize, &Entry<K, V>)> {
+        let start = self.position_of_cursor(*cursor);
+        let mut pos = start;
+        let entry = loop {
+            match self.entries.get(pos) {
+                Some(Slot::Live(e)) => break e,
+                Some(_) => pos += 1,
+                None => {
+                    *cursor = (*cursor).max(self.next_seq);
+                    return None;
+                }
+            }
+        };
+        *cursor = if self.seqs.is_empty() {
+            self.seq_base + pos as u64 + 1
+        } else {
+            let next = self.seq_base + self.seqs[pos] as u64 + 1;
+            self.hint.set((next, pos + 1));
+            next
+        };
+        Some((pos, entry))
+    }
+
+    /// Compact (moving positions, see [`OrderedMap::generation`]) and shrink the storage once
+    /// removals have left it mostly empty. Cheap to call after every removal.
+    #[inline]
+    pub fn shrink_if_sparse(&mut self) {
+        if self.indices.len() > 16 && self.live * 12 < self.indices.len() {
+            self.shrink();
+        }
+    }
+
+    #[cold]
+    fn shrink(&mut self) {
+        self.rebuild(0);
+        self.entries.shrink_to(self.live.max(LINEAR_MAX) * 2);
+        self.seqs.shrink_to_fit();
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
         self.indices.clear();
+        self.tags.clear();
         self.live = 0;
         self.dead = 0;
         self.generation = self.generation.wrapping_add(1);
+        self.reset_seqs();
     }
 
     /// Empty the map and return its former contents (so they can be released later).
     pub fn take_all(&mut self) -> Self {
         let generation = self.generation.wrapping_add(1);
+        let next_seq = self.next_seq;
         let old = std::mem::take(self);
         self.generation = generation;
+        self.seq_base = next_seq;
+        self.next_seq = next_seq;
         old
     }
 }
@@ -609,7 +794,10 @@ mod tests {
     fn slow_candidates_come_back_in_probe_order() {
         let mut m = OrderedMap::new();
         for i in 0..12 {
-            let key = K { v: i, slow: i % 4 == 1 };
+            let key = K {
+                v: i,
+                slow: i % 4 == 1,
+            };
             m.insert_new(5, key, i);
         }
         match m.lookup(5, eq(&k(9))) {
@@ -676,5 +864,96 @@ mod tests {
             expect.push(i);
         }
         assert_eq!(seen, expect);
+    }
+
+    fn drain(m: &OrderedMap<K, i64>, cursor: &mut u64) -> Vec<i64> {
+        std::iter::from_fn(|| m.next_from_cursor(cursor).map(|(_, e)| e.val)).collect()
+    }
+
+    #[test]
+    fn cursors_survive_compaction_and_sequence_rebase() {
+        let mut m = OrderedMap::new();
+        for n in 0..64 {
+            insert(&mut m, n as u64, n);
+        }
+        let mut cursor = 0;
+        for _ in 0..10 {
+            m.next_from_cursor(&mut cursor);
+        }
+        for n in 0..60 {
+            if n != 10 && n != 40 {
+                let pos = find(&m, n as u64, n).unwrap();
+                m.remove(pos);
+            }
+        }
+        m.compact();
+        assert!(m.slots() < 64);
+        assert!(!m.seqs.is_empty());
+        assert_eq!(drain(&m, &mut cursor), [10, 40, 60, 61, 62, 63]);
+
+        let mut cursor = 0;
+        m.next_from_cursor(&mut cursor);
+        m.next_seq = m.seq_base + u32::MAX as u64 + 1;
+        let pos = find(&m, 10, 10).unwrap();
+        m.remove(pos);
+        insert(&mut m, 99, 99);
+        assert_eq!(m.seq_base, 40);
+        assert_eq!(drain(&m, &mut cursor), [40, 60, 61, 62, 63, 99]);
+    }
+
+    #[test]
+    fn cursors_survive_clear_and_see_later_entries() {
+        let mut m = OrderedMap::new();
+        insert(&mut m, 1, 1);
+        let mut cursor = 0;
+        assert!(m.next_from_cursor(&mut cursor).is_some());
+        m.clear();
+        insert(&mut m, 2, 2);
+        assert_eq!(drain(&m, &mut cursor), [2]);
+        assert_eq!(drain(&m, &mut 0), [2]);
+        let mut parked = 0;
+        assert_eq!(drain(&m, &mut parked), [2]);
+        drop(m.take_all());
+        insert(&mut m, 3, 3);
+        assert_eq!(drain(&m, &mut parked), [3]);
+    }
+
+    #[test]
+    fn deleting_the_oldest_entries_keeps_sequence_numbers_implicit() {
+        let mut m = OrderedMap::new();
+        let mut cursor = 0;
+        for n in 0..10_000 {
+            insert(&mut m, n as u64, n);
+            if n >= 100 {
+                let pos = find(&m, (n - 100) as u64, n - 100).unwrap();
+                m.remove(pos);
+            }
+            if n == 5_000 {
+                assert_eq!(drain(&m, &mut cursor).len(), 100);
+            }
+        }
+        assert!(m.seqs.is_empty());
+        assert!(m.slots() <= 400);
+        assert_eq!(drain(&m, &mut cursor), (9_900..10_000).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn shrink_if_sparse_releases_the_index_and_keeps_cursors() {
+        let mut m = OrderedMap::new();
+        for n in 0..1000 {
+            insert(&mut m, n as u64, n);
+        }
+        let mut cursor = 0;
+        m.next_from_cursor(&mut cursor);
+        for n in 0..990 {
+            let pos = find(&m, n as u64, n).unwrap();
+            m.remove(pos);
+            m.shrink_if_sparse();
+        }
+        assert_eq!(m.len(), 10);
+        assert!(m.indices.len() <= 64);
+        assert!(find(&m, 995, 995).is_some());
+        assert!(find(&m, 5, 5).is_none());
+        assert_eq!(drain(&m, &mut cursor), (990..1000).collect::<Vec<_>>());
     }
 }

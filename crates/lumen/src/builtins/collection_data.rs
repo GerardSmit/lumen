@@ -1,14 +1,13 @@
-//! Insertion-ordered collection storage for Map, Set, WeakMap and WeakSet (see `table`).
+//! Insertion-ordered collection storage for Map, Set, WeakMap and WeakSet: the language-neutral
+//! `lumen_vm::table::OrderedMap` keyed by packed values, with JS's SameValueZero keys and
+//! cursors that survive every mutation.
 
-mod dense;
-mod index;
-mod table;
-
+use crate::builtins::same_value_zero;
 use crate::fasthash::FxHasher;
 use crate::value::{Gc, PackedValue, Value};
+use lumen_vm::table::OrderedMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
-use table::{KeyEntry, PairEntry, Table};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum CollectionKind {
@@ -30,10 +29,109 @@ impl CollectionKind {
     }
 }
 
-// A Set entry's key doubles as its value, so Sets store keys only.
+/// What an entry holds next to its key. A Set entry's key doubles as its value, so Sets store
+/// nothing else.
+trait Payload: Sized {
+    fn new(value: Value) -> Self;
+    fn set(&mut self, value: Value);
+    fn value<'a>(key: &'a PackedValue, payload: &'a Self) -> &'a PackedValue;
+}
+
+impl Payload for PackedValue {
+    fn new(value: Value) -> Self {
+        PackedValue::pack(value)
+    }
+    fn set(&mut self, value: Value) {
+        *self = PackedValue::pack(value);
+    }
+    fn value<'a>(_: &'a PackedValue, payload: &'a Self) -> &'a PackedValue {
+        payload
+    }
+}
+
+impl Payload for () {
+    fn new(_: Value) -> Self {}
+    fn set(&mut self, _: Value) {}
+    fn value<'a>(key: &'a PackedValue, _: &'a Self) -> &'a PackedValue {
+        key
+    }
+}
+
+fn canonical_bits(key: &Value) -> u64 {
+    match key {
+        Value::Num(n) if *n == 0.0 => 0,
+        _ => PackedValue::bits_of(key),
+    }
+}
+
+fn same_key(stored: &PackedValue, bits: u64, key: &Value) -> bool {
+    stored.bits() == bits
+        || matches!(key, Value::Str(_) | Value::BigInt(_)) && same_value_zero(&stored.get(), key)
+}
+
+struct Table<P>(OrderedMap<PackedValue, P>);
+
+impl<P> Default for Table<P> {
+    fn default() -> Self {
+        Self(OrderedMap::new())
+    }
+}
+
+impl<P: Payload> Table<P> {
+    fn find(&self, key: &Value) -> Option<usize> {
+        let bits = canonical_bits(key);
+        self.0
+            .find(key_hash(key), |stored| same_key(stored, bits, key))
+    }
+
+    fn lookup(&self, key: &Value) -> Option<&PackedValue> {
+        let entry = self.0.get(self.find(key)?)?;
+        Some(P::value(&entry.key, &entry.val))
+    }
+
+    fn insert(&mut self, key: Value, value: Value) {
+        let hash = key_hash(&key);
+        let bits = canonical_bits(&key);
+        match self.0.find(hash, |stored| same_key(stored, bits, &key)) {
+            Some(pos) => {
+                if let Some(payload) = self.0.val_mut(pos) {
+                    payload.set(value);
+                }
+            }
+            None => {
+                self.0
+                    .insert_new(hash, PackedValue::pack(key), P::new(value));
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &Value) -> bool {
+        let Some(pos) = self.find(key) else {
+            return false;
+        };
+        drop(self.0.remove(pos));
+        self.0.shrink_if_sparse();
+        true
+    }
+
+    #[inline]
+    fn next(&self, cursor: &mut u64) -> Option<(&PackedValue, &PackedValue)> {
+        let (_, entry) = self.0.next_from_cursor(cursor)?;
+        Some((&entry.key, P::value(&entry.key, &entry.val)))
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&PackedValue, &PackedValue)> {
+        self.0.iter().map(|e| (&e.key, P::value(&e.key, &e.val)))
+    }
+
+    fn clear(&mut self) {
+        drop(self.0.take_all());
+    }
+}
+
 enum Store {
-    Pairs(Table<PairEntry>),
-    Keys(Table<KeyEntry>),
+    Pairs(Table<PackedValue>),
+    Keys(Table<()>),
 }
 
 macro_rules! table {
@@ -56,14 +154,14 @@ impl Default for CollectionData {
     }
 }
 
-enum Iter<'a> {
-    Pairs(table::Iter<'a, PairEntry>),
-    Keys(table::Iter<'a, KeyEntry>),
+enum Iter<A, B> {
+    Pairs(A),
+    Keys(B),
 }
 
-impl<'a> Iterator for Iter<'a> {
-    type Item = (&'a PackedValue, &'a PackedValue);
-    fn next(&mut self) -> Option<Self::Item> {
+impl<T, A: Iterator<Item = T>, B: Iterator<Item = T>> Iterator for Iter<A, B> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
         match self {
             Self::Pairs(it) => it.next(),
             Self::Keys(it) => it.next(),
@@ -90,7 +188,7 @@ impl CollectionData {
     }
 
     pub(crate) fn len(&self) -> usize {
-        table!(&self.store, t => t.len())
+        table!(&self.store, t => t.0.len())
     }
 
     /// The next live entry at or after `cursor`, advancing it. Cursors are opaque positions
@@ -112,14 +210,17 @@ impl CollectionData {
     }
 
     pub(crate) fn contains(&self, key: &Value) -> bool {
-        table!(&self.store, t => t.contains(key))
+        table!(&self.store, t => t.find(key).is_some())
     }
 
-    /// A native DOMString-set lookup using the same seeded hash/index as JS Set.
+    /// A native DOMString-set lookup using the same seeded hash as JS Set.
     #[cfg(feature = "embed")]
-    pub(crate) fn contains_string(&self,key:&str)->bool {
-        let mut hash=FxHasher::default();hash.write(key.as_bytes());
-        table!(&self.store,t=>t.contains_string(key,hash.finish() as u32))
+    pub(crate) fn contains_string(&self, key: &str) -> bool {
+        let mut hash = FxHasher::default();
+        hash.write(key.as_bytes());
+        table!(&self.store, t => t.0.find(hash.finish(), |stored| {
+            matches!(&*stored.get(), Value::Str(value) if value.as_str() == key)
+        }).is_some())
     }
 
     pub(crate) fn insert(&mut self, key: Value, value: Value) {
@@ -144,7 +245,7 @@ impl CollectionData {
 
     #[cfg(test)]
     fn slots(&self) -> usize {
-        table!(&self.store, t => t.slots())
+        table!(&self.store, t => t.0.slots())
     }
 
     #[cfg(test)]
@@ -183,6 +284,12 @@ fn key_hash(key: &Value) -> u64 {
                 n.to_bits()
             };
             hash.write_u64(bits);
+            let index = *n as u32;
+            if *n >= 0.0 && f64::from(index) == *n {
+                // Nearby integers land in nearby index slots (cache locality for ids and
+                // counters); the seeded upper half still diverges every longer probe sequence.
+                return hash.finish() & !0xFFFF_FFFF | u64::from(index);
+            }
         }
         Value::Obj(v) => hash.write_usize(Gc::as_ptr(v) as usize),
         Value::Sym(v) => hash.write_usize(Rc::as_ptr(v) as usize),
