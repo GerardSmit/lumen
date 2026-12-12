@@ -1,9 +1,9 @@
 //! Containers every language's objects are built from:
 //!
-//! - [`OrderedMap`]: insertion-ordered compact hash map (entries + index array, tombstones,
-//!   linear scan for small maps, CPython's perturb probing), with the hash supplied by the caller
-//!   and key equality answered by a caller callback that may ask for a slow comparison (Python's
-//!   `__eq__`). Python's dict and Luau's table hash part.
+//! - [`OrderedMap`]: insertion-ordered compact hash map (entries + SwissTable-style index,
+//!   tombstones, linear scan for small maps), with the hash supplied by the caller and key equality
+//!   answered by a caller callback that may ask for a slow comparison (Python's `__eq__`).
+//!   Python's dict and Luau's table hash part.
 //! - [`Shapes`](shapes::ShapeTable) / [`Shape`]: hidden-class transition tree, generic over the
 //!   key type through [`ShapeKeys`]. JS property maps.
 //! - [`EntryVec`]: a 16-byte thin vector with inline / shared / owned storage modes.
@@ -24,6 +24,6 @@ pub use dense::{
     MIRROR_HOLE, MIRROR_NO_HOLES, MIRROR_OK, NO_SLOT, f64_exact_i32,
 };
 pub use entry_vec::EntryVec;
-pub use ordered_map::{Entry, KeyEq, Lookup, OrderedMap};
+pub use ordered_map::{Entry, KeyEq, Lookup, OrderedMap, Vacant};
 pub use packed_vec::{DenseSlot, PackedVec};
 pub use shapes::{Shape, ShapeKeys, ShapeTable, ShapeTableCensus};
