@@ -111,15 +111,21 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
 - Small thin vectors (`EntryVec`, inline / shared / owned modes) if a second user needs them.
 
 ### `exec`
-- `FramePool` (pooled slot and stack buffers), `HandlerStack` (`catch_pc`, `stack_depth`) and an
-  unwind helper.
-- `Coroutine<F>` state machine (`Created` / `Suspended(F)` / `Running` / `Done`), `Resume<V>` /
-  `Suspend<V>`, pending throw.
-- Tier state machine (call / backedge counters, thresholds, `FS_*` states, background compile
-  pending, eviction), exit-word codec (`(pc << 8) | kind`), `STATUS_*`, a `repr(C)` `JitFrame`
-  header with a per-language tail, safepoint budget.
-- `IcPages<S>`: lazily allocated per-site cache pages with way probing, generic over the state.
-- Call-depth / stack guard glue over `lumen_common::stack` and `lumen_common::limits`.
+- `Pool<T, CAP>` / `FramePool<V>` (pooled slot and stack buffers), `Handler` (`catch_pc`,
+  `stack_depth`; for a register VM the register / call-info level of a protected call),
+  `HandlerStack`, and `unwind(frames, exc) -> Result<catch_pc, exc>` over the language's
+  `FrameOps` view of its frame stack (`SingleFrame` for one stack-VM frame).
+- `Coroutine<F>` state machine (`Created` / `Suspended` / `Running` / `Done`, frame kept in place
+  while it runs), `Resume<V>` / `Suspend<V>`, `Body` (deliver a signal → run with a pending
+  throw, or finish unrun; release), `begin` / `park` / `finish` for drivers that move the frame
+  out, and `Resumable`, the driver contract every coroutine kind implements.
+- `tier`: `TierCounters` (call / backedge counters, `FS_*` states, generation), thresholds and
+  `MAX_COMPILES`, `note_deopt`, `Starvation` backoff, `CompileSlot` (background compile result),
+  `Eviction` epochs and pins; exit-word codec (`exit`, `exit_kind`, `exit_pc`), `STATUS_*`,
+  `SAFEPOINT_BUDGET`, and the `repr(C)` `JitFrame<V, H, C, T>` header with the language's tail `T`.
+- `IcPages<S, WAYS>`: lazily allocated per-site cache pages, way stepping and LRU insert, generic
+  over an `IcSlot` state.
+- `depth_ceiling` / `over_depth`: the call-depth guard over `lumen_common::stack`.
 
 ### `bytecode`
 - Register instruction encoding (32-bit words, wide forms), core op set, extension op range,

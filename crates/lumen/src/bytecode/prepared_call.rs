@@ -124,8 +124,8 @@ impl PreparedCall {
     pub(crate) fn finish(self, i: &mut Interp) {
         if let Kind::Compiled(c) = self.kind {
             let Compiled { slots, stack, .. } = *c;
-            if slots.capacity() != 0 && i.vm_pool.len() < 64 {
-                i.vm_pool.push((slots, stack));
+            if slots.capacity() != 0 {
+                i.vm_pool.give(slots, stack);
             }
         }
     }
@@ -237,7 +237,7 @@ fn resolve(i: &mut Interp, callee: &Value) -> Kind {
             {
                 return Kind::Generic;
             }
-            let (slots, stack) = i.vm_pool.pop().unwrap_or_default();
+            let (slots, stack) = i.vm_pool.take();
             Kind::Compiled(Box::new(Compiled {
                 chunk: chunk.clone(),
                 env: u.env.clone(),

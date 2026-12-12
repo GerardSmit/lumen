@@ -141,7 +141,7 @@ fn run_class_body(
     derived: bool,
 ) -> Result<Value, Abrupt> {
     let saved_super = std::mem::replace(&mut i.super_call_ok, derived);
-    let mut rec = i.vm_frame_one.pop().unwrap_or_default();
+    let mut rec = i.vm_frame_one.take().unwrap_or_default();
     // SAFETY: `args` is only read (not moved from) with `move_args == false`.
     unsafe {
         super::enter_frame(
@@ -181,9 +181,7 @@ fn run_class_body(
         super::drive_vm(i, chunk, env, slots, stack, pc, this_val, handlers, None)
     };
     super::leave_frame(i, &mut rec);
-    if i.vm_frame_one.len() < 64 {
-        i.vm_frame_one.push(rec);
-    }
+    i.vm_frame_one.put(rec);
     i.super_call_ok = saved_super;
     match r? {
         super::VmStep::Done(v) => Ok(v),

@@ -382,7 +382,7 @@ impl<'a> Tr<'a, '_> {
         }
         // What never changes for this callee at this site is remembered (keyed by the callee's
         // chunk, so a site that comes to call another function is planned afresh).
-        if n == 0 || n > max_ops() || cc.jit.fstate.get() == FS_DEAD || !body_ok(&cc) {
+        if n == 0 || n > max_ops() || cc.jit.tier.fstate.get() == FS_DEAD || !body_ok(&cc) {
             self.chunk.jit.set_no_inline_for(pc, cp);
             return None;
         }

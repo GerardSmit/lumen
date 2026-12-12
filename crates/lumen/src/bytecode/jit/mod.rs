@@ -66,43 +66,19 @@ use super::Chunk;
 use crate::interpreter::{Env, Interp};
 use crate::value::Value;
 
-/// The frame native region code runs against. Offsets are part of the contract (`FRAME_*`).
+/// The frame native region code runs against: the shared header (exception, budget, slots,
+/// exit depth, constants, handler set, operand-stack area, call flags, interpreter, resume
+/// point, chunk) followed by JS's [`FrameTail`]. Offsets are part of the contract (`FRAME_*`).
 ///
 /// On 64-bit hosts every 16-byte-aligned field holds a value whose first byte stays at most 4
 /// on the returning path of a direct call (a tag of a taken exception, a budget of `1 << 12`,
 /// an exit depth of 0 or 1, a handler-set index of 0, never-written padding), so a directly
 /// called frame's header keeps the shadow stack's invariant (see [`Shadow`]) without clearing.
+pub(crate) type JitFrame = lumen_vm::exec::JitFrame<Value, Interp, Chunk, FrameTail>;
+
+/// JS's part of a [`JitFrame`], after the shared header.
 #[repr(C)]
-pub(crate) struct JitFrame {
-    /// The pending exception after a helper returned `STATUS_THROW`.
-    pub exception: Value,
-    /// Loop turns left before the next safepoint: native code decrements it at every backedge
-    /// and calls `Helper::Safepoint` when it drops to zero or below (GC and interrupts, like the
-    /// interpreter's amortized check at backward jumps). The helper resets it. (Read once at
-    /// entry: native code counts in a variable.)
-    pub budget: i64,
-    /// The chunk's frame slots (`&mut [Value]`, `chunk.n_slots` long).
-    pub slots: *mut Value,
-    /// Live entries of `stack` at exit (written by native code).
-    pub exit_depth: u64,
-    /// `chunk.consts`.
-    pub consts: *const Value,
-    /// At a resume exit inside a `try` region the loop itself pushed: 1 + the index of the
-    /// region's handler set in [`Native::hsets`] (0 = none). See `enter`.
-    pub exit_hset: u64,
-    /// The region's operand-stack area, `max_stack` Values, all `Undefined` on entry.
-    pub stack: *mut Value,
-    /// The running activation's engine call flags as a direct call site needs them (see
-    /// `build::call`'s `entry_flags`): 1 + `Interp::strict` when they are canonical, else 0.
-    /// Written by [`enter`] and by every direct call.
-    pub canon: u64,
-    pub interp: *mut Interp,
-    /// Which entry of function code to take: 0 = pc 0, `k` = the `k`-th resume point after an
-    /// `await` ([`Native::resumes`]). Written by [`enter`]; read only by code with resume
-    /// points (async functions, which are never called directly).
-    pub resume: u64,
-    pub chunk: *const Chunk,
-    pub pad2: u64,
+pub(crate) struct FrameTail {
     pub env: *const Env,
     pub pad3: u64,
     pub this_val: *const Value,
@@ -117,17 +93,41 @@ pub(crate) struct JitFrame {
     pub shadow: *mut Shadow,
 }
 
+impl FrameTail {
+    fn new(shadow: *mut Shadow, env: *const Env, this_val: *const Value) -> FrameTail {
+        FrameTail {
+            env,
+            pad3: 0,
+            this_val,
+            pad4: 0,
+            ta_data: std::ptr::null_mut(),
+            pad5: 0,
+            ta_len: 0,
+            pad6: 0,
+            shadow,
+        }
+    }
+}
+
+const fn tail_offset(field: usize) -> i32 {
+    (std::mem::offset_of!(JitFrame, tail) + field) as i32
+}
+
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     use std::mem::offset_of as o;
-    assert!(o!(JitFrame, exception) % 16 == 0);
+    assert!(o!(JitFrame, exception) == 0 && o!(JitFrame, budget) == 16);
     assert!(o!(JitFrame, budget) % 16 == 0 && SAFEPOINT_BUDGET & 0xff == 0);
-    assert!(o!(JitFrame, exit_depth) % 16 == 0);
-    assert!(o!(JitFrame, exit_hset) % 16 == 0);
-    assert!(o!(JitFrame, canon) % 16 == 0 && o!(JitFrame, resume) % 16 == 0);
-    assert!(o!(JitFrame, pad2) % 16 == 0 && o!(JitFrame, pad3) % 16 == 0);
-    assert!(o!(JitFrame, pad4) % 16 == 0 && o!(JitFrame, pad5) % 16 == 0);
-    assert!(o!(JitFrame, pad6) % 16 == 0 && o!(JitFrame, shadow) % 16 == 8);
+    assert!(o!(JitFrame, slots) == 24 && o!(JitFrame, exit_depth) == 32);
+    assert!(o!(JitFrame, consts) == 40 && o!(JitFrame, exit_hset) == 48);
+    assert!(o!(JitFrame, stack) == 56 && o!(JitFrame, canon) == 64);
+    assert!(o!(JitFrame, interp) == 72 && o!(JitFrame, resume) == 80);
+    assert!(o!(JitFrame, chunk) == 88 && o!(JitFrame, pad2) == 96);
+    assert!(FRAME_ENV == 104 && tail_offset(o!(FrameTail, pad3)) == 112);
+    assert!(FRAME_THIS == 120 && tail_offset(o!(FrameTail, pad4)) == 128);
+    assert!(FRAME_TA_DATA == 136 && tail_offset(o!(FrameTail, pad5)) == 144);
+    assert!(FRAME_TA_LEN == 152 && tail_offset(o!(FrameTail, pad6)) == 160);
+    assert!(FRAME_SHADOW == 168 && FRAME_SHADOW % 16 == 8);
     assert!(std::mem::size_of::<JitFrame>() == 176);
 };
 
@@ -187,18 +187,18 @@ pub(crate) const FRAME_SLOTS: i32 = std::mem::offset_of!(JitFrame, slots) as i32
 pub(crate) const FRAME_CONSTS: i32 = std::mem::offset_of!(JitFrame, consts) as i32;
 pub(crate) const FRAME_STACK: i32 = std::mem::offset_of!(JitFrame, stack) as i32;
 pub(crate) const FRAME_INTERP: i32 = std::mem::offset_of!(JitFrame, interp) as i32;
-pub(crate) const FRAME_SHADOW: i32 = std::mem::offset_of!(JitFrame, shadow) as i32;
+pub(crate) const FRAME_SHADOW: i32 = tail_offset(std::mem::offset_of!(FrameTail, shadow));
 pub(crate) const FRAME_CHUNK: i32 = std::mem::offset_of!(JitFrame, chunk) as i32;
-pub(crate) const FRAME_ENV: i32 = std::mem::offset_of!(JitFrame, env) as i32;
-pub(crate) const FRAME_THIS: i32 = std::mem::offset_of!(JitFrame, this_val) as i32;
+pub(crate) const FRAME_ENV: i32 = tail_offset(std::mem::offset_of!(FrameTail, env));
+pub(crate) const FRAME_THIS: i32 = tail_offset(std::mem::offset_of!(FrameTail, this_val));
 pub(crate) const FRAME_EXIT_DEPTH: i32 = std::mem::offset_of!(JitFrame, exit_depth) as i32;
 pub(crate) const FRAME_EXCEPTION: i32 = std::mem::offset_of!(JitFrame, exception) as i32;
 pub(crate) const FRAME_BUDGET: i32 = std::mem::offset_of!(JitFrame, budget) as i32;
 pub(crate) const FRAME_EXIT_HSET: i32 = std::mem::offset_of!(JitFrame, exit_hset) as i32;
-pub(crate) const FRAME_TA_DATA: i32 = std::mem::offset_of!(JitFrame, ta_data) as i32;
+pub(crate) const FRAME_TA_DATA: i32 = tail_offset(std::mem::offset_of!(FrameTail, ta_data));
 pub(crate) const FRAME_CANON: i32 = std::mem::offset_of!(JitFrame, canon) as i32;
 pub(crate) const FRAME_RESUME: i32 = std::mem::offset_of!(JitFrame, resume) as i32;
-pub(crate) const FRAME_TA_LEN: i32 = std::mem::offset_of!(JitFrame, ta_len) as i32;
+pub(crate) const FRAME_TA_LEN: i32 = tail_offset(std::mem::offset_of!(FrameTail, ta_len));
 
 /// The IR type of a pointer on this target: I64 on 64-bit hosts, I32 on wasm32. Every address
 /// (the frame parameter, loaded pointers, helper pointer arguments) uses it.
@@ -218,7 +218,7 @@ pub(crate) const PTR_MEM: lumen_codegen::MemKind = lumen_codegen::MemKind::I64;
 #[cfg(target_pointer_width = "32")]
 pub(crate) const PTR_MEM: lumen_codegen::MemKind = lumen_codegen::MemKind::I32;
 /// The budget [`JitFrame::budget`] is (re)set to.
-pub(crate) const SAFEPOINT_BUDGET: i64 = 1 << 12;
+pub(crate) use lumen_vm::exec::SAFEPOINT_BUDGET;
 
 /// The budget to start a frame with and to reset it to: shorter while the CPU profiler runs, so
 /// its samples are polled at loop turns often enough.
@@ -257,21 +257,10 @@ pub(crate) const TAG_STR: u8 = 6;
 pub(crate) const TAG_SYM: u8 = 7;
 pub(crate) const TAG_OBJ: u8 = 8;
 
-/// Resume the interpreter at the exit pc with the materialized stack.
-pub(crate) const EXIT_RESUME: u64 = 0;
-/// Throw `frame.exception` at the exit pc (after pushing the materialized stack).
-pub(crate) const EXIT_THROW: u64 = 1;
-/// Return `frame.stack[0]` from the function (`exit_depth == 1`).
-pub(crate) const EXIT_RETURN: u64 = 2;
-/// An entry guard failed; nothing ran. The interpreter continues at the header.
-pub(crate) const EXIT_ENTRY_FAIL: u64 = 3;
-
-pub(crate) const fn exit(pc: usize, kind: u64) -> u64 {
-    ((pc as u64) << 8) | kind
-}
-
-pub(crate) const STATUS_OK: u32 = 0;
-pub(crate) const STATUS_THROW: u32 = 1;
+pub(crate) use lumen_vm::exec::{
+    exit, exit_kind, exit_pc, EXIT_ENTRY_FAIL, EXIT_RESUME, EXIT_RETURN, EXIT_THROW, STATUS_OK,
+    STATUS_THROW,
+};
 
 /// How a local (or an operand-stack entry) is represented in native code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -342,77 +331,24 @@ use super::VmStep;
 use crate::interpreter::Abrupt;
 use std::cell::{Cell, RefCell};
 
-/// Backward jumps a chunk takes between looks at its loops (a power of two).
-const TICK_MASK: u32 = (1 << 10) - 1;
-/// Entry-guard failures (a local changed kind) before a loop is recompiled for the new kinds.
-const MAX_ENTRY_FAILS: u32 = 16;
-/// Compilations a loop gets before it stays interpreted.
-const MAX_COMPILES: u32 = 3;
-/// Backedges per call below which a hot loop leaves its function to the whole-function tier.
-const FEW_TRIPS: u32 = 8;
-/// Calls between looks at compiling a whole function (a power of two).
-const CALL_MASK: u32 = (1 << 10) - 1;
-/// Calls per bytecode op a function makes before its first compile. Compiling costs tens of
-/// microseconds per op (inlined callees included) while interpreting one costs tens of
-/// nanoseconds: a large function, which runs only part of its ops per call, needs proportionally
-/// more calls before the compile pays for itself. Functions of up to `1024 / FN_CALLS_PER_OP`
-/// ops keep the plain `CALL_MASK + 1` threshold.
-const FN_CALLS_PER_OP: u32 = 16;
-/// Resume exits at one pc of function code before its speculation there is widened (the
-/// function recompiles with the slots involved kept in memory).
-const DEOPT_LIMIT: u32 = 32;
-/// Eviction rounds after a failed executable allocation (each frees twice the bytes asked).
-const EVICT_ROUNDS: usize = 3;
-/// Retries of a compile that found no executable memory back off by this many calls (or loop
-/// ticks), doubling per failure up to `1 << STARVED_MAX_SHIFT` times.
-const STARVED_BACKOFF: u32 = 1 << 10;
-const STARVED_MAX_SHIFT: u32 = 6;
+use lumen_vm::exec::tier::{
+    note_deopt, CompileSlot, Starvation, TierCounters, EVICT_ROUNDS,
+    FEW_TRIPS, FN_CALLS_PER_OP, FS_CODE, FS_COLD, FS_COMPILING, FS_PENDING, MAX_COMPILES,
+    MAX_ENTRY_FAILS, STARVED_BACKOFF, TICK_MASK,
+};
+pub(crate) use lumen_vm::exec::tier::FS_DEAD;
 
-/// Function-tier states ([`ChunkJit::fstate`]).
-const FS_COLD: u8 = 0;
-/// Native code exists: every entry runs it.
-const FS_CODE: u8 = 1;
-/// Compile at the next entry (after a widening).
-const FS_PENDING: u8 = 2;
-/// Never compile (unsupported, or out of compiles).
-const FS_DEAD: u8 = 3;
-/// A background compile of the function is in flight ([`FuncState::pending`]): entries only poll
-/// it and keep interpreting.
-const FS_COMPILING: u8 = 4;
-/// Calls between looks at whether a background compile finished (a power of two).
-const POLL_MASK: u32 = (1 << 6) - 1;
-
-/// Whether a compile that found no executable memory still waits, given `starved` (see
-/// [`FuncState::starved`]): until its retry count `at`, or the earlier `soon` once memory was
-/// freed since (`freed` is the [`lumen_os::jitmem::exec_freed_generation`] it failed at).
-fn starved_waits(now: u32, (soon, at, freed): (u32, u32, u64)) -> bool {
-    let before = |t: u32| (now.wrapping_sub(t) as i32) < 0;
-    before(at) && (before(soon) || lumen_os::jitmem::exec_freed_generation() == freed)
-}
-
-fn starved_until(now: u32, failures: u32, unit: u32) -> (u32, u32, u64) {
-    let wait = unit << (failures - 1).min(STARVED_MAX_SHIFT);
-    (
-        now.wrapping_add(unit / 8),
-        now.wrapping_add(wait),
-        lumen_os::jitmem::exec_freed_generation(),
-    )
+/// The executable allocator's freed generation (see [`Starvation::waits`]).
+fn freed_generation() -> u64 {
+    lumen_os::jitmem::exec_freed_generation()
 }
 
 /// Per-chunk tier state, stored in [`Chunk`].
 #[derive(Default)]
 pub(crate) struct ChunkJit {
-    ticks: Cell<u32>,
-    /// Whether any loop has native code: backward jumps then look the loop up every time.
-    has_code: Cell<bool>,
+    /// Hotness counters and the function-tier state.
+    pub(crate) tier: TierCounters,
     loops: RefCell<Vec<LoopState>>,
-    /// Function entries (the whole-function tier's hotness counter).
-    calls: Cell<u32>,
-    /// `FS_*`.
-    fstate: Cell<u8>,
-    /// Bumped whenever native code of this chunk is discarded or its tiers are reset: a
-    /// background compile built before that is dropped instead of installed.
-    generation: Cell<u32>,
     func: RefCell<FuncState>,
     /// The direct-call view of the function code (see `build::call`), read by native callers:
     /// the entry address (0 = no code), the frame's shadow-stack size in bytes, and the
@@ -435,53 +371,16 @@ pub(crate) struct ChunkJit {
 }
 
 /// Per-engine state of JIT code eviction (see [`evict_lru`]).
-pub(crate) struct EngineJit {
-    id: u64,
-    /// Bumped by every native entry.
-    epoch: Cell<u64>,
-    /// Nonzero while native call sequences hold entry addresses across Rust code that may
-    /// reach a safe point: nothing is released then.
-    pin: Cell<u32>,
-    trim_seen: Cell<u64>,
-    /// The epoch at this engine's last trim: code not run since is cold.
-    trim_stamp: Cell<u64>,
-}
-
-impl Default for EngineJit {
-    fn default() -> Self {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        EngineJit {
-            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            epoch: Cell::new(0),
-            pin: Cell::new(0),
-            trim_seen: Cell::new(lumen_os::jitmem::exec_trim_generation()),
-            trim_stamp: Cell::new(0),
-        }
-    }
-}
-
-pub(crate) struct Pin(*const Cell<u32>);
-
-impl Drop for Pin {
-    fn drop(&mut self) {
-        // SAFETY: the engine outlives every call it makes, and its fields never move apart.
-        let pin = unsafe { &*self.0 };
-        pin.set(pin.get() - 1);
-    }
-}
+pub(crate) use lumen_vm::exec::tier::{Eviction as EngineJit, Pin};
 
 /// Hold off eviction while Rust code runs between a native caller's read of a callee's entry
 /// address and the call.
 pub(crate) fn pin(i: &Interp) -> Pin {
-    i.jit_evict.pin.set(i.jit_evict.pin.get() + 1);
-    Pin(&i.jit_evict.pin)
+    // SAFETY: the engine outlives every call it makes, and its fields never move apart.
+    unsafe { i.jit_evict.pin() }
 }
 
 impl ChunkJit {
-    fn invalidate(&self) {
-        self.generation.set(self.generation.get().wrapping_add(1));
-    }
-
     /// The feedback of type `T` recorded for the site at `pc`.
     pub(crate) fn fb_get<T: Clone + 'static>(&self, pc: usize) -> Option<T> {
         let v = self.site_fb.borrow();
@@ -585,10 +484,7 @@ pub unsafe fn evict_quiescent_code() -> usize {
             let mut loops = jit.loops.borrow_mut();
             evicted += loops.iter().filter(|state| state.code.is_some()).count();
             loops.clear();
-            jit.has_code.set(false);
-            jit.fstate.set(FS_COLD);
-            jit.ticks.set(0);
-            jit.calls.set(0);
+            jit.tier.reset();
         }
         evicted
     })
@@ -600,7 +496,7 @@ pub unsafe fn evict_quiescent_code() -> usize {
 /// code not run since that epoch goes. Returns the bytes freed.
 fn evict_lru(i: &Interp, want: usize, cold_since: Option<u64>) -> usize {
     let state = &i.jit_evict;
-    if state.pin.get() != 0 {
+    if state.pinned() {
         return 0;
     }
     if cold_since.is_none() {
@@ -671,29 +567,27 @@ fn take_code(chunk: &Chunk) -> Option<Vec<std::rc::Rc<Native>>> {
     let mut out: Vec<_> = fs.code.take().into_iter().collect();
     out.append(&mut fs.retired);
     if !out.is_empty() {
-        jit.invalidate();
+        jit.tier.invalidate();
         jit.set_direct_none();
         fs.compiles = 0;
         fs.entry_fails = 0;
         fs.deopts.clear();
-        fs.starved = None;
-        fs.starved_count = 0;
-        jit.calls.set(0);
+        fs.starved.clear();
+        jit.tier.calls.set(0);
         if fs.pending.is_none() {
-            jit.fstate.set(FS_COLD);
+            jit.tier.fstate.set(FS_COLD);
         }
     }
     for l in loops.iter_mut() {
         if let Some(code) = l.code.take() {
-            jit.invalidate();
+            jit.tier.invalidate();
             out.push(code);
             l.compiles = l.compiles.saturating_sub(1);
             l.entry_fails = 0;
-            l.starved = None;
-            l.starved_count = 0;
+            l.starved.clear();
         }
     }
-    jit.has_code.set(false);
+    jit.tier.has_code.set(false);
     (!out.is_empty()).then_some(out)
 }
 
@@ -710,7 +604,7 @@ pub(crate) fn trim_check(i: &Interp) {
 #[cold]
 #[inline(never)]
 fn trim_slow(i: &Interp) {
-    if i.jit_evict.pin.get() != 0 {
+    if i.jit_evict.pinned() {
         return;
     }
     i.jit_evict
@@ -902,10 +796,9 @@ struct FuncState {
     deopts: Vec<(u32, u32)>,
     /// Retired code (see [`retire_fn`]).
     retired: Vec<std::rc::Rc<Native>>,
-    /// A compile found no executable memory: see [`starved_waits`]. Entries stay interpreted
-    /// until the backoff (in calls) passes or memory is freed.
-    starved: Option<(u32, u32, u64)>,
-    starved_count: u32,
+    /// A compile found no executable memory: entries stay interpreted until the backoff (in
+    /// calls) passes or memory is freed.
+    starved: Starvation,
     /// The background compile in flight while the state is [`FS_COMPILING`].
     pending: Option<Pending>,
 }
@@ -925,8 +818,7 @@ struct LoopState {
     /// unset on a new call's first entry): the next compile accepts either at entry.
     undef_ok: Vec<bool>,
     /// As [`FuncState::starved`], in backedge ticks.
-    starved: Option<(u32, u32, u64)>,
-    starved_count: u32,
+    starved: Starvation,
     /// The background compile of this loop in flight.
     pending: Option<Pending>,
     /// Backedges of this loop since it last looked for a compile. Nested loops share the chunk's
@@ -1162,9 +1054,7 @@ fn record_compilation(
 }
 
 fn record_execution(i: &Interp, chunk: &Chunk) {
-    let epoch = i.jit_evict.epoch.get() + 1;
-    i.jit_evict.epoch.set(epoch);
-    chunk.jit.used.set(epoch);
+    chunk.jit.used.set(i.jit_evict.bump_epoch());
     let mut stats = i.jit_stats.get();
     stats.executed_entries += 1;
     i.jit_stats.set(stats);
@@ -1396,16 +1286,12 @@ struct Pending {
 
 impl Pending {
     fn is_done(&self) -> bool {
-        self.slot.done.load(std::sync::atomic::Ordering::Acquire)
+        self.slot.is_done()
     }
 }
 
-/// A worker's result, published through `done` after `result` is set.
-#[derive(Default)]
-struct Slot {
-    done: std::sync::atomic::AtomicBool,
-    result: std::sync::Mutex<Option<Result<Generated, String>>>,
-}
+/// A worker's result.
+type Slot = CompileSlot<Result<Generated, String>>;
 
 struct Job {
     func: lumen_codegen::Function,
@@ -1429,11 +1315,7 @@ impl Job {
         let Job { func, cfg, slot } = self;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| generate(func, &cfg)))
             .unwrap_or_else(|_| Err("background compile panicked".into()));
-        *slot
-            .result
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
-        slot.done.store(true, std::sync::atomic::Ordering::Release);
+        slot.publish(result);
     }
 }
 
@@ -1466,7 +1348,7 @@ fn queue(
     Pending {
         slot,
         rest,
-        generation: chunk.jit.generation.get(),
+        generation: chunk.jit.tier.generation.get(),
         engine: i.jit_evict.id,
         alignment: i.jit_alignment,
         kind,
@@ -1484,7 +1366,7 @@ fn install_pending(
     chunk: &Chunk,
     pending: Pending,
 ) -> Option<Result<Native, String>> {
-    if pending.generation != chunk.jit.generation.get() || pending.engine != i.jit_evict.id {
+    if pending.generation != chunk.jit.tier.generation.get() || pending.engine != i.jit_evict.id {
         return None;
     }
     let _phase = crate::cpuprof::phase(crate::cpuprof::Phase::JitCompile);
@@ -1501,9 +1383,6 @@ fn install_pending(
         ..
     } = pending;
     let generated = slot
-        .result
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take()
         .unwrap_or_else(|| Err("background compile lost its result".into()));
     let r = generated.and_then(|generated| {
@@ -1779,10 +1658,7 @@ pub(super) fn backedge_due(i: &Interp, chunk: &Chunk) -> bool {
     if i.jit_mode == crate::JitMode::Disabled {
         return false;
     }
-    let jit = &chunk.jit;
-    let t = jit.ticks.get().wrapping_add(1);
-    jit.ticks.set(t);
-    t & TICK_MASK == 0 || jit.has_code.get() || eager(i)
+    chunk.jit.tier.backedge_due(|| eager(i))
 }
 
 /// The hook at a backward `Jump` from `backedge` to `header`; `*pc == header` (the interpreter
@@ -1805,14 +1681,14 @@ pub(super) fn on_backedge(
     let jit = &chunk.jit;
     // `LUMEN_JIT_EAGER` compiles at the first backedge (stress testing: every loop runs
     // natively as soon as possible).
-    let t = if eager(i) { 0 } else { jit.ticks.get() };
+    let t = if eager(i) { 0 } else { jit.tier.ticks.get() };
     if !stack.is_empty() || !jit_enabled(i) {
         // A hot loop entered with operands pending (`s += a.map(x => …)`, see
         // `bytecode::inline_callback`) can't enter here: compile the whole function at its
         // next entry instead.
-        if !stack.is_empty() && jit_enabled(i) && t & TICK_MASK == 0 && jit.fstate.get() == FS_COLD
+        if !stack.is_empty() && jit_enabled(i) && t & TICK_MASK == 0 && jit.tier.fstate.get() == FS_COLD
         {
-            jit.fstate.set(FS_PENDING);
+            jit.tier.fstate.set(FS_PENDING);
         }
         return Ok(None);
     }
@@ -1833,8 +1709,7 @@ pub(super) fn on_backedge(
                     widen: Vec::new(),
                     deopts: Vec::new(),
                     undef_ok: Vec::new(),
-                    starved: None,
-                    starved_count: 0,
+                    starved: Starvation::default(),
                     pending: None,
                     trips: 0,
                 });
@@ -1864,7 +1739,7 @@ pub(super) fn on_backedge(
                         return Ok(None);
                     }
                     l.trips = 0;
-                    if l.starved.is_some_and(|s| starved_waits(t, s)) {
+                    if l.starved.waits(t, freed_generation) {
                         return Ok(None);
                     }
                     {
@@ -1882,14 +1757,14 @@ pub(super) fn on_backedge(
                     // called per pixel): the whole-function tier serves every call with one
                     // compile, where loop code would only run from the backedge on and recompile
                     // as calls enter the loop with other locals.
-                    let st = jit.fstate.get();
+                    let st = jit.tier.fstate.get();
                     if matches!(st, FS_COLD | FS_PENDING | FS_COMPILING)
                         && !eager(i)
                         && chunk.ops.len() <= build::MAX_FN_OPS
-                        && u64::from(jit.calls.get()) * u64::from(FEW_TRIPS) > u64::from(t)
+                        && u64::from(jit.tier.calls.get()) * u64::from(FEW_TRIPS) > u64::from(t)
                     {
                         if st != FS_COMPILING {
-                            jit.fstate.set(FS_PENDING);
+                            jit.tier.fstate.set(FS_PENDING);
                         }
                         return Ok(None);
                     }
@@ -1950,9 +1825,8 @@ fn settle_loop(
             }
             l.code = Some(std::rc::Rc::new(n));
             l.entry_fails = 0;
-            l.starved = None;
-            l.starved_count = 0;
-            jit.has_code.set(true);
+            l.starved.clear();
+            jit.tier.has_code.set(true);
             true
         }
         Err(e) => {
@@ -1961,8 +1835,7 @@ fn settle_loop(
             }
             if e == lumen_os::jitmem::EXEC_EXHAUSTED {
                 l.compiles -= 1;
-                l.starved_count = l.starved_count.saturating_add(1);
-                l.starved = Some(starved_until(t, l.starved_count, 8 * (TICK_MASK + 1)));
+                l.starved.fail(t, 8 * (TICK_MASK + 1), freed_generation());
             } else {
                 l.compiles = MAX_COMPILES;
             }
@@ -1991,10 +1864,9 @@ fn settle_fn(
             jit.set_direct(chunk, Some(&n));
             fs.code = Some(n.clone());
             fs.entry_fails = 0;
-            fs.starved = None;
-            fs.starved_count = 0;
+            fs.starved.clear();
             fs.deopts.clear();
-            jit.fstate.set(FS_CODE);
+            jit.tier.fstate.set(FS_CODE);
             Some(n)
         }
         Err(e) => {
@@ -2003,15 +1875,11 @@ fn settle_fn(
             }
             if e == lumen_os::jitmem::EXEC_EXHAUSTED {
                 fs.compiles -= 1;
-                fs.starved_count = fs.starved_count.saturating_add(1);
-                fs.starved = Some(starved_until(
-                    jit.calls.get(),
-                    fs.starved_count,
-                    STARVED_BACKOFF,
-                ));
-                jit.fstate.set(FS_COLD);
+                fs.starved
+                    .fail(jit.tier.calls.get(), STARVED_BACKOFF, freed_generation());
+                jit.tier.fstate.set(FS_COLD);
             } else {
-                jit.fstate.set(FS_DEAD);
+                jit.tier.fstate.set(FS_DEAD);
             }
             None
         }
@@ -2027,19 +1895,7 @@ pub(super) fn entry_due(i: &Interp, chunk: &Chunk) -> bool {
     if i.jit_mode == crate::JitMode::Disabled {
         return false;
     }
-    let jit = &chunk.jit;
-    let st = jit.fstate.get();
-    if st == FS_CODE {
-        return true;
-    }
-    let c = jit.calls.get().wrapping_add(1);
-    jit.calls.set(c);
-    st != FS_DEAD
-        && (c & CALL_MASK == 0
-            || st == FS_PENDING
-            || (st == FS_COMPILING && c & POLL_MASK == 0)
-            || jit.has_code.get()
-            || eager(i))
+    chunk.jit.tier.entry_due(|| eager(i))
 }
 
 /// The hook at a frame's entry: `*pc == 0`, `stack` empty, no handlers. Runs the chunk's
@@ -2058,7 +1914,7 @@ pub(super) fn on_entry(
     this_val: &Value,
 ) -> Result<Option<VmStep>, Abrupt> {
     let jit = &chunk.jit;
-    let native = match jit.fstate.get() {
+    let native = match jit.tier.fstate.get() {
         FS_CODE => match jit.func.borrow().code.clone() {
             Some(n) => n,
             None => return Ok(None),
@@ -2079,7 +1935,7 @@ pub(super) fn on_entry(
                     Some(r) => installed = Some(r),
                     None => {
                         fs.compiles = fs.compiles.saturating_sub(1);
-                        jit.fstate.set(FS_PENDING);
+                        jit.tier.fstate.set(FS_PENDING);
                     }
                 }
             }
@@ -2088,21 +1944,19 @@ pub(super) fn on_entry(
                 None => {
                     // A cold large function waits until it has made enough calls (a pending one
                     // was asked for by a hot loop, or retired and wants its recompile now).
-                    if jit.fstate.get() == FS_COLD
+                    if jit.tier.fstate.get() == FS_COLD
                         && !eager(i)
-                        && jit.calls.get() / FN_CALLS_PER_OP < chunk.ops.len() as u32
+                        && jit.tier.calls.get() / FN_CALLS_PER_OP < chunk.ops.len() as u32
                     {
                         return Ok(None);
                     }
                     if fs.compiles >= MAX_COMPILES {
-                        jit.fstate.set(FS_DEAD);
+                        jit.tier.fstate.set(FS_DEAD);
                         return Ok(None);
                     }
-                    if let Some(starved) = fs.starved {
-                        if starved_waits(jit.calls.get(), starved) {
-                            jit.fstate.set(FS_COLD);
-                            return Ok(None);
-                        }
+                    if fs.starved.waits(jit.tier.calls.get(), freed_generation) {
+                        jit.tier.fstate.set(FS_COLD);
+                        return Ok(None);
                     }
                     fs.compiles += 1;
                     match compile_fn(
@@ -2118,7 +1972,7 @@ pub(super) fn on_entry(
                         Ok(Outcome::Done(n)) => Ok(n),
                         Ok(Outcome::Queued(pending)) => {
                             fs.pending = Some(pending);
-                            jit.fstate.set(FS_COMPILING);
+                            jit.tier.fstate.set(FS_COMPILING);
                             return Ok(None);
                         }
                         Err(e) => Err(e),
@@ -2148,7 +2002,7 @@ pub(super) fn resume_on() -> bool {
 #[inline(always)]
 pub(super) fn resume_due(i: &Interp, chunk: &Chunk, pc: usize) -> bool {
     jit_enabled(i)
-        && chunk.jit.fstate.get() == FS_CODE
+        && chunk.jit.tier.fstate.get() == FS_CODE
         && pc > 0
         && matches!(chunk.ops.get(pc - 1), Some(super::Op::Await))
 }
@@ -2196,7 +2050,7 @@ pub(super) fn on_resume(
 /// with its slots and operand stack small enough for the Rust stack.
 #[inline(always)]
 fn native_code(chunk: &Chunk) -> Option<std::rc::Rc<Native>> {
-    if chunk.jit.fstate.get() != FS_CODE || chunk.n_slots > helpers::NATIVE_SLOTS {
+    if chunk.jit.tier.fstate.get() != FS_CODE || chunk.n_slots > helpers::NATIVE_SLOTS {
         return None;
     }
     chunk.jit.func.borrow().code.clone()
@@ -2216,7 +2070,7 @@ pub(super) fn run_entered(
     pc: &mut usize,
     this_val: &Value,
 ) -> Option<Result<VmStep, Abrupt>> {
-    if chunk.jit.fstate.get() != FS_CODE {
+    if chunk.jit.tier.fstate.get() != FS_CODE {
         return None;
     }
     match on_entry(i, chunk, env, slots, stack, pc, this_val) {
@@ -2294,35 +2148,27 @@ fn enter(
         area[k] = v;
     }
     let mut frame = JitFrame {
-        shadow: shadow(i),
-        pad6: 0,
+        tail: FrameTail::new(shadow(i), env, this_val),
         slots: slots.as_mut_ptr(),
         consts: chunk.consts.as_ptr(),
         stack: area.as_mut_ptr(),
         interp: i as *mut Interp,
         chunk: chunk as *const Chunk,
-        env: env as *const Env,
-        this_val: this_val as *const Value,
         exit_depth: 0,
         exception: Value::Undefined,
         budget: safepoint_budget(),
         exit_hset: 0,
-        ta_data: std::ptr::null_mut(),
-        ta_len: 0,
         canon: canon_flags(i),
         resume,
         pad2: 0,
-        pad3: 0,
-        pad4: 0,
-        pad5: 0,
     };
     // SAFETY: the frame points at live state for the whole call; native code follows the
     // contract above (it touches only `slots`, `area` and the frame, and calls helpers).
     let word = unsafe { (native.entry)(&mut frame) };
     i.jit_atomic_lease = None;
     record_execution(i, chunk);
-    let kind = word & 0xff;
-    let exit_pc = (word >> 8) as usize;
+    let kind = exit_kind(word);
+    let exit_pc = exit_pc(word);
     let depth = (frame.exit_depth as usize).min(area.len());
     let exception = std::mem::take(&mut frame.exception);
     match kind {
@@ -2392,7 +2238,7 @@ fn enter(
                                 }
                             }
                             l.code = None;
-                            chunk.jit.invalidate();
+                            chunk.jit.tier.invalidate();
                         }
                     }
                 }
@@ -2438,7 +2284,7 @@ fn enter(
                             eprintln!("[jit] loop {header}..={backedge} retired at {exit_pc}");
                         }
                         l.code = None;
-                        chunk.jit.invalidate();
+                        chunk.jit.tier.invalidate();
                     }
                 }
                 Some((header, backedge)) => {
@@ -2548,24 +2394,6 @@ fn fn_deopt(chunk: &Chunk, pc: usize, native: &Native) {
     }
 }
 
-/// Count a resume exit at `pc`: true once it has happened [`DEOPT_LIMIT`] times.
-fn note_deopt(deopts: &mut Vec<(u32, u32)>, pc: usize) -> bool {
-    let count = match deopts.iter_mut().find(|d| d.0 as usize == pc) {
-        Some(d) => {
-            d.1 = d.1.saturating_add(1);
-            d.1
-        }
-        None => {
-            if deopts.len() >= 64 {
-                return false;
-            }
-            deopts.push((pc as u32, 1));
-            1
-        }
-    };
-    count == DEOPT_LIMIT
-}
-
 /// Widen the speculated slots the op at `pc` (or the op before it) uses. Returns whether any
 /// was widened, and whether one of them was a local guessed `Num` (not an entry slot).
 fn widen_op_slots(chunk: &Chunk, pc: usize, kinds: &[Kind], widen: &mut Vec<Widen>) -> (bool, bool) {
@@ -2613,7 +2441,7 @@ fn loop_deopt(chunk: &Chunk, header: usize, backedge: usize, pc: usize, native: 
         }
         l.code = None;
         l.deopts.clear();
-        chunk.jit.invalidate();
+        chunk.jit.tier.invalidate();
     }
 }
 
@@ -2628,15 +2456,8 @@ fn retire_fn(jit: &ChunkJit, fs: &mut FuncState) {
     }
     fs.entry_fails = 0;
     fs.deopts.clear();
-    jit.invalidate();
     // An in-flight compile settles its own state when it is polled (and discarded).
-    if fs.pending.is_none() {
-        jit.fstate.set(if fs.compiles >= MAX_COMPILES {
-            FS_DEAD
-        } else {
-            FS_PENDING
-        });
-    }
+    jit.tier.retired(fs.compiles, fs.pending.is_some());
 }
 
 /// A call site whose callee's body is inlined into compiled code (see `build::inline_general`):
@@ -2743,7 +2564,7 @@ fn retire_running(chunk: &Chunk, entry: usize) {
         {
             l.code = None;
             l.deopts.clear();
-            jit.invalidate();
+            jit.tier.invalidate();
         }
     }
 }
@@ -2780,12 +2601,14 @@ fn finish_handlers(
             Err(Abrupt::Throw(e)) => {
                 // An op may drop every handler before throwing (`DerivedReturn`: [[Construct]]'s
                 // own TypeError is not catchable by the body); it then propagates.
-                let Some(h) = hs.pop() else {
-                    return Err(Abrupt::Throw(e));
+                let mut f = lumen_vm::exec::SingleFrame {
+                    stack: &mut *stack,
+                    pc: &mut *pc,
+                    handlers: &mut hs,
                 };
-                stack.truncate(h.stack_depth);
-                stack.push(e);
-                *pc = h.catch_pc;
+                if let Err(e) = lumen_vm::exec::unwind(&mut f, e) {
+                    return Err(Abrupt::Throw(e));
+                }
             }
             Err(other) => return Err(other),
         }
@@ -2889,8 +2712,6 @@ pub(crate) unsafe fn call_direct(
         super::drop_value_fast(std::ptr::replace(slots.add(k as usize), Value::Undefined));
     }
     nf.write(JitFrame {
-        shadow: sh,
-        pad6: 0,
         exception: Value::Undefined,
         budget: safepoint_budget(),
         slots,
@@ -2903,13 +2724,7 @@ pub(crate) unsafe fn call_direct(
         resume: 0,
         chunk: chunk as *const Chunk,
         pad2: 0,
-        env: env as *const Env,
-        pad3: 0,
-        this_val: &this_val as *const Value,
-        pad4: 0,
-        ta_data: std::ptr::null_mut(),
-        pad5: 0,
-        ta_len: 0,
+        tail: FrameTail::new(sh, env, &this_val),
     });
     // (The record's `pad` keeps its byte, see `CallRec`.)
     (*rec).flags = if strict { REC_STRICT } else { 0 };
@@ -2924,7 +2739,7 @@ pub(crate) unsafe fn call_direct(
     let word = code(nf);
     i.jit_atomic_lease = None;
     record_execution(i, chunk);
-    let r = if word & 0xff == EXIT_RETURN {
+    let r = if exit_kind(word) == EXIT_RETURN {
         let v = std::ptr::replace((*nf).stack, Value::Undefined);
         for k in 0..n {
             super::drop_value_fast(std::ptr::replace(slots.add(k), Value::Undefined));
