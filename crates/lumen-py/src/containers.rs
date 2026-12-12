@@ -173,7 +173,7 @@ impl Interp {
             Lookup::Slow(cands) => {
                 for (i, k) in cands {
                     if k.is(key) || self.values_eq(&k, key)? {
-                        let still = pd.borrow().get(i).map(|e| e.hash as i64 == hash).unwrap_or(false);
+                        let still = pd.borrow().get(i).map(|e| lumen_vm::table::OrderedMap::<Value, Value>::same_hash(e.hash, hash as u64)).unwrap_or(false);
                         if still {
                             return Ok(Some(i));
                         }

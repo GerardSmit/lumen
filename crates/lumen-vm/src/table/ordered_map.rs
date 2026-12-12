@@ -433,6 +433,12 @@ impl<K, V> Default for OrderedMap<K, V> {
 }
 
 impl<K, V> OrderedMap<K, V> {
+    /// Whether an entry's stored hash ([`Entry::hash`], masked) is the one a caller computed as `hash`.
+    #[inline]
+    pub fn same_hash(stored: u64, hash: u64) -> bool {
+        stored & HASH_MASK == hash & HASH_MASK
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
