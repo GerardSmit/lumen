@@ -1026,6 +1026,10 @@ fn native_recursion_is_guarded_by_the_native_stack() {
 
 #[test]
 fn tier_counters_drive_the_hooks() {
+    if jit_eager() {
+        // Eager compilation replaces the counted looks.
+        return;
+    }
     let mut toy = Toy::default();
     let f = unop(Op::Not);
     for _ in 0..=tier::CALL_MASK {

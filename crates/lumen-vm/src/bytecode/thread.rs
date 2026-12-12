@@ -2,7 +2,8 @@
 //! start right after its arguments, so a call copies nothing), the call-frame stack, the handler
 //! stack, and the coroutine transfer state. A coroutine is a whole parked `Thread`.
 
-use super::run::{dispatch, enter, ret_move, Exit};
+use super::jit::{self, Outcome};
+use super::run::{dispatch, enter, finish_native, native, other, pop_return, ret_move, Exit};
 use super::{Closure, Lang, NativeCall, NativeRet, CallOther, Callee, Proto, VmError};
 use crate::exec::{
     depth_ceiling, Body, Coroutine, Delivery, FramePool, HandlerStack, Resume, Suspend,
@@ -279,8 +280,9 @@ impl<L: Lang> Thread<L> {
                 return Err(lang.vm_error(VmError::NotCallable(&f)));
             }
         };
-        // SAFETY: `c` is the closure in slot 0, which the frame keeps.
-        unsafe { enter(lang, self, c, 0, args.len(), -1) }
+        // SAFETY: `c` is the closure in slot 0, which the frame keeps. A coroutine body starts
+        // interpreted.
+        unsafe { enter(lang, self, c, 0, args.len(), -1) }.map(|_| ())
     }
 
     /// Drop frames, handlers and values (a coroutine that will not run again).
@@ -376,12 +378,13 @@ fn invoke<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, mut nargs: usi
                     return fail(th, e);
                 }
                 // SAFETY: slot `func` holds the closure.
-                if let Err(e) = unsafe { enter(lang, th, c, func, nargs, -1) } {
-                    return fail(th, e);
-                }
+                let nat = match unsafe { enter(lang, th, c, func, nargs, -1) } {
+                    Ok(nat) => nat,
+                    Err(e) => return fail(th, e),
+                };
                 let stop = th.frames.len() - 1;
                 th.nest += 1;
-                let r = dispatch(lang, th, stop, None);
+                let r = dispatch(lang, th, stop, None, nat);
                 th.nest -= 1;
                 return match r? {
                     Exit::Return(n) => Ok(Rets { start: func, n }),
@@ -413,6 +416,70 @@ fn invoke<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, mut nargs: usi
     }
 }
 
+/// The call of the value in slot `func` with `nargs` arguments as the dispatch loop's `Call`
+/// makes it (`want` results placed at `func`, `-1`: all, setting the top), but running a
+/// bytecode callee in a nested loop: native code's calls. The error says whether the call
+/// itself raised it (a native, an uncallable value, overflow) rather than a bytecode callee.
+pub(super) fn call_at<L: Lang>(
+    lang: &mut L,
+    th: &mut Thread<L>,
+    func: usize,
+    mut nargs: usize,
+    want: i32,
+) -> Result<(), (L::Value, bool)> {
+    loop {
+        match L::callee(&th.stack[func]) {
+            Callee::Closure(c) => {
+                let c = c as *const Closure<L>;
+                // SAFETY: slot `func` holds the closure.
+                let nat = unsafe { enter(lang, th, c, func, nargs, want) }.map_err(|e| (e, true))?;
+                let stop = th.frames.len() - 1;
+                let mut pending = None;
+                if nat {
+                    // Run the callee's native code here; the dispatch loop only finishes what it
+                    // leaves (a resume exit or a throw).
+                    match jit::run(lang, th, 0) {
+                        Outcome::Return(src, n) => {
+                            // SAFETY: the callee frame is innermost; its results are in the stack.
+                            let (f, count) = unsafe { pop_return(th, src, n) };
+                            th.top = f.func as usize + count;
+                            return Ok(());
+                        }
+                        Outcome::Resume => {}
+                        Outcome::Throw(e, at, raised) => pending = Some((e, at, raised)),
+                    }
+                }
+                th.nest += 1;
+                let r = dispatch(lang, th, stop, pending, false);
+                th.nest -= 1;
+                return match r {
+                    Ok(Exit::Return(_)) => Ok(()),
+                    Ok(Exit::Suspend(_)) => unreachable!("nested loops do not suspend"),
+                    Err(e) => Err((e, false)),
+                };
+            }
+            Callee::Native => match native(lang, th, func, nargs) {
+                Ok(NativeRet::Return(n)) => {
+                    // SAFETY: the native's results are the top `n` slots.
+                    unsafe { finish_native(th, func, n, want) };
+                    return Ok(());
+                }
+                Ok(NativeRet::Yield(_)) => return Err((lang.vm_error(VmError::YieldOutside), true)),
+                Err(e) => return Err((e, true)),
+            },
+            Callee::Other => match other(lang, th, func, nargs) {
+                Ok(CallOther::Return(n)) => {
+                    // SAFETY: as above.
+                    unsafe { finish_native(th, func, n, want) };
+                    return Ok(());
+                }
+                Ok(CallOther::Retry { nargs: n }) => nargs = n,
+                Err(e) => return Err((e, true)),
+            },
+        }
+    }
+}
+
 fn native_rets<L: Lang>(th: &mut Thread<L>, func: usize, n: usize) -> Rets {
     let top = th.top;
     let n = n.min(top - func);
@@ -428,7 +495,11 @@ pub fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, pending: Option<L::Value>)
     assert!(th.nest == 0 && !th.frames.is_empty(), "run on a busy or empty thread");
     th.out.clear();
     th.nest = 1;
-    let r = dispatch(lang, th, 0, pending);
+    let pending = pending.map(|e| {
+        let pc = th.frames.last().map_or(0, |f| (f.pc as usize).saturating_sub(1));
+        (e, pc, true)
+    });
+    let r = dispatch(lang, th, 0, pending, false);
     th.nest = 0;
     r
 }

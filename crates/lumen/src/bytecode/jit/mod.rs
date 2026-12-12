@@ -200,23 +200,8 @@ pub(crate) const FRAME_CANON: i32 = std::mem::offset_of!(JitFrame, canon) as i32
 pub(crate) const FRAME_RESUME: i32 = std::mem::offset_of!(JitFrame, resume) as i32;
 pub(crate) const FRAME_TA_LEN: i32 = tail_offset(std::mem::offset_of!(FrameTail, ta_len));
 
-/// The IR type of a pointer on this target: I64 on 64-bit hosts, I32 on wasm32. Every address
-/// (the frame parameter, loaded pointers, helper pointer arguments) uses it.
-#[cfg(target_pointer_width = "64")]
-pub(crate) const PTR: lumen_codegen::Type = lumen_codegen::Type::I64;
-#[cfg(target_pointer_width = "32")]
-pub(crate) const PTR: lumen_codegen::Type = lumen_codegen::Type::I32;
-/// A handle payload loaded zero-extended to I64 (on 32-bit hosts bytes 12..16 of a handle
-/// `Value` are padding; see `Value`).
-#[cfg(target_pointer_width = "64")]
-pub(crate) const HANDLE_AS_I64: lumen_codegen::MemKind = lumen_codegen::MemKind::I64;
-#[cfg(target_pointer_width = "32")]
-pub(crate) const HANDLE_AS_I64: lumen_codegen::MemKind = lumen_codegen::MemKind::I64U32;
-/// The memory access loading or storing a pointer.
-#[cfg(target_pointer_width = "64")]
-pub(crate) const PTR_MEM: lumen_codegen::MemKind = lumen_codegen::MemKind::I64;
-#[cfg(target_pointer_width = "32")]
-pub(crate) const PTR_MEM: lumen_codegen::MemKind = lumen_codegen::MemKind::I32;
+/// The target's pointer type, a pointer's memory access and a handle payload loaded as I64.
+pub(crate) use lumen_vm::exec::native::{HANDLE_AS_I64, PTR, PTR_MEM};
 /// The budget [`JitFrame::budget`] is (re)set to.
 pub(crate) use lumen_vm::exec::SAFEPOINT_BUDGET;
 
@@ -332,7 +317,7 @@ use crate::interpreter::Abrupt;
 use std::cell::{Cell, RefCell};
 
 use lumen_vm::exec::tier::{
-    note_deopt, CompileSlot, Starvation, TierCounters, EVICT_ROUNDS,
+    note_deopt, CompileSlot, Starvation, TierCounters,
     FEW_TRIPS, FN_CALLS_PER_OP, FS_CODE, FS_COLD, FS_COMPILING, FS_PENDING, MAX_COMPILES,
     MAX_ENTRY_FAILS, STARVED_BACKOFF, TICK_MASK,
 };
@@ -928,7 +913,7 @@ fn background(i: &Interp) -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let env = *ON.get_or_init(|| std::env::var_os("LUMEN_JIT_BACKGROUND").is_some_and(|v| v != "0"));
-    (i.jit_background || env) && worker::available()
+    (i.jit_background || env) && lumen_vm::exec::native::worker::available()
 }
 
 /// Compile `[header, backedge]` against the current slot kinds.
@@ -1336,8 +1321,8 @@ fn queue(
         cfg: backend::config(i.jit_alignment),
         slot: slot.clone(),
     };
-    if let Err(job) = worker::send(job) {
-        job.run();
+    if let Err(job) = lumen_vm::exec::native::worker::send(Box::new(move || job.run())) {
+        job();
     }
     if stats_enabled() {
         eprintln!(
@@ -1395,83 +1380,7 @@ fn install_pending(
     Some(r)
 }
 
-#[cfg(all(
-    any(
-        target_arch = "x86_64",
-        all(target_arch = "aarch64", not(target_os = "ios")),
-        all(target_arch = "arm", any(target_os = "linux", target_os = "android"))
-    ),
-    not(target_os = "none")
-))]
-mod worker {
-    use super::Job;
-    use std::sync::{mpsc, Mutex, OnceLock, PoisonError};
-
-    fn sender() -> Option<&'static Mutex<mpsc::Sender<Job>>> {
-        static TX: OnceLock<Option<Mutex<mpsc::Sender<Job>>>> = OnceLock::new();
-        TX.get_or_init(|| {
-            let (tx, rx) = mpsc::channel::<Job>();
-            std::thread::Builder::new()
-                .name("lumen-jit".into())
-                .stack_size(16 << 20)
-                .spawn(move || {
-                    for job in rx {
-                        job.run();
-                    }
-                })
-                .ok()
-                .map(|_| Mutex::new(tx))
-        })
-        .as_ref()
-    }
-
-    pub(super) fn available() -> bool {
-        sender().is_some()
-    }
-
-    /// Queue `job`; handed back when the thread is gone.
-    pub(super) fn send(job: Job) -> Result<(), Job> {
-        match sender() {
-            Some(tx) => tx
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .send(job)
-                .map_err(|e| e.0),
-            None => Err(job),
-        }
-    }
-}
-
-#[cfg(not(all(
-    any(
-        target_arch = "x86_64",
-        all(target_arch = "aarch64", not(target_os = "ios")),
-        all(target_arch = "arm", any(target_os = "linux", target_os = "android"))
-    ),
-    not(target_os = "none")
-)))]
-mod worker {
-    use super::Job;
-
-    pub(super) fn available() -> bool {
-        false
-    }
-
-    pub(super) fn send(job: Job) -> Result<(), Job> {
-        Err(job)
-    }
-}
-
 /// The address of import `id`: a helper, or one of the region's external addresses.
-#[cfg_attr(
-    not(any(
-        target_arch = "x86_64",
-        target_arch = "wasm32",
-        all(target_arch = "aarch64", not(target_os = "ios")),
-        all(target_arch = "arm", any(target_os = "linux", target_os = "android"))
-    )),
-    allow(dead_code)
-)]
 fn import_address(externs: &[u64], id: u32) -> Option<u64> {
     if let Some(address) = lumen_codegen::atomics::address(id) {
         return Some(address);
@@ -1483,50 +1392,28 @@ fn import_address(externs: &[u64], id: u32) -> Option<u64> {
     }
 }
 
-/// x86-64, AArch64 and 32-bit ARM Linux: machine code in executable memory. iOS forbids runtime code generation,
-/// so it keeps the interpreter (and later, ahead-of-time code in `.text`).
-#[cfg(any(
-    target_arch = "x86_64",
-    all(target_arch = "aarch64", not(target_os = "ios")),
-    all(target_arch = "arm", any(target_os = "linux", target_os = "android"))
-))]
+/// The engine's adapter over the shared backend ([`lumen_vm::exec::native`]): the engine's CPU
+/// feature bits and wasm host, the self-entry and helper imports, the code dump and stats.
 mod backend {
     use super::*;
-    #[cfg(target_arch = "aarch64")]
-    use lumen_codegen::aarch64 as native;
-    #[cfg(target_arch = "arm")]
-    use lumen_codegen::arm32 as native;
-    #[cfg(target_arch = "x86_64")]
-    use lumen_codegen::x64 as native;
+    use lumen_vm::exec::native;
 
-    pub(super) struct Config {
-        native: native::Config,
-        alignment: usize,
-    }
-
-    pub(super) type Payload = native::Compiled;
+    pub(super) use native::{Config, Payload};
 
     pub(super) fn config(alignment: usize) -> Config {
-        let native = native::Config::host(None);
-        #[cfg(target_arch = "aarch64")]
-        let native = native::Config {
-            features: crate::target::cpu_features(),
-            ..native
-        };
-        #[cfg(target_arch = "x86_64")]
-        let native = native::Config {
-            features: native::Features::from_bits(crate::target::cpu_features()),
-            ..native
-        };
-        Config { native, alignment }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        let features = Some(crate::target::cpu_features());
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let features = None;
+        #[cfg(target_arch = "wasm32")]
+        let host = crate::WASM_JIT_HOST.get().copied();
+        #[cfg(not(target_arch = "wasm32"))]
+        let host = None;
+        native::config(alignment, features, host)
     }
 
     pub(super) fn generate(func: lumen_codegen::Function, cfg: &Config) -> Result<Payload, String> {
-        #[cfg(target_arch = "aarch64")]
-        let loop_alignment = if cfg.alignment == 64 { 64 } else { 4 };
-        #[cfg(any(target_arch = "x86_64", target_arch = "arm"))]
-        let loop_alignment = if cfg.alignment == 64 { 64 } else { 1 };
-        native::compile_owned_aligned(func, &cfg.native, loop_alignment)
+        native::generate(func, cfg)
     }
 
     pub(super) fn load(
@@ -1544,109 +1431,22 @@ mod backend {
                 import_address(externs, id)
             }
         };
-        let compiled = [compiled];
-        let mut loaded = native::load_aligned(&compiled, alignment, &resolve);
-        for round in 0..EVICT_ROUNDS {
-            if !matches!(&loaded, Err(e) if e == lumen_os::jitmem::EXEC_EXHAUSTED) {
-                break;
+        let loaded = native::load(compiled, &config(alignment), &resolve, evict)?;
+        if loaded.len != 0 {
+            if let Some(dir) = std::env::var_os("LUMEN_JIT_DUMP") {
+                let path = std::path::Path::new(&dir).join(format!("loop_{header}_{backedge}.bin"));
+                // SAFETY: the loaded code is `len` initialized bytes at `start`.
+                let bytes = unsafe { std::slice::from_raw_parts(loaded.start, loaded.len) };
+                let _ = std::fs::write(path, bytes);
             }
-            if !evict(lumen_os::jitmem::last_failed_len().max(1) << round) {
-                break;
+            if stats_enabled() {
+                eprintln!("[jit-stats]   code {:#x} {} bytes", loaded.start as usize, loaded.len);
             }
-            loaded = native::load_aligned(&compiled, alignment, &resolve);
         }
-        let (mem, addrs) = loaded?;
-        if let Some(dir) = std::env::var_os("LUMEN_JIT_DUMP") {
-            let path = std::path::Path::new(&dir).join(format!("loop_{header}_{backedge}.bin"));
-            // SAFETY: `mem` holds `mem.len()` initialized bytes.
-            let bytes = unsafe { std::slice::from_raw_parts(mem.as_ptr(), mem.len()) };
-            let _ = std::fs::write(path, bytes);
-        }
-        if stats_enabled() {
-            eprintln!(
-                "[jit-stats]   code {:#x} {} bytes",
-                mem.as_ptr() as usize,
-                mem.len()
-            );
-        }
-        // SAFETY: the code was generated for exactly this signature.
-        let entry = unsafe { std::mem::transmute::<usize, NativeFn>(addrs[0] as usize) };
-        let code_len = mem.len();
-        Ok((Box::new(mem), entry, code_len))
-    }
-}
-
-/// wasm32: a WebAssembly module over the engine's own memory and function table, instantiated
-/// by the embedder's [`crate::set_wasm_jit_host`]; the entry is the table index it returns (on
-/// wasm32 a function pointer *is* a table index, called with a type-checked `call_indirect`).
-/// Helpers are called the same way: their Rust function pointers are their table indices.
-#[cfg(target_arch = "wasm32")]
-mod backend {
-    use super::*;
-
-    pub(super) struct Config;
-
-    pub(super) type Payload = lumen_codegen::Function;
-
-    pub(super) fn config(_alignment: usize) -> Config {
-        Config
-    }
-
-    pub(super) fn generate(func: lumen_codegen::Function, _cfg: &Config) -> Result<Payload, String> {
-        Ok(func)
-    }
-
-    pub(super) fn load(
-        func: Payload,
-        externs: &[u64],
-        _header: usize,
-        _backedge: usize,
-        _alignment: usize,
-        _evict: &mut dyn FnMut(usize) -> bool,
-    ) -> Result<(Box<dyn std::any::Any>, NativeFn, usize), String> {
-        let cfg = lumen_codegen::wasm::Config { ptr32: true };
-        let bytes = lumen_codegen::wasm::compile_module(std::slice::from_ref(&func), &cfg, |id| {
-            import_address(externs, id).map(|a| a as u32)
-        })?;
-        let host = crate::WASM_JIT_HOST.get().ok_or("no wasm JIT host")?;
-        let index = host(&bytes).ok_or("the wasm JIT host did not instantiate the module")?;
-        // SAFETY: the table entry is the module's `f0`, of wasm type (i32) -> i64 — exactly
-        // `NativeFn` on wasm32.
-        let entry = unsafe { std::mem::transmute::<usize, NativeFn>(index as usize) };
-        Ok((Box::new(()), entry, 0))
-    }
-}
-
-#[cfg(not(any(
-    target_arch = "x86_64",
-    target_arch = "wasm32",
-    all(target_arch = "aarch64", not(target_os = "ios")),
-    all(target_arch = "arm", any(target_os = "linux", target_os = "android"))
-)))]
-mod backend {
-    use super::*;
-
-    pub(super) struct Config;
-
-    pub(super) type Payload = lumen_codegen::Function;
-
-    pub(super) fn config(_alignment: usize) -> Config {
-        Config
-    }
-
-    pub(super) fn generate(func: lumen_codegen::Function, _cfg: &Config) -> Result<Payload, String> {
-        Ok(func)
-    }
-
-    pub(super) fn load(
-        _func: Payload,
-        _externs: &[u64],
-        _header: usize,
-        _backedge: usize,
-        _alignment: usize,
-        _evict: &mut dyn FnMut(usize) -> bool,
-    ) -> Result<(Box<dyn std::any::Any>, NativeFn, usize), String> {
-        Err("no JIT backend for this target".into())
+        // SAFETY: the code was generated for exactly this signature (on wasm32 the entry is the
+        // module's `f0` table index, of wasm type (i32) -> i64: `NativeFn` there).
+        let entry = unsafe { std::mem::transmute::<usize, NativeFn>(loaded.entry) };
+        Ok((loaded.keep, entry, loaded.len))
     }
 }
 

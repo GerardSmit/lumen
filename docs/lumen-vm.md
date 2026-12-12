@@ -170,7 +170,8 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
   function object embeds `Closure<L> { proto, upvals }`.
 - **`Proto<L>`**: `code`, `consts`, child `protos`, `lines` (`(pc, line)` runs, `line_at`),
   `ics: IcPages<L::Ic, IC_WAYS>` (slot `s` owns cells `s * IC_WAYS..`; `Proto::ic(s)` is its
-  first way), `tier: TierCounters`, `nparams`, `vararg`, `max_stack`, `nupvals`, `name`,
+  first way), `tier: TierCounters`, `jit: ProtoJit` (native code and its compile / deopt
+  bookkeeping), `nparams`, `vararg`, `max_stack`, `nupvals`, `name`,
   `data: L::ProtoData`. Only `Builder::finish` makes one, after verifying every register,
   constant, upvalue, child and IC operand, every branch target (instruction starts are kept as
   a bitmap) and that code cannot run off its end: the loop reads operands unchecked.
@@ -195,7 +196,8 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
   `iter_prep` / `iter_next` (generic `for` fast paths; `IterStep::Call` falls back to calling
   the generator), `ext` (`ExtCtx` → `ExtFlow::{Next, Jump, Suspend}`), `vm_error(VmError)`,
   `throw_at(exc, Site)` (once where raised, once per caller frame passed: positions,
-  tracebacks), `catchable`, `hot_entry` / `hot_backedge` (tier hooks), `frame_pool`.
+  tracebacks), `catchable`, `hot_entry` / `hot_backedge` (tier hooks of languages without `JIT`),
+  `frame_pool`; JIT description: `JIT`, `jit_mode`, `jit_ext`, `jit_helper` (see `jit` below).
 - **Execution**: `Thread<L>` is one register stack (a callee's registers start right after its
   arguments, so calls copy nothing), the frame stack, `exec::HandlerStack`, and the coroutine
   transfer state. `call(lang, th, f, args) -> Rets` (and `call1`) runs a call to completion,
@@ -212,9 +214,57 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
 - **Performance** (toy language of `crates/lumen-vm/tests/support/toy.rs`, `cargo bench -p
   lumen-vm --bench bytecode --profile fast`, against `crates/lumen` at `--profile fast` with
   `LUMEN_NO_JIT=1` on the same programs, Windows x86-64): fib(30) 105 ms vs 225-231 ms; a 10M-turn
-  numeric loop 44 ms vs 124-130 ms; 1M closure calls 50 ms vs 93 ms.
-- `jit` (next): core-op translator to `lumen-codegen` IR over the decoder, unbox / guard / exit,
-  OSR, refcount and string / dense-array lowering; a `Lang` hook lowers extension ops.
+  numeric loop 44 ms vs 124-130 ms; 1M closure calls 50 ms vs 93 ms. With the shared JIT (default
+  tier-up, OSR into the loop) the numeric loop runs in 10 ms (JS JIT: 9 ms); fib(30) and the
+  closure calls stay at interpreter speed (110-125 ms, 55-64 ms; JS JIT: 46 ms, 5 ms), since every
+  call still goes through a helper, a nested dispatch and a frame push rather than a direct native
+  call.
+- **`jit`**: the shared JIT front end, generic over `Lang` (nothing on the interpreter's fast
+  path is dynamic: a language without `Lang::JIT` compiles the old hooks in and nothing else).
+  - *Language contract.* `Lang::JIT: Option<JitSpec>` describes the value layout as native code
+    sees it: `num_tag` / `nil_tag`, the `trivial` tag mask (bit copies, no drop), per-tag
+    truthiness (`Truth::{True, False, Bool, Nonzero, NonzeroNotNan, Slow}`), the arithmetic ops
+    that are plain IEEE operations on two numbers (`ieee`; the rest call `arith_num` through a
+    helper and deopt when it declines), inline reference counting of shared handles (`RcSpec`:
+    tag mask, count offset and width, sticky maximum) and inline cell reads (`CellSpec`: tag and
+    value offset). `Lang::jit_ext(insn) -> ExtJit` lowers an extension op as a helper call
+    running `Lang::ext` (`Call { writes, branch }`) or exits to the interpreter (`Deopt`, the
+    default); `Lang::jit_helper(op)` may keep a core op's slow path out of native code;
+    `Lang::jit_mode()` picks `JitMode::{Off, On, Eager, Background}` (default:
+    `LUMEN_VM_JIT=0|off|eager|background`). Integer languages (`HAS_INT`) are not compiled yet.
+  - *Translation* (`jit/analyze.rs`, `jit/translate.rs`): one IR function per `Proto`, entered
+    at pc 0 or at any loop header (OSR; `JitFrame::resume` picks the entry). A forward analysis
+    over the native control flow assigns each register one kind for the whole function: `Num`
+    (unboxed `f64` in an SSA variable), `Bool` (unboxed `i32`) or `Boxed` (lives in its stack
+    slot). Kinds are seeded from the registers' values when the compile starts, so a loop's
+    accumulators and counters stay in machine registers. Each entry guards its live unboxed
+    registers' tags (`EXIT_ENTRY_FAIL` when one is not as compiled: repeated failures widen
+    those registers to `Boxed` in the next compile). Numeric ops on boxed operands guard their
+    tags and exit at the op's exact pc (`EXIT_RESUME`): the interpreter runs the op again and
+    continues, and `exec::tier::note_deopt` past `DEOPT_LIMIT` widens that pc to the generic
+    path in a recompile (at most `MAX_COMPILES`, then the prototype stays interpreted). Moves
+    and loads copy trivial values and bump reference counts inline; everything else core
+    (`h_op`: tables, globals, upvalue cells, concat, slow arithmetic and compares, handlers)
+    runs the interpreter's own semantics in a helper. Calls run through `h_call` in a nested
+    dispatch (`Thread::call_at`), whose callee may again be native; when calls may not nest
+    (inside a coroutine, or native stack headroom low) the call exits and the interpreter makes
+    it. `Return` exits with `EXIT_RETURN` and the loop returns; `TailCall`, `Varargs`, `Yield`
+    and `Deopt` extension ops exit with `EXIT_RESUME` at their pc. Throws from helpers exit with
+    `EXIT_THROW` at the throwing pc and unwind through the interpreter's handlers (`Site::raised`
+    says whether the instruction raised it or a callee did). Every exit writes the unboxed
+    registers back to their slots, so the interpreter's state is exact at the exit pc.
+  - *Tier-up* (`run.rs`): `enter` reports whether to run the callee natively (`on_entry`:
+    compiles after `FN_CALLS_PER_OP * code.len()` calls, at once when eager or when a loop asked
+    for it); `JumpBack` / `ForNLoop` / `ForGenLoop` tick boundaries call `on_backedge`, which
+    compiles and returns the OSR entry of that header. Compiles go through a `CompileSlot`
+    (synchronous by default, on `exec::native::worker` with `JitMode::Background`); executable
+    memory starvation backs off through `exec::tier::Starvation`.
+- **`exec::native`**: `lumen-codegen` IR to runnable code for every front end (moved from JS's
+  JIT): `PTR` / `PTR_MEM` / `HANDLE_AS_I64`, the per-target backend (`config`, `generate` (pure,
+  may run on the worker), `load` with eviction retries on `EXEC_EXHAUSTED`; machine code on
+  x86-64 / AArch64 / ARM Linux, a module through the embedder's `WasmHost` on wasm32), and the
+  background `worker` thread. JS keeps its stack-bytecode translator, which is tied to its
+  value tags, `Gc` header and stack bytecode.
 
 ## Phases
 

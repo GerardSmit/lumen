@@ -14,6 +14,7 @@
 //! See `docs/lumen-vm.md` (`bytecode`).
 
 pub mod insn;
+pub mod jit;
 mod lang;
 pub mod op;
 mod proto;

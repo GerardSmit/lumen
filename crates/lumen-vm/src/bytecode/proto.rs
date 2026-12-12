@@ -8,6 +8,7 @@ use std::rc::Rc;
 use super::insn::{self, decode, Insn, Insns, D_MAX, D_MIN, E_MAX, E_MIN};
 use super::op::{Aux, Format, Op, CAPTURE_REG, CAPTURE_UPVAL, CMP_NEGATE, EXT_BASE};
 use super::Lang;
+use super::jit::ProtoJit;
 use crate::exec::tier::TierCounters;
 use crate::exec::IcPages;
 
@@ -27,6 +28,8 @@ pub struct Proto<L: Lang> {
     pub ics: IcPages<L::Ic, IC_WAYS>,
     pub ic_count: u32,
     pub tier: TierCounters,
+    /// Native code and its tier bookkeeping (see [`jit`](super::jit)).
+    pub jit: ProtoJit,
     pub nparams: u8,
     pub vararg: bool,
     /// Registers the frame needs.
@@ -356,6 +359,7 @@ impl<L: Lang> Builder<L> {
             ics: IcPages::new(ics as usize * IC_WAYS),
             ic_count: ics,
             tier: TierCounters::default(),
+            jit: ProtoJit::default(),
             nparams,
             vararg,
             max_stack,
