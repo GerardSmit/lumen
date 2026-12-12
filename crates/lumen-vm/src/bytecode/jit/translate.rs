@@ -8,13 +8,15 @@ use lumen_codegen::{
 use super::analyze::{self, Analysis, Assume, Kind, RegSet};
 use super::helpers::{self, arith_index};
 use super::layout::{layout, Layout};
-use super::{off, ExtJit, JitSpec, Truth, EXIT_DONE};
+use super::{off, ExtJit, JitSpec, Truth, EXIT_DONE, EXIT_SUSPEND, STATUS_SUSPEND};
 use crate::bytecode::insn::Insn;
 use crate::bytecode::op::{ArithOp, CmpOp, Op, CMP_NEGATE};
 use crate::bytecode::{Lang, Proto};
 use crate::exec::native::{PTR, PTR_MEM};
 use crate::exec::tier::{exit, EXIT_ENTRY_FAIL, EXIT_RESUME, EXIT_RETURN, EXIT_THROW};
 use crate::value::{VmValue, VALUE_LAYOUT};
+
+mod table;
 
 const VS: i32 = VALUE_LAYOUT.size as i32;
 const PAYLOAD: i32 = VALUE_LAYOUT.payload_offset as i32;
@@ -322,6 +324,10 @@ impl<L: Lang> Tr<'_, '_, L> {
         let tw = self.i64c(exit(pc, EXIT_THROW) as i64);
         let rw = self.i64c(exit(pc, EXIT_RESUME) as i64);
         let w = self.fb.select(thrown, tw, rw);
+        let three = self.i32c(STATUS_SUSPEND as i64);
+        let suspended = self.fb.icmp(IntCC::Eq, st, three);
+        let sw = self.i64c(exit(pc, EXIT_SUSPEND) as i64);
+        let w = self.fb.select(suspended, sw, w);
         self.exit_word(w);
         self.fb.switch_to_block(cont);
     }
@@ -893,6 +899,11 @@ impl<L: Lang> Tr<'_, '_, L> {
                 }
                 self.fb.switch_to_block(join);
             }
+            Op::GetIndex if self.get_index_inlines(insn) => self.get_index_inline(pc, insn)?,
+            Op::SetIndex if self.set_index_inlines(insn) => self.set_index_inline(pc, insn)?,
+            Op::Len if self.len_inlines(insn) => self.len_inline(pc, insn)?,
+            Op::GetField if self.get_field_inlines(insn) => self.get_field_inline(pc, insn)?,
+            Op::SetField if self.set_field_inlines(insn) => self.set_field_inline(pc, insn)?,
             Op::GetUpvalCell | Op::SetUpvalCell | Op::NewCell | Op::GetCell | Op::SetCell | Op::NewClosure
             | Op::GetGlobal | Op::SetGlobal | Op::GetIndex | Op::SetIndex | Op::GetField | Op::SetField
             | Op::Method | Op::Len | Op::Concat | Op::PushHandler | Op::PopHandler => {

@@ -3,12 +3,12 @@
 //! hooks (the same fast-then-slow sequence as the dispatch loop), write results to the frame's
 //! slots, refresh `frame.slots` (a hook may grow the stack) and return a status.
 
-use super::{Frame, STATUS_DEOPT};
+use super::{Frame, STATUS_DEOPT, STATUS_SUSPEND};
 use crate::bytecode::insn::{a_of, b_of, c_of, Insn};
 use crate::bytecode::step;
-use crate::bytecode::lang::{ExtCtx, ExtFlow, IterStep, VmError};
+use crate::bytecode::lang::{Callee, ExtCtx, ExtFlow, IterStep, NativeRet, VmError};
 use crate::bytecode::op::{ArithOp, Aux, CmpOp, Op};
-use crate::bytecode::run::pop_return;
+use crate::bytecode::run::{finish_native, native, pop_return, suspend_values};
 use crate::bytecode::thread::{call_at, Thread};
 use crate::bytecode::{Closure, Lang, Proto};
 use crate::exec::{STATUS_OK, STATUS_THROW};
@@ -280,20 +280,47 @@ pub(super) unsafe extern "C" fn h_truthy<L: Lang>(f: *mut Frame<L>, pc: u32, r: 
 }
 
 /// The `Call` at `pc`: the callee runs to completion (a bytecode callee in a nested dispatch
-/// loop, its native code if it has some), results placed as the interpreter places them.
+/// loop, its native code if it has some), results placed as the interpreter places them. On a
+/// coroutine thread only natives run here, and only from the coroutine's own loop: a native
+/// that yields suspends the thread ([`STATUS_SUSPEND`], the first value in `frame.exception`).
 pub(super) unsafe extern "C" fn h_call<L: Lang>(f: *mut Frame<L>, pc: u32) -> u32 {
     let (lang, th) = parts(f);
-    if !calls_may_nest(th) {
-        return STATUS_DEOPT;
-    }
     let p = proto(f);
     let w = p.code[pc as usize];
     let (base, _) = window(th);
     let (a, b, c) = (a_of(w), b_of(w), crate::bytecode::insn::c_of(w));
     let func = base + a;
     let nargs = if b != 0 { b - 1 } else { th.top.saturating_sub(func + 1) };
+    let want = c as i32 - 1;
+    if !calls_may_nest(th) {
+        let native_here = th.yieldable
+            && th.nest == 1
+            && matches!(L::callee(&th.stack[func]), Callee::Native)
+            && lumen_common::stack::headroom().is_some_and(|r| r > CALL_HEADROOM);
+        if !native_here {
+            return STATUS_DEOPT;
+        }
+        th.frames.last_mut().unwrap_unchecked().pc = pc + 1;
+        return match native(lang, th, func, nargs) {
+            Ok(NativeRet::Return(n)) => {
+                finish_native(th, func, n, want);
+                refresh(f, th);
+                STATUS_OK
+            }
+            Ok(NativeRet::Yield(n)) => {
+                let top = th.top;
+                let n = n.min(top - func);
+                let v = suspend_values(th, top - n, n, func, want);
+                th.clear(func, top);
+                refresh(f, th);
+                (*f).exception = v;
+                STATUS_SUSPEND
+            }
+            Err(e) => fail(f, th, e),
+        };
+    }
     th.frames.last_mut().unwrap_unchecked().pc = pc + 1;
-    let r = call_at(lang, th, func, nargs, c as i32 - 1);
+    let r = call_at(lang, th, func, nargs, want);
     match r {
         Ok(()) => {
             refresh(f, th);
@@ -377,3 +404,11 @@ pub(super) type H2<L> = unsafe extern "C" fn(*mut Frame<L>, u32, u32) -> u32;
 pub(super) type HDrop<L> = unsafe extern "C" fn(*mut Frame<L>, u32);
 /// `h_finish`.
 pub(super) type HFinish<L> = unsafe extern "C" fn(*mut Frame<L>, u64);
+
+/// Drop the value whose two words native code moved out of memory it overwrote.
+pub(super) unsafe extern "C" fn h_drop_words<L: Lang>(w0: u64, w1: u64) {
+    drop(std::mem::transmute_copy::<[u64; 2], L::Value>(&[w0, w1]));
+}
+
+/// `h_drop_words`.
+pub(super) type HDropWords = unsafe extern "C" fn(u64, u64);

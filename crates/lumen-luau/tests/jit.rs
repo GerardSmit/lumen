@@ -1,0 +1,253 @@
+//! Native code's inline paths (`Lang::JIT_TABLE` array access and `#`, natives called from
+//! native code on a coroutine): every script runs with every function compiled at its first
+//! entry or loop backedge, so guards compiled for one shape of table meet others.
+
+mod common;
+use common::*;
+use lumen_luau::Value;
+
+/// Run `src` as the main thread (a coroutine, as the CLI runs scripts) with eager compilation.
+fn run(src: &str) -> Vec<Value> {
+    // SAFETY: every test of this binary sets the same value before any runtime reads it.
+    std::env::set_var("LUMEN_VM_JIT", "eager");
+    let mut rt = rt();
+    let f = rt.load(src.as_bytes(), "=jit").unwrap_or_else(|e| panic!("{}", e.message()));
+    rt.run_main(f, &[]).unwrap_or_else(|e| panic!("{}", e.message()))
+}
+
+fn run_err(src: &str) -> String {
+    std::env::set_var("LUMEN_VM_JIT", "eager");
+    let mut rt = rt();
+    let f = rt.load(src.as_bytes(), "=jit").unwrap_or_else(|e| panic!("{}", e.message()));
+    match rt.run_main(f, &[]) {
+        Ok(v) => panic!("expected an error, got {v:?}"),
+        Err(e) => e.message(),
+    }
+}
+
+#[test]
+fn array_reads_out_of_bounds_and_odd_keys() {
+    let got = run(r#"
+        local function get(t, k) return t[k] end
+        local t = {10, 20, 30}
+        local s = 0
+        for i = 1, 3 do s = s + get(t, i) end
+        return s, get(t, 0), get(t, 4), get(t, -1), get(t, 1.5), get(t, 0/0), get(t, 2^40),
+            get(t, 2.0), get(t, "1"), get({}, 1)
+    "#);
+    check(&got, &[n(60.0), Value::Nil, Value::Nil, Value::Nil, Value::Nil, Value::Nil, Value::Nil, n(20.0), Value::Nil, Value::Nil]);
+}
+
+#[test]
+fn array_writes_out_of_bounds_grow_the_table() {
+    let got = run(r#"
+        local t = {}
+        local s = 0
+        for i = 1, 100 do
+            t[i] = i
+            s = s + #t
+        end
+        local u = {}
+        for i = 1, 50 do u[#u + 1] = i * 2 end
+        t[0] = "zero"
+        t[1.0] = "one"
+        t[2.5] = "half"
+        return s, #t, #u, u[50], t[0], t[1], t[2.5], t[100]
+    "#);
+    check(&got, &[n(5050.0), n(100.0), n(50.0), n(100.0), s("zero"), s("one"), s("half"), n(100.0)]);
+}
+
+#[test]
+fn holes_and_nil() {
+    let got = run(r#"
+        local function get(t, k) return t[k] end
+        local function set(t, k, v) t[k] = v end
+        local t = {1, nil, 3, nil}
+        local a, b = get(t, 2), get(t, 4)
+        set(t, 1, nil)
+        set(t, 3, false)
+        return a, b, get(t, 1), get(t, 3), rawlen(t) <= 4
+    "#);
+    check(&got, &[Value::Nil, Value::Nil, Value::Nil, Value::Bool(false), Value::Bool(true)]);
+}
+
+#[test]
+fn metatable_added_after_compilation() {
+    let got = run(r#"
+        local function get(t, k) return t[k] end
+        local function set(t, k, v) t[k] = v end
+        local t = {1, nil, 3}
+        get(t, 1); get(t, 2); set(t, 1, 1)
+        local seen = {}
+        setmetatable(t, {
+            __index = function(_, k) return "idx" .. k end,
+            __newindex = function(tt, k, v) seen[#seen + 1] = k; rawset(tt, k, v * 10) end,
+        })
+        local r1, r2 = get(t, 1), get(t, 2)
+        set(t, 1, 5)
+        set(t, 2, 7)
+        return r1, r2, rawget(t, 1), rawget(t, 2), #seen, seen[1]
+    "#);
+    check(&got, &[n(1.0), s("idx2"), n(5.0), n(70.0), n(1.0), n(2.0)]);
+}
+
+#[test]
+fn readonly_tables_refuse_inline_writes() {
+    let msg = run_err(r#"
+        local function set(t, k, v) t[k] = v end
+        local t = {1, 2, 3}
+        set(t, 1, 1)
+        table.freeze(t)
+        set(t, 2, 5)
+    "#);
+    assert!(msg.contains("readonly"), "{msg}");
+}
+
+#[test]
+fn len_respects_metamethods() {
+    let got = run(r#"
+        local function len(t) return #t end
+        local t = {1, 2, 3}
+        local a = len(t)
+        setmetatable(t, {__len = function() return 42 end})
+        local b = len(t)
+        setmetatable(t, {})
+        local c = len(t)
+        return a, b, c, len("abcd")
+    "#);
+    check(&got, &[n(3.0), n(42.0), n(3.0), n(4.0)]);
+}
+
+#[test]
+fn array_part_grows_inside_the_loop() {
+    let got = run(r#"
+        local t = {}
+        local s = 0
+        for i = 1, 1000 do
+            t[#t + 1] = i
+            s = s + t[i] + #t
+        end
+        local u = {}
+        for i = 1, 300 do u[i] = tostring(i) end
+        local cat = 0
+        for i = 1, #u do cat = cat + #u[i] end
+        return s, cat
+    "#);
+    check(&got, &[n(1001000.0), n(792.0)]);
+}
+
+#[test]
+fn element_kinds_round_trip() {
+    let got = run(r#"
+        local function copy(src, dst)
+            for i = 1, #src do dst[i] = src[i] end
+            return dst
+        end
+        local f = function() return 7 end
+        local src = {1.5, "s", true, false, {8}, f, vector.create(1, 2, 3), 0/0}
+        local d = copy(src, {0, 0, 0, 0, 0, 0, 0, 0})
+        return d[1], d[2], d[3], d[4], d[5][1], d[6](), d[7].y, d[8] ~= d[8], d[5] == src[5]
+    "#);
+    check(
+        &got,
+        &[n(1.5), s("s"), Value::Bool(true), Value::Bool(false), n(8.0), n(7.0), n(2.0), Value::Bool(true), Value::Bool(true)],
+    );
+}
+
+#[test]
+fn overwritten_elements_are_released() {
+    std::env::set_var("LUMEN_VM_JIT", "eager");
+    let mut rt = rt();
+    let f = rt
+        .load(
+            br#"
+        local t = {0, 0, 0, 0}
+        for i = 1, 2000 do
+            t[i % 4 + 1] = {i}
+            t[(i + 1) % 4 + 1] = "s" .. i
+        end
+        for i = 1, 4 do t[i] = 0 end
+        return t
+    "#,
+            "=jit",
+        )
+        .unwrap();
+    let before = lumen_luau::obj::live_objects();
+    let r = rt.run_main(f, &[]).unwrap();
+    drop(r);
+    let after = lumen_luau::obj::live_objects();
+    assert!(after - before < 50, "{before} -> {after}");
+}
+
+#[test]
+fn natives_yield_out_of_native_code() {
+    let got = run(r#"
+        local function inner(i) return coroutine.yield(i) end
+        local co = coroutine.wrap(function()
+            local s = 0
+            for i = 1, 50 do
+                s = s + coroutine.yield(i) + inner(i)
+                s = s + #tostring(i)
+            end
+            return -s
+        end)
+        local last = co()
+        local n = 0
+        while last > 0 do
+            n = n + 1
+            last = co(2)
+        end
+        return last, n
+    "#);
+    check(&got, &[n(-(50.0 * 4.0 + 91.0)), n(100.0)]);
+}
+
+#[test]
+fn natives_from_native_code_on_the_main_thread() {
+    let got = run(r#"
+        local s = 0
+        for i = 1, 200 do s = s + #tostring(i) + select('#', i, i) end
+        return s
+    "#);
+    check(&got, &[n(492.0 + 400.0)]);
+}
+
+#[test]
+fn field_caches_follow_the_table() {
+    let got = run(r#"
+        local function get(o) return o.x end
+        local function set(o, v) o.x = v end
+        local a, b = {x = 1}, {y = 0, x = 2}
+        local r = get(a) + get(a) + get(b) + get(b)
+        set(a, "s"); set(a, {}); set(b, 5); set(a, 7)
+        local seen
+        local c = {x = 1}
+        set(c, 2); set(c, nil)
+        setmetatable(c, {__index = function(_, k) return "idx" .. k end, __newindex = function(_, k, v) seen = v end})
+        local miss = get(c)
+        set(c, 9)
+        local frozen = table.freeze({x = 1})
+        local ok = pcall(set, frozen, 3)
+        return r, get(a), get(b), miss, seen, rawget(c, "x"), ok, frozen.x
+    "#);
+    check(&got, &[n(6.0), n(7.0), n(5.0), s("idxx"), n(9.0), Value::Nil, Value::Bool(false), n(1.0)]);
+}
+
+#[test]
+fn field_writes_clear_known_absent_metamethods() {
+    let got = run(r#"
+        local mt = {}
+        -- Called through a table so the compiler does not inline it: one cache site.
+        local setlen = ({function(m, v) m.__len = v end})[1]
+        setlen(mt, 1)
+        setlen(mt, nil)
+        local t = setmetatable({1, 2}, mt)
+        local function len(o) return #o end
+        local before = len(t)
+        setlen(mt, false)
+        return before, pcall(len, t)
+    "#);
+    check(&got[..2], &[n(2.0), Value::Bool(false)]);
+}
+
+

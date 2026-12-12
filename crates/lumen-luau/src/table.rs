@@ -267,6 +267,20 @@ fn next_key_eq(nk: &Value, k: &Value) -> bool {
     }
 }
 
+/// Offsets inside a [`Table`] native code reads (`Lang::JIT_TABLE`): the array part (a
+/// `PackedVec`), the metatable (a nullable pointer word), the frozen flag, the hash part (a
+/// `Vec<Node>`; field inline caches hold a node index plus one) and the known-absent
+/// metamethod bits (cleared by a write).
+pub const JIT_ARR: usize = std::mem::offset_of!(Table, arr);
+pub const JIT_META: usize = std::mem::offset_of!(Table, meta);
+pub const JIT_READONLY: usize = std::mem::offset_of!(Table, readonly);
+pub const JIT_NODES: usize = std::mem::offset_of!(Table, nodes);
+pub const JIT_TM_ABSENT: usize = std::mem::offset_of!(Table, tm_absent);
+pub const JIT_NODE_SIZE: usize = std::mem::size_of::<Node>();
+pub const JIT_NODE_KEY: usize = std::mem::offset_of!(Node, key);
+pub const JIT_NODE_VAL: usize = std::mem::offset_of!(Node, val);
+const _: () = assert!(std::mem::size_of::<Option<Gc<Obj>>>() == 8 && std::mem::size_of::<bool>() == 1);
+
 impl Table {
     pub fn new() -> Table {
         Table::default()
