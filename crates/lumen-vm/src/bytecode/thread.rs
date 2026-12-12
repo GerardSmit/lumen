@@ -496,8 +496,12 @@ pub(super) fn call_at<L: Lang>(
                 let mut pending = None;
                 if nat {
                     // Run the callee's native code here; the dispatch loop only finishes what it
-                    // leaves (a resume exit or a throw).
-                    match jit::run(lang, th, 0) {
+                    // leaves (a resume exit or a throw). It runs as a nested loop: natives it calls
+                    // may not suspend the thread.
+                    th.nest += 1;
+                    let out = jit::run(lang, th, 0);
+                    th.nest -= 1;
+                    match out {
                         Outcome::Return(src, n) => {
                             // SAFETY: the callee frame is innermost; its results are in the stack.
                             let (f, count) = unsafe { pop_return(th, src, n) };
@@ -510,6 +514,7 @@ pub(super) fn call_at<L: Lang>(
                         }
                         Outcome::Resume => {}
                         Outcome::Throw(e, at, raised) => pending = Some((e, at, raised)),
+                        Outcome::Suspend(_) => unreachable!("nested native code does not suspend"),
                     }
                 }
                 th.nest += 1;

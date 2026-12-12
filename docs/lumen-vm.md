@@ -220,7 +220,7 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
   the generator), `ext` (`ExtCtx` → `ExtFlow::{Next, Jump, Suspend}`), `vm_error(VmError)`,
   `throw_at(exc, Site)` (once where raised, once per caller frame passed: positions,
   tracebacks), `catchable`, `hot_entry` / `hot_backedge` (tier hooks of languages without `JIT`),
-  `frame_pool`; JIT description: `JIT`, `jit_mode`, `jit_ext`, `jit_helper` (see `jit` below). Defaulted
+  `frame_pool`; JIT description: `JIT`, `JIT_TABLE`, `jit_mode`, `jit_ext`, `jit_helper` (see `jit` below). Defaulted
   hooks a language may override: `get/set_global_fast_in` / `_slow_in` and `new_closure_in`
   (per-closure environments, `getfenv`/`setfenv`), `for_coerce` (numeric `for` operands that
   convert to numbers), `gc_step` (a collection point after allocating stores: `Concat`,
@@ -251,8 +251,10 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
   tier-up, OSR into the loop) the numeric loop runs in 10 ms (JS JIT: 9 ms), fib(30) in 39-41 ms
   (JS JIT: 46 ms) and the closure calls in 14-15 ms (JS JIT: 5 ms) with direct native calls.
   Luau (`lumen-luau` CLI, `fast`, against upstream `luau`, Release build, interpreter): fib(30)
-  38 ms vs 39 ms, a 10M-turn numeric loop 16 ms vs 44 ms, 1M closure calls 14 ms vs 15 ms; loops
-  bound by table and string helpers (array fill, string keys) stay at about interpreter speed.
+  38 ms vs 39 ms, a 10M-turn numeric loop 16 ms vs 44 ms, 1M closure calls 14 ms vs 15 ms; with inline
+  tables a 1M-element array fill and sum runs in 18 ms (upstream 17.5 ms, interpreter 34 ms), a
+  200k string-key loop in 89-98 ms (upstream 111-123 ms) and string building in 72 ms (upstream
+  92-97 ms; paired runs on a loaded machine).
 - **`jit`**: the shared JIT front end, generic over `Lang` (nothing on the interpreter's fast
   path is dynamic: a language without `Lang::JIT` compiles the old hooks in and nothing else).
   - *Language contract.* `Lang::JIT: Option<JitSpec>` describes the value layout as native code
@@ -284,6 +286,30 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
     (`h_op`: tables, globals, upvalue cells, concat, slow arithmetic and compares, handlers)
     runs the interpreter's own semantics in a helper (`h_one::<OP>` for the common table, global
     and length ops, `h_op` for the rest).
+  - *Inline tables* (`translate/table.rs`). `Lang::JIT_TABLE: Option<TableSpec>` (a separate
+    constant, so languages without it are untouched) describes a language's tables to native
+    code: the table tag, the handle box's borrow state (`GcBox::BORROW_OFFSET`: reads need no
+    mutable borrow, writes no borrow at all), fields that must be zero for an inline write
+    (`write_ok`: metatable, frozen flag) and for a read that finds nothing to yield the empty
+    value (`miss_ok`: metatable), the array part (`ArraySpec`: a `table::PackedVec` of NaN-boxed
+    words at an offset, the key of element 0, and `PackFns::of::<P>()` for the `PackSpec`) and
+    `Len` (`LenSpec`: zero fields and a leaf `len(handle) -> i64`, negative to decline).
+    `GetIndex` / `SetIndex` whose key is a number with an integral value (or an integer) inside
+    the array part run inline: tag, key, bounds, borrow and zero-field guards, then the element
+    read or written as a word. Numbers, the hole, booleans and counted handles whose `by_tag`
+    word is their own convert inline (handles counted inline); anything else (vectors, light
+    userdata) goes through the encoding's leaf `pack` / `unpack`, and a replaced word that owns
+    something is released by its leaf `release` after the store. A written hole or handle
+    clears the vector's `plain` / `flat` proofs (`PACKED_PLAIN`, `PACKED_FLAT`). Any failed
+    guard runs the op's helper, which has the interpreter's semantics (metamethods, growth,
+    hash keys, errors), and nothing is written before the last guard. `GetField` / `SetField`
+    with a constant key whose value is a counted handle use `FieldSpec`: the table's entry
+    vector (data pointer and length words, `vec_layout()` measures a `Vec`), entry size and key
+    / value offsets; the site's first cache cell (a `u32`) names entry `k + 1`, and an entry
+    whose key is bit for bit the constant is a hit. The value is copied (counted inline) or
+    replaced (the old one released inline, its last reference by `h_drop_words`), and a write
+    zeroes `write_clear` (Luau: the known-absent metamethod bits). Luau interns the string
+    constants of each chunk it loads, so the caches hit across its functions.
   - *Calls.* A `Call` with a known argument count whose callee is a closure with native code
     (`ProtoJit::dentry`, non-vararg prototypes) is a direct call: the call site checks the
     callee's tag (and kind byte), argument count, the depth limit, frame capacity and register
@@ -297,8 +323,13 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
     the exit to the innermost prototype and the interpreter continues the callee, then its
     callers. Retired code stays alive (`ProtoJit::old`) because direct activations hold no
     reference to it. Everything else (natives, other callees, a full slab) runs through `h_call`
-    in a nested dispatch (`Thread::call_at`); when calls may not nest (inside a coroutine, or
-    native stack headroom low) it exits and the interpreter makes the call. `Return` otherwise
+    in a nested dispatch (`Thread::call_at`, which counts native code it runs as a nested loop);
+    when calls may not nest (inside a coroutine, or native stack headroom low) it exits and the
+    interpreter makes the call, except for natives called from a coroutine's own loop
+    (`nest == 1`): they run in the helper, and one that yields (`NativeRet::Yield`) parks its
+    values as the loop would and returns `STATUS_SUSPEND`; native code exits with
+    `EXIT_SUSPEND` (the first value in `frame.exception`, handed up through directly called
+    frames like an exception) and the loop suspends the thread (`Outcome::Suspend`). `Return` otherwise
     exits with `EXIT_RETURN` and the loop returns; `TailCall`, `Varargs`, `Yield`
     and `Deopt` extension ops exit with `EXIT_RESUME` at their pc. Throws from helpers exit with
     `EXIT_THROW` at the throwing pc and unwind through the interpreter's handlers (`Site::raised`

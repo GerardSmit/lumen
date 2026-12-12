@@ -216,7 +216,7 @@ pub(super) unsafe fn finish_native<L: Lang>(th: &mut Thread<L>, func: usize, n: 
 /// Park the thread at a suspension: the first value is the suspension's, the rest go to `out`.
 #[cold]
 #[inline(never)]
-fn suspend_values<L: Lang>(th: &mut Thread<L>, first: usize, n: usize, dst: usize, want: i32) -> L::Value {
+pub(super) fn suspend_values<L: Lang>(th: &mut Thread<L>, first: usize, n: usize, dst: usize, want: i32) -> L::Value {
     th.out.clear();
     let mut v = L::Value::default();
     for i in 0..n {
@@ -455,6 +455,7 @@ pub(super) fn dispatch<L: Lang>(
                             pending = Some((e, at, raised));
                             continue 'outer;
                         }
+                        Outcome::Suspend(v) => return Ok(Exit::Suspend(Suspend::Yield(v))),
                     }
                 }};
             }

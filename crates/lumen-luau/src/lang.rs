@@ -17,7 +17,9 @@ use lumen_vm::bytecode::{
     self as bc, ArithOp, Builder, CallOther, Callee, Closure, CmpOp, ExtCtx, ExtFlow, Exit, ForPart,
     IterStep, Lang, NativeCall, NativeRet, Op, Proto, Site, VmError,
 };
-use lumen_vm::bytecode::jit::{CallSpec, CellSpec, ExtJit, JitSpec, RcSpec, Truth};
+use lumen_vm::bytecode::jit::{
+    vec_layout, ArraySpec, CallSpec, CellSpec, ExtJit, FieldSpec, JitSpec, LenSpec, PackFns, RcSpec, TableSpec, Truth, Width, Zero,
+};
 use lumen_vm::exec::{IcSlot, Suspend};
 use lumen_vm::heap::{Gc, GcBox};
 use lumen_vm::string::ByteStr;
@@ -29,7 +31,7 @@ use crate::obj::{alloc, own_metatable, table, table_mut, CoStatus, LuauFn, Obj, 
 use crate::ops;
 use crate::runtime::{Runtime, VmThread, MAX_CALLS, MAX_NATIVE_DEPTH};
 use crate::table::{Table, Tm};
-use crate::value::Value;
+use crate::value::{LuauPack, Value};
 
 /// What a prototype carries for positions and traces.
 pub struct ProtoInfo {
@@ -92,9 +94,35 @@ pub fn chunk_id(name: &str) -> String {
     }
 }
 
+thread_local! {
+    /// The string constants of the chunk being loaded, by content: one object per distinct
+    /// string, so field inline caches (which compare key identity) hit across its functions.
+    static CHUNK_STRS: std::cell::RefCell<Option<std::collections::HashMap<Vec<u8>, ByteStr>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Interns the string constants of every compile while alive (see `CHUNK_STRS`).
+struct InternScope;
+
+impl InternScope {
+    fn new() -> InternScope {
+        CHUNK_STRS.with(|m| *m.borrow_mut() = Some(Default::default()));
+        InternScope
+    }
+}
+
+impl Drop for InternScope {
+    fn drop(&mut self) {
+        CHUNK_STRS.with(|m| *m.borrow_mut() = None);
+    }
+}
+
 impl CompileTarget for Runtime {
     fn str_const(s: &[u8]) -> Value {
-        Value::str(s)
+        CHUNK_STRS.with(|m| match &mut *m.borrow_mut() {
+            Some(map) => Value::Str(map.entry(s.to_vec()).or_insert_with(|| ByteStr::from_bytes(s)).clone()),
+            None => Value::str(s),
+        })
     }
 
     fn class_const(shape: &crate::compile::ClassShape<'_>) -> Value {
@@ -341,8 +369,10 @@ impl Runtime {
     /// Compile `src` as a function in the current global environment.
     pub fn load(&mut self, src: &[u8], chunk: &str) -> LResult<Value> {
         let body = crate::parser::parse(src, chunk).map_err(|e| compile_error(chunk, e.line, &e.msg))?;
+        let interned = InternScope::new();
         let mut p = compile_with::<Runtime>(&body, chunk, &self.compile_opts)
             .map_err(|e| compile_error(chunk, e.line, &e.msg))?;
+        drop(interned);
         let env = self.globals.clone();
         if table(&env).safeenv {
             self.resolve_imports(&mut p, &env);
@@ -739,6 +769,58 @@ fn closure_offset() -> i32 {
     kind_offset() + (std::mem::offset_of!(Variant, f) + std::mem::offset_of!(LuauFn, cl)) as i32
 }
 
+/// From a table handle to its `Table` (`ObjKind::Table`, `repr(u8)`).
+fn table_offset() -> i32 {
+    #[repr(C)]
+    struct Variant {
+        tag: u8,
+        t: Table,
+    }
+    kind_offset() + std::mem::offset_of!(Variant, t) as i32
+}
+
+fn arr_offset() -> i32 {
+    table_offset() + crate::table::JIT_ARR as i32
+}
+
+fn meta_offset() -> i32 {
+    table_offset() + crate::table::JIT_META as i32
+}
+
+fn readonly_offset() -> i32 {
+    table_offset() + crate::table::JIT_READONLY as i32
+}
+
+fn nodes_ptr_offset() -> i32 {
+    table_offset() + crate::table::JIT_NODES as i32 + vec_layout().0
+}
+
+fn nodes_len_offset() -> i32 {
+    table_offset() + crate::table::JIT_NODES as i32 + vec_layout().1
+}
+
+fn tm_absent_offset() -> i32 {
+    table_offset() + crate::table::JIT_TM_ABSENT as i32
+}
+
+fn borrow_offset() -> i32 {
+    GcBox::<Obj>::BORROW_OFFSET as i32
+}
+
+const NO_META: Zero = Zero {
+    offset: meta_offset,
+    width: Width::U64,
+};
+
+/// `#t` for native code: called on a table handle with no mutable borrow live.
+unsafe extern "C" fn jit_len(h: *const u8) -> i64 {
+    let b = &*(h as *const GcBox<Obj>);
+    match &(*b.as_ptr()).kind {
+        ObjKind::Table(t) => t.len() as i64,
+        _ => -1,
+    }
+}
+
 /// From a cell handle to the cell's value (measured: `ObjKind::Upval`'s field placement).
 fn cell_offset() -> i32 {
     let cell = Value::Userdata(alloc(ObjKind::Upval(Upval { value: Value::Nil })));
@@ -794,6 +876,39 @@ impl Lang for Runtime {
             closure: closure_offset,
         }),
         int_tag: None,
+    });
+
+    const JIT_TABLE: Option<TableSpec> = Some(TableSpec {
+        tag: 5,
+        borrow: Some(borrow_offset),
+        write_ok: &[
+            NO_META,
+            Zero {
+                offset: readonly_offset,
+                width: Width::U8,
+            },
+        ],
+        miss_ok: &[NO_META],
+        array: Some(ArraySpec {
+            vec: arr_offset,
+            base: 1,
+            words: PackFns::of::<LuauPack>(),
+        }),
+        len: Some(LenSpec {
+            ok: &[NO_META],
+            len: jit_len,
+        }),
+        field: Some(FieldSpec {
+            entries: nodes_ptr_offset,
+            count: nodes_len_offset,
+            entry_size: crate::table::JIT_NODE_SIZE as i32,
+            key: crate::table::JIT_NODE_KEY as i32,
+            val: crate::table::JIT_NODE_VAL as i32,
+            write_clear: &[Zero {
+                offset: tm_absent_offset,
+                width: Width::U8,
+            }],
+        }),
     });
 
     fn jit_ext(insn: &bc::Insn) -> ExtJit {
@@ -954,6 +1069,11 @@ impl Lang for Runtime {
                 self.gc_debt(s.len());
                 return Ok(Value::Str(s));
             }
+        }
+        if (first..first + n).all(|i| matches!(th.slot(i), Value::Str(_) | Value::Num(_))) {
+            let s = ops::concat_plain((first..first + n).map(|i| th.slot(i)));
+            self.gc_debt(s.len());
+            return Ok(Value::Str(s));
         }
         let vals: Vec<Value> = (first..first + n).map(|i| th.slot(i).clone()).collect();
         self.th = th;

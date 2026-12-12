@@ -201,24 +201,36 @@ pub fn concat(rt: &mut Runtime, a: &Value, b: &Value) -> LResult<Value> {
     first_result(rt, &tm, &[a.clone(), b.clone()])
 }
 
-/// `v1 .. v2 .. ... .. vn` (`luaV_concat`): right to left, runs of strings / numbers joined at
-/// once, `__concat` for the rest.
-pub fn concat_all(rt: &mut Runtime, vals: &[Value]) -> LResult<Value> {
-    if vals.iter().all(|v| matches!(v, Value::Str(_) | Value::Num(_))) {
-        let mut out = String::new();
-        let mut bytes: Vec<u8> = Vec::new();
+thread_local! {
+    static CONCAT_BUF: std::cell::RefCell<(Vec<u8>, String)> = const { std::cell::RefCell::new((Vec::new(), String::new())) };
+}
+
+/// The concatenation of strings and numbers (numbers spelled as `tostring` spells them), built
+/// in a reused buffer so the result is the only allocation.
+pub fn concat_plain<'a>(vals: impl Iterator<Item = &'a Value>) -> ByteStr {
+    CONCAT_BUF.with(|b| {
+        let (bytes, num) = &mut *b.borrow_mut();
+        bytes.clear();
         for v in vals {
             match v {
                 Value::Str(s) => bytes.extend_from_slice(s.as_bytes()),
                 Value::Num(n) => {
-                    out.clear();
-                    crate::number::push_num(&mut out, *n);
-                    bytes.extend_from_slice(out.as_bytes());
+                    num.clear();
+                    push_num(num, *n);
+                    bytes.extend_from_slice(num.as_bytes());
                 }
-                _ => unreachable!(),
+                _ => unreachable!("concat_plain of a value that is no string or number"),
             }
         }
-        return Ok(Value::str(bytes));
+        ByteStr::from_bytes(bytes)
+    })
+}
+
+/// `v1 .. v2 .. ... .. vn` (`luaV_concat`): right to left, runs of strings / numbers joined at
+/// once, `__concat` for the rest.
+pub fn concat_all(rt: &mut Runtime, vals: &[Value]) -> LResult<Value> {
+    if vals.iter().all(|v| matches!(v, Value::Str(_) | Value::Num(_))) {
+        return Ok(Value::Str(concat_plain(vals.iter())));
     }
     let Some(mut acc) = vals.last().cloned() else {
         return Ok(Value::str(""));
@@ -476,6 +488,7 @@ pub fn tostring(rt: &mut Runtime, v: &Value) -> LResult<ByteStr> {
     }
     match v {
         Value::Str(s) => Ok(s.clone()),
+        Value::Num(_) => Ok(concat_plain(std::iter::once(v))),
         v => Ok(ByteStr::from(default_tostring(v))),
     }
 }

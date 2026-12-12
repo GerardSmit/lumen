@@ -62,15 +62,22 @@ use crate::exec::tier::{
     FS_PENDING, MAX_COMPILES, MAX_ENTRY_FAILS, STARVED_BACKOFF,
 };
 use crate::exec::{JitFrame, SAFEPOINT_BUDGET};
-use crate::value::VALUE_LAYOUT;
+use crate::value::{PackLayoutInfo, PackSpec, Packed, VALUE_LAYOUT};
 
 /// A helper status: nothing was done; continue in the interpreter at the op's pc.
 pub const STATUS_DEOPT: u32 = 2;
+/// A helper status: a native the op called yielded; the thread suspends (the first yielded value
+/// in `frame.exception`, the rest in `Thread::out`).
+pub const STATUS_SUSPEND: u32 = 3;
 
 /// An exit kind of the shared JIT: the frame returned in native code (results placed, frame
 /// popped) to a caller that wants exactly the values it returned.
 pub(super) const EXIT_DONE: u64 = 4;
 const _: () = assert!(EXIT_DONE != EXIT_RESUME && EXIT_DONE != EXIT_THROW && EXIT_DONE != EXIT_RETURN && EXIT_DONE != EXIT_ENTRY_FAIL);
+/// An exit kind of the shared JIT: a native called at `pc` yielded; the thread suspends with the
+/// value in `frame.exception` (the frame's pc is past the call).
+pub(super) const EXIT_SUSPEND: u64 = 5;
+const _: () = assert!(EXIT_SUSPEND != EXIT_RESUME && EXIT_SUSPEND != EXIT_THROW && EXIT_SUSPEND != EXIT_RETURN && EXIT_SUSPEND != EXIT_ENTRY_FAIL);
 
 /// Frames of the per-thread slab native code calls native code on ([`Slab`]).
 const SLAB_FRAMES: usize = 128;
@@ -149,6 +156,140 @@ pub struct CallSpec {
 pub struct CellSpec {
     pub tag: u8,
     pub offset: fn() -> i32,
+}
+
+/// Tables native code indexes inline (`Lang::JIT_TABLE`): `GetIndex` / `SetIndex` with a key in
+/// the array part and `Len`, each behind guards that fall back to the op's helper (the
+/// interpreter's semantics) when one fails. Offsets are from a table value's handle pointer;
+/// they are functions because a language may have to measure a layout Rust does not fix.
+#[derive(Clone, Copy, Debug)]
+pub struct TableSpec {
+    /// The tag of table values (a handle payload).
+    pub tag: u8,
+    /// The `u16` borrow state of the handle's box (`heap::GcBox::BORROW_OFFSET`: 0 free,
+    /// `heap::BORROW_MUT` borrowed mutably): inline reads need it below `BORROW_MUT`, inline
+    /// writes need it free.
+    pub borrow: Option<fn() -> i32>,
+    /// Fields that must be zero for an inline write (a metatable, a frozen flag).
+    pub write_ok: &'static [Zero],
+    /// Fields that must be zero for an inline read that finds no element to give the empty
+    /// value (no metatable, so no `__index`). A read that finds an element returns it whatever
+    /// these hold.
+    pub miss_ok: &'static [Zero],
+    pub array: Option<ArraySpec>,
+    pub len: Option<LenSpec>,
+    pub field: Option<FieldSpec>,
+}
+
+/// `GetField` / `SetField` of a table through the site's inline cache ([`TableSpec::field`]).
+/// The table's entries are a vector of `entry_size`-byte entries (its data pointer word at
+/// `entries()`, its `usize` length at `count()`), each with a key value at `key` and a value at
+/// `val`. The site's first cache cell (`Lang::Ic`, a `u32`) holds `k + 1` once entry `k` was
+/// found to hold the constant key; native code takes entry `k` when its key is bit for bit the
+/// constant (tag and handle word; constants with counted handles only). A miss runs the helper,
+/// which refreshes the cell.
+#[derive(Clone, Copy, Debug)]
+pub struct FieldSpec {
+    pub entries: fn() -> i32,
+    pub count: fn() -> i32,
+    pub entry_size: i32,
+    pub key: i32,
+    pub val: i32,
+    /// Fields an inline write zeroes (caches of what the table holds, such as known-absent
+    /// metamethods).
+    pub write_clear: &'static [Zero],
+}
+
+/// Where a `Vec` keeps its data pointer and its length (offsets of words, measured: Rust does
+/// not fix the layout), for [`FieldSpec`] offsets.
+pub fn vec_layout() -> (i32, i32) {
+    let mut v: Vec<u64> = Vec::with_capacity(7);
+    v.extend([1, 2, 3]);
+    let p = v.as_ptr() as usize;
+    // SAFETY: a `Vec` is three words.
+    let words: [usize; 3] = unsafe { std::mem::transmute_copy(&v) };
+    let at = |x: usize| words.iter().position(|&w| w == x).expect("vec layout") as i32 * 8;
+    (at(p), at(3))
+}
+
+/// A field a guard requires to be zero ([`TableSpec`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Zero {
+    pub offset: fn() -> i32,
+    pub width: Width,
+}
+
+/// The width of a [`Zero`] field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Width {
+    U8,
+    U32,
+    U64,
+}
+
+/// The array part of a table ([`TableSpec::array`]): a `table::PackedVec` of NaN-boxed words at
+/// `vec()`; element `k` holds key `base + k` (an integer, or a number with an integral value).
+/// Inside its length every key reads and writes the element: an absent element is the hole
+/// word (and writing the empty value writes it).
+#[derive(Clone, Copy, Debug)]
+pub struct ArraySpec {
+    pub vec: fn() -> i32,
+    pub base: i64,
+    pub words: PackFns,
+}
+
+/// A NaN-boxed word encoding (`value::PackSpec`) as native code uses it: the layout it converts
+/// inline (numbers, the hole, booleans and counted handles whose `by_tag` word is their own),
+/// and leaf functions for the rest. Build it with [`PackFns::of`].
+#[derive(Clone, Copy, Debug)]
+pub struct PackFns {
+    pub layout: PackLayoutInfo,
+    /// The word of a clone of the value at the pointer.
+    pub pack: unsafe extern "C" fn(*const u8) -> u64,
+    /// Write a clone of the value a word holds to the (uninitialized) value at the pointer.
+    pub unpack: unsafe extern "C" fn(u64, *mut u8),
+    /// Release whatever a word owns.
+    pub release: unsafe extern "C" fn(u64),
+}
+
+unsafe extern "C" fn pack_word<P: PackSpec>(v: *const u8) -> u64
+where
+    P::Value: Clone,
+{
+    let p = std::mem::ManuallyDrop::new(Packed::<P>::pack((*(v as *const P::Value)).clone()));
+    p.bits()
+}
+
+unsafe extern "C" fn unpack_word<P: PackSpec>(bits: u64, out: *mut u8) {
+    let p = std::mem::ManuallyDrop::new(Packed::<P>::from_bits(bits));
+    std::ptr::write(out as *mut P::Value, p.unpack());
+}
+
+unsafe extern "C" fn release_word<P: PackSpec>(bits: u64) {
+    drop(Packed::<P>::from_bits(bits));
+}
+
+impl PackFns {
+    /// The functions of encoding `P`, whose values are the language's values.
+    pub const fn of<P: PackSpec>() -> PackFns
+    where
+        P::Value: Clone,
+    {
+        PackFns {
+            layout: P::LAYOUT,
+            pack: pack_word::<P>,
+            unpack: unpack_word::<P>,
+            release: release_word::<P>,
+        }
+    }
+}
+
+/// `Len` of a table whose `ok` fields are zero ([`TableSpec::len`]): `len(handle)` (it runs
+/// with the borrow guard passed), or a negative value to take the helper.
+#[derive(Clone, Copy, Debug)]
+pub struct LenSpec {
+    pub ok: &'static [Zero],
+    pub len: unsafe extern "C" fn(*const u8) -> i64,
 }
 
 impl JitSpec {
@@ -443,6 +584,8 @@ pub(super) enum Outcome<V> {
     /// Throw at instruction `pc` of the innermost frame; `raised` unless it came out of a
     /// bytecode callee.
     Throw(V, usize, bool),
+    /// A native called from native code yielded: suspend the thread with this value.
+    Suspend(V),
 }
 
 /// Run the innermost frame's native code from entry `entry` (0: pc 0, `k`: the `k`-th loop
@@ -483,6 +626,9 @@ pub(super) fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32) -> Outc
     let kind = exit_kind(word);
     if kind == EXIT_DONE {
         return Outcome::Returned(f.func as usize, f.want as usize);
+    }
+    if kind == EXIT_SUSPEND {
+        return Outcome::Suspend(std::mem::take(&mut jf.exception));
     }
     // A callee called directly from native code that did not return is innermost now: it
     // exited and the interpreter continues it (its callers continue after it returns).

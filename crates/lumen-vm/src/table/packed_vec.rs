@@ -108,6 +108,11 @@ unsafe fn drop_elems<E: DenseSlot>(ptr: *mut E, len: usize) {
 
 pub const PACKED_PTR: usize = std::mem::offset_of!(PackedVec<NoSlot>, ptr);
 pub const PACKED_LEN: usize = std::mem::offset_of!(PackedVec<NoSlot>, len);
+/// The `plain` and `flat` proofs (one byte each): native code that writes a hole or a handle
+/// into an element clears them.
+pub const PACKED_PLAIN: usize = std::mem::offset_of!(PackedVec<NoSlot>, plain);
+pub const PACKED_FLAT: usize = std::mem::offset_of!(PackedVec<NoSlot>, flat);
+const _: () = assert!(std::mem::size_of::<Cell<bool>>() == 1);
 
 #[inline]
 fn u32_len(n: usize) -> u32 {

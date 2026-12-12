@@ -13,7 +13,7 @@
 
 use std::cell::Cell;
 
-use super::jit::{ExtJit, JitMode, JitSpec};
+use super::jit::{ExtJit, JitMode, JitSpec, TableSpec};
 use super::op::{ArithOp, CmpOp, Op};
 use super::{Closure, Insn, Proto, Thread};
 use crate::exec::{IcSlot, Suspend};
@@ -500,6 +500,9 @@ pub trait Lang: Sized + 'static {
     /// How the shared JIT front end reads this language's values (see [`JitSpec`]); `None`
     /// keeps every prototype interpreted (the tier hooks still run).
     const JIT: Option<JitSpec> = None;
+    /// The tables native code indexes inline (see [`TableSpec`]); `None` runs every table op
+    /// through its helper.
+    const JIT_TABLE: Option<TableSpec> = None;
     /// Whether and when prototypes compile; read at frame entries, so keep it cheap.
     #[inline(always)]
     fn jit_mode(&self) -> JitMode {
