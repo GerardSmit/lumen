@@ -81,7 +81,7 @@ fn has_custom_new(it: &mut Interp, meta: &Obj) -> bool {
     let type_new = it.lookup_mro(&it.types.type_.clone(), "__new__");
     let own = it.lookup_mro(meta, "__new__");
     match (own, type_new) {
-        (Some(Value::Obj(a)), Some(Value::Obj(b))) => !std::rc::Rc::ptr_eq(&a, &b),
+        (Some(Value::Obj(a)), Some(Value::Obj(b))) => !Obj::ptr_eq(&a, &b),
         (Some(_), None) => true,
         _ => false,
     }
@@ -1103,11 +1103,11 @@ pub mod typesm {
         let class = make_class(it, &meta, "TestClass", "_testcapi", &[], None)?;
         let new = make_class(it, &meta, "MinimalSpecType", "_testcapi", &[class.clone()], None)?;
         let new_meta = it.type_of_obj(&new);
-        if !std::rc::Rc::ptr_eq(&new_meta, &meta) {
+        if !Obj::ptr_eq(&new_meta, &meta) {
             return Err(it.new_exc_str("AssertionError", "Metaclass not set properly!"));
         }
         let subs = it.call_method(&Value::Obj(class), "__subclasses__", Vec::new())?;
-        let found = it.iterate_to_vec(&subs)?.iter().any(|s| matches!(s, Value::Obj(o) if std::rc::Rc::ptr_eq(o, &new)));
+        let found = it.iterate_to_vec(&subs)?.iter().any(|s| matches!(s, Value::Obj(o) if Obj::ptr_eq(o, &new)));
         if !found {
             return Err(it.new_exc_str("AssertionError", "subclasses not set properly!"));
         }

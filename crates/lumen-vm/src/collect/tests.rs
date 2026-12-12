@@ -25,7 +25,8 @@ fn unreachable_cycle_is_freed() {
         Stats {
             marked: 0,
             garbage: 3,
-            resurrected: 0
+            resurrected: 0,
+            retained: 0
         }
     );
     assert_eq!(heap.live_objects(), 0);
@@ -196,7 +197,8 @@ fn finalizer_resurrection_keeps_what_it_reaches() {
         Stats {
             marked: 0,
             garbage: 2,
-            resurrected: 3
+            resurrected: 3,
+            retained: 0
         }
     );
     assert_eq!((host.finalized, host.evicted), (5, 2));
@@ -270,4 +272,79 @@ fn host_side_table_edges_are_internal() {
     assert!(host.evicted.contains(&addr));
     assert!(host.edges.is_empty());
     assert_eq!(heap.live_objects(), 0);
+}
+
+/// A host that resurrects like [`Resurrect`] and keeps the garbage with tag 4.
+struct ResurrectRetain {
+    inner: Resurrect,
+    kept: Vec<Gc<Node>>,
+}
+
+impl CollectHost<Node> for ResurrectRetain {
+    const FINALIZES: bool = true;
+    fn finalize(&mut self, garbage: &[Gc<Node>]) -> bool {
+        self.inner.finalize(garbage)
+    }
+    fn retain(&mut self, garbage: &mut Vec<Gc<Node>>) {
+        let (kept, rest): (Vec<_>, Vec<_>) =
+            garbage.drain(..).partition(|g| g.borrow().tag == 4);
+        self.kept = kept;
+        *garbage = rest;
+    }
+}
+
+#[test]
+fn set_collection_sees_only_the_set() {
+    let heap = new_heap();
+    let drops = Rc::new(Cell::new(0));
+    let n: Vec<Gc<Node>> = (1..=7)
+        .map(|i| heap.alloc_box(Node::counted(i, &drops)))
+        .collect();
+    // In the set: 1 <-> 2 -> 3 (resurrected by the finalizer), 4 <-> 5 (4 retained), and 7,
+    // held from outside by the self-cycle 6, which the collection never looks at.
+    link(&n[0], E::Strong(n[1].clone()));
+    link(&n[1], E::Strong(n[0].clone()));
+    link(&n[1], E::Strong(n[2].clone()));
+    link(&n[3], E::Strong(n[4].clone()));
+    link(&n[4], E::Strong(n[3].clone()));
+    link(&n[5], E::Strong(n[5].clone()));
+    link(&n[5], E::Strong(n[6].clone()));
+    let mut set: Vec<Gc<Node>> = n.iter().filter(|g| g.borrow().tag != 6).cloned().collect();
+    let outside = Gc::as_ptr(&n[5]);
+    drop(n);
+    let mut host = ResurrectRetain {
+        inner: Resurrect {
+            slot: None,
+            finalized: 0,
+            evicted: 0,
+        },
+        kept: Vec::new(),
+    };
+    let stats = collect_set(&heap, &mut set, &mut host);
+    assert_eq!(
+        stats,
+        Stats {
+            marked: 1,
+            garbage: 1,
+            resurrected: 3,
+            retained: 1
+        }
+    );
+    assert_eq!(set.iter().map(|g| g.borrow().tag).collect::<Vec<_>>(), [7, 1, 2, 3]);
+    assert_eq!(host.inner.finalized, 5);
+    assert_eq!(host.kept[0].borrow().edges.len(), 1, "retained garbage is not cleared");
+    // 5 was cleared, but the retained 4 still holds it.
+    assert_eq!(drops.get(), 0);
+    assert!(unsafe { (*outside).gc_refs() == 0 && !(*outside).gc_marked() });
+    for g in &set {
+        assert!(g.gc_refs() == 0 && !g.gc_marked() && !g.gc_in_set());
+    }
+    drop(set);
+    host.inner.slot = None;
+    host.kept.clear();
+    assert_eq!(drops.get(), 2);
+    let stats = collect(&heap, &mut NoHost);
+    assert_eq!(stats.garbage, 5);
+    assert_eq!(heap.live_objects(), 0);
+    assert_eq!(drops.get(), 7);
 }

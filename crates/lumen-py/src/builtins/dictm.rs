@@ -9,7 +9,6 @@ use crate::object::*;
 use crate::vm::*;
 use lumen_bind::{FromArg, Passed, Slot};
 use std::cell::RefCell;
-use std::rc::Rc;
 
 /// A `dict` (or subclass instance): the receiver of the dict methods.
 #[derive(Clone, Copy)]
@@ -432,7 +431,7 @@ fn set_algebra(it: &mut Interp, s: &Obj, others: &[Value], op: BinOp) -> R<Value
         cur = it.set_binop(op, &cur, &o)?.unwrap_or(Value::None);
     }
     if let Value::Obj(c) = &cur {
-        if Rc::ptr_eq(c, s) {
+        if Obj::ptr_eq(c, s) {
             return Ok(set_copy(s));
         }
     }
@@ -730,7 +729,7 @@ impl FrozenSet {
         for x in items {
             it.set_add_obj(&fs, x)?;
         }
-        if Rc::ptr_eq(cls, &it.types.frozenset) {
+        if Obj::ptr_eq(cls, &it.types.frozenset) {
             return Ok(Value::Obj(fs));
         }
         let d = match &fs.kind {

@@ -468,7 +468,7 @@ impl SimpleNamespace {
         let ty = it.type_of_obj(o);
         let exact = it
             .simple_namespace_type()
-            .is_some_and(|t| Rc::ptr_eq(&t, &ty));
+            .is_some_and(|t| Obj::ptr_eq(&t, &ty));
         let name = if exact {
             "namespace".to_string()
         } else {
@@ -541,7 +541,7 @@ impl Interp {
 #[lumen_bind::class(name = "frame")]
 pub struct FrameObj {
     serial: u64,
-    gen: Option<std::rc::Weak<Object>>,
+    gen: Option<WeakObj>,
     dead: Option<Box<Frame>>,
     back: Option<Value>,
     code: Rc<Code>,
@@ -661,7 +661,7 @@ impl Interp {
                 if let Some(o) = &f.fobj {
                     return Value::Obj(o.clone());
                 }
-                f.generator = Some(Rc::downgrade(g));
+                f.generator = Some(Obj::downgrade(g));
                 let v = new_opaque(&self.types.frame, FrameObj::of(f));
                 if let Value::Obj(o) = &v {
                     f.fobj = Some(o.clone());
@@ -673,7 +673,7 @@ impl Interp {
             f.generator
                 .as_ref()
                 .and_then(|w| w.upgrade())
-                .is_some_and(|x| Rc::ptr_eq(&x, g))
+                .is_some_and(|x| Obj::ptr_eq(&x, g))
         });
         match running {
             Some(d) => self.frame_object(d),

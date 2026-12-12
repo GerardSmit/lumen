@@ -7,7 +7,6 @@ use crate::bytecode::UnOp;
 use crate::object::*;
 use crate::vm::*;
 use crate::weak::{self, ProxyData, WeakRefData};
-use std::rc::Rc;
 
 fn weak_target(it: &mut Interp, v: &Value) -> R<Obj> {
     let ok = match v {
@@ -78,9 +77,9 @@ impl WeakRefData {
         };
         let target = weak_target(it, &args[0])?;
         let callback = args.get(1).cloned().unwrap_or(Value::None);
-        if callback.is_none() && Rc::ptr_eq(cls, &type_object::<WeakRefData>(it)) {
+        if callback.is_none() && Obj::ptr_eq(cls, &type_object::<WeakRefData>(it)) {
             for r in weak::live_refs(&target) {
-                let reusable = matches!(&r.cls, Some(c) if Rc::ptr_eq(c, cls))
+                let reusable = matches!(&r.cls, Some(c) if Obj::ptr_eq(c, cls))
                     && with_opaque::<WeakRefData, bool>(&Value::Obj(r.clone()), |d| {
                         d.callback.is_none()
                     })
@@ -93,7 +92,7 @@ impl WeakRefData {
         let v = opaque_instance(
             cls,
             WeakRefData {
-                target: Rc::downgrade(&target),
+                target: Obj::downgrade(&target),
                 callback,
                 hash: None,
             },
@@ -688,7 +687,7 @@ pub mod _weakref {
         let v = opaque_instance(
             &cls,
             ProxyData {
-                target: Rc::downgrade(&target),
+                target: Obj::downgrade(&target),
                 callback,
             },
         );

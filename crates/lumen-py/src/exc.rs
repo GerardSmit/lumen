@@ -67,7 +67,7 @@ impl Interp {
     }
 
     fn format_chain(&mut self, exc: &Obj, seen: &mut Vec<*const Object>, out: &mut String) {
-        seen.push(Rc::as_ptr(exc));
+        seen.push(Obj::as_ptr(exc));
         let (cause, context, suppress, tb) = match &exc.kind {
             Kind::Exception(d) => {
                 let d = d.borrow();
@@ -80,14 +80,14 @@ impl Interp {
             _ => (None, None, false, Vec::new()),
         };
         if let Some(c) = &cause {
-            if !seen.contains(&Rc::as_ptr(c)) {
+            if !seen.contains(&Obj::as_ptr(c)) {
                 self.format_chain(c, seen, out);
                 out.push_str(
                     "\nThe above exception was the direct cause of the following exception:\n\n",
                 );
             }
         } else if let Some(c) = &context {
-            if !suppress && !seen.contains(&Rc::as_ptr(c)) {
+            if !suppress && !seen.contains(&Obj::as_ptr(c)) {
                 self.format_chain(c, seen, out);
                 out.push_str(
                     "\nDuring handling of the above exception, another exception occurred:\n\n",
@@ -256,7 +256,7 @@ impl Interp {
         let hook = d.as_ref().and_then(|d| dict_get_str(d, "excepthook"));
         let original = d.as_ref().and_then(|d| dict_get_str(d, "__excepthook__"));
         let hook = match (hook, original) {
-            (Some(Value::Obj(h)), Some(Value::Obj(o))) if !Rc::ptr_eq(&h, &o) => Value::Obj(h),
+            (Some(Value::Obj(h)), Some(Value::Obj(o))) if !Obj::ptr_eq(&h, &o) => Value::Obj(h),
             _ => return self.print_exception(exc),
         };
         let t = Value::Obj(self.type_of_obj(exc));

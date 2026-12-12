@@ -10,7 +10,6 @@ pub mod sys {
     };
     use crate::object::*;
     use crate::vm::*;
-    use std::rc::Rc;
 
     /// Exit the interpreter by raising SystemExit(status).
     ///
@@ -142,7 +141,7 @@ pub mod sys {
     #[op]
     fn getrefcount(object: &Value) -> i64 {
         match object {
-            Value::Obj(o) => Rc::strong_count(o) as i64,
+            Value::Obj(o) => Obj::strong_count(o) as i64,
             _ => 1 << 30,
         }
     }
@@ -177,7 +176,7 @@ pub mod sys {
     /// Return True if Python is exiting.
     #[op]
     fn is_finalizing() -> bool {
-        crate::gc::is_finalizing()
+        crate::collect::is_finalizing()
     }
 
     /// Return True if the GIL is enabled and False if it is disabled.

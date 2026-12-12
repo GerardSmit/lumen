@@ -39,6 +39,7 @@ impl Interp {
     /// `MemoryError`. Zero removes the cap.
     pub fn set_heap_limit(&mut self, bytes: usize) {
         self.heap = HeapBudget::thread(bytes);
+        self.slab_base = crate::heap::slab_bytes();
     }
 
     /// True when the last run ended because of an interrupt rather than the script's own exit.
@@ -53,7 +54,7 @@ impl Interp {
             return Err(self.interrupt_exc());
         }
         crate::builtins::signalm::check(self)?;
-        if crate::gc::due() {
+        if crate::collect::due() {
             self.gc_auto();
         }
         if self.heap.is_set() {
@@ -73,7 +74,10 @@ impl Interp {
         self.new_exc_str("MemoryError", "")
     }
 
+    #[cold]
+    #[inline(never)]
     fn check_heap(&mut self, extra: usize) -> R<()> {
+        let extra = extra.saturating_add(crate::heap::slab_bytes().saturating_sub(self.slab_base));
         if self.heap.exceeded_by(extra) {
             if self.gc_reclaim() && !self.heap.exceeded_by(extra) {
                 return Ok(());

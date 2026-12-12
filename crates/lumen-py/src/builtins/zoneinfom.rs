@@ -11,7 +11,6 @@ pub mod _zoneinfo {
     use crate::vm::{dict_set_str, Interp};
     use lumen_common::tzrules::{After, Applies, ZoneError, ZoneRules};
     use std::collections::HashMap;
-    use std::rc::Rc;
 
     const STRONG_CACHE_SIZE: usize = 8;
 
@@ -228,7 +227,7 @@ pub mod _zoneinfo {
     }
 
     fn is_base(it: &mut Interp, cls: &Obj) -> bool {
-        Rc::ptr_eq(cls, &crate::bind::type_object::<ZoneInfo>(it))
+        Obj::ptr_eq(cls, &crate::bind::type_object::<ZoneInfo>(it))
     }
 
     fn weak_cache(it: &mut Interp, cls: &Obj) -> R<Value> {

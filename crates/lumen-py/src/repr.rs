@@ -4,7 +4,6 @@ use crate::containers::pydict_of;
 use crate::num::float_repr;
 use crate::object::*;
 use crate::vm::*;
-use std::rc::Rc;
 
 pub fn is_printable(c: char) -> bool {
     crate::unicode::is_printable(c as u32)
@@ -452,7 +451,7 @@ impl Interp {
     }
 
     pub fn repr_enter(&mut self, o: &Obj) -> bool {
-        let id = Rc::as_ptr(o) as *const u8 as usize;
+        let id = Obj::as_ptr(o) as *const u8 as usize;
         if self.repr_stack.contains(&id) {
             return true;
         }

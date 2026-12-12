@@ -6,7 +6,6 @@ use crate::object::*;
 use crate::pyint::PyInt;
 use crate::vm::*;
 use std::cell::RefCell;
-use std::rc::Rc;
 
 pub fn pydict_of(o: &Obj) -> Option<&RefCell<PyDict>> {
     match &o.kind {
@@ -145,7 +144,7 @@ impl Interp {
                         ^ hash_int(r.stop).rotate_left(7)
                         ^ hash_int(r.step).rotate_left(13)
                 }
-                _ => ((Rc::as_ptr(o) as usize) >> 4) as i64,
+                _ => ((Obj::as_ptr(o) as usize) >> 4) as i64,
             },
         })
     }

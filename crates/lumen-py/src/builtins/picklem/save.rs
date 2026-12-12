@@ -87,7 +87,7 @@ fn opt(args: &[Value], i: usize) -> Option<&Value> {
 
 fn ptr_of(v: &Value) -> usize {
     match v {
-        Value::Obj(o) => std::rc::Rc::as_ptr(o) as *const u8 as usize,
+        Value::Obj(o) => Obj::as_ptr(o) as *const u8 as usize,
         _ => 0,
     }
 }
@@ -286,17 +286,17 @@ impl<'a> Pk<'a> {
         let ty = it.type_of(obj);
         let exact = {
             let t = &it.types;
-            if std::rc::Rc::ptr_eq(&ty, &t.dict) {
+            if Obj::ptr_eq(&ty, &t.dict) {
                 Exact::Dict
-            } else if std::rc::Rc::ptr_eq(&ty, &t.set) {
+            } else if Obj::ptr_eq(&ty, &t.set) {
                 Exact::Set
-            } else if std::rc::Rc::ptr_eq(&ty, &t.frozenset) {
+            } else if Obj::ptr_eq(&ty, &t.frozenset) {
                 Exact::FrozenSet
-            } else if std::rc::Rc::ptr_eq(&ty, &t.list) {
+            } else if Obj::ptr_eq(&ty, &t.list) {
                 Exact::List
-            } else if std::rc::Rc::ptr_eq(&ty, &t.tuple) {
+            } else if Obj::ptr_eq(&ty, &t.tuple) {
                 Exact::Tuple
-            } else if std::rc::Rc::ptr_eq(&ty, &t.bytearray) {
+            } else if Obj::ptr_eq(&ty, &t.bytearray) {
                 Exact::ByteArray
             } else if super::is_pickle_buffer(it, obj) {
                 Exact::PickleBuffer
@@ -327,10 +327,10 @@ impl<'a> Pk<'a> {
         let rv = match reduce_value {
             Some(v) => v,
             None => {
-                if std::rc::Rc::ptr_eq(&ty, &it.types.type_) {
+                if Obj::ptr_eq(&ty, &it.types.type_) {
                     return self.save_type(it, obj);
                 }
-                if std::rc::Rc::ptr_eq(&ty, &it.types.function) {
+                if Obj::ptr_eq(&ty, &it.types.function) {
                     return self.save_global(it, obj, None);
                 }
                 let key = Value::Obj(ty.clone());
@@ -1098,9 +1098,9 @@ impl<'a> Pk<'a> {
 
     fn save_type(&self, it: &mut Interp, obj: &Value) -> R<()> {
         let single = match obj {
-            Value::Obj(o) if std::rc::Rc::ptr_eq(o, &it.types.none_type) => Some(Value::None),
-            Value::Obj(o) if std::rc::Rc::ptr_eq(o, &it.types.ellipsis_type) => Some(Value::Ellipsis),
-            Value::Obj(o) if std::rc::Rc::ptr_eq(o, &it.types.notimpl_type) => Some(Value::NotImplemented),
+            Value::Obj(o) if Obj::ptr_eq(o, &it.types.none_type) => Some(Value::None),
+            Value::Obj(o) if Obj::ptr_eq(o, &it.types.ellipsis_type) => Some(Value::Ellipsis),
+            Value::Obj(o) if Obj::ptr_eq(o, &it.types.notimpl_type) => Some(Value::NotImplemented),
             _ => None,
         };
         match single {

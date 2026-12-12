@@ -43,7 +43,7 @@ pub fn type_object<T: Methods<PyHost>>(it: &mut Interp) -> Obj {
     let module = c.module.unwrap_or("builtins");
     let base = c.hint(HOST, "base").and_then(|path| python_base(it, path));
     let ty = new_type(it, module, c.name_for(HOST), base.as_ref(), Layout::Other);
-    crate::gc_traverse::register::<T>();
+    crate::heap::register::<T>();
     it.native_types.insert(TypeId::of::<T>(), ty.clone());
     // Like CPython's extension types, native classes reject attribute assignment unless they are
     // declared `mutable` (`ast.AST`, whose node classes are mutable heap types there too).
@@ -130,14 +130,14 @@ fn set_text_signature(it: &mut Interp, ty: &Obj, members: &[FnItem<PyHost>]) {
 pub fn set_type_text_signature(it: &mut Interp, ty: &Obj, sig: Value) {
     it.native_state::<TextSigs>()
         .0
-        .insert(std::rc::Rc::as_ptr(ty) as usize, sig);
+        .insert(Obj::as_ptr(ty) as usize, sig);
 }
 
 /// `type.__text_signature__`: the signature of a native type, else `None`.
 pub fn type_text_signature(it: &mut Interp, ty: &Obj) -> Value {
     it.native_state::<TextSigs>()
         .0
-        .get(&(std::rc::Rc::as_ptr(ty) as usize))
+        .get(&(Obj::as_ptr(ty) as usize))
         .cloned()
         .unwrap_or(Value::None)
 }

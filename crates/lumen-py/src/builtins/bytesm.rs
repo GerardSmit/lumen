@@ -7,7 +7,6 @@ use crate::vm::*;
 use lumen_bind::{FromArg, Passed, Slot};
 use lumen_common::search;
 use std::borrow::Cow;
-use std::rc::Rc;
 
 /// A `bytes` or `bytearray` receiver, with its contents (a `bytearray` is copied, so methods may
 /// run Python code while they hold the data).
@@ -542,7 +541,7 @@ fn fromhex_impl(it: &mut Interp, cls: &Value, string: &Value, array: bool) -> R<
         &it.types.bytes
     };
     match cls {
-        Value::Obj(c) if !Rc::ptr_eq(c, base) => it.call(cls, vec![exact], Vec::new()),
+        Value::Obj(c) if !Obj::ptr_eq(c, base) => it.call(cls, vec![exact], Vec::new()),
         _ => Ok(exact),
     }
 }
@@ -1207,7 +1206,7 @@ impl Bytes {
             unreachable!("checked by the entry")
         };
         let v = build(it, source, encoding, errors)?;
-        if Rc::ptr_eq(cls, &it.types.bytes) {
+        if Obj::ptr_eq(cls, &it.types.bytes) {
             Ok(Value::bytes(v))
         } else {
             Ok(Value::Obj(Object::with_cls(cls.clone(), Kind::Bytes(v))))

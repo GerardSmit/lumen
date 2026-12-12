@@ -26,7 +26,7 @@ pub struct Frame {
     /// The frame object handed out for this frame, created on first use.
     pub fobj: Option<Obj>,
     /// The generator or coroutine this frame belongs to.
-    pub generator: Option<std::rc::Weak<Object>>,
+    pub generator: Option<WeakObj>,
     /// `f_trace`: the local trace function.
     pub trace: Option<Value>,
     pub trace_lines: bool,
@@ -52,7 +52,7 @@ macro_rules! types {
 
 /// A builtin (static) type: like CPython's, never tracked by the cycle collector.
 pub fn new_type_raw(name: &str, layout: Layout) -> Obj {
-    Rc::new(Object {
+    Object::alloc_untracked(Object {
         cls: None,
         id: std::cell::Cell::new(0),
         gc: GcCell::new(),
@@ -210,7 +210,7 @@ pub struct Interp {
     pub next_id: usize,
     pub obj_new: Option<Obj>,
     pub obj_init: Option<Obj>,
-    pub subclass_registry: Vec<std::rc::Weak<Object>>,
+    pub subclass_registry: Vec<WeakObj>,
     pub ret_val: Value,
     pub atexit: Vec<(Value, Vec<Value>, Vec<(Obj, Value)>)>,
     pub simple_namespace: Option<Obj>,
@@ -221,6 +221,9 @@ pub struct Interp {
     /// A Python signal handler was installed: blocking reads wait in slices to run it.
     pub catching_signals: bool,
     pub heap: HeapBudget,
+    /// Object slab bytes when the budget was set: objects live in slab chunks mapped outside the
+    /// counting allocator, so their growth is added to what `heap` measures.
+    pub slab_base: usize,
     pub int_max_str_digits: usize,
     pub codecs: crate::codecs::CodecState,
     /// Type objects of the native classes bound with `#[class]` (see `bind::type_object`).
@@ -304,6 +307,7 @@ impl Interp {
             handles_signals: false,
             catching_signals: false,
             heap: HeapBudget::NONE,
+            slab_base: 0,
             int_max_str_digits: crate::limits::DEFAULT_INT_MAX_STR_DIGITS,
             codecs: Default::default(),
             native_types: std::collections::HashMap::new(),
@@ -570,7 +574,7 @@ impl Interp {
             d.ctx_set = true;
         }
         let Some(h) = self.handled.clone() else { return };
-        if Rc::ptr_eq(&h, exc) {
+        if Obj::ptr_eq(&h, exc) {
             return;
         }
         let context_of = |e: &Obj| match &e.kind {
@@ -582,14 +586,14 @@ impl Interp {
         let mut slow = h.clone();
         let mut toggle = false;
         while let Some(context) = context_of(&o) {
-            if Rc::ptr_eq(&context, exc) {
+            if Obj::ptr_eq(&context, exc) {
                 if let Kind::Exception(od) = &o.kind {
                     od.borrow_mut().context = None;
                 }
                 break;
             }
             o = context;
-            if Rc::ptr_eq(&o, &slow) {
+            if Obj::ptr_eq(&o, &slow) {
                 break;
             }
             if toggle {
@@ -620,7 +624,7 @@ impl Interp {
         };
         let i = *i as usize;
         match &fr.locals[i] {
-            Some(Value::Obj(l)) if Rc::ptr_eq(l, &ao) => {}
+            Some(Value::Obj(l)) if Obj::ptr_eq(l, &ao) => {}
             _ => return Ok(Err(Value::Obj(ao))),
         }
         let Kind::Str(ax) = &ao.kind else { unreachable!() };
@@ -630,7 +634,7 @@ impl Interp {
         }
         let fr = self.frames.last_mut().unwrap();
         fr.locals[i] = None;
-        if let Some(o) = Rc::get_mut(&mut ao) {
+        if let Some(o) = Obj::get_mut(&mut ao) {
             if let Kind::Str(p) = &mut o.kind {
                 if p.append_in_place(by) {
                     return Ok(Ok(Value::Obj(ao)));

@@ -205,7 +205,7 @@ fn signal_names(flags: u32) -> String {
 fn signal_flag(it: &mut Interp, key: &Value) -> R<u32> {
     let e = excs(it);
     if let Value::Obj(k) = key {
-        if let Some(i) = e.signals.iter().position(|s| Rc::ptr_eq(s, k)) {
+        if let Some(i) = e.signals.iter().position(|s| Obj::ptr_eq(s, k)) {
             return Ok(SIGNAL_FLAGS[i]);
         }
         // A second import of the module (`import_fresh_module`) creates its own signal classes

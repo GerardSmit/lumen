@@ -15,7 +15,6 @@ pub mod _json {
     use std::borrow::Cow;
     use std::cell::RefCell;
     use std::collections::HashMap;
-    use std::rc::Rc;
 
     /// CPython 3.12's C recursion limit, which bounds nesting in both directions.
     const DEPTH_LIMIT: usize = 10_000;
@@ -190,7 +189,7 @@ pub mod _json {
     }
 
     fn is_type(v: &Value, t: &Obj) -> bool {
-        matches!(v, Value::Obj(o) if Rc::ptr_eq(o, t))
+        matches!(v, Value::Obj(o) if Obj::ptr_eq(o, t))
     }
 
     /// JSON scanner object

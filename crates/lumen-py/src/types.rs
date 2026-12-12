@@ -200,7 +200,7 @@ impl Interp {
             .subclass_registry
             .iter()
             .filter_map(|w| w.upgrade())
-            .filter(|t| !Rc::ptr_eq(t, ty) && self.is_subtype(t, ty))
+            .filter(|t| !Obj::ptr_eq(t, ty) && self.is_subtype(t, ty))
             .collect();
         for _ in 0..=affected.len() {
             let mut changed = false;
@@ -212,7 +212,7 @@ impl Interp {
                         && mro
                             .iter()
                             .zip(td.mro.borrow().iter())
-                            .all(|(a, b)| Rc::ptr_eq(a, b));
+                            .all(|(a, b)| Obj::ptr_eq(a, b));
                     if !same {
                         *td.mro.borrow_mut() = mro;
                         changed = true;
@@ -244,7 +244,7 @@ impl Interp {
             let mut cand: Option<Obj> = None;
             for s in &seqs {
                 let c = &s[0];
-                let in_tail = seqs.iter().any(|t| t[1..].iter().any(|x| Rc::ptr_eq(x, c)));
+                let in_tail = seqs.iter().any(|t| t[1..].iter().any(|x| Obj::ptr_eq(x, c)));
                 if !in_tail {
                     cand = Some(c.clone());
                     break;
@@ -252,7 +252,7 @@ impl Interp {
             }
             let c = cand?;
             for s in seqs.iter_mut() {
-                if Rc::ptr_eq(&s[0], &c) {
+                if Obj::ptr_eq(&s[0], &c) {
                     s.remove(0);
                 }
             }
@@ -476,11 +476,11 @@ impl Interp {
     }
 
     pub fn is_subtype(&self, a: &Obj, b: &Obj) -> bool {
-        if Rc::ptr_eq(a, b) {
+        if Obj::ptr_eq(a, b) {
             return true;
         }
         match &a.kind {
-            Kind::Type(td) => td.mro.borrow().iter().any(|c| Rc::ptr_eq(c, b)),
+            Kind::Type(td) => td.mro.borrow().iter().any(|c| Obj::ptr_eq(c, b)),
             _ => false,
         }
     }
@@ -488,10 +488,10 @@ impl Interp {
     pub fn is_exact(&self, v: &Value, t: &Obj) -> bool {
         match v {
             Value::Obj(o) => match &o.cls {
-                Some(c) => Rc::ptr_eq(c, t),
-                None => Rc::ptr_eq(&self.kind_type(&o.kind), t),
+                Some(c) => Obj::ptr_eq(c, t),
+                None => Obj::ptr_eq(&self.kind_type(&o.kind), t),
             },
-            _ => Rc::ptr_eq(&self.type_of(v), t),
+            _ => Obj::ptr_eq(&self.type_of(v), t),
         }
     }
 
@@ -570,7 +570,7 @@ impl Interp {
             ("__delattr__", HOOK_DELATTR),
         ] {
             if let Some((owner, _)) = self.lookup_mro_with_owner(cls, name) {
-                if !Rc::ptr_eq(&owner, &self.types.object) {
+                if !Obj::ptr_eq(&owner, &self.types.object) {
                     bits |= bit;
                 }
             }
@@ -913,7 +913,7 @@ impl Interp {
         };
         let pos = mro
             .iter()
-            .position(|c| Rc::ptr_eq(c, &typ_obj))
+            .position(|c| Obj::ptr_eq(c, &typ_obj))
             .map(|p| p + 1)
             .unwrap_or(mro.len());
         for c in &mro[pos..] {
@@ -1685,7 +1685,7 @@ impl Interp {
         let mro = td.mro.borrow().clone();
         let mut allowed = false;
         for c in &mro {
-            if Rc::ptr_eq(c, &self.types.object) {
+            if Obj::ptr_eq(c, &self.types.object) {
                 continue;
             }
             let Some(names) = class_slots(c) else {
@@ -1784,9 +1784,9 @@ impl Interp {
 
     pub fn call_type(&mut self, cls: &Obj, args: Vec<Value>, kw: Vec<(Obj, Value)>) -> R<Value> {
         let meta = self.type_of_obj(cls);
-        if !Rc::ptr_eq(&meta, &self.types.type_) {
+        if !Obj::ptr_eq(&meta, &self.types.type_) {
             if let Some((owner, m)) = self.lookup_mro_with_owner(&meta, "__call__") {
-                if !Rc::ptr_eq(&owner, &self.types.type_) {
+                if !Obj::ptr_eq(&owner, &self.types.type_) {
                     let b = self.bind_descr(&m, &Value::Obj(cls.clone()), &meta)?;
                     return self.call(&b, args, kw);
                 }
@@ -1801,7 +1801,7 @@ impl Interp {
         args: Vec<Value>,
         kw: Vec<(Obj, Value)>,
     ) -> R<Value> {
-        if Rc::ptr_eq(cls, &self.types.type_) {
+        if Obj::ptr_eq(cls, &self.types.type_) {
             if args.len() == 1 && kw.is_empty() {
                 return Ok(Value::Obj(self.type_of(&args[0])));
             }
@@ -1819,7 +1819,7 @@ impl Interp {
                     }
                 }
             }
-            if !Rc::ptr_eq(&winner, cls) {
+            if !Obj::ptr_eq(&winner, cls) {
                 return self.type_call_default(&winner, args, kw);
             }
             return self.type_new_from_args(cls.clone(), &args, kw);
@@ -1829,10 +1829,10 @@ impl Interp {
             None => return Err(self.type_error("cannot create instances")),
         };
         let is_obj_new =
-            matches!((&new, &self.obj_new), (Value::Obj(a), Some(b)) if Rc::ptr_eq(a, b));
+            matches!((&new, &self.obj_new), (Value::Obj(a), Some(b)) if Obj::ptr_eq(a, b));
         let obj = if is_obj_new {
             let init = self.lookup_mro(cls, "__init__");
-            let init_is_object = matches!((&init, &self.obj_init), (Some(Value::Obj(a)), Some(b)) if Rc::ptr_eq(a, b));
+            let init_is_object = matches!((&init, &self.obj_init), (Some(Value::Obj(a)), Some(b)) if Obj::ptr_eq(a, b));
             if init_is_object && (!args.is_empty() || !kw.is_empty()) {
                 let msg = format!("{}() takes no arguments", self.type_name(cls));
                 return Err(self.type_error(&msg));
@@ -1854,7 +1854,7 @@ impl Interp {
         }
         if let Some(init) = self.lookup_mro(&ot, "__init__") {
             let is_obj_init =
-                matches!((&init, &self.obj_init), (Value::Obj(a), Some(b)) if Rc::ptr_eq(a, b));
+                matches!((&init, &self.obj_init), (Value::Obj(a), Some(b)) if Obj::ptr_eq(a, b));
             if !is_obj_init {
                 let b = self.bind_descr(&init, &obj, &ot)?;
                 let r = self.call(&b, args, kw)?;
@@ -1882,7 +1882,7 @@ impl Interp {
             self.check_abstract(cls)?;
         }
         let layout = self.type_layout(cls);
-        let exact = |t: &Obj, s: &Interp, base: &Obj| Rc::ptr_eq(t, base) || !s.is_heap(t);
+        let exact = |t: &Obj, s: &Interp, base: &Obj| Obj::ptr_eq(t, base) || !s.is_heap(t);
         let kind = match layout {
             Layout::Object => Kind::Instance,
             Layout::List => Kind::List(RefCell::new(Vec::new())),
@@ -1908,12 +1908,12 @@ impl Interp {
             _ => Kind::Instance,
         };
         let _ = exact;
-        let o = if Rc::ptr_eq(cls, &self.types.object) || (layout == Layout::Object && false) {
+        let o = if Obj::ptr_eq(cls, &self.types.object) || (layout == Layout::Object && false) {
             Object::new(Kind::Instance)
-        } else if Rc::ptr_eq(cls, &self.types.list)
-            || Rc::ptr_eq(cls, &self.types.dict)
-            || Rc::ptr_eq(cls, &self.types.set)
-            || Rc::ptr_eq(cls, &self.types.frozenset)
+        } else if Obj::ptr_eq(cls, &self.types.list)
+            || Obj::ptr_eq(cls, &self.types.dict)
+            || Obj::ptr_eq(cls, &self.types.set)
+            || Obj::ptr_eq(cls, &self.types.frozenset)
         {
             Object::new(kind)
         } else {
@@ -2107,7 +2107,7 @@ impl Interp {
                 Some(Rc::from(names))
             }
         };
-        let cls_field = if Rc::ptr_eq(meta, &self.types.type_) {
+        let cls_field = if Obj::ptr_eq(meta, &self.types.type_) {
             None
         } else {
             Some(meta.clone())
@@ -2145,7 +2145,7 @@ impl Interp {
             }
         }
         self.bump_type_epoch();
-        self.subclass_registry.push(Rc::downgrade(&ty));
+        self.subclass_registry.push(Obj::downgrade(&ty));
         if let Kind::Type(td) = &ty.kind {
             let inherits = td
                 .bases
@@ -2322,7 +2322,7 @@ impl Interp {
         match cls {
             Value::Obj(c) if matches!(c.kind, Kind::Type(_)) => {
                 let meta = self.type_of_obj(c);
-                if !Rc::ptr_eq(&meta, &self.types.type_) {
+                if !Obj::ptr_eq(&meta, &self.types.type_) {
                     if let Some(m) = self.lookup_mro(&meta, "__instancecheck__") {
                         let b = self.bind_descr(&m, cls, &meta)?;
                         let r = self.call(&b, vec![v.clone()], Vec::new())?;
@@ -2338,7 +2338,7 @@ impl Interp {
                         if let Some(Value::Obj(kc)) =
                             self.special_attr(v, "__class__").ok().flatten()
                         {
-                            if !Rc::ptr_eq(&kc, &t) {
+                            if !Obj::ptr_eq(&kc, &t) {
                                 return Ok(self.is_subtype(&kc, c));
                             }
                         }
@@ -2391,7 +2391,7 @@ impl Interp {
         match cls {
             Value::Obj(c) if matches!(c.kind, Kind::Type(_)) => {
                 let meta = self.type_of_obj(c);
-                if !Rc::ptr_eq(&meta, &self.types.type_) {
+                if !Obj::ptr_eq(&meta, &self.types.type_) {
                     if let Some(m) = self.lookup_mro(&meta, "__subclasscheck__") {
                         let b = self.bind_descr(&m, cls, &meta)?;
                         let r = self.call(&b, vec![sub.clone()], Vec::new())?;

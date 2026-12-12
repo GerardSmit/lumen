@@ -11,7 +11,6 @@ use crate::object::*;
 use crate::pyint::{BigInt, PyInt};
 use crate::vm::*;
 use lumen_bind::{FromArg, Passed, Slot};
-use std::rc::Rc;
 
 pub enum IntParseError {
     Invalid,
@@ -145,7 +144,7 @@ pub fn parse_float_str(s: &str) -> Option<f64> {
 }
 
 fn rewrap_int(it: &mut Interp, cls: &Obj, v: Value) -> Value {
-    if Rc::ptr_eq(cls, &it.types.int) {
+    if Obj::ptr_eq(cls, &it.types.int) {
         return v;
     }
     let b = v.as_bigint().unwrap_or_else(BigInt::zero);
@@ -527,7 +526,7 @@ impl Int {
         let data = it.bytes_from_object(bytes)?;
         let v = Value::big(BigInt::from_py_bytes(&data, big_endian, signed));
         let Value::Obj(c) = &*cls else { return Ok(v) };
-        if Rc::ptr_eq(c, &it.types.int) {
+        if Obj::ptr_eq(c, &it.types.int) {
             return Ok(v);
         }
         it.call(&cls, vec![v], Vec::new())
@@ -681,7 +680,7 @@ impl Float {
             None => 0.0,
             Some(x) => float_from_value(it, x)?,
         };
-        Ok(if Rc::ptr_eq(cls, &it.types.float) {
+        Ok(if Obj::ptr_eq(cls, &it.types.float) {
             Value::Float(f)
         } else {
             Value::Obj(Object::with_cls(cls.clone(), Kind::Float(f)))
@@ -739,7 +738,7 @@ impl Float {
         let Value::Obj(c) = &*cls else {
             return Ok(Value::Float(f));
         };
-        if Rc::ptr_eq(c, &it.types.float) {
+        if Obj::ptr_eq(c, &it.types.float) {
             return Ok(Value::Float(f));
         }
         it.call(&cls, vec![Value::Float(f)], Vec::new())
@@ -753,7 +752,7 @@ impl Float {
         let Value::Obj(c) = &*cls else {
             return Ok(Value::Float(f));
         };
-        if Rc::ptr_eq(c, &it.types.float) {
+        if Obj::ptr_eq(c, &it.types.float) {
             return Ok(Value::Float(f));
         }
         it.call(&cls, vec![Value::Float(f)], Vec::new())
@@ -906,7 +905,7 @@ impl Complex {
             }
         };
         match &*cls {
-            Value::Obj(c) if !Rc::ptr_eq(c, &it.types.complex) => {
+            Value::Obj(c) if !Obj::ptr_eq(c, &it.types.complex) => {
                 it.call(&cls, vec![exact], Vec::new())
             }
             _ => Ok(exact),
@@ -1108,7 +1107,7 @@ fn complex_new(it: &mut Interp, cls: &Obj, real: Option<&Value>, imag: Option<&V
     if let (Some(v @ Value::Obj(o)), None) = (real, imag) {
         if o.cls.is_none()
             && matches!(o.kind, Kind::Complex(..))
-            && Rc::ptr_eq(cls, &it.types.complex)
+            && Obj::ptr_eq(cls, &it.types.complex)
         {
             return Ok(v.clone());
         }
@@ -1169,7 +1168,7 @@ fn complex_new(it: &mut Interp, cls: &Obj, real: Option<&Value>, imag: Option<&V
         }
     }
     let kind = Kind::Complex(re, im);
-    Ok(Value::Obj(if Rc::ptr_eq(cls, &it.types.complex) {
+    Ok(Value::Obj(if Obj::ptr_eq(cls, &it.types.complex) {
         Object::new(kind)
     } else {
         Object::with_cls(cls.clone(), kind)

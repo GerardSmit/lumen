@@ -8,7 +8,6 @@ use crate::vm::*;
 use lumen_bind::{FromArg, Passed, Slot};
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::rc::Rc;
 
 impl Interp {
     pub fn sort_values(
@@ -438,7 +437,7 @@ impl Tuple {
         let Value::Obj(cls) = &*cls else {
             unreachable!("checked by the entry")
         };
-        let exact = Rc::ptr_eq(cls, &it.types.tuple);
+        let exact = Obj::ptr_eq(cls, &it.types.tuple);
         let items = match iterable.0 {
             Some(src) => {
                 if exact {

@@ -39,6 +39,8 @@ const BORROW_MAX: u16 = BORROW_MUT - 1;
 
 /// Mark bit of a [`GcScratch`]; the low bits count internal references.
 const GC_MARK: u32 = 1 << 31;
+/// Set on the members of the candidate set of a set collection.
+const GC_IN_SET: u32 = 1 << 30;
 
 /// The collector's per-object scratch word: the internal-reference count (low bits) and the
 /// mark bit while a collection runs; stale between collections (each one leaves it zero).
@@ -116,6 +118,20 @@ pub unsafe trait GcPayload: Sized + 'static {
         let _ = is_garbage;
     }
 
+    /// How the collector clears a garbage box: [`GcPayload::clear`] under a mutable borrow. A
+    /// [`SharedPayload`] overrides this to clear through interior mutability instead.
+    #[inline]
+    fn clear_box(this: &GcBox<Self>) {
+        this.borrow_mut().clear();
+    }
+
+    /// How the collector sweeps a reachable weak holder: [`GcPayload::sweep_weak`] under a
+    /// mutable borrow (overridden like [`GcPayload::clear_box`]).
+    #[inline]
+    fn sweep_weak_box(this: &GcBox<Self>, is_garbage: impl FnMut(&GcBox<Self>) -> bool) {
+        this.borrow_mut().sweep_weak(is_garbage);
+    }
+
     /// Fast teardown of a dying payload in its box. Returns `false`, touching nothing, to fall
     /// back to the ordinary drop.
     ///
@@ -137,6 +153,19 @@ pub unsafe trait GcPayload: Sized + 'static {
         let _ = this;
     }
 }
+
+/// A payload that is only ever accessed through shared references: every mutation goes through
+/// interior mutability (`Cell` / `RefCell` fields), so its boxes hand out a plain `&T`
+/// ([`GcBox::get`], no borrow-flag traffic) the way an `Rc<T>` does.
+///
+/// # Safety
+/// Nothing may take a mutable borrow of a box of this type while a reference from
+/// [`GcBox::get`] can be alive: no [`GcBox::borrow_mut`] / [`GcBox::try_borrow_mut`] and no
+/// writes through [`GcBox::as_ptr`]. The type overrides [`GcPayload::clear_box`] and
+/// [`GcPayload::sweep_weak_box`] so the collector does not borrow mutably either.
+/// [`Gc::get_mut`] stays allowed: it needs the only handle, borrowed mutably, so no reference
+/// derived from a handle can be alive; the caller must not hold it across a collection.
+pub unsafe trait SharedPayload: GcPayload {}
 
 /// The object box: an 8-byte header — `u32` strong count, `u16` weak count (with
 /// [`WEAK_FLAG`]) and `u16` borrow state — followed by the payload. It doubles as the payload's
@@ -222,6 +251,11 @@ impl<T> GcBox<T> {
     pub fn as_ptr(&self) -> *mut T {
         self.value.get()
     }
+    /// The payload of an exclusively borrowed box.
+    #[inline(always)]
+    pub fn get_mut(&mut self) -> &mut T {
+        self.value.get_mut()
+    }
     /// The strong count.
     #[inline(always)]
     pub fn strong(&self) -> u32 {
@@ -239,6 +273,16 @@ impl<T> GcBox<T> {
     #[inline]
     pub fn clear_flag(&self) {
         self.weak.set(self.weak.get() & !WEAK_FLAG);
+    }
+}
+
+impl<T: SharedPayload> GcBox<T> {
+    /// The payload, shared (see [`SharedPayload`] for why no borrow flag is needed).
+    #[inline(always)]
+    pub fn get(&self) -> &T {
+        debug_assert!(self.borrow.get() != BORROW_MUT);
+        // SAFETY: a `SharedPayload` box is never mutably borrowed while this can be alive.
+        unsafe { &*self.value.get() }
     }
 }
 
@@ -275,7 +319,17 @@ impl<T: GcPayload> GcBox<T> {
     /// References from other heap nodes counted by the running collection.
     #[inline]
     pub fn gc_refs(&self) -> u32 {
-        self.gc_scratch().get() & !GC_MARK
+        self.gc_scratch().get() & !(GC_MARK | GC_IN_SET)
+    }
+    /// Whether the running collection is over an explicit set
+    /// ([`collect_set`](crate::collect::collect_set)) that holds this box.
+    #[inline]
+    pub fn gc_in_set(&self) -> bool {
+        self.gc_scratch().get() & GC_IN_SET != 0
+    }
+    #[inline]
+    pub(crate) fn gc_enter_set(&self) {
+        self.gc_scratch().set(GC_IN_SET);
     }
     #[inline]
     pub(crate) fn gc_add_ref(&self) {
@@ -430,16 +484,26 @@ impl<T: GcPayload> Drop for Gc<T> {
     fn drop(&mut self) {
         let b = self.inner();
         let s = b.strong.get();
-        if s == STRONG_STICKY {
+        // One compare for both rare counts: the last reference (1) and a sticky count.
+        if s.wrapping_sub(2) >= STRONG_STICKY - 2 {
+            unsafe { drop_last(self.0) };
             return;
         }
-        let s = s - 1;
-        b.strong.set(s);
-        if s == 0 {
-            unsafe { drop_slow(self.0) };
-        } else if T::LAST_BUT_ONE && s == 1 && b.weak.get() & WEAK_FLAG != 0 {
+        b.strong.set(s - 1);
+        if T::LAST_BUT_ONE && s == 2 && b.weak.get() & WEAK_FLAG != 0 {
             unsafe { T::last_but_one(self.0.as_ptr()) };
         }
+    }
+}
+
+/// The release of a handle whose count is 1 (the object dies) or sticky (nothing happens).
+#[cold]
+#[inline(never)]
+unsafe fn drop_last<T: GcPayload>(p: NonNull<GcBox<T>>) {
+    let b = p.as_ref();
+    if b.strong.get() != STRONG_STICKY {
+        b.strong.set(0);
+        drop_slow(p);
     }
 }
 
@@ -461,26 +525,27 @@ type PendingDrop = (NonNull<u8>, unsafe fn(NonNull<u8>));
 
 thread_local! {
     static DROP_DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// Whether `DROP_PENDING` may be non-empty, so the outermost drop skips the queue (a
+    /// thread-local with a destructor) in the common case.
+    static DROP_QUEUED: Cell<bool> = const { Cell::new(false) };
     static DROP_PENDING: RefCell<Vec<PendingDrop>> = const { RefCell::new(Vec::new()) };
 }
 
-#[cold]
-#[inline(never)]
+#[inline(always)]
 unsafe fn drop_slow<T: GcPayload>(p: NonNull<GcBox<T>>) {
+    let depth = DROP_DEPTH.get();
     // During thread teardown the queue may be gone: fall back to dropping in place.
-    let Ok(depth) = DROP_DEPTH.try_with(Cell::get) else {
-        return drop_box(p);
-    };
     if depth >= DROP_NEST
         && DROP_PENDING
             .try_with(|q| q.borrow_mut().push((p.cast(), drop_box_erased::<T>)))
             .is_ok()
     {
+        DROP_QUEUED.set(true);
         return;
     }
     DROP_DEPTH.set(depth + 1);
     drop_box(p);
-    if depth == 0 {
+    if depth == 0 && DROP_QUEUED.get() {
         while let Some((q, f)) = DROP_PENDING
             .try_with(|q| q.borrow_mut().pop())
             .ok()
@@ -488,6 +553,7 @@ unsafe fn drop_slow<T: GcPayload>(p: NonNull<GcBox<T>>) {
         {
             f(q);
         }
+        DROP_QUEUED.set(false);
     }
     DROP_DEPTH.set(depth);
 }
@@ -848,7 +914,8 @@ impl<T: GcPayload> Heap<T> {
 /// whatever per-heap state the language keeps), as a unit struct with associated functions:
 ///
 /// - `with(f)`: run `f` on the current state (created by the initializer on first use). One
-///   plain TLS load on the fast path.
+///   plain TLS load on the fast path. `try_with(f)`: the same without creating a state (for
+///   destructors, which may run after teardown or while the state is moved away).
 /// - `take()` / `put(state)`: move the state off this thread and back (Python moves its heap
 ///   with the GIL).
 /// - `swap(state)`: make `state` current and return the previous one (JS coroutine workers enter
@@ -911,6 +978,15 @@ macro_rules! thread_state {
                     // (updated by `put` / `swap` / `take`, cleared by the owner's destructor),
                     // which keeps the state alive.
                     f(unsafe { &*p })
+                }
+
+                /// `f` on the current state, or `None` (creating nothing) when this thread has
+                /// none: never bound, moved away by `take`, or torn down.
+                #[inline(always)]
+                $vis fn try_with<R>(f: impl FnOnce(&$state) -> R) -> Option<R> {
+                    let p = CUR.with(|c| c.get());
+                    // SAFETY: as in `with`.
+                    (!p.is_null()).then(|| f(unsafe { &*p }))
                 }
 
                 $vis fn alive() -> bool {
