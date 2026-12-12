@@ -4,12 +4,14 @@
 //! slots, refresh `frame.slots` (a hook may grow the stack) and return a status.
 
 use super::{Frame, STATUS_DEOPT};
-use crate::bytecode::insn::{a_of, b_of};
+use crate::bytecode::insn::{a_of, b_of, c_of, Insn};
+use crate::bytecode::step;
 use crate::bytecode::lang::{ExtCtx, ExtFlow, IterStep, VmError};
-use crate::bytecode::op::{ArithOp, CmpOp, Op, CAPTURE_REG};
+use crate::bytecode::op::{ArithOp, Aux, CmpOp, Op};
+use crate::bytecode::run::pop_return;
 use crate::bytecode::thread::{call_at, Thread};
 use crate::bytecode::{Closure, Lang, Proto};
-use crate::exec::{Handler, STATUS_OK, STATUS_THROW};
+use crate::exec::{STATUS_OK, STATUS_THROW};
 
 /// Native-stack headroom below which calls from native code deopt (the interpreter then makes
 /// them in its own loop, without recursing).
@@ -52,22 +54,6 @@ unsafe fn fail<L: Lang>(f: *mut Frame<L>, th: &mut Thread<L>, e: L::Value) -> u3
     STATUS_THROW
 }
 
-/// Before a slow hook: everything above the frame is free for reentrant calls.
-#[inline(always)]
-fn hook_floor<L: Lang>(th: &mut Thread<L>) {
-    let (_, extent) = window(th);
-    th.top = extent;
-    th.floor = extent;
-}
-
-/// Before an extension op or iteration hook: it owns the frame's registers too.
-#[inline(always)]
-fn hook_frame<L: Lang>(th: &mut Thread<L>) {
-    let (base, extent) = window(th);
-    th.top = extent;
-    th.floor = base;
-}
-
 fn calls_may_nest<L: Lang>(th: &Thread<L>) -> bool {
     !th.yieldable && lumen_common::stack::headroom().is_some_and(|r| r > CALL_HEADROOM)
 }
@@ -104,9 +90,26 @@ pub(super) unsafe extern "C" fn h_num<L: Lang>(f: *mut Frame<L>, op: u32) -> u32
     }
 }
 
-/// Overwrite register `r` with the empty value, dropping what it held.
+/// Overwrite slot `r` of the frame (signed: -1 is the callee slot) with the empty value,
+/// dropping what it held.
 pub(super) unsafe extern "C" fn h_drop<L: Lang>(f: *mut Frame<L>, r: u32) {
-    *(*f).slots.add(r as usize) = Default::default();
+    *(*f).slots.offset(r as i32 as isize) = Default::default();
+}
+
+/// Finish the return of the innermost frame, which exited with `word` (`EXIT_RETURN`) after a
+/// direct call from native code: its results placed as the caller wants them, the frame popped.
+pub(super) unsafe extern "C" fn h_finish<L: Lang>(f: *mut Frame<L>, word: u64) {
+    let (_, th) = parts(f);
+    let fr = *th.frames.last().unwrap_unchecked();
+    let p = fr.proto();
+    let w = p.code[crate::exec::tier::exit_pc(word)];
+    let src = fr.base as usize + a_of(w);
+    let b = b_of(w);
+    let n = if b != 0 { b - 1 } else { th.top.saturating_sub(src) };
+    let (fr, count) = pop_return(th, src, n);
+    if fr.want < 0 {
+        th.top = fr.func as usize + count;
+    }
 }
 
 /// `R(dst) = R(src)` for values native code does not copy inline.
@@ -119,19 +122,40 @@ pub(super) unsafe extern "C" fn h_move<L: Lang>(f: *mut Frame<L>, dst: u32, src:
 /// Run the op at `pc` with the interpreter's semantics (ops native code leaves to the language:
 /// tables, globals, cells, closures, generic arithmetic and comparisons, handlers, boxed moves).
 pub(super) unsafe extern "C" fn h_op<L: Lang>(f: *mut Frame<L>, pc: u32) -> u32 {
-    let (lang, th) = parts(f);
+    let i = super::insn_at(proto(f), pc as usize);
+    run_op(f, pc as usize, i.op().expect("core op"), i)
+}
+
+/// [`h_op`] for one op, `OP` (the hot ones get their own small helper).
+pub(super) unsafe extern "C" fn h_one<L: Lang, const OP: u8>(f: *mut Frame<L>, pc: u32) -> u32 {
+    let op = Op::from_u8(OP).expect("core op");
     let p = proto(f);
     let pc = pc as usize;
-    let i = super::insn_at(p, pc);
-    let (base, extent) = window(th);
+    let len = match op.info().aux {
+        Aux::None => 1,
+        Aux::One => 2,
+        Aux::KeyIc => 2 + (c_of(p.code[pc]) != 0) as usize,
+    };
+    let code = p.code.as_ptr().add(pc);
+    let i = Insn {
+        word: *code,
+        aux: if len > 1 { *code.add(1) } else { 0 },
+        aux2: if len > 2 { *code.add(2) } else { 0 },
+        len: len as u8,
+    };
+    run_op(f, pc, op, i)
+}
+
+#[inline(always)]
+unsafe fn run_op<L: Lang>(f: *mut Frame<L>, pc: usize, op: Op, i: Insn) -> u32 {
+    let (lang, th) = parts(f);
+    let p = proto(f);
+    let next = pc + i.len as usize;
+    let at = || next;
     // SAFETY: helpers run with the native frame innermost; its closure lives while it does.
     let cl: &Closure<L> = &*th.frames.last().unwrap_unchecked().closure;
-    let (a, b, c) = (base + i.a(), i.b(), i.c());
-    macro_rules! r {
-        ($x:expr) => {
-            th.stack[base + $x]
-        };
-    }
+    let mut regs = step::regs_of(th);
+    let (a, b, c) = (i.a(), i.b(), i.c());
     macro_rules! tri {
         ($e:expr) => {
             match $e {
@@ -140,204 +164,80 @@ pub(super) unsafe extern "C" fn h_op<L: Lang>(f: *mut Frame<L>, pc: u32) -> u32 
             }
         };
     }
-    let op = i.op().expect("core op");
+    macro_rules! set {
+        ($r:expr, $v:expr) => {{
+            let v = $v;
+            *regs.add($r) = v;
+        }};
+    }
     match op {
-        Op::Move => th.stack[a] = r!(b).clone(),
-        Op::LoadK => th.stack[a] = p.consts[i.du()].clone(),
-        Op::LoadKX => th.stack[a] = p.consts[i.aux as usize].clone(),
-        Op::GetUpval => th.stack[a] = cl.upvals[b].clone(),
-        Op::GetUpvalCell => th.stack[a] = L::cell_get(&cl.upvals[b]),
-        Op::SetUpvalCell => L::cell_set(&cl.upvals[b], th.stack[a].clone()),
+        Op::Move => set!(a, (*regs.add(b)).clone()),
+        Op::LoadK => set!(a, p.consts[i.du()].clone()),
+        Op::LoadKX => set!(a, p.consts[i.aux as usize].clone()),
+        Op::GetUpval => set!(a, cl.upvals[b].clone()),
+        Op::GetUpvalCell => set!(a, L::cell_get(&cl.upvals[b])),
+        Op::SetUpvalCell => L::cell_set(&cl.upvals[b], (*regs.add(a)).clone()),
         Op::NewCell => {
-            let v = r!(b).clone();
-            th.stack[a] = lang.new_cell(v);
+            let v = (*regs.add(b)).clone();
+            set!(a, lang.new_cell(v));
         }
-        Op::GetCell => th.stack[a] = L::cell_get(&r!(b)),
-        Op::SetCell => L::cell_set(&th.stack[a], r!(b).clone()),
+        Op::GetCell => set!(a, L::cell_get(&*regs.add(b))),
+        Op::SetCell => L::cell_set(&*regs.add(a), (*regs.add(b)).clone()),
         Op::NewClosure => {
-            let child = &p.protos[i.du()];
-            let n = child.nupvals as usize;
-            let mut ups = Vec::with_capacity(n);
-            for j in 0..n {
-                let cw = p.code[pc + 1 + j];
-                let x = b_of(cw);
-                ups.push(if a_of(cw) as u8 == CAPTURE_REG {
-                    r!(x).clone()
-                } else {
-                    cl.upvals[x].clone()
-                });
-            }
-            let v = lang.new_closure(Closure {
-                proto: child.clone(),
-                upvals: ups.into_boxed_slice(),
-            });
-            th.stack[a] = v;
+            let v = step::new_closure(lang, regs, cl, &p.protos[i.du()], p.code.as_ptr().add(pc + 1));
+            set!(a, v);
+            lang.gc_step();
         }
         Op::GetGlobal => {
-            let (name, icc) = (&p.consts[i.k()], p.ic(i.ic()));
-            let v = match lang.get_global_fast(name, icc) {
-                Some(v) => v,
-                None => {
-                    hook_floor(th);
-                    tri!(lang.get_global_slow(th, name, icc))
-                }
-            };
-            th.stack[a] = v;
+            tri!(step::get_global(lang, th, &mut regs, a, cl, &p.consts[i.k()], p.ic(i.ic()), at));
         }
-        Op::SetGlobal => {
-            let (name, icc) = (&p.consts[i.k()], p.ic(i.ic()));
-            if !lang.set_global_fast(name, &th.stack[a], icc) {
-                let v = th.stack[a].clone();
-                hook_floor(th);
-                tri!(lang.set_global_slow(th, name, v, icc));
-            }
-        }
+        Op::SetGlobal => tri!(step::set_global(lang, th, &mut regs, cl, &p.consts[i.k()], p.ic(i.ic()), a, at)),
         Op::GetIndex => {
-            let v = match lang.get_index_fast(&r!(b), &r!(c)) {
-                Some(v) => v,
-                None => {
-                    let (x, y) = (r!(b).clone(), r!(c).clone());
-                    hook_floor(th);
-                    tri!(lang.get_index_slow(th, x, y))
-                }
-            };
-            th.stack[base + i.a()] = v;
+            tri!(step::get_index(lang, th, &mut regs, a, b, c, at));
         }
-        Op::SetIndex => {
-            if !lang.set_index_fast(&r!(b), &r!(c), &th.stack[a]) {
-                let (o, key, v) = (r!(b).clone(), r!(c).clone(), th.stack[a].clone());
-                hook_floor(th);
-                tri!(lang.set_index_slow(th, o, key, v));
-            }
+        Op::SetIndex => tri!(step::set_index(lang, th, &mut regs, a, b, c, at)),
+        Op::GetField => {
+            tri!(step::get_field(lang, th, &mut regs, a, b, &p.consts[i.k()], p.ic(i.ic()), at));
         }
-        Op::GetField | Op::Method => {
-            let (name, icc) = (&p.consts[i.k()], p.ic(i.ic()));
-            let fast = if op == Op::GetField {
-                lang.get_field_fast(&r!(b), name, icc)
-            } else {
-                lang.get_method_fast(&r!(b), name, icc)
-            };
-            let v = match fast {
-                Some(v) => v,
-                None => {
-                    let o = r!(b).clone();
-                    hook_floor(th);
-                    if op == Op::GetField {
-                        tri!(lang.get_field_slow(th, o, name, icc))
-                    } else {
-                        tri!(lang.get_method_slow(th, o, name, icc))
-                    }
-                }
-            };
-            if op == Op::Method {
-                th.stack[a + 1] = r!(b).clone();
-            }
-            th.stack[base + i.a()] = v;
+        Op::Method => {
+            tri!(step::method(lang, th, &mut regs, a, b, &p.consts[i.k()], p.ic(i.ic()), at));
         }
-        Op::SetField => {
-            let (name, icc) = (&p.consts[i.k()], p.ic(i.ic()));
-            if !lang.set_field_fast(&r!(b), name, &th.stack[a], icc) {
-                let (o, v) = (r!(b).clone(), th.stack[a].clone());
-                hook_floor(th);
-                tri!(lang.set_field_slow(th, o, name, v, icc));
-            }
-        }
+        Op::SetField => tri!(step::set_field(lang, th, &mut regs, a, b, &p.consts[i.k()], p.ic(i.ic()), at)),
         Op::Add | Op::Sub | Op::Mul | Op::Div | Op::IDiv | Op::Mod | Op::Pow | Op::AddK | Op::SubK
         | Op::MulK | Op::DivK | Op::IDivK | Op::ModK | Op::PowK => {
-            let aop = arith_of(op);
-            let x = &r!(b);
-            let y = if super::analyze::is_k(op) { &p.consts[c] } else { &r!(c) };
-            let mut done = None;
-            if let (Some(u), Some(v)) = (L::num(x), L::num(y)) {
-                done = L::arith_num(aop, u, v).map(L::from_num);
-            }
-            if done.is_none() && L::HAS_INT {
-                if let (Some(u), Some(v)) = (L::int(x), L::int(y)) {
-                    done = L::arith_int(aop, u, v);
-                }
-            }
-            let v = match done {
-                Some(v) => v,
-                None => {
-                    let (x, y) = (x.clone(), y.clone());
-                    hook_floor(th);
-                    tri!(lang.arith_slow(th, aop, x, y))
-                }
-            };
-            th.stack[base + i.a()] = v;
+            let x = regs.add(b);
+            let y = if super::analyze::is_k(op) { p.consts.as_ptr().add(c) } else { regs.add(c) };
+            tri!(step::arith(lang, th, &mut regs, a, arith_of(op), x, y, at));
         }
         Op::Neg => {
-            let v = match L::num(&r!(b)) {
-                Some(n) => L::from_num(-n),
-                None => {
-                    let x = r!(b).clone();
-                    hook_floor(th);
-                    tri!(lang.neg_slow(th, x))
-                }
-            };
-            th.stack[a] = v;
+            tri!(step::neg(lang, th, &mut regs, a, b, at));
         }
         Op::Not => {
-            let t = match L::truthy(&r!(b)) {
-                Some(t) => t,
-                None => {
-                    let x = r!(b).clone();
-                    hook_floor(th);
-                    tri!(lang.truthy_slow(th, x))
-                }
-            };
-            th.stack[base + i.a()] = L::from_bool(!t);
+            let t = tri!(step::truthy(lang, th, &mut regs, b, at));
+            set!(a, L::from_bool(!t));
         }
         Op::Len => {
-            let v = match lang.len_fast(&r!(b)) {
-                Some(v) => v,
-                None => {
-                    let x = r!(b).clone();
-                    hook_floor(th);
-                    tri!(lang.len_slow(th, x))
-                }
-            };
-            th.stack[a] = v;
+            tri!(step::len(lang, th, &mut regs, a, b, at));
         }
         Op::Concat => {
-            hook_floor(th);
-            let v = tri!(lang.concat(th, base + b, c - b + 1));
-            th.stack[base + i.a()] = v;
+            tri!(step::concat(lang, th, &mut regs, a, b, c, at));
+            lang.gc_step();
         }
         Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge => {
             let cop = CmpOp::of(op).expect("comparison");
-            let v = match crate::bytecode::run::cmp_fast::<L>(cop, &r!(b), &r!(c)) {
-                Some(t) => L::from_bool(t),
-                None => {
-                    let (x, y) = (r!(b).clone(), r!(c).clone());
-                    hook_floor(th);
-                    tri!(lang.compare_slow(th, cop, x, y))
-                }
-            };
-            th.stack[base + i.a()] = v;
+            tri!(step::compare(lang, th, &mut regs, a, cop, b, c, at));
         }
-        Op::ForGenPrep => {
-            hook_frame(th);
-            tri!(lang.iter_prep(th, a));
-        }
+        Op::ForGenPrep => tri!(step::for_gen_prep(lang, th, &mut regs, a, next)),
         Op::PushHandler => {
-            let target = i.target(pc).expect("handler target");
-            th.handlers.push(Handler {
-                catch_pc: target,
-                stack_depth: a,
-            });
+            let (base, _) = window(th);
+            step::push_handler(th, i.target(pc).expect("handler target"), base + a);
         }
-        Op::PopHandler => {
-            if th.handlers.len() > th.frames.last().unwrap_unchecked().handlers as usize {
-                th.handlers.pop();
-            }
-        }
+        Op::PopHandler => step::pop_handler(th),
         _ => {
             let e = lang.vm_error(VmError::BadOp(op as u8));
             return fail(f, th, e);
         }
     }
-    let _ = extent;
     refresh(f, th);
     STATUS_OK
 }
@@ -347,49 +247,36 @@ pub(super) unsafe extern "C" fn h_cmp<L: Lang>(f: *mut Frame<L>, pc: u32) -> u32
     let (lang, th) = parts(f);
     let p = proto(f);
     let i = super::insn_at(p, pc as usize);
-    let (base, _) = window(th);
     let cop = CmpOp::of(i.op().expect("core op")).expect("comparison");
-    let (x, y) = (base + i.a(), base + (i.aux & 0xff) as usize);
-    let t = match crate::bytecode::run::cmp_fast::<L>(cop, &th.stack[x], &th.stack[y]) {
-        Some(t) => t,
-        None => {
-            let (x, y) = (th.stack[x].clone(), th.stack[y].clone());
-            hook_floor(th);
-            match lang.compare_truth_slow(th, cop, x, y) {
-                Ok(t) => t,
-                Err(e) => {
-                    fail(f, th, e);
-                    return 2;
-                }
-            }
+    let mut regs = step::regs_of(th);
+    let next = pc as usize + i.len as usize;
+    match step::compare_truth(lang, th, &mut regs, cop, i.a(), (i.aux & 0xff) as usize, || next) {
+        Ok(t) => {
+            refresh(f, th);
+            t as u32
         }
-    };
-    refresh(f, th);
-    t as u32
+        Err(e) => {
+            fail(f, th, e);
+            2
+        }
+    }
 }
 
 /// Truthiness of register `r` for the op at `pc`: 0 / 1, or 2 when it threw.
 pub(super) unsafe extern "C" fn h_truthy<L: Lang>(f: *mut Frame<L>, pc: u32, r: u32) -> u32 {
     let (lang, th) = parts(f);
-    let _ = pc;
-    let (base, _) = window(th);
-    let v = &th.stack[base + r as usize];
-    let t = match L::truthy(v) {
-        Some(t) => t,
-        None => {
-            let v = v.clone();
-            hook_floor(th);
-            match lang.truthy_slow(th, v) {
-                Ok(t) => t,
-                Err(e) => {
-                    fail(f, th, e);
-                    return 2;
-                }
-            }
+    let next = pc as usize + super::insn_at(proto(f), pc as usize).len as usize;
+    let mut regs = step::regs_of(th);
+    match step::truthy(lang, th, &mut regs, r as usize, || next) {
+        Ok(t) => {
+            refresh(f, th);
+            t as u32
         }
-    };
-    refresh(f, th);
-    t as u32
+        Err(e) => {
+            fail(f, th, e);
+            2
+        }
+    }
 }
 
 /// The `Call` at `pc`: the callee runs to completion (a bytecode callee in a nested dispatch
@@ -426,28 +313,22 @@ pub(super) unsafe extern "C" fn h_forgen<L: Lang>(f: *mut Frame<L>, pc: u32) -> 
     let p = proto(f);
     let i = super::insn_at(p, pc as usize);
     let (base, _) = window(th);
-    let (a, nv) = (base + i.a(), i.c());
-    hook_frame(th);
-    match lang.iter_next(th, a, nv) {
+    let (a, nv) = (i.a(), i.c());
+    let mut regs = step::regs_of(th);
+    match step::for_gen_next(lang, th, &mut regs, a, nv, pc as usize + 1) {
         Err(e) => return fail(f, th, e),
-        Ok(IterStep::Values) => {}
-        Ok(IterStep::Done) => th.stack[a + 3] = Default::default(),
         Ok(IterStep::Call) => {
             if !calls_may_nest(th) {
                 refresh(f, th);
                 return STATUS_DEOPT;
             }
-            th.stack[a + 3] = th.stack[a].clone();
-            th.stack[a + 4] = th.stack[a + 1].clone();
-            th.stack[a + 5] = th.stack[a + 2].clone();
-            th.top = a + 6;
-            th.frames.last_mut().unwrap_unchecked().pc = pc + 1;
-            if let Err((e, raised)) = call_at(lang, th, a + 3, 2, nv as i32) {
+            if let Err((e, raised)) = call_at(lang, th, base + a + 3, 2, nv as i32) {
                 let s = fail(f, th, e);
                 (*f).tail.raised = raised as u64;
                 return s;
             }
         }
+        Ok(_) => {}
     }
     refresh(f, th);
     STATUS_OK
@@ -463,7 +344,7 @@ pub(super) unsafe extern "C" fn h_ext<L: Lang>(f: *mut Frame<L>, pc: u32) -> u32
     let fr = th.frames.last_mut().unwrap_unchecked();
     fr.pc = (pc + insn.len as usize) as u32;
     let cl: &Closure<L> = &*fr.closure;
-    hook_frame(th);
+    step::frame_entry(th);
     let cx = ExtCtx {
         proto: p,
         closure: cl,
@@ -494,3 +375,5 @@ pub(super) type H1<L> = unsafe extern "C" fn(*mut Frame<L>, u32) -> u32;
 pub(super) type H2<L> = unsafe extern "C" fn(*mut Frame<L>, u32, u32) -> u32;
 /// `h_drop`.
 pub(super) type HDrop<L> = unsafe extern "C" fn(*mut Frame<L>, u32);
+/// `h_finish`.
+pub(super) type HFinish<L> = unsafe extern "C" fn(*mut Frame<L>, u64);
