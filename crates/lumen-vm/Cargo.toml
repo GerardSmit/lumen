@@ -1,0 +1,20 @@
+# lumen-vm: the language-neutral VM core every Lumen language runs on (JS, Python, Luau):
+# the object heap and its collector, value layout and packing, strings, containers, and the
+# execution machinery (frames, handlers, coroutines, tiering, the JIT frame contract).
+# See docs/lumen-vm.md.
+[package]
+name = "lumen-vm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+lumen-common = { path = "../lumen-common" }

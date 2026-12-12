@@ -17,6 +17,8 @@ members = [
     "crates/lumen-html-image",
     "crates/lumen-html-js",
     "crates/lumen-html-text",
+    "crates/lumen-luau",
+    "crates/lumen-vm",
     "crates/lumen-node",
     "crates/lumen-os",
     "crates/lumen-py",

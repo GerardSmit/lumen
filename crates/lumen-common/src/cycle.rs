@@ -60,6 +60,94 @@ pub fn unreachable_mask<G: Graph + ?Sized>(g: &G) -> Vec<bool> {
     m
 }
 
+/// How a reference keeps its target alive in a [`WeakGraph`]. Every edge is a real strong
+/// reference counted in [`Graph::strong`]; the kind only decides reachability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    /// Keeps the target alive while the holder is reachable.
+    Strong(usize),
+    /// Never keeps the target alive (a weak-table entry); the holder drops it when the target
+    /// turns out to be garbage.
+    Weak(usize),
+    /// Keeps `target` alive only while both the holder and `guard` are reachable (an ephemeron:
+    /// the value of a weak-keyed entry, guarded by its key).
+    Guarded { target: usize, guard: usize },
+}
+
+impl Edge {
+    pub fn target(self) -> usize {
+        match self {
+            Edge::Strong(t) | Edge::Weak(t) => t,
+            Edge::Guarded { target, .. } => target,
+        }
+    }
+}
+
+/// A [`Graph`] whose references may be weak or guarded (Lua weak tables). Its
+/// [`Graph::edges`] must report the target of every edge [`WeakGraph::typed_edges`] reports.
+pub trait WeakGraph: Graph {
+    fn typed_edges(&self, n: usize, f: &mut dyn FnMut(Edge));
+}
+
+/// [`reachable_mask`] for a graph with weak and guarded edges: external holders are found from
+/// every strong reference, then reachability follows strong edges, and guarded edges once their
+/// guard is reachable too, to a fixpoint.
+pub fn reachable_mask_weak<G: WeakGraph + ?Sized>(g: &G) -> Vec<bool> {
+    let n = g.len();
+    let mut external: Vec<isize> = (0..n).map(|i| g.strong(i) as isize).collect();
+    for i in 0..n {
+        g.edges(i, &mut |j| external[j] -= 1);
+    }
+    let mut reachable = vec![false; n];
+    let mut stack: Vec<usize> = Vec::new();
+    for (i, e) in external.iter().enumerate() {
+        if *e != 0 {
+            reachable[i] = true;
+            stack.push(i);
+        }
+    }
+    // Guarded edges whose holder is reachable but whose guard is not (yet): (guard, target).
+    let mut pending: Vec<(usize, usize)> = Vec::new();
+    loop {
+        while let Some(i) = stack.pop() {
+            g.typed_edges(i, &mut |e| match e {
+                Edge::Strong(j) => {
+                    if !reachable[j] {
+                        reachable[j] = true;
+                        stack.push(j);
+                    }
+                }
+                Edge::Weak(_) => {}
+                Edge::Guarded { target, guard } => {
+                    if reachable[guard] {
+                        if !reachable[target] {
+                            reachable[target] = true;
+                            stack.push(target);
+                        }
+                    } else {
+                        pending.push((guard, target));
+                    }
+                }
+            });
+        }
+        let before = pending.len();
+        pending.retain(|&(guard, target)| {
+            if reachable[guard] {
+                if !reachable[target] {
+                    reachable[target] = true;
+                    stack.push(target);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if pending.len() == before {
+            return reachable;
+        }
+    }
+}
+
 /// Number of generations (CPython's `NUM_GENERATIONS`).
 pub const GENERATIONS: usize = 3;
 
@@ -196,6 +284,52 @@ mod tests {
     fn outside_holder_keeps_the_whole_cycle() {
         let g = Edges { strong: vec![2, 1], edges: vec![vec![1], vec![0]] };
         assert_eq!(unreachable_mask(&g), vec![false, false]);
+    }
+
+    struct Typed {
+        strong: Vec<usize>,
+        edges: Vec<Vec<Edge>>,
+    }
+
+    impl Graph for Typed {
+        fn len(&self) -> usize {
+            self.strong.len()
+        }
+        fn strong(&self, n: usize) -> usize {
+            self.strong[n]
+        }
+        fn edges(&self, n: usize, f: &mut dyn FnMut(usize)) {
+            for e in &self.edges[n] {
+                f(e.target());
+            }
+        }
+    }
+
+    impl WeakGraph for Typed {
+        fn typed_edges(&self, n: usize, f: &mut dyn FnMut(Edge)) {
+            for &e in &self.edges[n] {
+                f(e);
+            }
+        }
+    }
+
+    #[test]
+    fn weak_edge_does_not_keep_target() {
+        // 0 is held from outside and weakly holds 1, which nothing else holds.
+        let g = Typed { strong: vec![1, 1], edges: vec![vec![Edge::Weak(1)], vec![]] };
+        assert_eq!(reachable_mask_weak(&g), vec![true, false]);
+    }
+
+    #[test]
+    fn guarded_edge_follows_its_guard() {
+        // Table 0 (rooted) maps key 1 -> value 2 (guarded); 2 refers back to 1.
+        let edges = vec![vec![Edge::Weak(1), Edge::Guarded { target: 2, guard: 1 }], vec![], vec![Edge::Strong(1)]];
+        let g = Typed { strong: vec![1, 2, 1], edges };
+        assert_eq!(reachable_mask_weak(&g), vec![true, false, false]);
+        // Rooting the key from outside keeps the value.
+        let edges = vec![vec![Edge::Weak(1), Edge::Guarded { target: 2, guard: 1 }], vec![], vec![Edge::Strong(1)]];
+        let g = Typed { strong: vec![1, 3, 1], edges };
+        assert_eq!(reachable_mask_weak(&g), vec![true, true, true]);
     }
 
     #[test]

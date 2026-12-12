@@ -1,0 +1,16 @@
+# lumen-luau: Luau on the shared Lumen VM core (front end: lexer, parser, AST so far).
+[package]
+name = "lumen-luau"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]

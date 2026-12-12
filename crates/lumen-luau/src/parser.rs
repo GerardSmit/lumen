@@ -1,0 +1,1145 @@
+//! Recursive-descent parser for Luau. Resolves names to locals / upvalues / globals while it
+//! parses and skips type annotations, type aliases and type functions.
+
+use crate::ast::*;
+use crate::lexer::{tokenize, Tok, Token};
+use std::rc::Rc;
+
+#[derive(Debug, Clone)]
+pub struct SyntaxError {
+    pub line: u32,
+    pub msg: String,
+}
+
+type P<T> = Result<T, SyntaxError>;
+
+struct FuncState {
+    locals: Vec<LocalInfo>,
+    upvals: Vec<(Rc<str>, UpvalSource)>,
+    scopes: Vec<Vec<(Rc<str>, LocalId)>>,
+    vararg: bool,
+}
+
+struct Parser {
+    toks: Vec<Token>,
+    pos: usize,
+    funcs: Vec<FuncState>,
+    /// Loop nesting of the current function, for `break` / `continue` checks.
+    loops: Vec<u32>,
+}
+
+/// Parses a chunk: the main function (vararg, no parameters).
+pub fn parse(src: &[u8], chunk_name: &str) -> P<Rc<FuncBody>> {
+    let toks = tokenize(src).map_err(|e| SyntaxError { line: e.line, msg: e.msg })?;
+    let mut p = Parser { toks, pos: 0, funcs: Vec::new(), loops: vec![0] };
+    p.open_func(true);
+    let body = p.block()?;
+    if p.peek() != &Tok::Eof {
+        return p.err_expected("<eof>");
+    }
+    let fs = p.funcs.pop().unwrap_or_else(|| unreachable!());
+    Ok(Rc::new(FuncBody {
+        name: chunk_name.into(),
+        params: Vec::new(),
+        vararg: true,
+        body,
+        line: 0,
+        locals: fs.locals,
+        upvals: fs.upvals,
+        attrs: Vec::new(),
+    }))
+}
+
+fn compound_op(t: &Tok) -> Option<BinOp> {
+    Some(match t {
+        Tok::PlusEq => BinOp::Add,
+        Tok::MinusEq => BinOp::Sub,
+        Tok::StarEq => BinOp::Mul,
+        Tok::SlashEq => BinOp::Div,
+        Tok::DSlashEq => BinOp::IDiv,
+        Tok::PercentEq => BinOp::Mod,
+        Tok::CaretEq => BinOp::Pow,
+        Tok::ConcatEq => BinOp::Concat,
+        _ => return None,
+    })
+}
+
+fn binop(t: &Tok) -> Option<(BinOp, u8, u8)> {
+    Some(match t {
+        Tok::Or => (BinOp::Or, 1, 1),
+        Tok::And => (BinOp::And, 2, 2),
+        Tok::Lt => (BinOp::Lt, 3, 3),
+        Tok::Gt => (BinOp::Gt, 3, 3),
+        Tok::Le => (BinOp::Le, 3, 3),
+        Tok::Ge => (BinOp::Ge, 3, 3),
+        Tok::Ne => (BinOp::Ne, 3, 3),
+        Tok::Eq => (BinOp::Eq, 3, 3),
+        Tok::Concat => (BinOp::Concat, 5, 4),
+        Tok::Plus => (BinOp::Add, 6, 6),
+        Tok::Minus => (BinOp::Sub, 6, 6),
+        Tok::Star => (BinOp::Mul, 7, 7),
+        Tok::Slash => (BinOp::Div, 7, 7),
+        Tok::DSlash => (BinOp::IDiv, 7, 7),
+        Tok::Percent => (BinOp::Mod, 7, 7),
+        Tok::Caret => (BinOp::Pow, 10, 9),
+        _ => return None,
+    })
+}
+
+const UNARY_PRI: u8 = 8;
+
+enum Res {
+    Local(LocalId),
+    Upval(u32),
+}
+
+impl Parser {
+    // ---- tokens ------------------------------------------------------------------------------
+
+    fn peek(&self) -> &Tok {
+        &self.toks[self.pos].tok
+    }
+
+    fn peek_at(&self, n: usize) -> &Tok {
+        let i = (self.pos + n).min(self.toks.len() - 1);
+        &self.toks[i].tok
+    }
+
+    fn line(&self) -> u32 {
+        self.toks[self.pos].line
+    }
+
+    fn advance(&mut self) -> Tok {
+        let t = self.toks[self.pos].tok.clone();
+        if self.pos < self.toks.len() - 1 {
+            self.pos += 1;
+        }
+        t
+    }
+
+    fn check(&mut self, t: &Tok) -> bool {
+        if self.peek() == t {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn err<T>(&self, msg: impl Into<String>) -> P<T> {
+        Err(SyntaxError { line: self.line(), msg: msg.into() })
+    }
+
+    fn err_expected<T>(&self, what: &str) -> P<T> {
+        self.err(format!("Expected {what}, got {}", self.peek().describe()))
+    }
+
+    fn expect(&mut self, t: Tok, ctx: &str) -> P<()> {
+        if self.check(&t) {
+            Ok(())
+        } else if ctx.is_empty() {
+            self.err_expected(&format!("'{}'", t.text()))
+        } else {
+            self.err(format!("Expected '{}' {ctx}, got {}", t.text(), self.peek().describe()))
+        }
+    }
+
+    /// `end` closing the construct opened by `open` at `line`.
+    fn expect_match(&mut self, t: Tok, open: &str, line: u32) -> P<()> {
+        if self.check(&t) {
+            return Ok(());
+        }
+        self.err(format!("Expected '{}' (to close '{open}' at line {line}), got {}", t.text(), self.peek().describe()))
+    }
+
+    fn name(&mut self) -> P<Rc<str>> {
+        match self.peek().clone() {
+            Tok::Name(n) => {
+                self.advance();
+                Ok(n)
+            }
+            _ => self.err_expected("identifier"),
+        }
+    }
+
+    fn is_name(&self, s: &str) -> bool {
+        matches!(self.peek(), Tok::Name(n) if &**n == s)
+    }
+
+    // ---- scopes ------------------------------------------------------------------------------
+
+    fn open_func(&mut self, vararg: bool) {
+        self.funcs.push(FuncState { locals: Vec::new(), upvals: Vec::new(), scopes: vec![Vec::new()], vararg });
+        self.loops.push(0);
+    }
+
+    fn fs(&mut self) -> &mut FuncState {
+        self.funcs.last_mut().unwrap_or_else(|| unreachable!())
+    }
+
+    /// Creates a local (not yet in scope).
+    fn new_local(&mut self, name: Rc<str>) -> LocalId {
+        let fs = self.fs();
+        fs.locals.push(LocalInfo { name, captured: false, assigned: false });
+        (fs.locals.len() - 1) as LocalId
+    }
+
+    fn activate(&mut self, id: LocalId) {
+        let fs = self.fs();
+        let name = fs.locals[id as usize].name.clone();
+        fs.scopes.last_mut().unwrap_or_else(|| unreachable!()).push((name, id));
+    }
+
+    fn open_scope(&mut self) {
+        self.fs().scopes.push(Vec::new());
+    }
+
+    fn close_scope(&mut self) {
+        self.fs().scopes.pop();
+    }
+
+    fn resolve_in(&mut self, level: usize, name: &str) -> Option<Res> {
+        let fs = &self.funcs[level];
+        for scope in fs.scopes.iter().rev() {
+            for (n, id) in scope.iter().rev() {
+                if &**n == name {
+                    return Some(Res::Local(*id));
+                }
+            }
+        }
+        if level == 0 {
+            return None;
+        }
+        let src = match self.resolve_in(level - 1, name)? {
+            Res::Local(id) => {
+                self.funcs[level - 1].locals[id as usize].captured = true;
+                UpvalSource::Local(id)
+            }
+            Res::Upval(i) => UpvalSource::Upval(i),
+        };
+        let fs = &mut self.funcs[level];
+        let found = fs.upvals.iter().position(|(_, s)| match (s, &src) {
+            (UpvalSource::Local(a), UpvalSource::Local(b)) => a == b,
+            (UpvalSource::Upval(a), UpvalSource::Upval(b)) => a == b,
+            _ => false,
+        });
+        let idx = found.unwrap_or_else(|| {
+            fs.upvals.push((name.into(), src));
+            fs.upvals.len() - 1
+        });
+        Some(Res::Upval(idx as u32))
+    }
+
+    fn resolve(&mut self, name: Rc<str>) -> ExprKind {
+        let level = self.funcs.len() - 1;
+        match self.resolve_in(level, &name) {
+            Some(Res::Local(id)) => ExprKind::Local(id),
+            Some(Res::Upval(i)) => ExprKind::Upval(i),
+            None => ExprKind::Global(name),
+        }
+    }
+
+    fn mark_assigned(&mut self, e: &Expr) {
+        let level = self.funcs.len() - 1;
+        match e.kind {
+            ExprKind::Local(id) => self.funcs[level].locals[id as usize].assigned = true,
+            ExprKind::Upval(i) => self.mark_upval_assigned(level, i),
+            _ => {}
+        }
+    }
+
+    fn mark_upval_assigned(&mut self, level: usize, idx: u32) {
+        match self.funcs[level].upvals[idx as usize].1 {
+            UpvalSource::Local(id) => self.funcs[level - 1].locals[id as usize].assigned = true,
+            UpvalSource::Upval(j) => self.mark_upval_assigned(level - 1, j),
+        }
+    }
+
+    // ---- statements --------------------------------------------------------------------------
+
+    fn block_follow(&self) -> bool {
+        matches!(self.peek(), Tok::Eof | Tok::End | Tok::Else | Tok::Elseif | Tok::Until)
+    }
+
+    fn block(&mut self) -> P<Block> {
+        let mut stats = Vec::new();
+        while !self.block_follow() {
+            if self.peek() == &Tok::Return {
+                let line = self.line();
+                self.advance();
+                let exprs = if self.block_follow() || self.peek() == &Tok::Semi { Vec::new() } else { self.exprlist()? };
+                self.check(&Tok::Semi);
+                stats.push(Stat::Return { exprs, line });
+                if !self.block_follow() {
+                    return self.err_expected("<eof>");
+                }
+                break;
+            }
+            if let Some(s) = self.statement()? {
+                stats.push(s);
+            }
+        }
+        Ok(Block { stats })
+    }
+
+    /// A block in its own scope.
+    fn scoped_block(&mut self) -> P<Block> {
+        self.open_scope();
+        let b = self.block();
+        self.close_scope();
+        b
+    }
+
+    fn loop_body(&mut self) -> P<Block> {
+        *self.loops.last_mut().unwrap_or_else(|| unreachable!()) += 1;
+        let b = self.block();
+        *self.loops.last_mut().unwrap_or_else(|| unreachable!()) -= 1;
+        b
+    }
+
+    fn statement(&mut self) -> P<Option<Stat>> {
+        let line = self.line();
+        let s = match self.peek().clone() {
+            Tok::Semi => {
+                self.advance();
+                return Ok(None);
+            }
+            Tok::If => self.if_stat()?,
+            Tok::While => {
+                self.advance();
+                let cond = self.expr()?;
+                self.expect(Tok::Do, "when parsing while loop")?;
+                self.open_scope();
+                let body = self.loop_body()?;
+                self.close_scope();
+                self.expect_match(Tok::End, "while", line)?;
+                Stat::While { cond, body }
+            }
+            Tok::Do => {
+                self.advance();
+                let b = self.scoped_block()?;
+                self.expect_match(Tok::End, "do", line)?;
+                Stat::Do(b)
+            }
+            Tok::For => self.for_stat()?,
+            Tok::Repeat => {
+                self.advance();
+                self.open_scope();
+                let body = self.loop_body()?;
+                self.expect_match(Tok::Until, "repeat", line)?;
+                let cond = self.expr()?;
+                self.close_scope();
+                Stat::Repeat { body, cond }
+            }
+            Tok::Function => {
+                self.advance();
+                self.function_stat(line, Vec::new())?
+            }
+            Tok::Local => {
+                self.advance();
+                if self.check(&Tok::Function) {
+                    self.local_function(Vec::new())?
+                } else {
+                    self.local_stat(line)?
+                }
+            }
+            Tok::Attr(_) | Tok::AttrOpen => {
+                let attrs = self.attributes()?;
+                if self.check(&Tok::Function) {
+                    self.function_stat(line, attrs)?
+                } else if self.peek() == &Tok::Local && self.peek_at(1) == &Tok::Function {
+                    self.advance();
+                    self.advance();
+                    self.local_function(attrs)?
+                } else {
+                    return self.err_expected("'function' after attribute");
+                }
+            }
+            Tok::Break => {
+                self.advance();
+                if *self.loops.last().unwrap_or(&0) == 0 {
+                    return Err(SyntaxError { line, msg: "break statement must be inside a loop".into() });
+                }
+                Stat::Break(line)
+            }
+            Tok::Name(n) if &*n == "continue" && self.is_keyword_stat() => {
+                self.advance();
+                if *self.loops.last().unwrap_or(&0) == 0 {
+                    return Err(SyntaxError { line, msg: "continue statement must be inside a loop".into() });
+                }
+                Stat::Continue(line)
+            }
+            Tok::Name(n) if &*n == "export" && matches!(self.peek_at(1), Tok::Name(t) if &**t == "type") => {
+                self.advance();
+                self.advance();
+                self.type_alias()?;
+                return Ok(None);
+            }
+            Tok::Name(n)
+                if &*n == "type" && (matches!(self.peek_at(1), Tok::Name(_)) || self.peek_at(1) == &Tok::Function) =>
+            {
+                self.advance();
+                self.type_alias()?;
+                return Ok(None);
+            }
+            _ => self.expr_stat()?,
+        };
+        Ok(Some(s))
+    }
+
+    /// Whether the contextual keyword at the cursor (`continue`) starts a statement rather than
+    /// an expression.
+    fn is_keyword_stat(&self) -> bool {
+        !matches!(
+            self.peek_at(1),
+            Tok::LParen
+                | Tok::Dot
+                | Tok::LBracket
+                | Tok::Colon
+                | Tok::Assign
+                | Tok::Comma
+                | Tok::LBrace
+                | Tok::Str(_)
+                | Tok::InterpSimple(_)
+                | Tok::InterpBegin(_)
+                | Tok::PlusEq
+                | Tok::MinusEq
+                | Tok::StarEq
+                | Tok::SlashEq
+                | Tok::DSlashEq
+                | Tok::PercentEq
+                | Tok::CaretEq
+                | Tok::ConcatEq
+        )
+    }
+
+    fn attributes(&mut self) -> P<Vec<Rc<str>>> {
+        let mut out = Vec::new();
+        loop {
+            match self.peek().clone() {
+                Tok::Attr(a) => {
+                    self.advance();
+                    out.push(self.check_attr(a)?);
+                }
+                Tok::AttrOpen => {
+                    self.advance();
+                    loop {
+                        let n = self.name()?;
+                        out.push(self.check_attr(n)?);
+                        // Parameters: a literal table, string, or parenthesized list.
+                        match self.peek() {
+                            Tok::LBrace | Tok::Str(_) | Tok::LParen => {
+                                self.call_args()?;
+                            }
+                            _ => {}
+                        }
+                        if !self.check(&Tok::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(Tok::RBracket, "to close attribute list")?;
+                }
+                _ => return Ok(out),
+            }
+        }
+    }
+
+    fn check_attr(&self, a: Rc<str>) -> P<Rc<str>> {
+        match &*a {
+            "native" | "checked" | "deprecated" | "debugnoinline" => Ok(a),
+            _ => self.err(format!("Invalid attribute '@{a}'")),
+        }
+    }
+
+    fn if_stat(&mut self) -> P<Stat> {
+        let line = self.line();
+        self.advance();
+        let mut conds = Vec::new();
+        let cond = self.expr()?;
+        self.expect(Tok::Then, "when parsing if statement")?;
+        let b = self.scoped_block()?;
+        conds.push((cond, b));
+        let mut else_ = None;
+        loop {
+            match self.peek() {
+                Tok::Elseif => {
+                    self.advance();
+                    let c = self.expr()?;
+                    self.expect(Tok::Then, "when parsing if statement")?;
+                    let b = self.scoped_block()?;
+                    conds.push((c, b));
+                }
+                Tok::Else => {
+                    self.advance();
+                    else_ = Some(self.scoped_block()?);
+                    self.expect_match(Tok::End, "if", line)?;
+                    break;
+                }
+                _ => {
+                    self.expect_match(Tok::End, "if", line)?;
+                    break;
+                }
+            }
+        }
+        Ok(Stat::If { conds, else_ })
+    }
+
+    fn binding(&mut self) -> P<Rc<str>> {
+        let n = self.name()?;
+        if self.check(&Tok::Colon) {
+            self.skip_type()?;
+        }
+        Ok(n)
+    }
+
+    fn for_stat(&mut self) -> P<Stat> {
+        let line = self.line();
+        self.advance();
+        let first = self.binding()?;
+        if self.check(&Tok::Assign) {
+            let start = self.expr()?;
+            self.expect(Tok::Comma, "when parsing for loop")?;
+            let limit = self.expr()?;
+            let step = if self.check(&Tok::Comma) { Some(self.expr()?) } else { None };
+            self.expect(Tok::Do, "when parsing for loop")?;
+            self.open_scope();
+            let var = self.new_local(first);
+            self.activate(var);
+            let body = self.loop_body()?;
+            self.close_scope();
+            self.expect_match(Tok::End, "for", line)?;
+            return Ok(Stat::NumFor { var, start, limit, step, body, line });
+        }
+        let mut names = vec![first];
+        while self.check(&Tok::Comma) {
+            names.push(self.binding()?);
+        }
+        self.expect(Tok::In, "when parsing for loop")?;
+        let exprs = self.exprlist()?;
+        self.expect(Tok::Do, "when parsing for loop")?;
+        self.open_scope();
+        let vars: Vec<LocalId> = names.into_iter().map(|n| self.new_local(n)).collect();
+        for &v in &vars {
+            self.activate(v);
+        }
+        let body = self.loop_body()?;
+        self.close_scope();
+        self.expect_match(Tok::End, "for", line)?;
+        Ok(Stat::GenFor { vars, exprs, body, line })
+    }
+
+    fn function_stat(&mut self, line: u32, attrs: Vec<Rc<str>>) -> P<Stat> {
+        let nline = self.line();
+        let n = self.name()?;
+        let mut full = n.to_string();
+        let mut target = Expr { kind: self.resolve(n), line: nline };
+        let mut method = false;
+        loop {
+            match self.peek() {
+                Tok::Dot | Tok::Colon => {
+                    let colon = self.peek() == &Tok::Colon;
+                    self.advance();
+                    let k = self.name()?;
+                    full.push(if colon { ':' } else { '.' });
+                    full.push_str(&k);
+                    target = Expr {
+                        kind: ExprKind::Index(Box::new(target), Box::new(Expr { kind: ExprKind::Str(k.as_bytes().into()), line })),
+                        line,
+                    };
+                    if colon {
+                        method = true;
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        let short: Rc<str> = full.rsplit(['.', ':']).next().unwrap_or(&full).into();
+        let func = self.func_body(short, method, line, attrs)?;
+        self.mark_assigned(&target);
+        Ok(Stat::Function { target, func, line })
+    }
+
+    fn local_function(&mut self, attrs: Vec<Rc<str>>) -> P<Stat> {
+        let line = self.line();
+        let n = self.name()?;
+        let id = self.new_local(n.clone());
+        // The closure is created before it is stored, so a self-reference needs a cell.
+        self.fs().locals[id as usize].assigned = true;
+        self.activate(id);
+        let func = self.func_body(n, false, line, attrs)?;
+        Ok(Stat::LocalFunction { id, func })
+    }
+
+    fn local_stat(&mut self, line: u32) -> P<Stat> {
+        let mut names = vec![self.binding()?];
+        while self.check(&Tok::Comma) {
+            names.push(self.binding()?);
+        }
+        let exprs = if self.check(&Tok::Assign) { self.exprlist()? } else { Vec::new() };
+        let ids: Vec<LocalId> = names.into_iter().map(|n| self.new_local(n)).collect();
+        for &id in &ids {
+            self.activate(id);
+        }
+        Ok(Stat::Local { ids, exprs, line })
+    }
+
+    fn expr_stat(&mut self) -> P<Stat> {
+        let line = self.line();
+        let e = self.suffixed_expr()?;
+        if let Some(op) = compound_op(self.peek()) {
+            self.advance();
+            self.check_assignable(&e)?;
+            let rhs = self.expr()?;
+            self.mark_assigned(&e);
+            return Ok(Stat::Compound { target: e, op, expr: rhs, line });
+        }
+        if matches!(self.peek(), Tok::Assign | Tok::Comma) {
+            let mut targets = vec![e];
+            while self.check(&Tok::Comma) {
+                targets.push(self.suffixed_expr()?);
+            }
+            self.expect(Tok::Assign, "when parsing assignment")?;
+            for t in &targets {
+                self.check_assignable(t)?;
+            }
+            let exprs = self.exprlist()?;
+            for t in &targets {
+                self.mark_assigned(t);
+            }
+            return Ok(Stat::Assign { targets, exprs, line });
+        }
+        if !matches!(e.kind, ExprKind::Call(..) | ExprKind::Method(..)) {
+            return Err(SyntaxError {
+                line,
+                msg: "Incomplete statement: expected assignment or a function call".into(),
+            });
+        }
+        Ok(Stat::Expr(e))
+    }
+
+    fn check_assignable(&self, e: &Expr) -> P<()> {
+        match e.kind {
+            ExprKind::Local(_) | ExprKind::Upval(_) | ExprKind::Global(_) | ExprKind::Index(..) => Ok(()),
+            _ => Err(SyntaxError { line: e.line, msg: "Assigned expression must be a variable or a field".into() }),
+        }
+    }
+
+    // ---- functions ---------------------------------------------------------------------------
+
+    fn func_body(&mut self, name: Rc<str>, method: bool, line: u32, attrs: Vec<Rc<str>>) -> P<Rc<FuncBody>> {
+        if self.peek() == &Tok::Lt {
+            self.skip_generic_decl()?;
+        }
+        self.expect(Tok::LParen, "when parsing function")?;
+        self.open_func(false);
+        let mut params = Vec::new();
+        if method {
+            let id = self.new_local("self".into());
+            self.activate(id);
+            params.push(id);
+        }
+        let mut vararg = false;
+        if self.peek() != &Tok::RParen {
+            loop {
+                if self.check(&Tok::Dots) {
+                    vararg = true;
+                    if self.check(&Tok::Colon) {
+                        self.skip_type_or_pack()?;
+                    }
+                    break;
+                }
+                let n = self.binding()?;
+                let id = self.new_local(n);
+                self.activate(id);
+                params.push(id);
+                if !self.check(&Tok::Comma) {
+                    break;
+                }
+            }
+        }
+        self.fs().vararg = vararg;
+        self.expect(Tok::RParen, "when parsing function")?;
+        if self.check(&Tok::Colon) {
+            self.skip_return_type()?;
+        }
+        let body = self.block()?;
+        self.expect_match(Tok::End, "function", line)?;
+        self.loops.pop();
+        let fs = self.funcs.pop().unwrap_or_else(|| unreachable!());
+        Ok(Rc::new(FuncBody { name, params, vararg, body, line, locals: fs.locals, upvals: fs.upvals, attrs }))
+    }
+
+    // ---- expressions -------------------------------------------------------------------------
+
+    fn exprlist(&mut self) -> P<Vec<Expr>> {
+        let mut v = vec![self.expr()?];
+        while self.check(&Tok::Comma) {
+            v.push(self.expr()?);
+        }
+        Ok(v)
+    }
+
+    pub fn expr(&mut self) -> P<Expr> {
+        self.subexpr(0)
+    }
+
+    fn subexpr(&mut self, limit: u8) -> P<Expr> {
+        let line = self.line();
+        let unop = match self.peek() {
+            Tok::Not => Some(UnOp::Not),
+            Tok::Minus => Some(UnOp::Neg),
+            Tok::Hash => Some(UnOp::Len),
+            _ => None,
+        };
+        let mut left = if let Some(op) = unop {
+            self.advance();
+            let e = self.subexpr(UNARY_PRI)?;
+            fold_unary(op, e, line)
+        } else {
+            self.as_expr()?
+        };
+        while let Some((op, lp, rp)) = binop(self.peek()) {
+            if lp <= limit {
+                break;
+            }
+            let line = self.line();
+            self.advance();
+            let right = self.subexpr(rp)?;
+            left = fold_binary(op, left, right, line);
+        }
+        Ok(left)
+    }
+
+    fn as_expr(&mut self) -> P<Expr> {
+        let e = self.simple_expr()?;
+        while self.check(&Tok::DColon) {
+            self.skip_type()?;
+        }
+        Ok(e)
+    }
+
+    fn simple_expr(&mut self) -> P<Expr> {
+        let line = self.line();
+        let kind = match self.peek().clone() {
+            Tok::Num(n) => {
+                self.advance();
+                ExprKind::Num(n)
+            }
+            Tok::Str(s) => {
+                self.advance();
+                ExprKind::Str(s)
+            }
+            Tok::InterpSimple(s) => {
+                self.advance();
+                ExprKind::Str(s)
+            }
+            Tok::InterpBegin(_) => return self.interp(),
+            Tok::Nil => {
+                self.advance();
+                ExprKind::Nil
+            }
+            Tok::True => {
+                self.advance();
+                ExprKind::True
+            }
+            Tok::False => {
+                self.advance();
+                ExprKind::False
+            }
+            Tok::Dots => {
+                self.advance();
+                if !self.fs().vararg {
+                    return Err(SyntaxError { line, msg: "Cannot use '...' outside of a vararg function".into() });
+                }
+                ExprKind::Vararg
+            }
+            Tok::LBrace => return self.table(),
+            Tok::Function => {
+                self.advance();
+                ExprKind::Function(self.func_body("anonymous".into(), false, line, Vec::new())?)
+            }
+            Tok::Attr(_) | Tok::AttrOpen => {
+                let attrs = self.attributes()?;
+                self.expect(Tok::Function, "after attribute")?;
+                ExprKind::Function(self.func_body("anonymous".into(), false, line, attrs)?)
+            }
+            Tok::If => return self.if_expr(),
+            _ => return self.suffixed_expr(),
+        };
+        Ok(Expr { kind, line })
+    }
+
+    fn if_expr(&mut self) -> P<Expr> {
+        let line = self.line();
+        self.advance();
+        let mut arms = Vec::new();
+        loop {
+            let c = self.expr()?;
+            self.expect(Tok::Then, "when parsing if expression")?;
+            let v = self.expr()?;
+            arms.push((c, v));
+            if self.check(&Tok::Elseif) {
+                continue;
+            }
+            if self.check(&Tok::Else) {
+                let e = self.expr()?;
+                return Ok(Expr { kind: ExprKind::IfElse(arms, Box::new(e)), line });
+            }
+            return self.err_expected("'else' when parsing if-then-else expression");
+        }
+    }
+
+    fn interp(&mut self) -> P<Expr> {
+        let line = self.line();
+        let mut parts = Vec::new();
+        let mut exprs = Vec::new();
+        if let Tok::InterpBegin(s) = self.advance() {
+            parts.push(s);
+        }
+        loop {
+            if matches!(self.peek(), Tok::InterpMid(_) | Tok::InterpEnd(_)) {
+                return self.err("Malformed interpolated string, expected expression inside '{}'");
+            }
+            exprs.push(self.expr()?);
+            match self.advance() {
+                Tok::InterpMid(s) => parts.push(s),
+                Tok::InterpEnd(s) => {
+                    parts.push(s);
+                    return Ok(Expr { kind: ExprKind::Interp(parts, exprs), line });
+                }
+                Tok::RBrace => return self.err("Malformed interpolated string"),
+                t => {
+                    return self.err(format!("Malformed interpolated string; did you forget to add a '}}'? (got {})", t.describe()));
+                }
+            }
+        }
+    }
+
+    fn primary_expr(&mut self) -> P<Expr> {
+        let line = self.line();
+        match self.peek().clone() {
+            Tok::Name(n) => {
+                self.advance();
+                Ok(Expr { kind: self.resolve(n), line })
+            }
+            Tok::LParen => {
+                self.advance();
+                let e = self.expr()?;
+                self.expect_match(Tok::RParen, "(", line)?;
+                Ok(Expr { kind: ExprKind::Paren(Box::new(e)), line })
+            }
+            _ => self.err_expected("identifier when parsing expression"),
+        }
+    }
+
+    fn suffixed_expr(&mut self) -> P<Expr> {
+        let mut e = self.primary_expr()?;
+        loop {
+            let line = self.line();
+            match self.peek().clone() {
+                Tok::Dot => {
+                    self.advance();
+                    let n = self.name()?;
+                    e = Expr {
+                        kind: ExprKind::Index(Box::new(e), Box::new(Expr { kind: ExprKind::Str(n.as_bytes().into()), line })),
+                        line,
+                    };
+                }
+                Tok::LBracket => {
+                    self.advance();
+                    let k = self.expr()?;
+                    self.expect(Tok::RBracket, "")?;
+                    e = Expr { kind: ExprKind::Index(Box::new(e), Box::new(k)), line };
+                }
+                Tok::Colon => {
+                    self.advance();
+                    let n = self.name()?;
+                    let args = self.call_args()?;
+                    e = Expr { kind: ExprKind::Method(Box::new(e), n, args), line };
+                }
+                Tok::LParen | Tok::Str(_) | Tok::LBrace | Tok::InterpSimple(_) => {
+                    if self.peek() == &Tok::LParen && self.toks[self.pos - 1].line != line {
+                        // Lua's "ambiguous syntax" rule.
+                        return self.err("Ambiguous syntax: this looks like an argument list for a function call, but could also be a start of new statement; use ';' to separate statements");
+                    }
+                    let args = self.call_args()?;
+                    e = Expr { kind: ExprKind::Call(Box::new(e), args), line };
+                }
+                _ => return Ok(e),
+            }
+        }
+    }
+
+    fn call_args(&mut self) -> P<Vec<Expr>> {
+        let line = self.line();
+        match self.peek().clone() {
+            Tok::Str(s) | Tok::InterpSimple(s) => {
+                self.advance();
+                Ok(vec![Expr { kind: ExprKind::Str(s), line }])
+            }
+            Tok::LBrace => Ok(vec![self.table()?]),
+            Tok::LParen => {
+                self.advance();
+                if self.check(&Tok::RParen) {
+                    return Ok(Vec::new());
+                }
+                let v = self.exprlist()?;
+                self.expect_match(Tok::RParen, "(", line)?;
+                Ok(v)
+            }
+            _ => self.err_expected("'(', '{' or <string> when parsing function call"),
+        }
+    }
+
+    fn table(&mut self) -> P<Expr> {
+        let line = self.line();
+        self.expect(Tok::LBrace, "")?;
+        let mut fields = Vec::new();
+        while self.peek() != &Tok::RBrace {
+            if self.peek() == &Tok::LBracket {
+                let kl = self.line();
+                self.advance();
+                let k = self.expr()?;
+                self.expect(Tok::RBracket, "when parsing table key")?;
+                self.expect(Tok::Assign, "when parsing table field")?;
+                let v = self.expr()?;
+                let _ = kl;
+                fields.push(TableField::Pair(k, v));
+            } else if matches!(self.peek(), Tok::Name(_)) && self.peek_at(1) == &Tok::Assign {
+                let kl = self.line();
+                let n = self.name()?;
+                self.advance();
+                let v = self.expr()?;
+                fields.push(TableField::Pair(Expr { kind: ExprKind::Str(n.as_bytes().into()), line: kl }, v));
+            } else {
+                fields.push(TableField::Item(self.expr()?));
+            }
+            if !self.check(&Tok::Comma) && !self.check(&Tok::Semi) {
+                break;
+            }
+        }
+        self.expect_match(Tok::RBrace, "{", line)?;
+        Ok(Expr { kind: ExprKind::Table(fields), line })
+    }
+
+    // ---- types (parsed and dropped) ----------------------------------------------------------
+
+    fn type_alias(&mut self) -> P<()> {
+        if self.check(&Tok::Function) {
+            // `type function name(...) ... end`: a type-level function; its body is parsed in a
+            // throwaway scope and dropped.
+            let line = self.line();
+            let n = self.name()?;
+            let saved_loops = self.loops.clone();
+            self.func_body(n, false, line, Vec::new())?;
+            self.loops = saved_loops;
+            return Ok(());
+        }
+        self.name()?;
+        if self.peek() == &Tok::Lt {
+            self.skip_generic_decl()?;
+        }
+        self.expect(Tok::Assign, "when parsing type alias")?;
+        self.skip_type()
+    }
+
+    /// `<T, U = number, V...>` on a function or alias.
+    fn skip_generic_decl(&mut self) -> P<()> {
+        self.expect(Tok::Lt, "")?;
+        loop {
+            if self.peek() == &Tok::Gt {
+                break;
+            }
+            self.name()?;
+            self.check(&Tok::Dots);
+            if self.check(&Tok::Assign) {
+                self.skip_type_or_pack()?;
+            }
+            if !self.check(&Tok::Comma) {
+                break;
+            }
+        }
+        self.expect(Tok::Gt, "when parsing generic list")
+    }
+
+    fn skip_return_type(&mut self) -> P<()> {
+        self.skip_type_or_pack()
+    }
+
+    /// A type, a `...T` pack, or a parenthesized type list.
+    fn skip_type_or_pack(&mut self) -> P<()> {
+        if self.check(&Tok::Dots) {
+            return self.skip_type();
+        }
+        self.skip_type()
+    }
+
+    fn skip_type(&mut self) -> P<()> {
+        // Leading `|` / `&` is allowed.
+        if matches!(self.peek(), Tok::Pipe | Tok::Amp) {
+            self.advance();
+        }
+        loop {
+            self.skip_simple_type()?;
+            loop {
+                if self.check(&Tok::Question) {
+                    continue;
+                }
+                break;
+            }
+            if matches!(self.peek(), Tok::Pipe | Tok::Amp) {
+                self.advance();
+                continue;
+            }
+            return Ok(());
+        }
+    }
+
+    fn skip_type_args(&mut self) -> P<()> {
+        self.expect(Tok::Lt, "")?;
+        loop {
+            if self.peek() == &Tok::Gt {
+                break;
+            }
+            if self.check(&Tok::Dots) {
+                self.skip_type()?;
+            } else if self.peek() == &Tok::LParen {
+                // A type pack argument `(A, B)` or a function type.
+                self.skip_type()?;
+            } else {
+                self.skip_type()?;
+                self.check(&Tok::Dots);
+            }
+            if !self.check(&Tok::Comma) {
+                break;
+            }
+        }
+        self.expect_type_close()
+    }
+
+    /// `>` closing a type argument list; `>=` / `>>` never appear as tokens here.
+    fn expect_type_close(&mut self) -> P<()> {
+        self.expect(Tok::Gt, "when parsing type arguments")
+    }
+
+    fn skip_simple_type(&mut self) -> P<()> {
+        match self.peek().clone() {
+            Tok::Nil | Tok::True | Tok::False | Tok::Str(_) | Tok::InterpSimple(_) => {
+                self.advance();
+                Ok(())
+            }
+            Tok::Name(n) => {
+                self.advance();
+                if &*n == "typeof" && self.peek() == &Tok::LParen {
+                    self.advance();
+                    // The expression is parsed (for its syntax) in the current scope and dropped.
+                    self.expr()?;
+                    return self.expect(Tok::RParen, "when parsing typeof");
+                }
+                if self.check(&Tok::Dot) {
+                    self.name()?;
+                }
+                if self.peek() == &Tok::Lt {
+                    self.skip_type_args()?;
+                }
+                Ok(())
+            }
+            Tok::LBrace => self.skip_table_type(),
+            Tok::Lt => {
+                self.skip_generic_decl()?;
+                self.skip_function_type()
+            }
+            Tok::LParen => self.skip_function_type(),
+            Tok::Dots => {
+                self.advance();
+                self.skip_type()
+            }
+            _ => self.err_expected("type"),
+        }
+    }
+
+    /// `(A, b: B, ...C) -> R`, or a parenthesized type.
+    fn skip_function_type(&mut self) -> P<()> {
+        self.expect(Tok::LParen, "")?;
+        let mut count = 0;
+        if self.peek() != &Tok::RParen {
+            loop {
+                if matches!(self.peek(), Tok::Name(_)) && self.peek_at(1) == &Tok::Colon {
+                    self.advance();
+                    self.advance();
+                }
+                if self.check(&Tok::Dots) {
+                    self.skip_type()?;
+                } else {
+                    self.skip_type()?;
+                }
+                count += 1;
+                if !self.check(&Tok::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect(Tok::RParen, "when parsing function type")?;
+        if self.check(&Tok::Arrow) {
+            return self.skip_type_or_pack();
+        }
+        let _ = count;
+        Ok(())
+    }
+
+    fn skip_table_type(&mut self) -> P<()> {
+        self.expect(Tok::LBrace, "")?;
+        while self.peek() != &Tok::RBrace {
+            if (self.is_name("read") || self.is_name("write"))
+                && (matches!(self.peek_at(1), Tok::Name(_)) || self.peek_at(1) == &Tok::LBracket)
+            {
+                self.advance();
+            }
+            if self.peek() == &Tok::LBracket {
+                self.advance();
+                self.skip_type()?;
+                self.expect(Tok::RBracket, "")?;
+                self.expect(Tok::Colon, "when parsing table indexer")?;
+                self.skip_type()?;
+            } else if matches!(self.peek(), Tok::Name(_)) && self.peek_at(1) == &Tok::Colon {
+                self.advance();
+                self.advance();
+                self.skip_type()?;
+            } else {
+                // `{T}`: an array type.
+                self.skip_type()?;
+            }
+            if !self.check(&Tok::Comma) && !self.check(&Tok::Semi) {
+                break;
+            }
+        }
+        self.expect(Tok::RBrace, "when parsing table type")
+    }
+}
+
+/// Constant-folds `-<number>` (so `-1` is a constant, as in Lua).
+fn fold_unary(op: UnOp, e: Expr, line: u32) -> Expr {
+    if let (UnOp::Neg, ExprKind::Num(n)) = (op, &e.kind) {
+        return Expr { kind: ExprKind::Num(-n), line: e.line };
+    }
+    Expr { kind: ExprKind::Un(op, Box::new(e)), line }
+}
+
+fn fold_binary(op: BinOp, l: Expr, r: Expr, line: u32) -> Expr {
+    if let (ExprKind::Num(a), ExprKind::Num(b)) = (&l.kind, &r.kind) {
+        let (a, b) = (*a, *b);
+        let v = match op {
+            BinOp::Add => Some(a + b),
+            BinOp::Sub => Some(a - b),
+            BinOp::Mul => Some(a * b),
+            BinOp::Div => Some(a / b),
+            BinOp::Pow => Some(a.powf(b)),
+            _ => None,
+        };
+        if let Some(v) = v {
+            return Expr { kind: ExprKind::Num(v), line };
+        }
+    }
+    Expr { kind: ExprKind::Bin(op, Box::new(l), Box::new(r)), line }
+}

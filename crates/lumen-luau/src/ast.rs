@@ -1,0 +1,155 @@
+//! The syntax tree. Names are resolved by the parser: a local is a [`LocalId`] into its
+//! function's [`FuncBody::locals`], an upvalue an index into its [`FuncBody::upvals`], anything
+//! else a global. Type annotations are parsed and dropped.
+
+use std::rc::Rc;
+
+pub type Line = u32;
+pub type LocalId = u32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    IDiv,
+    Mod,
+    Pow,
+    Concat,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+impl BinOp {
+    /// The metamethod event name, as runtime errors spell it (`add`, `idiv`).
+    pub fn event(self) -> &'static str {
+        match self {
+            BinOp::Add => "add",
+            BinOp::Sub => "sub",
+            BinOp::Mul => "mul",
+            BinOp::Div => "div",
+            BinOp::IDiv => "idiv",
+            BinOp::Mod => "mod",
+            BinOp::Pow => "pow",
+            BinOp::Concat => "concat",
+            _ => "?",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnOp {
+    Neg,
+    Not,
+    Len,
+}
+
+#[derive(Debug)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub line: Line,
+}
+
+#[derive(Debug)]
+pub enum ExprKind {
+    Nil,
+    True,
+    False,
+    Vararg,
+    Num(f64),
+    Str(Rc<[u8]>),
+    /// Interpolated string: `parts.len() == exprs.len() + 1`.
+    Interp(Vec<Rc<[u8]>>, Vec<Expr>),
+    Function(Rc<FuncBody>),
+    Table(Vec<TableField>),
+    Bin(BinOp, Box<Expr>, Box<Expr>),
+    Un(UnOp, Box<Expr>),
+    Local(LocalId),
+    Upval(u32),
+    Global(Rc<str>),
+    Index(Box<Expr>, Box<Expr>),
+    Call(Box<Expr>, Vec<Expr>),
+    Method(Box<Expr>, Rc<str>, Vec<Expr>),
+    /// `(e)`: truncates a multi-value expression to one value.
+    Paren(Box<Expr>),
+    /// `if c then a elseif c2 then b else d`
+    IfElse(Vec<(Expr, Expr)>, Box<Expr>),
+}
+
+impl Expr {
+    pub fn is_multi(&self) -> bool {
+        matches!(self.kind, ExprKind::Call(..) | ExprKind::Method(..) | ExprKind::Vararg)
+    }
+}
+
+#[derive(Debug)]
+pub enum TableField {
+    /// A positional item.
+    Item(Expr),
+    /// `name = v` / `[k] = v`
+    Pair(Expr, Expr),
+}
+
+#[derive(Debug)]
+pub struct Block {
+    pub stats: Vec<Stat>,
+}
+
+#[derive(Debug)]
+pub enum Stat {
+    Expr(Expr),
+    Local { ids: Vec<LocalId>, exprs: Vec<Expr>, line: Line },
+    Assign { targets: Vec<Expr>, exprs: Vec<Expr>, line: Line },
+    Compound { target: Expr, op: BinOp, expr: Expr, line: Line },
+    Do(Block),
+    While { cond: Expr, body: Block },
+    /// The condition sees the body's locals.
+    Repeat { body: Block, cond: Expr },
+    If { conds: Vec<(Expr, Block)>, else_: Option<Block> },
+    NumFor { var: LocalId, start: Expr, limit: Expr, step: Option<Expr>, body: Block, line: Line },
+    GenFor { vars: Vec<LocalId>, exprs: Vec<Expr>, body: Block, line: Line },
+    /// `function a.b.c()` / `function a:m()`: `target` is the assignment target.
+    Function { target: Expr, func: Rc<FuncBody>, line: Line },
+    LocalFunction { id: LocalId, func: Rc<FuncBody> },
+    Return { exprs: Vec<Expr>, line: Line },
+    Break(Line),
+    Continue(Line),
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalInfo {
+    pub name: Rc<str>,
+    /// A nested function refers to it.
+    pub captured: bool,
+    /// Assigned after its declaration.
+    pub assigned: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum UpvalSource {
+    /// A local of the enclosing function.
+    Local(LocalId),
+    /// An upvalue of the enclosing function.
+    Upval(u32),
+}
+
+#[derive(Debug)]
+pub struct FuncBody {
+    pub name: Rc<str>,
+    /// Parameter locals; for a method the first is `self`.
+    pub params: Vec<LocalId>,
+    pub vararg: bool,
+    pub body: Block,
+    pub line: Line,
+    pub locals: Vec<LocalInfo>,
+    pub upvals: Vec<(Rc<str>, UpvalSource)>,
+    /// `@native`, `@checked`, ...: accepted, no effect on behaviour.
+    pub attrs: Vec<Rc<str>>,
+}
