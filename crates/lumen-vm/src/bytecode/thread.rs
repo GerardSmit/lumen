@@ -1,0 +1,488 @@
+//! A thread of execution: one register stack shared by all its frames (a callee's registers
+//! start right after its arguments, so a call copies nothing), the call-frame stack, the handler
+//! stack, and the coroutine transfer state. A coroutine is a whole parked `Thread`.
+
+use super::run::{dispatch, enter, ret_move, Exit};
+use super::{Closure, Lang, NativeCall, NativeRet, CallOther, Callee, Proto, VmError};
+use crate::exec::{
+    depth_ceiling, Body, Coroutine, Delivery, FramePool, HandlerStack, Resume, Suspend,
+};
+
+/// Frame depth limit of a new thread.
+pub const DEFAULT_MAX_DEPTH: u32 = 200_000;
+
+/// One active call of a bytecode function.
+pub struct Frame<L: Lang> {
+    /// Kept alive by the value in slot `func` (or, for a tail call, the value moved there).
+    pub(super) closure: *const Closure<L>,
+    /// The callee's slot: results go here.
+    pub(super) func: u32,
+    /// Register 0.
+    pub(super) base: u32,
+    /// `base + max_stack`.
+    pub(super) extent: u32,
+    /// The next instruction while the frame is not innermost (or suspended).
+    pub(super) pc: u32,
+    pub(super) nvarargs: u32,
+    /// The handler stack's length at entry.
+    pub(super) handlers: u32,
+    /// Results the caller wants (`-1`: all).
+    pub(super) want: i32,
+}
+
+impl<L: Lang> Clone for Frame<L> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<L: Lang> Copy for Frame<L> {}
+
+impl<L: Lang> Frame<L> {
+    #[inline(always)]
+    pub(super) fn proto<'a>(&self) -> &'a Proto<L> {
+        // SAFETY: the closure lives while the frame does (see `closure`).
+        unsafe { &(*self.closure).proto }
+    }
+}
+
+/// A frame as stack walkers see it.
+pub struct FrameInfo<'a, L: Lang> {
+    pub proto: &'a Proto<L>,
+    /// The instruction it runs (for callers: their call instruction).
+    pub pc: usize,
+}
+
+impl<L: Lang> FrameInfo<'_, L> {
+    pub fn line(&self) -> u32 {
+        self.proto.line_at(self.pc)
+    }
+}
+
+/// The results of a [`call`]: `n` values at slots `start..start + n`, until
+/// [`Thread::pop_rets`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rets {
+    pub start: usize,
+    pub n: usize,
+}
+
+/// See the module docs. Every slot below `stack.len()` holds a valid value; dead slots hold
+/// `Default` (cleared when a frame returns or unwinds, so refcounted objects die on time).
+pub struct Thread<L: Lang> {
+    pub(super) stack: Vec<L::Value>,
+    /// End of the values of a multi-result op (`B == 0` / `C == 0`), and the push point of a
+    /// native's results. Always `<= stack.len()`.
+    pub(super) top: usize,
+    /// Natives and slow hooks may not lower `top` or write below this.
+    pub(super) floor: usize,
+    pub(super) frames: Vec<Frame<L>>,
+    pub(super) handlers: HandlerStack,
+    /// The yielded / returned values after the first, of the last suspension or completion.
+    pub(super) out: Vec<L::Value>,
+    /// Extra resume values after the one in `Resume::Next`.
+    pub(super) extra: Vec<L::Value>,
+    /// Where resume values land: `(slot, want)`.
+    pub(super) resume: Option<(usize, i32)>,
+    /// Dispatch loops running on this thread.
+    pub(super) nest: u32,
+    pub(super) limit: u32,
+    pub(super) max_depth: u32,
+    pub(super) yieldable: bool,
+}
+
+impl<L: Lang> Default for Thread<L> {
+    fn default() -> Self {
+        Self::from_buffers(Vec::new(), Vec::new())
+    }
+}
+
+impl<L: Lang> Thread<L> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A thread on buffers recycled from `pool`.
+    pub fn with_pool(pool: &mut FramePool<L::Value>) -> Self {
+        let (stack, out) = pool.take();
+        Self::from_buffers(stack, out)
+    }
+
+    fn from_buffers(stack: Vec<L::Value>, out: Vec<L::Value>) -> Self {
+        Thread {
+            stack,
+            top: 0,
+            floor: 0,
+            frames: Vec::new(),
+            handlers: HandlerStack::new(),
+            out,
+            extra: Vec::new(),
+            resume: None,
+            nest: 0,
+            limit: 0,
+            max_depth: DEFAULT_MAX_DEPTH,
+            yieldable: false,
+        }
+    }
+
+    /// Give the buffers back to `pool`.
+    pub fn release(self, pool: &mut FramePool<L::Value>) {
+        let Thread { stack, out, .. } = self;
+        pool.give(stack, out);
+    }
+
+    pub fn set_max_depth(&mut self, max: u32) {
+        self.max_depth = max;
+        self.limit = 0;
+    }
+
+    /// Whether `Yield` may suspend this thread (coroutine threads).
+    pub fn set_yieldable(&mut self, on: bool) {
+        self.yieldable = on;
+    }
+
+    /// Active frames.
+    #[inline]
+    pub fn depth(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Whether a dispatch loop runs on the thread.
+    pub fn running(&self) -> bool {
+        self.nest != 0
+    }
+
+    /// The frames, innermost first.
+    pub fn frames(&self) -> impl Iterator<Item = FrameInfo<'_, L>> + '_ {
+        self.frames.iter().rev().enumerate().map(move |(i, f)| FrameInfo {
+            proto: f.proto(),
+            pc: if i == 0 && self.nest != 0 {
+                f.pc as usize
+            } else {
+                (f.pc as usize).saturating_sub(1)
+            },
+        })
+    }
+
+    #[inline(always)]
+    pub(super) fn ensure(&mut self, len: usize) {
+        if self.stack.len() < len {
+            self.grow(len);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, len: usize) {
+        let n = len.max(self.stack.len() * 2).max(64);
+        self.stack.resize_with(n, Default::default);
+    }
+
+    /// Slot `i` (any slot below the stack length).
+    pub fn slot(&self, i: usize) -> &L::Value {
+        &self.stack[i]
+    }
+
+    /// The arguments of a native call.
+    pub fn args(&self, call: &NativeCall) -> &[L::Value] {
+        &self.stack[call.first()..call.first() + call.nargs]
+    }
+
+    /// Argument `i` of a native call.
+    pub fn arg(&self, call: &NativeCall, i: usize) -> Option<&L::Value> {
+        self.args(call).get(i)
+    }
+
+    #[inline]
+    pub fn top(&self) -> usize {
+        self.top
+    }
+
+    /// Push a value (a native's result).
+    #[inline]
+    pub fn push(&mut self, v: L::Value) {
+        self.ensure(self.top + 1);
+        self.stack[self.top] = v;
+        self.top += 1;
+    }
+
+    /// Lower (clearing the dropped slots) or raise the top. Panics below the current floor
+    /// (the native's arguments or the running frame's registers).
+    pub fn set_top(&mut self, n: usize) {
+        assert!(n >= self.floor, "set_top below the frame floor");
+        if n < self.top {
+            for s in &mut self.stack[n..self.top] {
+                *s = Default::default();
+            }
+        } else {
+            self.ensure(n);
+        }
+        self.top = n;
+    }
+
+    /// Retarget the call in progress ([`Lang::call_other`] returning [`CallOther::Retry`]).
+    pub fn set_callee(&mut self, call: &NativeCall, v: L::Value) {
+        assert_eq!(call.first(), self.floor, "set_callee outside its call");
+        self.stack[call.func] = v;
+    }
+
+    /// Overwrite slot `i` at or above the floor.
+    pub fn set_slot(&mut self, i: usize, v: L::Value) {
+        assert!(i >= self.floor, "set_slot below the frame floor");
+        self.ensure(i + 1);
+        self.stack[i] = v;
+    }
+
+    /// The values of a [`call`].
+    pub fn rets(&self, r: Rets) -> &[L::Value] {
+        &self.stack[r.start..r.start + r.n]
+    }
+
+    /// Drop the values of a [`call`].
+    pub fn pop_rets(&mut self, r: Rets) {
+        self.set_top(r.start);
+    }
+
+    /// The yielded or returned values after the first, of the last suspension or completion.
+    pub fn out(&self) -> &[L::Value] {
+        &self.out
+    }
+
+    pub fn take_out(&mut self) -> Vec<L::Value> {
+        std::mem::take(&mut self.out)
+    }
+
+    /// Resume values after the first, delivered with the next `Resume::Next`.
+    pub fn extra_mut(&mut self) -> &mut Vec<L::Value> {
+        &mut self.extra
+    }
+
+    /// Where a reentrant call puts its window: above everything live.
+    pub(super) fn call_base(&self) -> usize {
+        let ext = self.frames.last().map_or(0, |f| f.extent as usize);
+        self.top.max(self.floor).max(ext)
+    }
+
+    /// Set up a call of `f` as the thread's base frame without running it (a coroutine body).
+    pub fn prepare(&mut self, lang: &mut L, f: L::Value, args: &[L::Value]) -> Result<(), L::Value> {
+        assert!(self.frames.is_empty() && self.nest == 0, "prepare on a busy thread");
+        self.ensure(1 + args.len());
+        self.stack[0] = f;
+        for (i, a) in args.iter().enumerate() {
+            self.stack[1 + i] = a.clone();
+        }
+        self.top = 1 + args.len();
+        let c = match L::callee(&self.stack[0]) {
+            Callee::Closure(c) => c as *const Closure<L>,
+            _ => {
+                let f = self.stack[0].clone();
+                self.set_top(0);
+                return Err(lang.vm_error(VmError::NotCallable(&f)));
+            }
+        };
+        // SAFETY: `c` is the closure in slot 0, which the frame keeps.
+        unsafe { enter(lang, self, c, 0, args.len(), -1) }
+    }
+
+    /// Drop frames, handlers and values (a coroutine that will not run again).
+    pub fn reset(&mut self) {
+        self.frames.clear();
+        self.handlers.clear();
+        for s in &mut self.stack {
+            *s = Default::default();
+        }
+        self.top = 0;
+        self.floor = 0;
+        self.resume = None;
+        self.out.clear();
+        self.extra.clear();
+    }
+
+    /// Clear slots `lo..hi`.
+    #[inline(always)]
+    pub(super) fn clear(&mut self, lo: usize, hi: usize) {
+        if lo < hi {
+            for s in &mut self.stack[lo..hi] {
+                *s = Default::default();
+            }
+        }
+    }
+
+    /// Pop the innermost frame, clearing its window and handlers (unwinding).
+    pub(super) fn pop_frame(&mut self) -> Frame<L> {
+        let f = self.frames.pop().expect("frame");
+        self.handlers.truncate(f.handlers as usize);
+        let hi = (f.extent as usize).max(self.top.min(self.stack.len()));
+        self.clear(f.func as usize, hi);
+        self.top = f.func as usize;
+        f
+    }
+
+    /// Write resume values at the parked suspension point.
+    fn deliver_values(&mut self, first: L::Value) {
+        let Some((dst, want)) = self.resume.take() else {
+            return;
+        };
+        let extra = std::mem::take(&mut self.extra);
+        let n = 1 + extra.len();
+        let count = if want < 0 { n } else { want as usize };
+        self.ensure(dst + count.max(n));
+        let mut vals = std::iter::once(first).chain(extra);
+        for i in 0..count {
+            self.stack[dst + i] = vals.next().unwrap_or_default();
+        }
+        if want < 0 {
+            self.top = dst + n;
+        }
+    }
+}
+
+/// Call `f` with `args` on `th` (from a native, a slow hook, or the embedder), running
+/// bytecode callees to completion. The results stay on the thread until [`Thread::pop_rets`].
+pub fn call<L: Lang>(lang: &mut L, th: &mut Thread<L>, f: L::Value, args: &[L::Value]) -> Result<Rets, L::Value> {
+    let at = th.call_base();
+    th.ensure(at + 1 + args.len());
+    th.stack[at] = f;
+    for (i, a) in args.iter().enumerate() {
+        th.stack[at + 1 + i] = a.clone();
+    }
+    th.top = at + 1 + args.len();
+    let floor = th.floor;
+    let r = invoke(lang, th, at, args.len());
+    th.floor = floor;
+    r
+}
+
+/// [`call`] keeping only the first result.
+pub fn call1<L: Lang>(lang: &mut L, th: &mut Thread<L>, f: L::Value, args: &[L::Value]) -> Result<L::Value, L::Value> {
+    let r = call(lang, th, f, args)?;
+    let v = th.rets(r).first().cloned().unwrap_or_default();
+    th.pop_rets(r);
+    Ok(v)
+}
+
+fn invoke<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, mut nargs: usize) -> Result<Rets, L::Value> {
+    let fail = |th: &mut Thread<L>, e: L::Value| {
+        let hi = th.top.max(func + 1).min(th.stack.len());
+        th.clear(func, hi);
+        th.top = func;
+        Err(e)
+    };
+    loop {
+        match L::callee(&th.stack[func]) {
+            Callee::Closure(c) => {
+                let c = c as *const Closure<L>;
+                if depth_ceiling(th.frames.len() as u32, th.max_depth).is_none() {
+                    let e = lang.vm_error(VmError::StackOverflow);
+                    return fail(th, e);
+                }
+                // SAFETY: slot `func` holds the closure.
+                if let Err(e) = unsafe { enter(lang, th, c, func, nargs, -1) } {
+                    return fail(th, e);
+                }
+                let stop = th.frames.len() - 1;
+                th.nest += 1;
+                let r = dispatch(lang, th, stop, None);
+                th.nest -= 1;
+                return match r? {
+                    Exit::Return(n) => Ok(Rets { start: func, n }),
+                    Exit::Suspend(_) => unreachable!("nested loops do not suspend"),
+                };
+            }
+            Callee::Native => {
+                th.floor = func + 1;
+                th.top = func + 1 + nargs;
+                match lang.call_native(th, NativeCall { func, nargs }) {
+                    Ok(NativeRet::Return(n)) => return Ok(native_rets(th, func, n)),
+                    Ok(NativeRet::Yield(_)) => {
+                        let e = lang.vm_error(VmError::YieldOutside);
+                        return fail(th, e);
+                    }
+                    Err(e) => return fail(th, e),
+                }
+            }
+            Callee::Other => {
+                th.floor = func + 1;
+                th.top = func + 1 + nargs;
+                match lang.call_other(th, NativeCall { func, nargs }) {
+                    Ok(CallOther::Return(n)) => return Ok(native_rets(th, func, n)),
+                    Ok(CallOther::Retry { nargs: n }) => nargs = n,
+                    Err(e) => return fail(th, e),
+                }
+            }
+        }
+    }
+}
+
+fn native_rets<L: Lang>(th: &mut Thread<L>, func: usize, n: usize) -> Rets {
+    let top = th.top;
+    let n = n.min(top - func);
+    // SAFETY: `top - n..top` and `func..` are in the stack.
+    unsafe { ret_move(th, top - n, n, func, -1, top) };
+    th.top = func + n;
+    Rets { start: func, n }
+}
+
+/// Run a parked thread (a coroutine resume) until its base frame returns or it suspends.
+/// `pending` is raised at the suspension point first. Panics if a loop already runs on it.
+pub fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, pending: Option<L::Value>) -> Result<Exit<L::Value>, L::Value> {
+    assert!(th.nest == 0 && !th.frames.is_empty(), "run on a busy or empty thread");
+    th.out.clear();
+    th.nest = 1;
+    let r = dispatch(lang, th, 0, pending);
+    th.nest = 0;
+    r
+}
+
+/// A coroutine over `f(args...)`: a yieldable thread from the language's frame pool.
+pub fn coroutine<L: Lang>(lang: &mut L, f: L::Value, args: &[L::Value]) -> Result<Coroutine<Thread<L>>, L::Value> {
+    let mut th = match lang.frame_pool() {
+        Some(p) => Thread::with_pool(p),
+        None => Thread::new(),
+    };
+    th.yieldable = true;
+    th.prepare(lang, f, args)?;
+    Ok(Coroutine::new(th))
+}
+
+impl<L: Lang> Body<L, L::Value> for Thread<L> {
+    fn deliver(&mut self, signal: Resume<L::Value>) -> Delivery<L::Value> {
+        match signal {
+            Resume::Next(v) => {
+                self.deliver_values(v);
+                Delivery::Run {
+                    pending_throw: None,
+                }
+            }
+            Resume::Throw(e) => {
+                self.resume = None;
+                self.extra.clear();
+                Delivery::Run {
+                    pending_throw: Some(e),
+                }
+            }
+            Resume::Return(v) => Delivery::Finish(Suspend::Done(v)),
+        }
+    }
+
+    fn run(&mut self, host: &mut L, pending_throw: Option<L::Value>) -> Suspend<L::Value> {
+        match run(host, self, pending_throw) {
+            Ok(Exit::Return(n)) => {
+                let start = self.top - n;
+                let mut vals = self.stack[start..self.top].iter_mut().map(std::mem::take);
+                let first = vals.next().unwrap_or_default();
+                self.out.extend(vals);
+                self.top = start;
+                Suspend::Done(first)
+            }
+            Ok(Exit::Suspend(s)) => s,
+            Err(e) => Suspend::Throw(e),
+        }
+    }
+
+    fn release(mut self, host: &mut L) {
+        self.reset();
+        if let Some(p) = host.frame_pool() {
+            self.release(p);
+        }
+    }
+}

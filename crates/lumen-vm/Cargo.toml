@@ -24,3 +24,7 @@ mem-stats = ["lumen-common/mem-stats"]
 lumen-common = { path = "../lumen-common" }
 # Page size and page release for the object slab.
 lumen-os = { path = "../lumen-os" }
+
+[[bench]]
+name = "bytecode"
+harness = false
