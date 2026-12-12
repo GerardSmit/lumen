@@ -572,6 +572,8 @@ fn enc_chunk(
         inline_cbs: _, // runtime state; rescanned from the ops
         #[cfg(feature = "compiler")]
             feedback_key: _,
+        #[cfg(feature = "shared-loop")]
+        shared: _,
     } = chunk;
     if !classes.is_empty() {
         return Err("class definitions are not carried by the codec".into());
@@ -850,6 +852,8 @@ fn dec_chunk(
         inline_cbs: Default::default(),
         #[cfg(feature = "compiler")]
         feedback_key: Default::default(),
+        #[cfg(feature = "shared-loop")]
+        shared: Default::default(),
     })
 }
 

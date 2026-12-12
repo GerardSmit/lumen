@@ -8,7 +8,7 @@ use lumen_codegen::{
 use super::analyze::{self, Analysis, Assume, Kind, RegSet};
 use super::helpers::{self, arith_index};
 use super::layout::{layout, Layout};
-use super::{off, ExtJit, JitSpec, Truth, EXIT_DONE, EXIT_SUSPEND, STATUS_SUSPEND};
+use super::{off, ExtJit, Int32Op, JitSpec, Truth, EXIT_DONE, EXIT_SUSPEND, STATUS_SUSPEND};
 use crate::bytecode::insn::Insn;
 use crate::bytecode::op::{ArithOp, CmpOp, Op, CMP_NEGATE};
 use crate::bytecode::{Lang, Proto};
@@ -1279,34 +1279,74 @@ impl<L: Lang> Tr<'_, '_, L> {
     fn ext(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
         match L::jit_ext(insn) {
             ExtJit::Deopt => self.exit(pc, EXIT_RESUME),
-            ExtJit::Call { writes, branch } => {
-                if let Some((first, count)) = writes {
-                    for r in first as usize..first as usize + count as usize {
-                        if r < self.vars.len() {
-                            self.boxed(r)?;
-                        }
-                    }
-                }
-                for r in 0..self.vars.len() {
-                    self.sync(r);
-                }
-                let st = self.call_pc(helpers::h_ext::<L> as helpers::H1<L> as usize, pc, None);
-                let one = self.i32c(1);
-                let thrown = self.fb.icmp(IntCC::Eq, st, one);
-                let cont = self.fb.create_block();
-                let bad = self.fb.create_block();
-                self.fb.brif(thrown, bad, &[], cont, &[]);
-                self.fb.switch_to_block(bad);
-                self.fb.mark_cold();
-                self.exit(pc, EXIT_THROW);
-                self.fb.switch_to_block(cont);
-                let next = pc + insn.len as usize;
-                if let Some(t) = branch {
-                    let three = self.i32c(3);
-                    let jump = self.fb.icmp(IntCC::Eq, st, three);
-                    self.branch(jump, t, next);
+            ExtJit::Int32 { op, dst, x, y } => self.int32(pc, insn, op, dst, x as usize, y as usize)?,
+            ExtJit::Call { writes, branch } => self.ext_call(pc, insn, writes, branch)?,
+        }
+        Ok(())
+    }
+
+    /// An [`ExtJit::Int32`]: inline for two numbers, else the extension op's helper.
+    fn int32(&mut self, pc: usize, insn: &Insn, op: Int32Op, dst: u8, x: usize, y: usize) -> Result<(), String> {
+        let writes = Some((dst, 1));
+        if self.unboxed_other(x) || self.unboxed_other(y) {
+            return self.ext_call(pc, insn, writes, None);
+        }
+        self.boxed(dst as usize)?;
+        let (fast, slow) = self.num_pair_split(x, y);
+        let join = self.fb.create_block();
+        self.fb.switch_to_block(fast);
+        let (xv, yv) = (self.num_unguarded(x), self.num_unguarded(y));
+        let xi = self.fb.convert(ConvOp::ToJsInt32, Type::I32, xv);
+        let yi = self.fb.convert(ConvOp::ToJsInt32, Type::I32, yv);
+        let bop = match op {
+            Int32Op::And => BinaryOp::Band,
+            Int32Op::Or => BinaryOp::Bor,
+            Int32Op::Xor => BinaryOp::Bxor,
+            Int32Op::Shl => BinaryOp::Ishl,
+            Int32Op::Shr => BinaryOp::Sshr,
+            Int32Op::UShr => BinaryOp::Ushr,
+        };
+        let zi = self.fb.binary(bop, xi, yi);
+        let conv = if op == Int32Op::UShr { ConvOp::FromUint } else { ConvOp::FromSint };
+        let z = self.fb.convert(conv, Type::F64, zi);
+        self.store_num(dst as usize, z)?;
+        self.fb.jump(join, &[]);
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        self.ext_call(pc, insn, writes, None)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
+        Ok(())
+    }
+
+    fn ext_call(&mut self, pc: usize, insn: &Insn, writes: Option<(u8, u8)>, branch: Option<usize>) -> Result<(), String> {
+        if let Some((first, count)) = writes {
+            for r in first as usize..first as usize + count as usize {
+                if r < self.vars.len() {
+                    self.boxed(r)?;
                 }
             }
+        }
+        for r in 0..self.vars.len() {
+            self.sync(r);
+        }
+        let st = self.call_pc(helpers::h_ext::<L> as helpers::H1<L> as usize, pc, None);
+        let one = self.i32c(1);
+        let thrown = self.fb.icmp(IntCC::Eq, st, one);
+        let cont = self.fb.create_block();
+        let bad = self.fb.create_block();
+        self.fb.brif(thrown, bad, &[], cont, &[]);
+        self.fb.switch_to_block(bad);
+        self.fb.mark_cold();
+        self.exit(pc, EXIT_THROW);
+        self.fb.switch_to_block(cont);
+        let next = pc + insn.len as usize;
+        if let Some(t) = branch {
+            let three = self.i32c(3);
+            let jump = self.fb.icmp(IntCC::Eq, st, three);
+            self.branch(jump, t, next);
         }
         Ok(())
     }

@@ -1551,6 +1551,8 @@ fn compile_fresh_with(func: &Function, virt_ok: bool, escaped: &mut bool, force_
         positions,
         inline_cbs: Default::default(),
         feedback_key: Default::default(),
+        #[cfg(feature = "shared-loop")]
+        shared: Default::default(),
     })))
 }
 

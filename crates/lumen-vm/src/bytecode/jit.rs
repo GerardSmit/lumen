@@ -341,6 +341,21 @@ pub enum ExtJit {
         writes: Option<(u8, u8)>,
         branch: Option<usize>,
     },
+    /// `R(dst) = op(ToInt32(R(x)), ToInt32(R(y)))` (ECMAScript semantics: shift counts modulo
+    /// 32, `UShr` an unsigned result) when both operands are numbers; otherwise the op runs
+    /// like `Call { writes: Some((dst, 1)), branch: None }`.
+    Int32 { op: Int32Op, dst: u8, x: u8, y: u8 },
+}
+
+/// The operation of an [`ExtJit::Int32`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Int32Op {
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
+    UShr,
 }
 
 /// The interpreter state a frame's helpers reach: the language and the thread.

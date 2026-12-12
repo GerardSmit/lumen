@@ -970,6 +970,9 @@ pub struct Interp {
     /// Recycled single frame records for `bytecode::call_compiled` (`Interp::call`'s shortcut),
     /// boxed so taking and returning one moves a pointer rather than the record.
     pub(crate) vm_frame_one: lumen_vm::exec::Pool<Box<crate::bytecode::InlineFrame>, 64>,
+    /// JS on the shared loop (`bytecode::shared`).
+    #[cfg(feature = "shared-loop")]
+    pub(crate) vm_shared: crate::bytecode::shared::State,
     /// Megamorphic stub cache: a global open-addressed table keyed by (receiver shape, site name
     /// pointer) holding the last derived [`crate::bytecode::IcState`] for that pair. Probed when
     /// both of a site's ways miss, so a site rotating through more receiver shapes than it has
@@ -2146,6 +2149,8 @@ impl Interp {
             vm_pool: lumen_vm::exec::FramePool::new(),
             vm_frame_pool: lumen_vm::exec::Pool::new(),
             vm_frame_one: lumen_vm::exec::Pool::new(),
+            #[cfg(feature = "shared-loop")]
+            vm_shared: Default::default(),
             stub_cache: std::cell::RefCell::new(
                 vec![std::cell::Cell::new(StubEntry::default()); STUB_CACHE_MIN].into_boxed_slice(),
             ),
@@ -5062,7 +5067,7 @@ impl Interp {
         Ok(())
     }
 
-    fn try_ic_set(
+    pub(crate) fn try_ic_set(
         &mut self,
         o: &Gc,
         name: &Rc<str>,

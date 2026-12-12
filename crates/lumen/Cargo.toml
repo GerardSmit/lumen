@@ -58,6 +58,9 @@ mem-stats = ["lumen-common/mem-stats", "lumen-vm/mem-stats"]
 # profiler). Its hooks sit on every function entry and exit outside JIT code, so they are
 # compiled out unless this feature is on.
 profiler = []
+# Runs JS on the shared register loop and JIT of `lumen_vm::bytecode` when `LUMEN_JS_LOOP=shared`
+# (the JS interpreter stays the default). See docs/lumen-vm.md.
+shared-loop = ["compiler"]
 
 [lints]
 workspace = true

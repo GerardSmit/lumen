@@ -490,6 +490,16 @@ pub trait Lang: Sized + 'static {
         let _ = (proto, pc);
     }
 
+    /// The language polls at loop backedges ([`Lang::safepoint`]).
+    const SAFEPOINTS: bool = false;
+    /// A loop backedge whose tier counter is due (about every thousand turns of a loop the
+    /// interpreter runs): collect, poll interrupts. Only called with [`Lang::SAFEPOINTS`]; the
+    /// frame's pc is saved and everything above the frame is free.
+    fn safepoint(&mut self, th: &mut Thread<Self>) -> Result<(), Self::Value> {
+        let _ = th;
+        Ok(())
+    }
+
     /// Where finished threads give their buffers back.
     fn frame_pool(&mut self) -> Option<&mut crate::exec::FramePool<Self::Value>> {
         None
