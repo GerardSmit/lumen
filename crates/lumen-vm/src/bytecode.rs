@@ -19,6 +19,7 @@ mod lang;
 pub mod op;
 mod proto;
 mod run;
+mod step;
 mod thread;
 
 pub use insn::{decode, Insn, Insns};

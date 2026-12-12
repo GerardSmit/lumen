@@ -11,8 +11,9 @@ use std::ptr;
 
 use super::insn::{a_of, b_of, c_of, d_of, e_of, op_of, Insn};
 use super::jit::{self, JitMode, Outcome};
-use super::lang::{CallOther, Callee, ExtCtx, ExtFlow, ForPart, IterStep, NativeCall, NativeRet, Site, VmError};
-use super::op::{ArithOp, CmpOp, Op, CAPTURE_REG, CMP_NEGATE, EXT_BASE};
+use super::lang::{CallOther, Callee, ExtCtx, ExtFlow, IterStep, NativeCall, NativeRet, Site, VmError};
+use super::op::{ArithOp, CmpOp, Op, CMP_NEGATE, EXT_BASE};
+use super::step;
 use super::thread::{Frame, Thread};
 use super::{Closure, Lang, Proto};
 use crate::exec::{over_depth, unwind, FrameOps, Handler, Suspend};
@@ -183,144 +184,6 @@ pub(super) unsafe fn pop_return<L: Lang>(th: &mut Thread<L>, src: usize, n: usiz
     let hi = (f.extent as usize).max(th.top.min(th.stack.len()));
     let count = ret_move(th, src, n, f.func as usize, f.want, hi);
     (f, count)
-}
-
-/// Overwrite `*slot`, skipping drop glue for a trivial old value.
-#[inline(always)]
-unsafe fn put<L: Lang>(slot: *mut L::Value, v: L::Value) {
-    if L::trivial(&*slot) {
-        ptr::write(slot, v);
-    } else {
-        *slot = v;
-    }
-}
-
-/// Clone `v`, as a bit copy when it is trivial.
-#[inline(always)]
-fn copy_val<L: Lang>(v: &L::Value) -> L::Value {
-    if L::trivial(v) {
-        // SAFETY: a trivial value has no drop glue and clones by copying its bits.
-        unsafe { ptr::read(v) }
-    } else {
-        v.clone()
-    }
-}
-
-/// Before a slow hook: everything above the frame is free for reentrant calls.
-#[inline(always)]
-fn hook_floor<L: Lang>(th: &mut Thread<L>, extent: usize) {
-    th.top = extent;
-    th.floor = extent;
-}
-
-/// Before an extension op or iteration hook: it owns the frame's registers too. The top stays
-/// where a multi-result op left it (an extension op may consume `B == 0` / `C == 0` windows);
-/// one below the frame is stale and moves to its extent.
-#[inline(always)]
-fn hook_frame<L: Lang>(th: &mut Thread<L>) {
-    // SAFETY: called with a frame on the stack.
-    let f = unsafe { th.frames.last().unwrap_unchecked() };
-    if th.top < f.base as usize {
-        th.top = f.extent as usize;
-    }
-    th.floor = f.base as usize;
-}
-
-#[cold]
-#[inline(never)]
-fn arith_slow<L: Lang>(
-    lang: &mut L,
-    th: &mut Thread<L>,
-    extent: usize,
-    op: ArithOp,
-    a: L::Value,
-    b: L::Value,
-) -> Result<L::Value, L::Value> {
-    hook_floor(th, extent);
-    lang.arith_slow(th, op, a, b)
-}
-
-#[cold]
-#[inline(never)]
-fn cmp_slow<L: Lang>(
-    lang: &mut L,
-    th: &mut Thread<L>,
-    extent: usize,
-    op: CmpOp,
-    a: L::Value,
-    b: L::Value,
-) -> Result<L::Value, L::Value> {
-    hook_floor(th, extent);
-    lang.compare_slow(th, op, a, b)
-}
-
-#[cold]
-#[inline(never)]
-fn cmp_truth_slow<L: Lang>(
-    lang: &mut L,
-    th: &mut Thread<L>,
-    extent: usize,
-    op: CmpOp,
-    a: L::Value,
-    b: L::Value,
-) -> Result<bool, L::Value> {
-    hook_floor(th, extent);
-    lang.compare_truth_slow(th, op, a, b)
-}
-
-#[cold]
-#[inline(never)]
-fn truthy_slow<L: Lang>(lang: &mut L, th: &mut Thread<L>, extent: usize, v: L::Value) -> Result<bool, L::Value> {
-    hook_floor(th, extent);
-    lang.truthy_slow(th, v)
-}
-
-#[inline(always)]
-fn num_or_int<L: Lang>(v: &L::Value) -> Option<f64> {
-    match L::num(v) {
-        Some(n) => Some(n),
-        None if L::HAS_INT => L::int(v).map(|i| i as f64),
-        None => None,
-    }
-}
-
-/// A comparison without calling back: numbers, integers, then the language's fast hook.
-#[inline(always)]
-pub(super) fn cmp_fast<L: Lang>(op: CmpOp, x: &L::Value, y: &L::Value) -> Option<bool> {
-    if let (Some(p), Some(q)) = (L::num(x), L::num(y)) {
-        return Some(op.num(p, q));
-    }
-    if L::HAS_INT {
-        if let (Some(p), Some(q)) = (L::int(x), L::int(y)) {
-            return Some(op.int(p, q));
-        }
-    }
-    L::compare_fast(op, x, y)
-}
-
-#[cold]
-#[inline(never)]
-/// Numeric `for` operands that are not all numbers: each converted through [`Lang::for_coerce`]
-/// (and written back), in the order initial value, limit, step; the first that does not convert
-/// raises [`VmError::ForLoop`].
-fn for_coerce<L: Lang>(lang: &mut L, regs: &mut [L::Value]) -> Result<(f64, f64, f64), L::Value> {
-    let mut out = [0.0; 3];
-    for (i, part) in [(2, ForPart::Initial), (0, ForPart::Limit), (1, ForPart::Step)] {
-        out[i] = match num_or_int::<L>(&regs[i]) {
-            Some(n) => n,
-            None => match lang.for_coerce(&regs[i]) {
-                Some(n) => {
-                    regs[i] = L::from_num(n);
-                    n
-                }
-                None => {
-                    let v = regs[i].clone();
-                    return Err(lang.vm_error(VmError::ForLoop(part, &v)));
-                }
-            },
-        };
-    }
-    Ok((out[0], out[1], out[2]))
 }
 
 #[cold]
@@ -509,11 +372,6 @@ pub(super) fn dispatch<L: Lang>(
             frame!().base as usize
         };
     }
-    macro_rules! extent {
-        () => {
-            frame!().extent as usize
-        };
-    }
     macro_rules! load {
         () => {{
             let f = frame!();
@@ -540,12 +398,12 @@ pub(super) fn dispatch<L: Lang>(
     }
     macro_rules! set {
         ($i:expr, $v:expr) => {
-            put::<L>(regs.add($i), $v)
+            step::put::<L>(regs.add($i), $v)
         };
     }
     macro_rules! dup {
         ($e:expr) => {
-            copy_val::<L>($e)
+            step::copy_val::<L>($e)
         };
     }
     macro_rules! k {
@@ -557,13 +415,6 @@ pub(super) fn dispatch<L: Lang>(
         ($w:expr) => {
             ip = ip.offset(d_of($w))
         };
-    }
-    // Before a slow hook: the frame's pc names the instruction (stack walkers, positions).
-    macro_rules! slow_floor {
-        () => {{
-            save!(pc!());
-            hook_floor(th, extent!());
-        }};
     }
     // SAFETY (whole loop): `Builder::finish` verified every register operand against
     // `max_stack`, every constant / upvalue / prototype / IC index, every branch target, and
@@ -638,77 +489,34 @@ pub(super) fn dispatch<L: Lang>(
                         }
                     };
                 }
+                // The pc a slow path saves: past the instruction (and its auxiliary words).
+                macro_rules! at {
+                    () => {
+                        move || pc!()
+                    };
+                }
                 macro_rules! truthy {
                     ($i:expr) => {
-                        match L::truthy(&r!($i)) {
-                            Some(t) => t,
-                            None => {
-                                let v = dup!(&r!($i));
-                                save!(pc!());
-                                let t = tri!(truthy_slow(lang, th, extent!(), v));
-                                reload!();
-                                t
-                            }
-                        }
+                        tri!(step::truthy(lang, th, &mut regs, $i, at!()))
                     };
                 }
                 macro_rules! arith {
                     ($aop:expr, $y:expr) => {{
-                        let a = a_of(w);
-                        let x = &r!(b_of(w));
-                        let y = $y;
-                        if let (Some(p), Some(q)) = (L::num(x), L::num(y)) {
-                            if let Some(z) = L::arith_num($aop, p, q) {
-                                set!(a, L::from_num(z));
-                                continue;
-                            }
-                        }
-                        if L::HAS_INT {
-                            if let (Some(p), Some(q)) = (L::int(x), L::int(y)) {
-                                if let Some(v) = L::arith_int($aop, p, q) {
-                                    set!(a, v);
-                                    continue;
-                                }
-                            }
-                        }
-                        let (x, y) = (x.clone(), y.clone());
-                        save!(pc!());
-                        let v = tri!(arith_slow(lang, th, extent!(), $aop, x, y));
-                        reload!();
-                        set!(a, v);
+                        let (x, y) = (regs.add(b_of(w)), $y);
+                        tri!(step::arith(lang, th, &mut regs, a_of(w), $aop, x, y, at!()));
                     }};
                 }
                 macro_rules! cmp_val {
                     ($cop:expr) => {{
-                        let a = a_of(w);
-                        let (x, y) = (&r!(b_of(w)), &r!(c_of(w)));
-                        match cmp_fast::<L>($cop, x, y) {
-                            Some(t) => set!(a, L::from_bool(t)),
-                            None => {
-                                let (x, y) = (x.clone(), y.clone());
-                                save!(pc!());
-                                let v = tri!(cmp_slow(lang, th, extent!(), $cop, x, y));
-                                reload!();
-                                set!(a, v);
-                            }
-                        }
+                        tri!(step::compare(lang, th, &mut regs, a_of(w), $cop, b_of(w), c_of(w), at!()));
                     }};
                 }
                 macro_rules! cmp_jump {
                     ($cop:expr) => {{
                         let aux = *ip;
                         ip = ip.add(1);
-                        let (x, y) = (&r!(a_of(w)), &r!((aux & 0xff) as usize));
-                        let t = match cmp_fast::<L>($cop, x, y) {
-                            Some(t) => t,
-                            None => {
-                                let (x, y) = (x.clone(), y.clone());
-                                save!(pc!());
-                                let t = tri!(cmp_truth_slow(lang, th, extent!(), $cop, x, y));
-                                reload!();
-                                t
-                            }
-                        };
+                        let y = (aux & 0xff) as usize;
+                        let t = tri!(step::compare_truth(lang, th, &mut regs, $cop, a_of(w), y, at!()));
                         if t != (aux & CMP_NEGATE != 0) {
                             jump!(w);
                         }
@@ -785,7 +593,7 @@ pub(super) fn dispatch<L: Lang>(
                         len: len as u8,
                     };
                     save!(start + len);
-                    hook_frame(th);
+                    step::frame_entry(th);
                     let cx = ExtCtx {
                         proto: &*proto!(),
                         closure: &*cl,
@@ -812,6 +620,7 @@ pub(super) fn dispatch<L: Lang>(
                     reload!();
                     continue;
                 }
+
 
                 match std::mem::transmute::<u8, Op>(op) {
                     Op::Nop | Op::Capture => {}
@@ -850,169 +659,66 @@ pub(super) fn dispatch<L: Lang>(
                     }
                     Op::NewClosure => {
                         let child = (&*proto!()).protos.get_unchecked((w >> 16) as usize);
-                        let n = child.nupvals as usize;
-                        let mut ups = Vec::with_capacity(n);
-                        for j in 0..n {
-                            let cw = *ip.add(j);
-                            let i = b_of(cw);
-                            ups.push(if a_of(cw) as u8 == CAPTURE_REG {
-                                dup!(&r!(i))
-                            } else {
-                                dup!(ups!().get_unchecked(i))
-                            });
-                        }
-                        ip = ip.add(n);
-                        let v = lang.new_closure_in(&*cl, Closure {
-                            proto: child.clone(),
-                            upvals: ups.into_boxed_slice(),
-                        });
+                        let v = step::new_closure(lang, regs, &*cl, child, ip);
+                        ip = ip.add(child.nupvals as usize);
                         set!(a_of(w), v);
                         lang.gc_step();
                     }
                     Op::GetGlobal => {
                         let (ki, ic) = keyic!();
                         let (name, icc) = (&k!(ki), (*proto!()).ic(ic));
-                        let v = match lang.get_global_fast_in(&*cl, name, icc) {
-                            Some(v) => v,
-                            None => {
-                                slow_floor!();
-                                let v = tri!(lang.get_global_slow_in(th, &*cl, name, icc));
-                                reload!();
-                                v
-                            }
-                        };
-                        set!(a_of(w), v);
+                        tri!(step::get_global(lang, th, &mut regs, a_of(w), &*cl, name, icc, at!()));
                     }
                     Op::SetGlobal => {
                         let (ki, ic) = keyic!();
                         let (name, icc) = (&k!(ki), (*proto!()).ic(ic));
-                        if !lang.set_global_fast_in(&*cl, name, &r!(a_of(w)), icc) {
-                            let v = dup!(&r!(a_of(w)));
-                            slow_floor!();
-                            tri!(lang.set_global_slow_in(th, &*cl, name, v, icc));
-                            reload!();
-                        }
+                        tri!(step::set_global(lang, th, &mut regs, &*cl, name, icc, a_of(w), at!()));
                     }
                     Op::GetIndex => {
-                        let (x, y) = (&r!(b_of(w)), &r!(c_of(w)));
-                        let v = match lang.get_index_fast(x, y) {
-                            Some(v) => v,
-                            None => {
-                                let (x, y) = (x.clone(), y.clone());
-                                slow_floor!();
-                                let v = tri!(lang.get_index_slow(th, x, y));
-                                reload!();
-                                v
-                            }
-                        };
-                        set!(a_of(w), v);
+                        tri!(step::get_index(lang, th, &mut regs, a_of(w), b_of(w), c_of(w), at!()));
                     }
-                    Op::SetIndex => {
-                        let (o, key, v) = (&r!(b_of(w)), &r!(c_of(w)), &r!(a_of(w)));
-                        if !lang.set_index_fast(o, key, v) {
-                            let (o, key, v) = (o.clone(), key.clone(), v.clone());
-                            slow_floor!();
-                            tri!(lang.set_index_slow(th, o, key, v));
-                            reload!();
-                        }
-                    }
+                    Op::SetIndex => tri!(step::set_index(lang, th, &mut regs, a_of(w), b_of(w), c_of(w), at!())),
                     Op::GetField => {
                         let (ki, ic) = keyic!();
                         let (name, icc) = (&k!(ki), (*proto!()).ic(ic));
-                        let o = &r!(b_of(w));
-                        let v = match lang.get_field_fast(o, name, icc) {
-                            Some(v) => v,
-                            None => {
-                                let o = o.clone();
-                                slow_floor!();
-                                let v = tri!(lang.get_field_slow(th, o, name, icc));
-                                reload!();
-                                v
-                            }
-                        };
-                        set!(a_of(w), v);
+                        tri!(step::get_field(lang, th, &mut regs, a_of(w), b_of(w), name, icc, at!()));
                     }
                     Op::SetField => {
                         let (ki, ic) = keyic!();
                         let (name, icc) = (&k!(ki), (*proto!()).ic(ic));
-                        let (o, v) = (&r!(b_of(w)), &r!(a_of(w)));
-                        if !lang.set_field_fast(o, name, v, icc) {
-                            let (o, v) = (o.clone(), v.clone());
-                            slow_floor!();
-                            tri!(lang.set_field_slow(th, o, name, v, icc));
-                            reload!();
-                        }
+                        tri!(step::set_field(lang, th, &mut regs, a_of(w), b_of(w), name, icc, at!()));
                     }
                     Op::Method => {
                         let (ki, ic) = keyic!();
                         let (name, icc) = (&k!(ki), (*proto!()).ic(ic));
-                        let o = &r!(b_of(w));
-                        let m = match lang.get_method_fast(o, name, icc) {
-                            Some(m) => m,
-                            None => {
-                                let o = o.clone();
-                                slow_floor!();
-                                let m = tri!(lang.get_method_slow(th, o, name, icc));
-                                reload!();
-                                m
-                            }
-                        };
-                        let a = a_of(w);
-                        set!(a + 1, dup!(&r!(b_of(w))));
-                        set!(a, m);
+                        tri!(step::method(lang, th, &mut regs, a_of(w), b_of(w), name, icc, at!()));
                     }
-                    Op::Add => arith!(ArithOp::Add, &r!(c_of(w))),
-                    Op::Sub => arith!(ArithOp::Sub, &r!(c_of(w))),
-                    Op::Mul => arith!(ArithOp::Mul, &r!(c_of(w))),
-                    Op::Div => arith!(ArithOp::Div, &r!(c_of(w))),
-                    Op::IDiv => arith!(ArithOp::IDiv, &r!(c_of(w))),
-                    Op::Mod => arith!(ArithOp::Mod, &r!(c_of(w))),
-                    Op::Pow => arith!(ArithOp::Pow, &r!(c_of(w))),
-                    Op::AddK => arith!(ArithOp::Add, &k!(c_of(w))),
-                    Op::SubK => arith!(ArithOp::Sub, &k!(c_of(w))),
-                    Op::MulK => arith!(ArithOp::Mul, &k!(c_of(w))),
-                    Op::DivK => arith!(ArithOp::Div, &k!(c_of(w))),
-                    Op::IDivK => arith!(ArithOp::IDiv, &k!(c_of(w))),
-                    Op::ModK => arith!(ArithOp::Mod, &k!(c_of(w))),
-                    Op::PowK => arith!(ArithOp::Pow, &k!(c_of(w))),
+                    Op::Add => arith!(ArithOp::Add, regs.add(c_of(w))),
+                    Op::Sub => arith!(ArithOp::Sub, regs.add(c_of(w))),
+                    Op::Mul => arith!(ArithOp::Mul, regs.add(c_of(w))),
+                    Op::Div => arith!(ArithOp::Div, regs.add(c_of(w))),
+                    Op::IDiv => arith!(ArithOp::IDiv, regs.add(c_of(w))),
+                    Op::Mod => arith!(ArithOp::Mod, regs.add(c_of(w))),
+                    Op::Pow => arith!(ArithOp::Pow, regs.add(c_of(w))),
+                    Op::AddK => arith!(ArithOp::Add, consts.add(c_of(w))),
+                    Op::SubK => arith!(ArithOp::Sub, consts.add(c_of(w))),
+                    Op::MulK => arith!(ArithOp::Mul, consts.add(c_of(w))),
+                    Op::DivK => arith!(ArithOp::Div, consts.add(c_of(w))),
+                    Op::IDivK => arith!(ArithOp::IDiv, consts.add(c_of(w))),
+                    Op::ModK => arith!(ArithOp::Mod, consts.add(c_of(w))),
+                    Op::PowK => arith!(ArithOp::Pow, consts.add(c_of(w))),
                     Op::Neg => {
-                        let x = &r!(b_of(w));
-                        let v = match L::num(x) {
-                            Some(n) => L::from_num(-n),
-                            None => {
-                                let x = x.clone();
-                                slow_floor!();
-                                let v = tri!(lang.neg_slow(th, x));
-                                reload!();
-                                v
-                            }
-                        };
-                        set!(a_of(w), v);
+                        tri!(step::neg(lang, th, &mut regs, a_of(w), b_of(w), at!()));
                     }
                     Op::Not => {
                         let t = truthy!(b_of(w));
                         set!(a_of(w), L::from_bool(!t));
                     }
                     Op::Len => {
-                        let x = &r!(b_of(w));
-                        let v = match lang.len_fast(x) {
-                            Some(v) => v,
-                            None => {
-                                let x = x.clone();
-                                slow_floor!();
-                                let v = tri!(lang.len_slow(th, x));
-                                reload!();
-                                v
-                            }
-                        };
-                        set!(a_of(w), v);
+                        tri!(step::len(lang, th, &mut regs, a_of(w), b_of(w), at!()));
                     }
                     Op::Concat => {
-                        let (b, c) = (b_of(w), c_of(w));
-                        slow_floor!();
-                        let v = tri!(lang.concat(th, base!() + b, c - b + 1));
-                        reload!();
-                        set!(a_of(w), v);
+                        tri!(step::concat(lang, th, &mut regs, a_of(w), b_of(w), c_of(w), at!()));
                         lang.gc_step();
                     }
                     Op::Eq => cmp_val!(CmpOp::Eq),
@@ -1146,14 +852,11 @@ pub(super) fn dispatch<L: Lang>(
                                 continue;
                             }
                         }
-                        let (lim, step, i) =
-                            match (num_or_int::<L>(&r!(a)), num_or_int::<L>(&r!(a + 1)), num_or_int::<L>(&r!(a + 2))) {
-                                (Some(l), Some(s), Some(i)) => (l, s, i),
-                                _ => {
-                                    let regs = std::slice::from_raw_parts_mut(regs.add(a), 3);
-                                    tri!(for_coerce(lang, regs))
-                                }
-                            };
+                        let ops = std::slice::from_raw_parts_mut(regs.add(a), 3);
+                        let (lim, step, i) = match step::for_nums::<L>(ops) {
+                            Some(t) => t,
+                            None => tri!(step::for_coerce(lang, ops)),
+                        };
                         if !(if step > 0.0 { i <= lim } else { i >= lim }) {
                             jump!(w);
                         }
@@ -1175,9 +878,7 @@ pub(super) fn dispatch<L: Lang>(
                             }
                         }
                         // The prologue checked the operands; one the body replaced ends the loop.
-                        let (Some(lim), Some(step), Some(i)) =
-                            (num_or_int::<L>(&r!(a)), num_or_int::<L>(&r!(a + 1)), num_or_int::<L>(&r!(a + 2)))
-                        else {
+                        let Some((lim, step, i)) = step::for_nums::<L>(std::slice::from_raw_parts(regs.add(a), 3)) else {
                             continue;
                         };
                         let n = i + step;
@@ -1188,30 +889,13 @@ pub(super) fn dispatch<L: Lang>(
                         }
                     }
                     Op::ForGenPrep => {
-                        save!(pc!());
-                        hook_frame(th);
-                        tri!(lang.iter_prep(th, base!() + a_of(w)));
-                        reload!();
+                        tri!(step::for_gen_prep(lang, th, &mut regs, a_of(w), pc!()));
                         jump!(w);
                     }
                     Op::ForGenCall => {
                         let (a, nv) = (a_of(w), c_of(w));
-                        save!(pc!());
-                        hook_frame(th);
-                        match tri!(lang.iter_next(th, base!() + a, nv)) {
-                            IterStep::Values => reload!(),
-                            IterStep::Done => {
-                                reload!();
-                                set!(a + 3, Default::default());
-                            }
-                            IterStep::Call => {
-                                reload!();
-                                set!(a + 3, dup!(&r!(a)));
-                                set!(a + 4, dup!(&r!(a + 1)));
-                                set!(a + 5, dup!(&r!(a + 2)));
-                                th.top = base!() + a + 6;
-                                call!(base!() + a + 3, 2, nv as i32);
-                            }
+                        if tri!(step::for_gen_next(lang, th, &mut regs, a, nv, pc!())) == IterStep::Call {
+                            call!(base!() + a + 3, 2, nv as i32);
                         }
                     }
                     Op::ForGenLoop => {
@@ -1224,16 +908,9 @@ pub(super) fn dispatch<L: Lang>(
                     }
                     Op::PushHandler => {
                         let target = (pc!() as isize + d_of(w)) as usize;
-                        th.handlers.push(Handler {
-                            catch_pc: target,
-                            stack_depth: base!() + a_of(w),
-                        });
+                        step::push_handler(th, target, base!() + a_of(w));
                     }
-                    Op::PopHandler => {
-                        if th.handlers.len() > th.frames.last().unwrap_unchecked().handlers as usize {
-                            th.handlers.pop();
-                        }
-                    }
+                    Op::PopHandler => step::pop_handler(th),
                     Op::Yield => {
                         if !(th.yieldable && th.nest == 1) {
                             tri!(Err(lang.vm_error(VmError::YieldOutside)));
