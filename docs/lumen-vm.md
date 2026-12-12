@@ -212,7 +212,12 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
   resume values). The dispatch loop (`run::dispatch`, monomorphized per `Lang`) keeps the
   instruction pointer, register pointer, constants and closure in locals, switches frames for
   bytecode calls without native recursion, inlines fast paths, and sends every slow path through
-  a `#[cold]` wrapper. Throws unwind through `exec::unwind` (`Handler { catch_pc, stack_depth:
+  a `#[cold]` wrapper. Each op's semantics (fast hook, then slow hook with the frame's pc saved and
+  the registers reloaded) live once in `bytecode/step.rs` as `#[inline(always)]` functions that
+  both the loop and the JIT's helpers call; the loop only adds its control flow (the arithmetic
+  and compare-jump fast paths leave their arm directly, which the loop's register allocation
+  needs). The thread's register, frame and handler stacks are `bytecode::stack::Stack` (a `Vec`
+  with its pointer, length and capacity at fixed offsets), so native code pushes and pops frames. Throws unwind through `exec::unwind` (`Handler { catch_pc, stack_depth:
   the catch register }`); the frame depth is guarded by `exec::over_depth` and reentry by
   `exec::depth_ceiling`; `TierCounters::entry_due` / `backedge_due` run at frame entry and at
   `JumpBack` / `ForNLoop` / `ForGenLoop`.
@@ -220,10 +225,11 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
   lumen-vm --bench bytecode --profile fast`, against `crates/lumen` at `--profile fast` with
   `LUMEN_NO_JIT=1` on the same programs, Windows x86-64): fib(30) 105 ms vs 225-231 ms; a 10M-turn
   numeric loop 44 ms vs 124-130 ms; 1M closure calls 50 ms vs 93 ms. With the shared JIT (default
-  tier-up, OSR into the loop) the numeric loop runs in 10 ms (JS JIT: 9 ms); fib(30) and the
-  closure calls stay at interpreter speed (110-125 ms, 55-64 ms; JS JIT: 46 ms, 5 ms), since every
-  call still goes through a helper, a nested dispatch and a frame push rather than a direct native
-  call.
+  tier-up, OSR into the loop) the numeric loop runs in 10 ms (JS JIT: 9 ms), fib(30) in 39-41 ms
+  (JS JIT: 46 ms) and the closure calls in 14-15 ms (JS JIT: 5 ms) with direct native calls.
+  Luau (`lumen-luau` CLI, `fast`, against upstream `luau`, Release build, interpreter): fib(30)
+  38 ms vs 39 ms, a 10M-turn numeric loop 16 ms vs 44 ms, 1M closure calls 14 ms vs 15 ms; loops
+  bound by table and string helpers (array fill, string keys) stay at about interpreter speed.
 - **`jit`**: the shared JIT front end, generic over `Lang` (nothing on the interpreter's fast
   path is dynamic: a language without `Lang::JIT` compiles the old hooks in and nothing else).
   - *Language contract.* `Lang::JIT: Option<JitSpec>` describes the value layout as native code
@@ -231,17 +237,20 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
     truthiness (`Truth::{True, False, Bool, Nonzero, NonzeroNotNan, Slow}`), the arithmetic ops
     that are plain IEEE operations on two numbers (`ieee`; the rest call `arith_num` through a
     helper and deopt when it declines), inline reference counting of shared handles (`RcSpec`:
-    tag mask, count offset and width, sticky maximum) and inline cell reads (`CellSpec`: tag and
-    value offset). `Lang::jit_ext(insn) -> ExtJit` lowers an extension op as a helper call
+    tag mask, count offset and width, sticky maximum), inline cell reads (`CellSpec`: tag and
+    value offset), direct calls (`CallSpec`: the function tag, an optional kind byte and the
+    offset from a handle to its `Closure`) and the integer tag of `HAS_INT` languages (`int_tag`). `Lang::jit_ext(insn) -> ExtJit` lowers an extension op as a helper call
     running `Lang::ext` (`Call { writes, branch }`) or exits to the interpreter (`Deopt`, the
     default); `Lang::jit_helper(op)` may keep a core op's slow path out of native code;
     `Lang::jit_mode()` picks `JitMode::{Off, On, Eager, Background}` (default:
-    `LUMEN_VM_JIT=0|off|eager|background`). Integer languages (`HAS_INT`) are not compiled yet.
+    `LUMEN_VM_JIT=0|off|eager|background`).
   - *Translation* (`jit/analyze.rs`, `jit/translate.rs`): one IR function per `Proto`, entered
     at pc 0 or at any loop header (OSR; `JitFrame::resume` picks the entry). A forward analysis
     over the native control flow assigns each register one kind for the whole function: `Num`
-    (unboxed `f64` in an SSA variable), `Bool` (unboxed `i32`) or `Boxed` (lives in its stack
-    slot). Kinds are seeded from the registers' values when the compile starts, so a loop's
+    (unboxed `f64` in an SSA variable), `Int` (unboxed `i64`, `HAS_INT` languages), `Bool`
+    (unboxed `i32`) or `Boxed` (lives in its stack slot). Integer `+ - *` check overflow and exit
+    at the op on overflow (the interpreter then takes the language's slow path, e.g. promotion);
+    integer compares and numeric `for` loops stay in integers. Kinds are seeded from the registers' values when the compile starts, so a loop's
     accumulators and counters stay in machine registers. Each entry guards its live unboxed
     registers' tags (`EXIT_ENTRY_FAIL` when one is not as compiled: repeated failures widen
     those registers to `Boxed` in the next compile). Numeric ops on boxed operands guard their
@@ -250,10 +259,24 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
     path in a recompile (at most `MAX_COMPILES`, then the prototype stays interpreted). Moves
     and loads copy trivial values and bump reference counts inline; everything else core
     (`h_op`: tables, globals, upvalue cells, concat, slow arithmetic and compares, handlers)
-    runs the interpreter's own semantics in a helper. Calls run through `h_call` in a nested
-    dispatch (`Thread::call_at`), whose callee may again be native; when calls may not nest
-    (inside a coroutine, or native stack headroom low) the call exits and the interpreter makes
-    it. `Return` exits with `EXIT_RETURN` and the loop returns; `TailCall`, `Varargs`, `Yield`
+    runs the interpreter's own semantics in a helper (`h_one::<OP>` for the common table, global
+    and length ops, `h_op` for the rest).
+  - *Calls.* A `Call` with a known argument count whose callee is a closure with native code
+    (`ProtoJit::dentry`, non-vararg prototypes) is a direct call: the call site checks the
+    callee's tag (and kind byte), argument count, the depth limit, frame capacity and register
+    stack length, pushes the `thread::Frame` inline, takes a `jit::Frame` from the thread's
+    slab (`jit::Slab`, 128 frames) and calls the callee's entry with its registers starting
+    right after the callee slot. A `Return` of up to 3 values to a caller wanting exactly those
+    (no handler left, nothing above the frame) moves the results, clears the frame's registers,
+    pops the frame and returns `EXIT_DONE`; other returns are finished by `h_finish`. Any other
+    exit of the callee (throw, deopt, yield, entry guard) leaves it innermost: each caller exits
+    after it (its pc already past the call, a throw's exception handed up), `jit::run` accounts
+    the exit to the innermost prototype and the interpreter continues the callee, then its
+    callers. Retired code stays alive (`ProtoJit::old`) because direct activations hold no
+    reference to it. Everything else (natives, other callees, a full slab) runs through `h_call`
+    in a nested dispatch (`Thread::call_at`); when calls may not nest (inside a coroutine, or
+    native stack headroom low) it exits and the interpreter makes the call. `Return` otherwise
+    exits with `EXIT_RETURN` and the loop returns; `TailCall`, `Varargs`, `Yield`
     and `Deopt` extension ops exit with `EXIT_RESUME` at their pc. Throws from helpers exit with
     `EXIT_THROW` at the throwing pc and unwind through the interpreter's handlers (`Site::raised`
     says whether the instruction raised it or a callee did). Every exit writes the unboxed

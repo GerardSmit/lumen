@@ -29,9 +29,9 @@
 //! frame and the op's pc, run the interpreter's semantics for that op through the language's
 //! hooks, and return a status (`STATUS_OK`, `STATUS_THROW` with the exception in
 //! `frame.exception`, or [`STATUS_DEOPT`]: nothing was done, continue in the interpreter at the
-//! op). Calls run callees through a nested dispatch loop; on coroutine threads (a callee may
-//! yield) and when the native stack runs low they deopt instead, and the interpreter makes the
-//! call in its own loop.
+//! op). Calls that are not direct (below) run callees through a nested dispatch loop; on
+//! coroutine threads (a callee may yield) and when the native stack runs low they deopt instead,
+//! and the interpreter makes the call in its own loop.
 //!
 //! **Not compiled** (exits to the interpreter): `TailCall`, `Varargs`, `Yield`, and extension
 //! ops unless `Lang::jit_ext` lowers them to a helper call. Languages with integers
