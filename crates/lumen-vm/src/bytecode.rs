@@ -19,6 +19,7 @@ mod lang;
 pub mod op;
 mod proto;
 mod run;
+mod stack;
 mod step;
 mod thread;
 

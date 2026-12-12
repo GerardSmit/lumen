@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
 
-use lumen_vm::bytecode::jit::{CellSpec, JitMode, JitSpec, RcSpec, Truth};
+use lumen_vm::bytecode::jit::{CallSpec, CellSpec, JitMode, JitSpec, RcSpec, Truth};
 use lumen_vm::bytecode::*;
 use lumen_vm::exec::{Coroutine, FramePool, IcSlot, Suspend};
 use lumen_vm::value::VmValue;
@@ -128,6 +128,15 @@ fn cell_offset() -> i32 {
     (value - bits) as i32
 }
 
+/// Where a `Value::Func`'s closure sits relative to the `Rc` pointer in its payload.
+fn closure_offset() -> i32 {
+    let rc = Rc::new(0u64);
+    let value = Rc::as_ptr(&rc) as usize;
+    // SAFETY: an `Rc` is one pointer.
+    let word: usize = unsafe { std::mem::transmute_copy(&rc) };
+    (value - word) as i32
+}
+
 /// Whether this binary forces eager compilation.
 pub fn jit_eager() -> bool {
     ToyJit::default().0 == JitMode::Eager
@@ -209,6 +218,11 @@ impl Lang for Toy {
         cell: Some(CellSpec {
             tag: 7,
             offset: cell_offset,
+        }),
+        call: Some(CallSpec {
+            tag: 4,
+            kind: None,
+            closure: closure_offset,
         }),
     });
 

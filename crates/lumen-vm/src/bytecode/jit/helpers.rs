@@ -8,6 +8,7 @@ use crate::bytecode::insn::{a_of, b_of};
 use crate::bytecode::step;
 use crate::bytecode::lang::{ExtCtx, ExtFlow, IterStep, VmError};
 use crate::bytecode::op::{ArithOp, CmpOp, Op};
+use crate::bytecode::run::pop_return;
 use crate::bytecode::thread::{call_at, Thread};
 use crate::bytecode::{Closure, Lang, Proto};
 use crate::exec::{STATUS_OK, STATUS_THROW};
@@ -89,9 +90,26 @@ pub(super) unsafe extern "C" fn h_num<L: Lang>(f: *mut Frame<L>, op: u32) -> u32
     }
 }
 
-/// Overwrite register `r` with the empty value, dropping what it held.
+/// Overwrite slot `r` of the frame (signed: -1 is the callee slot) with the empty value,
+/// dropping what it held.
 pub(super) unsafe extern "C" fn h_drop<L: Lang>(f: *mut Frame<L>, r: u32) {
-    *(*f).slots.add(r as usize) = Default::default();
+    *(*f).slots.offset(r as i32 as isize) = Default::default();
+}
+
+/// Finish the return of the innermost frame, which exited with `word` (`EXIT_RETURN`) after a
+/// direct call from native code: its results placed as the caller wants them, the frame popped.
+pub(super) unsafe extern "C" fn h_finish<L: Lang>(f: *mut Frame<L>, word: u64) {
+    let (_, th) = parts(f);
+    let fr = *th.frames.last().unwrap_unchecked();
+    let p = fr.proto();
+    let w = p.code[crate::exec::tier::exit_pc(word)];
+    let src = fr.base as usize + a_of(w);
+    let b = b_of(w);
+    let n = if b != 0 { b - 1 } else { th.top.saturating_sub(src) };
+    let (fr, count) = pop_return(th, src, n);
+    if fr.want < 0 {
+        th.top = fr.func as usize + count;
+    }
 }
 
 /// `R(dst) = R(src)` for values native code does not copy inline.
@@ -334,3 +352,5 @@ pub(super) type H1<L> = unsafe extern "C" fn(*mut Frame<L>, u32) -> u32;
 pub(super) type H2<L> = unsafe extern "C" fn(*mut Frame<L>, u32, u32) -> u32;
 /// `h_drop`.
 pub(super) type HDrop<L> = unsafe extern "C" fn(*mut Frame<L>, u32);
+/// `h_finish`.
+pub(super) type HFinish<L> = unsafe extern "C" fn(*mut Frame<L>, u64);

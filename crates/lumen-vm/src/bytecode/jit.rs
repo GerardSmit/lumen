@@ -39,6 +39,7 @@
 
 mod analyze;
 mod helpers;
+mod layout;
 mod translate;
 
 use std::cell::{Cell, RefCell};
@@ -60,6 +61,14 @@ use crate::value::VALUE_LAYOUT;
 
 /// A helper status: nothing was done; continue in the interpreter at the op's pc.
 pub const STATUS_DEOPT: u32 = 2;
+
+/// An exit kind of the shared JIT: the frame returned in native code (results placed, frame
+/// popped) to a caller that wants exactly the values it returned.
+pub(super) const EXIT_DONE: u64 = 4;
+const _: () = assert!(EXIT_DONE != EXIT_RESUME && EXIT_DONE != EXIT_THROW && EXIT_DONE != EXIT_RETURN && EXIT_DONE != EXIT_ENTRY_FAIL);
+
+/// Frames of the per-thread slab native code calls native code on ([`Slab`]).
+const SLAB_FRAMES: usize = 128;
 
 /// Truthiness of the values of one tag ([`JitSpec::truth`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +117,19 @@ pub struct JitSpec {
     pub rc: Option<RcSpec>,
     /// Cells native code reads inline, if their layout allows it.
     pub cell: Option<CellSpec>,
+    /// Function values native code calls directly, if their layout allows it.
+    pub call: Option<CallSpec>,
+}
+
+/// Function values whose compiled callees native code calls directly ([`JitSpec::call`]): values
+/// with tag `tag` whose handle points to an object with a `Closure<L>` at `closure()` bytes
+/// past the handle's pointer, if the byte at `kind.0()` past it equals `kind.1` (every value of
+/// the tag without `kind`). `Lang::callee` returns that closure for exactly those values.
+#[derive(Clone, Copy, Debug)]
+pub struct CallSpec {
+    pub tag: u8,
+    pub kind: Option<(fn() -> i32, u8)>,
+    pub closure: fn() -> i32,
 }
 
 /// Cells (`Lang::new_cell`) whose value native code reads in place ([`JitSpec::cell`]):
@@ -191,6 +213,65 @@ pub struct Tail {
 /// The frame native code runs against.
 pub type Frame<L> = JitFrame<<L as Lang>::Value, Ctx<L>, Proto<L>, Tail>;
 
+fn blank_frame<L: Lang>() -> Frame<L> {
+    JitFrame {
+        exception: Default::default(),
+        budget: SAFEPOINT_BUDGET,
+        slots: std::ptr::null_mut(),
+        exit_depth: 0,
+        consts: std::ptr::null(),
+        exit_hset: 0,
+        stack: std::ptr::null_mut(),
+        canon: 0,
+        interp: std::ptr::null_mut(),
+        resume: 0,
+        chunk: std::ptr::null(),
+        pad2: 0,
+        tail: Tail {
+            scratch: [0.0; 2],
+            upvals: std::ptr::null(),
+            raised: 1,
+        },
+    }
+}
+
+/// A thread's frames for native code called directly from native code: `top` is the next free
+/// one (a direct call takes it and gives it back when the callee returns), `end` the end of
+/// the buffer; both are null until a native run allocates it. A free frame's `exception` is
+/// the empty value.
+pub(super) struct Slab<L: Lang> {
+    pub(super) top: *mut Frame<L>,
+    pub(super) end: *mut Frame<L>,
+    buf: Vec<Frame<L>>,
+}
+
+impl<L: Lang> Default for Slab<L> {
+    fn default() -> Self {
+        Slab {
+            top: std::ptr::null_mut(),
+            end: std::ptr::null_mut(),
+            buf: Vec::new(),
+        }
+    }
+}
+
+impl<L: Lang> Slab<L> {
+    #[inline(always)]
+    fn ensure(&mut self) {
+        if self.top.is_null() {
+            self.alloc();
+        }
+    }
+
+    #[cold]
+    fn alloc(&mut self) {
+        self.buf = (0..SLAB_FRAMES).map(|_| blank_frame::<L>()).collect();
+        self.top = self.buf.as_mut_ptr();
+        // SAFETY: one past the end of the buffer.
+        self.end = unsafe { self.top.add(self.buf.len()) };
+    }
+}
+
 /// Header offsets: equal for every language (the value is 16 bytes with 8-byte alignment).
 mod off {
     use super::Tail;
@@ -208,6 +289,7 @@ mod off {
     const TAIL: usize = offset_of!(F, tail);
     pub(super) const SCRATCH: i32 = (TAIL + offset_of!(Tail, scratch)) as i32;
     pub(super) const UPVALS: i32 = (TAIL + offset_of!(Tail, upvals)) as i32;
+    pub(super) const RAISED: i32 = (TAIL + offset_of!(Tail, raised)) as i32;
     const _: () = assert!(EXCEPTION == 0);
 }
 
@@ -254,6 +336,13 @@ pub struct ProtoJit {
     widen_regs: Cell<[u64; 4]>,
     starved: Cell<Starvation>,
     pending: RefCell<Option<Pending>>,
+    /// The entry native code calls directly (0: none; vararg prototypes are never called
+    /// directly) and the constants it runs against.
+    pub(super) dentry: Cell<usize>,
+    pub(super) dconsts: Cell<usize>,
+    /// Code replaced or retired. Native activations do not hold a reference to code they called
+    /// directly, so it is kept until the prototype dies (at most `MAX_COMPILES` per prototype).
+    old: RefCell<Vec<Rc<Native>>>,
 }
 
 impl ProtoJit {
@@ -333,11 +422,16 @@ pub(super) fn on_backedge<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L
 
 /// How a run of native code ended.
 pub(super) enum Outcome<V> {
-    /// Continue interpreting at the frame's pc.
+    /// Continue interpreting the innermost frame at its pc (a callee native code called
+    /// directly may be innermost now).
     Resume,
     /// Return `n` values from slot `src` out of the frame.
     Return(usize, usize),
-    /// Throw at instruction `pc`; `raised` unless it came out of a bytecode callee.
+    /// The frame returned in native code: its frame is popped and its caller's `count` values are
+    /// at slot `func`.
+    Returned(usize, usize),
+    /// Throw at instruction `pc` of the innermost frame; `raised` unless it came out of a
+    /// bytecode callee.
     Throw(V, usize, bool),
 }
 
@@ -347,37 +441,28 @@ pub(super) enum Outcome<V> {
 pub(super) fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32) -> Outcome<L::Value> {
     // SAFETY: called with a frame on the stack.
     let f = unsafe { *th.frames.last().unwrap_unchecked() };
+    let depth = th.frames.len();
     let p: &Proto<L> = f.proto();
     let Some(native) = p.jit.native.borrow().clone() else {
         return Outcome::Resume;
     };
+    th.jit.ensure();
     let base = f.base as usize;
     let mut ctx = Ctx {
         lang: lang as *mut L,
         th: th as *mut Thread<L>,
     };
-    // SAFETY: the closure lives while its frame does.
-    let upvals = unsafe { (*f.closure).upvals.as_ptr() } as *const u8;
-    let mut jf: Frame<L> = JitFrame {
-        exception: Default::default(),
-        budget: SAFEPOINT_BUDGET,
-        // SAFETY: `enter` sized the stack to the frame's extent.
-        slots: unsafe { (*ctx.th).stack.as_mut_ptr().add(base) },
-        exit_depth: 0,
-        consts: p.consts.as_ptr(),
-        exit_hset: 0,
-        stack: std::ptr::null_mut(),
-        canon: 0,
-        interp: &mut ctx,
-        resume: entry as u64,
-        chunk: p,
-        pad2: 0,
-        tail: Tail {
-            scratch: [0.0; 2],
-            upvals,
-            raised: 1,
-        },
-    };
+    let mut jf: Frame<L> = blank_frame::<L>();
+    // SAFETY: the closure lives while its frame does; `enter` sized the stack to the frame's
+    // extent.
+    unsafe {
+        jf.tail.upvals = (*f.closure).upvals.as_ptr() as *const u8;
+        jf.slots = (*ctx.th).stack.as_mut_ptr().add(base);
+    }
+    jf.consts = p.consts.as_ptr();
+    jf.interp = &mut ctx;
+    jf.resume = entry as u64;
+    jf.chunk = p;
     // SAFETY: the code was generated for this signature and `native` keeps it alive; helpers
     // reach the language and thread only through `ctx` while it runs.
     let word = unsafe {
@@ -385,21 +470,35 @@ pub(super) fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32) -> Outc
         code(&mut jf)
     };
     let pc = exit_pc(word);
-    match exit_kind(word) {
+    let kind = exit_kind(word);
+    if kind == EXIT_DONE {
+        return Outcome::Returned(f.func as usize, f.want as usize);
+    }
+    // A callee called directly from native code that did not return is innermost now: it
+    // exited and the interpreter continues it (its callers continue after it returns).
+    // SAFETY: native code returns with at least its own frame on the stack.
+    let inner = unsafe { *th.frames.last().unwrap_unchecked() };
+    let ip: &Proto<L> = inner.proto();
+    let code = if th.frames.len() == depth {
+        Some(native.clone())
+    } else {
+        ip.jit.native.borrow().clone()
+    };
+    match kind {
         EXIT_RESUME => {
-            // SAFETY: native code returns with its frame innermost.
+            // SAFETY: as above.
             unsafe { th.frames.last_mut().unwrap_unchecked().pc = pc as u32 };
-            if native.guarded.binary_search(&(pc as u32)).is_ok()
-                && note_deopt(&mut p.jit.deopts.borrow_mut(), pc)
+            if code.is_some_and(|n| n.guarded.binary_search(&(pc as u32)).is_ok())
+                && note_deopt(&mut ip.jit.deopts.borrow_mut(), pc)
             {
-                p.jit.widen_pcs.borrow_mut().push(pc as u32);
-                retire(p, "deopts");
+                ip.jit.widen_pcs.borrow_mut().push(pc as u32);
+                retire(ip, "deopts");
             }
             Outcome::Resume
         }
         EXIT_RETURN => {
-            let w = p.code[pc];
-            let src = base + a_of(w);
+            let w = ip.code[pc];
+            let src = inner.base as usize + a_of(w);
             let b = b_of(w);
             let n = if b != 0 { b - 1 } else { th.top.saturating_sub(src) };
             Outcome::Return(src, n)
@@ -411,8 +510,11 @@ pub(super) fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32) -> Outc
             Outcome::Throw(e, pc, jf.tail.raised != 0)
         }
         _ => {
-            debug_assert_eq!(exit_kind(word), EXIT_ENTRY_FAIL);
-            entry_failed::<L>(th, p, &native, entry as usize, base);
+            debug_assert_eq!(kind, EXIT_ENTRY_FAIL);
+            if let Some(n) = code {
+                let e = if th.frames.len() == depth { entry as usize } else { 0 };
+                entry_failed::<L>(th, ip, &n, e, inner.base as usize);
+            }
             Outcome::Resume
         }
     }
@@ -449,7 +551,10 @@ fn retire<L: Lang>(p: &Proto<L>, why: &str) {
     if log_enabled() {
         eprintln!("[vm-jit] retire {} ({why})", p.name);
     }
-    p.jit.native.replace(None);
+    p.jit.dentry.set(0);
+    if let Some(old) = p.jit.native.replace(None) {
+        p.jit.old.borrow_mut().push(old);
+    }
     p.jit.entry_fails.set(0);
     p.jit.deopts.borrow_mut().clear();
     p.tier.has_code.set(false);
@@ -518,7 +623,7 @@ fn compile<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, header: Opti
 
 /// The pure half of a compile.
 fn generate(mut func: lumen_codegen::Function, cfg: &native::Config) -> Result<native::Payload, String> {
-    lumen_codegen::verify::verify(&func).map_err(|e| format!("verify: {e}"))?;
+    lumen_codegen::verify::verify(&func).map_err(|e| format!("verify: {e}\n{func}"))?;
     lumen_codegen::opt::optimize(&mut func);
     if std::env::var_os("LUMEN_VM_JIT_DUMP").is_some() {
         eprintln!("{func}");
@@ -567,13 +672,20 @@ fn install<L: Lang>(
             let mut s = p.jit.starved.get();
             s.clear();
             p.jit.starved.set(s);
-            p.jit.native.replace(Some(Rc::new(Native {
+            let old = p.jit.native.replace(Some(Rc::new(Native {
                 _keep: l.keep,
                 entry: l.entry,
                 osr: rest.osr,
                 guarded: rest.guarded,
                 entries: rest.entries,
             })));
+            if let Some(old) = old {
+                p.jit.old.borrow_mut().push(old);
+            }
+            if !p.vararg {
+                p.jit.dconsts.set(p.consts.as_ptr() as usize);
+                p.jit.dentry.set(l.entry);
+            }
             p.jit.entry_fails.set(0);
             p.tier.fstate.set(FS_CODE);
             p.tier.has_code.set(true);

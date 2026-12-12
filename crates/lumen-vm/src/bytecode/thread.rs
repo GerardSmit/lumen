@@ -5,9 +5,8 @@
 use super::jit::{self, Outcome};
 use super::run::{dispatch, enter, finish_native, native, other, pop_return, ret_move, Exit};
 use super::{Closure, Lang, NativeCall, NativeRet, CallOther, Callee, Proto, VmError};
-use crate::exec::{
-    depth_ceiling, Body, Coroutine, Delivery, FramePool, HandlerStack, Resume, Suspend,
-};
+use super::stack::Stack;
+use crate::exec::{depth_ceiling, Body, Coroutine, Delivery, FramePool, Handler, Resume, Suspend};
 
 /// Frame depth limit of a new thread.
 pub const DEFAULT_MAX_DEPTH: u32 = 200_000;
@@ -76,14 +75,14 @@ pub struct Rets {
 /// See the module docs. Every slot below `stack.len()` holds a valid value; dead slots hold
 /// `Default` (cleared when a frame returns or unwinds, so refcounted objects die on time).
 pub struct Thread<L: Lang> {
-    pub(super) stack: Vec<L::Value>,
+    pub(super) stack: Stack<L::Value>,
     /// End of the values of a multi-result op (`B == 0` / `C == 0`), and the push point of a
     /// native's results. Always `<= stack.len()`.
     pub(super) top: usize,
     /// Natives and slow hooks may not lower `top` or write below this.
     pub(super) floor: usize,
-    pub(super) frames: Vec<Frame<L>>,
-    pub(super) handlers: HandlerStack,
+    pub(super) frames: Stack<Frame<L>>,
+    pub(super) handlers: Stack<Handler>,
     /// The yielded / returned values after the first, of the last suspension or completion.
     pub(super) out: Vec<L::Value>,
     /// Extra resume values after the one in `Resume::Next`.
@@ -95,6 +94,8 @@ pub struct Thread<L: Lang> {
     pub(super) limit: u32,
     pub(super) max_depth: u32,
     pub(super) yieldable: bool,
+    /// Frames of native code called directly from native code.
+    pub(super) jit: jit::Slab<L>,
 }
 
 impl<L: Lang> Default for Thread<L> {
@@ -116,11 +117,11 @@ impl<L: Lang> Thread<L> {
 
     fn from_buffers(stack: Vec<L::Value>, out: Vec<L::Value>) -> Self {
         Thread {
-            stack,
+            stack: Stack::from_vec(stack),
             top: 0,
             floor: 0,
-            frames: Vec::new(),
-            handlers: HandlerStack::new(),
+            frames: Stack::new(),
+            handlers: Stack::new(),
             out,
             extra: Vec::new(),
             resume: None,
@@ -128,13 +129,14 @@ impl<L: Lang> Thread<L> {
             limit: 0,
             max_depth: DEFAULT_MAX_DEPTH,
             yieldable: false,
+            jit: jit::Slab::default(),
         }
     }
 
     /// Give the buffers back to `pool`.
     pub fn release(self, pool: &mut FramePool<L::Value>) {
         let Thread { stack, out, .. } = self;
-        pool.give(stack, out);
+        pool.give(stack.into_vec(), out);
     }
 
     pub fn set_max_depth(&mut self, max: u32) {
@@ -327,7 +329,7 @@ impl<L: Lang> Thread<L> {
     pub fn reset(&mut self) {
         self.frames.clear();
         self.handlers.clear();
-        for s in &mut self.stack {
+        for s in self.stack.iter_mut() {
             *s = Default::default();
         }
         self.top = 0;
@@ -500,6 +502,10 @@ pub(super) fn call_at<L: Lang>(
                             // SAFETY: the callee frame is innermost; its results are in the stack.
                             let (f, count) = unsafe { pop_return(th, src, n) };
                             th.top = f.func as usize + count;
+                            return Ok(());
+                        }
+                        Outcome::Returned(func, count) => {
+                            th.top = func + count;
                             return Ok(());
                         }
                         Outcome::Resume => {}

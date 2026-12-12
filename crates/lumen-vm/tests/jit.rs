@@ -343,3 +343,280 @@ fn extension_ops_exit_to_the_interpreter() {
     assert_eq!(run_fn(&mut t, f.clone(), &[num(5000.0)]), Ok(vec![num(10_000.0)]));
     assert!(proto_of(&f).jit.has_code(), "structural exits do not retire code");
 }
+
+// ---- direct calls between compiled functions ------------------------------------------------
+
+/// A closure over `p` whose upvalue cell 0 holds the closure itself.
+fn self_closure(toy: &mut Toy, p: Rc<Proto<Toy>>) -> Value {
+    let cell = toy.new_cell(Value::Nil);
+    let f = Value::Func(Rc::new(Closure {
+        proto: p,
+        upvals: Box::new([cell.clone()]),
+    }));
+    Toy::cell_set(&cell, f.clone());
+    f
+}
+
+/// `depth(n): if n < 1 then return 0 end return 1 + depth(n - 1)` (itself in upvalue cell 0).
+fn depth_proto() -> Rc<Proto<Toy>> {
+    let mut b = Builder::<Toy>::new("depth", 1, false);
+    b.upvals(1);
+    let one = b.konst(num(1.0));
+    b.load_int(1, 1).unwrap();
+    let small = b.cmp_jump(Op::JumpIfLt, 0, 1, false);
+    b.abc(Op::GetUpvalCell, 1, 0, 0);
+    b.abc(Op::SubK, 2, 0, one as u8);
+    b.abc(Op::Call, 1, 2, 2);
+    b.abc(Op::AddK, 1, 1, one as u8);
+    b.abc(Op::Return, 1, 2, 0);
+    b.here(small).unwrap();
+    b.load_int(1, 0).unwrap();
+    b.abc(Op::Return, 1, 2, 0);
+    build(b)
+}
+
+fn run_depth(toy: &mut Toy, f: Value, args: &[Value], max: u32) -> Result<Vec<Value>, Value> {
+    let mut th = Thread::new();
+    th.set_max_depth(max);
+    let r = call(toy, &mut th, f, args)?;
+    let v = th.rets(r).to_vec();
+    th.pop_rets(r);
+    Ok(v)
+}
+
+#[test]
+fn direct_calls_recurse_like_the_interpreter() {
+    let (mut on, mut off) = (toy(JitMode::Eager), toy(JitMode::Off));
+    let (f_on, f_off) = (fib_closure(&mut on), fib_closure(&mut off));
+    for n in [0.0, 1.0, 2.0, 7.0, 15.0, 22.0] {
+        assert_eq!(run_fn(&mut on, f_on.clone(), &[num(n)]), run_fn(&mut off, f_off.clone(), &[num(n)]));
+    }
+    assert!(proto_of(&f_on).jit.has_code());
+    // Deeper than the slab of direct-call frames: the rest goes through the interpreter's call.
+    for mode in [JitMode::Eager, JitMode::On] {
+        let mut t = toy(mode);
+        let d = self_closure(&mut t, depth_proto());
+        for n in [10.0, 127.0, 128.0, 129.0, 1000.0, 5000.0] {
+            assert_eq!(run_fn(&mut t, d.clone(), &[num(n)]), Ok(vec![num(n)]), "{mode:?} {n}");
+        }
+    }
+}
+
+#[test]
+fn direct_calls_hit_the_depth_limit() {
+    for mode in [JitMode::Eager, JitMode::On, JitMode::Off] {
+        let mut t = toy(mode);
+        let d = self_closure(&mut t, depth_proto());
+        // Frames: the call itself plus one per level.
+        assert_eq!(run_depth(&mut t, d.clone(), &[num(398.0)], 400), Ok(vec![num(398.0)]), "{mode:?}");
+        let e = run_depth(&mut t, d.clone(), &[num(400.0)], 400).unwrap_err();
+        assert!(matches!(&e, Value::Str(m) if m.contains("stack overflow")), "{mode:?}: {e:?}");
+        // The thread is usable after the overflow unwound every frame.
+        assert_eq!(run_depth(&mut t, d, &[num(50.0)], 400), Ok(vec![num(50.0)]), "{mode:?}");
+    }
+}
+
+/// `lvl3(x)` raises at line 30 (arithmetic on a string, or `error(x)` when `via_native`),
+/// `lvl2(x)` calls it at line 20, `top(x)` calls `lvl2` at line 10 inside a handler.
+fn three_levels(via_native: bool) -> Value {
+    let mut c = Builder::<Toy>::new("lvl3", 1, false);
+    let one = c.konst(num(1.0));
+    let err = c.konst(native(n_error));
+    c.line(30);
+    if via_native {
+        c.load_k(1, err);
+        c.abc(Op::Move, 2, 0, 0);
+        c.abc(Op::Call, 1, 2, 2);
+        c.abc(Op::AddK, 1, 0, one as u8);
+    } else {
+        c.abc(Op::SubK, 1, 0, one as u8);
+    }
+    c.abc(Op::Return, 1, 2, 0);
+    let lvl3 = func(build(c));
+    let mut b = Builder::<Toy>::new("lvl2", 1, false);
+    let k3 = b.konst(lvl3);
+    b.line(20);
+    b.load_k(1, k3);
+    b.abc(Op::Move, 2, 0, 0);
+    b.abc(Op::Call, 1, 2, 2);
+    b.abc(Op::Return, 1, 2, 0);
+    let lvl2 = func(build(b));
+    let mut a = Builder::<Toy>::new("top", 1, false);
+    let k2 = a.konst(lvl2);
+    let caught = a.konst(s("caught"));
+    a.line(10);
+    let catch = a.jump(Op::PushHandler, 1);
+    a.load_k(2, k2);
+    a.abc(Op::Move, 3, 0, 0);
+    a.abc(Op::Call, 2, 2, 2);
+    a.abc(Op::PopHandler, 0, 0, 0);
+    a.abc(Op::Return, 2, 2, 0);
+    a.here(catch).unwrap();
+    a.load_k(2, caught);
+    a.abc(Op::Return, 1, 3, 0);
+    func(build(a))
+}
+
+#[test]
+fn throws_unwind_through_direct_call_frames() {
+    for via_native in [false, true] {
+        let f = three_levels(via_native);
+        let (mut on, mut off) = (toy(JitMode::Eager), toy(JitMode::Off));
+        let args = if via_native {
+            [num(4.0), num(5.0), s("boom"), num(6.0), s("again")]
+        } else {
+            [num(4.0), num(5.0), s("x"), num(6.0), s("y")]
+        };
+        for arg in args {
+            let want = run_fn(&mut off, f.clone(), std::slice::from_ref(&arg));
+            assert_eq!(run_fn(&mut on, f.clone(), std::slice::from_ref(&arg)), want, "{via_native} {arg:?}");
+        }
+        assert_eq!(on.trace, off.trace, "{via_native}: throw sites");
+        assert!(!on.trace.is_empty());
+        if !via_native {
+            assert_eq!(on.trace[0], ("lvl3".into(), 30, true));
+            assert_eq!(on.trace[1], ("lvl2".into(), 20, false));
+            assert_eq!(on.trace[2], ("top".into(), 10, false));
+        }
+        assert!(proto_of(&f).jit.has_code());
+    }
+}
+
+/// `body(n): s = 0; for i = 1, n do s = s + step(i) end; return s` where `step(i)` yields
+/// `i * 2` (a `Yield` op, or the yielding native) and returns what the resume passes plus one.
+fn yielding_callee(via_native: bool) -> Value {
+    let mut st = Builder::<Toy>::new("step", 1, false);
+    let (two, one, y) = (st.konst(num(2.0)), st.konst(num(1.0)), st.konst(native(n_yield)));
+    if via_native {
+        st.load_k(1, y);
+        st.abc(Op::MulK, 2, 0, two as u8);
+        st.abc(Op::Call, 1, 2, 2);
+    } else {
+        st.abc(Op::MulK, 1, 0, two as u8);
+        st.abc(Op::Yield, 1, 2, 2);
+    }
+    st.abc(Op::AddK, 1, 1, one as u8);
+    st.abc(Op::Return, 1, 2, 0);
+    let step = func(build(st));
+    let mut b = Builder::<Toy>::new("body", 1, false);
+    let k = b.konst(step);
+    b.load_int(1, 0).unwrap();
+    b.abc(Op::Move, 2, 0, 0);
+    b.load_int(3, 1).unwrap();
+    b.load_int(4, 1).unwrap();
+    let done = b.jump(Op::ForNPrep, 2);
+    let body = b.pc();
+    b.load_k(5, k);
+    b.abc(Op::Move, 6, 4, 0);
+    b.abc(Op::Call, 5, 2, 2);
+    b.abc(Op::Add, 1, 1, 5);
+    b.jump_to(Op::ForNLoop, 2, None, body).unwrap();
+    b.here(done).unwrap();
+    b.abc(Op::Return, 1, 2, 0);
+    func(build(b))
+}
+
+#[test]
+fn coroutines_yield_from_directly_called_callees() {
+    for via_native in [false, true] {
+        for mode in [JitMode::Eager, JitMode::On] {
+            let mut t = toy(mode);
+            let g = yielding_callee(via_native);
+            let n = 2000;
+            let mut co = coroutine(&mut t, g.clone(), &[num(n as f64)]).unwrap();
+            let mut sum = 0.0;
+            let mut next = Value::Nil;
+            for i in 1..=n {
+                match co.resume(&mut t, Resume::Next(next)) {
+                    Suspend::Yield(v) => assert_eq!(v, num(2.0 * i as f64), "{via_native} {mode:?} {i}"),
+                    other => panic!("{via_native} {mode:?}: step {i}: {}", describe(other)),
+                }
+                next = num(i as f64 * 10.0);
+                sum += i as f64 * 10.0 + 1.0;
+            }
+            match co.resume(&mut t, Resume::Next(next)) {
+                Suspend::Done(v) => assert_eq!(v, num(sum), "{via_native} {mode:?}"),
+                other => panic!("{}", describe(other)),
+            }
+            assert!(proto_of(&g).jit.has_code(), "{via_native} {mode:?}");
+        }
+    }
+}
+
+/// `twice(t)`: `return f(t), f(t)` with `f = guarded_add` (whose add guards its operands).
+fn caller_of(f: Value) -> Value {
+    let mut b = Builder::<Toy>::new("twice", 1, false);
+    let k = b.konst(f);
+    b.load_k(1, k);
+    b.abc(Op::Move, 2, 0, 0);
+    b.abc(Op::Call, 1, 2, 2);
+    b.load_k(2, k);
+    b.abc(Op::Move, 3, 0, 0);
+    b.abc(Op::Call, 2, 2, 2);
+    b.abc(Op::Return, 1, 3, 0);
+    func(build(b))
+}
+
+#[test]
+fn deopts_inside_a_direct_callee_resume_in_the_interpreter() {
+    let mut toy = toy(JitMode::Eager);
+    let f = guarded_add();
+    let twice = caller_of(f.clone());
+    let t = table(&[num(2.0), num(3.0)]);
+    t_set_n(&t, 0.0);
+    assert_eq!(run_fn(&mut toy, twice.clone(), std::slice::from_ref(&t)), Ok(vec![num(5.0), num(5.0)]));
+    assert_eq!(field(&t, "n"), num(2.0));
+    let (pf, pt) = (proto_of(&f), proto_of(&twice));
+    assert!(pf.jit.has_code() && pt.jit.has_code());
+    // The callee's guard fails inside the direct call: the interpreter finishes the callee
+    // (the ops before the guard ran once) and the caller.
+    let u = table(&[s("a"), s("b")]);
+    t_set_n(&u, 0.0);
+    assert_eq!(run_fn(&mut toy, twice.clone(), std::slice::from_ref(&u)), Ok(vec![s("ab"), s("ab")]));
+    assert_eq!(field(&u, "n"), num(2.0));
+    for i in 0..tier::DEOPT_LIMIT {
+        assert_eq!(run_fn(&mut toy, twice.clone(), std::slice::from_ref(&u)), Ok(vec![s("ab"), s("ab")]));
+        assert_eq!(field(&u, "n"), num(2.0 * i as f64 + 4.0));
+    }
+    // Only the callee was widened and recompiled.
+    assert_eq!(pf.jit.compiles(), 2);
+    assert_eq!(pt.jit.compiles(), 1);
+    assert_eq!(run_fn(&mut toy, twice.clone(), std::slice::from_ref(&u)), Ok(vec![s("ab"), s("ab")]));
+    assert_eq!(run_fn(&mut toy, twice, std::slice::from_ref(&t)), Ok(vec![num(5.0), num(5.0)]));
+}
+
+/// Result counts the callee does not finish itself (`h_finish`), missing and extra arguments.
+#[test]
+fn direct_calls_place_results_and_arguments_like_the_interpreter() {
+    // one(x, y): return x, y
+    let mut c = Builder::<Toy>::new("two", 2, false);
+    c.abc(Op::Return, 0, 3, 0);
+    let two = func(build(c));
+    // f(a, b): local p, q, r = two(a)          -- missing argument, three results wanted
+    //          local m = two(a, b, 9)           -- extra argument, one result
+    //          return p, q, r, m, two(b, a)     -- all results
+    let mut b = Builder::<Toy>::new("f", 2, false);
+    let k = b.konst(two);
+    b.load_k(2, k);
+    b.abc(Op::Move, 3, 0, 0);
+    b.abc(Op::Call, 2, 2, 4);
+    b.load_k(5, k);
+    b.abc(Op::Move, 6, 0, 0);
+    b.abc(Op::Move, 7, 1, 0);
+    b.load_int(8, 9).unwrap();
+    b.abc(Op::Call, 5, 4, 2);
+    b.load_k(6, k);
+    b.abc(Op::Move, 7, 1, 0);
+    b.abc(Op::Move, 8, 0, 0);
+    b.abc(Op::Call, 6, 3, 0);
+    b.abc(Op::Return, 2, 0, 0);
+    let f = func(build(b));
+    let (mut on, mut off) = (toy(JitMode::Eager), toy(JitMode::Off));
+    for args in [[num(1.0), num(2.0)], [s("x"), num(3.0)]] {
+        let want = run_fn(&mut off, f.clone(), &args);
+        assert_eq!(want.as_ref().map(|v| v.len()), Ok(6));
+        for _ in 0..3 {
+            assert_eq!(run_fn(&mut on, f.clone(), &args), want);
+        }
+    }
+}

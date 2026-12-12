@@ -444,6 +444,13 @@ pub(super) fn dispatch<L: Lang>(
                     match jit::run(lang, th, $k) {
                         Outcome::Resume => load!(),
                         Outcome::Return(src, n) => ret!(src, n),
+                        Outcome::Returned(func, count) => {
+                            if th.frames.len() == stop {
+                                th.top = func + count;
+                                return Ok(Exit::Return(count));
+                            }
+                            load!();
+                        }
                         Outcome::Throw(e, at, raised) => {
                             pending = Some((e, at, raised));
                             continue 'outer;
