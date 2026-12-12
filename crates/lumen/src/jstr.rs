@@ -13,6 +13,8 @@
 pub use lumen_common::smuggle::{
     paired_char, push_char_utf16, smuggle, smuggled, smuggled_high, smuggled_low, SMUGGLE_BASE,
 };
+/// String concatenation with the smuggle join fix-up (shared with every UTF-8 string layer).
+pub use lumen_vm::string::{concat, needs_join_fixup};
 
 /// The UTF-16 code units of `s` (smuggled scalars decode to their lone surrogates).
 pub fn units(s: &str) -> Vec<u16> {
@@ -155,42 +157,6 @@ pub fn well_formed(s: &str) -> std::borrow::Cow<'_, str> {
         }
     }
     std::borrow::Cow::Owned(out)
-}
-
-/// String concatenation with the canonical-form fix-up: a smuggled high surrogate at the end of
-/// `a` followed by a smuggled low surrogate at the start of `b` combines into the astral scalar,
-/// so `"\uD834" + "\uDF06"` equals the literal `"𝌆"`.
-pub fn concat(a: &str, b: &str) -> String {
-    if let (Some(last), Some(first)) = (a.chars().next_back(), b.chars().next()) {
-        if let (Some(hi), Some(lo)) = (smuggled_high(last), smuggled_low(first)) {
-            let cp = 0x10000 + ((hi as u32 - 0xD800) << 10) + (lo as u32 - 0xDC00);
-            // Adjacent smuggled high+low IS the canonical form for smuggle-range characters.
-            if cp < SMUGGLE_BASE {
-                let mut out = String::with_capacity(a.len() + b.len());
-                out.push_str(&a[..a.len() - last.len_utf8()]);
-                out.push(char::from_u32(cp).unwrap());
-                out.push_str(&b[first.len_utf8()..]);
-                return out;
-            }
-        }
-    }
-    let mut out = String::with_capacity(a.len() + b.len());
-    out.push_str(a);
-    out.push_str(b);
-    out
-}
-
-/// Whether joining `a + b` needs the smuggled-surrogate canonicalization fix-up (a smuggled
-/// high surrogate ending `a` meeting a smuggled low starting `b` — see [`concat`]). Callers
-/// building the result allocation directly must take the slow [`concat`] path when this holds.
-pub fn needs_join_fixup(a: &str, b: &str) -> bool {
-    if b.as_bytes().first() != Some(&0xF4) {
-        return false;
-    }
-    match (a.chars().next_back(), b.chars().next()) {
-        (Some(last), Some(first)) => smuggled_high(last).is_some() && smuggled_low(first).is_some(),
-        _ => false,
-    }
 }
 
 /// Canonicalize any adjacent smuggled high+low surrogate pairs inside `s` (needed after building
