@@ -622,7 +622,7 @@ pub mod _functools {
                 let value = match entry {
                     Some(e) => {
                         let v = e.val.clone();
-                        store.borrow_mut().insert_new(e.hash, e.key, e.val);
+                        store.borrow_mut().insert_new(e.hash as i64, e.key, e.val);
                         Some(v)
                     }
                     None => store.borrow().get(idx).map(|e| e.val.clone()),

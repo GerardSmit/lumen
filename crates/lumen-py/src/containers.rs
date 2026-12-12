@@ -108,7 +108,7 @@ impl Interp {
                 }
                 Kind::Bytes(b) => hash_bytes(b),
                 Kind::FrozenSet(d) => {
-                    let hashes: Vec<i64> = d.borrow().iter().map(|e| e.hash).collect();
+                    let hashes: Vec<i64> = d.borrow().iter().map(|e| e.hash as i64).collect();
                     let mut h: u64 = 0;
                     for x in hashes {
                         let x = x as u64;
@@ -173,7 +173,7 @@ impl Interp {
             Lookup::Slow(cands) => {
                 for (i, k) in cands {
                     if k.is(key) || self.values_eq(&k, key)? {
-                        let still = pd.borrow().get(i).map(|e| e.hash == hash).unwrap_or(false);
+                        let still = pd.borrow().get(i).map(|e| e.hash as i64 == hash).unwrap_or(false);
                         if still {
                             return Ok(Some(i));
                         }
