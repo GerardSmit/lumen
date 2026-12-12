@@ -578,7 +578,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let n = self.vars.len();
         let used = uses_of::<L>(self.p, insn, n);
         self.sync_set(&used);
-        let st = self.call_pc(helpers::h_op::<L> as helpers::H1<L> as usize, pc, None);
+        let st = self.call_pc(op_helper::<L>(op), pc, None);
         self.status(st, pc);
         Ok(())
     }
@@ -1299,6 +1299,20 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         Ok(())
     }
+}
+
+/// The helper running core op `op`: a small one of its own for the common table, global and
+/// length ops, else `h_op`.
+fn op_helper<L: Lang>(op: Op) -> usize {
+    macro_rules! one {
+        ($($o:ident),*) => {
+            match op {
+                $(Op::$o => helpers::h_one::<L, { Op::$o as u8 }> as helpers::H1<L> as usize,)*
+                _ => helpers::h_op::<L> as helpers::H1<L> as usize,
+            }
+        };
+    }
+    one!(GetIndex, SetIndex, GetField, SetField, Method, GetGlobal, SetGlobal, Len, Concat, GetUpvalCell, SetUpvalCell)
 }
 
 /// How [`Tr::move_boxed`] copies a value it does not handle inline.

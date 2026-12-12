@@ -4,10 +4,10 @@
 //! slots, refresh `frame.slots` (a hook may grow the stack) and return a status.
 
 use super::{Frame, STATUS_DEOPT};
-use crate::bytecode::insn::{a_of, b_of};
+use crate::bytecode::insn::{a_of, b_of, c_of, Insn};
 use crate::bytecode::step;
 use crate::bytecode::lang::{ExtCtx, ExtFlow, IterStep, VmError};
-use crate::bytecode::op::{ArithOp, CmpOp, Op};
+use crate::bytecode::op::{ArithOp, Aux, CmpOp, Op};
 use crate::bytecode::run::pop_return;
 use crate::bytecode::thread::{call_at, Thread};
 use crate::bytecode::{Closure, Lang, Proto};
@@ -122,10 +122,34 @@ pub(super) unsafe extern "C" fn h_move<L: Lang>(f: *mut Frame<L>, dst: u32, src:
 /// Run the op at `pc` with the interpreter's semantics (ops native code leaves to the language:
 /// tables, globals, cells, closures, generic arithmetic and comparisons, handlers, boxed moves).
 pub(super) unsafe extern "C" fn h_op<L: Lang>(f: *mut Frame<L>, pc: u32) -> u32 {
-    let (lang, th) = parts(f);
+    let i = super::insn_at(proto(f), pc as usize);
+    run_op(f, pc as usize, i.op().expect("core op"), i)
+}
+
+/// [`h_op`] for one op, `OP` (the hot ones get their own small helper).
+pub(super) unsafe extern "C" fn h_one<L: Lang, const OP: u8>(f: *mut Frame<L>, pc: u32) -> u32 {
+    let op = Op::from_u8(OP).expect("core op");
     let p = proto(f);
     let pc = pc as usize;
-    let i = super::insn_at(p, pc);
+    let len = match op.info().aux {
+        Aux::None => 1,
+        Aux::One => 2,
+        Aux::KeyIc => 2 + (c_of(p.code[pc]) != 0) as usize,
+    };
+    let code = p.code.as_ptr().add(pc);
+    let i = Insn {
+        word: *code,
+        aux: if len > 1 { *code.add(1) } else { 0 },
+        aux2: if len > 2 { *code.add(2) } else { 0 },
+        len: len as u8,
+    };
+    run_op(f, pc, op, i)
+}
+
+#[inline(always)]
+unsafe fn run_op<L: Lang>(f: *mut Frame<L>, pc: usize, op: Op, i: Insn) -> u32 {
+    let (lang, th) = parts(f);
+    let p = proto(f);
     let next = pc + i.len as usize;
     let at = || next;
     // SAFETY: helpers run with the native frame innermost; its closure lives while it does.
@@ -146,7 +170,6 @@ pub(super) unsafe extern "C" fn h_op<L: Lang>(f: *mut Frame<L>, pc: u32) -> u32 
             *regs.add($r) = v;
         }};
     }
-    let op = i.op().expect("core op");
     match op {
         Op::Move => set!(a, (*regs.add(b)).clone()),
         Op::LoadK => set!(a, p.consts[i.du()].clone()),
