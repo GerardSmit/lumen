@@ -81,11 +81,18 @@ pub enum ExprKind {
     Paren(Box<Expr>),
     /// `if c then a elseif c2 then b else d`; an arm may bind its condition (`if local x = c then x`).
     IfElse(Vec<(Option<LocalId>, Expr, Expr)>, Box<Expr>),
+    /// `e._name` in a class method body: a private member of an enclosing class.
+    Private(Box<Expr>, Rc<PrivateRef>),
+    /// `e:_name(args)` in a class method body.
+    PrivateMethod(Box<Expr>, Rc<PrivateRef>, Vec<Expr>),
 }
 
 impl Expr {
     pub fn is_multi(&self) -> bool {
-        matches!(self.kind, ExprKind::Call(..) | ExprKind::Method(..) | ExprKind::Vararg)
+        matches!(
+            self.kind,
+            ExprKind::Call(..) | ExprKind::Method(..) | ExprKind::PrivateMethod(..) | ExprKind::Vararg
+        )
     }
 }
 
@@ -190,6 +197,25 @@ pub struct ClassMethod {
     pub func: Rc<FuncBody>,
 }
 
+/// A private member access: the enclosing classes at the access (outermost first, each the
+/// hidden local holding the class object) and, once the class declaring `name` is parsed, which
+/// of them it is.
+#[derive(Debug)]
+pub struct PrivateRef {
+    pub name: Rc<str>,
+    pub classes: Vec<Expr>,
+    pub res: std::cell::Cell<Option<PrivateRes>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PrivateRes {
+    /// Index into [`PrivateRef::classes`].
+    pub level: u8,
+    /// Index among the declaring class's own private fields or private methods.
+    pub index: u8,
+    pub is_static: bool,
+}
+
 /// `[open] class Name [extends Base] ... end`
 #[derive(Debug)]
 pub struct ClassDecl {
@@ -199,5 +225,7 @@ pub struct ClassDecl {
     pub extends: Option<Expr>,
     pub fields: Vec<ClassField>,
     pub methods: Vec<ClassMethod>,
+    /// The hidden local holding the class object, for private member access from methods.
+    pub hidden: LocalId,
     pub line: Line,
 }

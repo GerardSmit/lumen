@@ -364,7 +364,14 @@ impl Lang for Stub {
                 }
                 th.set_slot(r(i.a()), t);
             }
-            extops::CLASS_FIELD | extops::SEAL_CLASS => {}
+            extops::GET_IMPORT => {
+                let k = i.aux as usize;
+                let mut v = self.globals.get(&cx.proto.consts[k + 1]);
+                for n in &cx.proto.consts[k + 2..=k + i.c()] {
+                    v = self.get_index_slow(th, v, n.clone())?;
+                }
+                th.set_slot(r(i.a()), v);
+            }
             extops::CLASS_METHOD => {
                 let V::Table(t) = th.slot(r(i.a())).clone() else {
                     unreachable!()
@@ -519,13 +526,16 @@ fn check_ext_regs(p: &Proto<Stub>, path: &str) {
         match op {
             extops::SET_LIST | extops::TO_STRING => regs.push(i.b()),
             extops::CLASS_METHOD => regs.push(i.c()),
+            extops::GET_PRIVATE | extops::SET_PRIVATE => regs.extend([i.b(), i.c()]),
             extops::NEW_CLASS if i.b() != extops::NO_SUPER as usize => regs.push(i.b()),
+            extops::GET_IMPORT => assert!(
+                i.aux as usize + i.c() < p.consts.len(),
+                "{path}: import constants out of range at {pc}"
+            ),
             _ => {}
         }
-        if matches!(
-            op,
-            extops::NEW_CLASS | extops::CLASS_FIELD | extops::CLASS_METHOD
-        ) {
+        let public_method = op == extops::CLASS_METHOD && i.b() == extops::VIS_PUBLIC as usize;
+        if op == extops::NEW_CLASS || public_method {
             assert!(
                 (i.aux as usize) < p.consts.len(),
                 "{path}: constant out of range at {pc}"

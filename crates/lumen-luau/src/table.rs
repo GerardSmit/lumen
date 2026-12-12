@@ -1,16 +1,14 @@
-//! Luau tables on the shared containers: the array part is a [`PackedVec`] of NaN-boxed slots
-//! (keys `1..=n`, `nil` is the hole), the hash part an [`OrderedMap`] keyed by raw equality.
-//!
-//! Invariant: the hash part never holds the integer key `n + 1` (an append migrates the keys
-//! that follow from the hash part), so the border search only looks at the array part, as
-//! Luau's `luaH_getn` does. Assigning `nil` to a hash key keeps the key resumable for `next`
-//! ([`OrderedMap::remove_keep_key`]); the array part never shrinks on `nil` stores.
+//! Luau tables, laid out as `ltable.cpp` lays them out: an array part (a [`PackedVec`] of
+//! NaN-boxed slots, `nil` is the hole) and a power-of-two node vector with Brent-style chained
+//! scatter, the same hash functions, `lastfree` allocation and `rehash` sizing. Scripts rely
+//! on the resulting `next` order (Luau keeps it stable across versions), so it is reproduced
+//! exactly.
 
 use crate::obj::Obj;
-use crate::value::{slot_obj, str_key_hash, Slot, Value};
+use crate::value::{slot_obj, Slot, Value};
 use lumen_vm::heap::{Gc, GcBox, Visitor};
-use lumen_vm::string::StrCore;
-use lumen_vm::table::{OrderedMap, PackedVec};
+use lumen_vm::string::ByteStr;
+use lumen_vm::table::PackedVec;
 use std::cell::Cell;
 
 /// `__mode` bits.
@@ -79,11 +77,6 @@ impl Tm {
     pub fn op_name(self) -> &'static str {
         &self.name()[2..]
     }
-    fn key_hash(self) -> u64 {
-        static HASHES: std::sync::OnceLock<[u64; 22]> = std::sync::OnceLock::new();
-        HASHES.get_or_init(|| TM_NAMES.map(|n| str_key_hash(StrCore::hash_of(n.as_bytes()))))
-            [self as usize]
-    }
 }
 
 /// Why a raw store failed.
@@ -92,6 +85,8 @@ pub enum KeyError {
     Nil,
     NaN,
     VectorNaN,
+    Overflow,
+    Memory,
 }
 
 impl KeyError {
@@ -100,21 +95,151 @@ impl KeyError {
             KeyError::Nil => "table index is nil",
             KeyError::NaN => "table index is NaN",
             KeyError::VectorNaN => "table index contains NaN",
+            KeyError::Overflow => "table overflow",
+            KeyError::Memory => "not enough memory",
+        }
+    }
+
+    /// The error a failed store raises (running out of memory has no position).
+    pub fn error(self) -> crate::LuauError {
+        match self {
+            KeyError::Memory => crate::LuauError::thrown(Value::str(self.message())),
+            e => crate::LuauError::rt(e.message()),
         }
     }
 }
 
+thread_local! {
+    static ALLOC_LIMIT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The largest table part allocation that succeeds (0: no limit), as the host's allocator
+/// limit (`Runtime::set_alloc_limit`).
+pub fn set_alloc_limit(bytes: usize) {
+    ALLOC_LIMIT.set(bytes);
+}
+
+/// The most slots either part may have (`MAXSIZE`).
+const MAX_BITS: u32 = 26;
+const MAX_SIZE: usize = 1 << MAX_BITS;
+
+/// A hash node (`LuaNode`): `next` is the offset of the next node of the chain (0: none).
+#[derive(Clone, Default)]
+struct Node {
+    key: Value,
+    val: Value,
+    next: i32,
+    /// `key_hash(key)`, kept so resizes and collisions do not hash again.
+    hash: u32,
+}
+
+/// The light-userdata tag of a dead key: a key whose object was collected while its value was
+/// `nil` (Luau's `LUA_TDEADKEY`). The pointer is the object's identity, so `next` can still
+/// continue from it.
+const DEAD_KEY: u8 = 255;
+
 #[derive(Default)]
 pub struct Table {
     arr: PackedVec<Slot>,
-    hash: OrderedMap<Value, Value>,
+    /// The hash part, `1 << lsizenode` nodes; empty for Luau's shared `dummynode`.
+    nodes: Vec<Node>,
+    lsizenode: u8,
+    /// Luau's `lastfree` / `aboundary` union: with a hash part, every free node is below
+    /// `lastfree`; without one, a negative value caches the array border.
+    lastfree: Cell<i32>,
     pub meta: Option<Gc<Obj>>,
     /// `table.freeze`.
     pub readonly: bool,
+    /// As a function environment, imports resolved at load stay valid (`safeenv`).
+    pub safeenv: bool,
     /// Bit per event up to [`Tm::Eq`]: known absent from this table (as a metatable).
     tm_absent: Cell<u8>,
     /// `__mode` of the metatable, refreshed before each collection.
     pub(crate) mode: u8,
+}
+
+/// `luaS_hash`: Luau's string hash (Lua 5.1's for strings under 32 bytes).
+pub fn luau_str_hash(s: &[u8]) -> u32 {
+    let (mut a, mut b) = (0u32, 0u32);
+    let mut h = s.len() as u32;
+    let mut s = s;
+    while s.len() >= 32 {
+        let w = |i: usize| u32::from_le_bytes([s[i], s[i + 1], s[i + 2], s[i + 3]]);
+        a = a.wrapping_add(w(0));
+        b = b.wrapping_add(w(4));
+        h = h.wrapping_add(w(8));
+        a ^= h;
+        a = a.wrapping_sub(h.rotate_right(14));
+        b ^= a;
+        b = b.wrapping_sub(a.rotate_right(11));
+        h ^= b;
+        h = h.wrapping_sub(b.rotate_right(25));
+        s = &s[12..];
+    }
+    for &c in s.iter().rev() {
+        h ^= (h << 5).wrapping_add(h >> 2).wrapping_add(c as u32);
+    }
+    h
+}
+
+/// `hashpointer`'s mix of an address.
+fn pointer_hash(p: usize) -> u32 {
+    let mut h = p as u32;
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xc2b2_ae35);
+    h ^= h >> 16;
+    h
+}
+
+/// `hashnum`.
+fn num_hash(n: f64) -> u32 {
+    let bits = n.to_bits();
+    let mut h1 = bits as u32;
+    let mut h2 = (bits >> 32) as u32 & 0x7fff_ffff;
+    const M: u32 = 0x5bd1_e995;
+    h1 ^= h2 >> 18;
+    h1 = h1.wrapping_mul(M);
+    h2 ^= h1 >> 22;
+    h2 = h2.wrapping_mul(M);
+    h1 ^= h2 >> 17;
+    h1 = h1.wrapping_mul(M);
+    h2 ^= h1 >> 19;
+    h2 = h2.wrapping_mul(M);
+    let _ = h1;
+    h2
+}
+
+/// `hashvec` (3 `f32` components).
+fn vec_hash(v: &crate::value::Vec3) -> u32 {
+    let c = |f: f32| {
+        let mut i = f.to_bits();
+        if i == 0x8000_0000 {
+            i = 0;
+        }
+        i ^ (i >> 17)
+    };
+    c(v.x).wrapping_mul(73_856_093) ^ c(v.y).wrapping_mul(19_349_663) ^ c(v.z).wrapping_mul(83_492_791)
+}
+
+/// The hash `mainposition` reduces to a node index.
+fn key_hash(k: &Value) -> u32 {
+    match k {
+        Value::Num(n) => num_hash(*n),
+        Value::Vector(v) => vec_hash(v),
+        Value::Str(s) => luau_str_hash(s.as_bytes()),
+        Value::Bool(b) => *b as u32,
+        Value::LightUserdata(_, p) => pointer_hash(*p),
+        v => pointer_hash(v.identity()),
+    }
+}
+
+/// `luai_num2int` then the exactness check: the integer `n` is, if any.
+#[inline]
+fn int_key(n: f64) -> Option<i32> {
+    let i = n as i32;
+    (i as f64 == n).then_some(i)
 }
 
 /// The 0-based array index of an integer key `1..`.
@@ -126,11 +251,19 @@ fn array_index(k: &Value) -> Option<usize> {
     }
 }
 
-fn norm_key(k: Value) -> Value {
-    match k {
-        // `-0 + 0` is `+0`: both zeros are one key.
-        Value::Num(n) => Value::Num(n + 0.0),
-        k => k,
+fn ceil_log2(x: usize) -> u32 {
+    if x <= 1 {
+        0
+    } else {
+        usize::BITS - (x - 1).leading_zeros()
+    }
+}
+
+/// Whether node key `nk` is `k` for `next` (a dead key matches its object's identity).
+fn next_key_eq(nk: &Value, k: &Value) -> bool {
+    match nk {
+        Value::LightUserdata(DEAD_KEY, p) => k.as_obj().is_some() && k.identity() == *p,
+        nk => nk.raw_eq(k),
     }
 }
 
@@ -139,12 +272,16 @@ impl Table {
         Table::default()
     }
 
+    /// `luaH_new(narray, nhash)`: an array part of `narray` nils and room for `nhash` keys.
     pub fn with_capacity(narr: usize, nhash: usize) -> Table {
-        Table {
-            arr: PackedVec::with_capacity(narr),
-            hash: OrderedMap::with_capacity(nhash),
-            ..Table::default()
+        let mut t = Table::default();
+        if narr > 0 {
+            t.arr.resize_with(narr.min(MAX_SIZE), || Slot::pack(Value::Nil));
         }
+        if nhash > 0 {
+            t.set_node_vector(nhash);
+        }
+        t
     }
 
     /// A table whose array part is `items` (nils included, like a constructor's list).
@@ -164,18 +301,68 @@ impl Table {
         self.arr.len()
     }
 
-    /// Live entries of the hash part.
+    /// Size of the hash part (nodes, used or not).
     pub fn hash_len(&self) -> usize {
-        self.hash.len()
+        self.nodes.len()
+    }
+
+    fn set_node_vector(&mut self, size: usize) {
+        if size == 0 {
+            self.nodes = Vec::new();
+            self.lsizenode = 0;
+            self.lastfree.set(0);
+            return;
+        }
+        let lsize = ceil_log2(size);
+        let n = 1usize << lsize;
+        self.nodes = vec![Node::default(); n];
+        self.lsizenode = lsize as u8;
+        self.lastfree.set(n as i32);
+    }
+
+    #[inline]
+    fn main_position(&self, k: &Value) -> usize {
+        key_hash(k) as usize & (self.nodes.len() - 1)
     }
 
     // ---- raw reads ----------------------------------------------------------------------------
 
+    /// The node holding key `k` (`chainsearch`).
     fn find(&self, k: &Value) -> Option<usize> {
-        if self.hash.is_empty() {
+        if self.nodes.is_empty() {
             return None;
         }
-        self.hash.find(k.key_hash(), |e| e.raw_eq(k))
+        let h = key_hash(k);
+        let mut n = h as usize & (self.nodes.len() - 1);
+        loop {
+            let node = &self.nodes[n];
+            if node.hash == h && node.key.raw_eq(k) {
+                return Some(n);
+            }
+            if node.next == 0 {
+                return None;
+            }
+            n = (n as i64 + node.next as i64) as usize;
+        }
+    }
+
+    /// The node of string key `s`.
+    fn find_str(&self, s: &[u8]) -> Option<usize> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let h = luau_str_hash(s);
+        let mut n = h as usize & (self.nodes.len() - 1);
+        loop {
+            let node = &self.nodes[n];
+            if node.hash == h && matches!(&node.key, Value::Str(ks) if ks.as_bytes() == s) {
+                return Some(n);
+            }
+            if node.next == 0 {
+                return None;
+            }
+            n = (n as i64 + node.next as i64) as usize;
+        }
     }
 
     /// `rawget(t, k)`.
@@ -186,7 +373,7 @@ impl Table {
             }
         }
         match self.find(k) {
-            Some(p) => self.hash.get(p).map_or(Value::Nil, |e| e.val.clone()),
+            Some(p) => self.nodes[p].val.clone(),
             None => Value::Nil,
         }
     }
@@ -203,17 +390,44 @@ impl Table {
 
     /// `t[s]` for a string key given as bytes.
     pub fn get_str(&self, s: &[u8]) -> Value {
-        self.get_str_hashed(s, str_key_hash(StrCore::hash_of(s)))
+        self.find_str(s).map_or(Value::Nil, |p| self.nodes[p].val.clone())
     }
 
-    fn get_str_hashed(&self, s: &[u8], hash: u64) -> Value {
-        if self.hash.is_empty() {
-            return Value::Nil;
+    /// The node of the string key `name`, trying `hint` (a node it was found at before, plus
+    /// one; updated) first: the dispatch loop's field and global inline caches.
+    #[inline]
+    fn str_pos(&self, name: &ByteStr, hint: &Cell<u32>) -> Option<usize> {
+        let h = hint.get() as usize;
+        if h != 0 {
+            if let Some(n) = self.nodes.get(h - 1) {
+                if matches!(&n.key, Value::Str(ks) if ByteStr::ptr_eq(ks, name)) {
+                    return Some(h - 1);
+                }
+            }
         }
-        let pos = self
-            .hash
-            .find(hash, |k| matches!(k, Value::Str(ks) if ks.as_bytes() == s));
-        pos.and_then(|p| self.hash.get(p)).map_or(Value::Nil, |e| e.val.clone())
+        let p = self.find_str(name.as_bytes())?;
+        hint.set(p as u32 + 1);
+        Some(p)
+    }
+
+    /// `t[name]` for a string key, through the inline cache `hint` (see `str_pos`).
+    #[inline]
+    pub fn get_str_hint(&self, name: &ByteStr, hint: &Cell<u32>) -> Value {
+        match self.str_pos(name, hint) {
+            Some(p) => self.nodes[p].val.clone(),
+            None => Value::Nil,
+        }
+    }
+
+    /// `rawset(t, name, v)` for a string key, through the inline cache `hint`.
+    #[inline]
+    pub fn set_str_hint(&mut self, name: &ByteStr, v: Value, hint: &Cell<u32>) -> Result<(), KeyError> {
+        if let Some(p) = self.str_pos(name, hint) {
+            self.tm_absent.set(0);
+            self.nodes[p].val = v;
+            return Ok(());
+        }
+        self.set(Value::Str(name.clone()), v)
     }
 
     /// The metamethod `tm` of this table used as a metatable (`nil` when absent), with the
@@ -225,7 +439,7 @@ impl Table {
                 return Value::Nil;
             }
         }
-        let v = self.get_str_hashed(tm.name().as_bytes(), tm.key_hash());
+        let v = self.get_str(tm.name().as_bytes());
         if let (Some(b), Value::Nil) = (bit, &v) {
             self.tm_absent.set(self.tm_absent.get() | b);
         }
@@ -239,47 +453,40 @@ impl Table {
 
     // ---- raw writes ---------------------------------------------------------------------------
 
-    /// `rawset(t, k, v)`; `readonly` is the caller's check.
+    /// `rawset(t, k, v)` (`luaH_set`; a new key is inserted even for `nil`, as upstream);
+    /// `readonly` is the caller's check.
     pub fn set(&mut self, k: Value, v: Value) -> Result<(), KeyError> {
         if let Some(i) = array_index(&k) {
             if i < self.arr.len() {
                 self.arr[i] = Slot::pack(v);
                 return Ok(());
             }
-            if i == self.arr.len() && self.find(&k).is_none() {
-                if !v.is_nil() {
-                    self.arr.push(Slot::pack(v));
-                    self.migrate();
-                }
-                return Ok(());
-            }
         }
-        match &k {
+        let k = match k {
             Value::Nil => return Err(KeyError::Nil),
             Value::Num(n) if n.is_nan() => return Err(KeyError::NaN),
+            // `-0 + 0` is `+0`: both zeros are one key.
+            Value::Num(n) => Value::Num(n + 0.0),
             Value::Vector(x) if x.has_nan() => return Err(KeyError::VectorNaN),
-            Value::Str(_) => self.tm_absent.set(0),
-            _ => {}
+            k => k,
+        };
+        self.tm_absent.set(0);
+        if let Some(p) = self.find(&k) {
+            self.nodes[p].val = v;
+            return Ok(());
         }
-        let k = norm_key(k);
-        match self.find(&k) {
-            Some(p) => {
-                if v.is_nil() {
-                    self.hash.remove_keep_key(p);
-                } else if let Some(slot) = self.hash.val_mut(p) {
-                    *slot = v;
-                }
-            }
-            None if !v.is_nil() => {
-                let h = k.key_hash();
-                self.hash.insert_new(h, k, v);
-            }
-            None => {}
+        let int = match &k {
+            Value::Num(n) => int_key(*n),
+            _ => None,
+        };
+        match self.new_key(k, int)? {
+            Slot2::Array(i) => self.arr[i] = Slot::pack(v),
+            Slot2::Node(n) => self.nodes[n].val = v,
         }
         Ok(())
     }
 
-    /// `t[i] = v` for a 1-based integer.
+    /// `t[i] = v` for a 1-based integer (`luaH_setnum`).
     pub fn set_int(&mut self, i: i64, v: Value) {
         let _ = self.set(Value::Num(i as f64), v);
     }
@@ -288,14 +495,261 @@ impl Table {
         let _ = self.set(Value::str(k), v);
     }
 
-    /// Move the keys `n + 1, n + 2, ..` from the hash part onto the end of the array part.
-    fn migrate(&mut self) {
-        while !self.hash.is_empty() {
-            let k = Value::Num((self.arr.len() + 1) as f64);
-            let Some(p) = self.find(&k) else { break };
-            let Some(e) = self.hash.remove(p) else { break };
-            self.arr.push(Slot::pack(e.val));
+    /// `SETLIST`: store `vals` at `first..` (1-based), growing the array part to hold them.
+    pub fn set_list(&mut self, first: usize, vals: impl ExactSizeIterator<Item = Value>) {
+        let last = first + vals.len() - 1;
+        if vals.len() > 0 && last > self.arr.len() {
+            let _ = self.resize_array(last);
         }
+        for (j, v) in vals.enumerate() {
+            let i = first - 1 + j;
+            if i < self.arr.len() {
+                self.arr[i] = Slot::pack(v);
+            } else {
+                self.set_int(i as i64 + 1, v);
+            }
+        }
+    }
+
+    /// `newkeytagged`: the place for the new key `k` (`int`: `k` as an integer).
+    fn new_key(&mut self, k: Value, int: Option<i32>) -> Result<Slot2, KeyError> {
+        if let Some(ik) = int {
+            if ik as i64 == self.arr.len() as i64 + 1 {
+                self.rehash(Some(ik))?;
+                if (ik as usize).wrapping_sub(1) < self.arr.len() {
+                    return Ok(Slot2::Array(ik as usize - 1));
+                }
+                return self.new_key(k, int);
+            }
+        }
+        let h = key_hash(&k);
+        let main = (!self.nodes.is_empty()).then(|| h as usize & (self.nodes.len() - 1));
+        let mp = match main {
+            Some(mp) if self.nodes[mp].val.is_nil() => mp,
+            _ => {
+                // The main position is taken, or there is no hash part (Luau's `dummynode`).
+                let (Some(mp), Some(n)) = (main, self.free_pos()) else {
+                    self.rehash(int)?;
+                    if let Some(ik) = int {
+                        if (ik as usize).wrapping_sub(1) < self.arr.len() {
+                            return Ok(Slot2::Array(ik as usize - 1));
+                        }
+                    }
+                    return self.new_key(k, int);
+                };
+                self.colliding_key(mp, n)
+            }
+        };
+        self.nodes[mp].key = k;
+        self.nodes[mp].hash = h;
+        Ok(Slot2::Node(mp))
+    }
+
+    /// `getfreepos`.
+    fn free_pos(&mut self) -> Option<usize> {
+        while self.lastfree.get() > 0 {
+            self.lastfree.set(self.lastfree.get() - 1);
+            let n = self.lastfree.get() as usize;
+            if self.nodes[n].key.is_nil() {
+                return Some(n);
+            }
+        }
+        None
+    }
+
+    /// `newcollidingkey`: make room at main position `mp` (taken) using free node `n`; the node
+    /// the new key goes to.
+    fn colliding_key(&mut self, mp: usize, n: usize) -> usize {
+        let other = self.nodes[mp].hash as usize & (self.nodes.len() - 1);
+        if other != mp {
+            // The colliding node is out of its main position: move it to the free node.
+            let mut prev = other;
+            while (prev as i64 + self.nodes[prev].next as i64) as usize != mp {
+                prev = (prev as i64 + self.nodes[prev].next as i64) as usize;
+            }
+            self.nodes[prev].next = (n as i64 - prev as i64) as i32;
+            let moved = std::mem::take(&mut self.nodes[mp]);
+            self.nodes[n] = moved;
+            if self.nodes[n].next != 0 {
+                self.nodes[n].next += (mp as i64 - n as i64) as i32;
+            }
+            self.nodes[mp].next = 0;
+            self.nodes[mp].val = Value::Nil;
+            mp
+        } else {
+            // The colliding node is in its main position: the new key goes to the free node.
+            if self.nodes[mp].next != 0 {
+                self.nodes[n].next = ((mp as i64 + self.nodes[mp].next as i64) - n as i64) as i32;
+            }
+            self.nodes[mp].next = (n as i64 - mp as i64) as i32;
+            n
+        }
+    }
+
+    /// `reinsertkey`: place `k` during a resize (no nested rehash).
+    fn reinsert(&mut self, k: Value, v: Value, h: u32, check_array: bool) {
+        if check_array {
+            if let Value::Num(n) = &k {
+                if let Some(i) = int_key(*n) {
+                    if (i as usize).wrapping_sub(1) < self.arr.len() {
+                        self.arr[i as usize - 1] = Slot::pack(v);
+                        return;
+                    }
+                }
+            }
+        }
+        let mut mp = h as usize & (self.nodes.len() - 1);
+        if !self.nodes[mp].val.is_nil() {
+            let n = self.free_pos().expect("a free node during a resize");
+            mp = self.colliding_key(mp, n);
+        }
+        let node = &mut self.nodes[mp];
+        node.key = k;
+        node.val = v;
+        node.hash = h;
+    }
+
+    /// `resize(nasize, nhsize)`.
+    fn resize(&mut self, nasize: usize, nhsize: usize) -> Result<(), KeyError> {
+        if nasize > MAX_SIZE || nhsize > MAX_SIZE {
+            return Err(KeyError::Overflow);
+        }
+        let limit = ALLOC_LIMIT.get();
+        let node_bytes = if nhsize == 0 { 0 } else { (1usize << ceil_log2(nhsize)) * 32 };
+        let arr_bytes = if nasize != self.arr.len() { nasize * 16 } else { 0 };
+        if limit != 0 && (arr_bytes > limit || node_bytes > limit) {
+            return Err(KeyError::Memory);
+        }
+        let old_arr_len = self.arr.len();
+        let old_nodes = std::mem::take(&mut self.nodes);
+        let mut vanishing = Vec::new();
+        if nasize < old_arr_len {
+            for i in nasize..old_arr_len {
+                let s = &self.arr[i];
+                if !s.is_hole() {
+                    vanishing.push((i, s.unpack()));
+                }
+            }
+            self.arr.truncate(nasize);
+        } else if nasize > old_arr_len {
+            self.arr.resize_with(nasize, || Slot::pack(Value::Nil));
+        }
+        self.set_node_vector(nhsize);
+        for (i, v) in vanishing {
+            let k = Value::Num((i + 1) as f64);
+            let h = key_hash(&k);
+            self.reinsert(k, v, h, false);
+        }
+        for node in old_nodes.into_iter().rev() {
+            if !node.val.is_nil() {
+                self.reinsert(node.key, node.val, node.hash, true);
+            }
+        }
+        Ok(())
+    }
+
+    /// `adjustasize`: grow `size` until the border is inside the array part.
+    fn adjust_asize(&self, mut size: usize, extra_int_key: Option<i32>) -> usize {
+        let tbound = !self.nodes.is_empty() || size < self.arr.len();
+        loop {
+            let next = size + 1;
+            let is_extra = extra_int_key.is_some_and(|k| k as i64 == next as i64);
+            if is_extra || (tbound && !self.get_int(next as i64).is_nil()) {
+                size += 1;
+            } else {
+                return size;
+            }
+        }
+    }
+
+    /// `luaH_resizearray`.
+    pub fn resize_array(&mut self, nasize: usize) -> Result<(), KeyError> {
+        let nsize = self.nodes.len();
+        let asize = self.adjust_asize(nasize, None);
+        self.resize(asize, nsize)
+    }
+
+    /// `rehash`: new sizes for both parts after a failed insert of a key (`int`: an integer key).
+    fn rehash(&mut self, int: Option<i32>) -> Result<(), KeyError> {
+        let Some(newint) = int else {
+            let used = self.nodes.iter().filter(|n| !n.val.is_nil()).count();
+            return self.resize(self.arr.len(), used + 1);
+        };
+        let mut nums = [0usize; MAX_BITS as usize + 1];
+        let mut nasize = 0usize;
+        let mut total = 0usize;
+        if !self.arr.is_empty() {
+            // `numusearray`
+            let mut i = 1usize;
+            let mut ttlg = 1usize;
+            for lg in 0..=MAX_BITS as usize {
+                let mut lim = ttlg;
+                if lim > self.arr.len() {
+                    lim = self.arr.len();
+                    if i > lim {
+                        break;
+                    }
+                }
+                let mut lc = 0;
+                while i <= lim {
+                    if !self.arr[i - 1].is_hole() {
+                        lc += 1;
+                    }
+                    i += 1;
+                }
+                nums[lg] += lc;
+                nasize += lc;
+                ttlg *= 2;
+            }
+            total = nasize;
+        }
+        // `numusehash`
+        for n in self.nodes.iter().rev() {
+            if !n.val.is_nil() {
+                if let Value::Num(x) = n.key {
+                    if let Some(k) = int_key(x) {
+                        if k > 0 && k as usize <= MAX_SIZE {
+                            nums[ceil_log2(k as usize) as usize] += 1;
+                            nasize += 1;
+                        }
+                    }
+                }
+                total += 1;
+            }
+        }
+        if newint > 0 && newint as usize <= MAX_SIZE {
+            nums[ceil_log2(newint as usize) as usize] += 1;
+            nasize += 1;
+        }
+        total += 1;
+        // `computesizes`
+        let (mut a, mut na, mut n) = (0usize, 0usize, 0usize);
+        let mut twotoi = 1usize;
+        let mut i = 0usize;
+        while twotoi / 2 < nasize {
+            if nums[i] > 0 {
+                a += nums[i];
+                if a > twotoi / 2 {
+                    n = twotoi;
+                    na = a;
+                }
+            }
+            if a == nasize {
+                break;
+            }
+            i += 1;
+            twotoi *= 2;
+        }
+        let mut nasize = n;
+        let mut nh = total - na;
+        let nadjusted = self.adjust_asize(nasize, Some(newint));
+        let aextra = nadjusted - nasize;
+        if aextra != 0 {
+            nh -= aextra.min(nh);
+            nasize = nadjusted + aextra;
+            nasize = self.adjust_asize(nasize, Some(newint));
+        }
+        self.resize(nasize, nh)
     }
 
     /// Append to the array part (`table.insert(t, v)` once the border is the array's end).
@@ -304,94 +758,171 @@ impl Table {
         self.set_int(n as i64 + 1, v);
     }
 
-    /// `table.clear`: drop every entry, keep the metatable.
+    /// `table.clear` (`luaH_clear`): every entry goes, both parts keep their size.
     pub fn clear(&mut self) {
-        let arr = std::mem::take(&mut self.arr);
-        let hash = self.hash.take_all();
+        for i in 0..self.arr.len() {
+            self.arr[i] = Slot::pack(Value::Nil);
+        }
+        if self.nodes.is_empty() {
+            self.maybe_set_aboundary(0);
+        } else {
+            let old = std::mem::take(&mut self.nodes);
+            self.nodes = vec![Node::default(); old.len()];
+            self.lastfree.set(self.nodes.len() as i32);
+            drop(old);
+        }
         self.tm_absent.set(0);
-        drop((arr, hash));
     }
 
-    /// A shallow copy (`table.clone`): entries and metatable, not `readonly`.
+    /// A shallow copy (`table.clone`, `luaH_clone`): entries and metatable, not `readonly`.
     pub fn shallow_clone(&self) -> Table {
-        let mut hash = OrderedMap::with_capacity(self.hash.len());
-        for e in self.hash.iter() {
-            hash.insert_new(e.hash, e.key.clone(), e.val.clone());
-        }
-        Table {
+        let t = Table {
             arr: self.arr.clone(),
-            hash,
+            nodes: self.nodes.clone(),
+            lsizenode: self.lsizenode,
+            lastfree: Cell::new(if self.nodes.is_empty() { 0 } else { self.lastfree.get() }),
             meta: self.meta.clone(),
             readonly: false,
+            safeenv: false,
             tm_absent: Cell::new(0),
             mode: 0,
+        };
+        if self.nodes.is_empty() && !self.arr.is_empty() {
+            let b = self.aboundary();
+            t.maybe_set_aboundary(b);
         }
+        t
     }
 
     // ---- length and traversal -----------------------------------------------------------------
 
-    /// `#t` without `__len`: a border of the array part, found as Luau finds it.
+    fn aboundary(&self) -> usize {
+        if self.lastfree.get() < 0 {
+            (-self.lastfree.get()) as usize
+        } else {
+            self.arr.len()
+        }
+    }
+
+    fn maybe_set_aboundary(&self, b: usize) {
+        if self.lastfree.get() <= 0 {
+            self.lastfree.set(-(b as i32));
+        }
+    }
+
+    fn arr_nil(&self, i: usize) -> bool {
+        self.arr[i].is_hole()
+    }
+
+    /// `updateaboundary`.
+    fn update_aboundary(&self, b: usize) -> usize {
+        let size = self.arr.len();
+        if b < size && self.arr_nil(b - 1) {
+            if b >= 2 && !self.arr_nil(b - 2) {
+                self.maybe_set_aboundary(b - 1);
+                return b - 1;
+            }
+        } else if b + 1 < size && !self.arr_nil(b) && self.arr_nil(b + 1) {
+            self.maybe_set_aboundary(b + 1);
+            return b + 1;
+        }
+        0
+    }
+
+    /// `#t` without `__len` (`luaH_getn`, with its cached border).
     pub fn len(&self) -> usize {
-        let j = self.arr.len();
-        if j == 0 || !self.arr[j - 1].is_hole() {
-            return j;
-        }
-        // Khuong & Morin's branchless binary search, as `luaH_getn`.
-        let mut base = 0usize;
-        let mut rest = j;
-        loop {
-            let half = rest >> 1;
-            if half == 0 {
-                break;
+        let size = self.arr.len();
+        let b = self.aboundary();
+        if b > 0 {
+            if !self.arr_nil(size - 1) && self.nodes.is_empty() {
+                return size;
             }
-            if !self.arr[base + half].is_hole() {
-                base += half;
+            if b < size && !self.arr_nil(b - 1) && self.arr_nil(b) {
+                return b;
             }
-            rest -= half;
+            let found = self.update_aboundary(b);
+            if found > 0 {
+                return found;
+            }
         }
-        base + usize::from(!self.arr[base].is_hole())
+        if size > 0 && self.arr_nil(size - 1) {
+            // Khuong & Morin's branchless binary search.
+            let mut base = 0usize;
+            let mut rest = size;
+            loop {
+                let half = rest >> 1;
+                if half == 0 {
+                    break;
+                }
+                if !self.arr_nil(base + half) {
+                    base += half;
+                }
+                rest -= half;
+            }
+            let b = base + usize::from(!self.arr_nil(base));
+            self.maybe_set_aboundary(b);
+            b
+        } else {
+            size
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.hash.is_empty() && self.arr.iter().all(Slot::is_hole)
+        self.nodes.iter().all(|n| n.val.is_nil()) && self.arr.iter().all(Slot::is_hole)
     }
 
-    /// `next(t, k)`: the entry after `k` (`nil` starts), `Ok(None)` at the end, `Err` for a key
-    /// that is not in the table.
+    /// `next(t, k)` (`luaH_next`): the entry after `k` (`nil` starts), `Ok(None)` at the end,
+    /// `Err` for a key that is not in the table.
     #[allow(clippy::result_unit_err)]
     pub fn next(&self, k: &Value) -> Result<Option<(Value, Value)>, ()> {
+        let na = self.arr.len();
         let mut i = match k {
             Value::Nil => 0,
-            k => match array_index(k) {
-                Some(i) if i < self.arr.len() => i + 1,
+            k => match k {
+                Value::Num(n) if int_key(*n).is_some_and(|i| i > 0 && i as usize <= na) => *n as usize,
                 _ => {
-                    let pos = self.hash.next_after_key(k.key_hash(), |e| e.raw_eq(k))?;
-                    return Ok(pos.and_then(|p| self.hash.get(p)).map(|e| (e.key.clone(), e.val.clone())));
+                    if self.nodes.is_empty() {
+                        return Err(());
+                    }
+                    let mut n = self.main_position(k);
+                    loop {
+                        if next_key_eq(&self.nodes[n].key, k) {
+                            break na + n + 1;
+                        }
+                        if self.nodes[n].next == 0 {
+                            return Err(());
+                        }
+                        n = (n as i64 + self.nodes[n].next as i64) as usize;
+                    }
                 }
             },
         };
-        while i < self.arr.len() {
+        while i < na {
             if !self.arr[i].is_hole() {
                 return Ok(Some((Value::Num((i + 1) as f64), self.arr[i].unpack())));
             }
             i += 1;
         }
-        Ok(self
-            .hash
-            .next_live(0)
-            .and_then(|p| self.hash.get(p))
-            .map(|e| (e.key.clone(), e.val.clone())))
+        let mut n = i - na;
+        while n < self.nodes.len() {
+            let node = &self.nodes[n];
+            if !node.val.is_nil() {
+                return Ok(Some((node.key.clone(), node.val.clone())));
+            }
+            n += 1;
+        }
+        Ok(None)
     }
 
-    /// Every entry, array part first (a snapshot; for natives that walk a table).
+    /// Every entry, in `next` order (a snapshot; for natives that walk a table).
     pub fn entries(&self) -> Vec<(Value, Value)> {
-        let mut out = Vec::with_capacity(self.arr.len() + self.hash.len());
+        let mut out = Vec::with_capacity(self.arr.len() + self.nodes.len());
         for (i, s) in self.arr.iter().enumerate() {
             if !s.is_hole() {
                 out.push((Value::Num((i + 1) as f64), s.unpack()));
             }
         }
-        out.extend(self.hash.iter().map(|e| (e.key.clone(), e.val.clone())));
+        out.extend(self.nodes.iter().filter(|n| !n.val.is_nil()).map(|n| (n.key.clone(), n.val.clone())));
         out
     }
 
@@ -412,7 +943,7 @@ impl Table {
 
     // ---- collector ----------------------------------------------------------------------------
 
-    /// Positions: the array slots, then the hash slots (dead keys included).
+    /// Positions: the array slots, then the nodes.
     pub(crate) fn trace<V: Visitor<Obj>>(&self, from: usize, limit: usize, v: &mut V) -> Option<usize> {
         if from == 0 {
             if let Some(m) = &self.meta {
@@ -420,7 +951,7 @@ impl Table {
             }
         }
         let na = self.arr.len();
-        let total = na + self.hash.slots();
+        let total = na + self.nodes.len();
         let end = total.min(from.saturating_add(limit));
         let weak_k = self.mode & WEAK_KEYS != 0;
         let weak_v = self.mode & WEAK_VALUES != 0;
@@ -436,26 +967,25 @@ impl Table {
                 }
                 continue;
             }
-            let hp = pos - na;
-            let Some(key) = self.hash.key_at(hp) else { continue };
-            let Some(e) = self.hash.get(hp) else {
-                // A dead key: counted, never keeps its object.
-                if let Some(g) = key.as_obj() {
+            let node = &self.nodes[pos - na];
+            if node.val.is_nil() {
+                // A key without a value never keeps its object (upstream marks only live nodes).
+                if let Some(g) = node.key.as_obj() {
                     v.weak(g);
                 }
                 continue;
-            };
-            let ko = e.key.as_obj();
-            match ko {
-                Some(k) if weak_k => v.weak(k),
-                Some(k) => v.strong(k),
-                None => {}
             }
-            if let Some(val) = e.val.as_obj() {
+            if let Some(k) = node.key.as_obj() {
+                if weak_k {
+                    v.weak(k)
+                } else {
+                    v.strong(k)
+                }
+            }
+            if let Some(val) = node.val.as_obj() {
+                // Luau has no ephemerons: a weak-keyed table's values are strong (`traversetable`).
                 if weak_v {
                     v.weak(val)
-                } else if let (true, Some(k)) = (weak_k, ko) {
-                    v.guarded(val, k)
                 } else {
                     v.strong(val)
                 }
@@ -474,33 +1004,33 @@ impl Table {
                 }
             }
         }
-        let mut gone = Vec::new();
-        for pos in 0..self.hash.slots() {
-            let Some(key) = self.hash.key_at(pos) else { continue };
-            let dead_key = key.as_obj().is_some_and(|g| is_garbage(g));
-            match self.hash.get(pos) {
-                None => {
-                    if dead_key {
-                        gone.push(pos);
-                    }
-                }
-                Some(e) => {
-                    let val_dead = e.val.as_obj().is_some_and(|g| is_garbage(g));
-                    if (weak_k && dead_key) || (weak_v && val_dead) {
-                        gone.push(pos);
-                    }
+        for node in self.nodes.iter_mut() {
+            let dead_key = node.key.as_obj().is_some_and(|g| is_garbage(g));
+            if !node.val.is_nil() {
+                let val_dead = node.val.as_obj().is_some_and(|g| is_garbage(g));
+                if (weak_k && dead_key) || (weak_v && val_dead) {
+                    node.val = Value::Nil;
                 }
             }
-        }
-        for pos in gone {
-            // A live entry leaves a tombstone, a dead key is unlinked.
-            self.hash.remove(pos);
+            if node.val.is_nil() && dead_key {
+                // The chain stays linked; the key only remembers its identity (`LUA_TDEADKEY`).
+                node.key = Value::LightUserdata(DEAD_KEY, node.key.identity());
+            }
         }
     }
 
     pub(crate) fn clear_refs(&mut self) {
         let meta = self.meta.take();
-        self.clear();
+        self.arr = Default::default();
+        self.nodes = Vec::new();
+        self.lsizenode = 0;
+        self.lastfree.set(0);
         drop(meta);
     }
+}
+
+/// Where [`Table::new_key`] put a key.
+enum Slot2 {
+    Array(usize),
+    Node(usize),
 }

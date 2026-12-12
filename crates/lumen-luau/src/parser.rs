@@ -27,12 +27,57 @@ struct Parser {
     /// Loop nesting of the current function, for `break` / `continue` checks.
     loops: Vec<u32>,
     exports: Vec<LocalId>,
+    /// The classes being declared, outermost first.
+    classes: Vec<ClassCtx>,
+    /// Inside a class method body (nested functions included): `e._name` is a private access.
+    in_method: bool,
+}
+
+/// A class declaration being parsed: its hidden class local and the private accesses waiting for
+/// the class that declares them.
+struct ClassCtx {
+    hidden: Rc<str>,
+    pending: Vec<(Rc<PrivateRef>, u32)>,
+}
+
+/// Metamethods a class may define (`kAllowedMetamethods`).
+const CLASS_METAMETHODS: [&str; 17] = [
+    "__init", "__call", "__concat", "__unm", "__add", "__sub", "__mul", "__div", "__mod", "__pow",
+    "__tostring", "__eq", "__lt", "__le", "__iter", "__len", "__idiv",
+];
+
+/// A single leading underscore marks a private member; `__` names are metamethods.
+fn is_private_name(n: &str) -> bool {
+    n.starts_with('_') && !n.starts_with("__")
+}
+
+/// The error for a member named `n` with the given access, if its name is illegal for it.
+fn class_name_error(n: &str, public: bool) -> Option<&'static str> {
+    if !public {
+        if n.starts_with("__") {
+            return Some("Private class properties cannot start with '__'");
+        }
+        if !n.starts_with('_') {
+            return Some("Private class properties must begin with '_'");
+        }
+    } else if is_private_name(n) {
+        return Some("Public class properties cannot begin with '_'");
+    }
+    None
 }
 
 /// Parses a chunk: the main function (vararg, no parameters).
 pub fn parse(src: &[u8], chunk_name: &str) -> P<Rc<FuncBody>> {
     let toks = tokenize(src).map_err(|e| SyntaxError { line: e.line, msg: e.msg })?;
-    let mut p = Parser { toks, pos: 0, funcs: Vec::new(), loops: vec![0], exports: Vec::new() };
+    let mut p = Parser {
+        toks,
+        pos: 0,
+        funcs: Vec::new(),
+        loops: vec![0],
+        exports: Vec::new(),
+        classes: Vec::new(),
+        in_method: false,
+    };
     p.open_func(true);
     let body = p.block()?;
     if p.peek() != &Tok::Eof {
@@ -130,6 +175,10 @@ impl Parser {
 
     fn err<T>(&self, msg: impl Into<String>) -> P<T> {
         Err(SyntaxError { line: self.line(), msg: msg.into() })
+    }
+
+    fn err_at<T>(&self, line: u32, msg: impl Into<String>) -> P<T> {
+        Err(SyntaxError { line, msg: msg.into() })
     }
 
     fn err_expected<T>(&self, what: &str) -> P<T> {
@@ -280,6 +329,8 @@ impl Parser {
             if let Some(s) = self.statement()? {
                 stats.push(s);
             }
+            // One optional `;` ends a statement; an empty statement is an error (as upstream).
+            self.check(&Tok::Semi);
         }
         Ok(Block { stats })
     }
@@ -302,10 +353,6 @@ impl Parser {
     fn statement(&mut self) -> P<Option<Stat>> {
         let line = self.line();
         let s = match self.peek().clone() {
-            Tok::Semi => {
-                self.advance();
-                return Ok(None);
-            }
             Tok::If => self.if_stat()?,
             Tok::While => {
                 self.advance();
@@ -726,6 +773,9 @@ impl Parser {
                 ClassTarget::Assign(e)
             }
         };
+        let hidden_name: Rc<str> = format!("(class {})", self.classes.len()).into();
+        let hidden = self.declare_now(hidden_name.clone(), true);
+        self.classes.push(ClassCtx { hidden: hidden_name, pending: Vec::new() });
         let mut fields = Vec::new();
         let mut methods: Vec<ClassMethod> = Vec::new();
         while !matches!(self.peek(), Tok::End | Tok::Eof) {
@@ -741,29 +791,81 @@ impl Parser {
             if self.check(&Tok::Function) {
                 let mline = self.line();
                 let m = self.name()?;
-                if fields.iter().any(|f: &ClassField| f.name == m) || methods.iter().any(|x| x.name == m) {
-                    return self.err(format!("Duplicate class member '{m}'"));
+                let public = access.unwrap_or(true);
+                let in_method = std::mem::replace(&mut self.in_method, true);
+                let func = self.func_body(m.clone(), false, mline, Vec::new());
+                self.in_method = in_method;
+                let func = func?;
+                if let Some(e) = class_name_error(&m, public) {
+                    return self.err_at(mline, e);
                 }
-                let func = self.func_body(m.clone(), false, mline, Vec::new())?;
-                methods.push(ClassMethod { name: m, public: access.unwrap_or(true), func });
+                if m.starts_with("__") {
+                    if matches!(&*m, "__index" | "__newindex" | "__mode" | "__metatable" | "__type") {
+                        return self.err_at(mline, format!("Classes cannot define '{m}' as a metamethod"));
+                    }
+                    if !CLASS_METAMETHODS.contains(&&*m) {
+                        return self.err_at(
+                            mline,
+                            format!("Cannot use '{m}' as a method name: names starting with '__' are reserved"),
+                        );
+                    }
+                }
+                if fields.iter().any(|f: &ClassField| f.name == m) || methods.iter().any(|x| x.name == m) {
+                    return self.err_at(mline, format!("Duplicate class member '{m}'"));
+                }
+                methods.push(ClassMethod { name: m, public, func });
             } else if let Some(public) = access {
+                let fline = self.line();
                 let f = self.name()?;
                 if self.check(&Tok::Colon) {
                     self.skip_type()?;
                 }
+                if let Some(e) = class_name_error(&f, public) {
+                    return self.err_at(fline, e);
+                }
                 if f.starts_with("__") {
-                    return self.err("Class properties cannot start with '__'");
+                    return self.err_at(fline, "Class properties cannot start with '__'");
                 }
                 if fields.iter().any(|x: &ClassField| x.name == f) || methods.iter().any(|x| x.name == f) {
-                    return self.err(format!("Duplicate class member '{f}'"));
+                    return self.err_at(fline, format!("Duplicate class member '{f}'"));
                 }
                 fields.push(ClassField { name: f, public });
             } else {
-                return self.err_expected("'public', 'private' or 'function' in class body");
+                return self.err("Only class properties and functions can be declared within a class");
             }
         }
         self.expect_match(Tok::End, "class", line)?;
-        Ok(Stat::Class(Box::new(ClassDecl { name, target, open, extends, fields, methods, line })))
+        let ctx = self.classes.pop().unwrap_or_else(|| unreachable!());
+        let level = self.classes.len() as u8;
+        for (r, at) in ctx.pending {
+            let field = fields.iter().filter(|f| !f.public).position(|f| *f.name == *r.name);
+            let method = methods.iter().filter(|m| !m.public).position(|m| *m.name == *r.name);
+            let res = match (field, method) {
+                (Some(i), _) => Some(PrivateRes { level, index: i as u8, is_static: false }),
+                (None, Some(i)) => Some(PrivateRes { level, index: i as u8, is_static: true }),
+                (None, None) => None,
+            };
+            match (res, self.classes.last_mut()) {
+                (Some(res), _) => r.res.set(Some(res)),
+                (None, Some(outer)) => outer.pending.push((r, at)),
+                (None, None) => return self.err_at(at, "Attempt to access undefined private field"),
+            }
+        }
+        Ok(Stat::Class(Box::new(ClassDecl { name, target, open, extends, fields, methods, hidden, line })))
+    }
+
+    /// A private access to `name` at `line`, when inside a class method body.
+    fn private_ref(&mut self, name: &Rc<str>, line: u32) -> Option<Rc<PrivateRef>> {
+        if !self.in_method || !is_private_name(name) || self.classes.is_empty() {
+            return None;
+        }
+        let names: Vec<Rc<str>> = self.classes.iter().map(|c| c.hidden.clone()).collect();
+        let classes = names.into_iter().map(|n| Expr { kind: self.resolve(n), line }).collect();
+        let r = Rc::new(PrivateRef { name: name.clone(), classes, res: std::cell::Cell::new(None) });
+        if let Some(c) = self.classes.last_mut() {
+            c.pending.push((r.clone(), line));
+        }
+        Some(r)
     }
 
     fn expr_stat(&mut self) -> P<Stat> {
@@ -791,7 +893,7 @@ impl Parser {
             }
             return Ok(Stat::Assign { targets, exprs, line });
         }
-        if !matches!(e.kind, ExprKind::Call(..) | ExprKind::Method(..)) {
+        if !matches!(e.kind, ExprKind::Call(..) | ExprKind::Method(..) | ExprKind::PrivateMethod(..)) {
             return Err(SyntaxError {
                 line,
                 msg: "Incomplete statement: expected assignment or a function call".into(),
@@ -805,7 +907,7 @@ impl Parser {
         let local = match e.kind {
             ExprKind::Local(id) => Some(&self.funcs[level].locals[id as usize]),
             ExprKind::Upval(i) => Some(self.upval_local(level, i)),
-            ExprKind::Global(_) | ExprKind::Index(..) => None,
+            ExprKind::Global(_) | ExprKind::Index(..) | ExprKind::Private(..) => None,
             _ => return Err(SyntaxError { line: e.line, msg: "Assigned expression must be a variable or a field".into() }),
         };
         match local {
@@ -956,12 +1058,12 @@ impl Parser {
             Tok::LBrace => return self.table(),
             Tok::Function => {
                 self.advance();
-                ExprKind::Function(self.func_body("anonymous".into(), false, line, Vec::new())?)
+                ExprKind::Function(self.func_body("".into(), false, line, Vec::new())?)
             }
             Tok::Attr(_) | Tok::AttrOpen => {
                 let attrs = self.attributes()?;
                 self.expect(Tok::Function, "after attribute")?;
-                ExprKind::Function(self.func_body("anonymous".into(), false, line, attrs)?)
+                ExprKind::Function(self.func_body("".into(), false, line, attrs)?)
             }
             Tok::If => return self.if_expr(),
             _ => return self.suffixed_expr(),
@@ -1044,6 +1146,10 @@ impl Parser {
                 Tok::Dot => {
                     self.advance();
                     let n = self.name()?;
+                    if let Some(r) = self.private_ref(&n, line) {
+                        e = Expr { kind: ExprKind::Private(Box::new(e), r), line };
+                        continue;
+                    }
                     e = Expr {
                         kind: ExprKind::Index(Box::new(e), Box::new(Expr { kind: ExprKind::Str(n.as_bytes().into()), line })),
                         line,
@@ -1068,8 +1174,12 @@ impl Parser {
                     if self.peek() == &Tok::Lt && self.peek_at(1) == &Tok::Lt {
                         self.skip_explicit_type_args()?;
                     }
+                    let private = self.private_ref(&n, line);
                     let args = self.call_args()?;
-                    e = Expr { kind: ExprKind::Method(Box::new(e), n, args), line };
+                    e = match private {
+                        Some(r) => Expr { kind: ExprKind::PrivateMethod(Box::new(e), r, args), line },
+                        None => Expr { kind: ExprKind::Method(Box::new(e), n, args), line },
+                    };
                 }
                 Tok::LParen | Tok::Str(_) | Tok::LBrace | Tok::InterpSimple(_) => {
                     if self.peek() == &Tok::LParen && self.toks[self.pos - 1].line != line {
@@ -1123,7 +1233,12 @@ impl Parser {
                 let kl = self.line();
                 let n = self.name()?;
                 self.advance();
-                let v = self.expr()?;
+                let mut v = self.expr()?;
+                if let ExprKind::Function(f) = &mut v.kind {
+                    if let Some(f) = Rc::get_mut(f) {
+                        f.name = n.clone();
+                    }
+                }
                 fields.push(TableField::Pair(Expr { kind: ExprKind::Str(n.as_bytes().into()), line: kl }, v));
             } else {
                 fields.push(TableField::Item(self.expr()?));

@@ -34,7 +34,7 @@ pub fn unpack_range(t: &Gc<Obj>, i: Option<i32>, e: Option<i32>) -> LResult<Mult
         return Ok(Multi(Vec::new()));
     }
     let n = (e - i) as u64;
-    if n >= i32::MAX as u64 || n >= 8_000_000 {
+    if n >= i32::MAX as u64 || n + 1 >= 8000 {
         return Err(LuauError::rt("too many results to unpack"));
     }
     let tb = table(t);
@@ -47,6 +47,28 @@ fn move_elements(src: &Gc<Obj>, dst: &Gc<Obj>, f: i64, e: i64, t: i64) -> LResul
         return Err(readonly_error());
     }
     let n = e - f + 1;
+    let (slen, dlen) = {
+        let (s, d) = (table(src), table(dst));
+        (s.array_len() + s.hash_len(), d.array_len() + d.hash_len())
+    };
+    if n > 32 && (n / 2) as usize > slen.max(dlen) {
+        // A range much larger than the tables: move only the keys present (`shouldsparsemove`).
+        // Raw moves in the right direction copy as from a snapshot, so this is equivalent.
+        let int_key = |k: &Value, lo: i64| match *k {
+            Value::Num(x) if x.fract() == 0.0 && x >= lo as f64 && x < (lo + n) as f64 => Some(x as i64 - lo),
+            _ => None,
+        };
+        let moved: Vec<(i64, Value)> =
+            table(src).entries().into_iter().filter_map(|(k, v)| int_key(&k, f).map(|i| (i, v))).collect();
+        let cleared: Vec<i64> = table(dst).entries().iter().filter_map(|(k, _)| int_key(k, t)).collect();
+        for i in cleared {
+            seti(dst, t + i, Value::Nil)?;
+        }
+        for (i, v) in moved {
+            seti(dst, t + i, v)?;
+        }
+        return Ok(());
+    }
     if t > e || t <= f || !Gc::ptr_eq(src, dst) {
         for i in 0..n {
             let v = geti(src, f + i);
@@ -318,6 +340,11 @@ pub mod table_lib {
             if table(&dst).readonly {
                 return Err(readonly_error());
             }
+            let alen = table(&dst).array_len() as i64;
+            // Upstream grows the destination's array part first; past `MAXSIZE` that fails.
+            if t > 0 && t - 1 <= alen && t - 1 + n > alen && t - 1 + n > 1 << 26 {
+                return Err(LuauError::rt("table overflow"));
+            }
             move_elements(&a1.0, &dst, f, e, t)?;
         }
         Ok(Value::Table(dst))
@@ -391,13 +418,14 @@ pub mod table_lib {
     }
 
     #[op]
-    pub fn create(size: i32, v: Option<Value>) -> LResult<Value> {
+    pub fn create(rt: &mut LuauCtx, size: i32, v: Option<Value>) -> LResult<Value> {
         if size < 0 {
             return Err(LuauError::rt("invalid argument #1 to 'create' (size out of range)"));
         }
+        rt.check_alloc(size as usize * std::mem::size_of::<Value>())?;
         Ok(match v {
             Some(v) => new_table(Table::from_array(vec![v; size as usize])),
-            None => new_table(Table::with_capacity(size as usize, 0)),
+            None => new_table(Table::from_array(vec![Value::Nil; size as usize])),
         })
     }
 

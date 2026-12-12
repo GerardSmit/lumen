@@ -1,0 +1,193 @@
+//! Base functions that need the dispatch loop: function environments (`getfenv` / `setfenv`),
+//! `loadstring`, `require` and `collectgarbage`.
+
+use crate::bind::{Multi, TableArg};
+use crate::error::{LResult, LuauError};
+use crate::lang::FrameRef;
+use crate::obj::{new_table, table, table_mut, LuauFn, Obj, ObjKind};
+use crate::runtime::{LuauCtx, Runtime};
+use crate::table::Table;
+use crate::value::Value;
+use lumen_vm::heap::Gc;
+
+/// What a `getfenv` / `setfenv` argument names.
+enum Target {
+    /// Level 0: the running thread's globals.
+    Thread,
+    /// A function value, or the function at a stack level.
+    Func(Value),
+}
+
+fn target(rt: &Runtime, f: Option<Value>, fname: &str) -> LResult<Target> {
+    let level = match f {
+        None => 1.0,
+        Some(Value::Num(n)) => n,
+        Some(v @ Value::Function(_)) => return Ok(Target::Func(v)),
+        Some(v) => {
+            return Err(LuauError::rt(format!(
+                "invalid argument #1 to '{fname}' (number expected, got {})",
+                crate::ops::type_name(rt, &v)
+            )))
+        }
+    };
+    if level < 0.0 {
+        return Err(LuauError::rt(format!(
+            "invalid argument #1 to '{fname}' (level must be non-negative)"
+        )));
+    }
+    let level = level as usize;
+    if level == 0 {
+        return Ok(Target::Thread);
+    }
+    let frames: Vec<FrameRef<'_>> = rt.frames();
+    match frames.get(level - 1) {
+        Some(fr) => Ok(Target::Func(fr.func.clone())),
+        None => Err(LuauError::rt(format!("invalid argument #1 to '{fname}' (invalid level)"))),
+    }
+}
+
+/// The environment of a Luau function (`None` for natives and built-ins).
+fn env_of(f: &Value) -> Option<Option<Gc<Obj>>> {
+    let Value::Function(g) = f else { return None };
+    match &g.borrow().kind {
+        ObjKind::Closure(c) if !c.cl.proto.data.builtin => Some(c.env.clone()),
+        _ => None,
+    }
+}
+
+fn gc_option(rt: &mut Runtime, o: &str, arg: f64) -> LResult<Value> {
+    Ok(match o {
+        "collect" => {
+            rt.thread_mut().clear_above_top();
+            rt.gc_full();
+            Value::Num(0.0)
+        }
+        "count" => Value::Num(rt.heap_bytes() as f64 / 1024.0),
+        "step" => {
+            // An incremental step of `arg` KB: the cycle completes (one full collection) once the
+            // steps since the last one covered the heap.
+            rt.gc_work += (arg.max(0.0) as usize).max(1) * 1024;
+            if rt.gc_work < rt.heap_bytes() {
+                return Ok(Value::Bool(false));
+            }
+            rt.thread_mut().clear_above_top();
+            rt.gc_full();
+            Value::Bool(true)
+        }
+        "isrunning" => Value::Bool(!rt.gc_stopped),
+        "stop" => {
+            rt.gc_stopped = true;
+            Value::Num(0.0)
+        }
+        "restart" => {
+            rt.gc_stopped = false;
+            Value::Num(0.0)
+        }
+        "setgoal" | "setstepmul" | "setstepsize" => Value::Num(0.0),
+        o => {
+            return Err(LuauError::rt(format!(
+                "invalid argument #1 to 'collectgarbage' (invalid option '{o}')"
+            )));
+        }
+    })
+}
+
+/// Where `require` looks for `name`.
+fn resolve(rt: &Runtime, name: &str) -> Option<std::path::PathBuf> {
+    let base = rt.script_dir.clone().unwrap_or_else(|| std::path::PathBuf::from("."));
+    let p = base.join(name);
+    let candidates = [
+        p.with_extension("luau"),
+        p.with_extension("lua"),
+        p.join("init.luau"),
+        p.join("init.lua"),
+        p.clone(),
+    ];
+    candidates.into_iter().find(|c| c.is_file())
+}
+
+#[lumen_bind::module(name = "_G")]
+pub mod env {
+    use super::*;
+
+    #[op]
+    pub fn getfenv(rt: &mut LuauCtx, f: Option<Value>) -> LResult<Value> {
+        let env = match target(rt, f, "getfenv")? {
+            Target::Thread => rt.globals.clone(),
+            Target::Func(f) => match env_of(&f) {
+                Some(Some(e)) => e,
+                _ => rt.globals.clone(),
+            },
+        };
+        // The environment may now change behind the imports resolved from it.
+        table_mut(&env).safeenv = false;
+        Ok(Value::Table(env))
+    }
+
+    #[op]
+    pub fn setfenv(rt: &mut LuauCtx, f: Value, t: TableArg) -> LResult<Value> {
+        table_mut(&t.0).safeenv = false;
+        match target(rt, Some(f), "setfenv")? {
+            Target::Thread => {
+                rt.globals = t.0;
+                Ok(Value::Nil)
+            }
+            Target::Func(f) => {
+                if env_of(&f).is_none() {
+                    return Err(LuauError::rt("'setfenv' cannot change environment of given object"));
+                }
+                if let Value::Function(g) = &f {
+                    if let ObjKind::Closure(c) = &g.borrow().kind {
+                        // SAFETY: `c` is a live function object's closure; nothing holds its env.
+                        unsafe { LuauFn::set_env(&c.cl, t.0) };
+                    }
+                }
+                Ok(f)
+            }
+        }
+    }
+
+    #[op]
+    pub fn loadstring(rt: &mut LuauCtx, s: &[u8], chunkname: Option<String>) -> Multi {
+        let name = chunkname.unwrap_or_else(|| String::from_utf8_lossy(s).into_owned());
+        Multi(match rt.load(s, &name) {
+            Ok(f) => vec![f],
+            Err(e) => vec![Value::Nil, e.value],
+        })
+    }
+
+    #[op]
+    pub fn require(rt: &mut LuauCtx, name: String) -> LResult<Value> {
+        let Some(path) = resolve(rt, &name) else {
+            return Err(LuauError::rt(format!("error requiring module '{name}': not found")));
+        };
+        let key = path.to_string_lossy().into_owned();
+        let loaded = match table(&rt.registry).get_str(b"_LOADED") {
+            Value::Table(g) => g,
+            _ => {
+                let t = new_table(Table::new());
+                table_mut(&rt.registry).set_str("_LOADED", t.clone());
+                t.as_table().cloned().expect("table")
+            }
+        };
+        let cached = table(&loaded).get_str(key.as_bytes());
+        if !cached.is_nil() {
+            return Ok(cached);
+        }
+        let src = std::fs::read(&path)
+            .map_err(|e| LuauError::rt(format!("error requiring module '{name}': {e}")))?;
+        let f = rt.load(&src, &format!("@{key}"))?;
+        let r = rt.call(&f, &[])?;
+        if r.len() != 1 {
+            return Err(LuauError::rt("module must return a single value"));
+        }
+        let v = r.into_iter().next().unwrap_or_default();
+        table_mut(&loaded).set_str(&key, v.clone());
+        Ok(v)
+    }
+
+    #[op]
+    pub fn collectgarbage(rt: &mut LuauCtx, opt: Option<String>, arg: Option<f64>) -> LResult<Value> {
+        gc_option(rt, opt.as_deref().unwrap_or("collect"), arg.unwrap_or(0.0))
+    }
+}

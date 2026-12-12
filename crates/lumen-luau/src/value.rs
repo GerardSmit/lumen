@@ -60,6 +60,10 @@ pub enum Value {
     LightUserdata(u8, usize) = 8,
     Thread(Gc<Obj>) = 9,
     Buffer(Gc<Obj>) = 10,
+    /// A class object (`class` declarations).
+    Class(Gc<Obj>) = 11,
+    /// An instance of a class.
+    Object(Gc<Obj>) = 12,
 }
 
 // SAFETY: 16 bytes, tag at 0, number / handle payloads at 8, `bool` at byte 1 (checked below);
@@ -75,9 +79,9 @@ const _: () = {
 };
 
 /// Luau's type names, by the order `type()` reports them.
-pub const TYPE_NAMES: [&str; 11] = [
+pub const TYPE_NAMES: [&str; 13] = [
     "nil", "boolean", "number", "vector", "string", "table", "function", "userdata",
-    "userdata", "thread", "buffer",
+    "userdata", "thread", "buffer", "class", "object",
 ];
 
 impl Value {
@@ -120,7 +124,9 @@ impl Value {
             | Value::Function(g)
             | Value::Userdata(g)
             | Value::Thread(g)
-            | Value::Buffer(g) => Some(g),
+            | Value::Buffer(g)
+            | Value::Class(g)
+            | Value::Object(g) => Some(g),
             _ => None,
         }
     }
@@ -253,9 +259,11 @@ pub const T_BUFFER: u64 = 0xfff9_0000_0000_0000;
 /// A value too wide for 48 bits (a vector, a light userdata): a refcounted box of its two
 /// `Value` words.
 pub const T_BOXED: u64 = 0xfffa_0000_0000_0000;
+pub const T_CLASS: u64 = 0xfffb_0000_0000_0000;
+pub const T_OBJECT: u64 = 0xfffc_0000_0000_0000;
 
 const _: () = assert!(lumen_vm::value::valid_tags(&[
-    T_NIL, T_BOOL, T_STR, T_TABLE, T_FUNC, T_UDATA, T_THREAD, T_BUFFER, T_BOXED
+    T_NIL, T_BOOL, T_STR, T_TABLE, T_FUNC, T_UDATA, T_THREAD, T_BUFFER, T_BOXED, T_CLASS, T_OBJECT
 ]));
 
 type Boxed = Rc<[u64; 2]>;
@@ -267,8 +275,9 @@ pub enum LuauPack {}
 /// An array-part slot.
 pub type Slot = Packed<LuauPack>;
 
-const BY_TAG: [u64; 11] = [
-    T_NIL, T_BOOL, 0, T_BOXED, T_STR, T_TABLE, T_FUNC, T_UDATA, T_BOXED, T_THREAD, T_BUFFER,
+const BY_TAG: [u64; 13] = [
+    T_NIL, T_BOOL, 0, T_BOXED, T_STR, T_TABLE, T_FUNC, T_UDATA, T_BOXED, T_THREAD, T_BUFFER, T_CLASS,
+    T_OBJECT,
 ];
 
 #[inline]
@@ -279,6 +288,8 @@ fn gc_tag(tag: u64) -> Option<u64> {
         T_UDATA => 7,
         T_THREAD => 9,
         T_BUFFER => 10,
+        T_CLASS => 11,
+        T_OBJECT => 12,
         _ => return None,
     })
 }
@@ -319,6 +330,8 @@ unsafe impl PackSpec for LuauPack {
                 Value::Userdata(g) => T_UDATA | lumen_vm::value::into_word(g),
                 Value::Thread(g) => T_THREAD | lumen_vm::value::into_word(g),
                 Value::Buffer(g) => T_BUFFER | lumen_vm::value::into_word(g),
+                Value::Class(g) => T_CLASS | lumen_vm::value::into_word(g),
+                Value::Object(g) => T_OBJECT | lumen_vm::value::into_word(g),
                 v @ (Value::Vector(_) | Value::LightUserdata(..)) => {
                     let b: Boxed = Rc::new(value_words_of(&v));
                     T_BOXED | lumen_vm::value::into_word(b)
@@ -331,7 +344,8 @@ unsafe impl PackSpec for LuauPack {
     fn is_tag(tag: u64) -> bool {
         matches!(
             tag,
-            T_NIL | T_BOOL | T_STR | T_TABLE | T_FUNC | T_UDATA | T_THREAD | T_BUFFER | T_BOXED
+            T_NIL | T_BOOL | T_STR | T_TABLE | T_FUNC | T_UDATA | T_THREAD | T_BUFFER | T_BOXED | T_CLASS
+                | T_OBJECT
         )
     }
 
@@ -339,7 +353,7 @@ unsafe impl PackSpec for LuauPack {
     fn is_handle(bits: u64) -> bool {
         matches!(
             bits & !PAYLOAD_MASK,
-            T_STR | T_TABLE | T_FUNC | T_UDATA | T_THREAD | T_BUFFER | T_BOXED
+            T_STR | T_TABLE | T_FUNC | T_UDATA | T_THREAD | T_BUFFER | T_BOXED | T_CLASS | T_OBJECT
         )
     }
 

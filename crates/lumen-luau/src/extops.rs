@@ -11,16 +11,17 @@
 //! | [`NEW_TABLE`] `A` | 2 | `R(A) = {}`; aux: array size hint in bits 16..32, hash size hint in bits 0..16 (saturated) |
 //! | [`SET_LIST`] `A B C` | 2 | `R(A)[aux + i] = R(B + i)` for `i in 0..C-1` (raw stores); `C == 0`: up to the top (after a multret call or `...`); aux: the first array index (1-based) |
 //! | [`TO_STRING`] `A B` | 1 | `R(A) = tostring(R(B))` as string interpolation converts (`luaL_tolstring`, honouring `__tostring`, which must return a string) |
-//! | [`NEW_CLASS`] `A B C` | 2 | `R(A) =` a new class named `K(aux)`, superclass `R(B)` (`B == 255`: none), open when bit 0 of `C` is set. The class is under construction until [`SEAL_CLASS`] |
-//! | [`CLASS_FIELD`] `A B` | 2 | declare instance property `K(aux)` on the class `R(A)` under construction; `B` is the [visibility](VIS_PUBLIC) |
-//! | [`CLASS_METHOD`] `A B C` | 2 | define method `K(aux)` of the class `R(A)` under construction as the function `R(C)`; `B` is the [visibility](VIS_PUBLIC) |
-//! | [`SEAL_CLASS`] `A` | 1 | finish the class `R(A)` (a missing `__init` gets the default constructor); after this it can be instantiated and no longer changes |
+//! | [`NEW_CLASS`] `A B C` | 2 | `R(A) = K(aux)`, the class object the declaration starts from (see `CompileTarget::class_const`), open when bit 0 of `C` is set; with a superclass `R(B)` (`B != 255`) a new class flattening `R(B)` and `K(aux)` (`luaR_inheritclass`) |
+//! | [`CLASS_METHOD`] `A B C` | 2 | store the function `R(C)` as a method of the class `R(A)`: public (`B` = [`VIS_PUBLIC`]) under the name `K(aux)`, private under private method index `aux` |
+//! | [`GET_PRIVATE`] `A B C` | 2 | `R(A) =` the private member of `R(B)` declared by the class `R(C)`; aux: the index among that class's own private fields (or private methods with bit 8), bit 9 ([`PRIVATE_NAMECALL`]) also sets `R(A + 1) = R(B)` |
+//! | [`SET_PRIVATE`] `A B C` | 2 | store `R(A)` in the private field of `R(B)` declared by the class `R(C)`; aux as for [`GET_PRIVATE`] |
+//! | [`GET_IMPORT`] `A C` | 2 | `R(A) =` the global `K(aux + 1)`, indexed by `K(aux + 2)` and `K(aux + 3)` for `C` = 2, 3 (`luaV_getimport`); `K(aux)` caches the value resolved when the chunk was loaded into a safe environment, used while the closure's environment stays safe |
 //!
-//! A class declaration compiles to `NEW_CLASS`, one `CLASS_FIELD` per property, one
-//! `CLASS_METHOD` per method (each method's closure is created right before it, after
-//! `NEW_CLASS`, so methods may capture the class), then `SEAL_CLASS`; the class object is then
-//! stored to its binding. Instantiation (`C { x = 1 }`, `C(...)`) is an ordinary `Call` on the
-//! class object, and member access ordinary indexing: the runtime implements both.
+//! A class declaration compiles to `NEW_CLASS`, a copy of the class into a hidden local (the
+//! `C` operand of private accesses in methods), then one `CLASS_METHOD` per method, each closure
+//! created right before it so methods capture the finished class. Instantiation (`C { x = 1 }`,
+//! `C(...)`) is an ordinary `Call` on the class object, and public member access ordinary
+//! indexing.
 //!
 //! Not extension ops: comparisons use only `Eq` / `Ne` / `Lt` / `Le` (`a > b` compiles as
 //! `b < a`, `a >= b` as `b <= a`, after evaluating `a` then `b`; `Ne` is `not (a == b)`);
@@ -33,11 +34,16 @@ pub const NEW_TABLE: u8 = EXT_BASE;
 pub const SET_LIST: u8 = EXT_BASE + 1;
 pub const TO_STRING: u8 = EXT_BASE + 2;
 pub const NEW_CLASS: u8 = EXT_BASE + 3;
-pub const CLASS_FIELD: u8 = EXT_BASE + 4;
-pub const CLASS_METHOD: u8 = EXT_BASE + 5;
-pub const SEAL_CLASS: u8 = EXT_BASE + 6;
+pub const CLASS_METHOD: u8 = EXT_BASE + 4;
+pub const GET_PRIVATE: u8 = EXT_BASE + 5;
+pub const SET_PRIVATE: u8 = EXT_BASE + 6;
+pub const GET_IMPORT: u8 = EXT_BASE + 7;
 
-/// Class member visibility ([`CLASS_FIELD`] / [`CLASS_METHOD`] `B`).
+/// [`GET_PRIVATE`] aux bits: a private method (not a field), and the namecall form.
+pub const PRIVATE_STATIC: u32 = 1 << 8;
+pub const PRIVATE_NAMECALL: u32 = 1 << 9;
+
+/// Class method visibility ([`CLASS_METHOD`] `B`).
 pub const VIS_PUBLIC: u8 = 0;
 pub const VIS_PRIVATE: u8 = 1;
 
@@ -51,8 +57,8 @@ pub const CLASS_OPEN: u8 = 1;
 /// define.
 pub const fn ext_len(op: u8) -> usize {
     match op {
-        NEW_TABLE | SET_LIST | NEW_CLASS | CLASS_FIELD | CLASS_METHOD => 2,
-        TO_STRING | SEAL_CLASS => 1,
+        NEW_TABLE | SET_LIST | NEW_CLASS | CLASS_METHOD | GET_PRIVATE | SET_PRIVATE | GET_IMPORT => 2,
+        TO_STRING => 1,
         _ => 0,
     }
 }
@@ -64,9 +70,10 @@ pub const fn name(op: u8) -> Option<&'static str> {
         SET_LIST => "SetList",
         TO_STRING => "ToString",
         NEW_CLASS => "NewClass",
-        CLASS_FIELD => "ClassField",
         CLASS_METHOD => "ClassMethod",
-        SEAL_CLASS => "SealClass",
+        GET_PRIVATE => "GetPrivate",
+        SET_PRIVATE => "SetPrivate",
+        GET_IMPORT => "GetImport",
         _ => return None,
     })
 }

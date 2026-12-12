@@ -250,6 +250,18 @@ impl<'a> FromArg<'a, Luau> for AnyArg {
     }
 }
 
+/// A class object argument (`luaL_checktype(L, n, LUA_TCLASS)`).
+pub struct ClassArg(pub Gc<Obj>);
+
+impl<'a> FromArg<'a, Luau> for ClassArg {
+    fn from_arg(cx: &'a Cx<'_>, v: &'a Value, at: Slot) -> LResult<Self> {
+        match v {
+            Value::Class(g) => Ok(ClassArg(g.clone())),
+            _ => Err(cx.type_error(v, at, "class")),
+        }
+    }
+}
+
 /// A buffer argument (`luaL_checkbuffer`).
 pub struct BufArg(pub Gc<Obj>);
 

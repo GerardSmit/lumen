@@ -1555,6 +1555,7 @@ version = "0.1.3"
 dependencies = [
  "lumen-bind",
  "lumen-common",
+ "lumen-os",
  "lumen-vm",
 ]
 

@@ -73,6 +73,27 @@ fn bits_range(len: usize, bitoffset: f64, bitcount: i32) -> LResult<(usize, usiz
     Ok((start, end, (bitoffset & 7) as u64))
 }
 
+/// The first `n` components of a vector stored as little-endian `f32`s at `offset` (the rest 0).
+fn read_vector(b: &BufArg, offset: i32, n: usize) -> LResult<Vec3> {
+    let s = store(&b.0);
+    let at = check(offset, s.len(), 4 * n as u64)?;
+    let mut tmp = [0u8; 12];
+    s.read_at(at, &mut tmp[..4 * n]);
+    let c = |i: usize| f32::from_le_bytes([tmp[i * 4], tmp[i * 4 + 1], tmp[i * 4 + 2], tmp[i * 4 + 3]]);
+    Ok(Vec3::new(c(0), c(1), c(2)))
+}
+
+fn write_vector(b: &BufArg, offset: i32, v: Vec3, n: usize) -> LResult<()> {
+    let s = store(&b.0);
+    let at = check(offset, s.len(), 4 * n as u64)?;
+    let mut tmp = [0u8; 12];
+    for (i, c) in v.to_array().iter().enumerate() {
+        tmp[i * 4..i * 4 + 4].copy_from_slice(&c.to_le_bytes());
+    }
+    s.write_at(at, &tmp[..4 * n]);
+    Ok(())
+}
+
 #[lumen_bind::module(name = "buffer")]
 pub mod buffer {
     use super::*;
@@ -173,25 +194,23 @@ pub mod buffer {
     }
 
     #[op]
+    pub fn readvectorf32x2(b: BufArg, offset: i32) -> LResult<Vec3> {
+        read_vector(&b, offset, 2)
+    }
+
+    #[op]
     pub fn readvectorf32x3(b: BufArg, offset: i32) -> LResult<Vec3> {
-        let s = store(&b.0);
-        let at = check(offset, s.len(), 12)?;
-        let mut tmp = [0u8; 12];
-        s.read_at(at, &mut tmp);
-        let c = |i: usize| f32::from_le_bytes([tmp[i * 4], tmp[i * 4 + 1], tmp[i * 4 + 2], tmp[i * 4 + 3]]);
-        Ok(Vec3::new(c(0), c(1), c(2)))
+        read_vector(&b, offset, 3)
+    }
+
+    #[op]
+    pub fn writevectorf32x2(b: BufArg, offset: i32, v: Vec3) -> LResult<()> {
+        write_vector(&b, offset, v, 2)
     }
 
     #[op]
     pub fn writevectorf32x3(b: BufArg, offset: i32, v: Vec3) -> LResult<()> {
-        let s = store(&b.0);
-        let at = check(offset, s.len(), 12)?;
-        let mut tmp = [0u8; 12];
-        for (i, c) in v.to_array().iter().enumerate() {
-            tmp[i * 4..i * 4 + 4].copy_from_slice(&c.to_le_bytes());
-        }
-        s.write_at(at, &tmp);
-        Ok(())
+        write_vector(&b, offset, v, 3)
     }
 
     #[op]

@@ -20,7 +20,7 @@
 //!   by bit pattern, so `-0` and NaN survive).
 //! - Branches use 16-bit offsets; a function whose branches do not fit is compiled again with
 //!   inverted conditions over 24-bit `JumpX` trampolines.
-//! - `return f(...)` is a `TailCall` (see [`Options::tail_calls`]).
+//! - `return f(...)` is a `TailCall` only with [`Options::tail_calls`] (off by default, as upstream).
 //! - The main chunk's `export` bindings are stored into a fresh table at the end of the chunk,
 //!   frozen with `table.freeze` and returned (as upstream Luau does).
 
@@ -41,6 +41,11 @@ pub trait CompileTarget: Lang {
     fn str_const(s: &[u8]) -> Self::Value;
     /// The language data of a compiled prototype.
     fn proto_data(info: &FuncInfo<'_>) -> Self::ProtoData;
+    /// The class object a class declaration starts from (upstream builds it when the chunk
+    /// loads; `NEW_CLASS` loads it). A target without classes gets a placeholder.
+    fn class_const(shape: &ClassShape<'_>) -> Self::Value {
+        Self::str_const(shape.name)
+    }
 }
 
 /// Facts about a compiled function, for [`CompileTarget::proto_data`].
@@ -62,6 +67,17 @@ pub struct FuncInfo<'a> {
     pub params: Vec<Rc<str>>,
 }
 
+/// The members of a class declaration, as upstream's class shape constant lists them.
+pub struct ClassShape<'a> {
+    pub name: &'a [u8],
+    /// Public properties, in declaration order.
+    pub props: Vec<&'a [u8]>,
+    pub private_props: usize,
+    /// Public methods in declaration order, `__init` last when the class does not define it.
+    pub methods: Vec<&'a [u8]>,
+    pub private_methods: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompileError {
     pub line: u32,
@@ -78,14 +94,14 @@ impl std::error::Error for CompileError {}
 
 #[derive(Clone, Debug)]
 pub struct Options {
-    /// Compile `return f(...)` as a tail call. Upstream Luau never does (stack traces and
-    /// `error` levels keep every frame); turn this off to match that exactly.
+    /// Compile `return f(...)` as a tail call. Off by default: upstream Luau never does (stack
+    /// traces and `error` levels keep every frame).
     pub tail_calls: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { tail_calls: true }
+        Options { tail_calls: false }
     }
 }
 
@@ -106,7 +122,8 @@ pub fn compile_with<L: CompileTarget>(
         cell: vec![false; chunk.upvals.len()],
         konst: vec![None; chunk.upvals.len()],
     };
-    compile_func::<L>(chunk, chunk_name, chunk_name, opts, &up, true)
+    let shapes = crate::shape::analyze(chunk);
+    compile_func::<L>(chunk, chunk_name, chunk_name, opts, &shapes, &up, true)
 }
 
 /// Parse and compile source text.
@@ -198,13 +215,14 @@ fn compile_func<L: CompileTarget>(
     name: &str,
     chunk: &str,
     opts: &Options,
+    shapes: &crate::shape::Analysis,
     up: &Upvals,
     main: bool,
 ) -> Result<Rc<Proto<L>>, CompileError> {
-    match Func::<L>::new(f, name, chunk, opts, up, main, false).run() {
+    match Func::<L>::new(f, name, chunk, opts, shapes, up, main, false).run() {
         Ok(p) => Ok(p),
         Err(Fail::Err(e)) => Err(e),
-        Err(Fail::Far) => match Func::<L>::new(f, name, chunk, opts, up, main, true).run() {
+        Err(Fail::Far) => match Func::<L>::new(f, name, chunk, opts, shapes, up, main, true).run() {
             Ok(p) => Ok(p),
             Err(Fail::Err(e)) => Err(e),
             Err(Fail::Far) => Err(CompileError {
@@ -229,6 +247,8 @@ enum Lv {
     Global(u32),
     Field(u8, u32),
     Index(u8, u8),
+    /// A private member: object, class, [`extops::GET_PRIVATE`] aux word.
+    Private(u8, u8, u32),
 }
 
 struct Func<'a, L: CompileTarget> {
@@ -237,6 +257,7 @@ struct Func<'a, L: CompileTarget> {
     name: &'a str,
     chunk: &'a str,
     opts: &'a Options,
+    shapes: &'a crate::shape::Analysis,
     main: bool,
     far: bool,
     reg: Vec<u8>,
@@ -246,6 +267,8 @@ struct Func<'a, L: CompileTarget> {
     free: usize,
     max: usize,
     kmap: HashMap<KKey, u32>,
+    /// Import paths to their [`extops::GET_IMPORT`] constant.
+    imports: HashMap<Vec<Rc<[u8]>>, u32>,
     loops: Vec<Loop>,
 }
 
@@ -255,6 +278,7 @@ impl<'a, L: CompileTarget> Func<'a, L> {
         name: &'a str,
         chunk: &'a str,
         opts: &'a Options,
+        shapes: &'a crate::shape::Analysis,
         up: &'a Upvals,
         main: bool,
         far: bool,
@@ -266,6 +290,7 @@ impl<'a, L: CompileTarget> Func<'a, L> {
             name,
             chunk,
             opts,
+            shapes,
             main,
             far,
             reg: vec![NO_REG; f.locals.len()],
@@ -275,6 +300,7 @@ impl<'a, L: CompileTarget> Func<'a, L> {
             free: 0,
             max: 0,
             kmap: HashMap::new(),
+            imports: HashMap::new(),
             loops: Vec::new(),
         }
     }
@@ -394,6 +420,54 @@ impl<'a, L: CompileTarget> Func<'a, L> {
 
     fn kstr(&mut self, s: &[u8]) -> u32 {
         self.konst(&Const::Str(s.into()))
+    }
+
+    /// The import path of a global or a `g.a` / `g.a.b` chain from a global the chunk never
+    /// assigns (upstream's `canImport` / `canImportChain`; `_G` is mutable).
+    fn import_path(&self, e: &Expr) -> Option<Vec<Rc<[u8]>>> {
+        let written = |n: &Rc<str>| self.shapes.written.contains(n);
+        let root = |o: &Expr| match &o.kind {
+            ExprKind::Global(n) if !written(n) && &**n != "_G" => Some(Rc::<[u8]>::from(n.as_bytes())),
+            _ => None,
+        };
+        let key = |k: &Expr| match &k.kind {
+            ExprKind::Str(s) => Some(s.clone()),
+            _ => None,
+        };
+        match &e.kind {
+            ExprKind::Global(n) if !written(n) => Some(vec![n.as_bytes().into()]),
+            ExprKind::Index(o, k) => {
+                let k = key(k)?;
+                if let Some(r) = root(o) {
+                    return Some(vec![r, k]);
+                }
+                let ExprKind::Index(o2, k2) = &o.kind else { return None };
+                Some(vec![root(o2)?, key(k2)?, k])
+            }
+            _ => None,
+        }
+    }
+
+    /// Load an importable global (chain) into `t` with [`extops::GET_IMPORT`]; false when `e` is
+    /// not one.
+    fn import(&mut self, e: &Expr, t: u8) -> bool {
+        let Some(path) = self.import_path(e) else { return false };
+        let n = path.len();
+        let k = match self.imports.get(&path) {
+            Some(&k) => k,
+            None => {
+                let k = self.b.konst(L::Value::default());
+                for p in &path {
+                    self.b.konst(L::str_const(p));
+                }
+                self.imports.insert(path, k);
+                k
+            }
+        };
+        self.at(e.line);
+        self.b.ext(extops::GET_IMPORT, t, 0, n as u8);
+        self.b.aux(k);
+        true
     }
 
     fn load_const(&mut self, r: u8, c: &Const) {
@@ -585,10 +659,10 @@ impl<'a, L: CompileTarget> Func<'a, L> {
             ExprKind::Function(f) => self.closure(f, None, t, e.line)?,
             ExprKind::Table(fields) => {
                 if temp {
-                    self.table(fields, t, e.line)?;
+                    self.table(e, fields, t, e.line)?;
                 } else {
                     let r = self.alloc(1, e.line)?;
-                    self.table(fields, r, e.line)?;
+                    self.table(e, fields, r, e.line)?;
                     self.mov(t, r);
                 }
             }
@@ -654,6 +728,7 @@ impl<'a, L: CompileTarget> Func<'a, L> {
                 };
                 self.b.abc(op, t, *i as u8, 0);
             }
+            ExprKind::Global(_) | ExprKind::Index(..) if self.import(e, t) => {}
             ExprKind::Global(n) => {
                 let k = self.kstr(n.as_bytes());
                 self.b.keyed(Op::GetGlobal, t, 0, k);
@@ -673,7 +748,15 @@ impl<'a, L: CompileTarget> Func<'a, L> {
                     }
                 }
             }
-            ExprKind::Call(..) | ExprKind::Method(..) => {
+            ExprKind::Private(o, r) => {
+                let (cls, aux) = self.private_target(r, e.line)?;
+                let o = self.expr_any(o)?;
+                let c = self.expr_any(cls)?;
+                self.at(e.line);
+                self.b.ext(extops::GET_PRIVATE, t, o, c);
+                self.b.aux(aux);
+            }
+            ExprKind::Call(..) | ExprKind::Method(..) | ExprKind::PrivateMethod(..) => {
                 if temp && t as usize + 1 == self.free {
                     self.set_free(t as usize);
                     self.call_at(e, t, 1, false)?;
@@ -822,17 +905,55 @@ impl<'a, L: CompileTarget> Func<'a, L> {
         Ok(())
     }
 
-    fn table(&mut self, fields: &[TableField], t: u8, line: u32) -> R<()> {
-        let items = fields
+    /// The `(array, hash)` sizes upstream's compiler allocates a table constructor with.
+    fn table_alloc(&self, e: &Expr, fields: &[TableField]) -> (usize, usize) {
+        if fields.is_empty() {
+            let s = self.shapes.shapes.get(&(e as *const Expr as usize)).copied().unwrap_or_default();
+            return (s.0 as usize, s.1 as usize);
+        }
+        let items = fields.iter().filter(|f| matches!(f, TableField::Item(_))).count();
+        let mut hash = fields.len() - items;
+        let str_key = |k: &Expr| matches!(k.kind, ExprKind::Str(_));
+        let records = fields
             .iter()
-            .filter(|f| matches!(f, TableField::Item(_)))
+            .filter(|f| matches!(f, TableField::Pair(k, _) if str_key(k)))
             .count();
-        let pairs = fields.len() - items;
-        let multi_tail = matches!(fields.last(), Some(TableField::Item(e)) if e.is_multi());
-        let array = if multi_tail { items - 1 } else { items };
+        let mut index = 0usize;
+        if items == 0 && hash > 0 {
+            for f in fields {
+                if let TableField::Pair(k, _) = f {
+                    if self.const_of(k) == Some(Const::Num((index + 1) as f64)) {
+                        index += 1;
+                    }
+                }
+            }
+            if hash == records + index {
+                hash = records;
+            } else {
+                index = 0;
+            }
+        }
+        if items == 0 && index == 0 && hash == records && (1..=32).contains(&records) {
+            // A template table (`DUPTABLE`) is sized by its distinct keys.
+            let mut seen: Vec<&[u8]> = Vec::new();
+            for f in fields {
+                if let TableField::Pair(Expr { kind: ExprKind::Str(s), .. }, _) = f {
+                    if !seen.contains(&&s[..]) {
+                        seen.push(s);
+                    }
+                }
+            }
+            return (0, seen.len());
+        }
+        let vararg_tail = matches!(fields.last(), Some(TableField::Item(Expr { kind: ExprKind::Vararg, .. })));
+        (items - vararg_tail as usize + index, hash)
+    }
+
+    fn table(&mut self, e: &Expr, fields: &[TableField], t: u8, line: u32) -> R<()> {
+        let (array, hash) = self.table_alloc(e, fields);
         self.at(line);
         self.b.ext(extops::NEW_TABLE, t, 0, 0);
-        self.b.aux(extops::table_sizes(array, pairs));
+        self.b.aux(extops::table_sizes(array, hash));
         let start = self.free;
         let mut index = 1usize;
         let mut pending = 0usize;
@@ -1027,6 +1148,21 @@ impl<'a, L: CompileTarget> Func<'a, L> {
                     _ => return self.fail(e.line, "Out of registers: too many arguments"),
                 }
             }
+            ExprKind::PrivateMethod(o, r, args) => {
+                let (cls, aux) = self.private_target(r, e.line)?;
+                self.alloc(2, e.line)?;
+                let o = self.expr_any(o)?;
+                let c = self.expr_any(cls)?;
+                self.at(e.line);
+                self.b.ext(extops::GET_PRIVATE, base, o, c);
+                self.b.aux(aux | extops::PRIVATE_NAMECALL);
+                self.set_free(base as usize + 2);
+                match self.args(args)? {
+                    0 => 0,
+                    b if b < 255 => b + 1,
+                    _ => return self.fail(e.line, "Out of registers: too many arguments"),
+                }
+            }
             ExprKind::Vararg => {
                 if want != 0 {
                     self.at(e.line);
@@ -1133,6 +1269,7 @@ impl<'a, L: CompileTarget> Func<'a, L> {
             name.unwrap_or(&f.name),
             self.chunk,
             self.opts,
+            self.shapes,
             &up,
             false,
         )?;
@@ -1190,8 +1327,26 @@ impl<'a, L: CompileTarget> Func<'a, L> {
                     ),
                 }
             }
+            ExprKind::Private(o, r) => {
+                let (cls, aux) = self.private_target(r, e.line)?;
+                let (o, c) = if fresh {
+                    (self.expr_top(o)?, self.expr_top(cls)?)
+                } else {
+                    (self.expr_any(o)?, self.expr_any(cls)?)
+                };
+                Lv::Private(o, c, aux)
+            }
             _ => return self.fail(e.line, "Assigned expression must be a variable or a field"),
         })
+    }
+
+    /// The class expression and aux word of a resolved private access.
+    fn private_target<'e>(&self, r: &'e PrivateRef, line: u32) -> R<(&'e Expr, u32)> {
+        let Some(res) = r.res.get() else {
+            return self.fail(line, "Attempt to access undefined private field");
+        };
+        let aux = res.index as u32 | (res.is_static as u32) << 8;
+        Ok((&r.classes[res.level as usize], aux))
     }
 
     fn store(&mut self, lv: Lv, v: u8) {
@@ -1211,6 +1366,10 @@ impl<'a, L: CompileTarget> Func<'a, L> {
             }
             Lv::Index(o, k) => {
                 self.b.abc(Op::SetIndex, v, o, k);
+            }
+            Lv::Private(o, c, aux) => {
+                self.b.ext(extops::SET_PRIVATE, v, o, c);
+                self.b.aux(aux);
             }
         }
     }
@@ -1232,6 +1391,10 @@ impl<'a, L: CompileTarget> Func<'a, L> {
             }
             Lv::Index(o, k) => {
                 self.b.abc(Op::GetIndex, t, o, k);
+            }
+            Lv::Private(o, c, aux) => {
+                self.b.ext(extops::GET_PRIVATE, t, o, c);
+                self.b.aux(aux);
             }
         }
     }
@@ -1465,7 +1628,7 @@ impl<'a, L: CompileTarget> Func<'a, L> {
                         self.b.abc(Op::Return, 0, 1, 0);
                     }
                     [e] if self.opts.tail_calls
-                        && matches!(e.kind, ExprKind::Call(..) | ExprKind::Method(..)) =>
+                        && matches!(e.kind, ExprKind::Call(..) | ExprKind::Method(..) | ExprKind::PrivateMethod(..)) =>
                     {
                         let base = self.free as u8;
                         self.call_at(e, base, -1, true)?;
@@ -1646,36 +1809,51 @@ impl<'a, L: CompileTarget> Func<'a, L> {
     }
 
     fn class(&mut self, c: &ClassDecl) -> R<()> {
-        let start = self.free;
         self.at(c.line);
-        // `dst` holds the class object; `boxed` is a local's cell made right after `NEW_CLASS`,
-        // before methods capture it.
-        let (dst, store) = match &c.target {
+        // `dst` receives the class object; `hidden` is the local private accesses in methods read
+        // it from, set right after `NEW_CLASS`, before the methods capture it.
+        let (dst, store, hidden) = match &c.target {
             ClassTarget::Local(id) => {
                 let r = self.declare(*id, c.line)?;
+                let h = self.declare(c.hidden, c.line)?;
                 if self.cell[*id as usize] {
-                    (self.alloc(1, c.line)?, Some(Lv::Cell(r)))
+                    (self.alloc(1, c.line)?, Some(Lv::Cell(r)), h)
                 } else {
-                    (r, None)
+                    (r, None, h)
                 }
             }
-            ClassTarget::Assign(e) => match self.lvalue(e, false)? {
-                Lv::Local(r)
-                    if !c
-                        .extends
-                        .as_ref()
-                        .is_some_and(|x| refers_to_reg(self, x, r)) =>
-                {
-                    (r, None)
-                }
-                lv => (self.alloc(1, c.line)?, Some(lv)),
-            },
+            ClassTarget::Assign(e) => {
+                let h = self.declare(c.hidden, c.line)?;
+                let (dst, store) = match self.lvalue(e, false)? {
+                    Lv::Local(r)
+                        if !c
+                            .extends
+                            .as_ref()
+                            .is_some_and(|x| refers_to_reg(self, x, r)) =>
+                    {
+                        (r, None)
+                    }
+                    lv => (self.alloc(1, c.line)?, Some(lv)),
+                };
+                (dst, store, h)
+            }
         };
         let sup = match &c.extends {
             Some(e) => self.expr_any(e)?,
             None => extops::NO_SUPER,
         };
-        let name = self.kstr(c.name.as_bytes());
+        let mut methods: Vec<&[u8]> = c.methods.iter().filter(|m| m.public).map(|m| m.name.as_bytes()).collect();
+        if !c.methods.iter().any(|m| &*m.name == "__init") {
+            methods.push(b"__init");
+        }
+        let shape = ClassShape {
+            name: c.name.as_bytes(),
+            props: c.fields.iter().filter(|f| f.public).map(|f| f.name.as_bytes()).collect(),
+            private_props: c.fields.iter().filter(|f| !f.public).count(),
+            methods,
+            private_methods: c.methods.iter().filter(|m| !m.public).count(),
+        };
+        let k = self.b.konst(L::class_const(&shape));
         self.at(c.line);
         self.b.ext(
             extops::NEW_CLASS,
@@ -1683,45 +1861,31 @@ impl<'a, L: CompileTarget> Func<'a, L> {
             sup,
             if c.open { extops::CLASS_OPEN } else { 0 },
         );
-        self.b.aux(name);
+        self.b.aux(k);
+        self.mov(hidden, dst);
         if let (ClassTarget::Local(_), Some(Lv::Cell(r))) = (&c.target, store) {
             self.b.abc(Op::NewCell, r, dst, 0);
         }
-        for f in &c.fields {
-            let k = self.kstr(f.name.as_bytes());
-            let vis = if f.public {
-                extops::VIS_PUBLIC
-            } else {
-                extops::VIS_PRIVATE
-            };
-            self.b.ext(extops::CLASS_FIELD, dst, vis, 0);
-            self.b.aux(k);
-        }
+        let mut private_index = 0u32;
         for m in &c.methods {
             let s = self.free;
             let t = self.alloc(1, m.func.line)?;
             self.closure(&m.func, Some(&m.name), t, m.func.line)?;
-            let k = self.kstr(m.name.as_bytes());
-            let vis = if m.public {
-                extops::VIS_PUBLIC
+            let (vis, aux) = if m.public {
+                (extops::VIS_PUBLIC, self.kstr(m.name.as_bytes()))
             } else {
-                extops::VIS_PRIVATE
+                private_index += 1;
+                (extops::VIS_PRIVATE, private_index - 1)
             };
             self.at(m.func.line);
             self.b.ext(extops::CLASS_METHOD, dst, vis, t);
-            self.b.aux(k);
+            self.b.aux(aux);
             self.set_free(s);
         }
-        self.at(c.line);
-        self.b.ext(extops::SEAL_CLASS, dst, 0, 0);
         if let (ClassTarget::Assign(_), Some(lv)) = (&c.target, store) {
             self.store(lv, dst);
         }
-        let keep = match &c.target {
-            ClassTarget::Local(id) => self.reg[*id as usize] as usize + 1,
-            ClassTarget::Assign(_) => start,
-        };
-        self.set_free(keep);
+        self.set_free(hidden as usize + 1);
         Ok(())
     }
 
@@ -1847,6 +2011,15 @@ fn expr_locals(e: &Expr, out: &mut Vec<LocalId>) {
         ExprKind::Un(_, x) | ExprKind::Paren(x) => expr_locals(x, out),
         ExprKind::Call(f, args) | ExprKind::Method(f, _, args) => {
             expr_locals(f, out);
+            args.iter().for_each(|x| expr_locals(x, out));
+        }
+        ExprKind::Private(o, r) => {
+            expr_locals(o, out);
+            r.classes.iter().for_each(|x| expr_locals(x, out));
+        }
+        ExprKind::PrivateMethod(o, r, args) => {
+            expr_locals(o, out);
+            r.classes.iter().for_each(|x| expr_locals(x, out));
             args.iter().for_each(|x| expr_locals(x, out));
         }
         ExprKind::IfElse(arms, els) => {

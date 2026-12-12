@@ -1,8 +1,8 @@
 //! The runtime state natives and the dispatch loop's slow paths run against: globals, the
 //! per-type metatables, the call protocol for natives and the hook through which the loop runs
-//! Luau closures.
+//! Luau closures. The runtime is also the dispatch loop's language (`impl Lang` in `lang`).
 
-use crate::error::{LResult, LuauError};
+use crate::error::{ErrKind, LResult, LuauError};
 use crate::obj::{new_table, table, table_mut, Obj, ObjKind};
 use crate::ops::{get_tm, type_name};
 use crate::table::{Table, Tm};
@@ -10,6 +10,9 @@ use crate::value::Value;
 use lumen_vm::heap::Gc;
 use std::any::TypeId;
 use std::collections::HashMap;
+
+/// The dispatch loop's thread for Luau.
+pub type VmThread = lumen_vm::bytecode::Thread<Runtime>;
 
 /// Runs a Luau closure (installed by the dispatch loop): the callee, its arguments, and the
 /// vector its results go to.
@@ -22,12 +25,17 @@ pub type WhereHook = fn(&Runtime, u32) -> String;
 /// Nesting of native calls before "C stack overflow" (Luau's `LUAI_MAXCCALLS`).
 pub const MAX_NATIVE_DEPTH: u32 = 200;
 
+/// The most frames a thread holds: Luau's `LUAI_MAXCALLS` (20000) call infos, one of which is
+/// the thread's base.
+pub const MAX_CALLS: u32 = 19999;
+
 /// The runtime state (`lua_State` plus its global state). Natives take it as `&mut LuauCtx`.
 pub struct Runtime {
+    /// The global table of the running thread (`getfenv(0)`), and of chunks loaded from now on.
     pub globals: Gc<Obj>,
     pub registry: Gc<Obj>,
     /// Metatables of the types without their own (`string` has one), by `Value` tag.
-    pub type_meta: [Option<Gc<Obj>>; 11],
+    pub type_meta: [Option<Gc<Obj>>; 13],
     pub call_hook: Option<CallHook>,
     pub where_hook: Option<WhereHook>,
     /// Where `print` writes.
@@ -41,6 +49,60 @@ pub struct Runtime {
     /// `math.random`'s PCG32 state and stream.
     pub rng: (u64, u64),
     depth: u32,
+    /// The thread the loop runs on now (the main thread or a resumed coroutine's).
+    pub(crate) th: *mut VmThread,
+    pub(crate) main_th: *mut VmThread,
+    /// How the error being raised came about (see `lang::raise`).
+    pub(crate) err_kind: ErrKind,
+    /// The frames the last error passed, innermost first (`script:line function name`).
+    pub trace: Vec<String>,
+    /// The coroutines being resumed, innermost last.
+    pub(crate) co_stack: Vec<Gc<Obj>>,
+    /// The coroutine `run_main` runs the script on (`coroutine.running()` is nil there, as on
+    /// upstream's main thread).
+    pub(crate) main_co: Option<Gc<Obj>>,
+    /// A native asked to yield its results (`coroutine.yield`).
+    pub(crate) yield_req: bool,
+    /// The values of the yield in progress.
+    pub(crate) yielded: Vec<Value>,
+    /// An error the next resume raises at the suspension point (`lua_resumeerror`).
+    pub(crate) pending_resume_error: Option<Value>,
+    /// The `xpcall` frames (by base slot) whose handler is running.
+    pub(crate) xp_active: Vec<usize>,
+    /// `trace` starts with the native that raised the error being thrown.
+    pub(crate) trace_native: bool,
+    /// The largest single allocation `table.create` may make, in bytes (0: no limit). Upstream's
+    /// conformance runner fails large reallocations to test out-of-memory errors.
+    pub(crate) alloc_limit: usize,
+    /// Allocation (in bytes, roughly) since the last automatic collection; the loop's hooks
+    /// collect once it passes `gc_threshold` ([`Runtime::gc_debt`]).
+    pub(crate) gc_debt: usize,
+    pub(crate) gc_threshold: usize,
+    /// `collectgarbage("stop")`.
+    pub(crate) gc_stopped: bool,
+    /// `collectgarbage("step")` work since the last collection, in bytes.
+    pub(crate) gc_work: usize,
+    /// The continuation of a native yielding through [`Runtime::yield_with`].
+    pub(crate) yield_cont: Option<Cont>,
+    /// [`Runtime::namecall_atom`].
+    pub(crate) namecall: Option<lumen_vm::string::ByteStr>,
+    /// The frames of the coroutine an uncaught error is leaving (`obj::Thread::dead_frames`).
+    pub(crate) dead_frames: Vec<(Value, u32)>,
+    /// `next` and the `ipairs` step, for the generic `for` fast path.
+    pub(crate) next_fn: Option<Gc<Obj>>,
+    pub(crate) inext_fn: Option<Gc<Obj>>,
+    /// Whether the code running is a native (a native it calls has no Luau caller to blame).
+    pub(crate) in_native: bool,
+    /// Nested dispatch loops (natives and metamethods calling Luau).
+    pub(crate) cnest: u32,
+    /// Argument / result vectors for native calls, reused.
+    pub(crate) bufs: Vec<Vec<Value>>,
+    /// Built-in functions written in bytecode (`pcall`, `xpcall`, the native trampoline).
+    pub(crate) lib: Option<crate::lang::LibProtos>,
+    /// How `loadstring` and `require` compile.
+    pub compile_opts: crate::compile::Options,
+    /// `require` resolves relative to this directory.
+    pub script_dir: Option<std::path::PathBuf>,
 }
 
 /// The name natives use for the runtime (`lumen_bind` recognizes `&mut ...Ctx` parameters).
@@ -62,12 +124,15 @@ impl Default for Runtime {
 impl Runtime {
     /// A runtime with empty globals and no libraries.
     pub fn bare() -> Runtime {
+        let mut main = Box::new(VmThread::new());
+        main.set_max_depth(MAX_CALLS);
+        let main = Box::into_raw(main);
         let mut rt = Runtime {
             globals: empty_table(),
             registry: empty_table(),
             type_meta: Default::default(),
-            call_hook: None,
-            where_hook: None,
+            call_hook: Some(crate::lang::call_hook),
+            where_hook: Some(crate::lang::where_hook),
             output: Box::new(|b| {
                 use std::io::Write;
                 let _ = std::io::stdout().write_all(b);
@@ -77,8 +142,36 @@ impl Runtime {
             class_meta: HashMap::new(),
             rng: (0, 0),
             depth: 0,
+            th: main,
+            main_th: main,
+            err_kind: ErrKind::Runtime,
+            trace: Vec::new(),
+            co_stack: Vec::new(),
+            main_co: None,
+            yield_req: false,
+            yielded: Vec::new(),
+            pending_resume_error: None,
+            xp_active: Vec::new(),
+            trace_native: false,
+            alloc_limit: 0,
+            gc_debt: 0,
+            gc_threshold: GC_MIN_THRESHOLD,
+            gc_stopped: false,
+            gc_work: 0,
+            yield_cont: None,
+            namecall: None,
+            dead_frames: Vec::new(),
+            next_fn: None,
+            inext_fn: None,
+            in_native: false,
+            cnest: 0,
+            bufs: Vec::new(),
+            lib: None,
+            compile_opts: crate::compile::Options::default(),
+            script_dir: None,
         };
         crate::stdlib::math::seed(&mut rt, 0);
+        rt.lib = Some(crate::lang::LibProtos::new());
         rt
     }
 
@@ -113,10 +206,19 @@ impl Runtime {
                     }
                     self.depth += 1;
                     let prev = self.callee.replace(g.clone());
+                    let from_native = std::mem::replace(&mut self.in_native, true);
                     let r = nf(self, args, out);
+                    self.in_native = from_native;
                     self.callee = prev;
                     self.depth -= 1;
-                    r
+                    if std::mem::take(&mut self.yield_req) {
+                        return Err(LuauError::rt("attempt to yield across metamethod/C-call boundary"));
+                    }
+                    match r {
+                        // A native called by a native: `luaL_where(1)` names no Luau line.
+                        Err(e) if from_native && e.kind == ErrKind::Runtime => Err(LuauError::thrown(e.value)),
+                        r => r,
+                    }
                 }
                 None => match self.call_hook {
                     Some(h) => h(self, f, args, out),
@@ -172,6 +274,17 @@ impl Runtime {
     pub fn where_(&self, level: u32) -> String {
         self.where_hook.map_or(String::new(), |h| h(self, level))
     }
+
+    /// Whether the running native was called by another native.
+    pub(crate) fn in_nested_native(&self) -> bool {
+        self.depth > 0
+    }
+
+    /// Ask the dispatch loop to suspend the running coroutine when the current native returns,
+    /// yielding its results (`coroutine.yield`).
+    pub fn request_yield(&mut self) {
+        self.yield_req = true;
+    }
 }
 
 impl Drop for Runtime {
@@ -180,6 +293,11 @@ impl Drop for Runtime {
         // runtime's objects die by refcount; anything else waits for a collection.
         self.type_meta = Default::default();
         self.class_meta.clear();
+        self.co_stack.clear();
+        self.main_co = None;
+        // SAFETY: the main thread was boxed by `bare` and nothing runs on it any more.
+        drop(unsafe { Box::from_raw(self.main_th) });
+        self.th = std::ptr::null_mut();
         table_mut(&self.registry).clear();
         let g = table(&self.globals).entries();
         table_mut(&self.globals).clear();
@@ -192,5 +310,72 @@ impl Drop for Runtime {
                 }
             }
         }
+    }
+}
+
+impl Runtime {
+    /// The largest single allocation that succeeds (0: unlimited), as a host's limited allocator.
+    pub fn set_alloc_limit(&mut self, bytes: usize) {
+        self.alloc_limit = bytes;
+        crate::table::set_alloc_limit(bytes);
+    }
+
+    /// Fail with upstream's out-of-memory error when `bytes` exceeds [`Runtime::alloc_limit`].
+    pub fn check_alloc(&self, bytes: usize) -> LResult<()> {
+        if self.alloc_limit != 0 && bytes > self.alloc_limit {
+            return Err(LuauError::thrown(Value::str("not enough memory")));
+        }
+        Ok(())
+    }
+}
+
+/// The least allocation between two automatic collections.
+const GC_MIN_THRESHOLD: usize = 4 << 20;
+
+impl Runtime {
+    /// Count `bytes` of allocation toward the next automatic collection.
+    #[inline]
+    pub(crate) fn gc_debt(&mut self, bytes: usize) {
+        self.gc_debt += bytes;
+    }
+
+    /// Past the threshold, run the cycle collector (so weak tables clear without an explicit
+    /// `collectgarbage`). Called only at the loop's collection points, where no object is
+    /// borrowed.
+    #[inline]
+    pub(crate) fn gc_check(&mut self) {
+        if self.gc_debt > self.gc_threshold && !self.gc_stopped {
+            self.gc_full();
+        }
+    }
+
+    /// The heap size `collectgarbage("count")` reports: the live objects (estimated at 64 bytes
+    /// each) plus what was allocated since the last collection, so it grows and drops as a
+    /// tracing collector's heap does even though most objects are freed as soon as unreferenced.
+    pub fn heap_bytes(&self) -> usize {
+        crate::obj::live_objects().max(0) as usize * 64 + self.gc_debt
+    }
+
+    /// A full collection, then the next threshold (twice the live heap, as upstream's default
+    /// goal of 200%).
+    pub(crate) fn gc_full(&mut self) {
+        crate::obj::collect_garbage();
+        self.gc_debt = 0;
+        self.gc_work = 0;
+        let live = crate::obj::live_objects().max(0) as usize * 64;
+        self.gc_threshold = (2 * live).max(GC_MIN_THRESHOLD);
+    }
+}
+
+/// A native's continuation after it yields (`lua_yield` from a `lua_pushcclosurek` function):
+/// given the resume values, it returns the native call's results.
+pub type Cont = Box<dyn FnOnce(&mut Runtime, &[Value]) -> LResult<Vec<Value>>>;
+
+impl Runtime {
+    /// From a native: yield its results, and when resumed return what `cont` makes of the
+    /// resume values (instead of the resume values themselves).
+    pub fn yield_with(&mut self, cont: Cont) {
+        self.request_yield();
+        self.yield_cont = Some(cont);
     }
 }

@@ -18,6 +18,7 @@ pub const MAX_TAG_LOOP: usize = 100;
 pub fn metatable(rt: &Runtime, v: &Value) -> Option<Gc<Obj>> {
     match v {
         Value::Table(_) | Value::Userdata(_) => own_metatable(v),
+        Value::Class(_) | Value::Object(_) => crate::class::metatable_of(v),
         _ => rt.type_meta[v.tag() as usize].clone(),
     }
 }
@@ -203,6 +204,22 @@ pub fn concat(rt: &mut Runtime, a: &Value, b: &Value) -> LResult<Value> {
 /// `v1 .. v2 .. ... .. vn` (`luaV_concat`): right to left, runs of strings / numbers joined at
 /// once, `__concat` for the rest.
 pub fn concat_all(rt: &mut Runtime, vals: &[Value]) -> LResult<Value> {
+    if vals.iter().all(|v| matches!(v, Value::Str(_) | Value::Num(_))) {
+        let mut out = String::new();
+        let mut bytes: Vec<u8> = Vec::new();
+        for v in vals {
+            match v {
+                Value::Str(s) => bytes.extend_from_slice(s.as_bytes()),
+                Value::Num(n) => {
+                    out.clear();
+                    crate::number::push_num(&mut out, *n);
+                    bytes.extend_from_slice(out.as_bytes());
+                }
+                _ => unreachable!(),
+            }
+        }
+        return Ok(Value::str(bytes));
+    }
     let Some(mut acc) = vals.last().cloned() else {
         return Ok(Value::str(""));
     };
@@ -235,28 +252,27 @@ pub fn eq(rt: &mut Runtime, a: &Value, b: &Value) -> LResult<bool> {
     if a.tag() != b.tag() {
         return Ok(false);
     }
-    if a.raw_eq(b) {
-        return Ok(true);
+    if !matches!(a, Value::Table(_) | Value::Userdata(_) | Value::Object(_)) {
+        return Ok(a.raw_eq(b));
     }
-    if !matches!(a, Value::Table(_) | Value::Userdata(_)) {
-        return Ok(false);
-    }
-    let (m1, m2) = (own_metatable(a), own_metatable(b));
-    let Some(m1) = m1 else { return Ok(false) };
+    // `__eq` runs even for the same object (`luaV_equalval`).
+    let raw = a.raw_eq(b);
+    let (m1, m2) = (metatable(rt, a), metatable(rt, b));
+    let Some(m1) = m1 else { return Ok(raw) };
     let tm1 = table(&m1).get_tm(Tm::Eq);
     if tm1.is_nil() {
-        return Ok(false);
+        return Ok(raw);
     }
     let tm = match m2 {
         Some(m2) if Gc::ptr_eq(&m1, &m2) => tm1,
         Some(m2) => {
             let tm2 = table(&m2).get_tm(Tm::Eq);
             if tm2.is_nil() || !tm1.raw_eq(&tm2) {
-                return Ok(false);
+                return Ok(raw);
             }
             tm1
         }
-        None => return Ok(false),
+        None => return Ok(raw),
     };
     Ok(first_result(rt, &tm, &[a.clone(), b.clone()])?.truthy())
 }
@@ -356,6 +372,9 @@ pub fn index_error(rt: &Runtime, t: &Value, k: &Value) -> LuauError {
 pub fn index(rt: &mut Runtime, t: &Value, k: &Value) -> LResult<Value> {
     let mut cur = t.clone();
     for _ in 0..MAX_TAG_LOOP {
+        if matches!(cur, Value::Object(_) | Value::Class(_)) {
+            return crate::class::index(rt, &cur, k);
+        }
         let tm = if let Value::Table(g) = &cur {
             let (v, meta) = {
                 let tb = table(g);
@@ -393,6 +412,9 @@ pub fn index(rt: &mut Runtime, t: &Value, k: &Value) -> LResult<Value> {
 pub fn set_index(rt: &mut Runtime, t: &Value, k: &Value, v: Value) -> LResult<()> {
     let mut cur = t.clone();
     for _ in 0..MAX_TAG_LOOP {
+        if let Value::Object(_) = cur {
+            return crate::class::set_index(rt, &cur, k, v);
+        }
         let tm = if let Value::Table(g) = &cur {
             let (present, meta, readonly) = {
                 let tb = table(g);
@@ -409,7 +431,7 @@ pub fn set_index(rt: &mut Runtime, t: &Value, k: &Value, v: Value) -> LResult<()
                 }
                 return table_mut(g)
                     .set(k.clone(), v)
-                    .map_err(|e| LuauError::rt(e.message()));
+                    .map_err(|e| e.error());
             }
             tm
         } else {
@@ -434,7 +456,7 @@ pub fn raw_set(t: &Gc<Obj>, k: Value, v: Value) -> LResult<()> {
     if tb.readonly {
         return Err(LuauError::rt("attempt to modify a readonly table"));
     }
-    tb.set(k, v).map_err(|e| LuauError::rt(e.message()))
+    tb.set(k, v).map_err(|e| e.error())
 }
 
 // ---- tostring ------------------------------------------------------------------------------------
