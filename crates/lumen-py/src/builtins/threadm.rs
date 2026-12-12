@@ -12,7 +12,7 @@ pub mod _thread {
     use lumen_common::wait::Waiter;
     use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
-    use std::rc::{Rc, Weak};
+    use std::rc::Rc;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -474,7 +474,7 @@ pub mod _thread {
     /// The `_local` objects alive, so a finishing thread can drop its dicts.
     #[derive(Default)]
     struct LocalRegistry {
-        all: Vec<Weak<Object>>,
+        all: Vec<WeakObj>,
         prune_at: usize,
     }
 
@@ -580,7 +580,7 @@ pub mod _thread {
                     reg.all.retain(|w| w.strong_count() > 0);
                     reg.prune_at = reg.all.len() * 2;
                 }
-                reg.all.push(Rc::downgrade(o));
+                reg.all.push(Obj::downgrade(o));
             }
             Ok(v)
         }
@@ -624,10 +624,10 @@ pub mod _thread {
     /// What a finished thread leaves behind: its dicts in every live `_local` go, and its
     /// sentinel lock (see `_set_sentinel`) is released so that joiners wake up.
     pub fn thread_finished(it: &mut Interp, ident: u64, sentinel: Option<Value>) {
-        let locals: Vec<Rc<Object>> = {
+        let locals: Vec<Obj> = {
             let reg = it.native_state::<LocalRegistry>();
             reg.all.retain(|w| w.strong_count() > 0);
-            reg.all.iter().filter_map(Weak::upgrade).collect()
+            reg.all.iter().filter_map(WeakObj::upgrade).collect()
         };
         for o in locals {
             let Some(local) = Py::<Local>::from_value(it, &Value::Obj(o.clone())) else {
@@ -972,7 +972,7 @@ pub mod _thread {
     fn _excepthook(it: &mut Interp, args: &Value) -> R<()> {
         let expected = except_hook_args_type(it);
         let is_args =
-            matches!(args, Value::Obj(_)) && std::rc::Rc::ptr_eq(&it.type_of(args), &expected);
+            matches!(args, Value::Obj(_)) && Obj::ptr_eq(&it.type_of(args), &expected);
         if !is_args {
             return Err(it.type_error("_thread._excepthook argument type must be ExceptHookArgs"));
         }
@@ -985,7 +985,7 @@ pub mod _thread {
             }
         };
         let system_exit = it.exc_type("SystemExit");
-        if matches!(&exc_type, Value::Obj(t) if Rc::ptr_eq(t, &system_exit)) {
+        if matches!(&exc_type, Value::Obj(t) if Obj::ptr_eq(t, &system_exit)) {
             return Ok(());
         }
         let sys_stderr = it.sys_module.clone().and_then(|m| {

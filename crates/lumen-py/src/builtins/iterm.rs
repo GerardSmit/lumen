@@ -29,7 +29,7 @@ impl<'a> FromArg<'a, PyHost> for IterRef<'a> {
 /// A new iterator of type `cls`: the builtin type `base` itself, or a subclass of it.
 fn new_iter(it: &Interp, cls: &Value, base: &Obj, st: IterState) -> Value {
     match cls {
-        Value::Obj(c) if !std::rc::Rc::ptr_eq(c, base) => {
+        Value::Obj(c) if !Obj::ptr_eq(c, base) => {
             Value::Obj(Object::with_cls(c.clone(), Kind::Iter(RefCell::new(st))))
         }
         _ => it.mk_iter(st),

@@ -6,15 +6,14 @@
 //! implements [`Trace`] is reported / cleared, the rest (numbers, strings, closures, weak
 //! handles) are skipped. A host implements [`Trace`] for its own value types and a [`Visit`]or
 //! that picks its references out of the `&dyn Any` edges; the language-neutral containers below
-//! and `Rc<T>` (reported as an edge, for hosts whose objects are `Rc`s) are provided here.
+//! are provided here.
 
 use std::any::Any;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::rc::Rc;
 
 /// Receives the references a value holds. The target is the host's own handle type (a
-/// `Value`, an `Rc<Object>`, ...); a host's visitor downcasts the ones it knows and ignores the
+/// `Value`, an object handle, ...); a host's visitor downcasts the ones it knows and ignores the
 /// rest.
 pub trait Visit {
     fn edge(&mut self, target: &dyn Any);
@@ -116,13 +115,6 @@ impl<K: Trace, V: Trace> Trace for BTreeMap<K, V> {
     }
     fn clear(&mut self) {
         BTreeMap::clear(self);
-    }
-}
-
-/// A shared handle is one edge: the host decides whether it is one of its objects.
-impl<T: ?Sized + 'static> Trace for Rc<T> {
-    fn trace(&self, v: &mut dyn Visit) {
-        v.edge(self);
     }
 }
 

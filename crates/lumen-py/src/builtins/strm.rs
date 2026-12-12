@@ -9,7 +9,6 @@ use lumen_bind::{FromArg, Host, Passed, Slot};
 use lumen_common::search;
 use lumen_common::smuggle::{code_points, count_code_points, may_contain, push_code_point};
 use lumen_common::ucd::{char_type, flag};
-use std::rc::Rc;
 
 /// A `str` (or subclass instance): the receiver of the str methods.
 #[derive(Clone, Copy)]
@@ -482,7 +481,7 @@ impl Str {
                 )?)
             }
         };
-        if Rc::ptr_eq(cls, &it.types.str_) {
+        if Obj::ptr_eq(cls, &it.types.str_) {
             return Ok(v);
         }
         let s = v.as_str().unwrap_or("").to_string();

@@ -66,7 +66,7 @@ pub mod _random {
             let exact = {
                 let base = type_object::<Random>(it);
                 let t = it.type_of(slf.0.value());
-                std::rc::Rc::ptr_eq(&t, &base)
+                Obj::ptr_eq(&t, &base)
             };
             if exact && !kwargs.is_empty() {
                 return Err(it.type_error("Random() takes no keyword arguments"));

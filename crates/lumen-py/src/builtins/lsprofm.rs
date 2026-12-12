@@ -73,7 +73,7 @@ impl Entry {
 
 fn code_key(code: &Value) -> Option<Key> {
     match code {
-        Value::Obj(o) if matches!(o.kind, Kind::Code(_)) => Some((std::rc::Rc::as_ptr(o) as usize, 0)),
+        Value::Obj(o) if matches!(o.kind, Kind::Code(_)) => Some((Obj::as_ptr(o) as usize, 0)),
         _ => None,
     }
 }

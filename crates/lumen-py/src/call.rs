@@ -630,7 +630,7 @@ impl Interp {
         if let Some(v) = send {
             frame.stack.push(v);
         }
-        frame.generator = Some(Rc::downgrade(g));
+        frame.generator = Some(Obj::downgrade(g));
         frame.entry = if throw.is_some() {
             crate::trace::ENTRY_THROW
         } else if frame.pc == 0 {

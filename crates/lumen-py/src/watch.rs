@@ -11,7 +11,7 @@ use crate::dict::PyDict;
 use crate::object::*;
 use crate::vm::Interp;
 use std::cell::{Cell, RefCell};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 pub const MAX_WATCHERS: usize = 8;
 
@@ -115,7 +115,7 @@ thread_local! {
     static TABLE: RefCell<[[Option<Callback>; MAX_WATCHERS]; 4]> = RefCell::new(Default::default());
     static QUEUE: RefCell<Vec<Queued>> = const { RefCell::new(Vec::new()) };
     static PENDING: Cell<bool> = const { Cell::new(false) };
-    static WATCHED_DICTS: RefCell<Vec<(usize, Weak<Object>)>> = const { RefCell::new(Vec::new()) };
+    static WATCHED_DICTS: RefCell<Vec<(usize, WeakObj)>> = const { RefCell::new(Vec::new()) };
     static CLEAR_EPOCH: Cell<u32> = const { Cell::new(1) };
     static NEXT_TAG: Cell<u32> = const { Cell::new(1) };
     static FUNC_WATCHED: Cell<bool> = const { Cell::new(false) };
@@ -128,7 +128,7 @@ pub(crate) struct WatchState {
     table: [[Option<Callback>; MAX_WATCHERS]; 4],
     queue: Vec<Queued>,
     pending: bool,
-    watched_dicts: Vec<(usize, Weak<Object>)>,
+    watched_dicts: Vec<(usize, WeakObj)>,
     clear_epoch: u32,
     next_tag: u32,
     func_watched: bool,
@@ -237,7 +237,7 @@ pub fn watch_dict(it: &mut Interp, id: i64, dict: &Value) -> R<()> {
         let mut w = w.borrow_mut();
         w.retain(|(_, o)| o.strong_count() > 0);
         if !w.iter().any(|(a, _)| *a == addr) {
-            w.push((addr, Rc::downgrade(o)));
+            w.push((addr, Obj::downgrade(o)));
         }
     });
     Ok(())
@@ -342,7 +342,7 @@ impl Interp {
         if version_of(td) == 0 {
             return;
         }
-        let subs: Vec<Obj> = self.subclass_registry.iter().filter_map(Weak::upgrade).filter(|s| s.type_data().is_some_and(|d| d.bases.borrow().iter().any(|b| Rc::ptr_eq(b, ty)))).collect();
+        let subs: Vec<Obj> = self.subclass_registry.iter().filter_map(WeakObj::upgrade).filter(|s| s.type_data().is_some_and(|d| d.bases.borrow().iter().any(|b| Obj::ptr_eq(b, ty)))).collect();
         for s in subs {
             self.type_modified(&s);
         }
@@ -362,7 +362,7 @@ impl Interp {
     pub fn type_call_changed(&mut self, ty: &Obj) {
         let Kind::Type(td) = &ty.kind else { return };
         td.flags.set(td.flags.get() & !TF_VECTORCALL);
-        let subs: Vec<Obj> = self.subclass_registry.iter().filter_map(Weak::upgrade).filter(|s| s.type_data().is_some_and(|d| d.bases.borrow().first().is_some_and(|b| Rc::ptr_eq(b, ty)))).collect();
+        let subs: Vec<Obj> = self.subclass_registry.iter().filter_map(WeakObj::upgrade).filter(|s| s.type_data().is_some_and(|d| d.bases.borrow().first().is_some_and(|b| Obj::ptr_eq(b, ty)))).collect();
         for s in subs {
             let own_call = s.dict.borrow().as_ref().is_some_and(|d| matches!(&d.kind, Kind::Dict(d) if d.borrow().find_str(crate::object::hash_str("__call__"), "__call__").is_some()));
             if !own_call {

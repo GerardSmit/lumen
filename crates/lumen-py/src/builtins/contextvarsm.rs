@@ -3,11 +3,10 @@
 
 use crate::bind::This;
 use crate::object::*;
-use std::rc::Rc;
 
 fn same(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        (Value::Obj(a), Value::Obj(b)) => Rc::ptr_eq(a, b),
+        (Value::Obj(a), Value::Obj(b)) => Obj::ptr_eq(a, b),
         _ => false,
     }
 }

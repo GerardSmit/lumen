@@ -117,7 +117,7 @@ pub mod marshal {
                 self.out.push(code);
                 return false;
             }
-            let key = std::rc::Rc::as_ptr(o);
+            let key = Obj::as_ptr(o);
             if let Some(&i) = self.seen.get(&key) {
                 self.out.push(b'r');
                 self.long(i);
@@ -176,7 +176,7 @@ pub mod marshal {
                 Value::NotImplemented => return Err(unmarshallable(it)),
                 Value::Obj(o) => {
                     let stop = it.exc_type("StopIteration");
-                    if std::rc::Rc::ptr_eq(o, &stop) {
+                    if Obj::ptr_eq(o, &stop) {
                         self.out.push(b'S');
                         return Ok(());
                     }

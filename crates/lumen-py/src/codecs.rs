@@ -1767,7 +1767,7 @@ pub fn unregister(it: &mut Interp, f: &Value) {
 /// `_PyCodec_LookupTextEncoding`).
 pub fn lookup_text(it: &mut Interp, encoding: &str, alternate: &str) -> R<Value> {
     let codec = lookup(it, encoding)?;
-    let exact_tuple = std::rc::Rc::ptr_eq(&it.type_of(&codec), &it.types.tuple);
+    let exact_tuple = Obj::ptr_eq(&it.type_of(&codec), &it.types.tuple);
     if !exact_tuple {
         if let Ok(flag) = it.get_attr_str(&codec, "_is_text_encoding") {
             if !it.truthy(&flag)? {

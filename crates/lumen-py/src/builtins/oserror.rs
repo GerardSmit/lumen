@@ -5,7 +5,6 @@
 use crate::object::*;
 use crate::platform::IoError;
 use crate::vm::*;
-use std::rc::Rc;
 
 use crate::bind::{Exc, KwArgs, This};
 
@@ -75,7 +74,7 @@ fn init_fields(it: &mut Interp, e: &Obj, args: &[Value]) -> R<()> {
         dict_set_str(&d, "errno", args[0].clone());
         dict_set_str(&d, "strerror", args[1].clone());
         if let Some(f) = args.get(2).filter(|f| !f.is_none()) {
-            let exact_blocking = Rc::ptr_eq(&it.type_of_obj(e), &it.exc_type("BlockingIOError"));
+            let exact_blocking = Obj::ptr_eq(&it.type_of_obj(e), &it.exc_type("BlockingIOError"));
             if exact_blocking && is_number(f) {
                 let n = match f {
                     Value::Float(_) => {
@@ -122,7 +121,7 @@ impl OSErrorType {
                 let n = it.type_name(cls);
                 return Err(it.type_error(&format!("{}() takes no keyword arguments", n)));
             }
-            if Rc::ptr_eq(cls, &it.exc_type("OSError")) && (2..=5).contains(&args.len()) {
+            if Obj::ptr_eq(cls, &it.exc_type("OSError")) && (2..=5).contains(&args.len()) {
                 let mapped = args[0]
                     .as_bigint()
                     .and_then(|b| b.to_i64())

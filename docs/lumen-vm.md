@@ -69,6 +69,8 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
     so a huge payload is marked in bounded steps. `Visitor` is monomorphized per phase.
   - `fn clear(&mut self)`: drop the payload's references (the object is garbage).
   - `fn sweep_weak(&mut self, is_garbage)`: drop weak / guarded edges into the garbage.
+  - `clear_box` / `sweep_weak_box`: how the collector reaches those two from a box (default: a
+    mutable borrow). A `SharedPayload` overrides them to work through interior mutability.
   - `SLOT_SIZES` / `SLOT_ALIGN`: slot classes with inline tails (JS: inline property / element
     slots; default: the bare box only). Checked at compile time.
   - `unsafe fn drop_in_box` (JS fast teardown) and `LAST_BUT_ONE` + `unsafe fn last_but_one`
@@ -77,29 +79,50 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
     owned and typed by `lumen-vm` but sits in the payload's padding: the header is the 8-byte
     JIT contract (value at offset 8), and a field after the payload would cost 8 bytes per JS
     object.
+- `unsafe trait SharedPayload`: a payload only ever accessed shared (every mutable field a
+  `Cell` / `RefCell`; Python's `Object`). Its boxes hand out `&T` without borrow-flag traffic
+  (`GcBox::get`), the way `Rc<T>` does; the contract is that nothing borrows such a box mutably
+  (`Gc::get_mut`, which needs the sole handle, stays allowed). `GcBox::get_mut` reaches the payload
+  of an exclusively borrowed box.
 - `Heap<T>`: the slab (256 KiB size-aligned chunks, one class-wide free list per slot class,
   trim / release, Windows reserve / commit, `absorb`, live enumeration, purge after refcount
   frees) and its `RealmCounters` (`LiveCount`, chunks, coroutine time; `HeapStats` reads them
   from any thread). `unsafe fn new`: a heap must not move once it allocated.
 - `thread_state!`: declares the per-thread binding of a language's heap state type (`with`,
-  `take` / `put` so Python can move it with the GIL, `swap` so JS coroutine workers enter their
-  driver's heap, `handle`, `alive`).
-- Deferred drop: bounded recursion depth, one pending queue for every payload type.
+  `try_with` (never creates a state: for destructors), `take` / `put` so Python can move it with
+  the GIL, `swap` so JS coroutine workers enter their driver's heap, `handle`, `alive`).
+- Deferred drop: bounded recursion depth, one pending queue for every payload type. Below the
+  nesting limit (64) an object is torn down in place the moment its count reaches zero, so
+  refcount death stays deterministic (Python's `__del__` / weakref-callback timing); only a
+  teardown nested deeper is queued and runs as the outermost drop returns.
 
 ### `collect`
-- `fn collect<T: GcPayload, H: CollectHost<T>>(heap: &Heap<T>, host: &mut H) -> Stats`.
+- `fn collect<T: GcPayload, H: CollectHost<T>>(heap: &Heap<T>, host: &mut H) -> Stats`: the whole
+  heap. `fn collect_set(heap, set: &mut Vec<Gc<T>>, host) -> Stats`: the same phases over an
+  explicit candidate set (scratch bit `in set`; references from outside the set count as
+  external, nothing outside is traced or touched), leaving the survivors in `set`; the heap is
+  not trimmed. Cost is proportional to the set, which is what young generations need.
 - Phases: count internal edges over every live box (scratch in the box), roots
   (`strong > internal`, plus `host.extra_roots`), mark (strong edges; guarded edges once their
   guard is marked; weak edges never; host node kinds through `mark_step` and conditional edges
   through `fixpoint`, to a fixpoint), `host.weak_pass`, hold the garbage, `sweep_weak` on
   reachable weak holders, finalizers (`host.finalize(garbage)` when `H::FINALIZES`, then a
-  resurrection recheck over payload edges), `evict_all` / `evict`, clear every garbage payload
-  while holding it, drop, trim.
+  resurrection recheck over payload edges), `retain` (the host keeps some garbage uncleared:
+  Python's `gc.garbage` under `DEBUG_SAVEALL`), `evict_all` / `evict`, clear every garbage
+  payload while holding it, drop, trim. `Stats { marked, garbage, resurrected, retained }`.
 - `CollectHost<T>` (every hook optional): `count_node` / `extra_edges` (side tables, JS
   scopes), `extra_roots`, `trace_node`, `mark_step`, `fixpoint`, `weak_pass`, `finalize`,
-  `evict_all`, `evict`, `after_clear`, `after_drop`, `after_sweep`, `reset_scratch`,
+  `retain`, `evict_all`, `evict`, `after_clear`, `after_drop`, `after_sweep`, `reset_scratch`,
   `record_parents`. `Counter` / `Marker` are the visitors a host feeds edges to.
-- Generational schedule from `lumen_common::cycle::Generations`.
+- `collect::generations`: CPython's generational layer, generic over a `Generational` payload
+  (a `GenSlot` field: list index, generation, tracking sequence number, a spare flag byte).
+  `Generations<T>` keeps the lists of generations 0-2 and the permanent one (raw box pointers;
+  a payload untracks in its `Drop`), the allocation-count schedule of
+  `lumen_common::cycle::Generations` (counts, thresholds, long-lived heuristic, per-generation
+  stats), `track` / `untrack` / `freed`, `members`, `freeze` / `unfreeze`, enable / due /
+  re-entry flags, and `collect(heap, gen, host, keep)`: generations `0..=gen` as one
+  `collect_set`, survivors promoted, young collections never walk the old heap. Python's `gc`
+  module is a thin layer over it.
 
 ### `value`
 - `ValueLayout` contract (size 16, tag offset 0, payload offset 8) with compile-time checks a

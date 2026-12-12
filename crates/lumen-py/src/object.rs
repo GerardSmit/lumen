@@ -7,10 +7,98 @@ use crate::vm::{Frame, Interp};
 pub use lumen_common::buffer::ByteStore;
 use std::cell::{Cell, RefCell};
 use lumen_vm::string::index::{CodePoints, PosIndex};
+use lumen_vm::collect::generations::GenSlot;
+use lumen_vm::heap::{Gc, GcBox, GcScratch, WeakGc};
 use lumen_vm::string::Utf8Str;
 use std::rc::Rc;
 
-pub type Obj = Rc<Object>;
+/// A Python object handle: a counted reference into the interpreter's heap
+/// ([`crate::heap::PyHeap`]). It derefs straight to the [`Object`] payload, which is only
+/// ever accessed shared (every mutable field is a `Cell` / `RefCell`), as an `Rc<Object>` did.
+#[repr(transparent)]
+#[derive(Clone)]
+pub struct Obj(Gc<Object>);
+
+impl std::ops::Deref for Obj {
+    type Target = Object;
+    #[inline(always)]
+    fn deref(&self) -> &Object {
+        self.0.get()
+    }
+}
+
+impl Obj {
+    #[inline(always)]
+    pub(crate) fn from_gc(g: Gc<Object>) -> Obj {
+        Obj(g)
+    }
+
+    #[inline(always)]
+    pub fn gc(&self) -> &Gc<Object> {
+        &self.0
+    }
+
+    /// The heap box (the collector's view of the object).
+    #[inline(always)]
+    pub fn gc_box(&self) -> &GcBox<Object> {
+        &self.0
+    }
+
+    #[inline(always)]
+    pub fn ptr_eq(a: &Obj, b: &Obj) -> bool {
+        Gc::ptr_eq(&a.0, &b.0)
+    }
+
+    /// The payload's address: stable for the object's lifetime, usable as an identity.
+    #[inline(always)]
+    pub fn as_ptr(this: &Obj) -> *const Object {
+        this.0.as_ptr()
+    }
+
+    #[inline]
+    pub fn downgrade(this: &Obj) -> WeakObj {
+        WeakObj(Gc::downgrade(&this.0))
+    }
+
+    #[inline]
+    pub fn strong_count(this: &Obj) -> usize {
+        Gc::strong_count(&this.0)
+    }
+
+    /// The payload, mutably, when this is the only handle (and no weak one exists).
+    #[inline]
+    pub fn get_mut(this: &mut Obj) -> Option<&mut Object> {
+        Gc::get_mut(&mut this.0).map(GcBox::get_mut)
+    }
+}
+
+/// A weak [`Obj`]: upgrades while the object is alive.
+#[repr(transparent)]
+#[derive(Clone, Default)]
+pub struct WeakObj(WeakGc<Object>);
+
+impl WeakObj {
+    #[inline]
+    pub fn new() -> WeakObj {
+        WeakObj(WeakGc::new())
+    }
+
+    #[inline]
+    pub fn upgrade(&self) -> Option<Obj> {
+        self.0.upgrade().map(Obj)
+    }
+
+    #[inline]
+    pub fn strong_count(&self) -> usize {
+        self.0.strong_count()
+    }
+
+    #[inline]
+    pub fn ptr_eq(&self, other: &WeakObj) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
 pub type R<T> = Result<T, Obj>;
 pub type NativeFn = fn(&mut Interp, &[Value], &[(Obj, Value)]) -> R<Value>;
 
@@ -36,13 +124,11 @@ pub struct Object {
     pub kind: Kind,
 }
 
-/// The cycle collector's per-object state: the slot in its generation list, the generation
-/// (`gc::UNTRACKED` when not in any list), an allocation sequence number and flag bits.
+/// The collector's per-object state: the place in the generation lists (whose `flags` byte
+/// holds `GC_FINALIZED`) and the collector's scratch word.
 pub struct GcCell {
-    pub idx: Cell<u32>,
-    pub seq: Cell<u32>,
-    pub gen: Cell<u8>,
-    pub flags: Cell<u8>,
+    pub slot: GenSlot,
+    pub scratch: GcScratch,
 }
 
 /// `__del__` / generator finalization already ran (PEP 442: it runs once per object).
@@ -51,10 +137,8 @@ pub const GC_FINALIZED: u8 = 1;
 impl GcCell {
     pub const fn new() -> GcCell {
         GcCell {
-            idx: Cell::new(0),
-            seq: Cell::new(0),
-            gen: Cell::new(0),
-            flags: Cell::new(0),
+            slot: GenSlot::new(),
+            scratch: GcScratch::new(),
         }
     }
 }
@@ -112,10 +196,10 @@ impl Object {
 impl Drop for Object {
     fn drop(&mut self) {
         crate::watch::object_dropped(self);
-        if self.gc.idx.get() != 0 {
-            crate::gc::untrack(self);
+        if self.gc.slot.is_tracked() {
+            crate::heap::freed(self);
         }
-        if self.gc.flags.get() & GC_FINALIZED == 0 && crate::gc::defer_finalizer(self) {
+        if self.gc.slot.flags.get() & GC_FINALIZED == 0 && crate::collect::defer_finalizer(self) {
             return;
         }
         let id = self.id.get();
@@ -534,11 +618,12 @@ impl Object {
     #[inline]
     pub fn alloc(o: Object) -> Obj {
         let track = o.cls.is_some() || o.dict.borrow().is_some() || kind_tracked(&o.kind);
-        let rc = Rc::new(o);
-        if track {
-            crate::gc::track(&rc);
-        }
-        rc
+        crate::heap::alloc(o, track)
+    }
+
+    /// Allocates `o` without tracking it (builtin static types, as in CPython).
+    pub fn alloc_untracked(o: Object) -> Obj {
+        crate::heap::alloc(o, false)
     }
 
     pub fn new(kind: Kind) -> Obj {
@@ -697,7 +782,7 @@ impl Value {
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Int(a), Value::Int(b)) => a == b,
             (Value::Float(a), Value::Float(b)) => a.to_bits() == b.to_bits(),
-            (Value::Obj(a), Value::Obj(b)) => Rc::ptr_eq(a, b),
+            (Value::Obj(a), Value::Obj(b)) => Obj::ptr_eq(a, b),
             _ => false,
         }
     }

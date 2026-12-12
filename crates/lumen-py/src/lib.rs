@@ -2,7 +2,7 @@
 //!
 //! Pipeline: lexer (tokens, including INDENT/DEDENT), parser (`ast::Module`), compiler
 //! (symbol tables then bytecode) and a stack VM with heap-allocated frames, so generators and
-//! coroutines suspend by keeping their frame. Objects are reference counted (`Rc`), which gives
+//! coroutines suspend by keeping their frame. Objects are reference counted (`lumen_vm` heap boxes), which gives
 //! CPython-like deterministic finalization.
 
 extern crate self as lumen_py;
@@ -21,8 +21,8 @@ pub mod digits;
 pub mod exc;
 pub mod fmath;
 pub mod frozen;
-pub mod gc;
-pub mod gc_traverse;
+pub mod collect;
+pub mod heap;
 pub mod import;
 pub mod iter;
 pub mod jump;

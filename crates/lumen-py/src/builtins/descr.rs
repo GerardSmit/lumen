@@ -6,7 +6,6 @@ use crate::ast::{BinOp, CmpOp};
 use crate::bind::{type_object, KwArgs, Py, This};
 use crate::object::*;
 use crate::vm::*;
-use std::rc::Rc;
 
 #[lumen_bind::class(name = "mappingproxy")]
 pub struct ProxyOf {
@@ -308,7 +307,7 @@ impl ModuleType {
             unreachable!("checked by the entry")
         };
         let m = it.new_module("");
-        if Rc::ptr_eq(cls, &it.types.module) {
+        if Obj::ptr_eq(cls, &it.types.module) {
             return Value::Obj(m);
         }
         let d = it.module_dict(&m);

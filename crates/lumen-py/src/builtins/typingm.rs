@@ -755,7 +755,7 @@ fn psattr_cmp(
     negate: bool,
 ) -> R<Value> {
     let (t1, t2) = (it.type_of(a), it.type_of(b));
-    if !std::rc::Rc::ptr_eq(&t1, &t2) {
+    if !Obj::ptr_eq(&t1, &t2) {
         return Ok(Value::NotImplemented);
     }
     let (Some(o1), Some(o2)) = (origin(a), origin(b)) else {

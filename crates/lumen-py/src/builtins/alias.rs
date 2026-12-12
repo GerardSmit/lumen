@@ -5,7 +5,6 @@ use crate::ast::CmpOp;
 use crate::bind::{type_object, KwArgs, Py, This};
 use crate::object::*;
 use crate::vm::*;
-use std::rc::Rc;
 
 /// Represent a PEP 585 generic type
 ///
@@ -89,7 +88,7 @@ impl Interp {
             return Ok("None".into());
         }
         if let Value::Obj(o) = v {
-            if matches!(o.kind, Kind::Type(_)) && Rc::ptr_eq(o, &self.types.none_type) {
+            if matches!(o.kind, Kind::Type(_)) && Obj::ptr_eq(o, &self.types.none_type) {
                 return Ok("None".into());
             }
             let has_origin = self.get_attr_str(v, "__origin__").is_ok()
@@ -183,7 +182,7 @@ impl Interp {
         let fast =
             with_opaque::<AliasData, _>(arg, |d| (d.starred, d.origin.clone(), d.args.clone()));
         if let Some((true, Value::Obj(o), args)) = fast {
-            if Rc::ptr_eq(&o, &self.types.tuple) {
+            if Obj::ptr_eq(&o, &self.types.tuple) {
                 return Ok(Some(args));
             }
         }
@@ -372,7 +371,7 @@ impl AliasData {
         };
         let alias = it.make_alias(origin.clone(), args);
         let base = type_object::<AliasData>(it);
-        if Rc::ptr_eq(cls, &base) {
+        if Obj::ptr_eq(cls, &base) {
             return alias;
         }
         let data = with_opaque::<AliasData, _>(&alias, |d| AliasData {
@@ -581,7 +580,7 @@ impl AliasData {
 
     #[getter(name = "__typing_unpacked_tuple_args__")]
     fn typing_unpacked_tuple_args(&self, it: &mut Interp) -> Value {
-        let is_tuple = matches!(&self.origin, Value::Obj(o) if Rc::ptr_eq(o, &it.types.tuple));
+        let is_tuple = matches!(&self.origin, Value::Obj(o) if Obj::ptr_eq(o, &it.types.tuple));
         if self.starred && is_tuple {
             Value::tuple(self.args.clone())
         } else {

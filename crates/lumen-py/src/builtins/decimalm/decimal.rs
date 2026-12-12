@@ -8,7 +8,6 @@ use crate::vm::Interp;
 use lumen_common::decimal as dec;
 use lumen_common::decimal::{flag, Rounding};
 use std::cmp::Ordering;
-use std::rc::Rc;
 
 type Un = fn(&dec::Decimal, &dec::Context, &mut dec::Status) -> dec::Decimal;
 type Bin = fn(&dec::Decimal, &dec::Decimal, &dec::Context, &mut dec::Status) -> dec::Decimal;
@@ -366,7 +365,7 @@ impl PyDecimal {
         let Value::Obj(cls) = cls.0 else { return Err(it.type_error("Decimal.__new__(X): X is not a type object")) };
         let value = v[0].clone().unwrap_or_else(|| Value::str("0"));
         let exact = type_object::<PyDecimal>(it);
-        if Rc::ptr_eq(&cls, &exact) && it.is_exact(&value, &exact) {
+        if Obj::ptr_eq(&cls, &exact) && it.is_exact(&value, &exact) {
             return Ok(value);
         }
         let d = from_object(it, &value, &cx, true)?;
@@ -383,7 +382,7 @@ impl PyDecimal {
         let v = wrap(it, d);
         let exact = type_object::<PyDecimal>(it);
         if let Value::Obj(c) = &cls.0 {
-            if Rc::ptr_eq(c, &exact) {
+            if Obj::ptr_eq(c, &exact) {
                 return Ok(v);
             }
         }
@@ -401,7 +400,7 @@ impl PyDecimal {
     #[classmethod]
     fn from_number(cls: This<Value>, it: &mut Interp, number: &Value) -> R<Value> {
         let exact = type_object::<PyDecimal>(it);
-        let is_exact_cls = matches!(&cls.0, Value::Obj(c) if Rc::ptr_eq(c, &exact));
+        let is_exact_cls = matches!(&cls.0, Value::Obj(c) if Obj::ptr_eq(c, &exact));
         let v = if let Some(p) = Py::<PyDecimal>::from_value(it, number) {
             if is_exact_cls && matches!(number, Value::Obj(o) if o.cls.is_none()) {
                 return Ok(number.clone());

@@ -3,11 +3,10 @@
 //! differs. Hashing and equality that may run user code live in the interpreter; the tables only
 //! do the native fast comparisons and hand back the candidates that need a full `__eq__`.
 
-use crate::object::{Kind, Value};
+use crate::object::{Kind, Obj, Value};
 use crate::watch::{self, DictEvent};
 use lumen_vm::table::{KeyEq, OrderedMap};
 use std::cell::Cell;
-use std::rc::Rc;
 
 pub type Entry = lumen_vm::table::Entry<Value, Value>;
 pub type Lookup = lumen_vm::table::Lookup<Value>;
@@ -81,7 +80,7 @@ pub fn fast_eq(a: &Value, b: &Value) -> Option<bool> {
             Some(*x == *y as i64 as f64)
         }
         (Value::Obj(x), Value::Obj(y)) => {
-            if Rc::ptr_eq(x, y) {
+            if Obj::ptr_eq(x, y) {
                 return Some(true);
             }
             if x.cls.is_some() || y.cls.is_some() {

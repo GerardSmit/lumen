@@ -4,7 +4,6 @@
 use crate::bind::{Inst, KwArgs, This};
 use crate::object::*;
 use crate::vm::*;
-use std::rc::Rc;
 
 type Group<'a> = Inst<'a, BaseExceptionGroup>;
 
@@ -98,7 +97,7 @@ impl BaseExceptionGroup {
         }
         let beg = it.exc_type("BaseExceptionGroup");
         let eg = it.exc_type("ExceptionGroup");
-        let target = if Rc::ptr_eq(cls, &beg) {
+        let target = if Obj::ptr_eq(cls, &beg) {
             if all_exc {
                 eg
             } else {
@@ -106,7 +105,7 @@ impl BaseExceptionGroup {
             }
         } else {
             if !all_exc && it.is_subtype(cls, &exc_cls) {
-                let msg = if Rc::ptr_eq(cls, &eg) {
+                let msg = if Obj::ptr_eq(cls, &eg) {
                     "Cannot nest BaseExceptions in an ExceptionGroup".to_string()
                 } else {
                     format!("Cannot nest BaseExceptions in '{}'", cname)
@@ -281,7 +280,7 @@ pub fn star_split(it: &mut Interp, rem: &Value, cond: &Value) -> R<(Value, Value
     let (m, r) = split_value(it, rem, cond)?;
     let m = m.unwrap_or(Value::None);
     if let (Value::Obj(mo), Value::Obj(ro)) = (&m, rem) {
-        if Rc::ptr_eq(mo, ro) {
+        if Obj::ptr_eq(mo, ro) {
             return Ok((Value::None, m));
         }
     }

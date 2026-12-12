@@ -1134,7 +1134,7 @@ pub mod builtin_fns {
             return it.int_pow_mod(&x, &e, &md);
         }
         let (tb, te) = (it.type_of(base), it.type_of(exp));
-        let differ = !Rc::ptr_eq(&tb, &te);
+        let differ = !Obj::ptr_eq(&tb, &te);
         let exp_first = differ && it.is_subtype(&te, &tb);
         for step in 0..2 {
             let (recv, other, name) = if (step == 0) == exp_first {

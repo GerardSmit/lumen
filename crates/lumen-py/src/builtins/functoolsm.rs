@@ -256,7 +256,7 @@ pub mod _functools {
             if let Some(inner) = Py::<Partial>::from_value(it, &func) {
                 let plain = matches!(&func, Value::Obj(o) if o.dict.borrow().as_ref().is_none_or(|d| dict_len(d) == 0));
                 let partial_type = type_object::<Partial>(it);
-                if plain && std::rc::Rc::ptr_eq(&it.type_of(&func), &partial_type) {
+                if plain && Obj::ptr_eq(&it.type_of(&func), &partial_type) {
                     let (f, a, k) = partial_parts(it, &inner)?;
                     pto_phcount = inner.borrow(it)?.phcount;
                     pto_args = a.tuple_items().unwrap_or(&[]).to_vec();

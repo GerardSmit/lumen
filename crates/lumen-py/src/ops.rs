@@ -13,7 +13,6 @@ use lumen_common::float::MathError;
 use lumen_common::limits::size;
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::rc::Rc;
 
 pub fn binop_info(op: BinOp) -> (&'static str, &'static str, &'static str, &'static str) {
     match op {
@@ -351,7 +350,7 @@ impl Interp {
         } else {
             let ta = self.type_of(a);
             let tb = self.type_of(b);
-            let b_first = !Rc::ptr_eq(&ta, &tb)
+            let b_first = !Obj::ptr_eq(&ta, &tb)
                 && self.is_subtype(&tb, &ta)
                 && self.user_special(b, rev).is_some();
             if b_first {
@@ -498,7 +497,7 @@ impl Interp {
                 if op != CmpOp::Eq && op != CmpOp::NotEq {
                     return Ok(None);
                 }
-                if Rc::ptr_eq(oa, ob) {
+                if Obj::ptr_eq(oa, ob) {
                     return Ok(Some(op == CmpOp::Eq));
                 }
                 if x.borrow().len() != y.borrow().len() {
@@ -650,7 +649,7 @@ impl Interp {
         let (fwd, rev, _, _) = binop_info(op);
         let ta = self.type_of(a);
         let tb = self.type_of(b);
-        let differ = !Rc::ptr_eq(&ta, &tb);
+        let differ = !Obj::ptr_eq(&ta, &tb);
         let b_first = differ && self.is_subtype(&tb, &ta) && self.user_special(b, rev).is_some();
         if b_first {
             if let Some(r) = self.call_cmp_user(b, a, rev)? {
@@ -1631,7 +1630,7 @@ impl Interp {
     }
 
     fn is_builtin_generic(&self, t: &Obj) -> bool {
-        Rc::ptr_eq(t, &self.types.type_)
+        Obj::ptr_eq(t, &self.types.type_)
     }
 
     pub fn is_slice(&self, v: &Value) -> bool {

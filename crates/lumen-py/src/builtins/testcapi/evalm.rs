@@ -16,7 +16,7 @@ const PY_FILE_INPUT: i64 = 257;
 const PY_EVAL_INPUT: i64 = 258;
 
 fn is_frame(it: &Interp, v: &Value) -> bool {
-    matches!(v, Value::Obj(o) if Rc::ptr_eq(&it.type_of_obj(o), &it.types.frame))
+    matches!(v, Value::Obj(o) if Obj::ptr_eq(&it.type_of_obj(o), &it.types.frame))
 }
 
 fn frame_arg(it: &mut Interp, v: &Value) -> R<()> {

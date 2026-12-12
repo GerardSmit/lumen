@@ -5,23 +5,22 @@
 use crate::object::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::rc::{Rc, Weak};
 
 #[lumen_bind::class(name = "ReferenceType", module = "weakref")]
 pub struct WeakRefData {
-    pub target: Weak<Object>,
+    pub target: WeakObj,
     pub callback: Value,
     pub hash: Option<i64>,
 }
 
 #[lumen_bind::class(name = "ProxyType", module = "weakref", hint(py(unhashable)))]
 pub struct ProxyData {
-    pub target: Weak<Object>,
+    pub target: WeakObj,
     pub callback: Value,
 }
 
 thread_local! {
-    static REGISTRY: RefCell<HashMap<u32, Vec<Weak<Object>>>> = RefCell::new(HashMap::new());
+    static REGISTRY: RefCell<HashMap<u32, Vec<WeakObj>>> = RefCell::new(HashMap::new());
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
     static DEAD: RefCell<Vec<Obj>> = const { RefCell::new(Vec::new()) };
     static PENDING: Cell<bool> = const { Cell::new(false) };
@@ -30,7 +29,7 @@ thread_local! {
 /// The weak-reference bookkeeping of the interpreter, which follows it from thread to thread as
 /// the GIL changes hands (see `threads`).
 pub(crate) struct WeakState {
-    registry: HashMap<u32, Vec<Weak<Object>>>,
+    registry: HashMap<u32, Vec<WeakObj>>,
     active: bool,
     dead: Vec<Obj>,
     pending: bool,
@@ -61,7 +60,7 @@ pub fn register(target: &Obj, weakref: &Obj) {
         r.borrow_mut()
             .entry(id)
             .or_default()
-            .push(Rc::downgrade(weakref))
+            .push(Obj::downgrade(weakref))
     });
 }
 
@@ -139,7 +138,7 @@ pub fn take_callback(o: &Obj) -> Option<Value> {
     None
 }
 
-fn with_target<X>(o: &Obj, f: impl FnOnce(&mut Weak<Object>) -> X) -> Option<X> {
+fn with_target<X>(o: &Obj, f: impl FnOnce(&mut WeakObj) -> X) -> Option<X> {
     let Kind::Opaque(cell) = &o.kind else { return None };
     let mut b = cell.try_borrow_mut().ok()?;
     if let Some(w) = b.downcast_mut::<WeakRefData>() {
@@ -158,7 +157,7 @@ pub fn retarget(id: u32, new: &Obj) {
         })
         .unwrap_or_default();
     for r in &refs {
-        with_target(r, |t| *t = Rc::downgrade(new));
+        with_target(r, |t| *t = Obj::downgrade(new));
     }
 }
 
@@ -169,7 +168,7 @@ pub fn clear_refs(id: u32) -> Vec<Obj> {
     let mut out = Vec::new();
     for w in list {
         if let Some(o) = w.upgrade() {
-            with_target(&o, |t| *t = Weak::new());
+            with_target(&o, |t| *t = WeakObj::new());
             out.push(o);
         }
     }

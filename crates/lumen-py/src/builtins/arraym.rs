@@ -457,7 +457,7 @@ pub mod array {
 
     fn instance_dict(it: &mut Interp, v: &Value) -> R<Value> {
         let base = type_object::<Array>(it);
-        if Rc::ptr_eq(&it.type_of(v), &base) {
+        if Obj::ptr_eq(&it.type_of(v), &base) {
             return Ok(Value::None);
         }
         match it.get_attr_str(v, "__dict__") {
@@ -655,7 +655,7 @@ pub mod array {
                 return Err(it.type_error("array.__new__(X): X is not a type object"));
             };
             let base = type_object::<Array>(it);
-            if Rc::ptr_eq(&cls, &base) && !kw.is_empty() {
+            if Obj::ptr_eq(&cls, &base) && !kw.is_empty() {
                 return Err(it.type_error("array.array() takes no keyword arguments"));
             }
             if args.is_empty() || args.len() > 2 {

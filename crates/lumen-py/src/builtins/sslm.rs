@@ -272,7 +272,7 @@ pub mod _ssl {
 
     fn same(a: &Value, b: &Value) -> bool {
         match (a, b) {
-            (Value::Obj(x), Value::Obj(y)) => std::rc::Rc::ptr_eq(x, y),
+            (Value::Obj(x), Value::Obj(y)) => Obj::ptr_eq(x, y),
             _ => false,
         }
     }

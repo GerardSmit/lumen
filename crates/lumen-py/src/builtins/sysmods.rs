@@ -33,7 +33,7 @@ pub fn make_builtins(it: &mut Interp) -> Obj {
 #[lumen_bind::module(name = "gc")]
 pub mod gc {
     use super::*;
-    use crate::gc::GcState;
+    use crate::collect::GcState;
 
     #[constant(name = "DEBUG_STATS")]
     const DEBUG_STATS: i64 = 1;
@@ -74,32 +74,32 @@ pub mod gc {
     /// Enable automatic garbage collection.
     #[op]
     fn enable() {
-        crate::gc::set_enabled(true);
+        crate::collect::set_enabled(true);
     }
 
     /// Disable automatic garbage collection.
     #[op]
     fn disable() {
-        crate::gc::set_enabled(false);
+        crate::collect::set_enabled(false);
     }
 
     /// Returns true if automatic garbage collection is enabled.
     #[op]
     fn isenabled() -> bool {
-        crate::gc::enabled()
+        crate::collect::enabled()
     }
 
     /// Return a three-tuple of the current collection counts.
     #[op]
     fn get_count() -> (i64, i64, i64) {
-        let c = crate::gc::counts();
+        let c = crate::collect::counts();
         (c[0] as i64, c[1] as i64, c[2] as i64)
     }
 
     /// Return the current collection thresholds.
     #[op]
     fn get_threshold() -> (i64, i64, i64) {
-        let t = crate::gc::thresholds();
+        let t = crate::collect::thresholds();
         (t[0] as i64, t[1] as i64, t[2] as i64)
     }
 
@@ -115,7 +115,7 @@ pub mod gc {
         threshold2: lumen_bind::Passed<i32>,
     ) {
         let t = |v: i32| v.max(0) as usize;
-        crate::gc::set_thresholds([
+        crate::collect::set_thresholds([
             Some(t(threshold0)),
             threshold1.0.map(t),
             threshold2.0.map(t),
@@ -152,7 +152,7 @@ pub mod gc {
     /// which can cause copy-on-write.
     #[op]
     fn freeze() {
-        crate::gc::freeze();
+        crate::collect::freeze();
     }
 
     /// Unfreeze all objects in the permanent generation.
@@ -160,13 +160,13 @@ pub mod gc {
     /// Put all objects in the permanent generation back into oldest generation.
     #[op]
     fn unfreeze() {
-        crate::gc::unfreeze();
+        crate::collect::unfreeze();
     }
 
     /// Return the number of objects in the permanent generation.
     #[op]
     fn get_freeze_count() -> i64 {
-        crate::gc::generation_sizes().1 as i64
+        crate::collect::generation_sizes().1 as i64
     }
 
     /// Return a list of objects tracked by the collector (excluding the list returned).
@@ -188,14 +188,14 @@ pub mod gc {
             Some(g) => Some(g as usize),
             None => None,
         };
-        Ok(crate::gc::objects(g).into_iter().map(Value::Obj).collect())
+        Ok(crate::collect::objects(g).into_iter().map(Value::Obj).collect())
     }
 
     /// get_referrers(*objs) -> list
     /// Return the list of objects that directly refer to any of objs.
     #[op(hint(py(text_signature = "")))]
     fn get_referrers(#[varargs] objs: &[Value]) -> Vec<Value> {
-        crate::gc::referrers(objs)
+        crate::collect::referrers(objs)
             .into_iter()
             .map(Value::Obj)
             .collect()
@@ -208,8 +208,8 @@ pub mod gc {
         let mut out = Vec::new();
         for v in objs {
             if let Value::Obj(o) = v {
-                if o.gc.idx.get() != 0 {
-                    out.extend(crate::gc_traverse::referents(o).into_iter().map(Value::Obj));
+                if o.gc.slot.is_tracked() {
+                    out.extend(crate::heap::referents(o).into_iter().map(Value::Obj));
                 }
             }
         }
@@ -219,7 +219,7 @@ pub mod gc {
     /// Return a list of dictionaries containing per-generation statistics.
     #[op]
     fn get_stats(it: &mut Interp) -> Vec<Value> {
-        crate::gc::stats()
+        crate::collect::stats()
             .iter()
             .map(|s| {
                 let d = it.new_dict();
@@ -236,13 +236,13 @@ pub mod gc {
     /// Simple atomic objects will return false.
     #[op]
     fn is_tracked(obj: &Value) -> bool {
-        matches!(obj, Value::Obj(o) if crate::gc::is_tracked(o))
+        matches!(obj, Value::Obj(o) if crate::collect::is_tracked(o))
     }
 
     /// Returns true if the object has been already finalized by the GC.
     #[op]
     fn is_finalized(obj: &Value) -> bool {
-        matches!(obj, Value::Obj(o) if crate::gc::is_finalized(o))
+        matches!(obj, Value::Obj(o) if crate::collect::is_finalized(o))
     }
 
     #[init]

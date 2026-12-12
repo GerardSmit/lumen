@@ -33,7 +33,6 @@ pub mod time {
     use crate::vm::{dict_set_str, Interp};
     use lumen_common::civil::Tm;
     use lumen_common::strftime::{strftime as format_tm, ZoneFields};
-    use std::rc::Rc;
 
     struct StructTime;
 
@@ -240,7 +239,7 @@ pub mod time {
             gmtoff: 0,
             zone: None,
         };
-        if Rc::ptr_eq(&it.type_of(v), &struct_time_type(it)) {
+        if Obj::ptr_eq(&it.type_of(v), &struct_time_type(it)) {
             let hidden = structseq_hidden(v);
             if let Some(z) = hidden.first().filter(|z| !z.is_none()) {
                 tm.zone = Some(it.str_arg(z, "tm_zone")?);

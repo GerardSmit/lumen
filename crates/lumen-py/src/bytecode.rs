@@ -1,9 +1,9 @@
 //! Bytecode: the instruction set and code objects.
 
 use crate::ast::{BinOp, CmpOp};
-use crate::object::{Kind, Obj, Object, Value};
+use crate::object::{Kind, Obj, Object, Value, WeakObj};
 use std::cell::{OnceCell, RefCell};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum UnOp {
@@ -213,7 +213,7 @@ pub struct Code {
     pub doc: Option<Value>,
     /// The code object that wraps this code, while one is alive (`f.__code__` twice yields one
     /// object, so code objects compare and hash by identity like CPython's compare by value).
-    pub pyobj: RefCell<Weak<Object>>,
+    pub pyobj: RefCell<WeakObj>,
     /// Facts about the instruction stream computed on first use (tracing).
     pub info: OnceCell<CodeInfo>,
 }
@@ -254,7 +254,7 @@ impl Code {
             return o;
         }
         let o = Object::new(Kind::Code(code.clone()));
-        *code.pyobj.borrow_mut() = Rc::downgrade(&o);
+        *code.pyobj.borrow_mut() = Obj::downgrade(&o);
         o
     }
 

@@ -113,7 +113,7 @@ fn wide_of(obj: &Obj) -> Rc<[u32]> {
     };
     WIDE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if let Some(i) = cache.iter().position(|(o, _)| Rc::ptr_eq(o, obj)) {
+        if let Some(i) = cache.iter().position(|(o, _)| Obj::ptr_eq(o, obj)) {
             return cache[i].1.clone();
         }
         let cps: Rc<[u32]> = lumen_common::smuggle::code_points(&s.s).collect();

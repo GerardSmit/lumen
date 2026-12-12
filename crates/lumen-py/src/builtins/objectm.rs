@@ -5,7 +5,6 @@ use crate::bind::{extend_type, extend_type_documented, install_into, KwArgs, PyC
 use crate::object::*;
 use crate::vm::*;
 use lumen_bind::{FromArg, Slot};
-use std::rc::Rc;
 
 /// A type object: the receiver of `type`'s methods.
 #[derive(Clone, Copy)]
@@ -32,7 +31,7 @@ fn name_obj(it: &mut Interp, v: &Value) -> R<Obj> {
 }
 
 fn is_native(v: Option<Value>, f: &Option<Obj>) -> bool {
-    matches!((v, f), (Some(Value::Obj(a)), Some(b)) if Rc::ptr_eq(&a, b))
+    matches!((v, f), (Some(Value::Obj(a)), Some(b)) if Obj::ptr_eq(&a, b))
 }
 
 fn compare(it: &mut Interp, op: CmpOp, a: &Value, b: &Value) -> R<Value> {
@@ -217,7 +216,7 @@ impl ObjectType {
         let obj: &Value = &slf;
         let cls = it.type_of(obj);
         if let Some((owner, m)) = it.lookup_mro_with_owner(&cls, "__reduce__") {
-            if !Rc::ptr_eq(&owner, &it.types.object) {
+            if !Obj::ptr_eq(&owner, &it.types.object) {
                 let b = it.bind_descr(&m, obj, &cls)?;
                 return it.call(&b, Vec::new(), Vec::new());
             }
@@ -383,7 +382,7 @@ fn default_getstate(it: &mut Interp, obj: &Value, required: bool) -> R<Value> {
 /// `object_getstate`: a user `__getstate__` is called, `object.__getstate__` runs the default.
 fn object_getstate(it: &mut Interp, obj: &Value, cls: &Obj, required: bool) -> R<Value> {
     match it.lookup_mro_with_owner(cls, "__getstate__") {
-        Some((owner, _)) if Rc::ptr_eq(&owner, &it.types.object) => {
+        Some((owner, _)) if Obj::ptr_eq(&owner, &it.types.object) => {
             default_getstate(it, obj, required)
         }
         _ => it.call_method(obj, "__getstate__", Vec::new()),
@@ -565,7 +564,7 @@ impl Interp {
 
 /// A getter of `type`'s own getset descriptors: the class's slot, else its own dict entry.
 fn type_getset(it: &mut Interp, cls: &Obj, name: &str) -> R<Value> {
-    let is_type = Rc::ptr_eq(cls, &it.types.type_);
+    let is_type = Obj::ptr_eq(cls, &it.types.type_);
     let own = match is_type {
         true => None,
         false => cls
@@ -791,7 +790,7 @@ impl Type {
         let Value::Obj(meta) = &*meta else {
             unreachable!("checked by the entry")
         };
-        if args.len() == 1 && kwargs.is_empty() && Rc::ptr_eq(meta, &it.types.type_) {
+        if args.len() == 1 && kwargs.is_empty() && Obj::ptr_eq(meta, &it.types.type_) {
             return Ok(Value::Obj(it.type_of(&args[0])));
         }
         if args.len() != 3 {
@@ -879,7 +878,7 @@ impl Type {
         let reg = it.subclass_registry.clone();
         for w in reg.iter().filter_map(|w| w.upgrade()) {
             if let Kind::Type(td) = &w.kind {
-                if td.bases.borrow().iter().any(|b| Rc::ptr_eq(b, c)) {
+                if td.bases.borrow().iter().any(|b| Obj::ptr_eq(b, c)) {
                     out.push(Value::Obj(w.clone()));
                 }
             }
@@ -1273,7 +1272,7 @@ impl Property {
             doc,
             name: Default::default(),
         });
-        Value::Obj(if Rc::ptr_eq(cls, &it.types.property) {
+        Value::Obj(if Obj::ptr_eq(cls, &it.types.property) {
             Object::new(kind)
         } else {
             Object::with_cls(cls.clone(), kind)
@@ -1340,7 +1339,7 @@ impl Property {
 
 fn wrap_callable(cls: &Value, base: &Obj, kind: Kind) -> Value {
     match cls {
-        Value::Obj(c) if !Rc::ptr_eq(c, base) => Value::Obj(Object::with_cls(c.clone(), kind)),
+        Value::Obj(c) if !Obj::ptr_eq(c, base) => Value::Obj(Object::with_cls(c.clone(), kind)),
         _ => Value::Obj(Object::new(kind)),
     }
 }

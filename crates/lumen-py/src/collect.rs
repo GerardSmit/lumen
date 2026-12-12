@@ -1,33 +1,28 @@
-//! The cycle collector: CPython's generational garbage collector over `Rc` objects.
+//! The cycle collector: CPython's generational garbage collector, on the shared one of
+//! `lumen_vm`.
 //!
-//! Reference counting frees everything that is not part of a cycle, immediately. Container objects
-//! are additionally kept in three generation lists (plus a permanent one for `gc.freeze`); a
-//! collection of generation `g` takes the objects of generations `0..=g`, subtracts the references
-//! they hold on each other from their reference counts (the shared core in
-//! [`lumen_common::cycle`]), and what is left unreferenced from outside is cyclic garbage. As in
-//! CPython 3.12 (PEP 442) the garbage then gets its weak references cleared and their callbacks
-//! called, its `__del__` / generator finalizers run once, a recheck for resurrection, and finally
-//! `tp_clear` ([`crate::gc_traverse::clear`]) on what is still unreachable, which lets the
-//! reference counts free it.
-//!
-//! The lists hold raw pointers, kept in step by `Object::alloc` / `Drop for Object`: an object
-//! knows its slot (`GcCell::idx`) so leaving a list is a `swap_remove`. No list operation ever
-//! drops an object or runs script code, so the heap cell is never borrowed re-entrantly.
+//! Reference counting frees everything that is not part of a cycle, immediately. Container
+//! objects are additionally tracked in three generations (plus a permanent one for `gc.freeze`;
+//! `lumen_vm::collect::generations`); a collection of generation `g` takes the objects of
+//! generations `0..=g` as one set, and what only other members of the set keep alive is cyclic
+//! garbage (`lumen_vm::collect::collect_set`). As in CPython (PEP 442) the garbage then gets its
+//! weak references cleared and their callbacks called, its `__del__` / generator finalizers run
+//! once ([`PyCollect::finalize`]), a recheck for resurrection, and finally `tp_clear`
+//! ([`crate::heap::clear`]) on what is still unreachable, which lets the reference counts free it.
 //!
 //! `__del__` and generator close run on refcount death too: `Drop` has no interpreter, so a dying
 //! object that needs finalizing is moved into a fresh allocation (keeping its identity and weak
 //! references) and queued; the poll sites of the VM run the queue.
 
-use crate::gc_traverse;
+use crate::heap::{self, PyHeap};
 use crate::object::*;
 use crate::vm::*;
-use lumen_common::cycle::{self, GenStats, Generations, Graph, GENERATIONS};
+use lumen_vm::collect::generations::{GenStats, Generations, GENERATIONS, PERMANENT};
+use lumen_vm::collect::CollectHost;
+use lumen_vm::heap::Gc;
 use std::cell::{Cell, RefCell};
-use std::rc::{Rc, Weak};
 
-pub const UNTRACKED: u8 = 255;
-const PERMANENT: usize = 3;
-/// Set while the object is in the unreachable set of a running collection.
+/// Set while the object is in the garbage of a running collection.
 const GC_UNREACH: u8 = 2;
 
 pub const DEBUG_STATS: u32 = 1;
@@ -35,146 +30,21 @@ pub const DEBUG_COLLECTABLE: u32 = 2;
 pub const DEBUG_UNCOLLECTABLE: u32 = 4;
 pub const DEBUG_SAVEALL: u32 = 32;
 
-struct Heap {
-    lists: [Vec<*const Object>; 4],
-    sched: Generations,
-    enabled: bool,
-    collecting: bool,
-    seq: u32,
-}
-
-impl Heap {
-    const fn new() -> Heap {
-        Heap { lists: [Vec::new(), Vec::new(), Vec::new(), Vec::new()], sched: Generations::new(), enabled: true, collecting: false, seq: 0 }
-    }
-}
-
-thread_local! {
-    static HEAP: RefCell<Heap> = const { RefCell::new(Heap::new()) };
-    static DUE: Cell<bool> = const { Cell::new(false) };
-    static EPOCH: Cell<u64> = const { Cell::new(0) };
-    static FINALIZING: Cell<bool> = const { Cell::new(false) };
-    static FINALIZERS: RefCell<Vec<Obj>> = const { RefCell::new(Vec::new()) };
-}
-
-/// The collector's bookkeeping, which follows the interpreter from thread to thread as the GIL
-/// changes hands (see `threads`): the generation lists hold raw pointers to every container, so
-/// they must be one set, not one per OS thread.
-pub(crate) struct HeapState {
-    heap: Heap,
-    due: bool,
-    epoch: u64,
-    finalizing: bool,
-    finalizers: Vec<Obj>,
-}
-
-pub(crate) fn state_take() -> HeapState {
-    HeapState {
-        heap: HEAP.with(|h| std::mem::replace(&mut *h.borrow_mut(), Heap::new())),
-        due: DUE.with(|d| d.replace(false)),
-        epoch: EPOCH.with(|e| e.replace(0)),
-        finalizing: FINALIZING.with(|f| f.replace(false)),
-        finalizers: FINALIZERS.with(|f| std::mem::take(&mut *f.borrow_mut())),
-    }
-}
-
-pub(crate) fn state_put(state: HeapState) {
-    let old = HEAP.with(|h| std::mem::replace(&mut *h.borrow_mut(), state.heap));
-    DUE.with(|d| d.set(state.due));
-    EPOCH.with(|e| e.set(state.epoch));
-    FINALIZING.with(|f| f.set(state.finalizing));
-    let finalizers = FINALIZERS.with(|f| std::mem::replace(&mut *f.borrow_mut(), state.finalizers));
-    drop(old);
-    drop(finalizers);
-}
-
-fn remove_at(list: &mut Vec<*const Object>, idx: usize) {
-    let i = idx - 1;
-    list.swap_remove(i);
-    if i < list.len() {
-        // SAFETY: every pointer in a generation list is a live object (`untrack` runs first thing
-        // in `Drop for Object`).
-        unsafe { (*list[i]).gc.idx.set(idx as u32) };
-    }
-}
-
-/// Adds a freshly allocated container to generation 0.
-pub fn track(rc: &Obj) {
-    let o: &Object = rc;
-    let p = Rc::as_ptr(rc);
-    let _ = HEAP.try_with(|h| {
-        let mut h = h.borrow_mut();
-        h.seq = h.seq.wrapping_add(1);
-        o.gc.seq.set(h.seq);
-        let list = &mut h.lists[0];
-        list.push(p);
-        o.gc.idx.set(list.len() as u32);
-        o.gc.gen.set(0);
-        if h.sched.allocated() {
-            DUE.with(|d| d.set(true));
-        }
-    });
-}
-
-/// Removes a dying object from its generation list.
-pub fn untrack(o: &Object) {
-    let idx = o.gc.idx.get() as usize;
-    let gen = o.gc.gen.get() as usize;
-    o.gc.idx.set(0);
-    let _ = HEAP.try_with(|h| {
-        let mut h = h.borrow_mut();
-        h.sched.freed();
-        remove_at(&mut h.lists[gen], idx);
-    });
-}
-
-/// Moves a tracked object to generation `to`.
-fn move_to(o: &Object, to: usize) {
-    let idx = o.gc.idx.get() as usize;
-    let from = o.gc.gen.get() as usize;
-    if idx == 0 || from == to {
-        return;
-    }
-    HEAP.with(|h| {
-        let mut h = h.borrow_mut();
-        remove_at(&mut h.lists[from], idx);
-        let list = &mut h.lists[to];
-        list.push(o as *const Object);
-        o.gc.idx.set(list.len() as u32);
-        o.gc.gen.set(to as u8);
-    });
-}
-
-/// Takes a tuple that holds nothing collectable out of the lists (CPython's `untrack_tuples`).
-fn untrack_if_atomic_tuple(o: &Object) -> bool {
-    let Kind::Tuple(items) = &o.kind else { return false };
-    if items.iter().any(|v| matches!(v, Value::Obj(x) if x.gc.idx.get() != 0)) {
-        return false;
-    }
-    let idx = o.gc.idx.get() as usize;
-    let from = o.gc.gen.get() as usize;
-    o.gc.idx.set(0);
-    o.gc.gen.set(UNTRACKED);
-    HEAP.with(|h| remove_at(&mut h.borrow_mut().lists[from], idx));
-    true
-}
-
-#[inline]
+#[inline(always)]
 pub fn due() -> bool {
-    DUE.with(|d| d.get())
+    heap::gc_due()
 }
 
 pub fn bump_epoch() {
-    EPOCH.with(|e| e.set(e.get() + 1));
+    PyHeap::with(|s| s.epoch.set(s.epoch.get() + 1));
 }
 
 pub fn is_finalizing() -> bool {
-    FINALIZING.with(|f| f.get())
+    PyHeap::with(|s| s.finalizing.get())
 }
 
-fn type_has_del(cls: &Obj) -> bool {
+fn type_has_del(cls: &Obj, now: u64) -> bool {
     let Kind::Type(td) = &cls.kind else { return false };
-    let now = EPOCH.with(|e| e.get());
     let (epoch, cached) = td.del_cache.get();
     if epoch == now {
         return cached;
@@ -198,7 +68,7 @@ fn type_has_del(cls: &Obj) -> bool {
 
 /// Whether finalizing `o` runs something: a `__del__`, closing a suspended generator, or
 /// the "never awaited" warning of a coroutine that never started.
-fn wants_finalizer(o: &Object) -> bool {
+fn wants_finalizer(o: &Object, epoch: u64) -> bool {
     match &o.kind {
         Kind::Generator(gd) => match gd.state.try_borrow() {
             Ok(s) => match s.state() {
@@ -208,7 +78,7 @@ fn wants_finalizer(o: &Object) -> bool {
             },
             Err(_) => false,
         },
-        _ => o.cls.as_ref().is_some_and(type_has_del),
+        _ => o.cls.as_ref().is_some_and(|c| type_has_del(c, epoch)),
     }
 }
 
@@ -216,7 +86,11 @@ fn wants_finalizer(o: &Object) -> bool {
 /// finalized, moves it into a fresh allocation (same identity, weak references follow) and queues
 /// that for the interpreter. Returns true when it did, and the caller then lets the husk go.
 pub fn defer_finalizer(o: &mut Object) -> bool {
-    if !wants_finalizer(o) {
+    if o.cls.is_none() && !matches!(o.kind, Kind::Generator(_)) {
+        return false;
+    }
+    let Some(epoch) = PyHeap::try_with(|s| s.epoch.get()) else { return false };
+    if !wants_finalizer(o, epoch) {
         return false;
     }
     let id = o.id.replace(0);
@@ -227,83 +101,64 @@ pub fn defer_finalizer(o: &mut Object) -> bool {
         gc: GcCell::new(),
         kind: std::mem::replace(&mut o.kind, Kind::Instance),
     };
-    moved.gc.flags.set(GC_FINALIZED);
+    moved.gc.slot.flags.set(GC_FINALIZED);
     let rc = Object::alloc(moved);
     if id != 0 {
         crate::weak::retarget(id, &rc);
     }
-    let _ = FINALIZERS.try_with(move |f| f.borrow_mut().push(rc));
+    PyHeap::with(|s| s.finalizers.borrow_mut().push(rc));
     crate::weak::mark_pending();
     true
 }
 
 /// The objects waiting for their finalizer to run.
 pub fn take_finalizers() -> Vec<Obj> {
-    FINALIZERS.try_with(|f| std::mem::take(&mut *f.borrow_mut())).unwrap_or_default()
+    PyHeap::try_with(|s| std::mem::take(&mut *s.finalizers.borrow_mut())).unwrap_or_default()
 }
 
 // ---- the heap's public face (the `gc` module) -------------------------------------------------------
 
+fn with_gens<X>(f: impl FnOnce(&Generations<Object>) -> X) -> X {
+    PyHeap::with(|s| f(&s.gens))
+}
+
 pub fn enabled() -> bool {
-    HEAP.with(|h| h.borrow().enabled)
+    with_gens(|g| g.enabled())
 }
 
 pub fn set_enabled(on: bool) {
-    HEAP.with(|h| h.borrow_mut().enabled = on);
+    with_gens(|g| g.set_enabled(on));
 }
 
 pub fn counts() -> [usize; GENERATIONS] {
-    HEAP.with(|h| h.borrow().sched.count)
+    with_gens(|g| g.counts())
 }
 
 pub fn thresholds() -> [usize; GENERATIONS] {
-    HEAP.with(|h| h.borrow().sched.threshold)
+    with_gens(|g| g.thresholds())
 }
 
 pub fn set_thresholds(t: [Option<usize>; GENERATIONS]) {
-    HEAP.with(|h| {
-        let mut h = h.borrow_mut();
-        for (slot, v) in h.sched.threshold.iter_mut().zip(t) {
-            if let Some(v) = v {
-                *slot = v;
-            }
-        }
-    });
+    with_gens(|g| g.set_thresholds(t));
 }
 
 pub fn stats() -> [GenStats; GENERATIONS] {
-    HEAP.with(|h| h.borrow().sched.stats)
+    with_gens(|g| g.stats())
 }
 
 pub fn generation_sizes() -> ([usize; GENERATIONS], usize) {
-    HEAP.with(|h| {
-        let h = h.borrow();
-        ([h.lists[0].len(), h.lists[1].len(), h.lists[2].len()], h.lists[PERMANENT].len())
-    })
+    with_gens(|g| g.sizes())
 }
 
-fn upgrade(p: *const Object) -> Obj {
-    // SAFETY: `p` came from `Rc::as_ptr` of an object that is still in a generation list, hence
-    // alive with a strong count of at least one.
-    unsafe {
-        Rc::increment_strong_count(p);
-        Rc::from_raw(p)
-    }
-}
-
-/// Strong handles to the objects of the generations `gens` (oldest first).
+/// Strong handles to the objects of the generations `gens` (in that order).
 fn members(gens: &[usize]) -> Vec<Obj> {
-    let ptrs: Vec<*const Object> = HEAP.with(|h| {
-        let h = h.borrow();
-        gens.iter().flat_map(|&g| h.lists[g].iter().copied()).collect()
-    });
-    ptrs.into_iter().map(upgrade).collect()
+    heap::objs(with_gens(|g| g.members(gens)))
 }
 
 /// `gc.is_tracked`: whether the collector looks at `o`. Dicts count as tracked only once they hold
 /// something that may be tracked, as in CPython.
 pub fn is_tracked(o: &Obj) -> bool {
-    if o.gc.idx.get() == 0 {
+    if !o.gc.slot.is_tracked() {
         return false;
     }
     match &o.kind {
@@ -313,11 +168,11 @@ pub fn is_tracked(o: &Obj) -> bool {
 }
 
 fn holds_tracked(v: &Value) -> bool {
-    matches!(v, Value::Obj(o) if o.gc.idx.get() != 0)
+    matches!(v, Value::Obj(o) if o.gc.slot.is_tracked())
 }
 
 pub fn is_finalized(o: &Obj) -> bool {
-    o.gc.flags.get() & GC_FINALIZED != 0
+    o.gc.slot.flags.get() & GC_FINALIZED != 0
 }
 
 /// `gc.get_objects`: the tracked objects of one generation, or of all three.
@@ -331,11 +186,11 @@ pub fn objects(generation: Option<usize>) -> Vec<Obj> {
 
 /// `gc.get_referrers`: the tracked objects holding a reference to any of `targets`.
 pub fn referrers(targets: &[Value]) -> Vec<Obj> {
-    let wanted: Vec<*const Object> = targets.iter().filter_map(|v| v.as_obj().map(Rc::as_ptr)).collect();
+    let wanted: Vec<*const Object> = targets.iter().filter_map(|v| v.as_obj().map(Obj::as_ptr)).collect();
     let mut out = Vec::new();
     for o in members(&[0, 1, 2, PERMANENT]) {
         let mut hit = false;
-        gc_traverse::traverse(&o, &mut |t: &Obj| hit |= wanted.contains(&Rc::as_ptr(t)));
+        heap::traverse(&o, &mut |t: &Obj| hit |= wanted.contains(&Obj::as_ptr(t)));
         if hit {
             out.push(o);
         }
@@ -345,101 +200,15 @@ pub fn referrers(targets: &[Value]) -> Vec<Obj> {
 
 /// `gc.freeze`: every tracked object moves to the permanent generation.
 pub fn freeze() {
-    HEAP.with(|h| {
-        let mut h = h.borrow_mut();
-        for g in 0..PERMANENT {
-            let moved = std::mem::take(&mut h.lists[g]);
-            for p in moved {
-                let list = &mut h.lists[PERMANENT];
-                list.push(p);
-                // SAFETY: a pointer in a generation list is a live object.
-                unsafe {
-                    (*p).gc.idx.set(list.len() as u32);
-                    (*p).gc.gen.set(PERMANENT as u8);
-                }
-            }
-            h.sched.count[g] = 0;
-        }
-    });
+    with_gens(|g| g.freeze());
 }
 
 /// `gc.unfreeze`: the permanent generation joins the oldest one.
 pub fn unfreeze() {
-    HEAP.with(|h| {
-        let mut h = h.borrow_mut();
-        let moved = std::mem::take(&mut h.lists[PERMANENT]);
-        for p in moved {
-            let list = &mut h.lists[2];
-            list.push(p);
-            // SAFETY: a pointer in a generation list is a live object.
-            unsafe {
-                (*p).gc.idx.set(list.len() as u32);
-                (*p).gc.gen.set(2);
-            }
-        }
-    });
+    with_gens(|g| g.unfreeze());
 }
 
 // ---- the collection -------------------------------------------------------------------------------
-
-/// Sorted pointer-to-index lookup of a snapshot.
-struct Index(Vec<(usize, u32)>);
-
-impl Index {
-    fn new(objs: &[Obj]) -> Index {
-        let mut keys: Vec<(usize, u32)> = objs.iter().enumerate().map(|(i, o)| (Rc::as_ptr(o) as usize, i as u32)).collect();
-        keys.sort_unstable();
-        Index(keys)
-    }
-
-    fn get(&self, p: *const Object) -> Option<u32> {
-        let p = p as usize;
-        self.0.binary_search_by_key(&p, |k| k.0).ok().map(|i| self.0[i].1)
-    }
-}
-
-/// The reference counts and edges of a set of objects, for [`cycle::unreachable_mask`]. Every
-/// object is held once more by the snapshot itself, which is not an outside reference.
-struct Snap {
-    strong: Vec<usize>,
-    edges: Vec<Vec<u32>>,
-}
-
-impl Snap {
-    fn build(objs: &[Obj]) -> Snap {
-        let index = Index::new(objs);
-        let strong = objs.iter().map(|o| Rc::strong_count(o).saturating_sub(1)).collect();
-        let edges = objs
-            .iter()
-            .map(|o| {
-                let mut e = Vec::new();
-                gc_traverse::traverse(o, &mut |t: &Obj| {
-                    if let Some(j) = index.get(Rc::as_ptr(t)) {
-                        e.push(j);
-                    }
-                });
-                e
-            })
-            .collect();
-        Snap { strong, edges }
-    }
-}
-
-impl Graph for Snap {
-    fn len(&self) -> usize {
-        self.strong.len()
-    }
-
-    fn strong(&self, n: usize) -> usize {
-        self.strong[n]
-    }
-
-    fn edges(&self, n: usize, f: &mut dyn FnMut(usize)) {
-        for &j in &self.edges[n] {
-            f(j as usize);
-        }
-    }
-}
 
 /// The collector's per-interpreter state.
 #[derive(Default)]
@@ -451,15 +220,71 @@ pub struct GcState {
     pub callbacks: Option<Value>,
 }
 
-fn begin_collecting() -> bool {
-    HEAP.with(|h| {
-        let mut h = h.borrow_mut();
-        !std::mem::replace(&mut h.collecting, true)
-    })
+/// Takes a tuple that holds nothing collectable out of the lists (CPython's `untrack_tuples`).
+fn untrack_if_atomic_tuple(gens: &Generations<Object>, g: &Gc<Object>) -> bool {
+    let o = heap::view(g);
+    let Kind::Tuple(items) = &o.kind else { return false };
+    if items.iter().any(|v| matches!(v, Value::Obj(x) if x.gc.slot.is_tracked())) {
+        return false;
+    }
+    gens.untrack(o);
+    true
 }
 
-fn end_collecting() {
-    HEAP.with(|h| h.borrow_mut().collecting = false);
+/// The Python side of a collection: weak references, finalizers, `gc.garbage`.
+struct PyCollect<'a> {
+    it: &'a mut Interp,
+    debug: u32,
+}
+
+fn by_seq(garbage: &[Gc<Object>]) -> Vec<&Obj> {
+    let mut v: Vec<&Obj> = garbage.iter().map(heap::view).collect();
+    v.sort_by_key(|o| o.gc.slot.seq());
+    v
+}
+
+impl CollectHost<Object> for PyCollect<'_> {
+    const FINALIZES: bool = true;
+
+    /// CPython's `handle_weakrefs` and `finalize_garbage`, in allocation order.
+    fn finalize(&mut self, garbage: &[Gc<Object>]) -> bool {
+        let order = by_seq(garbage);
+        for o in &order {
+            o.gc.slot.flags.set(o.gc.slot.flags.get() | GC_UNREACH);
+        }
+        self.it.gc_handle_weakrefs(&order);
+        let epoch = PyHeap::with(|s| s.epoch.get());
+        for o in &order {
+            if o.gc.slot.flags.get() & GC_FINALIZED == 0 && wants_finalizer(o, epoch) {
+                o.gc.slot.flags.set(o.gc.slot.flags.get() | GC_FINALIZED);
+                self.it.finalize_object(o);
+            }
+        }
+        for o in &order {
+            o.gc.slot.flags.set(o.gc.slot.flags.get() & !GC_UNREACH);
+        }
+        true
+    }
+
+    /// What is still garbage is cleared (and dies) in allocation order; under `DEBUG_SAVEALL`
+    /// it goes to `gc.garbage` instead.
+    fn retain(&mut self, garbage: &mut Vec<Gc<Object>>) {
+        garbage.sort_by_key(|g| heap::view(g).gc.slot.seq());
+        if self.debug & DEBUG_COLLECTABLE != 0 {
+            for g in garbage.iter() {
+                let line = self.it.gc_object_line("collectable", heap::view(g));
+                self.it.gc_debug_line(line);
+            }
+        }
+        if self.debug & DEBUG_SAVEALL != 0 {
+            let saved: Vec<Value> = garbage.drain(..).map(|g| Value::Obj(Obj::from_gc(g))).collect();
+            if let Some(Value::Obj(list)) = self.it.native_state::<GcState>().garbage.clone() {
+                if let Kind::List(l) = &list.kind {
+                    l.borrow_mut().extend(saved);
+                }
+            }
+        }
+    }
 }
 
 impl Interp {
@@ -470,17 +295,11 @@ impl Interp {
 
     /// Runs a collection when allocations pushed generation 0 over its threshold (called from
     /// `poll`).
+    #[cold]
+    #[inline(never)]
     pub fn gc_auto(&mut self) {
-        DUE.with(|d| d.set(false));
-        let due = HEAP.with(|h| {
-            let h = h.borrow();
-            if h.enabled && h.sched.threshold[0] != 0 && !h.collecting {
-                h.sched.due()
-            } else {
-                None
-            }
-        });
-        if let Some(g) = due {
+        heap::take_gc_due();
+        if let Some(g) = with_gens(|g| g.scheduled()) {
             self.gc_collect_checked(g);
         }
     }
@@ -488,24 +307,24 @@ impl Interp {
     /// `gc.collect(generation)`: the number of unreachable objects found, 0 when a collection is
     /// already running.
     pub fn gc_collect_checked(&mut self, generation: usize) -> usize {
-        if !begin_collecting() {
+        if !with_gens(|g| g.begin_collecting()) {
             return 0;
         }
         self.gc_callbacks("start", generation, 0, 0);
         let (m, n) = self.gc_run(generation);
         self.gc_callbacks("stop", generation, m, n);
-        end_collecting();
+        with_gens(|g| g.end_collecting());
         self.run_weak_callbacks();
         m + n
     }
 
     /// A full collection without callbacks, for shutdown and for reclaiming memory.
     pub fn gc_collect_quiet(&mut self) -> usize {
-        if !begin_collecting() {
+        if !with_gens(|g| g.begin_collecting()) {
             return 0;
         }
         let (m, n) = self.gc_run(GENERATIONS - 1);
-        end_collecting();
+        with_gens(|g| g.end_collecting());
         self.run_weak_callbacks();
         m + n
     }
@@ -552,83 +371,13 @@ impl Interp {
                 sizes[0], sizes[1], sizes[2]
             ));
         }
-        HEAP.with(|h| h.borrow_mut().sched.begin(gen));
-
-        let gens: Vec<usize> = (0..=gen).rev().collect();
-        let mut cand = members(&gens);
-        cand.retain(|o| !untrack_if_atomic_tuple(o));
-        let snap = Snap::build(&cand);
-        let unreachable = cycle::unreachable_mask(&snap);
-        drop(snap);
-
-        let mut garbage: Vec<Obj> = Vec::new();
-        let mut survivors = 0usize;
-        let target = (gen + 1).min(GENERATIONS - 1);
-        for (o, dead) in cand.into_iter().zip(unreachable) {
-            if dead {
-                garbage.push(o);
-            } else {
-                survivors += 1;
-                if gen < GENERATIONS - 1 {
-                    move_to(&o, target);
-                }
-            }
-        }
-        garbage.sort_by_key(|o| o.gc.seq.get());
-        for o in &garbage {
-            o.gc.flags.set(o.gc.flags.get() | GC_UNREACH);
-        }
-
-        self.gc_handle_weakrefs(&garbage);
-
-        for o in &garbage {
-            if wants_finalizer(o) && o.gc.flags.get() & GC_FINALIZED == 0 {
-                o.gc.flags.set(o.gc.flags.get() | GC_FINALIZED);
-                self.finalize_object(o);
-            }
-        }
-
-        let snap = Snap::build(&garbage);
-        let still_dead = cycle::unreachable_mask(&snap);
-        drop(snap);
-        let mut doomed: Vec<Obj> = Vec::new();
-        for (o, dead) in garbage.into_iter().zip(still_dead) {
-            o.gc.flags.set(o.gc.flags.get() & !GC_UNREACH);
-            if dead {
-                doomed.push(o);
-            } else {
-                move_to(&o, target);
-            }
-        }
-
-        let collected = doomed.len();
+        // Held across the collection: finalizers may hand the GIL (and this thread's binding of
+        // the heap) to another thread.
+        let st = PyHeap::handle();
+        let mut host = PyCollect { it: self, debug };
+        let stats = st.gens.collect(&st.heap, gen, &mut host, |g| !untrack_if_atomic_tuple(&st.gens, g));
+        let collected = stats.garbage + stats.retained;
         let uncollectable = 0;
-        if debug & DEBUG_COLLECTABLE != 0 {
-            for o in &doomed {
-                let line = self.gc_object_line("collectable", o);
-                self.gc_debug_line(line);
-            }
-        }
-        let keep: Vec<Weak<Object>> = doomed.iter().map(Rc::downgrade).collect();
-        if debug & DEBUG_SAVEALL != 0 {
-            if let Some(Value::Obj(list)) = self.native_state::<GcState>().garbage.clone() {
-                if let Kind::List(l) = &list.kind {
-                    l.borrow_mut().extend(doomed.iter().map(|o| Value::Obj(o.clone())));
-                }
-            }
-        } else {
-            for o in &doomed {
-                gc_traverse::clear(o);
-            }
-        }
-        drop(doomed);
-        for w in keep {
-            if let Some(o) = w.upgrade() {
-                move_to(&o, target);
-            }
-        }
-
-        HEAP.with(|h| h.borrow_mut().sched.end(gen, survivors, collected, uncollectable));
         if debug & DEBUG_STATS != 0 {
             let t1 = self.platform.borrow().monotonic_ns();
             let secs = t1.saturating_sub(t0) as f64 / 1e9;
@@ -645,7 +394,7 @@ impl Interp {
 
     /// `handle_weakrefs`: clears the weak references to the garbage and calls the callbacks of
     /// those that are not garbage themselves.
-    fn gc_handle_weakrefs(&mut self, garbage: &[Obj]) {
+    fn gc_handle_weakrefs(&mut self, garbage: &[&Obj]) {
         let mut calls: Vec<Obj> = Vec::new();
         for o in garbage {
             let id = o.id.get();
@@ -653,7 +402,7 @@ impl Interp {
                 continue;
             }
             for wr in crate::weak::clear_refs(id) {
-                if wr.gc.flags.get() & GC_UNREACH == 0 && crate::weak::has_callback(&wr) {
+                if wr.gc.slot.flags.get() & GC_UNREACH == 0 && crate::weak::has_callback(&wr) {
                     calls.push(wr);
                 }
             }
@@ -741,7 +490,7 @@ impl Interp {
     /// reverse import order, `sys` and `builtins` last), collecting in between so `__del__`
     /// methods and weakref callbacks run in CPython's order.
     pub fn finalize_modules(&mut self) {
-        FINALIZING.with(|f| f.set(true));
+        PyHeap::with(|s| s.finalizing.set(true));
         self.gc_collect_quiet();
 
         let modules = self.modules.clone();
@@ -750,12 +499,12 @@ impl Interp {
             _ => Vec::new(),
         };
         let sys = self.sys_module.clone();
-        let mut weaklist: Vec<Weak<Object>> = Vec::new();
+        let mut weaklist: Vec<WeakObj> = Vec::new();
         for (name, m) in &entries {
             if let (Value::Obj(mo), Some(n)) = (m, name.as_obj()) {
-                let special = sys.as_ref().is_some_and(|s| Rc::ptr_eq(s, mo)) || name.as_str() == Some("builtins");
+                let special = sys.as_ref().is_some_and(|s| Obj::ptr_eq(s, mo)) || name.as_str() == Some("builtins");
                 if matches!(mo.kind, Kind::Module) && !special {
-                    weaklist.push(Rc::downgrade(mo));
+                    weaklist.push(Obj::downgrade(mo));
                 }
                 dict_set_name(&modules, n, Value::None);
             }

@@ -1,18 +1,157 @@
-//! What every object references (`traverse`, CPython's `tp_traverse`) and how to drop those
-//! references (`clear`, `tp_clear`). The cycle collector in [`crate::gc`] is built on these two.
+//! The interpreter's object heap: every [`Object`] lives in a box of the shared `lumen_vm`
+//! heap ([`PyHeap`], one per interpreter thread state, moved with the GIL), is reference counted
+//! (an object dies, deterministically, when its last [`Obj`] goes) and, when it can take part in
+//! a cycle, is tracked in the generation lists the cycle collector ([`crate::collect`]) works on.
 //!
-//! `traverse` reports each strong reference exactly once and never reports a reference that is not
-//! a real strong one: an unreported reference only makes its target look externally held (a leak
-//! at worst), a spurious one could free a live object.
+//! This module is the payload side of that contract: what every object references
+//! ([`traverse`], CPython's `tp_traverse`) and how it drops those references ([`clear`],
+//! `tp_clear`). `traverse` reports each strong reference exactly once and never reports a
+//! reference that is not a real strong one: an unreported reference only makes its target look
+//! externally held (a leak at worst), a spurious one could free a live object.
 
 use crate::bind::Py;
 use crate::dict::PyDict;
 use crate::object::*;
 use crate::vm::Frame;
 use lumen_bind::{Class, Trace, Visit};
+use lumen_vm::collect::generations::{Generational, Generations};
+use lumen_vm::heap::{Gc, GcBox, GcPayload, Heap, SharedPayload, Visitor};
 use std::any::{Any, TypeId};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::sync::Arc;
+
+/// One interpreter's heap and collector state. It follows the interpreter from thread to thread
+/// as the GIL changes hands (`threads`): the generation lists hold raw pointers to every
+/// container, so there must be one set, not one per OS thread.
+pub struct PyHeapState {
+    /// Objects whose finalizer is waiting for the interpreter (see
+    /// [`crate::collect::defer_finalizer`]). First, so they die before the heap does.
+    pub(crate) finalizers: RefCell<Vec<Obj>>,
+    pub(crate) gens: Generations<Object>,
+    /// Bumped when a type changes, invalidating the per-type `__del__` caches.
+    pub(crate) epoch: Cell<u64>,
+    /// `Py_FinalizeEx` is tearing the interpreter down (`sys.is_finalizing()`).
+    pub(crate) finalizing: Cell<bool>,
+    pub heap: Heap<Object>,
+}
+
+// The state is only ever touched by the thread holding the GIL (`thread_state!`, `threads`).
+#[allow(clippy::arc_with_non_send_sync)]
+fn new_state() -> Arc<PyHeapState> {
+    Arc::new(PyHeapState {
+        finalizers: RefCell::new(Vec::new()),
+        gens: Generations::new(),
+        epoch: Cell::new(0),
+        finalizing: Cell::new(false),
+        // SAFETY: the heap lives in the `Arc` before it allocates.
+        heap: unsafe { Heap::new() },
+    })
+}
+
+lumen_vm::thread_state! {
+    /// The heap of the interpreter running on this thread.
+    pub struct PyHeap: PyHeapState = new_state();
+}
+
+thread_local! {
+    /// Mirrors the heap's "collection due" flag where `poll` reads it with one plain TLS load
+    /// (it runs at every backward jump and call). Moves with the heap (`threads`).
+    static GC_DUE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether allocations pushed generation 0 over its threshold since the last check.
+#[inline(always)]
+pub fn gc_due() -> bool {
+    GC_DUE.get()
+}
+
+pub(crate) fn take_gc_due() -> bool {
+    GC_DUE.replace(false)
+}
+
+pub(crate) fn put_gc_due(due: bool) {
+    GC_DUE.set(due);
+}
+
+/// A new object, tracked by the cycle collector when `track`.
+#[inline]
+pub fn alloc(o: Object, track: bool) -> Obj {
+    PyHeap::with(|s| {
+        let g = s.heap.alloc_box(o);
+        if track && s.gens.track(&g) {
+            GC_DUE.set(true);
+        }
+        Obj::from_gc(g)
+    })
+}
+
+/// A dying tracked object leaves the generation lists.
+#[inline]
+pub(crate) fn freed(o: &Object) {
+    PyHeap::try_with(|s| s.gens.freed(o));
+}
+
+/// Bytes of address space this thread's object slab holds.
+pub fn slab_bytes() -> usize {
+    PyHeap::with(|s| s.heap.chunk_count() * lumen_vm::heap::CHUNK_BYTES)
+}
+
+/// Live objects in this thread's heap.
+pub fn live_objects() -> i64 {
+    PyHeap::with(|s| s.heap.live_objects())
+}
+
+// SAFETY: `gc.scratch` is a `GcScratch` field; the default single slot class is used.
+unsafe impl GcPayload for Object {
+    const SCRATCH_OFFSET: usize = std::mem::offset_of!(Object, gc) + std::mem::offset_of!(GcCell, scratch);
+
+    fn trace<V: Visitor<Self>>(&self, from: usize, _limit: usize, v: &mut V) -> Option<usize> {
+        if from == 0 {
+            traverse(self, &mut |t: &Obj| v.strong(t.gc_box()));
+        }
+        None
+    }
+
+    fn clear(&mut self) {
+        clear(self);
+    }
+
+    fn clear_box(this: &GcBox<Self>) {
+        clear(this.get());
+    }
+
+    fn sweep_weak_box(_this: &GcBox<Self>, _is_garbage: impl FnMut(&GcBox<Self>) -> bool) {}
+}
+
+// SAFETY: objects are only reached through `Obj` (shared) or `Obj::get_mut` (the sole handle);
+// the collector clears them through `clear_box`, by interior mutability.
+unsafe impl SharedPayload for Object {}
+
+// SAFETY: `gc.slot` is a `GenSlot`; `Drop for Object` untracks first thing (`freed`).
+unsafe impl Generational for Object {
+    const GEN_SLOT_OFFSET: usize = std::mem::offset_of!(Object, gc) + std::mem::offset_of!(GcCell, slot);
+}
+
+/// A borrowed handle to a live box (never dropped).
+pub(crate) fn view(g: &Gc<Object>) -> &Obj {
+    // SAFETY: `Obj` is a transparent wrapper of `Gc<Object>`.
+    unsafe { &*(g as *const Gc<Object>).cast::<Obj>() }
+}
+
+/// Owned handles from heap handles.
+pub(crate) fn objs(v: Vec<Gc<Object>>) -> Vec<Obj> {
+    v.into_iter().map(Obj::from_gc).collect()
+}
+
+// ---- traverse / clear ---------------------------------------------------------------------------
+
+/// An object handle is one edge (a `#[class]` field holding an object).
+impl Trace for Obj {
+    fn trace(&self, v: &mut dyn Visit) {
+        v.edge(self);
+    }
+}
 
 impl Trace for Value {
     fn trace(&self, v: &mut dyn Visit) {

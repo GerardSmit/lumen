@@ -193,7 +193,7 @@ pub mod _csv {
                     if matches!(o.kind, Kind::Int(_))
                         && o.cls
                             .as_ref()
-                            .is_none_or(|c| std::rc::Rc::ptr_eq(c, &it.types.int)) =>
+                            .is_none_or(|c| Obj::ptr_eq(c, &it.types.int)) =>
                 {
                     i64::MAX
                 }
@@ -629,7 +629,7 @@ pub mod _csv {
                     matches!(o.kind, Kind::Int(_))
                         && o.cls
                             .as_ref()
-                            .is_none_or(|c| std::rc::Rc::ptr_eq(c, &it.types.int))
+                            .is_none_or(|c| Obj::ptr_eq(c, &it.types.int))
                 }
                 _ => false,
             };
