@@ -113,6 +113,12 @@ pub trait Host: Sized + 'static {
         at: Slot,
         kind: IntKind,
     ) -> Result<i128, Self::Error>;
+    /// A position argument in the neutral base ([`crate::Index`]). The default suits 0-based
+    /// hosts whose negative indices count from the end (JS, Python): the integer as is.
+    #[inline]
+    fn to_index(cx: &Self::Cx<'_>, v: &Self::Value, at: Slot) -> Result<crate::Index, Self::Error> {
+        Self::to_int(cx, v, at, IntKind::new(64, true, false)).map(|n| crate::Index(n as i64))
+    }
     fn to_bigint(cx: &Self::Cx<'_>, v: &Self::Value, at: Slot) -> Result<BigInt, Self::Error>;
     fn to_bool(cx: &Self::Cx<'_>, v: &Self::Value, at: Slot) -> Result<bool, Self::Error>;
     /// Whether `v` is the host's own `true` (no truthiness coercion).
@@ -187,6 +193,11 @@ pub trait Host: Sized + 'static {
     fn from_bool(ctx: &mut Self::Ctx, b: bool) -> Self::Value;
     fn from_f64(ctx: &mut Self::Ctx, x: f64) -> Self::Value;
     fn from_int(ctx: &mut Self::Ctx, n: i128) -> Result<Self::Value, Self::Error>;
+    /// A position result ([`crate::Index`]); the default (0-based hosts) is the integer as is.
+    #[inline]
+    fn from_index(ctx: &mut Self::Ctx, i: crate::Index) -> Result<Self::Value, Self::Error> {
+        Self::from_int(ctx, i.0 as i128)
+    }
     fn from_bigint(ctx: &mut Self::Ctx, n: BigInt) -> Self::Value;
     fn from_str(ctx: &mut Self::Ctx, s: &str) -> Self::Value;
     fn from_string(ctx: &mut Self::Ctx, s: String) -> Self::Value;

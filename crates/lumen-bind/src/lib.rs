@@ -218,7 +218,7 @@ mod record;
 mod trace;
 
 pub use convert::{
-    CtorRet, Elem, Flag, FromArg, FromRest, FromVarKw, IntoError, IntoRet, Lenient, NextRet,
+    CtorRet, Elem, Flag, FromArg, FromRest, FromVarKw, Index, IntoError, IntoRet, Lenient, NextRet,
     OneOrNumberPair, Passed,
 };
 pub use desc::{

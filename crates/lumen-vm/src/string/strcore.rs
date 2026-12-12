@@ -770,11 +770,22 @@ impl StrCore {
         self.hash_slow(h)
     }
 
+    /// The hash [`StrCore::cached_hash`] gives a string with content `bytes` (lookups by raw
+    /// bytes without building a string).
+    #[inline]
+    pub fn hash_of(bytes: &[u8]) -> u32 {
+        let full = lumen_common::fasthash::hash_bytes(bytes);
+        let folded = (full ^ (full >> 32)) as u32;
+        if folded == 0 {
+            1
+        } else {
+            folded
+        }
+    }
+
     #[cold]
     fn hash_slow(&self, h: &Header) -> u32 {
-        let full = lumen_common::fasthash::hash_bytes(self.as_bytes());
-        let folded = (full ^ (full >> 32)) as u32;
-        let v = if folded == 0 { 1 } else { folded };
+        let v = StrCore::hash_of(self.as_bytes());
         h.spare.set(v);
         v
     }

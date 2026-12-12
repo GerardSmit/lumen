@@ -1,0 +1,415 @@
+//! The Luau value: the shared layout contract (16 bytes, tag at 0, payload at 8; see
+//! `lumen_vm::value`), plus the NaN-boxed slot encoding ([`LuauPack`]) of the table array part.
+
+use crate::obj::Obj;
+use lumen_vm::heap::Gc;
+use lumen_vm::string::ByteStr;
+use lumen_vm::value::{num_word, PackLayoutInfo, PackSpec, Packed, CANON_NAN, PAYLOAD_MASK, TAG_SHIFT};
+use std::mem::ManuallyDrop;
+use std::rc::Rc;
+
+#[cfg(not(target_pointer_width = "64"))]
+compile_error!("lumen-luau keeps vectors inline in `Value` and needs a 64-bit host");
+
+/// Luau's 3-component `vector` (f32). `z` comes first so that `x` / `y` are the payload word at
+/// offset 8 and `z` fills bytes 4..8 of the tag word.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+pub struct Vec3 {
+    pub z: f32,
+    pub x: f32,
+    pub y: f32,
+}
+
+impl Vec3 {
+    pub const fn new(x: f32, y: f32, z: f32) -> Vec3 {
+        Vec3 { z, x, y }
+    }
+    pub fn to_array(self) -> [f32; 3] {
+        [self.x, self.y, self.z]
+    }
+    pub fn from_array(a: [f32; 3]) -> Vec3 {
+        Vec3::new(a[0], a[1], a[2])
+    }
+    pub fn map(self, f: impl Fn(f32) -> f32) -> Vec3 {
+        Vec3::new(f(self.x), f(self.y), f(self.z))
+    }
+    pub fn zip(self, o: Vec3, f: impl Fn(f32, f32) -> f32) -> Vec3 {
+        Vec3::new(f(self.x, o.x), f(self.y, o.y), f(self.z, o.z))
+    }
+    pub fn has_nan(self) -> bool {
+        self.x.is_nan() || self.y.is_nan() || self.z.is_nan()
+    }
+}
+
+/// A Luau value. Object variants share one handle type ([`Gc<Obj>`]); the variant says which
+/// payload kind the object holds.
+#[derive(Clone, Default)]
+#[repr(u8)]
+pub enum Value {
+    #[default]
+    Nil = 0,
+    Bool(bool) = 1,
+    Num(f64) = 2,
+    Vector(Vec3) = 3,
+    Str(ByteStr) = 4,
+    Table(Gc<Obj>) = 5,
+    Function(Gc<Obj>) = 6,
+    Userdata(Gc<Obj>) = 7,
+    /// A light userdata: its tag (Luau's `lua_pushlightuserdatatagged`) and pointer.
+    LightUserdata(u8, usize) = 8,
+    Thread(Gc<Obj>) = 9,
+    Buffer(Gc<Obj>) = 10,
+}
+
+// SAFETY: 16 bytes, tag at 0, number / handle payloads at 8, `bool` at byte 1 (checked below);
+// handles are one-pointer refcounted `Gc` / `ByteStr`; tag 0 is `Nil`.
+unsafe impl lumen_vm::value::VmValue for Value {
+    const BOOL_TAG: u8 = 1;
+}
+
+lumen_vm::assert_value_layout!(Value, num: Value::Num(-1.5), bool: Value::Bool(true));
+
+const _: () = {
+    assert!(std::mem::offset_of!(Vec3, x) == 4 && std::mem::offset_of!(Vec3, z) == 0);
+};
+
+/// Luau's type names, by the order `type()` reports them.
+pub const TYPE_NAMES: [&str; 11] = [
+    "nil", "boolean", "number", "vector", "string", "table", "function", "userdata",
+    "userdata", "thread", "buffer",
+];
+
+impl Value {
+    #[inline]
+    pub fn tag(&self) -> u8 {
+        // SAFETY: `repr(u8)`: the first byte is the discriminant.
+        unsafe { *(self as *const Value as *const u8) }
+    }
+
+    /// `type(v)`.
+    #[inline]
+    pub fn type_name(&self) -> &'static str {
+        TYPE_NAMES[self.tag() as usize]
+    }
+
+    #[inline]
+    pub fn is_nil(&self) -> bool {
+        matches!(self, Value::Nil)
+    }
+
+    /// Lua truthiness: everything but `nil` and `false`.
+    #[inline]
+    pub fn truthy(&self) -> bool {
+        !matches!(self, Value::Nil | Value::Bool(false))
+    }
+
+    #[inline]
+    pub fn as_num(&self) -> Option<f64> {
+        match self {
+            Value::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    /// The heap object behind an object variant.
+    #[inline]
+    pub fn as_obj(&self) -> Option<&Gc<Obj>> {
+        match self {
+            Value::Table(g)
+            | Value::Function(g)
+            | Value::Userdata(g)
+            | Value::Thread(g)
+            | Value::Buffer(g) => Some(g),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn as_table(&self) -> Option<&Gc<Obj>> {
+        match self {
+            Value::Table(g) => Some(g),
+            _ => None,
+        }
+    }
+
+    pub fn str(s: impl AsRef<[u8]>) -> Value {
+        Value::Str(ByteStr::from_bytes(s.as_ref()))
+    }
+
+    /// Identity of an object or a string buffer, for `%p`-like printing.
+    pub fn identity(&self) -> usize {
+        match self {
+            Value::Str(s) => s.as_ptr() as usize,
+            Value::LightUserdata(_, p) => *p,
+            v => v.as_obj().map_or(0, |g| Gc::as_ptr(g) as usize),
+        }
+    }
+
+    /// Raw equality (`rawequal`, table keys): numbers by value (`-0 == 0`), strings by content,
+    /// objects by identity.
+    pub fn raw_eq(&self, o: &Value) -> bool {
+        match (self, o) {
+            (Value::Nil, Value::Nil) => true,
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Num(a), Value::Num(b)) => a == b,
+            (Value::Vector(a), Value::Vector(b)) => a == b,
+            (Value::Str(a), Value::Str(b)) => ByteStr::ptr_eq(a, b) || a.as_bytes() == b.as_bytes(),
+            (Value::LightUserdata(t1, p1), Value::LightUserdata(t2, p2)) => t1 == t2 && p1 == p2,
+            (a, b) => match (a.as_obj(), b.as_obj()) {
+                (Some(x), Some(y)) => a.tag() == b.tag() && Gc::ptr_eq(x, y),
+                _ => false,
+            },
+        }
+    }
+
+    /// The hash of a table key, consistent with [`Value::raw_eq`].
+    pub fn key_hash(&self) -> u64 {
+        let raw = match self {
+            Value::Nil => 0,
+            Value::Bool(b) => 1 + *b as u64,
+            Value::Num(n) => norm_zero(*n).to_bits(),
+            Value::Vector(v) => {
+                let b = |f: f32| (if f == 0.0 { 0.0 } else { f }).to_bits() as u64;
+                b(v.x) ^ b(v.y).rotate_left(21) ^ b(v.z).rotate_left(42)
+            }
+            Value::Str(s) => return str_key_hash(s.cached_hash()),
+            Value::LightUserdata(t, p) => (*p as u64) ^ ((*t as u64) << 56),
+            v => v.as_obj().map_or(0, |g| Gc::as_ptr(g) as u64),
+        };
+        mix(raw)
+    }
+}
+
+/// The key hash of a string whose content hash is `h` (see `StrCore::hash_of`).
+#[inline]
+pub fn str_key_hash(h: u32) -> u64 {
+    mix(h as u64 | 1 << 40)
+}
+
+#[inline]
+fn norm_zero(n: f64) -> f64 {
+    if n == 0.0 {
+        0.0
+    } else {
+        n
+    }
+}
+
+/// The splitmix64 finalizer: the ordered map probes with the low bits.
+#[inline]
+fn mix(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^ (z >> 31)
+}
+
+impl From<f64> for Value {
+    fn from(n: f64) -> Value {
+        Value::Num(n)
+    }
+}
+impl From<bool> for Value {
+    fn from(b: bool) -> Value {
+        Value::Bool(b)
+    }
+}
+impl From<&str> for Value {
+    fn from(s: &str) -> Value {
+        Value::str(s)
+    }
+}
+impl From<ByteStr> for Value {
+    fn from(s: ByteStr) -> Value {
+        Value::Str(s)
+    }
+}
+
+impl std::fmt::Debug for Value {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Value::Nil => f.write_str("nil"),
+            Value::Bool(b) => write!(f, "{b}"),
+            Value::Num(n) => f.write_str(&crate::number::num_to_string(*n)),
+            Value::Vector(v) => write!(f, "vector({}, {}, {})", v.x, v.y, v.z),
+            Value::Str(s) => write!(f, "{:?}", s),
+            Value::LightUserdata(t, p) => write!(f, "lightuserdata({t}, {p:#x})"),
+            v => write!(f, "{}: {:#x}", v.type_name(), v.identity()),
+        }
+    }
+}
+
+// ---- packed array slots ------------------------------------------------------------------------
+
+/// Packed tag of `nil`, which is also the hole of the array part (Luau has no other absence).
+pub const T_NIL: u64 = 0x7ff9_0000_0000_0000;
+pub const T_BOOL: u64 = 0x7ffa_0000_0000_0000;
+pub const T_STR: u64 = 0x7ffb_0000_0000_0000;
+pub const T_TABLE: u64 = 0x7ffc_0000_0000_0000;
+pub const T_FUNC: u64 = 0x7ffd_0000_0000_0000;
+pub const T_UDATA: u64 = 0x7ffe_0000_0000_0000;
+pub const T_THREAD: u64 = 0x7fff_0000_0000_0000;
+pub const T_BUFFER: u64 = 0xfff9_0000_0000_0000;
+/// A value too wide for 48 bits (a vector, a light userdata): a refcounted box of its two
+/// `Value` words.
+pub const T_BOXED: u64 = 0xfffa_0000_0000_0000;
+
+const _: () = assert!(lumen_vm::value::valid_tags(&[
+    T_NIL, T_BOOL, T_STR, T_TABLE, T_FUNC, T_UDATA, T_THREAD, T_BUFFER, T_BOXED
+]));
+
+type Boxed = Rc<[u64; 2]>;
+
+/// The NaN-box encoding of [`Value`] for array-part slots. Written by hand rather than with
+/// `pack_spec!` because vectors and light userdata do not fit a 48-bit payload and are boxed.
+pub enum LuauPack {}
+
+/// An array-part slot.
+pub type Slot = Packed<LuauPack>;
+
+const BY_TAG: [u64; 11] = [
+    T_NIL, T_BOOL, 0, T_BOXED, T_STR, T_TABLE, T_FUNC, T_UDATA, T_BOXED, T_THREAD, T_BUFFER,
+];
+
+#[inline]
+fn gc_tag(tag: u64) -> Option<u64> {
+    Some(match tag {
+        T_TABLE => 5,
+        T_FUNC => 6,
+        T_UDATA => 7,
+        T_THREAD => 9,
+        T_BUFFER => 10,
+        _ => return None,
+    })
+}
+
+#[inline]
+fn value_words_of(v: &Value) -> [u64; 2] {
+    // SAFETY: `Value` is 16 bytes; the caller only boxes variants without handles.
+    unsafe { std::mem::transmute_copy::<Value, [u64; 2]>(v) }
+}
+
+// SAFETY: every tag is valid (checked above); handle words own one reference of a `Gc<Obj>`,
+// a `ByteStr` or the box `Rc`, released exactly once by `drop_handle` / `value_words`.
+unsafe impl PackSpec for LuauPack {
+    type Value = Value;
+    const HOLE: u64 = T_NIL;
+    const LAYOUT: PackLayoutInfo = PackLayoutInfo {
+        word_size: 8,
+        payload_mask: PAYLOAD_MASK,
+        tag_shift: TAG_SHIFT,
+        canon_nan: CANON_NAN,
+        hole: T_NIL,
+        by_tag: &BY_TAG,
+        bool_tag: 1,
+        num_tag: 2,
+    };
+
+    #[inline]
+    fn pack(value: Value) -> u64 {
+        // SAFETY: each handle moves into the word.
+        unsafe {
+            match value {
+                Value::Nil => T_NIL,
+                Value::Bool(b) => T_BOOL | b as u64,
+                Value::Num(n) => num_word(n),
+                Value::Str(s) => T_STR | lumen_vm::value::into_word(s),
+                Value::Table(g) => T_TABLE | lumen_vm::value::into_word(g),
+                Value::Function(g) => T_FUNC | lumen_vm::value::into_word(g),
+                Value::Userdata(g) => T_UDATA | lumen_vm::value::into_word(g),
+                Value::Thread(g) => T_THREAD | lumen_vm::value::into_word(g),
+                Value::Buffer(g) => T_BUFFER | lumen_vm::value::into_word(g),
+                v @ (Value::Vector(_) | Value::LightUserdata(..)) => {
+                    let b: Boxed = Rc::new(value_words_of(&v));
+                    T_BOXED | lumen_vm::value::into_word(b)
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn is_tag(tag: u64) -> bool {
+        matches!(
+            tag,
+            T_NIL | T_BOOL | T_STR | T_TABLE | T_FUNC | T_UDATA | T_THREAD | T_BUFFER | T_BOXED
+        )
+    }
+
+    #[inline]
+    fn is_handle(bits: u64) -> bool {
+        matches!(
+            bits & !PAYLOAD_MASK,
+            T_STR | T_TABLE | T_FUNC | T_UDATA | T_THREAD | T_BUFFER | T_BOXED
+        )
+    }
+
+    #[inline]
+    fn value_words(bits: u64) -> (u64, u64) {
+        let tag = bits & !PAYLOAD_MASK;
+        match tag {
+            T_NIL => (0, 0),
+            T_BOOL => (1 | (bits & 1) << 8, 0),
+            T_STR => (4, bits & PAYLOAD_MASK),
+            T_BOXED => {
+                // Read only: `Packed::get` reaches here with a borrowed word, so the box is not
+                // released (a slot moved out with `Packed::into_value` leaks its box; this crate
+                // only uses `unpack`).
+                // SAFETY: the word holds a live box.
+                let b = ManuallyDrop::new(unsafe { lumen_vm::value::read_word::<Boxed>(bits) });
+                (b[0], b[1])
+            }
+            _ => match gc_tag(tag) {
+                Some(t) => (t, bits & PAYLOAD_MASK),
+                None => (2, bits),
+            },
+        }
+    }
+
+    #[inline]
+    unsafe fn clone_value_words(bits: u64) -> (u64, u64) {
+        let tag = bits & !PAYLOAD_MASK;
+        match tag {
+            T_NIL => (0, 0),
+            T_BOOL => (1 | (bits & 1) << 8, 0),
+            T_STR => (4, lumen_vm::value::clone_bits::<ByteStr>(bits)),
+            T_BOXED => {
+                let b = ManuallyDrop::new(lumen_vm::value::read_word::<Boxed>(bits));
+                (b[0], b[1])
+            }
+            _ => match gc_tag(tag) {
+                Some(t) => (t, lumen_vm::value::clone_bits::<Gc<Obj>>(bits)),
+                None => (2, bits),
+            },
+        }
+    }
+
+    #[inline]
+    unsafe fn clone_handle(bits: u64) {
+        match bits & !PAYLOAD_MASK {
+            T_STR => std::mem::forget(lumen_vm::value::clone_word::<ByteStr>(bits)),
+            T_BOXED => std::mem::forget(lumen_vm::value::clone_word::<Boxed>(bits)),
+            t if gc_tag(t).is_some() => {
+                std::mem::forget(lumen_vm::value::clone_word::<Gc<Obj>>(bits))
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    unsafe fn drop_handle(bits: u64) {
+        match bits & !PAYLOAD_MASK {
+            T_STR => lumen_vm::value::drop_word::<ByteStr>(bits),
+            T_BOXED => lumen_vm::value::drop_word::<Boxed>(bits),
+            t if gc_tag(t).is_some() => lumen_vm::value::drop_word::<Gc<Obj>>(bits),
+            _ => {}
+        }
+    }
+}
+
+/// The object a packed slot holds, borrowed (no refcount traffic).
+#[inline]
+pub fn slot_obj(s: &Slot) -> Option<ManuallyDrop<Gc<Obj>>> {
+    let tag = s.tag();
+    // SAFETY: an object tag's payload is a live `Gc<Obj>` owned by the slot.
+    gc_tag(tag).map(|_| unsafe { lumen_vm::value::read_word::<Gc<Obj>>(s.bits()) }).map(ManuallyDrop::new)
+}

@@ -4,3 +4,17 @@
 pub mod ast;
 pub mod lexer;
 pub mod parser;
+
+pub mod bind;
+pub mod error;
+pub mod number;
+pub mod obj;
+pub mod ops;
+pub mod runtime;
+pub mod stdlib;
+pub mod table;
+pub mod value;
+
+pub use error::{LResult, LuauError};
+pub use runtime::{LuauCtx, Runtime};
+pub use value::Value;
