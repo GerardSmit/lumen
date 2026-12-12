@@ -182,6 +182,7 @@ fn flow<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> (Vec<usize>, bool) {
                 s.extend(branch);
                 (s, false)
             }
+            ExtJit::Int32 { .. } => (vec![next], false),
         };
     };
     let target = insn.target(pc);
@@ -332,14 +333,17 @@ fn writes<L: Lang>(
 ) {
     let n = kinds.len();
     let Some(op) = insn.op() else {
-        if let ExtJit::Call {
-            writes: Some((first, count)),
-            ..
-        } = L::jit_ext(insn)
-        {
-            for r in first as usize..(first as usize + count as usize).min(n) {
-                out.push((r, Kind::Boxed));
+        match L::jit_ext(insn) {
+            ExtJit::Call {
+                writes: Some((first, count)),
+                ..
+            } => {
+                for r in first as usize..(first as usize + count as usize).min(n) {
+                    out.push((r, Kind::Boxed));
+                }
             }
+            ExtJit::Int32 { dst, .. } if (dst as usize) < n => out.push((dst as usize, Kind::Boxed)),
+            _ => {}
         }
         return;
     };

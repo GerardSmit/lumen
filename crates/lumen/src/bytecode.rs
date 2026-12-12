@@ -4330,7 +4330,7 @@ impl Chunk {
     /// generation compare, and a value clone. `None` = miss (including TDZ — the slow path
     /// throws the proper error).
     #[inline]
-    fn name_ic_hit(&self, i: &Interp, env: &Env, c: u32) -> Option<Value> {
+    pub(crate) fn name_ic_hit(&self, i: &Interp, env: &Env, c: u32) -> Option<Value> {
         if let Some(value) = self.name_path_hit(i, env, c) {
             return Some(value);
         }
@@ -4460,7 +4460,7 @@ impl Chunk {
     /// and misses, an own data property of the ordinary global object fills the global mode
     /// instead. Returns the value on success; `None` = not cacheable at this site (the caller
     /// runs the interpreter's full walk, uncached).
-    fn name_ic_fill(&self, i: &Interp, env: &Env, n: u32, c: u32) -> Option<Value> {
+    pub(crate) fn name_ic_fill(&self, i: &Interp, env: &Env, n: u32, c: u32) -> Option<Value> {
         {
             let b = env.borrow();
             if b.with_obj().is_some() {
@@ -4639,7 +4639,7 @@ impl Chunk {
     /// updates a live mutable binding/plain writable global property in place. Misses perform the
     /// full PutValue operation, then side-effect-freely seed a cache when the resulting resolution
     /// is cacheable.
-    fn store_name_ic(
+    pub(crate) fn store_name_ic(
         &self,
         i: &mut Interp,
         env: &Env,

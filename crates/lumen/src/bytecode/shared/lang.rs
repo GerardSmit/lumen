@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 
-use lumen_vm::bytecode::jit::{ExtJit, JitMode, JitSpec, RcSpec, Truth};
+use lumen_vm::bytecode::jit::{ExtJit, Int32Op, JitMode, JitSpec, RcSpec, Truth};
 use lumen_vm::bytecode::{
     ArithOp, Callee, CmpOp, ExtCtx, ExtFlow, Insn, Lang, NativeCall, NativeRet, Thread, VmError,
 };
@@ -45,12 +45,17 @@ impl JsLang {
 
     /// The chunk name of a field key constant (see `translate::T::name_key`).
     fn field_name(&self, key: &Value) -> std::rc::Rc<str> {
+        self.field_name_ref(key).clone()
+    }
+
+    #[inline(always)]
+    fn field_name_ref<'a>(&self, key: &Value) -> &'a std::rc::Rc<str> {
         let Value::Num(n) = key else {
             unreachable!("field keys are name indices")
         };
         let f = self.0.vm_shared.frames.last().expect("a JS frame runs");
-        // SAFETY: the frame's chunk is alive while the frame runs.
-        unsafe { (&*f.chunk).names[*n as usize].clone() }
+        // SAFETY: the frame's chunk is alive while the frame runs, and its names never change.
+        unsafe { &(&*f.chunk).names[*n as usize] }
     }
 }
 
@@ -146,8 +151,13 @@ impl Lang for JsLang {
             ext::OP_SLOTS => range(0, a as u16 + c as u16),
             ext::CALL => range(a, b as u16 + 1 + c as u16),
             ext::NEW => range(a, b as u16 + 1),
-            ext::LOAD_LOCAL | ext::LOOSE_EQ | ext::LOOSE_NE => range(a, 1),
-            op if (ext::BIT..ext::BIT_END).contains(&op) => range(a, 1),
+            ext::LOAD_LOCAL | ext::LOOSE_EQ | ext::LOOSE_NE | ext::LOAD_NAME => range(a, 1),
+            ext::LOAD_NAME_CALL => range(a, 2),
+            ext::STORE_NAME => range(a, 1),
+            op if (ext::BIT..ext::BIT_END).contains(&op) => {
+                const OPS: [Int32Op; 6] = [Int32Op::And, Int32Op::Or, Int32Op::Xor, Int32Op::Shl, Int32Op::Shr, Int32Op::UShr];
+                return ExtJit::Int32 { op: OPS[(op - ext::BIT) as usize], dst: a, x: b, y: c };
+            }
             _ => return ExtJit::Deopt,
         };
         ExtJit::Call { writes, branch: None }
@@ -302,6 +312,17 @@ impl Lang for JsLang {
         let name = self.field_name(name);
         let r = self.0.get_prop_ic(&obj, &name, ic);
         self.lift(r)
+    }
+
+    #[inline]
+    fn set_field_fast(&mut self, obj: &Value, name: &Value, val: &Value, ic: &Cell<IcState>) -> bool {
+        match obj {
+            Value::Obj(o) => {
+                let name = self.field_name_ref(name);
+                self.0.try_ic_set(o, name, val, ic)
+            }
+            _ => false,
+        }
     }
 
     fn set_field_slow(

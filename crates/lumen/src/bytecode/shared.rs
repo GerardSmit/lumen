@@ -53,26 +53,31 @@ pub(crate) struct State {
 }
 
 /// The chunk's shared-loop function, translating it on first use.
+#[inline]
 pub(crate) fn closure(chunk: &Chunk) -> Option<&Closure<JsLang>> {
-    chunk
-        .shared
-        .get_or_init(|| match translate::translate(chunk) {
-            Ok(p) => Some(Box::new(Closure {
-                proto: Rc::new(p),
-                upvals: Box::new([]),
-            })),
-            Err(why) => {
-                if log_bails() {
-                    eprintln!("[js-loop] bail {}: {why}", chunk.debug_name);
-                }
-                None
+    chunk.shared.get_or_init(|| make(chunk)).as_deref()
+}
+
+#[cold]
+#[inline(never)]
+fn make(chunk: &Chunk) -> Option<Box<Closure<JsLang>>> {
+    match translate::translate(chunk) {
+        Ok(p) => Some(Box::new(Closure {
+            proto: Rc::new(p),
+            upvals: Box::new([]),
+        })),
+        Err(why) => {
+            if log_bails() {
+                eprintln!("[js-loop] bail {}: {why}", chunk.debug_name);
             }
-        })
-        .as_deref()
+            None
+        }
+    }
 }
 
 /// Run `chunk`'s function `c` with its slots already seeded (`slots`, drained) and `this`
 /// bound, in run environment `env`.
+#[inline(never)]
 pub(crate) fn run_frame(
     i: &mut Interp,
     chunk: &Chunk,

@@ -354,7 +354,7 @@ pub(super) unsafe extern "C" fn h_ext<L: Lang>(f: *mut Frame<L>, pc: u32) -> u32
     };
     let branch = match L::jit_ext(&insn) {
         super::ExtJit::Call { branch, .. } => branch,
-        super::ExtJit::Deopt => None,
+        super::ExtJit::Deopt | super::ExtJit::Int32 { .. } => None,
     };
     let r = match lang.ext(th, cx) {
         Ok(ExtFlow::Next) => 0,

@@ -5067,7 +5067,7 @@ impl Interp {
         Ok(())
     }
 
-    fn try_ic_set(
+    pub(crate) fn try_ic_set(
         &mut self,
         o: &Gc,
         name: &Rc<str>,

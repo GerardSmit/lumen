@@ -96,7 +96,50 @@ pub(super) fn run(l: &mut JsLang, th: &mut JsThread, cx: ExtCtx<'_, JsLang>) -> 
             th.set_slot(base + a, v);
             Ok(ExtFlow::Next)
         }
+        ext::LOAD_NAME | ext::LOAD_NAME_CALL | ext::STORE_NAME => names(l, th, &cx),
         _ => generic(l, th, &cx),
+    }
+}
+
+/// Binding reads and writes by name or capture (`ext::LOAD_NAME`, `LOAD_NAME_CALL`,
+/// `STORE_NAME`), through the chunk's name and capture caches.
+fn names(l: &mut JsLang, th: &mut JsThread, cx: &ExtCtx<'_, JsLang>) -> Result<ExtFlow<Value>, Value> {
+    let chunk = cx.proto.data.chunk();
+    let jpc = cx.insn.aux as usize;
+    let at = cx.base + cx.insn.a();
+    let f = l.0.vm_shared.frames.last().expect("a JS frame runs");
+    // SAFETY: the frame's environment outlives the op; the frame stack is only pushed and
+    // popped around nested runs, which restore it.
+    let env = unsafe { &*(&f.env as *const crate::interpreter::Env) };
+    let i = &mut l.0;
+    let r = match chunk.ops[jpc] {
+        Op::LoadName(n, c) => chunk.load_name_ic(i, env, n, c).map(|v| th.set_slot(at, v)),
+        Op::LoadCap(n) => chunk.load_cap_ic(i, env, n).map(|v| th.set_slot(at, v)),
+        Op::LoadNameForCall(n, c) => match chunk.name_ic_hit(i, env, c).or_else(|| chunk.name_ic_fill(i, env, n, c)) {
+            Some(v) => {
+                th.set_slot(at, Value::Undefined);
+                th.set_slot(at + 1, v);
+                Ok(())
+            }
+            None => i.get_var_with(&chunk.names[n as usize], env).map(|(callee, with_this)| {
+                th.set_slot(at, with_this.unwrap_or(Value::Undefined));
+                th.set_slot(at + 1, callee);
+            }),
+        },
+        Op::StoreNameCached(n, c) => {
+            let v = std::mem::take(&mut th.slots_mut(at, 1)[0]);
+            chunk.store_name_ic(i, env, n, c, v)
+        }
+        Op::StoreCap(n) | Op::StoreCapInit(n) => {
+            let init = matches!(chunk.ops[jpc], Op::StoreCapInit(_));
+            let v = std::mem::take(&mut th.slots_mut(at, 1)[0]);
+            chunk.store_cap_ic(i, env, n, v, init)
+        }
+        op => unreachable!("not a binding op: {op:?}"),
+    };
+    match r {
+        Ok(()) => Ok(ExtFlow::Next),
+        Err(e) => Err(l.abrupt(e)),
     }
 }
 

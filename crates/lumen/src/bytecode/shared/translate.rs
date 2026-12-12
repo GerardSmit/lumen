@@ -37,6 +37,13 @@ pub(crate) mod ext {
     /// `R(A) = R(B) op R(C)` for the bitwise and shift operators, in [`super::BIT_KINDS`] order.
     pub(crate) const BIT: u8 = EXT_BASE + 8;
     pub(crate) const BIT_END: u8 = BIT + 6;
+    /// The binding read of the `LoadName` / `LoadCap` op at the aux pc into `R(A)`.
+    pub(crate) const LOAD_NAME: u8 = BIT_END;
+    /// `LoadNameForCall` at the aux pc: `R(A)` the receiver, `R(A+1)` the callee.
+    pub(crate) const LOAD_NAME_CALL: u8 = BIT_END + 1;
+    /// The binding write of the `StoreNameCached` / `StoreCap` / `StoreCapInit` op at the aux pc,
+    /// of `R(A)`.
+    pub(crate) const STORE_NAME: u8 = BIT_END + 2;
 }
 
 /// The bitwise operators of [`ext::BIT`]`..`, in opcode order.
@@ -461,6 +468,11 @@ impl T<'_> {
             }
             Op::Tdz(s) => {
                 self.load_k(s as u8, K_EMPTY as u32);
+            }
+            Op::LoadName(..) | Op::LoadCap(_) => self.ext(ext::LOAD_NAME, self.r(d), 0, 0, pc),
+            Op::LoadNameForCall(..) => self.ext(ext::LOAD_NAME_CALL, self.r(d), 0, 0, pc),
+            Op::StoreNameCached(..) | Op::StoreCap(_) | Op::StoreCapInit(_) => {
+                self.ext(ext::STORE_NAME, top(1), 0, 0, pc)
             }
             Op::LoadThis => {
                 self.b.abc(V::Move, self.r(d), self.s0 as u8 - 1, 0);
