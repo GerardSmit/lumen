@@ -6,6 +6,8 @@ use crate::pyint::BigInt;
 use crate::vm::{Frame, Interp};
 pub use lumen_common::buffer::ByteStore;
 use std::cell::{Cell, RefCell};
+use lumen_vm::string::index::{CodePoints, PosIndex};
+use lumen_vm::string::Utf8Str;
 use std::rc::Rc;
 
 pub type Obj = Rc<Object>;
@@ -135,33 +137,77 @@ pub fn hash_str(s: &str) -> i64 {
     hash_bytes(s.as_bytes())
 }
 
+/// Strings longer than this (in bytes) and not all ASCII get a code-point position index.
+const INDEX_MIN: usize = 128;
+
 pub struct PyStr {
-    pub s: Box<str>,
+    pub s: Utf8Str,
     pub ascii: bool,
     pub nchars: usize,
     hash: Cell<i64>,
     hashed: Cell<bool>,
+    index: std::cell::OnceCell<PosIndex<CodePoints>>,
 }
 
 impl PyStr {
     pub fn new(s: &str) -> PyStr {
-        PyStr::from_box(s.into())
+        PyStr::from_utf8(Utf8Str::from(s))
     }
 
     pub fn from_box(s: Box<str>) -> PyStr {
-        let ascii = s.is_ascii();
+        PyStr::new(&s)
+    }
+
+    pub fn from_utf8(s: Utf8Str) -> PyStr {
+        let ascii = s.ascii_hint() || s.is_ascii();
         let nchars = if ascii {
+            s.mark_ascii();
             s.len()
         } else {
             lumen_common::smuggle::count_code_points(&s)
         };
+        PyStr::with_counts(s, ascii, nchars)
+    }
+
+    fn with_counts(s: Utf8Str, ascii: bool, nchars: usize) -> PyStr {
         PyStr {
             s,
             ascii,
             nchars,
             hash: Cell::new(0),
             hashed: Cell::new(false),
+            index: std::cell::OnceCell::new(),
         }
+    }
+
+    /// `a + b` (code-point strings concatenate as plain bytes): a lazy concatenation when long (the counts add up without reading either side).
+    pub fn concat(a: &PyStr, b: &PyStr) -> PyStr {
+        match Utf8Str::cons(&a.s, &b.s) {
+            Some(s) => PyStr::with_counts(s, a.ascii && b.ascii, a.nchars + b.nchars),
+            None => PyStr::with_counts(
+                Utf8Str::concat2(&a.s, &b.s),
+                a.ascii && b.ascii,
+                a.nchars + b.nchars,
+            ),
+        }
+    }
+
+    /// `a + b` copied into a buffer with room for further appends.
+    pub fn grown(a: &PyStr, b: &PyStr) -> PyStr {
+        PyStr::with_counts(a.s.concat_grown(&b.s), a.ascii && b.ascii, a.nchars + b.nchars)
+    }
+
+    /// Appends `x` in place when this string is the only reference and has room; false
+    /// (nothing changed) otherwise.
+    pub fn append_in_place(&mut self, x: &PyStr) -> bool {
+        if !self.s.append_in_place(&x.s) {
+            return false;
+        }
+        self.ascii &= x.ascii;
+        self.nchars += x.nchars;
+        self.hashed.set(false);
+        self.index = std::cell::OnceCell::new();
+        true
     }
 
     pub fn hash(&self) -> i64 {
@@ -172,9 +218,18 @@ impl PyStr {
         self.hash.get()
     }
 
+    fn index(&self) -> Option<&PosIndex<CodePoints>> {
+        if self.ascii || self.s.len() < INDEX_MIN {
+            return None;
+        }
+        Some(self.index.get_or_init(|| PosIndex::new(&self.s)))
+    }
+
     pub fn byte_offset(&self, char_idx: usize) -> usize {
         if self.ascii {
             char_idx
+        } else if let Some(ix) = self.index() {
+            ix.locate(&self.s, char_idx).0
         } else {
             lumen_common::smuggle::code_point_offset(&self.s, char_idx)
         }
@@ -184,6 +239,8 @@ impl PyStr {
     pub fn char_at(&self, i: usize) -> Option<u32> {
         if self.ascii {
             self.s.as_bytes().get(i).map(|&b| b as u32)
+        } else if let Some(ix) = self.index() {
+            ix.code_point_at(&self.s, i)
         } else {
             lumen_common::smuggle::code_points(&self.s).nth(i)
         }

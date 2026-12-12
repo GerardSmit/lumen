@@ -860,6 +860,13 @@ impl Interp {
         };
         match (&oa.kind, op) {
             (Kind::Str(x), BinOp::Add) => {
+                if let Value::Obj(bo) = b {
+                    if let Kind::Str(y) = &bo.kind {
+                        self.check_str_len(x.s.len() + y.s.len())?;
+                        let joined = PyStr::concat(x, y);
+                        return Ok(Some(Value::Obj(Object::new(Kind::Str(joined)))));
+                    }
+                }
                 if let Some(y) = b.as_str() {
                     self.check_str_len(x.s.len() + y.len())?;
                     let mut s = String::with_capacity(x.s.len() + y.len());

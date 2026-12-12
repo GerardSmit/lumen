@@ -603,6 +603,45 @@ impl Interp {
         d.borrow_mut().context = Some(h);
     }
 
+    /// `s += x` on a local `s` that holds the only reference to an exact `str`: the next
+    /// instruction stores the result back into that local, so the local is released first and
+    /// the string grows in place (or is rebuilt with room to grow). `Err(a)` hands the operand
+    /// back when the pattern does not apply.
+    fn str_append_in_place(&mut self, a: Value, b: &Value) -> R<Result<Value, Value>> {
+        let Value::Obj(bo) = b else { return Ok(Err(a)) };
+        let Kind::Str(by) = &bo.kind else { return Ok(Err(a)) };
+        let mut ao = match a {
+            Value::Obj(o) if o.cls.is_none() && matches!(o.kind, Kind::Str(_)) => o,
+            a => return Ok(Err(a)),
+        };
+        let fr = self.frames.last_mut().unwrap();
+        let Some(Op::StoreFast(i)) = fr.code.ops.get(fr.pc) else {
+            return Ok(Err(Value::Obj(ao)));
+        };
+        let i = *i as usize;
+        match &fr.locals[i] {
+            Some(Value::Obj(l)) if Rc::ptr_eq(l, &ao) => {}
+            _ => return Ok(Err(Value::Obj(ao))),
+        }
+        let Kind::Str(ax) = &ao.kind else { unreachable!() };
+        let total = ax.s.len() + by.s.len();
+        if let Err(e) = self.check_str_len(total) {
+            return Err(e);
+        }
+        let fr = self.frames.last_mut().unwrap();
+        fr.locals[i] = None;
+        if let Some(o) = Rc::get_mut(&mut ao) {
+            if let Kind::Str(p) = &mut o.kind {
+                if p.append_in_place(by) {
+                    return Ok(Ok(Value::Obj(ao)));
+                }
+            }
+        }
+        let Kind::Str(ax) = &ao.kind else { unreachable!() };
+        let grown = PyStr::grown(ax, by);
+        Ok(Ok(Value::Obj(Object::new(Kind::Str(grown)))))
+    }
+
     fn name_err(&mut self, name: &Obj) -> Obj {
         let n = name.as_str_kind().unwrap_or("?").to_string();
         let e = self.new_exc_str("NameError", &format!("name '{}' is not defined", n));
@@ -931,7 +970,14 @@ impl Interp {
                 Op::Inplace(op) => {
                     let b = pop!();
                     let a = pop!();
-                    let v = self.inplace_op(op, a, &b)?;
+                    let v = match if op == BinOp::Add {
+                        self.str_append_in_place(a, &b)?
+                    } else {
+                        Err(a)
+                    } {
+                        Ok(v) => v,
+                        Err(a) => self.inplace_op(op, a, &b)?,
+                    };
                     push!(v);
                 }
                 Op::Unary(op) => {
