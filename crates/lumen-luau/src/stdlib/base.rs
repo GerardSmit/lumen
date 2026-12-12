@@ -222,8 +222,8 @@ pub mod base {
     }
 
     #[op]
-    pub fn unpack(t: TableArg, i: Option<i32>, j: Option<i32>) -> LResult<Multi> {
-        crate::stdlib::table::unpack_range(&t.0, i, j)
+    pub fn unpack(rt: &mut LuauCtx, t: TableArg, i: Option<i32>, j: Option<i32>) -> LResult<Multi> {
+        crate::stdlib::table::unpack_range(rt, &t.0, i, j)
     }
 
     #[op]

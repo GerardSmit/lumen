@@ -39,15 +39,6 @@ impl LuauFn {
     pub unsafe fn of(cl: &VmClosure<Runtime>) -> &LuauFn {
         &*(cl as *const VmClosure<Runtime> as *const LuauFn)
     }
-
-    /// Replace the environment (`setfenv`).
-    ///
-    /// # Safety
-    /// As [`LuauFn::of`]; no reference to the old environment field is live.
-    pub unsafe fn set_env(cl: &VmClosure<Runtime>, env: Gc<Obj>) {
-        let f = cl as *const VmClosure<Runtime> as *mut LuauFn;
-        (*f).env = Some(env);
-    }
 }
 
 /// A native function object, with values it keeps between calls (`gmatch`'s state).

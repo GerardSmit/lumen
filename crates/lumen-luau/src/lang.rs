@@ -539,10 +539,7 @@ pub fn where_hook(rt: &Runtime, level: u32) -> String {
 
 /// Run a Luau closure for `Runtime::call_into`, on the running thread above everything live.
 pub fn call_hook(rt: &mut Runtime, f: &Value, args: &[Value], out: &mut Vec<Value>) -> LResult<()> {
-    if rt.cnest >= MAX_NATIVE_DEPTH {
-        return Err(LuauError::rt("C stack overflow"));
-    }
-    rt.cnest += 1;
+    rt.enter_ccall()?;
     let th = rt.th;
     let in_native = std::mem::replace(&mut rt.in_native, false);
     // SAFETY: `th` is the live current thread; nothing else uses it while the call runs.
@@ -615,6 +612,10 @@ pub fn resume(rt: &mut Runtime, g: &Gc<Obj>, args: &[Value]) -> Result<Vec<Value
             drop(o);
             return Err(Value::str(format!("cannot resume {} coroutine", co_status_name(rt, g))));
         }
+        // `resume_start`: the coroutine continues the resumer's count of calls from Rust.
+        if rt.cnest >= MAX_NATIVE_DEPTH {
+            return Err(Value::str("C stack overflow"));
+        }
         t.status = CoStatus::Active;
         (s, t.func.clone(), t.th.take(), t.cont.take())
     };
@@ -624,6 +625,7 @@ pub fn resume(rt: &mut Runtime, g: &Gc<Obj>, args: &[Value]) -> Result<Vec<Value
         t.set_max_depth(MAX_CALLS);
         t
     });
+    rt.cnest += 1;
     rt.dead_frames.clear();
     let prev = rt.th;
     rt.co_stack.push(g.clone());
@@ -664,6 +666,7 @@ pub fn resume(rt: &mut Runtime, g: &Gc<Obj>, args: &[Value]) -> Result<Vec<Value
     };
     rt.th = prev;
     rt.co_stack.pop();
+    rt.cnest -= 1;
     let cont = rt.yield_cont.take();
     let (status, res) = match r {
         Ok(Exit::Return(n)) => {
@@ -1573,7 +1576,8 @@ impl Lang for Runtime {
                 self.trace.push(trace_line(at.proto, line));
             }
             if fresh {
-                xpcall_handler(self, exc);
+                let cso = std::mem::take(&mut self.cstack_overflow);
+                xpcall_handler(self, exc, cso);
             }
             if fresh && self.thread().catcher().is_none() && !self.co_stack.is_empty() {
                 self.dead_frames = frames_of(self.thread()).iter().take(200).map(|f| (f.func.clone(), f.line())).collect();
@@ -1595,7 +1599,10 @@ pub fn resume_error(rt: &mut Runtime, g: &Gc<Obj>, err: Value) -> Result<Vec<Val
 /// upstream does before the stack unwinds) and replace `exc` with the handler's first result,
 /// or with "error in error handling" when the handler fails. The handler runs as a nested call,
 /// so it cannot yield, and errors inside it do not run it again.
-fn xpcall_handler(rt: &mut Runtime, exc: &mut Value) {
+///
+/// Upstream runs the handler before the calls being unwound give back their count of calls
+/// from Rust; after a "C stack overflow" (`cso`) that count includes the call that failed.
+fn xpcall_handler(rt: &mut Runtime, exc: &mut Value, cso: bool) {
     let th = rt.thread();
     let Some((fi, 0)) = th.catcher() else { return };
     let Some(f) = th.frames().nth(fi) else { return };
@@ -1610,10 +1617,12 @@ fn xpcall_handler(rt: &mut Runtime, exc: &mut Value) {
     // Room past the call limit, so a handler runs after a stack overflow (as upstream).
     // SAFETY: `th` is the live current thread.
     unsafe { (*th).set_max_depth(MAX_CALLS + 200 * (rt.xp_active.len() as u32 + 1)) };
+    rt.cnest += cso as u32;
     rt.xp_active.push(base);
     let mut out = Vec::new();
     let r = call_hook(rt, &handler, std::slice::from_ref(exc), &mut out);
     rt.xp_active.pop();
+    rt.cnest -= cso as u32;
     unsafe { (*th).set_max_depth(MAX_CALLS + 200 * rt.xp_active.len() as u32) };
     rt.trace.truncate(trace);
     rt.err_kind = ErrKind::Passing;
