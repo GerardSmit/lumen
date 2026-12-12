@@ -314,8 +314,81 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
   JIT): `PTR` / `PTR_MEM` / `HANDLE_AS_I64`, the per-target backend (`config`, `generate` (pure,
   may run on the worker), `load` with eviction retries on `EXEC_EXHAUSTED`; machine code on
   x86-64 / AArch64 / ARM Linux, a module through the embedder's `WasmHost` on wasm32), and the
-  background `worker` thread. JS keeps its stack-bytecode translator, which is tied to its
-  value tags, `Gc` header and stack bytecode.
+  background `worker` thread. The legacy JS JIT keeps its own stack-bytecode translator; JS on
+  the shared loop (below) uses the shared JIT.
+
+## JS on the shared loop
+
+Behind cargo feature `shared-loop` on `lumen`, with `LUMEN_JS_LOOP=shared` at run time (unset
+or `legacy`: the JS interpreter and JIT, unchanged and the default). Code:
+`crates/lumen/src/bytecode/shared{.rs,/translate.rs,/lang.rs,/ext.rs}`.
+
+- **Front end.** The JS compiler is unchanged: each compiled `Chunk` is translated to a
+  `Proto<JsLang>` on its first run (`shared::closure`, cached in `Chunk::shared`). A chunk that
+  does not translate (generators, async functions, derived constructors, more than 250
+  registers, the `f.arguments` reflection) keeps running on the JS interpreter;
+  `LUMEN_JS_LOOP_LOG=1` prints why.
+- **Registers.** Slots `0..n_slots`, then `this`, then the operand stack: stack depth `d` is
+  register `n_slots + 1 + d` (the depth at every pc is known statically, `translate::depths`),
+  then two scratch registers. Constants: `1`, `0`, the TDZ marker, `null`, then the chunk's
+  constants, then field names as `Num(name index)` (the IC miss path maps them back to the
+  chunk's interned `Rc<str>`).
+- **Entry.** `bytecode::run`, `call_compiled` (`Interp::call`'s shortcut) and the prepared
+  calls seed the slots exactly as for the legacy loop (`seed_slots`, `enter_frame`) and hand
+  them to `shared::run_frame`, which runs the prototype on a pooled `Thread<JsLang>`
+  (`lumen_vm::bytecode::call_closure`) with a `shared::Frame { chunk, env }` pushed for the
+  extension ops. A non-throw completion (`Abrupt::Return` etc. out of a generic op) travels as
+  the uncatchable `Value::Empty` with the completion parked in `State::abrupt`.
+- **Opcode mapping** (JS op → shared code):
+
+  | JS ops | shared |
+  | --- | --- |
+  | `Const`, `Undef`, `Tdz` | `LoadK` / `LoadKX`, `LoadNil`, `LoadK` (marker) |
+  | `Dup Dup2 Nip`, `LoadLocal`, `StoreLocal`, `LoadThis`, `Pop` | `Move` (or nothing); TDZ-able `LoadLocal`: ext `LOAD_LOCAL` |
+  | `Add Sub Mul Div Mod`, `ArithLL/LK`, `Neg Not` | core arithmetic (`…K` when the constant index fits) |
+  | `UpdateLocal`, `PostInc/PostDec` | `AddK`/`SubK` of `1` (and `SubK 0` for ToNumeric) marked in `Data::marks`, so the slow path applies JS update semantics |
+  | bitwise / shifts | ext `BIT+k` (JIT: `ExtJit::Int32`, inline for numbers) |
+  | `Lt Le Gt Ge StrictEq StrictNe`, `JumpIfNotCmp*` | core compares / compare-and-jumps (`Eq`/`Ne` are `===`) |
+  | `EqEq NotEq` | ext `LOOSE_EQ` / `LOOSE_NE` |
+  | `Jump JumpIfFalse JumpIfTrue` (+ peek forms), `JumpIfNotNullishPeek` | core jumps |
+  | `GetProp GetPropThis GetPropLocal GetMethod`, `SetProp*` | `GetField` / `SetField` with the JS property IC (`IcState`, 4 ways) |
+  | `GetElem*`, `SetElem*` | `GetIndex` / `SetIndex` (JS element fast paths) |
+  | `LoadName LoadCap`, `LoadNameForCall`, `StoreNameCached StoreCap StoreCapInit` | ext `LOAD_NAME`, `LOAD_NAME_CALL`, `STORE_NAME` (the chunk's name / capture caches) |
+  | `Call CallWithThis`, `New` | ext `CALL`, `NEW` (through `Interp::call` / construct plans) |
+  | `Return ReturnUndef` | `Return` |
+  | `PushHandler PopHandler` | core handlers (catch value in the handler's register) |
+  | everything else | ext `OP` / `OP_SLOTS` / `OP_EXIT`: the JS interpreter's own arm for that op (`run_vm::<true>`, one step) on the stack registers |
+
+- **`impl Lang for JsLang`.** Fast hooks: numbers, `===`, truthiness (plain objects, else
+  slow for [[IsHTMLDDA]]), element reads/writes, property IC probes (`ic_data_hit`,
+  `try_ic_set`). Slow hooks call the JS runtime (`binary`, `get_prop_ic`, `set_prop_ic`,
+  `get_elem_slow`, ...). `SAFEPOINTS` polls the collector and interrupts at due backedges.
+  JIT spec: number tag 4, nil tag 0, trivial tags 0..=4, strings and objects refcounted
+  (`u32` at offset 0, sticky), IEEE `+ - * /`.
+- **Calls** go through `Interp::call`, so every JS call enters a fresh shared run; the shared
+  JIT's direct calls are not used for JS yet.
+
+### Dead once the shared loop is the default
+
+When the gate passes and `shared` becomes the default, these parts of `crates/lumen` become
+dead: the stack-VM dispatch (`bytecode::drive_vm`, `run_vm_frames` except the one-step mode
+the generic ext op uses, inline frames `InlineFrames` / `push_inline` / `leave_inline`), the
+legacy JIT (`bytecode::jit::*`, `jit_ir`, the JIT halves of `prepared_call`), and the JIT
+feedback paths they alone read. The one-step op arms stay until every op has a native mapping;
+the compiler and `Chunk` stay as the front end.
+
+### Remaining before the legacy loop can go
+
+- Generators, async functions and derived constructors (need `Yield` / resumable frames mapped
+  to the shared coroutine support).
+- Direct calls: JS calls should push shared frames (a `Lang` frame enter/leave hook for
+  `this`, activation environments, `arguments`, `new.target`, the reflection frame) so the
+  shared JIT's direct calls apply; today every call costs a full `Interp::call` round trip
+  and dominates call-heavy code.
+- A translator that keeps operand-stack values in their source registers instead of
+  copying them (`LoadLocal` → `Move`) and inline JIT paths for field access (the generic
+  inline field hook being added for Luau).
+- JIT safepoints (native loops do not poll the collector).
 
 ## Phases
 
