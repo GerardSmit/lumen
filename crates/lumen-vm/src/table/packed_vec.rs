@@ -9,18 +9,65 @@
 //! the vector then owns the elements but not the memory, and outgrowing the slots moves the
 //! run to an ordinary heap buffer.
 //!
-//! Each element is one NaN-boxed word: packed elements are always plain data properties
-//! (writable, enumerable, configurable) or holes (`PACK_EMPTY` words), so no descriptor bits
-//! are stored. An element that needs anything else moves the array to classic storage.
-use crate::value::PackedValue as Elem;
+//! Each element is one [`DenseSlot`] (JS: a NaN-boxed word): packed elements are plain values or
+//! holes, so no per-element attributes are stored. A language whose element needs anything else
+//! moves the array to classic storage (see [`super::dense`]).
 use std::cell::Cell;
 use std::mem::ManuallyDrop;
 
+/// A packed element slot. `pack` builds one from a language value; a hole marks an absent
+/// element.
+///
+/// # Safety
+/// A slot whose `needs_drop()` is false (holes included) must own nothing: [`PackedVec`] skips
+/// dropping it and copies runs of such slots bitwise as their clones.
+pub unsafe trait DenseSlot: Clone {
+    type Value;
+    fn pack(v: Self::Value) -> Self;
+    fn is_hole(&self) -> bool;
+    fn needs_drop(&self) -> bool;
+}
+
+// SAFETY: `needs_drop` is false exactly for words that hold no counted handle (see `PackSpec`),
+// and such words are plain bits.
+unsafe impl<P: crate::value::PackSpec> DenseSlot for crate::value::Packed<P> {
+    type Value = P::Value;
+    #[inline(always)]
+    fn pack(v: P::Value) -> Self {
+        crate::value::Packed::pack(v)
+    }
+    #[inline(always)]
+    fn is_hole(&self) -> bool {
+        crate::value::Packed::is_hole(self)
+    }
+    #[inline(always)]
+    fn needs_drop(&self) -> bool {
+        crate::value::Packed::needs_drop(self)
+    }
+}
+
+/// A slot type for layout facts that do not depend on the slot (offsets, the empty sidecar).
+#[derive(Clone)]
+pub(crate) struct NoSlot(#[allow(dead_code)] u64);
+
+unsafe impl DenseSlot for NoSlot {
+    type Value = u64;
+    fn pack(v: u64) -> Self {
+        NoSlot(v)
+    }
+    fn is_hole(&self) -> bool {
+        self.0 == 0
+    }
+    fn needs_drop(&self) -> bool {
+        false
+    }
+}
+
 #[repr(C)]
-pub(in crate::value) struct PackedVec {
+pub struct PackedVec<E: DenseSlot> {
     /// First live element; `head` slots after the allocation start. Null only in the absent
-    /// state ([`PackedVec::NONE`]) a sidecar holds while its elements are not packed.
-    ptr: *mut Elem,
+    /// state ([`Self::NONE`]) a sidecar holds while its elements are not packed.
+    ptr: *mut E,
     len: u32,
     /// Capacity counted from `ptr` (the allocation holds `head + cap`).
     cap: u32,
@@ -39,18 +86,18 @@ pub(in crate::value) struct PackedVec {
 }
 
 #[inline]
-fn is_plain(p: &Elem) -> bool {
+fn is_plain<E: DenseSlot>(p: &E) -> bool {
     !p.is_hole()
 }
 
 /// Plain, and no handle to release or retain.
 #[inline]
-fn is_flat(p: &Elem) -> bool {
+fn is_flat<E: DenseSlot>(p: &E) -> bool {
     !p.is_hole() && !p.needs_drop()
 }
 
 /// Drop `len` words at `ptr`, skipping those that hold no handle.
-unsafe fn drop_elems(ptr: *mut Elem, len: usize) {
+unsafe fn drop_elems<E: DenseSlot>(ptr: *mut E, len: usize) {
     for k in 0..len {
         let p = ptr.add(k);
         if (*p).needs_drop() {
@@ -59,17 +106,17 @@ unsafe fn drop_elems(ptr: *mut Elem, len: usize) {
     }
 }
 
-pub(in crate::value) const PACKED_PTR: usize = std::mem::offset_of!(PackedVec, ptr);
-pub(in crate::value) const PACKED_LEN: usize = std::mem::offset_of!(PackedVec, len);
+pub const PACKED_PTR: usize = std::mem::offset_of!(PackedVec<NoSlot>, ptr);
+pub const PACKED_LEN: usize = std::mem::offset_of!(PackedVec<NoSlot>, len);
 
 #[inline]
 fn u32_len(n: usize) -> u32 {
     u32::try_from(n).expect("packed elements exceed u32 capacity")
 }
 
-impl PackedVec {
+impl<E: DenseSlot> PackedVec<E> {
     /// The absent state: no packed elements (see `DenseBuffers::packed`).
-    pub(in crate::value) const NONE: PackedVec = PackedVec {
+    pub const NONE: Self = PackedVec {
         ptr: std::ptr::null_mut(),
         len: 0,
         cap: 0,
@@ -80,7 +127,7 @@ impl PackedVec {
     };
 
     #[inline(always)]
-    pub(in crate::value) fn is_none(&self) -> bool {
+    pub fn is_none(&self) -> bool {
         self.ptr.is_null()
     }
 
@@ -90,11 +137,11 @@ impl PackedVec {
     /// `buf` must be the element area of the heap box holding the sidecar this vector is
     /// stored in, valid for `cap` elements for as long as that box's object lives.
     #[inline(always)]
-    pub(in crate::value) const unsafe fn inline_raw(
-        buf: *mut Elem,
+    pub const unsafe fn inline_raw(
+        buf: *mut E,
         len: usize,
         cap: usize,
-    ) -> PackedVec {
+    ) -> Self {
         PackedVec {
             ptr: buf,
             len: len as u32,
@@ -106,13 +153,13 @@ impl PackedVec {
         }
     }
 
-    pub(in crate::value) fn with_capacity(n: usize) -> PackedVec {
-        PackedVec::from(Vec::with_capacity(n))
+    pub fn with_capacity(n: usize) -> Self {
+        Self::from(Vec::with_capacity(n))
     }
 
     /// The buffer as an ordinary vector of capacity at least `min_cap`: the live run is moved
     /// down to the allocation start, or out of in-box slots into a fresh allocation.
-    pub(in crate::value) fn into_vec(self, min_cap: usize) -> Vec<Elem> {
+    pub fn into_vec(self, min_cap: usize) -> Vec<E> {
         let me = ManuallyDrop::new(self);
         let len = me.len as usize;
         unsafe {
@@ -132,7 +179,7 @@ impl PackedVec {
 
     /// Whether every element is a plain data property (see `plain`); a failed proof costs a
     /// scan, a successful one is remembered.
-    pub(in crate::value) fn all_plain(&self) -> bool {
+    pub fn all_plain(&self) -> bool {
         if !self.plain.get() {
             self.plain.set(self.iter().all(is_plain));
         }
@@ -140,7 +187,7 @@ impl PackedVec {
     }
 
     /// Whether every element is flat (see `flat`); memoized like [`Self::all_plain`].
-    pub(in crate::value) fn all_flat(&self) -> bool {
+    pub fn all_flat(&self) -> bool {
         if !self.flat.get() && self.iter().all(is_flat) {
             self.flat.set(true);
             self.plain.set(true);
@@ -150,20 +197,20 @@ impl PackedVec {
 
     /// The remembered proof that every element is plain (no scan: `false` may be stale).
     #[inline]
-    pub(in crate::value) fn known_plain(&self) -> bool {
+    pub fn known_plain(&self) -> bool {
         self.plain.get()
     }
 
     /// A copy of elements `start..end`, which the caller proved flat: one `memcpy`.
-    pub(in crate::value) fn copy_flat(&self, start: usize, end: usize) -> PackedVec {
+    pub fn copy_flat(&self, start: usize, end: usize) -> Self {
         let run = &self[start..end];
-        let mut v: Vec<Elem> = Vec::with_capacity(run.len());
+        let mut v: Vec<E> = Vec::with_capacity(run.len());
         // SAFETY: flat words own nothing, so a bitwise copy is a clone.
         unsafe {
             std::ptr::copy_nonoverlapping(run.as_ptr(), v.as_mut_ptr(), run.len());
             v.set_len(run.len());
         }
-        let p = PackedVec::from(v);
+        let p = Self::from(v);
         p.plain.set(true);
         p.flat.set(true);
         p
@@ -171,7 +218,7 @@ impl PackedVec {
 
     /// Record `p`'s effect on the proofs as it joins the elements.
     #[inline]
-    fn note(&self, p: &Elem) {
+    fn note(&self, p: &E) {
         let plain = !p.is_hole();
         self.plain.set(self.plain.get() & plain);
         self.flat.set(self.flat.get() & plain & !p.needs_drop());
@@ -180,7 +227,7 @@ impl PackedVec {
     /// Element `n` for a value-only write (`set_value` of a non-hole): keeps the `plain` proof
     /// (the value may become a handle: `flat` is dropped).
     #[inline]
-    pub(in crate::value) fn get_value_mut(&mut self, n: usize) -> Option<&mut Elem> {
+    pub fn get_value_mut(&mut self, n: usize) -> Option<&mut E> {
         if n < self.len as usize {
             self.flat.set(false);
             Some(unsafe { &mut *self.ptr.add(n) })
@@ -191,12 +238,12 @@ impl PackedVec {
 
     /// Shrink a heap buffer (and any front slack) to the live run. In-box and absent storage is
     /// left alone. Returns the bytes given back.
-    pub(in crate::value) fn release_slack(&mut self) -> usize {
+    pub fn release_slack(&mut self) -> usize {
         if self.ptr.is_null() || self.inline {
             return 0;
         }
-        let _mem = crate::memstats::enter_refining(crate::memstats::Cat::Arrays);
-        let slack = (self.cap - self.len + self.head) as usize * std::mem::size_of::<Elem>();
+        let _mem = lumen_common::memcat::enter_if_generic(lumen_common::memcat::CategoryTag::ARRAYS);
+        let slack = (self.cap - self.len + self.head) as usize * std::mem::size_of::<E>();
         if slack == 0 {
             return 0;
         }
@@ -206,12 +253,12 @@ impl PackedVec {
 
     /// Run `f` on the buffer as a `Vec` of capacity at least `min_cap` (for operations that
     /// may reallocate).
-    fn with_vec<R>(&mut self, min_cap: usize, f: impl FnOnce(&mut Vec<Elem>) -> R) -> R {
+    fn with_vec<R>(&mut self, min_cap: usize, f: impl FnOnce(&mut Vec<E>) -> R) -> R {
         let (plain, flat) = (self.plain.get(), self.flat.get());
-        let taken = std::mem::replace(self, PackedVec::default());
+        let taken = std::mem::replace(self, Self::default());
         let mut v = taken.into_vec(min_cap);
         let r = f(&mut v);
-        *self = PackedVec::from(v);
+        *self = Self::from(v);
         self.plain.set(plain);
         self.flat.set(flat);
         r
@@ -223,7 +270,7 @@ impl PackedVec {
     /// by half (V8, QuickJS) leaves less slack, but measured a higher peak RSS for large arrays
     /// here — more reallocations, fewer of them extended in place by the system allocator.
     #[inline(never)]
-    pub(in crate::value) fn reserve(&mut self, extra: usize) {
+    pub fn reserve(&mut self, extra: usize) {
         let (len, cap) = (self.len as usize, self.cap as usize);
         if cap - len >= extra {
             return;
@@ -239,12 +286,12 @@ impl PackedVec {
             return;
         }
         let new_cap = (len + want).max(total * 2).max(4);
-        let _mem = crate::memstats::enter_refining(crate::memstats::Cat::Arrays);
+        let _mem = lumen_common::memcat::enter_if_generic(lumen_common::memcat::CategoryTag::ARRAYS);
         self.with_vec(new_cap, |v| v.reserve_exact(new_cap - v.len()));
     }
 
     #[inline]
-    pub(in crate::value) fn push(&mut self, p: Elem) {
+    pub fn push(&mut self, p: E) {
         if self.len == self.cap {
             self.reserve(1);
         }
@@ -253,7 +300,7 @@ impl PackedVec {
         self.len += 1;
     }
 
-    pub(in crate::value) fn pop(&mut self) -> Option<Elem> {
+    pub fn pop(&mut self) -> Option<E> {
         if self.len == 0 {
             return None;
         }
@@ -262,7 +309,7 @@ impl PackedVec {
     }
 
     /// Remove and return the first element: O(1), the slot becomes front slack.
-    pub(in crate::value) fn pop_front(&mut self) -> Option<Elem> {
+    pub fn pop_front(&mut self) -> Option<E> {
         if self.len == 0 {
             return None;
         }
@@ -280,16 +327,16 @@ impl PackedVec {
 
     /// Insert `items` before the first element, in order. Uses front slack when there is
     /// enough, else moves the run once into a buffer with `len` slots of new front slack.
-    pub(in crate::value) fn prepend(&mut self, items: impl ExactSizeIterator<Item = Elem>) {
+    pub fn prepend(&mut self, items: impl ExactSizeIterator<Item = E>) {
         let n = items.len();
         if n == 0 {
             return;
         }
         if (self.head as usize) < n {
             let slack = n.max(self.len as usize).max(4);
-            let mut fresh: Vec<Elem> = Vec::with_capacity(slack + self.cap as usize);
+            let mut fresh: Vec<E> = Vec::with_capacity(slack + self.cap as usize);
             let base = fresh.as_mut_ptr();
-            let old = std::mem::replace(self, PackedVec::default());
+            let old = std::mem::replace(self, Self::default());
             let (len, plain, flat) = (old.len as usize, old.plain.get(), old.flat.get());
             let mut old = old.into_vec(0);
             unsafe {
@@ -298,7 +345,7 @@ impl PackedVec {
             }
             drop(old);
             let fresh = ManuallyDrop::new(fresh);
-            *self = PackedVec {
+            *self = Self {
                 ptr: unsafe { base.add(slack) },
                 len: u32_len(len),
                 cap: u32_len(fresh.capacity() - slack),
@@ -324,24 +371,24 @@ impl PackedVec {
 
     /// Replace `del` elements at `start` with `items`, returning the removed ones. At the front
     /// this is slack bookkeeping; elsewhere one move of the tail.
-    pub(in crate::value) fn splice(
+    pub fn splice(
         &mut self,
         start: usize,
         del: usize,
-        items: impl ExactSizeIterator<Item = Elem>,
-    ) -> Vec<Elem> {
+        items: impl ExactSizeIterator<Item = E>,
+    ) -> Vec<E> {
         debug_assert!(start + del <= self.len as usize);
         if start == 0 {
             let removed = (0..del).filter_map(|_| self.pop_front()).collect();
             self.prepend(items);
             return removed;
         }
-        let items: Vec<Elem> = items.collect();
+        let items: Vec<E> = items.collect();
         items.iter().for_each(|p| self.note(p));
         self.with_vec(0, |v| v.splice(start..start + del, items).collect())
     }
 
-    pub(in crate::value) fn truncate(&mut self, n: usize) {
+    pub fn truncate(&mut self, n: usize) {
         if n >= self.len as usize {
             return;
         }
@@ -352,7 +399,7 @@ impl PackedVec {
         }
     }
 
-    pub(in crate::value) fn resize_with(&mut self, n: usize, mut f: impl FnMut() -> Elem) {
+    pub fn resize_with(&mut self, n: usize, mut f: impl FnMut() -> E) {
         if n <= self.len as usize {
             self.truncate(n);
             return;
@@ -363,7 +410,7 @@ impl PackedVec {
         }
     }
 
-    pub(in crate::value) fn extend(&mut self, items: impl Iterator<Item = Elem>) {
+    pub fn extend(&mut self, items: impl Iterator<Item = E>) {
         self.reserve(items.size_hint().0);
         for p in items {
             self.push(p);
@@ -371,8 +418,8 @@ impl PackedVec {
     }
 }
 
-impl From<Vec<Elem>> for PackedVec {
-    fn from(v: Vec<Elem>) -> PackedVec {
+impl<E: DenseSlot> From<Vec<E>> for PackedVec<E> {
+    fn from(v: Vec<E>) -> Self {
         lumen_common::memcat::retag_vec(&v, lumen_common::memcat::CategoryTag::ARRAYS);
         let mut v = ManuallyDrop::new(v);
         PackedVec {
@@ -388,35 +435,35 @@ impl From<Vec<Elem>> for PackedVec {
     }
 }
 
-impl PackedVec {
+impl<E: DenseSlot> PackedVec<E> {
     /// `v`, whose elements the caller has checked are all present (no holes).
-    pub(in crate::value) fn from_plain(v: Vec<Elem>) -> PackedVec {
-        let p = PackedVec::from(v);
+    pub fn from_plain(v: Vec<E>) -> Self {
+        let p = Self::from(v);
         p.plain.set(true);
         p
     }
 }
 
-impl Default for PackedVec {
-    fn default() -> PackedVec {
-        PackedVec::from(Vec::new())
+impl<E: DenseSlot> Default for PackedVec<E> {
+    fn default() -> Self {
+        Self::from(Vec::new())
     }
 }
 
-impl Clone for PackedVec {
+impl<E: DenseSlot> Clone for PackedVec<E> {
     /// A copy is always a heap buffer (in-box slots belong to their box).
-    fn clone(&self) -> PackedVec {
+    fn clone(&self) -> Self {
         if self.is_none() {
-            return PackedVec::NONE;
+            return Self::NONE;
         }
         if self.flat.get() {
             return self.copy_flat(0, self.len as usize);
         }
-        PackedVec::from(self.to_vec())
+        Self::from(self.to_vec())
     }
 }
 
-impl Drop for PackedVec {
+impl<E: DenseSlot> Drop for PackedVec<E> {
     fn drop(&mut self) {
         if self.ptr.is_null() {
             return;
@@ -437,18 +484,18 @@ impl Drop for PackedVec {
     }
 }
 
-impl std::ops::Deref for PackedVec {
-    type Target = [Elem];
+impl<E: DenseSlot> std::ops::Deref for PackedVec<E> {
+    type Target = [E];
     #[inline]
-    fn deref(&self) -> &[Elem] {
+    fn deref(&self) -> &[E] {
         debug_assert!(!self.ptr.is_null());
         unsafe { std::slice::from_raw_parts(self.ptr, self.len as usize) }
     }
 }
 
-impl std::ops::DerefMut for PackedVec {
+impl<E: DenseSlot> std::ops::DerefMut for PackedVec<E> {
     #[inline]
-    fn deref_mut(&mut self) -> &mut [Elem] {
+    fn deref_mut(&mut self) -> &mut [E] {
         debug_assert!(!self.ptr.is_null());
         self.plain.set(false);
         self.flat.set(false);
@@ -457,15 +504,54 @@ impl std::ops::DerefMut for PackedVec {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::value::Value;
+    use std::rc::Rc;
 
-    fn nums(p: &PackedVec) -> Vec<f64> {
+    #[derive(Clone, Debug)]
+    pub(crate) enum Slot {
+        Hole,
+        Num(f64),
+        Obj(#[allow(dead_code)] Rc<()>),
+    }
+
+    pub(crate) enum Val {
+        Hole,
+        Num(f64),
+        Obj(Rc<()>),
+    }
+
+    unsafe impl DenseSlot for Slot {
+        type Value = Val;
+        fn pack(v: Val) -> Self {
+            match v {
+                Val::Hole => Slot::Hole,
+                Val::Num(f) => Slot::Num(f),
+                Val::Obj(o) => Slot::Obj(o),
+            }
+        }
+        fn is_hole(&self) -> bool {
+            matches!(self, Slot::Hole)
+        }
+        fn needs_drop(&self) -> bool {
+            matches!(self, Slot::Obj(_))
+        }
+    }
+
+    impl Slot {
+        fn as_num(&self) -> Option<f64> {
+            match self {
+                Slot::Num(f) => Some(*f),
+                _ => None,
+            }
+        }
+    }
+
+    fn nums(p: &PackedVec<Slot>) -> Vec<f64> {
         p.iter().map(|p| p.as_num().unwrap_or(f64::NAN)).collect()
     }
-    fn prop(n: f64) -> Elem {
-        Elem::pack(Value::Num(n))
+    fn prop(n: f64) -> Slot {
+        Slot::Num(n)
     }
 
     #[test]
@@ -500,8 +586,8 @@ mod tests {
 
     #[test]
     fn inline_slots_spill_on_growth() {
-        let mut slots = [const { std::mem::MaybeUninit::<Elem>::uninit() }; 4];
-        let buf = slots.as_mut_ptr().cast::<Elem>();
+        let mut slots = [const { std::mem::MaybeUninit::<Slot>::uninit() }; 4];
+        let buf = slots.as_mut_ptr().cast::<Slot>();
         let mut p = unsafe { PackedVec::inline_raw(buf, 0, 4) };
         for k in 0..3 {
             p.push(prop(k as f64));
@@ -525,5 +611,26 @@ mod tests {
         q.prepend([prop(-3.0), prop(-2.0)].into_iter());
         assert!(!q.inline);
         assert_eq!(nums(&q), [-3.0, -2.0, 1.0]);
+    }
+
+    #[test]
+    fn holes_and_handles_drive_the_plain_and_flat_proofs() {
+        let o = Rc::new(());
+        let mut p = PackedVec::default();
+        p.push(prop(1.0));
+        assert!(p.all_plain() && p.all_flat());
+        p.push(Slot::Hole);
+        assert!(!p.known_plain() && !p.all_plain() && !p.all_flat());
+        p[1] = Slot::Obj(o.clone());
+        assert!(p.all_plain() && !p.all_flat());
+        assert_eq!(Rc::strong_count(&o), 2);
+        let q = p.clone();
+        assert_eq!(Rc::strong_count(&o), 3);
+        drop(q);
+        p.truncate(1);
+        assert_eq!(Rc::strong_count(&o), 1);
+        assert!(p.all_flat());
+        let copy = p.copy_flat(0, 1);
+        assert_eq!(nums(&copy), [1.0]);
     }
 }

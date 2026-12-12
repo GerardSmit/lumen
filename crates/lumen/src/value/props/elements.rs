@@ -45,7 +45,7 @@ impl Props {
         self.elem_mode.set(true);
     }
 
-    /// The `"length"` property, resolved through the shape's `len_slot` memo (one compare, no
+    /// The `"length"` property, resolved through the shape's `length` slot memo (one compare, no
     /// hashing). `None` when there is no own `length`.
     pub(crate) fn length_property(&self) -> Option<&Property> {
         let slot = self.find("length")?;
