@@ -620,3 +620,18 @@ fn direct_calls_place_results_and_arguments_like_the_interpreter() {
         }
     }
 }
+
+/// A jump to the very next instruction still starts a block there (the code after it runs).
+#[test]
+fn jumps_to_the_next_instruction() {
+    let mut b = Builder::<Toy>::new("next", 1, false);
+    let one = b.konst(num(1.0));
+    let j = b.jump(Op::Jump, 0);
+    b.here(j).unwrap();
+    b.abc(Op::AddK, 1, 0, one as u8);
+    b.abc(Op::Return, 1, 2, 0);
+    let f = func(build(b));
+    let mut t = toy(JitMode::Eager);
+    assert_eq!(run_fn(&mut t, f.clone(), &[num(4.0)]), Ok(vec![num(5.0)]));
+    assert!(proto_of(&f).jit.has_code());
+}

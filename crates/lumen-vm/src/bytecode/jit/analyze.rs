@@ -474,7 +474,8 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: &Assume<'_,
     for (k, (pc, i)) in insns.iter().enumerate() {
         let next = pc + i.len as usize;
         let (succ, exits) = &flows[k];
-        let ends = *exits || succ.len() != 1 || succ.first() != Some(&next);
+        // A jump to the next instruction still ends its block.
+        let ends = *exits || succ.len() != 1 || succ.first() != Some(&next) || i.target(*pc).is_some();
         for &s in succ {
             if s != next || ends {
                 leader[at[s] as usize] = true;

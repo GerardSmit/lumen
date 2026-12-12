@@ -122,9 +122,12 @@ pub struct Upval {
     pub value: Value,
 }
 
+/// `repr(u8)`: the discriminant is the first byte and a variant's field follows it at its own
+/// alignment, which the shared JIT relies on to call Luau functions directly (`lang::JIT`).
+#[repr(u8)]
 pub enum ObjKind {
-    Table(Table),
-    Closure(LuauFn),
+    Table(Table) = 0,
+    Closure(LuauFn) = 1,
     Native(NativeFunc),
     Userdata(Userdata),
     Thread(Thread),

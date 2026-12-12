@@ -17,8 +17,9 @@ use lumen_vm::bytecode::{
     self as bc, ArithOp, Builder, CallOther, Callee, Closure, CmpOp, ExtCtx, ExtFlow, Exit, ForPart,
     IterStep, Lang, NativeCall, NativeRet, Op, Proto, Site, VmError,
 };
+use lumen_vm::bytecode::jit::{CallSpec, CellSpec, ExtJit, JitSpec, RcSpec, Truth};
 use lumen_vm::exec::{IcSlot, Suspend};
-use lumen_vm::heap::Gc;
+use lumen_vm::heap::{Gc, GcBox};
 use lumen_vm::string::ByteStr;
 
 use crate::compile::{compile_with, CompileTarget, FuncInfo};
@@ -719,10 +720,88 @@ fn put_vars(th: &mut VmThread, a: usize, nv: usize, vals: [Value; 2]) {
     }
 }
 
+/// From a function handle to its `ObjKind` discriminant.
+fn kind_offset() -> i32 {
+    (GcBox::<Obj>::VALUE_OFFSET + std::mem::offset_of!(Obj, kind)) as i32
+}
+
+/// From a function handle to the closure of a Luau function (`ObjKind::Closure`, `repr(u8)`).
+fn closure_offset() -> i32 {
+    #[repr(C)]
+    struct Variant {
+        tag: u8,
+        f: LuauFn,
+    }
+    kind_offset() + (std::mem::offset_of!(Variant, f) + std::mem::offset_of!(LuauFn, cl)) as i32
+}
+
+/// From a cell handle to the cell's value (measured: `ObjKind::Upval`'s field placement).
+fn cell_offset() -> i32 {
+    let cell = Value::Userdata(alloc(ObjKind::Upval(Upval { value: Value::Nil })));
+    let Value::Userdata(g) = &cell else { unreachable!() };
+    let handle = Gc::as_ptr(g) as usize;
+    // SAFETY: nothing else references the fresh cell.
+    let ObjKind::Upval(u) = (unsafe { &payload(g).kind }) else { unreachable!() };
+    (&u.value as *const Value as usize - handle) as i32
+}
+
 impl Lang for Runtime {
     type Value = Value;
     type Ic = Ic;
     type ProtoData = ProtoInfo;
+
+    const JIT: Option<JitSpec> = Some(JitSpec {
+        num_tag: 2,
+        nil_tag: 0,
+        // Nil, booleans, numbers, vectors, light userdata.
+        trivial: 1 << 0 | 1 << 1 | 1 << 2 | 1 << 3 | 1 << 8,
+        truth: &[
+            Truth::False,
+            Truth::Bool,
+            Truth::True,
+            Truth::True,
+            Truth::True,
+            Truth::True,
+            Truth::True,
+            Truth::True,
+            Truth::True,
+            Truth::True,
+            Truth::True,
+            Truth::True,
+            Truth::True,
+        ],
+        ieee: &[ArithOp::Add, ArithOp::Sub, ArithOp::Mul, ArithOp::Div],
+        // Strings (`StrCore`) and objects (`Gc`) both count in a saturating `u32` at the start of
+        // the allocation their handle points to.
+        rc: Some(RcSpec {
+            tags: 1 << 4 | 1 << 5 | 1 << 6 | 1 << 7 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 12,
+            offset: 0,
+            wide: false,
+            sticky: true,
+        }),
+        // Upvalue cells are `Userdata` handles; `GetCell` / `GetUpvalCell` only ever see cells.
+        cell: Some(CellSpec {
+            tag: 7,
+            offset: cell_offset,
+        }),
+        call: Some(CallSpec {
+            tag: 6,
+            kind: Some((kind_offset, 1)),
+            closure: closure_offset,
+        }),
+        int_tag: None,
+    });
+
+    fn jit_ext(insn: &bc::Insn) -> ExtJit {
+        let a = insn.a() as u8;
+        let writes = match insn.opcode() {
+            extops::NEW_TABLE | extops::TO_STRING | extops::GET_IMPORT | extops::NEW_CLASS => Some((a, 1)),
+            extops::GET_PRIVATE => Some((a, 2)),
+            extops::SET_LIST | extops::CLASS_METHOD | extops::SET_PRIVATE => None,
+            _ => return ExtJit::Deopt,
+        };
+        ExtJit::Call { writes, branch: None }
+    }
 
     #[inline(always)]
     fn num(v: &Value) -> Option<f64> {
