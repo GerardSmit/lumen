@@ -1,0 +1,379 @@
+//! `impl Lang for JsLang`: the JS semantics of the shared loop's hooks, and the extension ops.
+
+use std::cell::Cell;
+
+use lumen_vm::bytecode::jit::{ExtJit, JitMode, JitSpec, RcSpec, Truth};
+use lumen_vm::bytecode::{
+    ArithOp, Callee, CmpOp, ExtCtx, ExtFlow, Insn, Lang, NativeCall, NativeRet, Thread, VmError,
+};
+
+use super::translate::{ext, Data, Mark};
+use crate::bytecode::{IcState, UpdKind};
+use crate::interpreter::{Abrupt, Interp};
+use crate::value::Value;
+
+/// The interpreter as the shared loop's language. `repr(transparent)`: a `&mut Interp` is a
+/// `&mut JsLang`.
+#[repr(transparent)]
+pub(crate) struct JsLang(pub(crate) Interp);
+
+pub(crate) type JsThread = Thread<JsLang>;
+
+impl JsLang {
+    #[inline(always)]
+    pub(crate) fn of(i: &mut Interp) -> &mut JsLang {
+        // SAFETY: `repr(transparent)` over `Interp`.
+        unsafe { &mut *(i as *mut Interp as *mut JsLang) }
+    }
+
+    /// The thrown value of `a`; a non-throw completion is parked in the state and travels as
+    /// the uncatchable `Empty`.
+    #[cold]
+    pub(super) fn abrupt(&mut self, a: Abrupt) -> Value {
+        match a {
+            Abrupt::Throw(v) => v,
+            other => {
+                self.0.vm_shared.abrupt = Some(other);
+                Value::Empty
+            }
+        }
+    }
+
+    fn lift<T>(&mut self, r: Result<T, Abrupt>) -> Result<T, Value> {
+        r.map_err(|a| self.abrupt(a))
+    }
+
+    /// The chunk name of a field key constant (see `translate::T::name_key`).
+    fn field_name(&self, key: &Value) -> std::rc::Rc<str> {
+        let Value::Num(n) = key else {
+            unreachable!("field keys are name indices")
+        };
+        let f = self.0.vm_shared.frames.last().expect("a JS frame runs");
+        // SAFETY: the frame's chunk is alive while the frame runs.
+        unsafe { (&*f.chunk).names[*n as usize].clone() }
+    }
+}
+
+fn binary_name(op: ArithOp) -> &'static str {
+    match op {
+        ArithOp::Add => "+",
+        ArithOp::Sub => "-",
+        ArithOp::Mul => "*",
+        ArithOp::Div => "/",
+        ArithOp::Mod => "%",
+        ArithOp::IDiv => "//",
+        ArithOp::Pow => "**",
+    }
+}
+
+fn cmp_name(op: CmpOp) -> &'static str {
+    match op {
+        CmpOp::Eq => "===",
+        CmpOp::Ne => "!==",
+        CmpOp::Lt => "<",
+        CmpOp::Le => "<=",
+        CmpOp::Gt => ">",
+        CmpOp::Ge => ">=",
+    }
+}
+
+/// `===` (never calls back).
+#[inline]
+pub(crate) fn strict_equals(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Undefined, Value::Undefined) | (Value::Null, Value::Null) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Num(x), Value::Num(y)) => x == y,
+        (Value::BigInt(x), Value::BigInt(y)) => x == y,
+        (Value::Str(x), Value::Str(y)) => x == y,
+        (Value::Sym(x), Value::Sym(y)) => x.id == y.id,
+        (Value::Obj(x), Value::Obj(y)) => crate::value::Gc::ptr_eq(x, y),
+        _ => false,
+    }
+}
+
+impl Lang for JsLang {
+    type Value = Value;
+    type Ic = IcState;
+    type ProtoData = Data;
+
+    const JIT: Option<JitSpec> = Some(JitSpec {
+        num_tag: 4,
+        nil_tag: 0,
+        // Undefined, Empty, Null, Bool, Num.
+        trivial: 0b1_1111,
+        truth: &[
+            Truth::False,
+            Truth::False,
+            Truth::False,
+            Truth::Bool,
+            Truth::NonzeroNotNan,
+            Truth::Slow,
+            Truth::Slow,
+            Truth::True,
+            Truth::Slow,
+        ],
+        ieee: &[ArithOp::Add, ArithOp::Sub, ArithOp::Mul, ArithOp::Div],
+        // Strings (`StrCore`) and objects (`Gc`) count in a saturating `u32` at the start of
+        // their allocation; symbols and BigInts are `Rc`s (released by helpers).
+        rc: Some(RcSpec {
+            tags: 1 << 6 | 1 << 8,
+            offset: 0,
+            wide: false,
+            sticky: true,
+        }),
+        cell: None,
+        call: None,
+        int_tag: None,
+    });
+
+    fn jit_mode(&self) -> JitMode {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *OFF.get_or_init(|| std::env::var_os("LUMEN_NO_JIT").is_some()) {
+            return JitMode::Off;
+        }
+        JitMode::from_env()
+    }
+
+    fn jit_ext(insn: &Insn) -> ExtJit {
+        let (a, b, c) = (insn.a() as u8, insn.b() as u8, insn.c() as u8);
+        let range = |first: u8, n: u16| match n {
+            0 => None,
+            n => Some((first, n.min(255 - first as u16) as u8)),
+        };
+        let writes = match insn.opcode() {
+            ext::OP => range(a, c as u16),
+            ext::OP_SLOTS => range(0, a as u16 + c as u16),
+            ext::CALL => range(a, b as u16 + 1 + c as u16),
+            ext::NEW => range(a, b as u16 + 1),
+            ext::LOAD_LOCAL | ext::LOOSE_EQ | ext::LOOSE_NE => range(a, 1),
+            op if (ext::BIT..ext::BIT_END).contains(&op) => range(a, 1),
+            _ => return ExtJit::Deopt,
+        };
+        ExtJit::Call { writes, branch: None }
+    }
+
+    #[inline(always)]
+    fn num(v: &Value) -> Option<f64> {
+        match v {
+            Value::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+    #[inline(always)]
+    fn from_num(n: f64) -> Value {
+        Value::Num(n)
+    }
+    #[inline(always)]
+    fn from_bool(b: bool) -> Value {
+        Value::Bool(b)
+    }
+    #[inline(always)]
+    fn trivial(v: &Value) -> bool {
+        matches!(v, Value::Undefined | Value::Empty | Value::Null | Value::Bool(_) | Value::Num(_))
+    }
+    #[inline(always)]
+    fn is_nil(v: &Value) -> bool {
+        matches!(v, Value::Undefined)
+    }
+
+    #[inline(always)]
+    fn arith_num(op: ArithOp, a: f64, b: f64) -> Option<f64> {
+        Some(match op {
+            ArithOp::Add => a + b,
+            ArithOp::Sub => a - b,
+            ArithOp::Mul => a * b,
+            ArithOp::Div => a / b,
+            ArithOp::Mod => crate::eval::js_mod(a, b),
+            ArithOp::IDiv | ArithOp::Pow => return None,
+        })
+    }
+
+    fn arith_slow(&mut self, th: &mut JsThread, op: ArithOp, a: Value, b: Value) -> Result<Value, Value> {
+        let mark = th.frames().next().and_then(|f| f.proto.data.mark(f.pc));
+        if let Some(m) = mark {
+            let kind = match m {
+                Mark::Inc => UpdKind::PreInc,
+                Mark::Dec => UpdKind::PreDec,
+                Mark::ToNumeric => UpdKind::PostInc,
+            };
+            let r = crate::bytecode::step_value(&mut self.0, kind, a, |_, _| Ok(()));
+            return self.lift(r).map(|v| v.unwrap_or_default());
+        }
+        let r = self.0.binary(binary_name(op), a, b);
+        self.lift(r)
+    }
+
+    fn neg_slow(&mut self, _: &mut JsThread, a: Value) -> Result<Value, Value> {
+        let r = crate::native_ops::unary(&mut self.0, "-", a);
+        self.lift(r)
+    }
+
+    #[inline]
+    fn compare_fast(op: CmpOp, a: &Value, b: &Value) -> Option<bool> {
+        match op {
+            CmpOp::Eq => Some(strict_equals(a, b)),
+            CmpOp::Ne => Some(!strict_equals(a, b)),
+            _ => None,
+        }
+    }
+
+    fn compare_slow(&mut self, _: &mut JsThread, op: CmpOp, a: Value, b: Value) -> Result<Value, Value> {
+        let r = self.0.binary(cmp_name(op), a, b);
+        self.lift(r)
+    }
+
+    fn compare_truth_slow(&mut self, th: &mut JsThread, op: CmpOp, a: Value, b: Value) -> Result<bool, Value> {
+        let v = self.compare_slow(th, op, a, b)?;
+        Ok(self.0.to_boolean(&v))
+    }
+
+    #[inline(always)]
+    fn truthy(v: &Value) -> Option<bool> {
+        Some(match v {
+            Value::Undefined | Value::Empty | Value::Null => false,
+            Value::Bool(b) => *b,
+            Value::Num(n) => *n != 0.0 && !n.is_nan(),
+            Value::Str(s) => !s.is_empty(),
+            Value::Sym(_) => true,
+            // The [[IsHTMLDDA]] objects are never `ic_plain`.
+            Value::Obj(o) => match o.try_borrow() {
+                Ok(b) if b.ic_plain.get() => true,
+                _ => return None,
+            },
+            Value::BigInt(_) => return None,
+        })
+    }
+
+    fn truthy_slow(&mut self, _: &mut JsThread, v: Value) -> Result<bool, Value> {
+        Ok(self.0.to_boolean(&v))
+    }
+
+    fn len_slow(&mut self, _: &mut JsThread, _: Value) -> Result<Value, Value> {
+        Err(self.vm_error(VmError::BadOp(lumen_vm::bytecode::Op::Len as u8)))
+    }
+
+    fn concat(&mut self, _: &mut JsThread, _: usize, _: usize) -> Result<Value, Value> {
+        Err(self.vm_error(VmError::BadOp(lumen_vm::bytecode::Op::Concat as u8)))
+    }
+
+    #[inline]
+    fn get_index_fast(&mut self, obj: &Value, key: &Value) -> Option<Value> {
+        match (obj, key) {
+            (Value::Obj(o), Value::Num(n)) => self.0.fast_get_elem(o, *n),
+            (Value::Str(s), Value::Num(n)) => {
+                crate::bytecode::str_index_fast(s, *n).or_else(|| crate::bytecode::str_index_units(&mut self.0, s, *n))
+            }
+            (Value::Obj(o), Value::Str(k)) => self.0.fast_get_str(o, k),
+            _ => None,
+        }
+    }
+
+    fn get_index_slow(&mut self, _: &mut JsThread, obj: Value, key: Value) -> Result<Value, Value> {
+        if matches!(obj, Value::Undefined | Value::Null) {
+            let msg = self.0.null_read_message(&obj, Some(&key));
+            let e = self.0.throw("TypeError", msg);
+            return Err(self.abrupt(e));
+        }
+        let r = self.0.get_elem_slow(&obj, &key);
+        self.lift(r)
+    }
+
+    #[inline]
+    fn set_index_fast(&mut self, obj: &Value, key: &Value, val: &Value) -> bool {
+        match (obj, key) {
+            (Value::Obj(o), Value::Num(n)) => self.0.fast_set_elem(o, *n, val.clone()).is_ok(),
+            (Value::Obj(o), Value::Str(k)) => self.0.fast_set_str(o, k, val.clone()).is_ok(),
+            _ => false,
+        }
+    }
+
+    fn set_index_slow(&mut self, _: &mut JsThread, obj: Value, key: Value, val: Value) -> Result<(), Value> {
+        let r = self.0.set_elem_slow(&obj, &key, val);
+        self.lift(r)
+    }
+
+    #[inline(always)]
+    fn get_field_fast(&mut self, obj: &Value, _: &Value, ic: &Cell<IcState>) -> Option<Value> {
+        Interp::ic_data_hit(obj, ic)
+    }
+
+    fn get_field_slow(&mut self, _: &mut JsThread, obj: Value, name: &Value, ic: &Cell<IcState>) -> Result<Value, Value> {
+        let name = self.field_name(name);
+        let r = self.0.get_prop_ic(&obj, &name, ic);
+        self.lift(r)
+    }
+
+    fn set_field_slow(
+        &mut self,
+        _: &mut JsThread,
+        obj: Value,
+        name: &Value,
+        val: Value,
+        ic: &Cell<IcState>,
+    ) -> Result<(), Value> {
+        let name = self.field_name(name);
+        let r = self.0.set_prop_ic(&obj, &name, val, ic);
+        self.lift(r)
+    }
+
+    fn get_global_slow(&mut self, _: &mut JsThread, _: &Value, _: &Cell<IcState>) -> Result<Value, Value> {
+        Err(self.vm_error(VmError::BadOp(lumen_vm::bytecode::Op::GetGlobal as u8)))
+    }
+
+    fn set_global_slow(&mut self, _: &mut JsThread, _: &Value, _: Value, _: &Cell<IcState>) -> Result<(), Value> {
+        Err(self.vm_error(VmError::BadOp(lumen_vm::bytecode::Op::SetGlobal as u8)))
+    }
+
+    fn new_cell(&mut self, v: Value) -> Value {
+        v
+    }
+    fn cell_get(cell: &Value) -> Value {
+        cell.clone()
+    }
+    fn cell_set(_: &Value, _: Value) {}
+    fn new_closure(&mut self, _: lumen_vm::bytecode::Closure<Self>) -> Value {
+        Value::Undefined
+    }
+
+    fn callee(_: &Value) -> Callee<'_, Self> {
+        Callee::Other
+    }
+
+    fn call_native(&mut self, _: &mut JsThread, _: NativeCall) -> Result<NativeRet, Value> {
+        Err(self.vm_error(VmError::BadOp(lumen_vm::bytecode::Op::Call as u8)))
+    }
+
+    fn ext_len(_: u8, _: u32) -> usize {
+        2
+    }
+
+    fn ext(&mut self, th: &mut JsThread, cx: ExtCtx<'_, Self>) -> Result<ExtFlow<Value>, Value> {
+        super::ext::run(self, th, cx)
+    }
+
+    fn vm_error(&mut self, e: VmError<'_, Value>) -> Value {
+        let a = match e {
+            VmError::StackOverflow => self.0.throw("RangeError", "Maximum call stack size exceeded"),
+            VmError::NotCallable(_) => self.0.throw("TypeError", "not a function"),
+            VmError::ForLoop(..) | VmError::YieldOutside => self.0.throw("TypeError", "invalid operation"),
+            VmError::BadOp(op) => self.0.throw("InternalError", format!("shared loop: bad op {op}")),
+        };
+        self.abrupt(a)
+    }
+
+    #[inline]
+    fn catchable(exc: &Value) -> bool {
+        !matches!(exc, Value::Empty)
+    }
+
+    const SAFEPOINTS: bool = true;
+
+    fn safepoint(&mut self, _: &mut JsThread) -> Result<(), Value> {
+        let r = self.0.gc_check();
+        self.lift(r)
+    }
+}
+
+// The IC layouts agree: a JS property site's ways are a shared IC slot's.
+const _: () = assert!(lumen_vm::bytecode::IC_WAYS == crate::bytecode::PROP_IC_WAYS);

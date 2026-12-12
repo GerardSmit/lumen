@@ -57,6 +57,8 @@ pub(crate) mod positions;
 mod prepared_call;
 pub(crate) use prepared_call::{call_once_direct, PreparedCall};
 pub(crate) mod serialize;
+#[cfg(feature = "shared-loop")]
+pub(crate) mod shared;
 #[cfg(feature = "compiler")]
 mod switch;
 mod switch_table;
@@ -985,6 +987,9 @@ pub struct Chunk {
     inline_cbs: std::cell::OnceCell<Box<[inline_callback::InlineRegion]>>,
     #[cfg(feature = "compiler")]
     feedback_key: std::cell::OnceCell<u64>,
+    /// The shared-loop function translated from this chunk (`None`: it stays on this VM).
+    #[cfg(feature = "shared-loop")]
+    shared: std::cell::OnceCell<Option<Box<lumen_vm::bytecode::Closure<shared::JsLang>>>>,
 }
 
 impl Chunk {
@@ -1311,20 +1316,16 @@ pub fn run(
     // Captured locals (and a lexically-read `this`) live in a per-call activation env; slots
     // hold everything else. No captures → the definition env is used directly.
     let env = chunk.make_run_env(i, env, &this_val, args);
+    #[cfg(feature = "shared-loop")]
+    if let Some(c) = shared_closure(chunk) {
+        let (mut slots, stack) = i.vm_pool.take();
+        seed_slots(i, chunk, &env, args, &mut slots);
+        let r = shared::run_frame(i, chunk, c, &env, &mut slots, this_val);
+        i.vm_pool.give(slots, stack);
+        return r;
+    }
     let (mut slots, mut stack) = i.vm_pool.take();
-    let seed = chunk.n_params.min(args.len());
-    slots.extend_from_slice(&args[..seed]);
-    slots.resize(chunk.n_slots, Value::Undefined);
-    if let (Some(s), None) = (chunk.arguments_slot, chunk.virt_base) {
-        slots[s as usize] = Value::Obj(i.make_compiled_arguments_object(args, &env));
-    }
-    if chunk.reflect_args && reflect::enabled() {
-        reflect::stash_compiled(i, args, &[], slots.as_ptr());
-    }
-    chunk.seed_rest(i, &mut slots, args);
-    for &s in &chunk.var_force_resets {
-        slots[s as usize] = Value::Undefined;
-    }
+    seed_slots(i, chunk, &env, args, &mut slots);
     let mut pc = 0usize;
     let mut handlers: Vec<Handler> = Vec::new();
     let r = drive_vm(
@@ -1343,6 +1344,37 @@ pub fn run(
         VmStep::Done(v) => Ok(v),
         VmStep::Await(_) => unreachable!("a synchronous bytecode function cannot await"),
     }
+}
+
+/// A [`run`]'s slots: the parameters from `args`, the rest undefined, then the `arguments`
+/// object, the rest parameter and the `for`-head resets.
+#[cfg(feature = "compiler")]
+#[inline(always)]
+fn seed_slots(i: &mut Interp, chunk: &Chunk, env: &Env, args: &[Value], slots: &mut Vec<Value>) {
+    let seed = chunk.n_params.min(args.len());
+    slots.extend_from_slice(&args[..seed]);
+    slots.resize(chunk.n_slots, Value::Undefined);
+    if let (Some(s), None) = (chunk.arguments_slot, chunk.virt_base) {
+        slots[s as usize] = Value::Obj(i.make_compiled_arguments_object(args, env));
+    }
+    if chunk.reflect_args && reflect::enabled() {
+        reflect::stash_compiled(i, args, &[], slots.as_ptr());
+    }
+    chunk.seed_rest(i, slots, args);
+    for &s in &chunk.var_force_resets {
+        slots[s as usize] = Value::Undefined;
+    }
+}
+
+/// The shared-loop function of `chunk` when JS runs on the shared loop and the chunk
+/// translates. Frames the legacy `f.arguments` reflection reads by slot address stay here.
+#[cfg(feature = "shared-loop")]
+#[inline]
+fn shared_closure(chunk: &Chunk) -> Option<&lumen_vm::bytecode::Closure<shared::JsLang>> {
+    if !shared::enabled() || (chunk.reflect_args && reflect::enabled()) {
+        return None;
+    }
+    shared::closure(chunk)
 }
 
 /// Drive the VM through throws: run to `Done`/`Await`, or on an uncaught op throw unwind to the
@@ -2097,6 +2129,14 @@ pub(crate) fn call_compiled(
                 env.as_ref().unwrap_unchecked(),
             )
         };
+        #[cfg(feature = "shared-loop")]
+        if let Some(c) = shared_closure(chunk) {
+            let this = std::mem::take(this_val);
+            shared::run_frame(i, chunk, c, env, slots, this).map(VmStep::Done)
+        } else {
+            drive_vm(i, chunk, env, slots, stack, pc, this_val, handlers, None)
+        }
+        #[cfg(not(feature = "shared-loop"))]
         drive_vm(i, chunk, env, slots, stack, pc, this_val, handlers, None)
     };
     leave_frame(i, &mut rec);

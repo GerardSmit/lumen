@@ -30,4 +30,4 @@ pub use lang::{
 pub use op::{flags, ArithOp, Aux, CmpOp, Format, Op, OpInfo, CAPTURE_REG, CAPTURE_UPVAL, CMP_NEGATE, EXT_BASE};
 pub use proto::{Builder, Closure, Label, Proto, VerifyError, IC_WAYS};
 pub use run::Exit;
-pub use thread::{call, call1, coroutine, run, FrameInfo, Rets, Thread, DEFAULT_MAX_DEPTH};
+pub use thread::{call, call1, call_closure, coroutine, run, FrameInfo, Rets, Thread, DEFAULT_MAX_DEPTH};

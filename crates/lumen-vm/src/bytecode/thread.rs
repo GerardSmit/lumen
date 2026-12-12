@@ -273,6 +273,14 @@ impl<L: Lang> Thread<L> {
         self.stack[i] = v;
     }
 
+    /// Slots `i..i + n` at or above the floor, in place (an extension op working on its
+    /// frame's registers). Grows the stack to cover them.
+    pub fn slots_mut(&mut self, i: usize, n: usize) -> &mut [L::Value] {
+        assert!(i >= self.floor, "slots_mut below the frame floor");
+        self.ensure(i + n);
+        &mut self.stack[i..i + n]
+    }
+
     /// The values of a [`call`].
     pub fn rets(&self, r: Rets) -> &[L::Value] {
         &self.stack[r.start..r.start + r.n]
@@ -409,6 +417,50 @@ pub fn call<L: Lang>(lang: &mut L, th: &mut Thread<L>, f: L::Value, args: &[L::V
     th.top = at + 1 + args.len();
     let floor = th.floor;
     let r = invoke(lang, th, at, args.len());
+    th.floor = floor;
+    r
+}
+
+/// [`call`] of closure `c` itself, its arguments moved in from `args`: for a language whose
+/// function values do not hold a `Closure` the loop can find ([`Lang::callee`]). The callee's
+/// slot holds the default value.
+///
+/// # Safety
+/// `c` stays alive and unmoved until the call returns.
+pub unsafe fn call_closure<L: Lang>(
+    lang: &mut L,
+    th: &mut Thread<L>,
+    c: *const Closure<L>,
+    args: impl ExactSizeIterator<Item = L::Value>,
+) -> Result<Rets, L::Value> {
+    let at = th.call_base();
+    let nargs = args.len();
+    th.ensure(at + 1 + nargs);
+    th.stack[at] = Default::default();
+    for (i, a) in args.enumerate().take(nargs) {
+        th.stack[at + 1 + i] = a;
+    }
+    th.top = at + 1 + nargs;
+    let floor = th.floor;
+    let r = (|| {
+        if depth_ceiling(th.frames.len() as u32, th.max_depth).is_none() {
+            return Err(lang.vm_error(VmError::StackOverflow));
+        }
+        let nat = enter(lang, th, c, at, nargs, -1)?;
+        let stop = th.frames.len() - 1;
+        th.nest += 1;
+        let r = dispatch(lang, th, stop, None, nat);
+        th.nest -= 1;
+        match r? {
+            Exit::Return(n) => Ok(Rets { start: at, n }),
+            Exit::Suspend(_) => unreachable!("nested loops do not suspend"),
+        }
+    })();
+    if r.is_err() {
+        let hi = th.top.max(at + 1).min(th.stack.len());
+        th.clear(at, hi);
+        th.top = at;
+    }
     th.floor = floor;
     r
 }

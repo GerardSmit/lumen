@@ -130,6 +130,13 @@ fn overflow<L: Lang>(lang: &mut L) -> L::Value {
 
 #[cold]
 #[inline(never)]
+fn safepoint<L: Lang>(lang: &mut L, th: &mut Thread<L>, pc: usize) -> Result<(), L::Value> {
+    step::slow_entry(th, pc);
+    lang.safepoint(th)
+}
+
+#[cold]
+#[inline(never)]
 fn hot_entry<L: Lang>(lang: &mut L, p: &Proto<L>) {
     lang.hot_entry(p);
 }
@@ -462,6 +469,9 @@ pub(super) fn dispatch<L: Lang>(
                 () => {
                     if (*proto!()).tier.backedge_due(|| eager(lang)) {
                         save!(pc!());
+                        if L::SAFEPOINTS {
+                            tri!(safepoint(lang, th, pc!()));
+                        }
                         let k = backedge_hook(lang, th, &*proto!(), pc!());
                         if k != 0 {
                             native!(k);

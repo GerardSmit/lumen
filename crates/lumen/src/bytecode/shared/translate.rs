@@ -1,0 +1,692 @@
+//! JS stack bytecode (a [`Chunk`]) to the shared register bytecode.
+//!
+//! The JS compiler's output is translated op by op: the chunk's slots are registers
+//! `0..n_slots`, `this` is register `n_slots`, and operand-stack depth `d` is register
+//! `s0 + d` (`s0 = n_slots + 1`), the depth at every pc being static. The hot ops become core
+//! ops whose number fast paths the loop and the JIT inline and whose slow paths are the JS
+//! semantics ([`super::JsLang`]); the rest run through extension ops, most of them the JS
+//! interpreter's own arm for the op ([`ext::OP`]).
+
+use std::collections::HashMap;
+
+use lumen_vm::bytecode::{Builder, Label, Op as V, Proto, EXT_BASE};
+
+use super::JsLang;
+use crate::bytecode::{ArithKind, Chunk, CmpKind, Op, UpdKind};
+use crate::value::Value;
+
+/// The extension opcodes. Every one is two words: the instruction, then the JS pc it came from.
+pub(crate) mod ext {
+    use super::EXT_BASE;
+    /// The JS op at the aux pc, operands `R(A..A+B)` (its pops), pushing `C` values at `R(A)`.
+    pub(crate) const OP: u8 = EXT_BASE;
+    /// [`OP`] for an op that may also write slots.
+    pub(crate) const OP_SLOTS: u8 = EXT_BASE + 1;
+    /// [`OP`] for an op that may jump or return (native code exits to the interpreter).
+    pub(crate) const OP_EXIT: u8 = EXT_BASE + 2;
+    /// A call of `R(A + C)` with `this` `R(A)` (`C == 1`, else undefined) and `B` arguments
+    /// after the callee; the result in `R(A)`.
+    pub(crate) const CALL: u8 = EXT_BASE + 3;
+    /// `new R(A)(R(A+1..A+1+B))` into `R(A)`.
+    pub(crate) const NEW: u8 = EXT_BASE + 4;
+    /// `R(A) = R(B)` with the TDZ check of slot `B`.
+    pub(crate) const LOAD_LOCAL: u8 = EXT_BASE + 5;
+    /// `R(A) = R(B) == R(C)` / `!=` (loose).
+    pub(crate) const LOOSE_EQ: u8 = EXT_BASE + 6;
+    pub(crate) const LOOSE_NE: u8 = EXT_BASE + 7;
+    /// `R(A) = R(B) op R(C)` for the bitwise and shift operators, in [`super::BIT_KINDS`] order.
+    pub(crate) const BIT: u8 = EXT_BASE + 8;
+    pub(crate) const BIT_END: u8 = BIT + 6;
+}
+
+/// The bitwise operators of [`ext::BIT`]`..`, in opcode order.
+pub(crate) const BIT_KINDS: [ArithKind; 6] = [
+    ArithKind::BitAnd,
+    ArithKind::BitOr,
+    ArithKind::BitXor,
+    ArithKind::Shl,
+    ArithKind::Shr,
+    ArithKind::UShr,
+];
+
+/// What an arithmetic op at a marked site means when its operand is not a number (see
+/// [`Data::mark`]): `x++` / `x--` are `ToNumeric(x) ± 1` (BigInt included), a post-update's
+/// old value is `ToNumeric(x)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mark {
+    Inc,
+    Dec,
+    ToNumeric,
+}
+
+/// The JS side of a translated prototype.
+pub(crate) struct Data {
+    /// The chunk this was translated from; it owns the prototype, so it outlives it.
+    pub(crate) chunk: *const Chunk,
+    /// Shared pc of each JS pc (and of the end).
+    pub(crate) pc_map: Box<[u32]>,
+    /// Register of operand-stack depth 0.
+    pub(crate) s0: u8,
+    /// `Return R(s0)`: where a JS op that completes the function continues.
+    pub(crate) epilogue: u32,
+    /// Arithmetic ops with JS update semantics, by the pc after them.
+    marks: Box<[(u32, Mark)]>,
+}
+
+impl Data {
+    /// The update semantics of the arithmetic op ending at `pc_after`, if any.
+    pub(crate) fn mark(&self, pc_after: usize) -> Option<Mark> {
+        let i = self.marks.binary_search_by_key(&(pc_after as u32), |&(p, _)| p).ok()?;
+        Some(self.marks[i].1)
+    }
+
+    pub(crate) fn chunk(&self) -> &Chunk {
+        // SAFETY: the chunk owns this prototype (see `chunk`).
+        unsafe { &*self.chunk }
+    }
+}
+
+/// The constant indices every prototype starts with.
+const K_ONE: u8 = 0;
+const K_ZERO: u8 = 1;
+const K_EMPTY: u16 = 2;
+const K_NULL: u16 = 3;
+const K_FIXED: u32 = 4;
+
+/// Why a chunk stays on the JS interpreter.
+pub(crate) type Bail = String;
+
+struct T<'c> {
+    chunk: &'c Chunk,
+    b: Builder<JsLang>,
+    s0: usize,
+    /// Slots that may hold the TDZ marker.
+    tdz: Vec<bool>,
+    pc_map: Vec<u32>,
+    /// Forward branches to JS pcs.
+    fixups: Vec<(Label, usize)>,
+    marks: Vec<(u32, Mark)>,
+    /// Constant of name `n` as a field key.
+    name_k: HashMap<u32, u32>,
+}
+
+fn arith_op(k: ArithKind) -> Option<V> {
+    Some(match k {
+        ArithKind::Add => V::Add,
+        ArithKind::Sub => V::Sub,
+        ArithKind::Mul => V::Mul,
+        ArithKind::Div => V::Div,
+        ArithKind::Mod => V::Mod,
+        _ => return None,
+    })
+}
+
+fn arith_k(op: V) -> V {
+    match op {
+        V::Add => V::AddK,
+        V::Sub => V::SubK,
+        V::Mul => V::MulK,
+        V::Div => V::DivK,
+        V::Mod => V::ModK,
+        _ => unreachable!("not an arithmetic op"),
+    }
+}
+
+/// The compare-and-jump of a relational or strict comparison.
+fn cmp_jump(k: CmpKind) -> Option<V> {
+    Some(match k {
+        CmpKind::Lt => V::JumpIfLt,
+        CmpKind::Le => V::JumpIfLe,
+        CmpKind::Gt => V::JumpIfGt,
+        CmpKind::Ge => V::JumpIfGe,
+        CmpKind::StrictEq => V::JumpIfEq,
+        CmpKind::StrictNotEq => V::JumpIfNe,
+        CmpKind::EqEq | CmpKind::NotEq => return None,
+    })
+}
+
+fn cmp_value(k: CmpKind) -> Option<V> {
+    Some(match k {
+        CmpKind::Lt => V::Lt,
+        CmpKind::Le => V::Le,
+        CmpKind::Gt => V::Gt,
+        CmpKind::Ge => V::Ge,
+        CmpKind::StrictEq => V::Eq,
+        CmpKind::StrictNotEq => V::Ne,
+        CmpKind::EqEq | CmpKind::NotEq => return None,
+    })
+}
+
+fn bit_index(k: ArithKind) -> Option<u8> {
+    BIT_KINDS.iter().position(|&b| b == k).map(|i| i as u8)
+}
+
+/// Ops after which control never falls through.
+fn terminal(op: &Op) -> bool {
+    matches!(op, Op::Jump(_) | Op::Return | Op::ReturnUndef | Op::Throw | Op::DerivedReturn | Op::IterAbortL(_))
+}
+
+/// Ops the translation leaves to the JS interpreter entirely (their functions do not translate).
+fn unsupported(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::InitialYield
+            | Op::Yield
+            | Op::YieldDelegate(_)
+            | Op::Await
+            | Op::GetAsyncIter
+            | Op::AsyncIterNext(..)
+            | Op::AsyncIterResult(_)
+            | Op::AsyncCloseCall(..)
+            | Op::AsyncCloseCheck(_)
+            | Op::AsyncDelegateInit
+            | Op::AsyncDelegateCall(..)
+            | Op::AsyncDelegateResult(..)
+            | Op::AsyncDelegateCloseReject(..)
+            | Op::AsyncDelegateSpecial(..)
+    )
+}
+
+/// Ops run by [`ext::OP_EXIT`]: they may continue anywhere (a switch table) or complete the
+/// function.
+fn exits(op: &Op) -> bool {
+    matches!(op, Op::SwitchLK(..) | Op::DerivedReturn | Op::Throw | Op::IterAbortL(_))
+}
+
+/// Ops run by [`ext::OP_SLOTS`]: they may write slots.
+fn writes_slots(op: &Op) -> bool {
+    !crate::bytecode::op_slots(op).is_empty()
+        || matches!(
+            op,
+            Op::BlkNew(..)
+                | Op::BlkDecl(..)
+                | Op::BlkCopy(_)
+                | Op::BlkLoad(..)
+                | Op::BlkStore(..)
+                | Op::BlkInit(..)
+                | Op::BlkUpdate(..)
+                | Op::InEnv(_)
+        )
+}
+
+/// The stack depth before every op (`None`: unreachable).
+fn depths(chunk: &Chunk) -> Result<(Vec<Option<u32>>, u32), Bail> {
+    let ops = &chunk.ops;
+    let n = ops.len();
+    let mut depth: Vec<Option<u32>> = vec![None; n + 1];
+    let mut work = vec![0usize];
+    depth[0] = Some(0);
+    let mut max = 0u32;
+    let set = |depth: &mut Vec<Option<u32>>, work: &mut Vec<usize>, pc: usize, d: u32| -> Result<(), Bail> {
+        if pc > n {
+            return Err(format!("branch past the end at {pc}"));
+        }
+        match depth[pc] {
+            None => {
+                depth[pc] = Some(d);
+                work.push(pc);
+                Ok(())
+            }
+            Some(e) if e == d => Ok(()),
+            Some(e) => Err(format!("stack depth {e} vs {d} at {pc}")),
+        }
+    };
+    while let Some(pc) = work.pop() {
+        if pc == n {
+            continue;
+        }
+        let d = depth[pc].expect("queued");
+        let op = &ops[pc];
+        if unsupported(op) {
+            return Err(format!("{op:?}"));
+        }
+        let (mut pops, mut pushes) = chunk.jit_stack_effect(pc).ok_or_else(|| format!("{op:?}"))?;
+        let mut len = 1;
+        if let Op::InEnv(_) = op {
+            let (p2, q2) = chunk
+                .jit_stack_effect(pc + 1)
+                .ok_or_else(|| "InEnv at the end".to_string())?;
+            pops = p2;
+            pushes = q2;
+            len = 2;
+        }
+        if (d as usize) < pops {
+            return Err(format!("stack underflow at {pc}"));
+        }
+        let after = d - pops as u32 + pushes as u32;
+        max = max.max(after).max(d);
+        if let Some(t) = crate::jit_ir::jump_target(op) {
+            let td = match op {
+                Op::PushHandler(_) => d + 1,
+                Op::JumpIfFalse(_) | Op::JumpIfNotCmp(..) => after,
+                _ => after,
+            };
+            set(&mut depth, &mut work, t, td)?;
+        }
+        if !terminal(op) {
+            set(&mut depth, &mut work, pc + len, after)?;
+        }
+    }
+    Ok((depth, max))
+}
+
+/// Translate `chunk`, or say why it stays on the JS interpreter.
+pub(crate) fn translate(chunk: &Chunk) -> Result<Proto<JsLang>, Bail> {
+    if chunk.derived {
+        return Err("derived constructor".into());
+    }
+    let (depth, max) = depths(chunk)?;
+    let ns = chunk.n_slots;
+    let s0 = ns + 1;
+    // Two scratch registers above the deepest stack.
+    if s0 + max as usize + 2 > 250 {
+        return Err(format!("{} registers", s0 + max as usize + 2));
+    }
+    let nparams = u8::try_from(ns + 1).map_err(|_| "too many slots".to_string())?;
+    let mut tdz = vec![false; ns];
+    for op in &chunk.ops {
+        if let Op::Tdz(s) = op {
+            tdz[*s as usize] = true;
+        }
+    }
+    let mut b = Builder::<JsLang>::new(&chunk.debug_name, nparams, false);
+    b.reserve((s0 + max as usize + 2) as u8);
+    let k = [
+        b.konst(Value::Num(1.0)),
+        b.konst(Value::Num(0.0)),
+        b.konst(Value::Empty),
+        b.konst(Value::Null),
+    ];
+    debug_assert_eq!(k, [K_ONE as u32, K_ZERO as u32, K_EMPTY as u32, K_NULL as u32]);
+    for v in &chunk.consts {
+        b.konst(v.clone());
+    }
+    let mut t = T {
+        chunk,
+        b,
+        s0,
+        tdz,
+        pc_map: vec![0; chunk.ops.len() + 1],
+        fixups: Vec::new(),
+        marks: Vec::new(),
+        name_k: HashMap::new(),
+    };
+    let mut pc = 0;
+    while pc < chunk.ops.len() {
+        t.pc_map[pc] = t.b.pc() as u32;
+        let Some(d) = depth[pc] else {
+            pc += 1;
+            continue;
+        };
+        let len = t.op(pc, d as usize)?;
+        if len == 2 {
+            t.pc_map[pc + 1] = t.pc_map[pc];
+        }
+        pc += len;
+    }
+    let end = t.b.pc() as u32;
+    t.pc_map[chunk.ops.len()] = end;
+    // The epilogue: `Return R(s0)`, also the end of code the verifier wants terminated.
+    t.b.abc(V::Return, s0 as u8, 2, 0);
+    for (l, target) in std::mem::take(&mut t.fixups) {
+        let to = t.pc_map[target] as usize;
+        t.b.patch(l, to).map_err(|e| e.to_string())?;
+    }
+    let mut marks = t.marks;
+    marks.sort_unstable_by_key(|&(p, _)| p);
+    let data = Data {
+        chunk: chunk as *const Chunk,
+        pc_map: t.pc_map.into_boxed_slice(),
+        s0: s0 as u8,
+        epilogue: end,
+        marks: marks.into_boxed_slice(),
+    };
+    t.b.finish(data).map_err(|e| e.to_string())
+}
+
+impl T<'_> {
+    fn r(&self, d: usize) -> u8 {
+        (self.s0 + d) as u8
+    }
+
+    fn k(&self, js: u32) -> u32 {
+        js + K_FIXED
+    }
+
+    /// `R(dst) = K(k)`.
+    fn load_k(&mut self, dst: u8, k: u32) {
+        self.b.load_k(dst, k);
+    }
+
+    fn name_key(&mut self, n: u32) -> u32 {
+        if let Some(&k) = self.name_k.get(&n) {
+            return k;
+        }
+        let k = self.b.konst(Value::Num(n as f64));
+        self.name_k.insert(n, k);
+        k
+    }
+
+    fn ext(&mut self, op: u8, a: u8, b: u8, c: u8, pc: usize) {
+        self.b.ext(op, a, b, c);
+        self.b.aux(pc as u32);
+    }
+
+    /// A branch to JS pc `target` (patched once every pc is placed when it is forward).
+    fn jump_js(&mut self, op: V, a: u8, aux: Option<u32>, pc: usize, target: usize) -> Result<(), Bail> {
+        if target <= pc {
+            let to = self.pc_map[target] as usize;
+            let op = if op == V::Jump { V::JumpBack } else { op };
+            return self.b.jump_to(op, a, aux, to).map_err(|e| e.to_string());
+        }
+        let l = match aux {
+            Some(x) => self.b.cmp_jump(op, a, (x & 0xff) as u8, x & lumen_vm::bytecode::CMP_NEGATE != 0),
+            None => self.b.jump(op, a),
+        };
+        self.fixups.push((l, target));
+        Ok(())
+    }
+
+    /// A register holding slot `s` for a read: the slot itself, or (when it may be in its TDZ)
+    /// the checked copy in `tmp`.
+    fn read_slot(&mut self, s: u16, tmp: u8, pc: usize) -> u8 {
+        if self.tdz[s as usize] {
+            self.ext(ext::LOAD_LOCAL, tmp, s as u8, 0, pc);
+            tmp
+        } else {
+            s as u8
+        }
+    }
+
+    /// The generic path: the JS interpreter runs the op on the stack registers.
+    fn generic(&mut self, pc: usize, d: usize) -> Result<usize, Bail> {
+        let op = self.chunk.ops[pc];
+        let (mut pops, mut pushes) = self.chunk.jit_stack_effect(pc).ok_or_else(|| format!("{op:?}"))?;
+        let mut len = 1;
+        if let Op::InEnv(_) = op {
+            let e = self.chunk.jit_stack_effect(pc + 1).ok_or("InEnv")?;
+            pops = e.0;
+            pushes = e.1;
+            len = 2;
+        }
+        if pushes > 255 || pops > 255 {
+            return Err(format!("{op:?}: wide stack effect"));
+        }
+        let code = if exits(&op) {
+            ext::OP_EXIT
+        } else if writes_slots(&op) {
+            ext::OP_SLOTS
+        } else {
+            ext::OP
+        };
+        let a = self.r(d - pops);
+        self.ext(code, a, pops as u8, pushes as u8, pc);
+        Ok(len)
+    }
+
+    /// Translate the op at `pc` with stack depth `d`; returns how many JS ops it covered.
+    fn op(&mut self, pc: usize, d: usize) -> Result<usize, Bail> {
+        let op = self.chunk.ops[pc];
+        let s0 = self.s0;
+        let top = move |n: usize| (s0 + d - n) as u8;
+        match op {
+            Op::Const(k) => {
+                let k = self.k(k);
+                self.load_k(self.r(d), k);
+            }
+            Op::Undef => {
+                self.b.abc(V::LoadNil, self.r(d), 0, 0);
+            }
+            Op::Dup => {
+                self.b.abc(V::Move, self.r(d), top(1), 0);
+            }
+            Op::Dup2 => {
+                self.b.abc(V::Move, self.r(d), top(2), 0);
+                self.b.abc(V::Move, self.r(d + 1), top(1), 0);
+            }
+            Op::Nip => {
+                self.b.abc(V::Move, top(2), top(1), 0);
+            }
+            Op::Pop => {}
+            Op::LoadLocal(s) => {
+                let dst = self.r(d);
+                if self.tdz[s as usize] {
+                    self.ext(ext::LOAD_LOCAL, dst, s as u8, 0, pc);
+                } else {
+                    self.b.abc(V::Move, dst, s as u8, 0);
+                }
+            }
+            Op::StoreLocal(s) => {
+                self.b.abc(V::Move, s as u8, top(1), 0);
+            }
+            Op::Tdz(s) => {
+                self.load_k(s as u8, K_EMPTY as u32);
+            }
+            Op::LoadThis => {
+                self.b.abc(V::Move, self.r(d), self.s0 as u8 - 1, 0);
+            }
+            Op::UpdateLocal(s, kind) if !self.tdz[s as usize] => {
+                let s = s as u8;
+                let dst = self.r(d);
+                let (inc, mark) = match kind {
+                    UpdKind::PreInc | UpdKind::PostInc | UpdKind::IncDiscard => (V::AddK, Mark::Inc),
+                    UpdKind::PreDec | UpdKind::PostDec | UpdKind::DecDiscard => (V::SubK, Mark::Dec),
+                };
+                match kind {
+                    UpdKind::PostInc | UpdKind::PostDec => {
+                        self.b.abc(V::SubK, dst, s, K_ZERO);
+                        self.mark(Mark::ToNumeric);
+                        self.b.abc(inc, s, dst, K_ONE);
+                        self.mark(mark);
+                    }
+                    _ => {
+                        self.b.abc(inc, s, s, K_ONE);
+                        self.mark(mark);
+                        if matches!(kind, UpdKind::PreInc | UpdKind::PreDec) {
+                            self.b.abc(V::Move, dst, s, 0);
+                        }
+                    }
+                }
+            }
+            Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod => {
+                let v = arith_op(ArithKind::of(&op).expect("arith")).expect("core");
+                self.b.abc(v, top(2), top(2), top(1));
+            }
+            Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::UShr => {
+                let i = bit_index(ArithKind::of(&op).expect("arith")).expect("bit");
+                self.ext(ext::BIT + i, top(2), top(2), top(1), pc);
+            }
+            Op::ArithLL(kind, dd, a, bb) => {
+                let x = self.read_slot(a, self.r(d), pc);
+                let y = self.read_slot(bb, self.r(d + 1), pc);
+                match (arith_op(kind), bit_index(kind)) {
+                    (Some(v), _) => {
+                        self.b.abc(v, dd as u8, x, y);
+                    }
+                    (None, Some(i)) => self.ext(ext::BIT + i, dd as u8, x, y, pc),
+                    _ => unreachable!("arith kind"),
+                }
+            }
+            Op::ArithLK(kind, dd, a, kk) => {
+                let x = self.read_slot(a, self.r(d), pc);
+                let k = self.k(kk);
+                match (arith_op(kind), bit_index(kind)) {
+                    (Some(v), _) if k <= 255 => {
+                        self.b.abc(arith_k(v), dd as u8, x, k as u8);
+                    }
+                    (Some(v), _) => {
+                        self.load_k(self.r(d + 1), k);
+                        self.b.abc(v, dd as u8, x, self.r(d + 1));
+                    }
+                    (None, Some(i)) => {
+                        self.load_k(self.r(d + 1), k);
+                        self.ext(ext::BIT + i, dd as u8, x, self.r(d + 1), pc);
+                    }
+                    _ => unreachable!("arith kind"),
+                }
+            }
+            Op::Lt | Op::Gt | Op::Le | Op::Ge | Op::StrictEq | Op::StrictNotEq => {
+                let v = cmp_value(CmpKind::of_op(&op).expect("cmp")).expect("core");
+                self.b.abc(v, top(2), top(2), top(1));
+            }
+            Op::EqEq | Op::NotEq => {
+                let code = if op == Op::EqEq { ext::LOOSE_EQ } else { ext::LOOSE_NE };
+                self.ext(code, top(2), top(2), top(1), pc);
+            }
+            Op::Neg => {
+                self.b.abc(V::Neg, top(1), top(1), 0);
+            }
+            Op::Not => {
+                self.b.abc(V::Not, top(1), top(1), 0);
+            }
+            Op::Jump(target) => {
+                self.jump_js(V::Jump, 0, None, pc, target as usize)?;
+            }
+            Op::JumpIfFalse(target) => {
+                self.jump_js(V::JumpIfNot, top(1), None, pc, target as usize)?;
+            }
+            Op::JumpIfFalsePeek(target) => {
+                self.jump_js(V::JumpIfNot, top(1), None, pc, target as usize)?;
+            }
+            Op::JumpIfTruePeek(target) => {
+                self.jump_js(V::JumpIf, top(1), None, pc, target as usize)?;
+            }
+            Op::JumpIfNotNullishPeek(target) => {
+                let v = top(1);
+                let tmp = self.r(d);
+                self.b.abc(V::LoadNil, tmp, 0, 0);
+                let undef = self.b.cmp_jump(V::JumpIfEq, v, tmp, false);
+                self.load_k(tmp, K_NULL as u32);
+                let null = self.b.cmp_jump(V::JumpIfEq, v, tmp, false);
+                self.jump_js(V::Jump, 0, None, pc, target as usize)?;
+                self.b.here(undef).map_err(|e| e.to_string())?;
+                self.b.here(null).map_err(|e| e.to_string())?;
+            }
+            Op::JumpIfNotCmp(kind, target) => match cmp_jump(kind) {
+                Some(v) => {
+                    let (x, y) = (top(2), top(1));
+                    self.jump_js(v, x, Some(y as u32 | lumen_vm::bytecode::CMP_NEGATE), pc, target as usize)?;
+                }
+                None => {
+                    let code = if kind == CmpKind::EqEq { ext::LOOSE_EQ } else { ext::LOOSE_NE };
+                    self.ext(code, top(2), top(2), top(1), pc);
+                    self.jump_js(V::JumpIfNot, top(2), None, pc, target as usize)?;
+                }
+            },
+            Op::JumpIfNotCmpLL(kind, a, bb, target) => {
+                let x = self.read_slot(a, self.r(d), pc);
+                let y = self.read_slot(bb, self.r(d + 1), pc);
+                self.cmp_branch(kind, x, y, pc, d, target as usize)?;
+            }
+            Op::JumpIfNotCmpLK(kind, a, kk, target) => {
+                let x = self.read_slot(a, self.r(d), pc);
+                let k = self.k(kk);
+                self.load_k(self.r(d + 1), k);
+                self.cmp_branch(kind, x, self.r(d + 1), pc, d, target as usize)?;
+            }
+            Op::GetProp(n, _) => {
+                let k = self.name_key(n);
+                self.b.keyed(V::GetField, top(1), top(1), k);
+            }
+            Op::GetPropThis(n, _) => {
+                let k = self.name_key(n);
+                self.b.keyed(V::GetField, self.r(d), self.s0 as u8 - 1, k);
+            }
+            Op::GetPropLocal(s, n, _) => {
+                let o = self.read_slot(s, self.r(d), pc);
+                let k = self.name_key(n);
+                self.b.keyed(V::GetField, self.r(d), o, k);
+            }
+            Op::GetMethod(n, _) => {
+                let k = self.name_key(n);
+                self.b.keyed(V::GetField, self.r(d), top(1), k);
+            }
+            Op::SetProp(n, _) => {
+                let k = self.name_key(n);
+                self.b.keyed(V::SetField, top(1), top(2), k);
+                self.b.abc(V::Move, top(2), top(1), 0);
+            }
+            Op::SetPropDrop(n, _) => {
+                let k = self.name_key(n);
+                self.b.keyed(V::SetField, top(1), top(2), k);
+            }
+            Op::SetPropThisDrop(n, _) => {
+                let k = self.name_key(n);
+                self.b.keyed(V::SetField, top(1), self.s0 as u8 - 1, k);
+            }
+            Op::SetPropLocalDrop(s, n, _) => {
+                let o = self.read_slot(s, self.r(d), pc);
+                let k = self.name_key(n);
+                self.b.keyed(V::SetField, top(1), o, k);
+            }
+            Op::GetElem => {
+                self.b.abc(V::GetIndex, top(2), top(2), top(1));
+            }
+            Op::GetElemLocal(s) => {
+                let o = self.read_slot(s, self.r(d), pc);
+                self.b.abc(V::GetIndex, top(1), o, top(1));
+            }
+            Op::SetElem => {
+                self.b.abc(V::SetIndex, top(1), top(3), top(2));
+                self.b.abc(V::Move, top(3), top(1), 0);
+            }
+            Op::SetElemDrop => {
+                self.b.abc(V::SetIndex, top(1), top(3), top(2));
+            }
+            Op::SetElemLocal(s) => {
+                let o = self.read_slot(s, self.r(d), pc);
+                self.b.abc(V::SetIndex, top(1), o, top(2));
+                self.b.abc(V::Move, top(2), top(1), 0);
+            }
+            Op::SetElemLocalDrop(s) => {
+                let o = self.read_slot(s, self.r(d), pc);
+                self.b.abc(V::SetIndex, top(1), o, top(2));
+            }
+            Op::Call(argc) if argc <= 250 => {
+                let a = top(argc as usize + 1);
+                self.ext(ext::CALL, a, argc as u8, 0, pc);
+            }
+            Op::CallWithThis(argc) if argc <= 250 => {
+                let a = top(argc as usize + 2);
+                self.ext(ext::CALL, a, argc as u8, 1, pc);
+            }
+            Op::New(argc) if argc <= 250 => {
+                let a = top(argc as usize + 1);
+                self.ext(ext::NEW, a, argc as u8, 0, pc);
+            }
+            Op::Return => {
+                self.b.abc(V::Return, top(1), 2, 0);
+            }
+            Op::ReturnUndef => {
+                self.b.abc(V::LoadNil, self.r(d), 0, 0);
+                self.b.abc(V::Return, self.r(d), 2, 0);
+            }
+            Op::PushHandler(target) => {
+                self.jump_js(V::PushHandler, self.r(d), None, pc, target as usize)?;
+            }
+            Op::PopHandler => {
+                self.b.abc(V::PopHandler, 0, 0, 0);
+            }
+            _ => return self.generic(pc, d),
+        }
+        Ok(1)
+    }
+
+    /// Branch to `target` unless `x kind y`.
+    fn cmp_branch(&mut self, kind: CmpKind, x: u8, y: u8, pc: usize, d: usize, target: usize) -> Result<(), Bail> {
+        match cmp_jump(kind) {
+            Some(v) => self.jump_js(v, x, Some(y as u32 | lumen_vm::bytecode::CMP_NEGATE), pc, target),
+            None => {
+                let code = if kind == CmpKind::EqEq { ext::LOOSE_EQ } else { ext::LOOSE_NE };
+                let tmp = self.r(d);
+                self.ext(code, tmp, x, y, pc);
+                self.jump_js(V::JumpIfNot, tmp, None, pc, target)
+            }
+        }
+    }
+
+    /// Mark the arithmetic op just emitted (see [`Mark`]).
+    fn mark(&mut self, m: Mark) {
+        self.marks.push((self.b.pc() as u32, m));
+    }
+}
