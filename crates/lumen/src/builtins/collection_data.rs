@@ -85,31 +85,41 @@ impl<P: Payload> Table<P> {
     }
 
     fn lookup(&self, key: &Value) -> Option<&PackedValue> {
-        let entry = self.0.get(self.find(key)?)?;
+        let bits = canonical_bits(key);
+        let entry = self
+            .0
+            .find_entry(key_hash(key), |stored| same_key(stored, bits, key))?;
         Some(P::value(&entry.key, &entry.val))
     }
 
     fn insert(&mut self, key: Value, value: Value) {
         let hash = key_hash(&key);
         let bits = canonical_bits(&key);
-        match self.0.find(hash, |stored| same_key(stored, bits, &key)) {
-            Some(pos) => {
+        match self
+            .0
+            .find_or_vacant(hash, |stored| same_key(stored, bits, &key))
+        {
+            Ok(pos) => {
                 if let Some(payload) = self.0.val_mut(pos) {
                     payload.set(value);
                 }
             }
-            None => {
+            Err(vacant) => {
                 self.0
-                    .insert_new(hash, PackedValue::pack(key), P::new(value));
+                    .insert_vacant(vacant, hash, PackedValue::pack(key), P::new(value));
             }
         }
     }
 
     fn remove(&mut self, key: &Value) -> bool {
-        let Some(pos) = self.find(key) else {
+        let bits = canonical_bits(key);
+        let Some(entry) = self
+            .0
+            .find_remove(key_hash(key), |stored| same_key(stored, bits, key))
+        else {
             return false;
         };
-        drop(self.0.remove(pos));
+        drop(entry);
         self.0.shrink_if_sparse();
         true
     }
