@@ -1,3 +1,9 @@
+> **Snapshot, not current.** JS against node at commit `d8d4e94`, measured on 25 Sep 2026 (Ryzen 9
+> 5950X, Windows 11, node v24.18.1, release build with the legacy JIT). The ratios and the
+> to-do list were not re-measured after the shared-core work. Use it as a map of where the legacy
+> JS engine was slow, and run `scripts/bench-compare.sh` for current figures. The overall plan is
+> in [roadmap.md](roadmap.md).
+
 # Performance roadmap: lumen vs node
 
 Status at commit `d8d4e94`. The measurements were taken on 25 Sep 2026:

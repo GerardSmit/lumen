@@ -1,3 +1,9 @@
+> **Scope:** JavaScript only. A prioritized list of optimizations for the legacy JS JIT
+> (`crates/lumen/src/bytecode/jit/`), compared against RyuJIT. The shared JIT of `lumen-vm`
+> ([lumen-vm.md](lumen-vm.md)) is the planned replacement; items here apply to it only where they
+> are about the shared IR or `lumen-codegen`. Statements about the code and measured numbers date
+> from September 2026 and are not re-verified.
+
 # RyuJIT optimizations for lumen's JIT: prioritized todo
 
 This list compares the .NET JIT (dotnet/runtime `src/coreclr/jit`, read at HEAD in 2026-09) with
@@ -547,7 +553,7 @@ interpreter when a guard fails.
   the JS analogue (global binding caches) is already in `NamePtr`/`CapPtr` and gets better
   with T6.
 - **Tier0 as a compiled tier.** lumen's interpreter plays tier 0 plus instrumented tier 0.
-  A baseline template JIT was removed on purpose (see `optimizer.md`). Don't bring it back.
+  A baseline template JIT was removed on purpose. Don't bring it back.
 - **Custom calling conventions.** Out of scope: wasm32 cannot use them, and direct JS→JS
   calls (T1) should use one internal convention (frame pointer plus unboxed-argument area)
   that works on all three targets.

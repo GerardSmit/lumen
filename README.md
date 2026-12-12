@@ -1,61 +1,259 @@
-> [!IMPORTANT]
-> Remove this line to confirm you've reviewed this PR before submitting.
-
 # lumen
 
-Bitnest embedding changes in this checkout include the native ARM64 JIT memory
-backend, soft-float helper ABI, collection API and a timer-only installation
-without the hosted filesystem/thread substrate. Review these changes manually
-before committing or updating the parent submodule pin.
+Lumen is one engine that hosts several languages on shared infrastructure, plus a runtime
+(event loop, Node and Web APIs) built on top of the JavaScript host.
 
-A from-scratch JavaScript **engine** in Rust — std only, zero dependencies — and a
-**runtime** being built on top of it, the way Node/Deno/Bun wrap a JS engine with an event
-loop and host APIs. The engine remains std-only. The Node runtime uses `libc` on Unix for portable kernel
-file-descriptor interoperability; it does not use `tokio`, `mio`, `rustyline` or `serde`.
+- **JavaScript / TypeScript** (`crates/lumen`): a from-scratch engine, test262-complete.
+- **Python** (`crates/lumen-py`): a from-scratch implementation targeting CPython 3.14 semantics.
+- **Luau** (`crates/lumen-luau`): a from-scratch Luau implementation, checked against upstream
+  Luau's own conformance scripts.
 
-## The engine (`crates/lumen`)
+All three keep only their language semantics (parser, compiler, value model, standard library).
+The heap, cycle collector, strings, containers, frames, coroutines and the bytecode loop and JIT
+live once in the shared core `crates/lumen-vm`; algorithms that do not depend on a language live
+in `crates/lumen-common`, OS access in `crates/lumen-os`, and native functions are declared once
+for every language with `crates/lumen-bind`. See [docs/architecture.md](docs/architecture.md).
 
-A lexer, parser, and **two execution tiers**:
+The engine crates stay std-only; the Node runtime uses `libc` on Unix for portable kernel
+file-descriptor interoperability and does not use `tokio`, `mio`, `rustyline` or `serde`.
+`unsafe` is concentrated in the object heap (`lumen-vm`), the inline-cache and JIT fast paths,
+and the N-API addon loader's `dlopen` bridge.
 
-- a **tree-walking interpreter** — the reference oracle: the spec semantics live here, and
-  the other tier must match it observably (a differential fuzzer, `lumen-difftest`, holds
-  them to that);
-- a **bytecode VM** (the default) — functions compile whole (or not at all — no
-  deoptimization) to a stack machine with slot-homed locals, per-site inline caches for
-  property and free-name access backed by object shapes (hidden classes), and dense-array
-  element fast paths.
-
-A new optimizing native compiler is being built to replace the earlier template JIT; see
-[docs/jit.md](docs/jit.md).
-
-Tier selection: `--tier=interp|bytecode` (**bytecode is the default**; `jit` is still
-accepted as an alias for it). Functions tier up after a call-count threshold — immediately if
-the body contains a loop. Force the reference tree-walker with `--tier=interp` (or
-`LUMEN_TIER=interp`).
-
-The language surface: generators and `async`/`await` running on stackful coroutines (async
-bodies suspend on the bytecode VM itself), full `RegExp` (including `\p{…}` and inline
-modifiers), typed arrays, `Proxy`/`Reflect`, ES modules (top-level await, `import defer`,
-source phase), `Intl`, and `Temporal`.
-
-`Intl` (ECMA-402) and its CLDR data tables are behind the default-on `intl` cargo feature —
-the largest single contributor to binary size (~3 MB of the release binary). Build with
-`--no-default-features` for a small engine: the `Intl` global is absent and the `toLocale*`
-methods degrade to their locale-independent forms, the way engines built without i18n do.
-
-On dependencies and `unsafe`: the engine stays std-only; the Node runtime has a narrow Unix
-`libc` dependency for descriptor ABI constants and operations. `unsafe` is concentrated in the
-object heap and its inline-cache fast paths, and in the N-API addon loader's `dlopen` bridge.
-
-**Passes 100% of [tc39/test262](https://github.com/tc39/test262): 53,577/53,577** (including
-annexB, intl402, and staging) — on the compiled tier and under `LUMEN_TIER=interp`. One
-test is skipped: `annexB/.../block-decl-func-skip-arguments.js` predates the current
-FunctionDeclarationInstantiation text and contradicts two SpiderMonkey staging tests (and V8).
-
-Extracted from — and used by — the [lucid-softworks/browser](https://github.com/lucid-softworks/browser)
+Extracted from, and used by, the [lucid-softworks/browser](https://github.com/lucid-softworks/browser)
 engine as its JS backend (`backend-lumen`), with full git history.
 
-## The runtime
+## Languages and status
+
+| | JavaScript / TypeScript | Python | Luau |
+|---|---|---|---|
+| Crate | `crates/lumen` | `crates/lumen-py` | `crates/lumen-luau` |
+| Executes on | its own stack-bytecode interpreter and JIT (default); the shared loop behind a feature | its own bytecode VM on the shared heap and collector | the shared register bytecode loop and JIT |
+| Semantics target | ECMAScript (latest), TypeScript syntax parsed | CPython 3.14 | Luau release 750 |
+| Reference check | test262: 53,577/53,577, on the bytecode tier and `LUMEN_TIER=interp` | corpus compared with CPython output; CPython's own `Lib/test` | 53 of 55 runnable upstream conformance scripts |
+| CLI | `lumen-cli`, `lumen` | `lumen-py` | `lumen-luau` |
+| Page | [docs/languages/js.md](docs/languages/js.md) | [docs/languages/python.md](docs/languages/python.md) | [docs/languages/luau.md](docs/languages/luau.md) |
+
+- **JavaScript.** Passes 100% of [tc39/test262](https://github.com/tc39/test262) (53,577/53,577,
+  including annexB, intl402 and staging). One test is skipped:
+  `annexB/.../block-decl-func-skip-arguments.js` predates the current
+  FunctionDeclarationInstantiation text and contradicts two SpiderMonkey staging tests (and V8).
+  JS is moving onto the shared bytecode loop and JIT behind a performance gate; today the shared
+  loop is opt-in and slower on v8-v7 (see [docs/languages/js.md](docs/languages/js.md)).
+- **Python.** CPython 3.14.8's standard library is vendored unmodified; the interpreter, builtin
+  types and the C-implemented modules are Rust. The end-to-end corpus (`crates/lumen-py/tests/py`,
+  356 scripts) lists 13 known failures in `expected-failures.txt`: 12 wait for t-strings (PEP 750,
+  which 3.14's `annotationlib` uses) and one was written for 3.12 opcodes. Python's heap and cycle
+  collector already run on `lumen-vm`; its bytecode VM does not yet.
+- **Luau.** 53 of the 55 upstream conformance scripts that Lumen can run pass; 3 more are skipped
+  (below). The two failures are `debugger`, which needs dispatch-loop debugging hooks (line
+  breakpoints, single-step, `lua_getlocal`) that are not implemented, and `types`, which compares
+  the globals against the type checker's builtin definitions; Lumen has no type checker. The
+  skipped scripts are `native`, `native_atomic_calls` and `native_types`: upstream's runner runs
+  them only when native code generation is available and enabled, and Lumen's native tier is the
+  shared JIT, not upstream's codegen. The 53/55 result is the same in debug and `fast` builds with
+  the JIT normal and eager.
+
+## Architecture at a glance
+
+```
+  JS front end            Python front end          Luau front end
+  lexer/parser/compiler   lexer/parser/compiler     lexer/parser/compiler
+  (stack bytecode;        (own bytecode)            (shared register ISA +
+   shared ISA behind a                                extension ops)
+   feature)
+        |                       |                          |
+        v                       v                          v
+  +-------------------------------------------------------------------+
+  | lumen-vm                                                          |
+  |  bytecode: register ISA, dispatch loop (generic over `Lang`),     |
+  |            shared JIT front end (JitSpec / TableSpec) -> lumen-codegen
+  |  exec:     frames, handlers, coroutines, tiering, inline caches   |
+  |  table:    ordered map, dense array, shapes                       |
+  |  string:   refcounted byte core, ropes, views                     |
+  |  value:    layout contract, NaN-box packing                       |
+  |  heap + collect: Gc<T> slab heap, cycle collector, generations    |
+  +-------------------------------------------------------------------+
+        |                                          |
+        v                                          v
+  lumen-common (language-neutral algorithms,   lumen-os (files, vfs, sockets,
+  no OS calls: bigint, Unicode, codecs,        processes, scheduler, reactor,
+  dates, time zones, hashing, compression)     executable memory)
+
+  lumen-bind: native functions declared once, exposed by a Host per language
+  lumen-host / lumen-runtime / lumen-node / lumen-web: the JS runtime on top
+```
+
+Details: [docs/architecture.md](docs/architecture.md) and, for every shared module,
+[docs/lumen-vm.md](docs/lumen-vm.md).
+
+## Install
+
+
+Grab a nightly prebuilt runtime on macOS arm64/x86_64 or Linux x86_64/arm64 (tagged releases
+also publish Windows x86_64 binaries):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/lucid-softworks/lumen/main/scripts/install.sh | bash
+```
+
+It installs the `lumen` CLI to `~/.lumen/bin` from the rolling `nightly` release
+(`LUMEN_INSTALL` and `LUMEN_RELEASE` override the location and tag). Other platforms build from
+source — see below.
+
+
+
+## Build and run
+
+### JavaScript
+
+Run scripts / open a REPL through the runtime:
+
+```sh
+cargo build --release -p lumen-cli
+./target/release/lumen-cli                 # REPL (or: lumen-cli repl)
+./target/release/lumen-cli file.js [args]  # run a script to loop quiescence
+./target/release/lumen-cli -e 'code'       # evaluate a string
+```
+
+For memory-sanitizer diagnostics, building `lumen-cli` with `--features system-allocator`
+uses Rust's system allocator instead of the size-class cache. This lets AddressSanitizer
+observe individual frees and detect use-after-free inside Rust/host code; generated JIT
+instructions are not sanitizer-instrumented. The feature is off by default and does not
+change the normal runtime's allocator. With a nightly toolchain, an example build is:
+
+```sh
+RUSTFLAGS='-Zsanitizer=address -Cforce-frame-pointers=yes -Cdebuginfo=1' cargo +nightly build --profile fast --target aarch64-apple-darwin -p lumen-cli --features system-allocator
+```
+
+When building from Hashset, run this through its bounded Cargo wrapper and the shared target.
+The size-class allocator's `mem-stats` allocation counters are unavailable in this mode.
+
+With the normal allocator, `--features mem-stats` plus `LUMEN_MEM_STATS=1` prints a
+memory breakdown at normal exit. Add `LUMEN_MEM_GC=1` to report at GC checkpoints
+as well, useful when a constrained VM kills the process before exit. This diagnostic
+walks the realm and is off by default. Major object sweeps or substantial cold-function
+body retirement drain the allocator cache at most once per second per thread; macOS pressure relief
+and glibc `malloc_trim` return unused pages where available. Musl and Android do not link
+the glibc-only symbol.
+
+Completed module initialization ASTs are released after success or terminal failure.
+Live exports, their closures and environments, source positions, dependency ordering,
+top-level-await metadata and cached errors survive. A module parked at an await keeps
+its initialization body until settlement; imports never rerun a completed body.
+
+Direct JIT calls use an interpreter-owned shadow stack. Every active frame carries its
+owner's stack pointer; compiled code never embeds a coroutine pool thread's TLS address.
+This prevents independent worker engines from sharing call records when cached code runs
+on another thread. Storage is allocated lazily, bounded to 4 MiB per interpreter on 64-bit
+Unix and 1 MiB on Windows/32-bit targets, and released with its interpreter. Untouched OS
+pages consume no physical memory; a heap fallback keeps the same byte bound.
+
+The engine also ships a minimal standalone shell (the test262 host, no runtime/host APIs):
+
+```sh
+cargo build --release -p lumen --bin lumen
+./target/release/lumen file.js [more.js ...]
+```
+
+
+Tier selection (JS): `--tier=interp|bytecode` (**bytecode is the default**; `jit` is accepted as
+an alias for it) or `LUMEN_TIER=interp` to force the reference tree-walker. Functions tier up
+after a call-count threshold, immediately if the body contains a loop. JIT switches:
+`LUMEN_NO_JIT`, `LUMEN_JIT_EAGER`, `LUMEN_TIER_LOG`, `LUMEN_JIT_DUMP=<dir>`.
+
+Feature flags of the engine crate: `intl` (default on, ~3 MB of the release binary; build with
+`--no-default-features` for a small engine without `Intl`), `jit`, `typed`, `aot-native`,
+`embed`, `shared-loop` (below).
+
+**JS on the shared loop** is off by default. Build with the `shared-loop` feature and run with
+`LUMEN_JS_LOOP=shared` (unset or `legacy` keeps the JS interpreter and JIT);
+`LUMEN_JS_LOOP_LOG=1` prints why a function stayed on the legacy interpreter:
+
+```sh
+cargo build --release -p lumen-cli --features lumen/shared-loop
+LUMEN_JS_LOOP=shared ./target/release/lumen-cli file.js
+```
+
+### Python
+
+```sh
+cargo build --release -p lumen-py
+./target/release/lumen-py script.py [args]
+./target/release/lumen-py -c 'print(1 + 1)'
+./target/release/lumen-py -m module [args]
+```
+
+Options: `--timeout=MS`, `--max-memory=MB`, `-X int_max_str_digits=N`. The CPython standard
+library is embedded (Brotli-compressed, comments stripped); feature `py-stdlib-external` reads it
+from a directory (`LUMEN_PY_STDLIB`) instead, `py-stdlib-full` embeds every vendored module and
+`py-stdlib-comments` keeps comments.
+
+### Luau
+
+```sh
+cargo build --release -p lumen-luau
+./target/release/lumen-luau script.luau [args]      # script's `...` are the arguments
+./target/release/lumen-luau --disasm script.luau    # print the compiled bytecode
+./target/release/lumen-luau --conformance script.luau
+```
+
+Errors print the message and a stack trace to stderr and exit with status 1.
+
+### Shared JIT switches
+
+The shared JIT (Luau, and JS on the shared loop) reads `LUMEN_VM_JIT`: `0` or `off` disables it,
+`eager` compiles every function at its first entry or loop backedge, `background` compiles on a
+worker thread; unset compiles after a call-count threshold and enters loops by OSR.
+
+## Correctness checks
+
+| Language | Check | Command |
+|---|---|---|
+| JavaScript | test262 | `scripts/test262-clone.sh` once, then `scripts/run-test262.sh` (`LUMEN_TIER=bytecode` or `interp` for a tier) |
+| JavaScript | tier differential fuzzer | `cargo run --release -p lumen-difftest -- --count 2000` |
+| JavaScript | Node compatibility | `scripts/node-compat-clone.sh`, `scripts/run-node-compat.sh` (`crates/node-compat-runner`) |
+| Python | end-to-end corpus against CPython output | `cargo test -p lumen-py --test corpus` (`LUMEN_PY_CORPUS_FILTER=substr` for a subset; `scripts/py-corpus.sh`) |
+| Python | CPython's own `Lib/test` | `scripts/cpython-fetch.sh`, then `crates/cpython-test-runner` (`--check` against `baseline.txt`) |
+| Luau | upstream's conformance scripts, vendored unmodified | `cargo test -p lumen-luau --test conformance` |
+| Luau | JIT inline paths, other unit tests | `cargo test -p lumen-luau` |
+| Shared core | toy-language tests and benchmarks | `cargo test -p lumen-vm`, `cargo bench -p lumen-vm --bench bytecode --profile fast` |
+
+Use the debug or `fast` profile for test builds and run with a timeout; do not build test suites
+with the fat-LTO release profile.
+
+The JS execution tiers are also held together by a differential fuzzer: every generated program
+runs in both tiers, which must agree on the completion value, thrown errors, the observable
+side-effect trace, and final global state. Divergences are delta-minimized into a regression
+corpus that replays on every run.
+
+```sh
+scripts/test262-clone.sh    # one-time: clone the suite into ./test262
+scripts/run-test262.sh      # run it (see crates/test262-runner for env knobs)
+LUMEN_TIER=bytecode scripts/run-test262.sh    # same suite against the bytecode tier
+```
+
+Per-language status and known gaps: [JS](docs/languages/js.md), [Python](docs/languages/python.md),
+[Luau](docs/languages/luau.md).
+
+## Embedding and hosting
+
+- **`lumen` with feature `embed`**: a curated API (native-function registration, a typed
+  host-state slot, event-loop hooks, `Ctx`, `JsHost` for `lumen-bind`) that a runtime layer uses
+  without reaching into the interpreter. The embedder surface also covers a native ARM64 JIT
+  memory backend, a soft-float helper ABI, a collection API and a timer-only installation
+  without the hosted filesystem and thread substrate.
+- **`lumen-bind`**: declare a native once (`#[lumen_bind::op]`, `#[class]`, `#[module]`) and every
+  language host exposes it with its own names, arity, signature text and argument errors. Hosts:
+  JS (`lumen::embed`), Python (`lumen-py`), Luau (`lumen-luau`, `bind.rs`). The Luau host is
+  1-based: positions go through `lumen_bind::Index`.
+- **`lumen-py`** is a library too (`lumen_py::vm::Interp`); `crates/lumen-py/tests/dual_lang.rs`
+  binds one module into both the JS engine and Python.
+- **`lumen-luau`**: `Runtime::new()`, `load`, `run_main`; natives take `&mut LuauCtx`.
+- **`lumen-wasm`**: the engine and, with `--features runtime`, the whole runtime for the browser.
+- **`lumen-aot`**: ahead-of-time compiled JS for embedders ([docs/aot.md](docs/aot.md)).
+
+## The JavaScript runtime
+
 
 A curated `embed` API on the engine exposes just enough — native-function registration, a
 typed host-state slot, and event-loop hooks — for a runtime layer to be assembled from
@@ -84,9 +282,9 @@ On top of that:
   `crates/lumen-web/src/lib.rs` for what's implemented vs. deferred (streams, `Blob`/
   `FormData`, `URLPattern`, …).
 
-  `fetch` speaks HTTP/1.1 over `std::net`. **`https:` is not supported**: TLS cannot be
-  implemented on std alone and no third-party crate is permitted, so `https` URLs reject with
-  a clear error; plain `http` works.
+  `fetch` speaks HTTP/1.1 over `std::net`, and verified HTTPS through `lumen-tls` (system
+  OpenSSL loaded at run time on desktop Unix; rustls with the operating system's certificate
+  store on Windows and Android).
 
   `Lumen.serve((request) => Response)` is the matching HTTP/1.1 **server** — not a WinterTC API,
   but the cross-runtime `serve(handler)` convention (Deno/Bun/Workers), so a Hono app runs with
@@ -222,108 +420,50 @@ On top of that:
   a helper Worker and `Atomics.wait`. Sockets, subprocesses, native addons and sqlite throw
   `ERR_NOT_SUPPORTED_IN_BROWSER`. See `docs/browser-runtime.md` and `crates/lumen-wasm/example`.
 
-### Workspace crates
+
+## Workspace crates
 
 ```
-lumen          engine (std-only, zero-dep; `embed` feature gates the runtime API)
-lumen-common   engine-neutral code shared with lumen-py: bigint, Unicode, byte codecs, civil dates, tz tables; optional `hash` / `compress` features
-lumen-os       engine-neutral OS services: file-system primitives, the `vfs` backends (OS, in-memory, overlay), errno
-lumen-host     substrate: OpState, ResourceTable, Extension, the thread-pool/callback primitives
+Languages
+lumen          the JavaScript / TypeScript engine (to be renamed lumen-js); `embed` feature gates the runtime API
+lumen-py       the Python implementation and its `lumen-py` CLI
+lumen-luau     the Luau implementation and its `lumen-luau` CLI
+
+Shared core
+lumen-vm       heap, collector, strings, containers, frames/coroutines, register bytecode loop, shared JIT front end
+lumen-codegen  target-neutral SSA IR and x86-64 / AArch64 / ARM / wasm backends
+lumen-bind     language-neutral native-binding framework (`#[op]`, `#[class]`, `#[module]`)
+lumen-common   engine-neutral, OS-free code: bigint, Unicode, byte codecs, civil dates, tz tables, cycle schedule; optional `hash` / `compress` features
+lumen-os       engine-neutral OS services: files, the `vfs` backends (OS, in-memory, overlay), sockets, processes, scheduler, reactor, executable memory, errno
+lumen-crypto   asymmetric crypto and bignum operations behind one backend trait
+lumen-tls      TLS transport for https, tls, fetch and WebSocket clients
+
+JavaScript runtime
+lumen-host     substrate: OpState, ResourceTable, Extension, thread-pool/callback primitives; native Blob, events, messaging, workers, network
 lumen-timers   setTimeout/setInterval/queueMicrotask/setImmediate
-lumen-web      WinterTC Minimum Common API (Event, URL, crypto, fetch, …)
+lumen-web      WinterTC Minimum Common API (Event, URL, crypto, fetch, ...)
+lumen-webstreams  host-independent WHATWG Streams
 lumen-node     node: compatibility (require, node:path/os/fs, Buffer)
 lumen-runtime  the event loop; assembles the op crates; console + process
 lumen-repl     interactive shell
-lumen-cli      node/deno-style entrypoint
+lumen-cli      node/deno-style entrypoint (binary `lumen-cli`)
+lumen-aot      ahead-of-time compiled JS and standalone packaging
+lumen-exe-runtime  static runtime entry for linker-produced standalone apps
+lumen-wasm     wasm build of the engine; with `--features runtime`, `RuntimeSession`: the runtime in a browser
+lumen-html, lumen-html-text, lumen-html-image, lumen-html-js   HTML document core, text shaping, image replay, DOM bindings
 
-test262-runner   conformance harness (parallel workers over ./test262)
-lumen-difftest   differential fuzzer across the two execution tiers
-lumen-wasm       wasm build of the engine; with `--features runtime`, `RuntimeSession`: the runtime in a browser
+Testing
+test262-runner         conformance harness (parallel workers over ./test262)
+node-compat-runner     Node compatibility suite runner
+cpython-test-runner    CPython `Lib/test` runner for lumen-py
+lumen-difftest         differential fuzzer across the two JS execution tiers
 ```
 
-The dependency graph is a strict DAG — `lumen ← lumen-host ← {op crates} ← lumen-runtime ←
-lumen-repl ← lumen-cli` — so each op crate can be worked on in isolation.
+The JS runtime graph is a strict DAG: `lumen <- lumen-host <- {op crates} <- lumen-runtime <-
+lumen-repl <- lumen-cli`, so each op crate can be worked on in isolation. The language crates
+depend on the shared core, never the reverse; `lumen-common` and `lumen-os` depend on no
+language.
 
-## Install
-
-Grab a nightly prebuilt runtime on macOS arm64/x86_64 or Linux x86_64/arm64 (tagged releases
-also publish Windows x86_64 binaries):
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/lucid-softworks/lumen/main/scripts/install.sh | bash
-```
-
-It installs the `lumen` CLI to `~/.lumen/bin` from the rolling `nightly` release
-(`LUMEN_INSTALL` and `LUMEN_RELEASE` override the location and tag). Other platforms build from
-source — see below.
-
-## Usage
-
-Run scripts / open a REPL through the runtime:
-
-```sh
-cargo build --release -p lumen-cli
-./target/release/lumen-cli                 # REPL (or: lumen-cli repl)
-./target/release/lumen-cli file.js [args]  # run a script to loop quiescence
-./target/release/lumen-cli -e 'code'       # evaluate a string
-```
-
-For memory-sanitizer diagnostics, building `lumen-cli` with `--features system-allocator`
-uses Rust's system allocator instead of the size-class cache. This lets AddressSanitizer
-observe individual frees and detect use-after-free inside Rust/host code; generated JIT
-instructions are not sanitizer-instrumented. The feature is off by default and does not
-change the normal runtime's allocator. With a nightly toolchain, an example build is:
-
-```sh
-RUSTFLAGS='-Zsanitizer=address -Cforce-frame-pointers=yes -Cdebuginfo=1' cargo +nightly build --profile fast --target aarch64-apple-darwin -p lumen-cli --features system-allocator
-```
-
-When building from Hashset, run this through its bounded Cargo wrapper and the shared target.
-The size-class allocator's `mem-stats` allocation counters are unavailable in this mode.
-
-With the normal allocator, `--features mem-stats` plus `LUMEN_MEM_STATS=1` prints a
-memory breakdown at normal exit. Add `LUMEN_MEM_GC=1` to report at GC checkpoints
-as well, useful when a constrained VM kills the process before exit. This diagnostic
-walks the realm and is off by default. Major object sweeps or substantial cold-function
-body retirement drain the allocator cache at most once per second per thread; macOS pressure relief
-and glibc `malloc_trim` return unused pages where available. Musl and Android do not link
-the glibc-only symbol.
-
-Completed module initialization ASTs are released after success or terminal failure.
-Live exports, their closures and environments, source positions, dependency ordering,
-top-level-await metadata and cached errors survive. A module parked at an await keeps
-its initialization body until settlement; imports never rerun a completed body.
-
-Direct JIT calls use an interpreter-owned shadow stack. Every active frame carries its
-owner's stack pointer; compiled code never embeds a coroutine pool thread's TLS address.
-This prevents independent worker engines from sharing call records when cached code runs
-on another thread. Storage is allocated lazily, bounded to 4 MiB per interpreter on 64-bit
-Unix and 1 MiB on Windows/32-bit targets, and released with its interpreter. Untouched OS
-pages consume no physical memory; a heap fallback keeps the same byte bound.
-
-The engine also ships a minimal standalone shell (the test262 host, no runtime/host APIs):
-
-```sh
-cargo build --release -p lumen --bin lumen
-./target/release/lumen file.js [more.js ...]
-```
-
-## Conformance
-
-```sh
-scripts/test262-clone.sh    # one-time: clone the suite into ./test262
-scripts/run-test262.sh      # run it (see crates/test262-runner for env knobs)
-LUMEN_TIER=bytecode scripts/run-test262.sh    # same suite against the bytecode tier
-```
-
-The execution tiers are also held together by a differential fuzzer: every generated program
-runs in both tiers, which must agree on the completion value, thrown errors, the
-observable side-effect trace, and final global state. Divergences are delta-minimized into a
-regression corpus that replays on every run.
-
-```sh
-cargo run --release -p lumen-difftest -- --count 2000
-```
 
 ## Benchmarks
 
@@ -446,3 +586,11 @@ context after cold collection. Their `expr_body` flag selects the expression
 grammar; no synthetic source is allocated. Snapshot version 6 rejects older
 format versions cleanly so callers can rebuild/reparse rather than interpret
 new expression ranges as blocks.
+
+## Documentation
+
+[docs/README.md](docs/README.md) indexes everything. Start with
+[docs/architecture.md](docs/architecture.md), the per-language pages in `docs/languages/`, and
+[docs/lumen-vm.md](docs/lumen-vm.md) for the shared core. [docs/roadmap.md](docs/roadmap.md) lists
+what is next. Project rules for contributors and agents are in [CLAUDE.md](CLAUDE.md).
+

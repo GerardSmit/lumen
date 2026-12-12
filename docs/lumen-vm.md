@@ -1,9 +1,12 @@
 # lumen-vm: the shared VM core
 
 Lumen runs several languages (JavaScript in `crates/lumen`, Python in `crates/lumen-py`, Luau in
-`crates/lumen-luau`). Until now each engine had its own heap, collector, strings, containers,
+`crates/lumen-luau`). Each engine used to have its own heap, collector, strings, containers,
 frames and coroutine machinery. `crates/lumen-vm` is the one implementation of those pieces;
 each language keeps only what is its semantics.
+
+Overview and the per-language pages: [architecture.md](architecture.md), [languages/js.md](languages/js.md),
+[languages/python.md](languages/python.md), [languages/luau.md](languages/luau.md).
 
 | Shared (`lumen-vm`) | Per language |
 |---|---|
@@ -22,8 +25,9 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
 
 - **One heap design, refcounted.** `Gc<T>` keeps the JS header protocol (`u32` strong, `u16` weak,
   `u16` borrow, sticky saturation) and its slab chunks. Refcount death stays deterministic,
-  which Python's `__del__` / weakref semantics need. The tracing roadmap of `docs/gc.md` moves
-  here and must keep a deterministic-death mode for Python.
+  which Python's `__del__` / weakref semantics need. A traced, generational heap (regions with mark bitmaps, sticky mark bits, card-marking write
+  barrier, native handles counted and heap edges uncounted) remains a possible later step; it must
+  keep a deterministic-death mode for Python.
 - **One payload type per language and heap.** A language with several object kinds uses an enum
   payload (as Py's `Kind`). JS scopes (`Env`) are a second node kind the collector reaches through
   `CollectHost` until they move onto the heap.
@@ -423,12 +427,12 @@ the compiler and `Chunk` stay as the front end.
 
 ## Phases
 
-1. **Base (now).** Each module above is extracted from `crates/lumen` into `lumen-vm`, made generic,
-   and JS switched to it through aliases. Python and Luau are not touched yet.
+1. **Base (done).** Each module above is extracted from `crates/lumen` into `lumen-vm`, made generic,
+   and JS switched to it through aliases.
 2. **Shared bytecode.** `bytecode` module and loop; Luau compiles to it first (no legacy loop to
-   match), then Python, then JS behind the performance gate.
-3. **Ports.** Python moves onto `lumen-vm` (heap, collector, strings, `OrderedMap` for dict); JS drops
-   whatever duplicates remain. Luau's runtime is built on `lumen-vm` from the start.
+   match; done), then JS behind the performance gate (opt-in, in progress), then Python.
+3. **Ports.** Python heap, collector and `OrderedMap` for dict are on `lumen-vm` (done); its bytecode and
+   JIT are not. JS drops whatever duplicates remain. Luau's runtime is built on `lumen-vm` from the start.
 4. **Conformance.** Luau's own conformance scripts (`tests/conformance/*.luau` of the upstream
    repository) run unmodified; JS keeps test262, Python keeps its corpus and CPython tests.
 

@@ -1,0 +1,111 @@
+# Python (`crates/lumen-py`)
+
+A from-scratch Python implementation in Rust. The target is CPython 3.14 semantics (moving from
+3.12; Home Assistant and Hermes need 3.14). The interpreter and every module that is C in
+CPython are written in Rust; the pure-Python standard library is CPython's own, vendored
+unmodified.
+
+## Front end
+
+`lexer.rs` (tokens including INDENT/DEDENT), `parser.rs` and `parser/` (to `ast::Module`, which
+mirrors CPython's `ast` node for node; the grammar is still the 3.12 shape, so t-strings, PEP 750,
+are not parsed yet), `symtable.rs` (scopes) and `compile.rs` (to `bytecode.rs`).
+
+## Runtime
+
+A stack VM with heap-allocated frames (`vm.rs`, `call.rs`, `iter.rs`), so generators and coroutines
+suspend by keeping their frame. Objects are reference counted, which gives CPython-like
+deterministic finalization (`__del__`, weakref callbacks). Threads are OS threads under a global
+interpreter lock (`threads.rs`). Supporting areas: `import.rs` and `frozen.rs` (import system and
+the embedded stdlib), `trace.rs` and `watch.rs` (PEP 669 monitoring, tracing), `limits.rs`
+(`--max-memory`, interrupts, int/str digit limit), `platform.rs` (the `Platform` trait; `StdPlatform`
+for the OS, `MemPlatform` / `MemFs` for in-memory use).
+
+The interpreter is also a library: `lumen_py::vm::Interp`, `run_main`. `tests/dual_lang.rs` binds
+one `lumen_bind` module into both this interpreter and the JS engine.
+
+## Use of lumen-vm and extensions
+
+On the shared core today:
+
+- **Heap.** `object.rs` / `heap.rs`: `Object` is the `GcPayload` (a `SharedPayload`: every
+  mutable field is a `Cell` / `RefCell`, so boxes hand out `&T` without borrow-flag traffic).
+- **Collector.** `collect.rs`: `PyCollect` is the `CollectHost` (PEP 442 finalizers, weakref
+  callbacks, `gc.garbage` under `DEBUG_SAVEALL`). The `gc` module is a thin layer over the generic
+  `lumen_vm::collect::generations` (CPython's three generations plus the permanent one).
+  Python's own `Rc` heap, collector and traversal were removed in this move.
+- **Containers.** `dict.rs` uses `lumen_vm::table::OrderedMap`; equality may re-enter the
+  interpreter for `__eq__` through the slow-path candidate protocol, and stored hashes are
+  compared through `OrderedMap::same_hash` (hashes are kept masked to 62 bits).
+- Strings and the execution helpers (`exec`) are used where the engine needs them.
+
+Not yet on the shared core: the bytecode itself, the dispatch loop and the JIT. Python keeps its
+own stack bytecode; moving to the shared register bytecode and JIT is on the
+[roadmap](../roadmap.md), behind the same performance gate as JS (corpus timings on par or
+better).
+
+Python-specific semantics stay in `lumen-py`: the object model (`types.rs`, `object.rs`, dunder
+dispatch in `ops.rs`), integers (`pyint.rs`), exceptions and tracebacks, the code-point string
+index.
+
+## Standard library and native modules
+
+- **Vendored pure-Python library**: `crates/lumen-py/lib/` holds CPython 3.14.8 `Lib/` files in
+  CPython's layout (tag `v3.14.8`; see `lib/VENDORED.md`, refreshed by `scripts/cpython-fetch.sh`
+  and `scripts/cpython-vendor.sh`). Never edit them; fix the engine. The embedded copy is
+  Brotli-compressed and comment-stripped (`stdlib-exclude.txt` leaves out Tk, idlelib, ensurepip
+  and similar unless feature `py-stdlib-full` is on).
+- **Native modules** (`src/builtins/`, each declared through `lumen_bind`): builtins and types
+  (`objectm`, `strm`, `bytesm`, `listm`, `dictm`, `numeric`, ...), `sys`, `posix`, `io`, `_thread`,
+  `_sre`, `_struct`, `_json`, `_decimal`, `array`, `math`, `cmath`, `itertools`, `functools`,
+  `collections`, `_hashlib`, `zlib`, `bz2`, `_lzma`, `socket`, `ssl` (via `lumen-tls`), `select`,
+  `signal`, `fcntl`, `termios`, `mmap`, `pyexpat`, `_ast`, `_opcode`, `_tokenize`, `marshal`, test
+  support modules (`_testcapi`, `_testbuffer`) and others. The directory listing is the
+  authoritative list.
+- Shared services: `lumen-common` (bigint, Unicode, codecs, compression, hashing, calendar and
+  time-zone data) and `lumen-os` (file system and `vfs`, sockets, processes, scheduler).
+
+## Conformance
+
+- **Corpus** (`crates/lumen-py/tests/py`): scripts whose stdout (and, where `X.err` exists, exit
+  code and last stderr line) must match output recorded from CPython. `cargo test -p lumen-py
+  --test corpus`; `LUMEN_PY_CORPUS_FILTER=substr` runs a subset; `scripts/py-corpus.sh regen|run`
+  regenerates or prints per-directory counts. Known failures are listed with reasons in
+  `tests/py/expected-failures.txt`: currently 13, of which 12 wait for t-strings (`annotationlib`
+  uses `t""`; this blocks `typing`-heavy scripts such as dataclasses and asyncio ones) and one
+  (`tracing/opcode_stack_effect.py`) was written for 3.12 opcodes.
+- **CPython's own `Lib/test`**: `scripts/cpython-fetch.sh` checks out CPython 3.14.x into
+  `./cpython`; `crates/cpython-test-runner` runs each `test_*.py` in its own process under
+  `unittest -v`, compares to `baseline.txt` (`--check`) and rewrites it with `--bless`. The
+  committed `summary.txt` (blessed 2 Oct 2026, before the 3.14 switch finished) records 436 files
+  run: 160 ok, 222 failed, 33 import errors, 19 timeouts, 2 crashes; 25,885 tests passing. It has
+  not been regenerated against 3.14, so treat it as indicative.
+- **Diffing a failure**: `scripts/py-diff.py dir/name` shows expected versus actual output for corpus scripts. `scripts/py-corpus.sh regen` regenerates expected files from a local `python3`.
+
+## Performance
+
+No benchmark against CPython is recorded in the repository yet. The only performance gate on
+record is the one for moving Python onto the shared loop: corpus timings must be on par or better
+than the current VM. The heap and collector move was a replacement of Python's own `Rc` heap with
+`lumen_vm::heap`; its merge message does not give timings.
+
+## Known gaps
+
+- Python 3.14 language work (first: PEP 750 t-strings, which unblocks `annotationlib`, `typing`,
+  `dataclasses`, `asyncio` and the real-world corpus; then PEP 649/749 deferred annotations, PEP
+  667 `locals()` / `FrameLocalsProxy`, PEP 696 type parameter defaults) and 3.14 natives
+  (`_zstd`, `_interpreters` queues, `_hmac`, Unicode 16.0 UCD, `_ast` for 3.14).
+- Modules without support: `_tkinter`, `_ctypes`, `_curses`, `_dbm`/`_gdbm`, `_sqlite3`, and
+  platform modules that do not apply (`winreg`, `_winapi`, ...), as the CPython runner reports.
+- `dir_fd` is emulated through the directory path (racy); real `*at` calls are needed.
+- No JIT.
+
+## CLI
+
+```sh
+cargo build --release -p lumen-py
+lumen-py [--timeout=MS] [--max-memory=MB] [-X int_max_str_digits=N] (<script.py> | -m module | -c command) [args]
+```
+
+Cargo features: `py-stdlib-full`, `py-stdlib-comments`, `py-stdlib-external` (read the stdlib from
+`LUMEN_PY_STDLIB`). `LUMEN_PY_STDLIB_EXCLUDE=name1,name2` adds build-time exclusions.

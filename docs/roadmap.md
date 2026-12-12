@@ -1,51 +1,81 @@
 # Roadmap
 
-State of `worktree-lumen-python` and what is left. Branches named below exist locally and are not
-merged yet.
+What is left, by language and for the shared core. Finished work is not listed; the commit log
+and [lumen-vm.md](lumen-vm.md) record it. The rule behind the ordering: no language may get
+slower, so a language moves onto a shared piece only when its benchmarks are on par with its
+previous implementation.
 
-## Done
+## Shared core and JavaScript
 
-- `lumen-bind`: one language-neutral binding framework; every JS and Python native goes through it
-  (`ops!`/`OpDecl` removed).
-- Python blocker work merged: decimal, compression/xml, OS modules, ssl, testcapi, tracing (PEP 669),
-  cycle GC, GIL threads, docstrings.
-- Embedded stdlib: Brotli-compressed and comment-stripped (4.24 MB to 0.69 MB; binary 11.7 to 8.5 MB).
-- Crypto: `lumen-crypto` with system backends (Security.framework, CNG), OpenSSL, RustCrypto fallback.
-- Duplication pass: shared rounding, PEM, UTF stepping, decompressor core.
+1. **JS onto the shared loop** (feature `shared-loop`, `LUMEN_JS_LOOP=shared`; see
+   [languages/js.md](languages/js.md)). Open items:
+   - generators, async functions and derived constructors on the shared coroutine support;
+   - direct calls: frame enter/leave hooks for `this`, activation environments, `arguments`,
+     `new.target`, so the shared JIT's direct native-to-native calls apply (today every JS call
+     round-trips through `Interp::call`; v8-v7 was about 2.8x slower than the legacy loop at the
+     last measurement);
+   - operand-stack values kept in their source registers, and inline JIT paths for field access
+     (JS's own element-access JIT can move onto `TableSpec`);
+   - JIT safepoints, so native loops poll the collector.
+2. **The paired v8-v7 gate.** Run the legacy and shared loops back to back on the same machine
+   (v8-v7 via `scripts/run-v8bench.sh`, plus Octane, ARES-6 and `cargo bench -p lumen --bench
+   engine`), against the baseline recorded at commit `54992c94`. The shared loop becomes the default
+   only when every benchmark is on par or better; each step records before and after numbers.
+3. **Delete the legacy JS loop and JIT** once the gate passes: the stack-VM dispatch
+   (`bytecode::drive_vm`, `run_vm_frames`, inline frames), `bytecode/jit/*`, `jit_ir`, and the
+   feedback paths only they read. The compiler and `Chunk` stay as the front end. The JS-only JIT
+   design docs ([jit.md](jit.md), [jit-optimizations.md](jit-optimizations.md), the
+   `jit-notes/`) are then folded into `lumen-vm` documentation or removed.
+4. **Rename `crates/lumen` to `crates/lumen-js`**, with the package, binary and path updates that
+   follow (`lumen-cli` keeps the runtime entry point). Planned; not started.
+5. **Typed tier code generation** from the TypeScript / JSDoc facts ([typed-tier.md](typed-tier.md))
+   on top of the shared JIT, once JS runs on it.
+6. Remaining items of the JS performance work against node:
+   [performance-roadmap.md](performance-roadmap.md) (a snapshot).
 
-Test state at merge: Python corpus 329/329, CPython 3.12 suite ok 159/434 files (25,917 tests
-passing), node-compat 2761/3263, test262 smoke 2739/2739.
+## Luau
 
-## Merged, partially done
+- **Debugger hooks** in the `lumen-vm` loop, at no cost when disabled: line breakpoints (patch an
+  instruction and re-execute the original), a per-instruction single-step hook, local and
+  argument inspection over live frames (register to local-name debug info), and a `lua_break`
+  that suspends a running thread. This is what the upstream `debugger` conformance script needs
+  (currently `fail`).
+- A type checker and builtin type definitions, which the `types` conformance script compares the
+  globals against (currently `fail`). Upstream's native codegen scripts (`native*`) stay skipped
+  while the shared JIT is the native tier.
 
-- CPython suite fixes (`py-fixes`): `code.replace`, ssl record reads, yield-from resume, traceback
-  chain cache, exception context cycles, non-blocking fds. CPython suite not rerun since.
-- Python 3.14 (switch in progress): CPython 3.14.8 Lib vendored, version reporting; 3.13/3.14
-  builtins, docstring dedent, PEP 765/758, `__static_attributes__`; `posix`/`fcntl`/`termios`/
-  `mmap`/`select` at 3.14; `_opcode`, `_tokenize`, `marshal`, `_sre`; ~40 small native additions.
-  13 corpus files are listed in `expected-failures.txt`: 12 wait for t-strings (`annotationlib`
-  uses `t""`), one test was written for 3.12 opcodes.
-- `dir_fd` is emulated through the directory path (racy); real `*at` calls are needed.
-- OS-native TLS: uncommitted work in the `tls-system` worktree (stopped).
+## Python
 
-## Next
-
-1. Python 3.14 (Home Assistant and Hermes need it)
-   - Language (first: t-strings, it unblocks `annotationlib`, `typing`, `dataclasses`, `asyncio`
-     and the real-world corpus): PEP 649/749 deferred annotations (`__annotate__`, `annotationlib`), PEP 750 t-strings
-     (`string.templatelib`), PEP 667 `locals()`/`FrameLocalsProxy`, PEP 696 type parameter defaults.
-   - Natives: `_zstd` (`compression.zstd`, on lumen-common `compress`), `_interpreters` and queues
-     (on the existing sub-interpreters and `lumen_os::channel::Queue`), `_hmac`, 3.14 changes to
-     `_hashlib`/`_ssl`/`_socket`, Unicode 16.0 UCD, `_ast` for 3.14, native `OrderedDict`.
-   - Switch `scripts/cpython-fetch.sh` and the runner to 3.14 and write a new baseline.
-2. CPython suite failures: fan out per failure cluster; timeouts under parallel load, `test_bz2` and
+1. **Python 3.14** (Home Assistant and Hermes need it).
+   - Language, first t-strings (PEP 750, `string.templatelib`), which unblocks `annotationlib`,
+     `typing`, `dataclasses`, `asyncio` and 12 of the 13 corpus scripts in `expected-failures.txt`;
+     then PEP 649/749 deferred annotations (`__annotate__`), PEP 667 `locals()` /
+     `FrameLocalsProxy`, PEP 696 type parameter defaults. The `ast` module is still the 3.12
+     shape.
+   - Natives: `_zstd` (`compression.zstd`, on `lumen-common` `compress`), `_interpreters` and
+     queues (on the sub-interpreters and `lumen_os::channel::Queue`), `_hmac`, 3.14 changes to
+     `_hashlib` / `_ssl` / `_socket`, Unicode 16.0 UCD, `_ast` for 3.14, native `OrderedDict`.
+   - Rerun the CPython suite against 3.14 and write a new baseline
+     (`crates/cpython-test-runner`).
+2. **Python on the shared bytecode and JIT**: compile to `lumen_vm::bytecode` with Python
+   extension ops (`__add__` dispatch, `with`, comprehension helpers), implement `Lang` and
+   `JitSpec` / `TableSpec` for Python, behind the same gate (corpus timings on par or better).
+3. **CPython suite failures**: by cluster; timeouts under parallel load, `test_bz2` and
    `test_resource` crashes, `test_hash` flakiness, ftplib/poplib TLS hangs.
-3. Real-world programs: Home Assistant, Hermes plugins, OpenClaw, LLM SDKs (openai, anthropic,
-   httpx, pydantic).
-4. OS-native TLS (Network.framework / SChannel, OpenSSL and rustls fallback); `lumen-tls` then uses
-   `lumen_common::pem` and drops its second OpenSSL binding table.
-5. Hand-written code to replace with crates: `sha-crypt`, `httparse`, `wasmparser`, Bun hashes
-   (`xxhash`/`wyhash`/`rapidhash`), `unicode-normalization` for JS. xz stays hand-written by choice.
-6. Shared line editor for Python `readline`/`_pyrepl`/`_curses` and the Node REPL.
-7. Known pre-existing issues: `bun_postgres` SCRAM test hangs on macOS; 70 `lumen-runtime` tests
-   need a large stack in debug builds; `test-tls-zero-clear-in` times out.
+4. **Real-world programs**: Home Assistant, Hermes plugins, OpenClaw, LLM SDKs (openai,
+   anthropic, httpx, pydantic).
+5. `dir_fd` is emulated through the directory path (racy); real `*at` calls are needed.
+
+## Cross-cutting
+
+- OS-native TLS (Network.framework / SChannel) with OpenSSL and rustls fallbacks; `lumen-tls`
+  then uses `lumen_common::pem` and drops its second OpenSSL binding table.
+- Hand-written code to replace with maintained crates: `sha-crypt`, `httparse`, `wasmparser`,
+  Bun hashes (`xxhash` / `wyhash` / `rapidhash`), `unicode-normalization` for JS. xz stays
+  hand-written by choice.
+- A shared line editor for Python `readline` / `_pyrepl` / `_curses` and the Node REPL.
+- Keep `lumen-common` free of OS calls so it can become `no_std + alloc`.
+- Known issues: `bun_postgres` SCRAM test hangs on macOS; 70 `lumen-runtime` tests need a large
+  stack in debug builds; `test-tls-zero-clear-in` times out.
+- A traced, generational heap (see the heap decision in [lumen-vm.md](lumen-vm.md)) is a possible
+  later step and must keep a deterministic-death mode for Python.
