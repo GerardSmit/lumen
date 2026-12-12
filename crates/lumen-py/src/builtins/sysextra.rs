@@ -601,7 +601,7 @@ impl FrameObj {
         if let Some(g) = self.gen.as_ref().and_then(|g| g.upgrade()) {
             if let Kind::Generator(gd) = &g.kind {
                 if let Ok(st) = gd.state.try_borrow() {
-                    if let GenState::Created(fr) | GenState::Suspended(fr) = &*st {
+                    if let Some(fr) = st.frame() {
                         if fr.serial == self.serial {
                             return Some(f(&**fr));
                         }
@@ -620,7 +620,7 @@ impl FrameObj {
         if let Some(g) = self.gen.as_ref().and_then(|g| g.upgrade()) {
             if let Kind::Generator(gd) = &g.kind {
                 if let Ok(mut st) = gd.state.try_borrow_mut() {
-                    if let GenState::Created(fr) | GenState::Suspended(fr) = &mut *st {
+                    if let Some(fr) = st.frame_mut() {
                         if fr.serial == serial {
                             return Some(f(&mut **fr));
                         }
@@ -657,7 +657,7 @@ impl Interp {
             return Value::None;
         };
         if let Ok(mut st) = gd.state.try_borrow_mut() {
-            if let GenState::Created(f) | GenState::Suspended(f) = &mut *st {
+            if let Some(f) = st.frame_mut() {
                 if let Some(o) = &f.fobj {
                     return Value::Obj(o.clone());
                 }

@@ -291,12 +291,8 @@ pub enum GenKind {
     AsyncGen,
 }
 
-pub enum GenState {
-    Created(Box<Frame>),
-    Suspended(Box<Frame>),
-    Running,
-    Done,
-}
+/// A generator or coroutine body: its parked frame and where it is in its life.
+pub type GenState = lumen_vm::exec::Coroutine<Box<Frame>>;
 
 pub struct GenData {
     pub state: RefCell<GenState>,
@@ -305,6 +301,19 @@ pub struct GenData {
     pub qualname: RefCell<Rc<str>>,
     pub running_async: Cell<bool>,
     pub hooks_inited: Cell<bool>,
+}
+
+impl GenData {
+    /// Parks the frame of a body that suspended.
+    pub fn park(&self, frame: Box<Frame>) {
+        self.state.borrow_mut().park(frame);
+    }
+
+    /// Marks the body finished and drops its frame.
+    pub fn end(&self) {
+        let old = self.state.borrow_mut().finish();
+        drop(old);
+    }
 }
 
 #[derive(Clone)]

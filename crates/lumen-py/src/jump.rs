@@ -6,7 +6,8 @@
 use crate::bytecode::{Code, Op, MF_CLOSURE, MF_DEFAULTS, MF_KWDEFAULTS, MF_ANNOTATIONS};
 use crate::object::*;
 use crate::trace::ev;
-use crate::vm::{Block, Interp};
+use crate::vm::Interp;
+use lumen_vm::exec::Handler;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Slot {
@@ -290,7 +291,10 @@ pub fn set_lineno(it: &mut Interp, at: Option<usize>, line: i64) -> R<()> {
         }
     }
     frame.stack.truncate(dest.stack.len());
-    frame.blocks = dest.blocks.iter().map(|&(handler, depth)| Block { handler, depth }).collect();
+    frame.blocks = dest.blocks.iter().map(|&(handler, depth)| Handler {
+        catch_pc: handler as usize,
+        stack_depth: depth as usize,
+    }).collect();
     frame.pc = target;
     frame.jump_back = target < pc;
     if let Some(prev) = restored {

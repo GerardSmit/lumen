@@ -201,9 +201,9 @@ fn type_has_del(cls: &Obj) -> bool {
 fn wants_finalizer(o: &Object) -> bool {
     match &o.kind {
         Kind::Generator(gd) => match gd.state.try_borrow() {
-            Ok(s) => match &*s {
-                GenState::Suspended(_) => true,
-                GenState::Created(_) => gd.kind == GenKind::Coroutine,
+            Ok(s) => match s.state() {
+                lumen_vm::exec::State::Suspended(_) => true,
+                lumen_vm::exec::State::Created(_) => gd.kind == GenKind::Coroutine,
                 _ => false,
             },
             Err(_) => false,
@@ -690,10 +690,10 @@ impl Interp {
     }
 
     fn finalize_generator(&mut self, o: &Obj, gd: &GenData) {
-        let created = matches!(&*gd.state.borrow(), GenState::Created(_));
+        let created = matches!(gd.state.borrow().state(), lumen_vm::exec::State::Created(_));
         let this = Value::Obj(o.clone());
         if gd.kind == GenKind::Coroutine && created {
-            *gd.state.borrow_mut() = GenState::Done;
+            gd.end();
             let name = gd.qualname.borrow().to_string();
             let msg = format!("coroutine '{name}' was never awaited");
             if let Err(e) = crate::builtins::warningsm::warn_category(self, "RuntimeWarning", &msg, 1) {

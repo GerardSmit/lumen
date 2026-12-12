@@ -460,7 +460,7 @@ impl Interp {
         let name = frame.code.name.clone();
         let qualname = frame.code.qualname.clone();
         Value::Obj(Object::new(Kind::Generator(Box::new(GenData {
-            state: RefCell::new(GenState::Created(Box::new(frame))),
+            state: RefCell::new(GenState::new(Box::new(frame))),
             kind,
             name: RefCell::new(name),
             qualname: RefCell::new(qualname),
@@ -475,7 +475,7 @@ impl Interp {
             return None;
         };
         let state = gd.state.try_borrow().ok()?;
-        let GenState::Suspended(frame) = &*state else {
+        let lumen_vm::exec::State::Suspended(frame) = state.state() else {
             return None;
         };
         if !matches!(frame.code.ops.get(frame.pc), Some(Op::YieldFrom)) {
@@ -490,14 +490,20 @@ impl Interp {
         let suspended = sd
             .state
             .try_borrow()
-            .map(|s| matches!(&*s, GenState::Suspended(_)))
+            .map(|s| matches!(s.state(), lumen_vm::exec::State::Suspended(_)))
             .unwrap_or(false);
         suspended.then(|| sub.clone())
     }
 
-    fn set_gen_state(g: &Obj, state: GenState) {
+    fn park_gen(g: &Obj, frame: Box<Frame>) {
         if let Kind::Generator(gd) = &g.kind {
-            *gd.state.borrow_mut() = state;
+            gd.park(frame);
+        }
+    }
+
+    fn end_gen(g: &Obj) {
+        if let Kind::Generator(gd) = &g.kind {
+            gd.end();
         }
     }
 
@@ -513,7 +519,7 @@ impl Interp {
             // each level counts toward the recursion limit as the nested resumptions would, and
             // CPython's nested resumptions are also bounded by its C recursion limit
             if base + chain.len() >= self.recursion_limit || chain.len() >= C_RECURSION_LIMIT {
-                Self::set_gen_state(&cur, GenState::Done);
+                Self::end_gen(&cur);
                 overflow = true;
                 break;
             }
@@ -523,9 +529,7 @@ impl Interp {
             let Kind::Generator(gd) = &cur.kind else {
                 unreachable!()
             };
-            let GenState::Suspended(frame) =
-                std::mem::replace(&mut *gd.state.borrow_mut(), GenState::Running)
-            else {
+            let Some((frame, _)) = gd.state.borrow_mut().begin() else {
                 unreachable!()
             };
             // the waiting frames stay on the stack, so the leaf sees its callers
@@ -542,10 +546,10 @@ impl Interp {
             let mut frame = Box::new(self.frames.pop().expect("delegating frame"));
             match res {
                 Ok(GenResult::Yield(y)) => {
-                    Self::set_gen_state(&parent, GenState::Suspended(frame));
+                    Self::park_gen(&parent, frame);
                     while let Some(p) = chain.pop() {
                         let f = Box::new(self.frames.pop().expect("delegating frame"));
-                        Self::set_gen_state(&p, GenState::Suspended(f));
+                        Self::park_gen(&p, f);
                     }
                     return Ok(GenResult::Yield(y));
                 }
@@ -573,29 +577,33 @@ impl Interp {
             Kind::Generator(gd) => gd,
             _ => return Err(self.new_exc_str("TypeError", "not a generator")),
         };
-        let state = std::mem::replace(&mut *gd.state.borrow_mut(), GenState::Running);
-        let (frame, first) = match state {
-            GenState::Created(f) => {
-                if !value.is_none() {
-                    *gd.state.borrow_mut() = GenState::Created(f);
-                    return Err(self.new_exc_str(
-                        "TypeError",
-                        "can't send non-None value to a just-started generator",
-                    ));
+        let begun = {
+            let mut st = gd.state.borrow_mut();
+            if !value.is_none() && !st.started() && st.frame().is_some() {
+                Err(())
+            } else {
+                Ok(st.begin())
+            }
+        };
+        let (frame, first) = match begun {
+            Err(()) => {
+                return Err(self.new_exc_str(
+                    "TypeError",
+                    "can't send non-None value to a just-started generator",
+                ));
+            }
+            Ok(Some((f, first))) => (*f, first),
+            Ok(None) => {
+                if gd.state.borrow().running() {
+                    let what = if gd.kind == GenKind::Coroutine {
+                        "coroutine"
+                    } else {
+                        "generator"
+                    };
+                    return Err(
+                        self.new_exc_str("ValueError", &format!("{} already executing", what))
+                    );
                 }
-                (*f, true)
-            }
-            GenState::Suspended(f) => (*f, false),
-            GenState::Running => {
-                let what = if gd.kind == GenKind::Coroutine {
-                    "coroutine"
-                } else {
-                    "generator"
-                };
-                return Err(self.new_exc_str("ValueError", &format!("{} already executing", what)));
-            }
-            GenState::Done => {
-                *gd.state.borrow_mut() = GenState::Done;
                 if gd.kind == GenKind::Coroutine {
                     return Err(
                         self.new_exc_str("RuntimeError", "cannot reuse already awaited coroutine")
@@ -604,7 +612,8 @@ impl Interp {
                 return Ok(GenResult::Return(Value::None));
             }
         };
-        self.resume_frame(g, frame, if first { None } else { Some(value) }, None)
+        self.resume_frame(g, frame, if first
+ { None } else { Some(value) }, None)
     }
 
     fn resume_frame(
@@ -630,7 +639,7 @@ impl Interp {
             crate::trace::ENTRY_RESUME
         };
         if let Err(e) = self.push_frame(frame) {
-            *gd.state.borrow_mut() = GenState::Done;
+            gd.end();
             return Err(e);
         }
         let entry = self.frames.len() - 1;
@@ -639,16 +648,16 @@ impl Interp {
         match r {
             Ok(v) => match self.yielded.take() {
                 Some(f) => {
-                    *gd.state.borrow_mut() = GenState::Suspended(Box::new(f));
+                    gd.park(Box::new(f));
                     Ok(GenResult::Yield(v))
                 }
                 None => {
-                    *gd.state.borrow_mut() = GenState::Done;
+                    gd.end();
                     Ok(GenResult::Return(v))
                 }
             },
             Err(e) => {
-                *gd.state.borrow_mut() = GenState::Done;
+                gd.end();
                 let (stop, what) = match gd.kind {
                     GenKind::Generator => ("StopIteration", "generator"),
                     GenKind::Coroutine => ("StopIteration", "coroutine"),
@@ -675,14 +684,22 @@ impl Interp {
             Kind::Generator(gd) => gd,
             _ => return Err(self.new_exc_str("TypeError", "not a generator")),
         };
-        let state = std::mem::replace(&mut *gd.state.borrow_mut(), GenState::Running);
-        match state {
-            GenState::Created(_) | GenState::Done => {
-                *gd.state.borrow_mut() = GenState::Done;
+        let begun = gd.state.borrow_mut().begin();
+        match begun {
+            None if gd.state.borrow().running() => {
+                Err(self.new_exc_str("ValueError", "generator already executing"))
+            }
+            None => {
+                gd.end();
                 Err(exc)
             }
-            GenState::Running => Err(self.new_exc_str("ValueError", "generator already executing")),
-            GenState::Suspended(mut frame) => {
+            Some((frame, true)) => {
+                gd.end();
+                drop(frame);
+                Err(exc)
+            }
+            Some((mut frame, false)) => {
+
                 let at_yield_from = matches!(frame.code.ops.get(frame.pc), Some(Op::YieldFrom));
                 if at_yield_from {
                     let sub = frame.stack.last().cloned().unwrap_or(Value::None);
@@ -690,7 +707,7 @@ impl Interp {
                     let r = self.throw_into_iter(&sub, exc.clone(), is_close);
                     match r {
                         Ok(GenResult::Yield(y)) => {
-                            *gd.state.borrow_mut() = GenState::Suspended(frame);
+                            gd.park(frame);
                             return Ok(GenResult::Yield(y));
                         }
                         Ok(GenResult::Return(v)) => {
@@ -745,11 +762,11 @@ impl Interp {
             Kind::Generator(gd) => gd,
             _ => return Ok(()),
         };
-        let is_suspended = matches!(&*gd.state.borrow(), GenState::Suspended(_));
+        let is_suspended = matches!(gd.state.borrow().state(), lumen_vm::exec::State::Suspended(_));
         if !is_suspended {
-            let created = matches!(&*gd.state.borrow(), GenState::Created(_));
+            let created = matches!(gd.state.borrow().state(), lumen_vm::exec::State::Created(_));
             if created {
-                *gd.state.borrow_mut() = GenState::Done;
+                gd.end();
             }
             return Ok(());
         }

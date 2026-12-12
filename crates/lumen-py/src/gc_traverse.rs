@@ -241,7 +241,7 @@ pub fn traverse(o: &Object, visit: &mut dyn FnMut(&Obj)) {
         }
         Kind::Generator(gd) => {
             if let Ok(s) = gd.state.try_borrow() {
-                if let GenState::Created(fr) | GenState::Suspended(fr) = &*s {
+                if let Some(fr) = s.frame() {
                     frame(fr, visit);
                 }
             }
@@ -342,7 +342,7 @@ pub fn clear(o: &Object) {
         }
         Kind::Generator(gd) => {
             let old = match gd.state.try_borrow_mut() {
-                Ok(mut s) if matches!(&*s, GenState::Created(_) | GenState::Suspended(_)) => Some(std::mem::replace(&mut *s, GenState::Done)),
+                Ok(mut s) if s.frame().is_some() => s.finish(),
                 _ => None,
             };
             drop(old);
