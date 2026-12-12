@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 /// A handle to a heap object: [`lumen_vm::heap::Gc`] over the JS [`Object`] payload. Opaque on
 /// purpose: every engine site goes through this API rather than the box directly, so the storage
-/// underneath can move to a traced heap without touching call sites (see `docs/gc.md`).
+/// underneath can move to a traced heap without touching call sites (see `docs/lumen-vm.md`).
 pub type Gc = lumen_vm::heap::Gc<Object>;
 /// A non-owning [`Gc`]: upgrades while the object is alive.
 pub type WeakGc = lumen_vm::heap::WeakGc<Object>;

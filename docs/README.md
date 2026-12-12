@@ -1,0 +1,43 @@
+# Lumen documentation
+
+Lumen is one engine hosting JavaScript / TypeScript, Python and Luau on shared infrastructure.
+Start with the [top-level README](../README.md).
+
+## Overview
+
+- [architecture.md](architecture.md): crate map, what is shared and what is per language, how a
+  value, string, table and call flow through the core, how a language is added.
+- [lumen-vm.md](lumen-vm.md): the shared VM core in full (heap, collector, values, strings,
+  tables, exec, bytecode, JIT, performance gate).
+- [roadmap.md](roadmap.md): what is next, by language.
+
+## Languages
+
+- [languages/js.md](languages/js.md): JavaScript / TypeScript, legacy and shared loop.
+- [languages/python.md](languages/python.md): Python, CPython 3.14 semantics.
+- [languages/luau.md](languages/luau.md): Luau, conformance and performance.
+
+## JavaScript engine internals (legacy loop and JIT)
+
+These describe the JS engine's own JIT and tiers, which the shared loop is meant to replace.
+
+- [jit.md](jit.md): optimizing tier roadmap.
+- [jit-optimizations.md](jit-optimizations.md): RyuJIT-derived optimization list.
+- [jit-notes/](jit-notes/): notes on RyuJIT's LSRA, lowering and emission, optimization passes
+  and tiering, written for `lumen-codegen`.
+- [typed-tier.md](typed-tier.md): using TypeScript / JSDoc types for faster code (analysis side
+  implemented).
+- [async-design.md](async-design.md): async functions without promise plumbing.
+- [sync-callbacks.md](sync-callbacks.md): sync non-escaping callbacks.
+- [aot.md](aot.md): ahead-of-time compilation and native images.
+- [performance-roadmap.md](performance-roadmap.md): JS against node (a dated snapshot).
+
+## Runtime and host APIs
+
+- [scheduler.md](scheduler.md): `lumen_os::sched` and the I/O reactor.
+- [browser-runtime.md](browser-runtime.md): the runtime in a browser Worker.
+- Native pieces in `lumen-host` / `lumen-web`: [native-blob.md](native-blob.md),
+  [native-clone.md](native-clone.md), [native-events.md](native-events.md),
+  [native-messaging.md](native-messaging.md), [native-network.md](native-network.md),
+  [native-payload.md](native-payload.md), [native-urlpattern.md](native-urlpattern.md),
+  [native-wasm.md](native-wasm.md), [native-workers.md](native-workers.md).

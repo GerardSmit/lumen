@@ -1,3 +1,10 @@
+> **Scope:** JavaScript only (`crates/lumen`). This describes the JS engine's own optimizing JIT
+> (`bytecode/jit/`, on `lumen-codegen`), which is the legacy JIT: the planned path is the shared JIT
+> of `lumen-vm` ([lumen-vm.md](lumen-vm.md), [roadmap.md](roadmap.md)). Luau already uses the shared
+> JIT. The status below is a roadmap written for the legacy JIT; read it as design background.
+> Where this page says "template JIT", that tier no longer exists: it was replaced by the
+> optimizing tier described here.
+
 # Optimizing tier roadmap
 
 ## Status
@@ -76,7 +83,7 @@ problem. So:
 
 A flat SSA IR (blocks of instruction lists with explicit phis) rather than RyuJIT's HIR trees,
 which exist to digest an IL stack machine. The same IR is lowered to machine-level ops before
-register allocation. Values are 8-byte NaN-boxed words (see `docs/gc.md`); unboxed int32 and
+register allocation. Values are 8-byte NaN-boxed words (see the value layout contract in [lumen-vm.md](lumen-vm.md)); unboxed int32 and
 f64 exist only between a guard and a box.
 
 ## Milestones

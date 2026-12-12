@@ -1,3 +1,9 @@
+> **Scope:** JavaScript only. A design for running `async` functions without promise plumbing,
+> drawn from .NET runtime-async. Parts of it are implemented: the JIT sources cite sections 4.6 and
+> 4.6.2 for the await handling. The "no code yet" status below predates that; sections not cited
+> in the code should be treated as proposals. Superseded in direction by the shared coroutine
+> support in `lumen-vm` once JS moves to the shared loop ([roadmap.md](roadmap.md)).
+
 # Async functions without promise plumbing — lessons from .NET runtime-async
 
 Status: design proposal (no code yet). Sources: dotnet/runtime at `5b82fc4` (2026-09-23), lumen

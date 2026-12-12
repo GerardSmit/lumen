@@ -1,3 +1,10 @@
+> **Scope:** JavaScript only. The front half exists: the TypeScript / JSDoc analysis and soundness
+> checker (`crates/lumen/src/typescript/`, feature `typed`, `lumen-cli typed`), which the source
+> comments cite by section. The tier that generates faster code from the type facts is a design
+> and is not implemented. The "Status" line below says "nothing implemented"; read it as
+> referring to that code-generation half. References to the old cycle GC refer to the collector
+> now in `lumen_vm::collect`.
+
 # Typed tier: using TypeScript and JSDoc types to make code faster
 
 Status: design, nothing implemented. Companion to [jit.md](jit.md) and
@@ -49,7 +56,7 @@ throws, like Static Hermes, is possible later but is not part of this plan.
   `inline.rs` already does a tiny static type inference for pure numeric callees. **There is
   no Int32 kind.**
 - **Values** are 16 bytes: a tag byte (`TAG_UNDEFINED..TAG_OBJ` = 0..8), a bool byte at 1, and
-  the payload at 8 (`value.rs`). Values are refcounted, with a cycle GC on top (`docs/gc.md`).
+  the payload at 8 (`value.rs`). Values are refcounted, with a cycle collector on top (`lumen_vm::collect`, see [lumen-vm.md](lumen-vm.md)).
 - **Objects.** `Props` keeps keys in a shared `Shape` (a transition tree, and owned past 32 keys)
   and values in `entries`, in shape order. An inline-cache hit is a (shape, slot) pair. Small
   objects keep up to `INLINE_PROPS` = 4 property slots in the same heap block
