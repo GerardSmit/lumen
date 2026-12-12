@@ -1,4 +1,3 @@
-# lumen-luau: Luau on the shared Lumen VM core (front end: lexer, parser, AST so far).
 [package]
 name = "lumen-luau"
 version.workspace = true
@@ -14,3 +13,6 @@ doctest = false
 workspace = true
 
 [dependencies]
+lumen-bind = { path = "../lumen-bind" }
+lumen-common = { path = "../lumen-common" }
+lumen-vm = { path = "../lumen-vm" }

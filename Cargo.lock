@@ -1552,6 +1552,11 @@ dependencies = [
 [[package]]
 name = "lumen-luau"
 version = "0.1.3"
+dependencies = [
+ "lumen-bind",
+ "lumen-common",
+ "lumen-vm",
+]
 
 [[package]]
 name = "lumen-node"

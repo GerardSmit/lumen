@@ -642,3 +642,51 @@ impl Elem for &str {}
 impl Elem for Cow<'_, str> {}
 impl<T: Elem> Elem for Option<T> {}
 impl<T: Elem> Elem for Vec<T> {}
+
+// ---- positions -----------------------------------------------------------------------------------
+
+/// A position in a sequence (a string, a list), neutral of the host's base: a non-negative
+/// value is a 0-based offset from the start, a negative value counts from the end (`-1` is the
+/// last element). Each host converts it from and to its own base ([`Host::to_index`] /
+/// [`Host::from_index`]): JS and Python are 0-based already; Luau is 1-based, so an argument
+/// `k > 0` becomes `k - 1` and a result `k` becomes `k + 1`, while Luau's `0` (the position
+/// before the first) is [`Index::BEFORE_START`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Index(pub i64);
+
+impl Index {
+    /// The position just before the first element (Luau's index `0`).
+    pub const BEFORE_START: Index = Index(i64::MIN);
+
+    /// The 0-based offset in a sequence of `len` elements, not clamped: below 0 when it lies
+    /// before the start (`BEFORE_START` is `-1`), `len` or more past the end.
+    pub fn resolve(self, len: usize) -> i64 {
+        match self.0 {
+            i64::MIN => -1,
+            n if n < 0 => len as i64 + n,
+            n => n,
+        }
+    }
+
+    /// [`Index::resolve`] clamped to `0..=len` (a start position).
+    pub fn clamp(self, len: usize) -> usize {
+        self.resolve(len).clamp(0, len as i64) as usize
+    }
+}
+
+impl<'a, H: Host> FromArg<'a, H> for Index {
+    #[inline]
+    fn from_arg(cx: &'a H::Cx<'_>, v: &'a H::Value, at: Slot) -> Result<Self, H::Error> {
+        H::to_index(cx, v, at)
+    }
+}
+
+impl<H: Host> IntoRet<H> for Index {
+    const MAY_RUN: bool = false;
+    #[inline]
+    fn into_ret(self, ctx: &mut H::Ctx) -> Result<H::Value, H::Error> {
+        H::from_index(ctx, self)
+    }
+}
+
+impl Elem for Index {}

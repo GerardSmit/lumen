@@ -162,6 +162,17 @@ impl<K, V> OrderedMap<K, V> {
         self.entries.get(pos).and_then(Slot::live)
     }
 
+    /// The key at `pos`, live or kept resumable by [`OrderedMap::remove_keep_key`] (a
+    /// collector reports the references dead keys still hold).
+    #[inline]
+    pub fn key_at(&self, pos: usize) -> Option<&K> {
+        match self.entries.get(pos)? {
+            Slot::Live(e) => Some(&e.key),
+            Slot::Dead { key, .. } => Some(key),
+            Slot::Free => None,
+        }
+    }
+
     #[inline]
     pub fn val_mut(&mut self, pos: usize) -> Option<&mut V> {
         match self.entries.get_mut(pos) {
