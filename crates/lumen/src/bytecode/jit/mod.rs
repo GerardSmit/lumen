@@ -892,7 +892,7 @@ fn jit_enabled(i: &Interp) -> bool {
             || cfg!(all(target_arch = "aarch64", not(target_os = "ios")))
             // The ARM32 backend (ARMv6 or ARMv7) checks hard-float itself.
             || cfg!(target_arch = "arm")
-            || (cfg!(target_arch = "wasm32") && crate::WASM_JIT_HOST.get().is_some());
+            || (cfg!(target_arch = "wasm32") && lumen_vm::exec::native::wasm_host().is_some());
         // wasm32 has no process environment worth reading (`var_os` is always `None` there).
         target && std::env::var_os("LUMEN_NO_JIT").is_none()
     })
@@ -937,7 +937,7 @@ fn compile(
             chunk.ops.len()
         );
     }
-    let started = std::time::Instant::now();
+    let started = web_time::Instant::now();
     let t = stats_start();
     let built = match build::build(
         i, env, chunk, header, backedge, slots, widen, undef_ok, this_val,
@@ -975,7 +975,7 @@ fn compile_fn(
     if stats_enabled() {
         eprintln!("[jit-stats] fn of {} ops", chunk.ops.len());
     }
-    let started = std::time::Instant::now();
+    let started = web_time::Instant::now();
     let t = stats_start();
     let end = chunk.ops.len().saturating_sub(1);
     let built = match build::build_fn(i, env, chunk, slots, widen, not_num, guess, this_val) {
@@ -1051,11 +1051,11 @@ fn stats_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("LUMEN_JIT_STATS").is_some())
 }
 
-fn stats_start() -> Option<std::time::Instant> {
-    stats_enabled().then(std::time::Instant::now)
+fn stats_start() -> Option<web_time::Instant> {
+    stats_enabled().then(web_time::Instant::now)
 }
 
-fn stats_end(t: Option<std::time::Instant>, kind: &str, r: &Result<Native, String>) {
+fn stats_end(t: Option<web_time::Instant>, kind: &str, r: &Result<Native, String>) {
     let Some(t) = t else { return };
     thread_local! {
         static TOTAL: Cell<(u32, u32, u128)> = const { Cell::new((0, 0, 0)) };
@@ -1072,9 +1072,9 @@ fn stats_end(t: Option<std::time::Instant>, kind: &str, r: &Result<Native, Strin
         Ok(_) => "ok".to_string(),
         Err(e) => format!("bail: {}", e.chars().take(60).collect::<String>()),
     };
-    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static T0: std::sync::OnceLock<web_time::Instant> = std::sync::OnceLock::new();
     let at = T0
-        .get_or_init(std::time::Instant::now)
+        .get_or_init(web_time::Instant::now)
         .elapsed()
         .as_millis();
     eprintln!(
@@ -1355,7 +1355,7 @@ fn install_pending(
         return None;
     }
     let _phase = crate::cpuprof::phase(crate::cpuprof::Phase::JitCompile);
-    let started = std::time::Instant::now();
+    let started = web_time::Instant::now();
     let t = stats_start();
     let Pending {
         slot,
@@ -1406,7 +1406,7 @@ mod backend {
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let features = None;
         #[cfg(target_arch = "wasm32")]
-        let host = crate::WASM_JIT_HOST.get().copied();
+        let host = native::wasm_host();
         #[cfg(not(target_arch = "wasm32"))]
         let host = None;
         native::config(alignment, features, host)

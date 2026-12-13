@@ -476,7 +476,12 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
   JIT): `PTR` / `PTR_MEM` / `HANDLE_AS_I64`, the per-target backend (`config`, `generate` (pure,
   may run on the worker), `load` with eviction retries on `EXEC_EXHAUSTED`; machine code on
   x86-64 / AArch64 / ARM Linux, a module through the embedder's `WasmHost` on wasm32), and the
-  background `worker` thread. The legacy JS JIT keeps its own stack-bytecode translator; JS on
+  background `worker` thread. The host is process-wide (`set_wasm_host`; `lumen::set_wasm_jit_host`
+  forwards to it), and the shared JIT is on for wasm32 once one is installed (`has_backend`).
+  Pointer-sized fields go through `PTR_MEM` / `U32_AS_PTR` and handle payloads through
+  `HANDLE_AS_I64`, so direct calls, inline returns and the inline table paths work with 32-bit
+  pointers too; `JitMode::set_process_default` and `jit::set_log_sink` stand in for
+  `LUMEN_VM_JIT` / `LUMEN_VM_JIT_LOG` where there is no environment. The legacy JS JIT keeps its own stack-bytecode translator; JS on
   the shared loop (below) uses the shared JIT.
 
 ### Debugging (`bytecode::debug`)

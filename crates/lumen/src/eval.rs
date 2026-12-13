@@ -3953,6 +3953,11 @@ impl Interp {
     /// async wait as its waiter thread reports, running the scheduled reactions in between.
     pub(crate) fn run_agent_event_loop(&mut self) {
         self.drain_microtasks();
+        // Nothing pending: return before reading the clock (`Instant::now` panics on
+        // wasm32-unknown-unknown).
+        if self.pending_async_waits.is_empty() && self.pending_timers.is_empty() {
+            return;
+        }
         let park = self.agent_park();
         let mut idle_since = std::time::Instant::now();
         while !self.pending_async_waits.is_empty() || !self.pending_timers.is_empty() {

@@ -771,7 +771,7 @@ impl Interp {
         let Some(epoch) = self.host_state.get::<GcObserver>().map(|o| o.epoch) else {
             return self.gc_collect_cycles();
         };
-        let start = std::time::Instant::now();
+        let start = web_time::Instant::now();
         self.gc_collect_cycles();
         let duration = start.elapsed();
         let Some(observer) = self.host_state.get_mut::<GcObserver>() else {

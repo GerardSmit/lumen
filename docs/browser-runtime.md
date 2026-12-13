@@ -69,8 +69,73 @@ page ──postMessage──▶ Worker: lumen-wasm (engine + lumen-runtime)
    with `WebAssembly.validate` on a tiny module that uses a `v128` instruction. See
    `docs/jit-notes/simd.md`.
 
+## The JIT on wasm32
+
+Both JIT tiers emit WebAssembly at run time: the legacy JS optimizing tier (hot loops) and the
+shared `lumen-vm` JIT (whole functions and loops of every language on the shared loop: JS with
+`shared-loop`, GDScript). Each compiled function becomes one small module that imports the
+engine's own `env.memory` and `env.table`; the embedder's host (`jit_instantiate` in
+`crates/lumen-wasm/src/lib.rs`, installed with `lumen::set_wasm_jit_host`, which feeds
+`lumen_vm::exec::native::set_wasm_host`) compiles it with a synchronous `new WebAssembly.Module`,
+instantiates it, appends its export `f0` to the indirect-function table (linked with
+`--growable-table`) and returns that index. A function pointer on wasm32 is a table index, so the
+engine calls the code with `call_indirect`, and compiled code calls helpers and other compiled
+functions (direct calls) the same way.
+
+The shared JIT is pointer-width generic: frame, thread and stack fields are read with
+`PTR_MEM` / `U32_AS_PTR`, handle payloads with `HANDLE_AS_I64` (bytes 12..16 of a handle value are
+padding on wasm32), so direct native-to-native calls, inline returns, call-site caches and the
+inline table and field paths all run on wasm32. Nothing is gated off. Luau is not in the web build:
+its `Value` keeps 3-float vectors inline and needs a 64-bit host (`compile_error!` in
+`lumen-luau/src/value.rs`). Python is not either (its dependency tree pulls in
+`rustls-native-certs`, which has no wasm32 platform).
+
+Embedders without a process environment pick modes with `setVmJit("off" | "on" | "eager")`
+(`JitMode::set_process_default`), `Session.setJit(bool)` (the legacy tier),
+`setJsSharedLoop(bool)` (`lumen::set_js_shared_loop`), and see the JIT with `jitStats()` and
+`enableVmJitLog()` (`lumen_vm::bytecode::jit::set_log_sink`, logging to `console.log`).
+
+### Measuring
+
+```
+CARGO_TARGET_DIR=... LUMEN_WASM_FEATURES=shared-loop,gdscript crates/lumen-wasm/build.sh node
+node crates/lumen-wasm/example/bench-node.mjs [--log]
+```
+
+`bench-node.mjs` runs fib, a numeric loop and an array loop with the JIT off and on, per engine
+(legacy JS, JS on the shared loop, GDScript), checks the results agree and reports how many wasm
+modules were instantiated. `scripts/wasm-exec-check.js` runs emitted modules differentially
+against the IR interpreter (see its header); `LUMEN_VM_JIT_DUMP=<dir>` on native writes each
+function's `.wasm` too.
+
+### What is left for wasm JIT performance
+
+- **Instantiation cost.** One `WebAssembly.Module` + `Instance` per compiled function, compiled
+  synchronously on the engine's thread. V8 compiles a new module with Liftoff first and tiers it
+  up to TurboFan in the background after it gets hot, so short-lived hot code runs Liftoff-quality
+  code. Batching several functions per module, or `WebAssembly.compile` off the critical path
+  with the interpreter continuing meanwhile (an async install like the native background
+  worker), would cut both the per-module overhead and main-thread stalls. On a page's main thread
+  Chrome refuses synchronous compiles of modules over 4 KB: run the engine in a Worker.
+- **Cross-module calls.** Every helper call and every direct call between compiled functions is
+  a `call_indirect` through the shared table with a signature check; V8 cannot inline across
+  modules. Importing hot helpers as direct imports (`call`) instead of table slots, and putting
+  mutually calling functions in one module, would let V8 inline and drop the checks.
+- **Tiering on the web.** The thresholds are the native ones. With compile cost far higher than
+  on native (a module round-trip through JS), wasm32 likely wants higher call/backedge thresholds
+  and fewer recompiles (`MAX_COMPILES`).
+- **What V8 does with our code.** Our backend emits structured control flow from the IR with
+  locals per variable; V8's optimizer redoes register allocation, but memory accesses keep
+  bounds checks (on 64-bit hosts V8 uses guard pages, on others explicit checks) and the 64-bit
+  NaN-boxed words cost i64 ops on 32-bit hardware. Frame slots live in linear memory, so values
+  the IR keeps in variables stay in wasm locals but everything synced to slots is a load/store.
+
 ## Verification
 
+- `cargo check-wasm` (alias in `.cargo/config.toml`), or `scripts/wasm-check.sh` for the build
+  with and without simd128: builds (not just checks: `arithmetic_overflow` and similar lints only
+  fire during codegen) the browser build with every feature that builds on wasm32. Run it after
+  changes to `lumen-vm`, `lumen-codegen` or a language crate.
 - `cargo check --target wasm32-unknown-unknown -p lumen-runtime` in CI.
 - A headless-browser smoke test (wasm-pack test or a small page) running a script that uses
   Buffer, crypto hashing/ciphers, zlib round trips, timers, fetch, and a sync fs read through

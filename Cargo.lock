@@ -1347,6 +1347,7 @@ dependencies = [
  "lumen-crypto",
  "lumen-os",
  "lumen-vm",
+ "web-time",
 ]
 
 [[package]]
@@ -1760,6 +1761,7 @@ dependencies = [
  "lumen-codegen",
  "lumen-common",
  "lumen-os",
+ "web-time",
 ]
 
 [[package]]
@@ -1768,9 +1770,11 @@ version = "0.1.3"
 dependencies = [
  "js-sys",
  "lumen",
+ "lumen-gdscript",
  "lumen-host",
  "lumen-os",
  "lumen-runtime",
+ "lumen-vm",
  "wasm-bindgen",
 ]
 

@@ -10,7 +10,8 @@ use lumen_vm::string::Utf8Str;
 pub type GStr = Utf8Str;
 
 #[derive(Clone, Default)]
-#[repr(u8)]
+#[cfg_attr(target_pointer_width = "64", repr(u8))]
+#[cfg_attr(not(target_pointer_width = "64"), repr(C, u8))]
 pub enum Value {
     #[default]
     Nil = 0,
@@ -37,7 +38,7 @@ pub enum Value {
     Host(Gc<Obj>) = 16,
 }
 
-// SAFETY: 16 bytes, tag at 0, number payloads at 8, `bool` at byte 1 (checked below); handles
+// SAFETY: 16 bytes, tag at 0, number payloads at 8, `bool` at `VALUE_BOOL_OFFSET` (checked below); handles
 // are one-pointer refcounted `Gc` / `Utf8Str`; tag 0 is `Nil`.
 unsafe impl lumen_vm::value::VmValue for Value {
     const BOOL_TAG: u8 = 1;

@@ -1,0 +1,3 @@
+# wasm-bindgen output of build.sh
+/example/pkg/
+/example/pkg-node/
