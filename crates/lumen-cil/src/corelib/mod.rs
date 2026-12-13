@@ -20,6 +20,7 @@ mod legacy;
 pub mod math;
 pub mod mem;
 pub mod natives;
+pub mod resources;
 pub mod objects;
 pub mod span;
 pub mod sysnative;
