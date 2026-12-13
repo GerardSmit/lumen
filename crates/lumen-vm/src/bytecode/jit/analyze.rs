@@ -319,7 +319,13 @@ fn flow<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> (Vec<usize>, bool) {
                 (s, false)
             }
             ExtJit::LeafBranch { branch, .. } => (vec![next, branch], false),
-            ExtJit::Int32 { .. } | ExtJit::Equal { .. } | ExtJit::Pass { .. } | ExtJit::Leaf { .. } | ExtJit::LeafRead { .. } => (vec![next], false),
+            ExtJit::Int32 { .. }
+            | ExtJit::Equal { .. }
+            | ExtJit::Pass { .. }
+            | ExtJit::Leaf { .. }
+            | ExtJit::LeafRead { .. }
+            | ExtJit::Int64 { .. }
+            | ExtJit::ToNum { .. } => (vec![next], false),
         };
     };
     let target = insn.target(pc);
@@ -373,7 +379,12 @@ fn op_use_kill<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> (RegSet, RegSet)
     let mut k = RegSet::default();
     let Some(op) = insn.op() else {
         match L::jit_ext(insn) {
-            ExtJit::Int32 { dst, x, y, .. } | ExtJit::Equal { dst, x, y, .. } => {
+            ExtJit::ToNum { dst, src } => {
+                u.insert(src as usize);
+                k.insert(dst as usize);
+                return (u, k);
+            }
+            ExtJit::Int32 { dst, x, y, .. } | ExtJit::Equal { dst, x, y, .. } | ExtJit::Int64 { dst, x, y, .. } => {
                 u.insert(x as usize);
                 u.insert(y as usize);
                 // The op writes its result or throws.
@@ -609,6 +620,23 @@ fn writes<L: Lang>(
                     Kind::Boxed
                 };
                 out.push((dst as usize, k));
+            }
+            ExtJit::Int64 { dst, x, y, .. } if (dst as usize) < n => {
+                let (kx, ky) = (kinds[x as usize], kinds[y as usize]);
+                let k = if kx == Kind::Int && ky == Kind::Int && spec.int_tag.is_some() {
+                    Kind::Int
+                } else if kx == Kind::Undef || ky == Kind::Undef {
+                    return;
+                } else {
+                    Kind::Boxed
+                };
+                out.push((dst as usize, k));
+            }
+            ExtJit::ToNum { dst, src } if (dst as usize) < n => {
+                if kinds[src as usize] == Kind::Undef {
+                    return;
+                }
+                out.push((dst as usize, Kind::Num));
             }
             ExtJit::Equal { dst, .. } if (dst as usize) < n => out.push((dst as usize, Kind::Bool)),
             ExtJit::Pass { reg, tags, writes: Some((first, count)) } => {

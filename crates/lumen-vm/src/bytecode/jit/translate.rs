@@ -1593,7 +1593,87 @@ impl<L: Lang> Tr<'_, '_, L> {
             ExtJit::Leaf { writes, leaf } => self.ext_leaf(pc, insn, writes, leaf)?,
             ExtJit::LeafBranch { writes, leaf, branch } => self.ext_leaf_branch(pc, insn, writes, leaf, branch)?,
             ExtJit::LeafRead { writes, leaf, read } => self.ext_leaf_read(pc, insn, writes, leaf, read)?,
+            ExtJit::Int64 { op, dst, x, y } => self.int64(pc, insn, op, dst as usize, x as usize, y as usize)?,
+            ExtJit::ToNum { dst, src } => self.to_num(pc, insn, dst as usize, src as usize)?,
         }
+        Ok(())
+    }
+
+    /// An [`ExtJit::Int64`]: inline for two unboxed integers, else the extension op's helper.
+    fn int64(&mut self, pc: usize, insn: &Insn, op: super::Int64Op, dst: usize, x: usize, y: usize) -> Result<(), String> {
+        use super::Int64Op;
+        if !(self.kind(x) == Kind::Int && self.kind(y) == Kind::Int) {
+            return self.ext_call_into(pc, insn, dst);
+        }
+        let (xv, yv) = (self.int_in(x, pc), self.int_in(y, pc));
+        let bop = match op {
+            Int64Op::And => BinaryOp::Band,
+            Int64Op::Or => BinaryOp::Bor,
+            Int64Op::Xor => BinaryOp::Bxor,
+            Int64Op::Shl => BinaryOp::Ishl,
+            Int64Op::Shr => BinaryOp::Sshr,
+        };
+        if !matches!(op, Int64Op::Shl | Int64Op::Shr) {
+            let z = self.fb.binary(bop, xv, yv);
+            return self.store_int(dst, z);
+        }
+        let max = self.i64c(63);
+        let ok = self.fb.icmp(IntCC::Ule, yv, max);
+        let fast = self.fb.create_block();
+        let slow = self.fb.create_block();
+        let join = self.fb.create_block();
+        self.fb.brif(ok, fast, &[], slow, &[]);
+        self.fb.switch_to_block(fast);
+        let z = self.fb.binary(bop, xv, yv);
+        self.store_int(dst, z)?;
+        self.fb.jump(join, &[]);
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        self.ext_call_into(pc, insn, dst)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
+        Ok(())
+    }
+
+    /// An [`ExtJit::ToNum`]: inline for a number or an integer, else the extension op's helper.
+    fn to_num(&mut self, pc: usize, insn: &Insn, dst: usize, src: usize) -> Result<(), String> {
+        match self.kind(src) {
+            Kind::Num | Kind::Int => {
+                let v = self.num_in(src, pc);
+                return self.store_num(dst, v);
+            }
+            Kind::Bool => return self.ext_call_into(pc, insn, dst),
+            _ => {}
+        }
+        let t = self.tag(src);
+        let is_num = self.is_tag(t, self.spec.num_tag);
+        let is_int = self.is_tag(t, self.int_tag());
+        let num = self.fb.create_block();
+        let other = self.fb.create_block();
+        let int = self.fb.create_block();
+        let slow = self.fb.create_block();
+        let join = self.fb.create_block();
+        self.fb.brif(is_num, num, &[], other, &[]);
+        self.fb.switch_to_block(num);
+        let v = self.payload_f64(src);
+        self.store_num(dst, v)?;
+        self.fb.jump(join, &[]);
+        self.fb.switch_to_block(other);
+        self.fb.brif(is_int, int, &[], slow, &[]);
+        self.fb.switch_to_block(int);
+        let i = self.payload_i64(src);
+        let v = self.fb.convert(ConvOp::FromSint, Type::F64, i);
+        self.store_num(dst, v)?;
+        self.fb.jump(join, &[]);
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        self.ext_call_into(pc, insn, dst)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
         Ok(())
     }
 
@@ -1811,6 +1891,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.ext_call(pc, insn, None, None)?;
         let v = match kind {
             Kind::Num => self.payload_f64(dst),
+            Kind::Int => self.payload_i64(dst),
             Kind::Bool => {
                 let s = self.slots();
                 self.fb.load(MemKind::I32U8, s, Self::roff(dst) + BOOL)

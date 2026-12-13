@@ -382,19 +382,47 @@ pub fn fmt_float(x: f64) -> String {
     if x.is_infinite() {
         return if x > 0.0 { "inf".into() } else { "-inf".into() };
     }
-    if x == x.trunc() && x.abs() < 9.2e18 {
-        let i = x as i64;
-        if i == 0 && x.is_sign_negative() {
-            return "-0.0".into();
-        }
-        return format!("{i}.0");
+    // Godot's `String::num_real(x, true)`: whole numbers in the int64 range through int64 (so
+    // `-0.0` prints as `0.0`), the rest as `String::num` with 14 digits less the magnitude.
+    if x == x.trunc() && (-9.223372036854775808e18..9.223372036854775808e18).contains(&x) {
+        return format!("{}.0", x as i64);
     }
     let mut decimals: i32 = 14;
     let a = x.abs();
     if a > 10.0 {
         decimals -= a.log10().floor() as i32;
     }
-    fmt_decimals(x, decimals.max(0) as usize)
+    let mut s = if decimals >= 0 {
+        fixed(x, decimals as usize, Mode::HalfUp)
+    } else {
+        // `%lf` with fewer than zero decimals asked: Windows' C runtime prints 17 significant
+        // digits padded with zeros, and six fraction digits.
+        let (digits, exp) = lumen_common::float::format::significant(x, 17, Mode::HalfUp);
+        let int_len = exp as usize + 1;
+        let mut s = String::with_capacity(int_len + 8);
+        if int_len >= digits.len() {
+            s.push_str(&digits);
+            s.push_str(&"0".repeat(int_len - digits.len()));
+            s.push_str(".000000");
+        } else {
+            s.push_str(&digits[..int_len]);
+            s.push('.');
+            s.push_str(&digits[int_len..]);
+        }
+        s
+    };
+    if s.contains('.') {
+        while s.ends_with('0') {
+            s.pop();
+        }
+        if s.ends_with('.') {
+            s.push('0');
+        }
+    }
+    if x < 0.0 {
+        s.insert(0, '-');
+    }
+    s
 }
 
 /// Godot's `String::num(x, decimals)`: fixed notation with trailing zeros removed.
