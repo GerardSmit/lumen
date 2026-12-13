@@ -22,7 +22,7 @@ use crate::heap::Obj;
 #[repr(C, align(8))]
 pub struct W<T: Copy>(pub T);
 
-/// The virtual native integer is 64 bits wide on every host (`IntPtr.Size == 8`).
+/// The native integer is 64 bits wide (CoreCLR's 64-bit CoreLib: `IntPtr.Size == 8`).
 pub const NATIVE_BITS: u32 = 64;
 
 #[derive(Clone, Default)]

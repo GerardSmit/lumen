@@ -54,7 +54,7 @@ pub fn format_r8(v: f64) -> String {
         return if v.is_sign_negative() { "-0" } else { "0" }.into();
     }
     let d = shortest(v);
-    layout(v < 0.0, d.as_str(), d.decpt, 15)
+    layout(v < 0.0, d.as_str(), d.decpt, 17)
 }
 
 pub fn format_r4(v: f32) -> String {
@@ -68,7 +68,7 @@ pub fn format_r4(v: f32) -> String {
         return if v.is_sign_negative() { "-0" } else { "0" }.into();
     }
     let (digits, decpt) = digits_f32(v);
-    layout(v < 0.0, &digits, decpt, 7)
+    layout(v < 0.0, &digits, decpt, 9)
 }
 
 #[cfg(test)]
@@ -80,7 +80,8 @@ mod tests {
         assert_eq!(format_r8(1.5), "1.5");
         assert_eq!(format_r8(1.0), "1");
         assert_eq!(format_r8(0.1 + 0.2), "0.30000000000000004");
-        assert_eq!(format_r8(1e15), "1E+15");
+        assert_eq!(format_r8(1e15), "1000000000000000");
+        assert_eq!(format_r8(1e17), "1E+17");
         assert_eq!(format_r8(123456789012345.0), "123456789012345");
         assert_eq!(format_r8(0.0001), "0.0001");
         assert_eq!(format_r8(0.00001), "1E-05");
@@ -92,7 +93,7 @@ mod tests {
     #[test]
     fn floats() {
         assert_eq!(format_r4(1.5), "1.5");
-        assert_eq!(format_r4(16777216.0), "1.6777216E+07");
+        assert_eq!(format_r4(16777216.0), "16777216");
         assert_eq!(format_r4(0.1), "0.1");
         assert_eq!(format_r4(3.4028235e38), "3.4028235E+38");
     }

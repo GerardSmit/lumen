@@ -9,7 +9,7 @@ use std::path::Path;
 
 use lumen_vm::bytecode::{Closure, DEFAULT_MAX_DEPTH};
 
-use crate::heap::{alloc, payload, MethodFn, NativeFn, ObjData, NO_TYPE};
+use crate::heap::{alloc, MethodFn, NativeFn, ObjData, NO_TYPE};
 use crate::metadata::{AsmId, Universe};
 use crate::types::{InitState, MethodId, MethodImpl, TypeId, TypeSystem};
 use crate::value::Value;
@@ -253,13 +253,5 @@ impl Drop for Runtime {
     fn drop(&mut self) {
         // SAFETY: the main thread was boxed by `new` and is not running.
         unsafe { drop(Box::from_raw(self.main_th)) };
-    }
-}
-
-pub(crate) fn func_payload(v: &Value) -> Option<&crate::heap::Obj> {
-    match v {
-        // SAFETY: function objects are never mutably borrowed.
-        Value::Func(g) => Some(unsafe { payload(g) }),
-        _ => None,
     }
 }

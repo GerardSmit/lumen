@@ -19,6 +19,8 @@
 //! normal call path and is invoked by static-field ops and the first call into a type.
 
 mod load;
+pub mod method_table;
+pub use method_table::MethodTable;
 
 pub use load::Callee as CallTarget;
 
@@ -104,6 +106,8 @@ pub struct TypeDesc {
     pub statics: RefCell<Vec<Value>>,
     pub cctor: Option<MethodId>,
     pub init: Cell<InitState>,
+    /// The CoreCLR-layout record every object of this type points at (stable address).
+    pub mt: Box<MethodTable>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

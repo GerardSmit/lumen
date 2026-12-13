@@ -15,7 +15,7 @@ use lumen_vm::collect::{collect, CollectHost, Stats};
 use lumen_vm::heap::{Gc, GcBox, GcPayload, GcScratch, Heap, Visitor};
 
 use crate::runtime::Runtime;
-use crate::types::{MethodId, TypeId};
+use crate::types::{MethodId, MethodTable, TypeId};
 use crate::value::Value;
 
 /// A native: the arguments (`this` first for instance methods). Void natives return `Null`.
@@ -41,7 +41,12 @@ pub enum ObjData {
     Cell(Value),
 }
 
+/// repr(C) with the method table first: the payload address of a managed object (what a
+/// reference is) points at its MethodTable* word, as CoreLib's RawData expects. Instance
+/// fields and array elements follow inline in P1-1 (ObjData::Fields holds them until then).
+#[repr(C)]
 pub struct Obj {
+    pub mt: *const MethodTable,
     scratch: GcScratch,
     pub ty: TypeId,
     pub data: ObjData,
@@ -52,7 +57,11 @@ pub const NO_TYPE: TypeId = TypeId(u32::MAX);
 
 impl Obj {
     pub fn new(ty: TypeId, data: ObjData) -> Obj {
-        Obj { scratch: GcScratch::new(), ty, data }
+        Obj { mt: std::ptr::null(), scratch: GcScratch::new(), ty, data }
+    }
+
+    pub fn with_mt(mt: *const MethodTable, ty: TypeId, data: ObjData) -> Obj {
+        Obj { mt, scratch: GcScratch::new(), ty, data }
     }
 }
 

@@ -1,0 +1,16 @@
+# Expected status of tests/cs programs (`tests/conformance.rs`): `path pass|fail|skip reason`.
+arith/bitops.cs pass
+arith/checked_ops.cs pass
+arith/comparisons.cs pass
+arith/conversions.cs pass
+arith/float_ops.cs pass
+arith/int_basic.cs pass
+arith/int_wrap.cs pass
+arith/long_wrap.cs pass
+calls/fib.cs pass
+calls/recursion.cs pass
+calls/static_calls.cs pass
+control/branches.cs pass
+control/loops.cs pass
+statics/cctor.cs pass
+statics/static_fields.cs pass

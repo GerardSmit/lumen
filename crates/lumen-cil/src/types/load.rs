@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use cildec::{TableId, Token};
 
-use super::{FieldDesc, FieldId, InitState, MethodDesc, MethodId, MethodImpl, Prim, TypeDesc, TypeId, TypeKind, TypeSystem};
+use super::{MethodTable, FieldDesc, FieldId, InitState, MethodDesc, MethodId, MethodImpl, Prim, TypeDesc, TypeId, TypeKind, TypeSystem};
 use crate::metadata::assembly::Result;
 use crate::metadata::{AsmId, DefRef, MethodSignature, SigType};
 use crate::value::Value;
@@ -33,7 +33,13 @@ impl TypeSystem {
         let extends = Some(row.extends).filter(|t| !t.is_null());
         let kind = self.classify(d.asm, &name, row.flags, extends);
         let id = TypeId(self.types.len() as u32);
+        let mt_flags = match kind {
+            TypeKind::Interface => crate::types::method_table::flags::CATEGORY_INTERFACE,
+            TypeKind::Struct | TypeKind::Enum => crate::types::method_table::flags::CATEGORY_VALUE_TYPE,
+            _ => 0,
+        };
         self.types.push(TypeDesc {
+            mt: MethodTable::new(id.0, mt_flags, crate::types::method_table::MIN_OBJECT_SIZE),
             id,
             kind,
             name,
@@ -191,6 +197,10 @@ impl TypeSystem {
         let d = self.universe.resolve_type(asm, ext)?;
         let b = self.type_from_def(d).ok()?;
         self.ty(t).base.set(Some(b));
+        let parent: *const MethodTable = &*self.ty(b).mt;
+        // SAFETY: the record is boxed (stable address) and only written here, before any object of
+        // the type is allocated on this thread.
+        unsafe { (*(&*self.ty(t).mt as *const MethodTable as *mut MethodTable)).parent = parent };
         Some(b)
     }
 

@@ -22,7 +22,7 @@ use crate::heap::{alloc, payload, MethodFn, ObjData, NO_TYPE};
 use crate::runtime::{RtExc, Runtime, VmThread};
 use crate::translate::CilProto;
 use crate::types::FieldId;
-use crate::value::{Value, T_I4, W};
+use crate::value::{Value, W};
 
 type R<T> = Result<T, Value>;
 
@@ -40,7 +40,6 @@ impl Runtime {
     }
 
     fn arith_err(&mut self, e: ArithError) -> Value {
-        eprintln!("{}", std::backtrace::Backtrace::force_capture());
         self.exc(match e {
             ArithError::DivideByZero => RtExc::DivideByZero,
             ArithError::Overflow => RtExc::Overflow,
@@ -143,7 +142,6 @@ impl Lang for Runtime {
         if op == ArithOp::Pow {
             return Err(self.bad("no such operation"));
         }
-        eprintln!("arith_slow {op:?} {a:?} {b:?}");
         arith::binary(aop_of(op), &a, &b).map_err(|e| self.arith_err(e))
     }
 
@@ -167,7 +165,6 @@ impl Lang for Runtime {
     }
 
     fn compare_slow(&mut self, _th: &mut VmThread, op: CmpOp, a: Value, b: Value) -> R<Value> {
-        eprintln!("compare_slow {op:?} {a:?} {b:?}");
         arith::compare(cond_of(op), &a, &b).map(Value::bool).map_err(|e| self.arith_err(e))
     }
 
@@ -339,7 +336,6 @@ impl Lang for Runtime {
         let i = cx.insn;
         let base = cx.base;
         let (a, b, c) = (base + i.a(), base + i.b(), base + i.c());
-        eprintln!("ext {} a={} b={} c={} aux={} vb={:?} vc={:?}", i.opcode(), a, b, c, i.aux, th.slot(b), th.slot(c));
         match i.opcode() {
             extops::ADD_I4 | extops::SUB_I4 | extops::MUL_I4 => {
                 let op = match i.opcode() {
@@ -409,6 +405,3 @@ impl Lang for Runtime {
 
     fn throw_at(&mut self, _exc: &mut Value, _at: Site<'_, Self>) {}
 }
-
-#[allow(dead_code)]
-const _: u8 = T_I4;

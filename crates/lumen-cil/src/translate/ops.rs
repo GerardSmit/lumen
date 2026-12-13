@@ -387,9 +387,9 @@ impl Translator<'_> {
                     if Some(e.kind) != self.ret_kind && !(e.kind == Kind::Ref && self.ret_kind == Some(Kind::Ref)) {
                         return Err(format!("return of {:?} from a method returning {:?}", e.kind, self.ret_kind));
                     }
-                    self.b.abc(Op::Return, r, 1, 0);
+                    self.b.abc(Op::Return, r, 2, 0);
                 } else {
-                    self.b.abc(Op::Return, 0, 0, 0);
+                    self.b.abc(Op::Return, 0, 1, 0);
                 }
                 self.stack.clear();
                 self.reachable = false;

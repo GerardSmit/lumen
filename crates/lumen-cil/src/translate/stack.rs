@@ -7,8 +7,6 @@
 //! register instead of copying it, and the alias is materialised into its stack register only
 //! when something needs it there (a branch, a store to that local, a call window).
 
-use crate::metadata::SigType;
-
 /// The stack type of a value (ECMA-335 III.1.1): what the instruction selection keys on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -61,8 +59,4 @@ pub fn promote(a: Kind, b: Kind) -> Option<Kind> {
         (R4 | R8, R4 | R8) => R8,
         _ => return None,
     })
-}
-
-pub fn is_small_int(t: &SigType) -> bool {
-    matches!(t, SigType::Bool | SigType::Char | SigType::I1 | SigType::U1 | SigType::I2 | SigType::U2 | SigType::I4 | SigType::U4)
 }

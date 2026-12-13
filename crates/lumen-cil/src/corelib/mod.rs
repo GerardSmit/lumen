@@ -13,6 +13,7 @@ use crate::runtime::Runtime;
 use crate::value::{Value, W};
 
 mod format;
+pub mod icalls_inventory;
 
 pub use format::{format_r4, format_r8};
 

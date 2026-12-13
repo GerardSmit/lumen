@@ -71,3 +71,8 @@ AOT through the generic shared-bytecode AOT.
 - Vendored test sources stay unmodified.
 - Targeted tests only; the coordinator runs full suites.
 - Reuse maintained crates for well-specified formats (ECMA-335 metadata, PE).
+
+## P0 status
+
+P0 landed: crate, metadata over cildec, type system core, value model, translator, runtime, CLI, conformance harness (15/15). Design, module layout, extension-op ranges and hooks: [csharp.md](csharp.md).
+
