@@ -39,6 +39,10 @@ pub enum RtExc {
 }
 
 impl RtExc {
+    pub fn invalid_cast(from: &str, to: &str) -> RtExc {
+        RtExc::InvalidCast(format!("Unable to cast object of type '{from}' to type '{to}'."))
+    }
+
     pub fn type_name(&self) -> &'static str {
         match self {
             RtExc::DivideByZero => "System.DivideByZeroException",

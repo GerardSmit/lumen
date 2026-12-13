@@ -231,6 +231,8 @@ impl Translator<'_> {
         if e.kind != Kind::I4 {
             return Err(format!("endfilter of {:?}", e.kind));
         }
+        self.b.ext(extops::ENDFILTER, 0, 0, 0);
+        self.b.aux(self.s as u32);
         self.b.abc(Op::Return, r, 2, 0);
         self.last_def = None;
         self.stack.clear();

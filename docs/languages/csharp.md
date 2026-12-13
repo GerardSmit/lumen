@@ -37,7 +37,8 @@ wrapper keeps every use behind `metadata/`, so replacing it touches one director
 | `extops.rs`, `arith.rs` | extension-op table and the numeric semantics of ECMA-335 III |
 | `lang.rs`, `runtime.rs` | `impl Lang for Runtime`; type system, method values, `.cctor` running, output, entry point |
 | `corelib/` | temporary internal-call table (`Console.Write` / `WriteLine`), .NET double formatting, `icalls_inventory` (generated, data only) |
-| `exceptions.rs`, `generics.rs`, `delegates.rs`, `async_rt.rs`, `bind.rs` | documented stubs: the module each P1 area fills |
+| `exceptions.rs`, `translate/eh.rs` | exception handling (below) |
+| `generics.rs`, `delegates.rs`, `async_rt.rs`, `bind.rs` | documented stubs: the module each P1 area fills |
 
 ## Value model
 
@@ -82,7 +83,7 @@ materialised at joins, so all paths agree. Backward-branch targets get an empty 
 | `128..=159` | P0: typed arithmetic, conversions, comparisons, static fields (`ADD_I4`, `SUB_I4`, `MUL_I4`, `ARITH`, `CONV`, `CMP`, `LDSFLD`, `STSFLD` used) |
 | `160..=175` | P1-1 objects |
 | `176..=191` | P1-2 value types and pointers |
-| `192..=207` | P1-3 exceptions |
+| `192..=207` | P1-3 exceptions (`THROW`, `RETHROW`, `EH_ENTER`, `ENDFINALLY`, `ENDFILTER` used) |
 | `208..=223` | P1-4 generics |
 | `224..=239` | P1-5 delegates and async |
 | `240..=247` | P1-6 corelib intrinsics |
@@ -114,13 +115,57 @@ MethodTable), so the value model matches CoreCLR's managed view:
   the interface map, AuxiliaryData contents, struct layouts with [StructLayout] offsets. Values on the VM
   stack stay typed Values; the CoreCLR layout is the in-memory form of heap objects and fields.
 
+## Exceptions
+
+All of it is in `exceptions.rs` (runtime) and `translate/eh.rs` (translator); the VM side is the shared
+`PushHandler` / `PopHandler` / `exec::unwind` and two small additive hooks in `lumen-vm`
+(`FrameInfo::handlers` with `Thread::handler_stack`, and `Lang::throw_event` for the debugger).
+
+- **Regions.** Every distinct `try` range of a method gets a `PushHandler` at its first instruction, naming a stub
+  after the body that is one `EH_ENTER` op, and a register that receives the exception. Clauses sharing a range
+  (several catches and filters) share the region; nested ranges push outermost first.
+- **Two passes on the one-pass unwinder.** The unwinder pops handlers innermost first and lands each on its
+  `EH_ENTER`. For an exception that is new the stub first *searches*: from its own region outwards over every
+  frame still on the thread it tests catch types and runs filters (a filter is a proto of its own over a copy of
+  the owning frame's arguments and locals plus the exception; `ENDFILTER` copies the registers back, so locals a
+  filter assigns, as Roslyn does for the exception variable, reach the handler). The catching clause is recorded as
+  `(handler stack index, clause)`; none means *unhandled*. The unwind then goes on: a region that is the recorded
+  one enters its handler, one with a finally or fault runs it (continuation `-1`, the recorded target kept in the
+  continuation register so nested exceptions in the finally cannot lose it) and `endfinally` re-raises, any other
+  passes the exception on with a marker so the search is not redone, the stack trace is not extended twice and the
+  debugger does not see it again. Filters therefore run before every finally between the throw and the catch, and
+  nothing but the search runs for an unhandled exception (CoreCLR runs no finally there either).
+- **`leave`.** Pops the handler of each region it exits, innermost first, and runs the finally of each: the finally
+  gets a continuation register, `leave` stores the index of the code to resume at (the next step of the same
+  `leave`) and jumps to the finally; `endfinally` jumps through the finally's table (`EhTables::conts`).
+  `endfinally` of a fault clause is the same op; a fault is entered only by an unwinding exception.
+- **Exception objects.** Runtime-raised errors build the CoreLib instance directly (`_message`, `_HResult` from a
+  table; no constructor or resource lookup runs), `throw null` raises `NullReferenceException`. The stack trace is
+  an `ObjData::Trace` in the `_stackTrace` field: `THROW` resets it, `Lang::throw_at` appends one frame per frame the
+  exception passes (method and IL offset), `rethrow` keeps it and adds the "end of stack trace from previous
+  location" marker. `System.Exception::GetStackTrace` is replaced by a native (`Runtime::managed_override`, the one
+  hook that swaps an IL method of CoreLib for a native) that prints CoreCLR's `   at Type.Method(Type name)` lines
+  (parameter names from the `Param` table; no file or line, as without a PDB).
+- **Unhandled.** `Unhandled exception. ` plus the managed `ToString()` (the same text built natively when managed
+  code cannot run yet) on stderr, exit code 134. A `StackOverflowException` (frame limit) is not catchable
+  (`Lang::catchable`), runs no finally and prints `Stack overflow.` and the innermost frames.
+- **Type initialisers.** An exception out of a `.cctor` becomes the `TypeInitializationException` that every later
+  access rethrows (`Runtime::type_init_failure`).
+- **Debugger.** `Lang::throw_event`: one `Event::Exception` per throw (a `rethrow` counts as a throw, the internal
+  continuation of an unwind does not), `uncaught` when no catch clause of any frame would take it (filters count as
+  catching without running).
+- **Limits.** A branch from inside a `try` to its own first instruction is rejected (it would push the handler a
+  second time); `PushHandler` reaches its stub with a 16-bit offset (methods over 32k code words fail to translate);
+  the debugging twins of `lumen_vm::instrument` are not used for CIL yet, and the absolute pcs in `EhTables` would
+  have to follow them (`Lang::twin_data`).
+
 ## Hooks left for P1
 
 - `.cctor`: `TypeDesc::{cctor, init}`, `Runtime::ensure_class_init` (called by static-field ops and the first call
   into a type).
-- Runtime-raised errors: `RtExc` and `Runtime::exc` are the one place that builds a thrown value (today a
-  string `System.X: message`); P1-3 makes them real exception objects and adds catch regions (the translator
-  rejects bodies with EH clauses today).
+- Runtime-raised errors: `RtExc` (`NullReference`, `IndexOutOfRange`, `InvalidCast(msg)`, `ArrayTypeMismatch`,
+  `Overflow`, `DivideByZero`, `OutOfMemory`, `Other { type_name, message }`) and `Runtime::exc` build the thrown
+  `System.*Exception` object; every op that can fail returns `Err(rt.exc(..))` (see Exceptions).
 - `resolve_callee` rejects `MethodSpec` and generic parents (P1-4); `kind_of` rejects value types other than
   enums (P1-2).
 - Corelib: `corelib::lookup(key)` is the only seam; the generated `icalls_inventory` lists what Mono's CoreLib

@@ -62,6 +62,7 @@ delegates/local_functions.cs skip not implemented yet (P1)
 delegates/method_groups_and_instance.cs skip not implemented yet (P1)
 delegates/multicast.cs skip not implemented yet (P1)
 ehcore/catch_basic.cs pass
+ehcore/filter_locals.cs pass
 ehcore/finally_order.cs pass
 ehcore/rethrow_filter.cs pass
 ehcore/type_init.cs pass

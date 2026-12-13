@@ -68,6 +68,9 @@ pub const EH_ENTER: u8 = 194;
 /// `endfinally` / `endfault`: `R(A)` is the finally's continuation (a `leave` target index, or
 /// -1 to keep unwinding `R(B)`), aux the finally index.
 pub const ENDFINALLY: u8 = 195;
+/// `endfilter` of a filter proto, before its `Return`: copies the filter's registers `0..aux`
+/// (the arguments and locals of the method it belongs to) back into the frame that owns them.
+pub const ENDFILTER: u8 = 196;
 
 /// The debugger's trap (only in debugging twins; `lumen_vm::bytecode::debug::trap_op`).
 pub const TRAP: u8 = 254;
@@ -89,7 +92,7 @@ pub mod range {
 /// defines yet.
 pub const fn len(op: u8) -> usize {
     match op {
-        ARITH | CONV | CMP | LDSFLD | STSFLD | EH_ENTER | ENDFINALLY => 2,
+        ARITH | CONV | CMP | LDSFLD | STSFLD | EH_ENTER | ENDFINALLY | ENDFILTER => 2,
         _ => 1,
     }
 }
@@ -109,6 +112,7 @@ pub const fn name(op: u8) -> Option<&'static str> {
         RETHROW => "Rethrow",
         EH_ENTER => "EhEnter",
         ENDFINALLY => "EndFinally",
+        ENDFILTER => "EndFilter",
         TRAP => "Trap",
         _ => return None,
     })

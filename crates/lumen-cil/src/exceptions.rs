@@ -104,6 +104,7 @@ pub struct EhState {
     layout: Option<ExcLayout>,
     types: HashMap<String, Option<TypeId>>,
     pub(crate) failed_init: HashMap<TypeId, Value>,
+    filter_frames: Vec<usize>,
 }
 
 thread_local! {
@@ -506,6 +507,16 @@ impl Runtime {
                     None => Err(self.exc(RtExc::InvalidProgram("bad finally continuation".into()))),
                 }
             }
+            extops::ENDFILTER => {
+                let n = i.aux as usize;
+                if let Some(&parent) = self.eh.filter_frames.last() {
+                    let vals: Vec<Value> = (0..n).map(|k| th.slot(cx.base + k).clone()).collect();
+                    for (dst, v) in th.window_mut(parent, parent + n).iter_mut().zip(vals) {
+                        *dst = v;
+                    }
+                }
+                Ok(ExtFlow::Next)
+            }
             op => Err(self.vm_error_bad(op)),
         }
     }
@@ -602,7 +613,9 @@ impl Runtime {
         let mut args: Vec<Value> = (0..nregs).map(|k| th.slot(base + k).clone()).collect();
         args.push(exc.clone());
         let (continuing, target) = (self.eh.continuing, self.eh.target);
+        self.eh.filter_frames.push(base);
         let r = call1(self, th, func.clone(), &args);
+        self.eh.filter_frames.pop();
         self.eh.continuing = continuing;
         self.eh.target = target;
         matches!(r, Ok(v) if v.as_integer().is_some_and(|x| x != 0))
