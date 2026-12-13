@@ -9,7 +9,7 @@ async/async_enumerable.cs pass
 async/async_lambda_closure.cs pass
 async/async_state_machine_locals.cs pass
 async/async_void_and_event.cs pass
-async/cancellation.cs skip not implemented yet (P1)
+async/cancellation.cs pass
 async/completed_task.cs pass
 async/continuations_order.cs pass
 async/custom_awaiter.cs pass
