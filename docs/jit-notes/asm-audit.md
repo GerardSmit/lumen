@@ -181,7 +181,7 @@ not attributable to this audit alone; GDScript and the Python int loop are.
 | JS Richards score | 629-667 | 712-794 |
 
 No wasm timings: the shared JIT does not run on wasm32 (above). The wasm-side changes are
-measured as code size: the GDScript int-loop function goes from ~180 locals to a few dozen,
+measured as code size: the GDScript int-loop function goes from 178 locals (including params) to 123 (most of the rest are values that cross blocks),
 and the `i + 1` guard from 5 instructions to 1.
 
 ## Left (largest first)
