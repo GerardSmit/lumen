@@ -952,6 +952,13 @@ impl Lang for Runtime {
                 }
             }
         }
+        if let Value::Dict(g) = obj {
+            // SAFETY: dictionaries are only borrowed mutably for short writes.
+            if let ObjKind::Dict(d) = unsafe { &payload(g).kind } {
+                let h = ops::key_hash(key);
+                return d.map.find(h, |x| ops::key_eq(x, key)).and_then(|p| d.map.get(p)).map(|e| e.val.clone());
+            }
+        }
         None
     }
 
@@ -970,6 +977,26 @@ impl Lang for Runtime {
                             *slot = val.clone();
                             return true;
                         }
+                    }
+                }
+            }
+        }
+        if let (Value::Dict(g), Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Str(_) | Value::StrName(_)) = (obj, key) {
+            if let Ok(mut b) = g.try_borrow_mut() {
+                if let ObjKind::Dict(d) = &mut b.kind {
+                    if d.key.is_none() && d.val.is_none() && !d.read_only {
+                        let h = ops::key_hash(key);
+                        match d.map.find_or_vacant(h, |x| ops::key_eq(x, key)) {
+                            Ok(p) => {
+                                if let Some(slot) = d.map.val_mut(p) {
+                                    *slot = val.clone();
+                                }
+                            }
+                            Err(vac) => {
+                                d.map.insert_vacant(vac, h, key.clone(), val.clone());
+                            }
+                        }
+                        return true;
                     }
                 }
             }
