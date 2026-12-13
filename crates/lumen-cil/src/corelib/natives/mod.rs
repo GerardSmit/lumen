@@ -19,6 +19,7 @@ mod intrinsics;
 mod math;
 mod runtime;
 mod sys;
+mod win;
 
 fn table() -> &'static Table {
     static TABLE: OnceLock<Table> = OnceLock::new();
@@ -28,6 +29,7 @@ fn table() -> &'static Table {
         math::install(&mut t);
         runtime::install(&mut t);
         sys::install(&mut t);
+        win::install(&mut t);
         t
     })
 }
@@ -37,6 +39,29 @@ pub fn find(key: &str) -> Option<NativeEntry> {
     table().get(key).copied()
 }
 
+/// One internal call of a loaded framework assembly and whether a native serves it.
+pub struct IcallStatus {
+    pub key: String,
+    pub native: Option<String>,
+    pub implemented: bool,
+}
+
+/// Every FCall, QCall and P/Invoke declared by assembly `asm` of `rt`, in metadata order.
+pub fn report(rt: &mut crate::runtime::Runtime, asm: crate::metadata::AsmId) -> Vec<IcallStatus> {
+    let a = rt.ts.universe.get(asm).clone();
+    let mut out = Vec::new();
+    for rid in 1..=a.method_count() {
+        let Ok(row) = a.method_def(rid) else { continue };
+        if row.impl_flags & 0x1000 == 0 && row.flags & 0x2000 == 0 {
+            continue;
+        }
+        let Ok(m) = rt.ts.method_from_def(asm, rid) else { continue };
+        let (native, sig_key, bare) = rt.ts.icall_keys(m);
+        let implemented = find_for(native.as_deref(), &sig_key, &bare).is_some();
+        out.push(IcallStatus { key: native.clone().unwrap_or_else(|| sig_key.clone()), native: native.map(|_| sig_key), implemented });
+    }
+    out
+}
 pub use intrinsics::override_for;
 
 /// Every registered key, for diagnostics and the inventory test.
@@ -125,6 +150,40 @@ mod tests {
         write(&mut rt, b"\n");
         assert_eq!(&*seen.borrow(), "a\u{20ac}\n");
         call_in(&mut rt, "libSystem.Native!SystemNative_Close", &[Value::NInt(stdout)]);
+    }
+
+    #[test]
+    fn windows_console_path_writes_utf8_through_write_file() {
+        let seen = Rc::new(RefCell::new(String::new()));
+        let sink = seen.clone();
+        let mut rt = Runtime::new(Universe::new());
+        rt.capture_output(Box::new(move |s| sink.borrow_mut().push_str(s)));
+        let Value::NInt(out) = call_in(&mut rt, "kernel32!GetStdHandle", &[Value::i4(-11)]) else { panic!("handle") };
+        assert!(matches!(call_in(&mut rt, "kernel32!GetFileType", &[Value::NInt(out)]), Value::I4(w) if w.0 == 3));
+        assert!(matches!(call_in(&mut rt, "kernel32!GetConsoleOutputCP", &[]), Value::I4(w) if w.0 == 65001));
+        let (text, mut written) = ("h\u{e9}llo\n", 0i32);
+        let r = call_in(
+            &mut rt,
+            "kernel32!WriteFile",
+            &[Value::NInt(out), Value::Ptr(text.as_ptr() as usize), Value::i4(text.len() as i32), Value::Ptr(&mut written as *mut i32 as usize), Value::Ptr(0)],
+        );
+        assert!(matches!(r, Value::I4(w) if w.0 == 1));
+        assert_eq!(written as usize, text.len());
+        assert_eq!(&*seen.borrow(), text);
+    }
+
+    #[test]
+    fn windows_environment_and_clock_natives() {
+        let name: Vec<u16> = "LUMEN_CIL_TEST_VAR\0".encode_utf16().collect();
+        let value: Vec<u16> = "forty-two\0".encode_utf16().collect();
+        call("kernel32!SetEnvironmentVariableW", &[Value::Ptr(name.as_ptr() as usize), Value::Ptr(value.as_ptr() as usize)]);
+        let mut buf = [0u16; 32];
+        let n = call("kernel32!GetEnvironmentVariableW", &[Value::Ptr(name.as_ptr() as usize), Value::Ptr(buf.as_mut_ptr() as usize), Value::i4(32)]);
+        assert!(matches!(n, Value::I4(w) if w.0 == 9));
+        assert_eq!(String::from_utf16_lossy(&buf[..9]), "forty-two");
+        let mut counter = 0i64;
+        call("kernel32!QueryPerformanceCounter", &[Value::Ptr(&mut counter as *mut i64 as usize)]);
+        assert!(counter >= 0);
     }
 
     #[test]

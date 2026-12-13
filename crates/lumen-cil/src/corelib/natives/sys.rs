@@ -18,9 +18,15 @@ thread_local! {
     static NEXT_ALIAS: Cell<isize> = const { Cell::new(0x100) };
 }
 
-fn set_errno(e: i32) {
+pub(super) fn set_last_error(e: i32) {
     ERRNO.with(|c| c.set(e));
 }
+
+pub(super) fn last_error() -> i32 {
+    ERRNO.with(Cell::get)
+}
+
+use set_last_error as set_errno;
 
 fn target(fd: isize) -> isize {
     ALIASES.with(|a| a.borrow().get(&fd).copied().unwrap_or(fd))
@@ -203,7 +209,7 @@ pub fn install(table: &mut crate::bind::Table) {
     crate::bind::install::<sys::Module>(table);
 }
 
-fn write_fd(rt: &mut CilCtx, fd: isize, data: &[u8]) -> i32 {
+pub(super) fn write_fd(rt: &mut CilCtx, fd: isize, data: &[u8]) -> i32 {
     match target(fd) {
         1 => {
             rt.write_out_bytes(data);

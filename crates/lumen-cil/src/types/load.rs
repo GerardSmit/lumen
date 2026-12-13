@@ -354,7 +354,14 @@ impl TypeSystem {
                             let md = self.method(m);
                             *md.name == *info.name && self.sigs_match(asm, &sig, md.asm, &md.sig)
                         });
-                        found.map(Callee::Method).ok_or_else(|| format!("method not found: {key}"))
+                        found.map(Callee::Method).ok_or_else(|| {
+                            let note = if crate::corelib::framework::selected() == crate::corelib::framework::FrameworkSource::Trimmed {
+                                " (it is not in the trimmed framework)"
+                            } else {
+                                ""
+                            };
+                            format!("method not found: {key}{note}")
+                        })
                     }
                     _ => Err(format!("unsupported member reference parent for {}", info.name)),
                 }
