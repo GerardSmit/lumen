@@ -245,6 +245,7 @@ fn leafable(op: &Op) -> bool {
             | Op::MakeObject(..)
             | Op::ArgsLen(..)
             | Op::ArgsGet(..)
+            | Op::UpdateNameCached(..)
     )
 }
 

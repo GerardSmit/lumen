@@ -314,7 +314,8 @@ fn generic(l: &mut JsLang, th: &mut JsThread, cx: &ExtCtx<'_, JsLang>) -> Result
 
 /// `ExtJit::Leaf` of `ext::OP_LEAF`: the ops of `translate::leafable` when they neither throw
 /// nor run code (allocations, a cached `instanceof`, a virtual `arguments` object's count and
-/// its elements below the count); anything else declines.
+/// its elements below the count, `++` / `--` of a free name holding a Number through the name
+/// cache); anything else declines.
 pub(super) unsafe extern "C" fn op_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
     let i = &mut (*(lang as *mut JsLang)).0;
     let p = &*(proto as *const lumen_vm::bytecode::Proto<JsLang>);
@@ -323,6 +324,25 @@ pub(super) unsafe extern "C" fn op_leaf(lang: *mut u8, proto: *const u8, pc: u32
     let slots = regs as *const Value;
     let regs = (regs as *mut Value).add(lumen_vm::bytecode::insn::a_of(w));
     let v = match chunk.ops[jpc] {
+        Op::UpdateNameCached(_, c, kind) => {
+            use crate::bytecode::UpdKind;
+            let Some(f) = i.vm_shared.frames.last() else { return 1 };
+            // SAFETY: the frame's environment outlives the op (see `names`).
+            let env = &*(&*f.env as *const crate::interpreter::Env);
+            let Some(Value::Num(old)) = chunk.name_ic_hit(i, env, c) else { return 1 };
+            let new = match kind {
+                UpdKind::PreInc | UpdKind::PostInc | UpdKind::IncDiscard => old + 1.0,
+                UpdKind::PreDec | UpdKind::PostDec | UpdKind::DecDiscard => old - 1.0,
+            };
+            if chunk.store_name_hit(i, env, c, Value::Num(new)).is_err() {
+                return 1;
+            }
+            match kind {
+                UpdKind::PreInc | UpdKind::PreDec => Value::Num(new),
+                UpdKind::PostInc | UpdKind::PostDec => Value::Num(old),
+                UpdKind::IncDiscard | UpdKind::DecDiscard => return 0,
+            }
+        }
         Op::ArgsLen(s, _) => match &*slots.add(s as usize) {
             Value::Num(n) => Value::Num(*n),
             _ => return 1,
