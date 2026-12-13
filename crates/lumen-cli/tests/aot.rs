@@ -174,3 +174,41 @@ fn runtime_import_union_deduplicates_and_rejects_abi_conflicts() {
     }
     std::fs::remove_dir(dir).unwrap();
 }
+
+/// Every shared-VM language: compile to each image tier, hide the source, and run the image
+/// with the output of the source run.
+#[test]
+fn shared_vm_images_run_like_their_sources() {
+    let dir = std::env::temp_dir().join(format!("lumen-aot-vm-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let sources: &[(&str, &str, &[&str])] = &[
+        (
+            "app.luau",
+            "local function fib(n) if n < 2 then return n end return fib(n-1) + fib(n-2) end\nlocal t = {}\nfor i = 1, 2000 do t[i] = i * 0.5 end\nlocal p = {x = 3}\nlocal s = 0\nfor i = 1, #t do s = s + t[i] + p.x end\nprint(fib(15), s, pcall(error, 'e'), ...)\n",
+            &["bc", "mc"],
+        ),
+        (
+            "app.gd",
+            "extends RefCounted\nconst K = [1, 2]\nfunc fib(n: int) -> int:\n\tif n < 2:\n\t\treturn n\n\treturn fib(n - 1) + fib(n - 2)\nfunc main():\n\tvar s := 0.0\n\tfor i in range(2000):\n\t\ts += i * 0.5\n\tprint(fib(15), \" \", s, \" \", K, \" \", Vector2(1, 2))\n",
+            &["bc", "mc"],
+        ),
+        (
+            "app.py",
+            "import sys\nclass P:\n    def __init__(self, x): self.x = x\nprint(sum(i * i for i in range(100)), P(2).x, 2 ** 70, sys.argv[1:])\n",
+            &["bc"],
+        ),
+    ];
+    for (name, src, tiers) in sources {
+        std::fs::write(dir.join(name), src).unwrap();
+        let want = success(cli(&dir, &[name, "a"]));
+        for tier in *tiers {
+            let out = format!("{name}.{tier}.l{tier}");
+            success(cli(&dir, &["compile", name, "--tier", tier, "-o", &out]));
+            let moved = dir.join(format!("{name}.hidden"));
+            std::fs::rename(dir.join(name), &moved).unwrap();
+            assert_eq!(success(cli(&dir, &[&out, "a"])), want, "{name} --tier {tier}");
+            std::fs::rename(&moved, dir.join(name)).unwrap();
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

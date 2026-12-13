@@ -64,24 +64,22 @@ pub fn fingerprint<L: Lang>(codec: &dyn ImageCodec<L>) -> u64 {
     h.0
 }
 
-#[derive(Clone, Copy)]
 struct Fnv(u64);
 
 impl Default for Fnv {
     fn default() -> Self {
-        Fnv(0xcbf2_9ce4_8422_2325)
+        Fnv(lumen_common::fasthash::FNV1A64_OFFSET)
     }
 }
 
 impl Fnv {
+    /// Length-prefixed, so adjacent fields cannot run together.
     fn bytes(&mut self, b: &[u8]) {
-        for &x in b {
-            self.0 = (self.0 ^ x as u64).wrapping_mul(0x0100_0000_01b3);
-        }
-        self.0 = (self.0 ^ 0xff).wrapping_mul(0x0100_0000_01b3);
+        self.u64(b.len() as u64);
+        self.0 = lumen_common::fasthash::fnv1a64(self.0, b);
     }
     fn u64(&mut self, v: u64) {
-        self.bytes(&v.to_le_bytes());
+        self.0 = lumen_common::fasthash::fnv1a64(self.0, &v.to_le_bytes());
     }
 }
 

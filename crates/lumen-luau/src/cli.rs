@@ -119,7 +119,7 @@ pub fn run_command(cmd: Command) -> i32 {
     }
     set_arg_table(&mut rt, &arg0, &cmd.args);
     let script_args: Vec<Value> = cmd.args.iter().map(Value::str).collect();
-    let loaded = if lumen_common::aot::vm_image::is_image(&src) {
+    let loaded = if lumen_common::aot::vm_image::is_vm_image(&src) {
         rt.load_image(&src).map(|(f, _)| f)
     } else {
         rt.load(&src, &chunk)

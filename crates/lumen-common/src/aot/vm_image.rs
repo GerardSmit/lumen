@@ -66,6 +66,21 @@ pub fn is_image(bytes: &[u8]) -> bool {
     Container::parse(bytes).is_ok_and(|c| c.header.codec_version == CODEC)
 }
 
+/// The language of an AOT image: a bytecode image's manifest, a native image's header, else
+/// `None` (a JavaScript bytecode blob or no image).
+pub fn image_language(bytes: &[u8]) -> Option<Language> {
+    match parse(bytes) {
+        Ok(img) => Some(img.language),
+        Err(_) => super::NativeContainer::parse(bytes).ok().map(|c| c.language),
+    }
+}
+
+/// Whether `bytes` is an image the shared VM runs: a bytecode image, or a native image of a
+/// language other than JavaScript.
+pub fn is_vm_image(bytes: &[u8]) -> bool {
+    image_language(bytes).is_some_and(|l| l != Language::JavaScript)
+}
+
 pub fn parse(bytes: &[u8]) -> Result<Image<'_>, &'static str> {
     let c = Container::parse(bytes)?;
     if c.header.codec_version != CODEC {

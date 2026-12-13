@@ -426,6 +426,8 @@ struct Dec<'a> {
     rt: &'a mut Runtime,
     objs: Vec<Gc<Obj>>,
     kinds: Vec<u8>,
+    /// Every prototype decoded, in image order.
+    protos: Vec<Rc<lumen_vm::bytecode::Proto<Runtime>>>,
 }
 
 impl Dec<'_> {
@@ -512,6 +514,7 @@ impl Dec<'_> {
             S_FUNC | S_COFUNC => {
                 let bytes = r.bytes()?;
                 let proto = image::decode(bytes, self)?;
+                self.protos.push(proto.clone());
                 let upvals = (0..r.count()?).map(|_| self.value(r)).collect::<Result<Vec<_>, _>>()?;
                 let f = GdFn { cl: Closure { proto, upvals: upvals.into() } };
                 g.borrow_mut().kind = if kind == S_COFUNC { ObjKind::CoClosure(f) } else { ObjKind::Closure(f) };
@@ -723,8 +726,32 @@ pub fn encode(rt: &Runtime, entry: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Load an image's scripts into `rt` (registered as loaded, static initializers run in the
-/// order they were compiled); the entry script's class.
+/// order they were compiled); the entry script's class. A native image's code is installed
+/// before anything runs.
 pub fn load(rt: &mut Runtime, bytes: &[u8]) -> Result<Value, String> {
+    let (bc, native) = match lumen_vm::bytecode::jit::aot::parts(bytes) {
+        Ok((Language::GDScript, bc, meta)) => (bc, Some(meta)),
+        Ok(_) => return Err("not a GDScript image".into()),
+        Err(_) => (bytes, None),
+    };
+    let (roots, protos) = decode(rt, bc)?;
+    if let Some(meta) = native {
+        let all: Vec<_> = protos.iter().flat_map(lumen_vm::bytecode::jit::aot::tree).collect();
+        lumen_vm::bytecode::jit::aot::install(rt, &all, bytes, meta, lumen_version(), fingerprint());
+    }
+    let mut entry = Value::Nil;
+    for (path, v) in roots {
+        rt.scripts.insert(path, v.clone());
+        crate::compile::run_static_init(rt, &v);
+        entry = v;
+    }
+    Ok(entry)
+}
+
+/// The root script classes of a bytecode image (by path, in load order) and its prototypes, in
+/// image order. Nothing is registered or run but the native class lookups.
+#[allow(clippy::type_complexity)]
+fn decode(rt: &mut Runtime, bytes: &[u8]) -> Result<(Vec<(Rc<str>, Value)>, Vec<Rc<lumen_vm::bytecode::Proto<Runtime>>>), String> {
     let img = vm_image::parse(bytes)?;
     if img.language != Language::GDScript {
         return Err("not a GDScript bytecode image".into());
@@ -758,7 +785,12 @@ pub fn load(rt: &mut Runtime, bytes: &[u8]) -> Result<Value, String> {
         };
         shells.push((kind, g));
     }
-    let mut dec = Dec { rt, objs: shells.iter().map(|(_, g)| g.clone()).collect(), kinds: shells.iter().map(|(k, _)| *k).collect() };
+    let mut dec = Dec {
+        rt,
+        objs: shells.iter().map(|(_, g)| g.clone()).collect(),
+        kinds: shells.iter().map(|(k, _)| *k).collect(),
+        protos: Vec::new(),
+    };
     for (kind, g) in &shells {
         let body = r.bytes()?;
         let mut br = Reader::new(body);
@@ -770,15 +802,31 @@ pub fn load(rt: &mut Runtime, bytes: &[u8]) -> Result<Value, String> {
     if !r.is_empty() {
         return Err("trailing bytes after the class graph".into());
     }
-    let mut entry = Value::Nil;
-    for (path, i) in roots {
-        let g = dec.objs.get(i).cloned().ok_or("root out of range")?;
-        let v = Value::Class(g);
-        dec.rt.scripts.insert(path, v.clone());
-        crate::compile::run_static_init(dec.rt, &v);
-        entry = v;
-    }
-    Ok(entry)
+    let roots = roots
+        .into_iter()
+        .map(|(path, i)| Ok((path, Value::Class(dec.objs.get(i).cloned().ok_or("root out of range")?))))
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok((roots, dec.protos))
+}
+
+/// Compile the script at `path` and every script it loads into a native image (AOT-MC); also
+/// the functions left to the interpreter and the JIT. No image when no function compiled.
+#[allow(clippy::type_complexity)]
+pub fn compile_native(path: &Path) -> Result<(Option<Vec<u8>>, Vec<(String, String)>), String> {
+    use lumen_vm::bytecode::jit::aot;
+    let bc = compile_file(path)?;
+    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let mut decoded = |rt: &mut Runtime| -> Result<Vec<_>, String> {
+        crate::cli::setup_project(rt, &dir);
+        crate::bind::enter(rt);
+        let (_, protos) = decode(rt, &bc)?;
+        Ok(protos.iter().flat_map(aot::tree).collect())
+    };
+    let mut rt = Runtime::new();
+    let a = decoded(&mut rt)?;
+    let mut twin = Runtime::new();
+    let b = decoded(&mut twin)?;
+    aot::encode(&rt, Language::GDScript, lumen_version(), fingerprint(), &bc, &a, &b)
 }
 
 /// Compile the script at `path` and every script it loads into an image.

@@ -87,10 +87,28 @@ fn luau(path: &str, native: bool) -> Result<Vec<u8>, String> {
     let src = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let mut rt = lumen_luau::Runtime::new();
     let chunk = format!("@{path}");
-    if native {
-        return Err(format!("{path}: Luau native images are not implemented"));
+    if !native {
+        return rt.compile_image(&src, &chunk).map_err(|e| e.message());
     }
-    rt.compile_image(&src, &chunk).map_err(|e| e.message())
+    let (image, skipped) = rt.compile_native_image(&src, &chunk).map_err(|e| e.message())?;
+    report_skipped(&skipped);
+    match image {
+        Some(image) => Ok(image),
+        None => {
+            eprintln!("warning: no function compiled to native code; writing a bytecode image");
+            rt.compile_image(&src, &chunk).map_err(|e| e.message())
+        }
+    }
+}
+
+/// Functions a native image leaves to the interpreter, under `LUMEN_VM_JIT_LOG`.
+#[allow(dead_code)]
+fn report_skipped(skipped: &[(String, String)]) {
+    if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() {
+        for (name, why) in skipped {
+            eprintln!("[aot] {name}: interpreted ({why})");
+        }
+    }
 }
 
 #[cfg(not(feature = "luau"))]
@@ -100,10 +118,18 @@ fn luau(_: &str, _: bool) -> Result<Vec<u8>, String> {
 
 #[cfg(feature = "gdscript")]
 fn gdscript(path: &str, native: bool) -> Result<Vec<u8>, String> {
-    if native {
-        return Err(format!("{path}: GDScript native images are not implemented"));
+    if !native {
+        return lumen_gdscript::image::compile_file(Path::new(path));
     }
-    lumen_gdscript::image::compile_file(Path::new(path))
+    let (image, skipped) = lumen_gdscript::image::compile_native(Path::new(path))?;
+    report_skipped(&skipped);
+    match image {
+        Some(image) => Ok(image),
+        None => {
+            eprintln!("warning: no function compiled to native code; writing a bytecode image");
+            lumen_gdscript::image::compile_file(Path::new(path))
+        }
+    }
 }
 
 #[cfg(not(feature = "gdscript"))]
@@ -128,14 +154,7 @@ fn python(_: &str, _: bool) -> Result<Vec<u8>, String> {
 /// `None` for JavaScript blobs.
 pub fn run_embedded(blob: &[u8], args: &[String]) -> Option<i32> {
     use lumen_common::aot::{vm_image, Language};
-    let language = match vm_image::parse(blob) {
-        Ok(img) => img.language,
-        Err(_) if blob.get(8..12) == Some(&7u32.to_le_bytes()[..]) => {
-            vm_image::language_from_tag(u32::from_le_bytes(blob.get(48..52)?.try_into().ok()?))?
-        }
-        Err(_) => return None,
-    };
-    match language {
+    match vm_image::image_language(blob)? {
         Language::JavaScript => None,
         #[cfg(feature = "luau")]
         Language::Luau => Some(lumen_luau::cli::run_image(blob, args)),

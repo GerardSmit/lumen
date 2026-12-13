@@ -441,19 +441,50 @@ impl Runtime {
     /// Load a bytecode image as a function in the current global environment; also returns
     /// the chunk name it was compiled under.
     pub fn load_image(&mut self, bytes: &[u8]) -> LResult<(Value, String)> {
+        let (bc, native) = match lumen_vm::bytecode::jit::aot::parts(bytes) {
+            Ok((lumen_common::aot::Language::Luau, bc, meta)) => (bc, Some((bytes, meta))),
+            Ok(_) => return Err(LuauError::rt("not a Luau image")),
+            Err(_) => (bytes, None),
+        };
         let interned = InternScope::new();
-        let (p, chunk) = crate::image::decode(bytes).map_err(LuauError::rt)?;
+        let (p, chunk) = crate::image::decode(bc).map_err(LuauError::rt)?;
         drop(interned);
-        Ok((self.load_proto(p), chunk))
+        Ok((self.load_proto_native(p, native), chunk))
+    }
+
+    /// Compile `src` to a native image (AOT-MC); also the functions left to the interpreter
+    /// and the JIT. No image when no function compiled.
+    pub fn compile_native_image(&mut self, src: &[u8], chunk: &str) -> LResult<(Option<Vec<u8>>, Vec<(String, String)>)> {
+        use lumen_vm::bytecode::jit::aot;
+        let bc = self.compile_image(src, chunk)?;
+        let interned = InternScope::new();
+        let a = crate::image::decode(&bc).map_err(LuauError::rt)?.0;
+        let b = crate::image::decode(&bc).map_err(LuauError::rt)?.0;
+        drop(interned);
+        native_hints(self, &a, self.native_all);
+        native_hints(self, &b, self.native_all);
+        let (fp, version) = (crate::image::fingerprint(), crate::image::lumen_version());
+        aot::encode(self, lumen_common::aot::Language::Luau, version, fp, &bc, &aot::tree(&a), &aot::tree(&b)).map_err(LuauError::rt)
     }
 
     /// A compiled or decoded main prototype as a function in the current global environment.
-    fn load_proto(&mut self, mut p: Rc<Proto<Runtime>>) -> Value {
+    fn load_proto(&mut self, p: Rc<Proto<Runtime>>) -> Value {
+        self.load_proto_native(p, None)
+    }
+
+    /// [`Runtime::load_proto`], installing the code of native image `native` (the image and its
+    /// metadata) the prototypes were decoded from.
+    fn load_proto_native(&mut self, mut p: Rc<Proto<Runtime>>, native: Option<(&[u8], &[u8])>) -> Value {
         let env = self.globals.clone();
         if table(&env).safeenv {
             self.resolve_imports(&mut p, &env);
         }
         native_hints(self, &p, self.native_all);
+        if let Some((image, meta)) = native {
+            let protos = lumen_vm::bytecode::jit::aot::tree(&p);
+            let (fp, version) = (crate::image::fingerprint(), crate::image::lumen_version());
+            lumen_vm::bytecode::jit::aot::install(self, &protos, image, meta, version, fp);
+        }
         lumen_vm::bytecode::debug::loaded(self, &p);
         new_function(p, Vec::new(), Some(env))
     }

@@ -197,7 +197,7 @@ pub fn run_deferred(rt: &mut Runtime) {
 /// Run a script file: instantiate it and call `main()` (or `test()`).
 pub fn run_file(path: &Path) -> i32 {
     if let Ok(bytes) = std::fs::read(path) {
-        if lumen_common::aot::vm_image::is_image(&bytes) {
+        if lumen_common::aot::vm_image::is_vm_image(&bytes) {
             return run_image(&bytes, path.parent().unwrap_or(Path::new("")));
         }
     }

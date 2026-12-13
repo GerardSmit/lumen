@@ -52,13 +52,7 @@ impl Lang {
     fn of_image(path: &str) -> Option<Lang> {
         use lumen_common::aot::{vm_image, Language};
         let bytes = std::fs::read(path).ok()?;
-        let language = match vm_image::parse(&bytes) {
-            Ok(img) => img.language,
-            Err(_) if bytes.get(8..12) == Some(&7u32.to_le_bytes()[..]) => bytes
-                .get(48..52)
-                .and_then(|b| vm_image::language_from_tag(u32::from_le_bytes(b.try_into().ok()?)))?,
-            Err(_) => Language::JavaScript,
-        };
+        let language = vm_image::image_language(&bytes).unwrap_or(Language::JavaScript);
         Some(match language {
             Language::JavaScript => Lang::Js,
             Language::Python => Lang::Py,

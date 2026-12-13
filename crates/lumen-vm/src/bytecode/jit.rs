@@ -42,6 +42,7 @@
 //! returns what its caller wants pops its own frame (`EXIT_DONE`). A callee that exits any other
 //! way stays innermost: its callers exit after it and the interpreter continues them in order.
 
+pub mod aot;
 mod analyze;
 mod helpers;
 mod hint;
@@ -1223,6 +1224,7 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: 
         widen_regs: j.widen_regs.get(),
         speculate: !j.hint.eager.get(),
         call_epoch: lang.jit_call_epoch() as usize,
+        aot: false,
     };
     let built = match translate::build(p, &hints) {
         Ok(b) => b,
@@ -1312,25 +1314,18 @@ fn install<L: Lang>(
             let mut s = p.jit.starved.get();
             s.clear();
             p.jit.starved.set(s);
-            let old = p.jit.native.replace(Some(Rc::new(Native {
-                _keep: l.keep,
-                entry: l.entry,
-                osr: rest.osr,
-                guarded: rest.guarded,
-                read_guards: rest.read_guards,
-                entries: rest.entries,
-                _cells: rest.cells,
-            })));
-            if let Some(old) = old {
-                p.jit.old.borrow_mut().push(old);
-            }
-            if !p.vararg && !p.bind {
-                p.jit.dconsts.set(p.consts.as_ptr() as usize);
-                p.jit.dentry.set(l.entry);
-            }
-            p.jit.entry_fails.set(0);
-            p.tier.fstate.set(FS_CODE);
-            p.tier.has_code.set(true);
+            place(
+                p,
+                Native {
+                    _keep: l.keep,
+                    entry: l.entry,
+                    osr: rest.osr,
+                    guarded: rest.guarded,
+                    read_guards: rest.read_guards,
+                    entries: rest.entries,
+                    _cells: rest.cells,
+                },
+            );
         }
         Err(e) if e == lumen_os::jitmem::EXEC_EXHAUSTED => {
             let mut s = p.jit.starved.get();
@@ -1347,6 +1342,22 @@ fn install<L: Lang>(
             p.tier.fstate.set(FS_DEAD);
         }
     }
+}
+
+/// Make `code` the native code of `p`.
+fn place<L: Lang>(p: &Proto<L>, code: Native) {
+    let entry = code.entry;
+    let old = p.jit.native.replace(Some(Rc::new(code)));
+    if let Some(old) = old {
+        p.jit.old.borrow_mut().push(old);
+    }
+    if !p.vararg && !p.bind {
+        p.jit.dconsts.set(p.consts.as_ptr() as usize);
+        p.jit.dentry.set(entry);
+    }
+    p.jit.entry_fails.set(0);
+    p.tier.fstate.set(FS_CODE);
+    p.tier.has_code.set(true);
 }
 
 /// The instruction at `pc` of `p` (verified code).
