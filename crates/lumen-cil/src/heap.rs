@@ -1,0 +1,142 @@
+//! Heap objects: one payload type ([`Obj`]) for every CIL object kind, allocated in the shared
+//! `lumen_vm` heap of the current thread and collected by the shared cycle collector.
+//!
+//! A managed object is `Obj { ty, data: ObjData::Fields(slots) }`: a type handle and one value
+//! slot per instance field, in layout order (`FieldDesc::slot`). Slots hold stack-typed values
+//! (`int32` for every narrow integer), so loads and stores need no per-field decode. P1-1 adds
+//! the array and boxed-value kinds, P1-2 the by-value struct storage, P1-5 delegates; each is a
+//! new [`ObjData`] variant with its `trace` / `clear` arms below.
+
+use std::cell::OnceCell;
+use std::rc::Rc;
+
+use lumen_vm::bytecode::Closure;
+use lumen_vm::collect::{collect, CollectHost, Stats};
+use lumen_vm::heap::{Gc, GcBox, GcPayload, GcScratch, Heap, Visitor};
+
+use crate::runtime::Runtime;
+use crate::types::{MethodId, TypeId};
+use crate::value::Value;
+
+/// A native: the arguments (`this` first for instance methods). Void natives return `Null`.
+pub type NativeEntry = fn(&mut Runtime, &[Value]) -> Result<Value, Value>;
+
+/// A managed method as a callable value. The closure is built the first time the method is
+/// called (translation is lazy); until then the value is `Callee::Other` and `call_other`
+/// translates it and retries.
+pub struct MethodFn {
+    pub method: MethodId,
+    pub closure: OnceCell<Closure<Runtime>>,
+}
+
+pub struct NativeFn {
+    pub f: NativeEntry,
+    pub name: Rc<str>,
+}
+
+pub enum ObjData {
+    Fields(Box<[Value]>),
+    Method(MethodFn),
+    Native(NativeFn),
+    Cell(Value),
+}
+
+pub struct Obj {
+    scratch: GcScratch,
+    pub ty: TypeId,
+    pub data: ObjData,
+}
+
+/// The type handle of objects that are not instances of a managed type (functions, cells).
+pub const NO_TYPE: TypeId = TypeId(u32::MAX);
+
+impl Obj {
+    pub fn new(ty: TypeId, data: ObjData) -> Obj {
+        Obj { scratch: GcScratch::new(), ty, data }
+    }
+}
+
+#[inline]
+fn val<V: Visitor<Obj>>(x: &Value, v: &mut V) {
+    match x {
+        Value::Obj(g) | Value::Func(g) | Value::Cell(g) => v.strong(g),
+        _ => {}
+    }
+}
+
+// SAFETY: `scratch` is a `GcScratch` field; the default single slot class is used.
+unsafe impl GcPayload for Obj {
+    const SCRATCH_OFFSET: usize = std::mem::offset_of!(Obj, scratch);
+
+    fn trace<V: Visitor<Self>>(&self, _from: usize, _limit: usize, v: &mut V) -> Option<usize> {
+        match &self.data {
+            ObjData::Fields(f) => f.iter().for_each(|x| val(x, v)),
+            ObjData::Method(m) => {
+                if let Some(c) = m.closure.get() {
+                    c.upvals.iter().for_each(|x| val(x, v));
+                    c.proto.consts.iter().for_each(|x| val(x, v));
+                }
+            }
+            ObjData::Native(_) => {}
+            ObjData::Cell(x) => val(x, v),
+        }
+        None
+    }
+
+    fn clear(&mut self) {
+        match &mut self.data {
+            ObjData::Fields(f) => drop(std::mem::take(f)),
+            ObjData::Method(m) => drop(m.closure.take()),
+            ObjData::Native(_) => {}
+            ObjData::Cell(x) => *x = Value::Null,
+        }
+    }
+
+    fn sweep_weak(&mut self, _is_garbage: impl FnMut(&GcBox<Self>) -> bool) {}
+}
+
+pub struct HeapState {
+    pub heap: Heap<Obj>,
+}
+
+#[allow(clippy::arc_with_non_send_sync)]
+fn new_heap_state() -> std::sync::Arc<HeapState> {
+    std::sync::Arc::new(HeapState {
+        // SAFETY: the heap lives in the `Arc` before it allocates.
+        heap: unsafe { Heap::new() },
+    })
+}
+
+lumen_vm::thread_state! {
+    /// The current thread's CIL heap.
+    pub struct CilHeap: HeapState = new_heap_state();
+}
+
+#[inline]
+pub fn alloc(ty: TypeId, data: ObjData) -> Gc<Obj> {
+    CilHeap::with(|s| s.heap.alloc_box(Obj::new(ty, data)))
+}
+
+/// A zero-initialised instance of `ty` with `slots` fields holding `defaults`.
+pub fn alloc_instance(ty: TypeId, defaults: Vec<Value>) -> Gc<Obj> {
+    alloc(ty, ObjData::Fields(defaults.into_boxed_slice()))
+}
+
+/// The payload of `g`, without a borrow guard.
+///
+/// # Safety
+/// No mutable borrow of the object is live while the reference is used.
+#[inline(always)]
+pub unsafe fn payload(g: &Gc<Obj>) -> &Obj {
+    &*(**g).as_ptr()
+}
+
+#[derive(Default)]
+pub struct CilCollect;
+
+impl CollectHost<Obj> for CilCollect {}
+
+/// Run the shared cycle collector over the current thread's heap.
+pub fn collect_garbage() -> Stats {
+    CilHeap::with(|s| collect(&s.heap, &mut CilCollect))
+}
