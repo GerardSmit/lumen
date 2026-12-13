@@ -1727,6 +1727,13 @@ impl Lang for Runtime {
     fn frame_pool(&mut self) -> Option<&mut lumen_vm::exec::FramePool<Value>> {
         None
     }
+
+    const FRAME_CATCH: bool = true;
+
+    #[inline]
+    fn frame_catch(p: &lumen_vm::bytecode::Proto<Self>) -> Option<(usize, u8)> {
+        p.data.catch
+    }
 }
 
 /// `match` literal comparison: same type (String and StringName alike) and equal.

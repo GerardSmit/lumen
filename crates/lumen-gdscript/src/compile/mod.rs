@@ -45,6 +45,9 @@ pub struct GdProto {
     pub ret: TypeSpec,
     /// Names for the debugger's locals (register, name).
     pub locals: Vec<(u8, Rc<str>)>,
+    /// Where a run-time error lands (pc, register): the implicit `return null`, so the
+    /// function returns null and its caller continues, as in Godot.
+    pub catch: Option<(usize, u8)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,6 +245,7 @@ struct FnState {
     debug_locals: Vec<(u8, Rc<str>)>,
     /// `true` inside a static variable initializer (calling instance methods is an error).
     static_init: bool,
+    catch: Option<(usize, u8)>,
 }
 
 pub struct Compiler<'r> {
@@ -1227,6 +1231,7 @@ impl<'r> Compiler<'r> {
             accessor_of: None,
             debug_locals: Vec::new(),
             static_init: false,
+            catch: None,
         }
     }
 
@@ -1238,7 +1243,6 @@ impl<'r> Compiler<'r> {
         let mut f = self.new_fn(name, 1, id, is_static, false);
         f.static_init = is_static;
         self.funcs.push(f);
-        self.handler_prologue();
         for v in vars {
             let Some(init) = &v.value else { continue };
             if v.annotations.iter().any(|a| &*a.name == "onready") {
@@ -1277,9 +1281,7 @@ impl<'r> Compiler<'r> {
             self.f().b.abc(Op::Call, base, 2, 1);
             self.f().top = mark;
         }
-        let r = self.alloc();
-        self.f().b.abc(Op::LoadNil, r, 0, 0);
-        self.f().b.abc(Op::Return, r, 2, 0);
+        self.implicit_return();
         self.finish_fn(id, None)
     }
 
@@ -1451,7 +1453,6 @@ impl<'r> Compiler<'r> {
                 pending: false,
             });
         }
-        self.handler_prologue();
         // Defaults (evaluated in the callee when the argument was not passed) and parameter
         // conversions.
         let argc = (nparams - 1) as u8;
@@ -1499,10 +1500,8 @@ impl<'r> Compiler<'r> {
         }
         self.block(&f.body)?;
         // Implicit `return` (null; typed non-void functions error unless every path returns).
-        let r = self.alloc();
         self.f().b.line(f.end_line.max(f.line));
-        self.f().b.abc(Op::LoadNil, r, 0, 0);
-        self.f().b.abc(Op::Return, r, 2, 0);
+        self.implicit_return();
         if !ret.is_variant() && !matches!(ret, TypeSpec::Void) && !lambda && !always_returns(&f.body) && !f.bodyless {
             self.error(f.line, "Not all code paths return a value.");
         }
@@ -1510,17 +1509,14 @@ impl<'r> Compiler<'r> {
         Ok(())
     }
 
-    /// Every function starts a protected region: a run-time error aborts the function (which
-    /// returns null) and the caller continues, as in Godot.
-    fn handler_prologue(&mut self) {
-        let r = self.f().top;
-        self.f().b.reserve(r + 1);
-        let l = self.f().b.jump(Op::PushHandler, r);
-        let skip = self.f().b.jump(Op::Jump, 0);
-        self.f().b.here(l).ok();
+    /// The `return null` ending every function, which is also where a run-time error lands
+    /// (`Lang::frame_catch`).
+    fn implicit_return(&mut self) {
+        let r = self.alloc();
+        let pc = self.f().b.pc();
+        self.f().catch = Some((pc, r));
         self.f().b.abc(Op::LoadNil, r, 0, 0);
         self.f().b.abc(Op::Return, r, 2, 0);
-        self.f().b.here(skip).ok();
     }
 
     /// Finish the function on top of the stack into a function value.
@@ -1535,7 +1531,7 @@ impl<'r> Compiler<'r> {
     }
 
     fn build_proto(&mut self, st: FnState, f: Option<&Rc<Func>>) -> Option<lumen_vm::bytecode::Proto<Runtime>> {
-        let FnState { mut b, upvals, name, types, coroutine, is_static, ret, debug_locals, .. } = st;
+        let FnState { mut b, upvals, name, types, coroutine, is_static, ret, debug_locals, catch, .. } = st;
         b.upvals(upvals.len() as u8);
         b.upval_names(upvals.iter().map(|u| lumen_vm::bytecode::debug::UpvalName { name: u.0.clone(), cell: false }).collect());
         let (nuser, required, rest) = match f {
@@ -1553,6 +1549,7 @@ impl<'r> Compiler<'r> {
             is_static,
             ret,
             locals: debug_locals,
+            catch,
         };
         match b.finish(data) {
             Ok(p) => {
