@@ -521,3 +521,85 @@ fn js_unicode_flag_selects_full_folding() {
     let legacy = js::compile("\u{17f}".chars().collect(), &js::Flags::parse("i").unwrap()).unwrap();
     assert_eq!(find(&legacy, "S"), None);
 }
+
+fn js_regex(pattern: &str, flags: &str) -> Regex {
+    js::compile(pattern.chars().collect(), &js::Flags::parse(flags).unwrap()).unwrap()
+}
+
+fn js_exec(re: &Regex, text: &str, opts: ExecOptions) -> Option<Captures> {
+    re.exec_str(text, opts).unwrap()
+}
+
+#[test]
+fn assertions_filter_search_starts_but_still_check_each_candidate() {
+    let text = "xaa xab ab";
+    for (pattern, span) in [
+        (r"\bab", Some((8, 10))),
+        (r"\Bab", Some((5, 7))),
+        (r"(?<=x)ab", Some((5, 7))),
+        (r"(?<!x)ab", Some((8, 10))),
+        (r"(?=ab)aa", None),
+        (r"(?!aa)a", Some((2, 3))),
+        (r"\b(?:ab|)", Some((0, 0))),
+        (r"(?=x)|ab", Some((0, 0))),
+    ] {
+        let re = js_regex(pattern, "");
+        let found = js_exec(&re, text, ExecOptions::search(0)).and_then(|m| m[0]);
+        assert_eq!(found, span, "{pattern}");
+    }
+    let re = js_regex(r"(?=(ab))a", "y");
+    assert!(js_exec(&re, text, ExecOptions::anchored(4)).is_none());
+    let caps = js_exec(&re, text, ExecOptions::anchored(5)).unwrap();
+    assert_eq!(caps[0], Some((5, 6)));
+    assert_eq!(caps[1], Some((5, 7)));
+}
+
+#[test]
+fn repeated_dot_respects_all_line_terminators_and_scoped_flags() {
+    for separator in ["\n", "\r", "\u{2028}", "\u{2029}"] {
+        let text = format!("a{separator}b");
+        for pattern in [r"^.+$", r"^.*?b$", r"^.{3}$", r"(?=.{2})a", r"(?<=.{2})b"] {
+            for (flags, matches) in [("", false), ("s", true)] {
+                let re = js_regex(pattern, flags);
+                assert_eq!(
+                    js_exec(&re, &text, ExecOptions::search(0)).is_some(),
+                    matches,
+                    "{pattern}"
+                );
+            }
+        }
+        for (pattern, flags, matches) in [(r"^(?s:.*)b", "", true), (r"^(?-s:.*)b", "s", false)] {
+            let re = js_regex(pattern, flags);
+            assert_eq!(
+                js_exec(&re, &text, ExecOptions::search(0)).is_some(),
+                matches
+            );
+        }
+    }
+}
+
+#[test]
+fn lazy_repeat_bounds_and_reverse_backreferences() {
+    let text = "ab12abX";
+    for pattern in [
+        r"(?<=\1.*?(ab))X",
+        r"(?<=\1.{1,2}?(ab))X",
+        r"(?<=\k<t>.*?(?:(?<t>ab)|(?<t>cd)))X",
+    ] {
+        let re = js_regex(pattern, "");
+        let m = js_exec(&re, text, ExecOptions::search(0)).unwrap();
+        assert_eq!(m[0], Some((6, 7)), "{pattern}");
+        assert_eq!(m[1], Some((4, 6)), "{pattern}");
+    }
+    for (pattern, span) in [
+        (r"^a.*?b", Some((0, 2))),
+        (r"^a.{1,3}?b", None),
+        (r"^a.{1,4}?b", Some((0, 6))),
+        (r"^a.{0,0}?b", Some((0, 2))),
+        (r"^a\d*?X", None),
+    ] {
+        let re = js_regex(pattern, "");
+        let found = js_exec(&re, text, ExecOptions::search(0)).and_then(|m| m[0]);
+        assert_eq!(found, span, "{pattern}");
+    }
+}

@@ -342,7 +342,9 @@ impl<I: ReInput> Matcher<I> {
                     }
                     match (self.caps[2 * group], self.caps[2 * group + 1]) {
                         (Some(a), Some(b)) if a != b => {
-                            let first = self.input.at(a.min(b));
+                            let first =
+                                self.input
+                                    .at(if self.back { a.max(b) - 1 } else { a.min(b) });
                             return Some(
                                 self.step(pos)
                                     .is_some_and(|(found, _)| self.eqc_uu(found, first)),
@@ -368,7 +370,7 @@ impl<I: ReInput> Matcher<I> {
                     });
                     match captured {
                         Some((a, b)) if a != b => {
-                            let first = self.input.at(a);
+                            let first = self.input.at(if self.back { b - 1 } else { a });
                             return Some(
                                 self.step(pos)
                                     .is_some_and(|(found, _)| self.eqc_uu(found, first)),
