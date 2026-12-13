@@ -229,8 +229,11 @@ impl Runtime {
         self.ts.ty(t).init.set(if r.is_ok() { InitState::Done } else { InitState::Failed });
         match r {
             Ok(_) => Ok(()),
-            Err(_inner) => {
+            Err(inner) => {
                 let name = self.ts.ty(t).name.to_string();
+                if std::env::var_os("LUMEN_CIL_DEBUG").is_some() {
+                    eprintln!("[cctor of {name} failed: {inner:?}]");
+                }
                 Err(self.exc(RtExc::TypeInitialization(name)))
             }
         }
