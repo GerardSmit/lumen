@@ -58,7 +58,7 @@ impl ByteStr {
     /// The content as text, when it is valid UTF-8.
     #[inline]
     pub fn to_str(&self) -> Option<&str> {
-        std::str::from_utf8(self.as_bytes()).ok()
+        lumen_common::utf::from_utf8(self.as_bytes()).ok()
     }
 
     /// The byte length (no flattening).

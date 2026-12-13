@@ -5,11 +5,17 @@
 # Needs the wasm32-unknown-unknown target and a wasm-bindgen CLI matching the pinned
 # `wasm-bindgen` crate version (0.2.127). Run from anywhere; the cargo wrapper in the monorepo
 # root is used when present.
+#   LUMEN_WASM_SIMD=0 ./build.sh   without wasm simd128 (engines older than Safari 16.4 /
+#                                  Chrome 91 / Firefox 89); scalar code paths, same API
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 lumen="$(cd "$here/../.." && pwd)"
 profile="${PROFILE:-fast}"
 mode="${1:-web}"
+if [ "${LUMEN_WASM_SIMD:-1}" = 0 ]; then
+  # RUSTFLAGS replaces .cargo/config.toml's target rustflags, so repeat the ones still wanted.
+  export RUSTFLAGS="-C link-arg=--growable-table"
+fi
 
 if [ -f "$lumen/../../scripts/cargo-bounded.py" ]; then
   root="$(cd "$lumen/../.." && pwd)"

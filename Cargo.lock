@@ -1436,6 +1436,7 @@ dependencies = [
  "sha2",
  "sha3",
  "shiguredo_mp4",
+ "simdutf8",
  "sm3",
  "subtle",
  "tiny-skia-path",
