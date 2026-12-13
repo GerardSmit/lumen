@@ -1658,6 +1658,7 @@ dependencies = [
  "libsqlite3-sys",
  "lumen",
  "lumen-aot",
+ "lumen-codegen",
  "lumen-bind",
  "lumen-common",
  "lumen-crypto",

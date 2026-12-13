@@ -65,6 +65,8 @@ digest = "0.10"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 libsqlite3-sys = { version = "0.37", optional = true, features = ["bundled", "column_metadata"] }
 lumen-tls = { path = "../lumen-tls" }
+# bun:ffi: native call and callback thunks.
+lumen-codegen = { path = "../lumen-codegen" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }
