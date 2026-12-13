@@ -222,6 +222,14 @@ impl<L: Lang> Tr<'_, '_, L> {
                     let v = self.fb.binary(bop, x, y);
                     *env.get_mut(ia)? = Some(Iv::Num(v));
                 }
+                Op::Neg if !stored => {
+                    let x = self.entry_value(q, &mut env, ib, a, nargs, stored, bail)?;
+                    let x = self.value_num(x, bail)?;
+                    // `-0.0 - x` is the negation of every number, zeros and NaN included.
+                    let zero = self.fb.f64const(-0.0);
+                    let v = self.fb.binary(BinaryOp::Fsub, zero, x);
+                    *env.get_mut(ia)? = Some(Iv::Num(v));
+                }
                 op @ (Op::Lt | Op::Le | Op::Gt | Op::Ge) if !stored => {
                     let x = self.entry_value(q, &mut env, ib, a, nargs, stored, bail)?;
                     let x = self.value_num(x, bail)?;
@@ -459,7 +467,7 @@ fn leaf_refusal<L: Lang>(q: &Proto<L>) -> Option<String> {
             Some(
                 Op::Nop | Op::Move | Op::LoadNil | Op::LoadBool | Op::LoadK | Op::GetField | Op::GetIndex | Op::SetField
                 | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::AddK | Op::SubK | Op::MulK | Op::DivK | Op::Lt | Op::Le
-                | Op::Gt | Op::Ge | Op::Not | Op::Jump | Op::JumpX | Op::JumpIf | Op::JumpIfNot | Op::JumpIfEq | Op::JumpIfNe
+                | Op::Gt | Op::Ge | Op::Not | Op::Neg | Op::Jump | Op::JumpX | Op::JumpIf | Op::JumpIfNot | Op::JumpIfEq | Op::JumpIfNe
                 | Op::JumpIfLt | Op::JumpIfLe | Op::JumpIfGt | Op::JumpIfGe,
             ) => {}
             Some(op) => return Some(format!("has {op:?} at {at}")),
