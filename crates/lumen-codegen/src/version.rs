@@ -24,9 +24,10 @@
 //! A new block `P'` takes the header's parameters, computes the invariant instructions the fast
 //! copy uses (in loop order, so each load follows the guards that protected it in the loop) and
 //! checks every folded condition; any failure jumps to the original header, otherwise it enters
-//! the fast copy's header. The original loop's entries and latches both go to `P'`: an
-//! iteration finished in the original loop (after a cut block, or because a guard failed) tries
-//! the fast copy again on the next one, up to a limit per entry.
+//! the fast copy's header. The original loop's entries go to `P'`, and so do its latches once
+//! it has run a number of iterations: after a cut block (or a failed dispatch) the original
+//! loop keeps going for a while before it tries the fast copy again, so a cut taken on every
+//! iteration costs a dispatch now and then, not one each time.
 //!
 //! A hoisted load must not fault where the loop would not have run it: it is `notrap`, or its
 //! block runs on the first iteration however the fast copy is left — it dominates every latch
@@ -51,12 +52,11 @@ use lumen_common::fasthash::FastMap;
 /// Loops above this many instructions are not copied.
 const MAX_LOOP_INSTS: usize = 2500;
 
-/// The original loop's count of misses (an iteration it finished: 1; a failed dispatch:
-/// [`FAIL_WEIGHT`]), halved at each successful dispatch so that a cut taken now and then (the
-/// safepoint, a cache refresh) never adds up. Above this it stops returning to the dispatcher.
-const MAX_MISSES: i64 = 16;
+/// Iterations the original loop runs after a cut block before it returns to the dispatcher.
+const STAY: i64 = 32;
 
-const FAIL_WEIGHT: i64 = 4;
+/// The same after a failed dispatch.
+const FAIL_STAY: i64 = 128;
 
 /// Version at most this many loops per function.
 const MAX_LOOPS: usize = 16;
@@ -749,7 +749,7 @@ fn apply(func: &mut Function, cfg: &Cfg, lp: &Loop, plan: &Plan) {
             func.append_block_param(ph, ty)
         })
         .collect();
-    let pc = func.append_block_param(ph, Type::I32);
+    func.append_block_param(ph, Type::I32);
     let fail = func.create_block();
     let twin: FastMap<Block, Block> = plan
         .order
@@ -900,43 +900,32 @@ fn apply(func: &mut Function, cfg: &Cfg, lp: &Loop, plan: &Plan) {
             chain.push(next);
         }
     }
-    let half = func.make_inst(InstData::Iconst {
+    // The count both loops carry: the iterations the original loop has left before its latch
+    // returns here.
+    let stay = func.make_inst(InstData::Iconst {
         ty: Type::I32,
-        imm: 1,
+        imm: STAY,
     });
-    let half_v = func.results(half)[0];
-    let halved = func.make_inst(InstData::Binary {
-        op: BinaryOp::Ushr,
-        args: [pc, half_v],
-    });
-    let pc_half = func.results(halved)[0];
-    func.blocks[cur.index()].insts.extend([half, halved]);
+    let stay_v = func.results(stay)[0];
     let enter = func.make_inst(InstData::Jump {
         dest: BlockCall {
             block: fh,
-            args: pp.iter().copied().chain([pc_half]).collect(),
+            args: pp.iter().copied().chain([stay_v]).collect(),
         },
     });
-    func.blocks[cur.index()].insts.push(enter);
-    let weight = func.make_inst(InstData::Iconst {
+    func.blocks[cur.index()].insts.extend([stay, enter]);
+    let long = func.make_inst(InstData::Iconst {
         ty: Type::I32,
-        imm: FAIL_WEIGHT,
+        imm: FAIL_STAY,
     });
-    let weight_v = func.results(weight)[0];
-    let failed = func.make_inst(InstData::Binary {
-        op: BinaryOp::Iadd,
-        args: [pc, weight_v],
-    });
-    let pc2 = func.results(failed)[0];
+    let long_v = func.results(long)[0];
     let back = func.make_inst(InstData::Jump {
         dest: BlockCall {
             block: h,
-            args: pp.iter().copied().chain([pc2]).collect(),
+            args: pp.iter().copied().chain([long_v]).collect(),
         },
     });
-    func.blocks[fail.index()]
-        .insts
-        .extend([weight, failed, back]);
+    func.blocks[fail.index()].insts.extend([long, back]);
     func.blocks[fail.index()].cold = true;
 
     // The fast copy.
@@ -993,9 +982,8 @@ fn apply(func: &mut Function, cfg: &Cfg, lp: &Loop, plan: &Plan) {
         }
     }
 
-    // Entries of the original loop go to the dispatcher with a zero count. Its latches count
-    // the iteration and return to the dispatcher until too many have been missed, then stay
-    // in the original loop: it is a complete loop on its own.
+    // Entries of the original loop go to the dispatcher. Its latches count the iteration down
+    // and return to the dispatcher at zero.
     let pre = func.create_block();
     let prep: Vec<Value> = hp
         .iter()
@@ -1031,13 +1019,13 @@ fn apply(func: &mut Function, cfg: &Cfg, lp: &Loop, plan: &Plan) {
     });
     let one_v = func.results(one)[0];
     let add = func.make_inst(InstData::Binary {
-        op: BinaryOp::Iadd,
+        op: BinaryOp::Isub,
         args: [hc, one_v],
     });
     let cn = func.results(add)[0];
     let limit = func.make_inst(InstData::Iconst {
         ty: Type::I32,
-        imm: MAX_MISSES,
+        imm: 0,
     });
     let limit_v = func.results(limit)[0];
     let over = func.make_inst(InstData::IntCmp {
@@ -1049,7 +1037,7 @@ fn apply(func: &mut Function, cfg: &Cfg, lp: &Loop, plan: &Plan) {
         cond: over_v,
         then: BlockCall {
             block: h,
-            args: lp_params.iter().copied().chain([hc]).collect(),
+            args: lp_params.iter().copied().chain([cn]).collect(),
         },
         else_: BlockCall {
             block: ph,

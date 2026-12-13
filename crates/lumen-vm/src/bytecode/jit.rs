@@ -139,8 +139,35 @@ pub struct JitSpec {
     /// `Lang::from_int` makes it; `Lang::arith_int` of `Add`, `Sub` and `Mul` is the integer result
     /// whenever it does not overflow; `Truth::Nonzero` for the tag tests the integer.
     pub int_tag: Option<u8>,
+    /// Numbers with integral values live as integers in native code where that pays (a language
+    /// without an integer tag, `int_tag` `None`): integer constants, the results of
+    /// [`ExtJit::Int32`] and of `Add`, `Sub`, `Mul` and `Neg` on them, and registers that held
+    /// such numbers when the code was compiled. Such a register holds an exact integer of
+    /// magnitude at most 2^53 (never negative zero) and is written back as a number; arithmetic
+    /// leaving that range resumes the interpreter, and its pc computes in numbers afterwards.
+    pub num_ints: bool,
     /// Float vectors held inline in the value, whose arithmetic native code does as SIMD.
     pub vector: Option<VecSpec>,
+}
+
+/// What `Lang::equals` (the `JumpIfEq` / `JumpIfNe` test) decides from two values' tags and
+/// payload words alone ([`Lang::JIT_EQ`]); native code compares such pairs inline and leaves
+/// every other pair to the helper. Bit `t` of a set stands for tag `t`.
+#[derive(Clone, Copy, Debug)]
+pub struct EqSpec {
+    /// Two values of one such tag are equal exactly when their payloads are: as numbers for
+    /// the number tag, the boolean byte for the boolean tag, the payload word otherwise.
+    pub identity: u64,
+    /// Two values of one such tag are always equal (the payload means nothing).
+    pub unit: u64,
+    /// A value of such a tag never equals a value of another tag.
+    pub distinct: u64,
+}
+
+/// The integer a number is, if native code keeps it as one ([`JitSpec::num_ints`]).
+pub(crate) fn num_int(x: f64) -> Option<i64> {
+    const MAX: f64 = (1u64 << 53) as f64;
+    (x.trunc() == x && x.abs() <= MAX && x.to_bits() != (-0.0f64).to_bits()).then_some(x as i64)
 }
 
 /// Inline float vectors ([`JitSpec::vector`]): a value with tag `tag` is four `f32` lanes over its
@@ -651,7 +678,8 @@ pub enum Int64Op {
 pub struct ExtStore {
     /// `slot(fb, lang, proto, pc, miss)`: the address of the VM value the op overwrites, every
     /// guard branching to `miss` and nothing written; `None`, emitting nothing, when the op has
-    /// nothing to inline. Native code stores there only over a value that needs no release.
+    /// nothing to inline. Native code releases the old value inline, taking the helper instead when
+    /// that would drop it.
     pub slot: for<'f> fn(
         &mut lumen_codegen::FunctionBuilder<'f>,
         lumen_codegen::Value,
@@ -661,6 +689,9 @@ pub struct ExtStore {
     ) -> Option<lumen_codegen::Value>,
     /// How accesses through `slot`'s address are flagged.
     pub flags: lumen_codegen::ir::MemFlags,
+    /// Tried when the inline store misses or there is none, before the helper (see
+    /// [`ExtLeaf`]): the whole op, or nothing.
+    pub leaf: Option<ExtLeaf>,
 }
 
 impl std::fmt::Debug for ExtStore {
@@ -872,6 +903,11 @@ pub struct ProtoJit {
     /// Arithmetic pcs (and the reads feeding them) whose number guards failed on integers:
     /// they speculate on integers instead (languages with `JitSpec::int_tag`).
     int_pcs: RefCell<Vec<u32>>,
+    /// Arithmetic pcs whose integers left the range native code keeps (`JitSpec::num_ints`):
+    /// they compute in numbers.
+    num_pcs: RefCell<Vec<u32>>,
+    /// Registers whose entry values were not the integers the code assumed: numbers there.
+    num_regs: Cell<[u64; 4]>,
     /// Registers that stay boxed (their entry guards failed).
     widen_regs: Cell<[u64; 4]>,
     starved: Cell<Starvation>,
@@ -1134,7 +1170,10 @@ pub(super) fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32) -> Outc
             if let Some((at, reader)) = at {
                 if note_deopt(&mut ip.jit.deopts.borrow_mut(), at) {
                     let base = inner.base as usize;
-                    if saw_ints(ip, th, base, at, reader) {
+                    if at == reader && left_ints(ip, th, base, at) {
+                        ip.jit.num_pcs.borrow_mut().push(at as u32);
+                        retire(ip, "integer range");
+                    } else if saw_ints(ip, th, base, at, reader) {
                         ip.jit.int_pcs.borrow_mut().extend([at as u32, reader as u32]);
                         retire(ip, "integer operands");
                     } else {
@@ -1235,23 +1274,52 @@ fn saw_ints<L: Lang>(p: &Proto<L>, th: &Thread<L>, base: usize, at: usize, reade
     any
 }
 
+/// Whether the guard of arithmetic `at` failed on integers kept as such ([`JitSpec::num_ints`])
+/// whose result is not one: its operands are numbers, and it has not computed in numbers yet.
+fn left_ints<L: Lang>(p: &Proto<L>, th: &Thread<L>, base: usize, at: usize) -> bool {
+    if !L::JIT.is_some_and(|s| s.num_ints) || p.jit.num_pcs.borrow().contains(&(at as u32)) {
+        return false;
+    }
+    let Some(i) = p.insn(at) else { return false };
+    let Some(op) = i.op() else { return false };
+    if !matches!(op, Op::Add | Op::Sub | Op::Mul | Op::AddK | Op::SubK | Op::MulK | Op::Neg) {
+        return false;
+    }
+    let num = |r: usize| th.stack.get(base + r).is_some_and(|v| L::num(v).is_some());
+    num(i.b()) && (op == Op::Neg || analyze::is_k(op) || num(i.c()))
+}
+
 /// An entry guard failed: widen the registers whose values did not match, and recompile once
 /// it keeps happening.
 #[cold]
 fn entry_failed<L: Lang>(th: &Thread<L>, p: &Proto<L>, native: &Native, entry: usize, base: usize) {
     let spec = L::JIT.expect("jit spec");
     let mut wide = p.jit.widen_regs.get();
-    for &(r, kind) in native.entries.get(entry).map_or(&[][..], |v| &v[..]) {
+    let mut nums = p.jit.num_regs.get();
+    let list = native.entries.get(entry).map_or(&[][..], |v| &v[..]);
+    let mut any = false;
+    for &(r, kind) in list {
         let v = &th.stack[base + r as usize];
-        let ok = analyze::kind_of::<L>(&spec, v) == kind;
-        if !ok {
+        if !analyze::holds::<L>(&spec, v, kind) {
             if log_enabled() {
                 log(format_args!("{}: entry {entry}: R{r} is not {kind:?}", p.name));
             }
-            wide[r as usize / 64] |= 1 << (r % 64);
+            // A number that is no integer stays unboxed, as a number.
+            let set = if kind == analyze::Kind::Int && spec.num_ints && L::num(v).is_some() { &mut nums } else { &mut wide };
+            set[r as usize / 64] |= 1 << (r % 64);
+            any = true;
+        }
+    }
+    if !any {
+        // An integer outside the bounds its guard checks.
+        for &(r, kind) in list {
+            if kind == analyze::Kind::Int {
+                nums[r as usize / 64] |= 1 << (r % 64);
+            }
         }
     }
     p.jit.widen_regs.set(wide);
+    p.jit.num_regs.set(nums);
     let n = p.jit.entry_fails.get() + 1;
     p.jit.entry_fails.set(n);
     if n >= MAX_ENTRY_FAILS {
@@ -1318,6 +1386,8 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: 
         header,
         widen_pcs: j.widen_pcs.borrow().clone(),
         int_pcs: j.int_pcs.borrow().clone(),
+        num_pcs: j.num_pcs.borrow().clone(),
+        num_regs: j.num_regs.get(),
         widen_regs: j.widen_regs.get(),
         speculate: !j.hint.eager.get(),
         call_epoch: lang.jit_call_epoch() as usize,

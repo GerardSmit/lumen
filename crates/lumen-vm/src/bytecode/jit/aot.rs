@@ -124,6 +124,8 @@ fn hints<'a, L: Lang>(lang: &L, p: &Proto<L>, regs: &'a [L::Value]) -> translate
         header: None,
         widen_pcs: Vec::new(),
         int_pcs: Vec::new(),
+        num_pcs: Vec::new(),
+        num_regs: [0; 4],
         widen_regs: [0; 4],
         speculate: !p.native_requested(),
         call_epoch: lang.jit_call_epoch() as usize,

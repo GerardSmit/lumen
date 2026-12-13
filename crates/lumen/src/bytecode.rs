@@ -4682,6 +4682,18 @@ impl Chunk {
         c: u32,
         value: Value,
     ) -> Result<(), Abrupt> {
+        let value = match self.store_name_hit(i, env, c, value) {
+            Ok(()) => return Ok(()),
+            Err(v) => v,
+        };
+        i.assign_free_name(&self.names[n as usize], value, env)?;
+        let _ = self.name_ic_fill(i, env, n, c);
+        Ok(())
+    }
+
+    /// The cache hit of [`Chunk::store_name_ic`]: the write in place, running nothing;
+    /// `Err(value)` on a miss, with nothing done.
+    pub(crate) fn store_name_hit(&self, i: &Interp, env: &Env, c: u32, value: Value) -> Result<(), Value> {
         let ic = self.name_caches[c as usize].get();
         let raw = Rc::as_ptr(env) as usize;
         let value = if ic.env == raw {
@@ -4734,13 +4746,7 @@ impl Chunk {
         } else {
             value
         };
-        let value = match self.name_path_store(i, env, c, value) {
-            Ok(()) => return Ok(()),
-            Err(v) => v,
-        };
-        i.assign_free_name(&self.names[n as usize], value, env)?;
-        let _ = self.name_ic_fill(i, env, n, c);
-        Ok(())
+        self.name_path_store(i, env, c, value)
     }
 
     /// Where free name cache `c` resolves, for native code: `Some(false)` a scope binding,

@@ -790,6 +790,7 @@ impl Lang for Runtime {
         cell: Some(CellSpec { tag: T_CELL, offset: cell_offset }),
         call: Some(CallSpec { tag: T_FUNC, kind: Some((kind_offset, 1)), closure: closure_offset }),
         int_tag: Some(2),
+        num_ints: false,
         vector: None,
     });
 

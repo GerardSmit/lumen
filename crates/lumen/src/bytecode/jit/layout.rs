@@ -243,8 +243,8 @@ fn scaled(fb: &mut FunctionBuilder, base: IrValue, i: IrValue, size: i64) -> IrV
     fb.binary(BinaryOp::Iadd, base, off)
 }
 
-/// The I32 `x` when F64 `v` is `x` converted (so `v` is an exact int32).
-pub(crate) fn int32_source(fb: &FunctionBuilder, v: IrValue) -> Option<IrValue> {
+/// The integer `x` (I32 or I64) when F64 `v` is `x` converted, so `v` is an integer.
+pub(crate) fn int_source(fb: &FunctionBuilder, v: IrValue) -> Option<IrValue> {
     let f = &*fb.func;
     match f.values[f.resolve(v).index()].def {
         lumen_codegen::ValueDef::Result(inst, 0) => match f.inst(inst) {
@@ -252,7 +252,7 @@ pub(crate) fn int32_source(fb: &FunctionBuilder, v: IrValue) -> Option<IrValue> 
                 op: ConvOp::FromSint,
                 arg,
                 ..
-            } if f.value_type(*arg) == Type::I32 => Some(*arg),
+            } => Some(*arg),
             _ => None,
         },
         _ => None,
@@ -322,11 +322,19 @@ fn exotic_is(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, kinds: &[Exotic]
 /// every unsigned bounds check later, which also caps them below 2^32 like `fast_get_elem`'s
 /// range test.
 fn index_ptr(fb: &mut FunctionBuilder, index: IrValue, miss: Block) -> IrValue {
-    if let Some(x) = int32_source(fb, index) {
-        return if PTR == Type::I64 {
+    if let Some(x) = int_source(fb, index) {
+        let ty = fb.func.value_type(x);
+        return if ty == PTR {
+            x
+        } else if PTR == Type::I64 {
             fb.convert(ConvOp::Sext, PTR, x)
         } else {
-            x
+            // Beyond 32 bits no element exists: such an index misses.
+            let low = fb.convert(ConvOp::Wrap, PTR, x);
+            let back = fb.convert(ConvOp::Sext, Type::I64, low);
+            let same = fb.icmp(IntCC::Eq, back, x);
+            guard(fb, same, miss);
+            low
         };
     }
     let i = fb.convert(ConvOp::ToSintSat, PTR, index);

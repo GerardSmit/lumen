@@ -109,19 +109,8 @@ fn apply_prep(l: &mut JsLang, th: &mut JsThread, cx: &ExtCtx<'_, JsLang>) -> Res
     let (at, base) = (cx.insn.a(), cx.insn.c());
     let w = chunk.n_params - base;
     let regs = th.slots_mut(cx.base, cx.proto.max_stack as usize);
-    if let (true, Value::Num(n)) =
-        (crate::bytecode::is_apply_intrinsic(&regs[at + 1]) && regs[at].is_callable(), &regs[s as usize])
-    {
-        let n = *n as usize;
-        if n <= w {
-            regs.swap(at, at + 2);
-            regs.swap(at + 1, at + 2);
-            for k in 0..w {
-                regs[at + 2 + k] = if k < n { regs[base + k].clone() } else { Value::Undefined };
-            }
-            regs[at + 2 + w] = Value::Num(n as f64);
-            return Ok(ExtFlow::Next);
-        }
+    if apply_forward(regs, at, s as usize, base, w) {
+        return Ok(ExtFlow::Next);
     }
     l.0.cur_site = SITE_PC | jpc as u32;
     let fat = [std::mem::take(&mut regs[at]), std::mem::take(&mut regs[at + 1]), std::mem::take(&mut regs[at + 2])];
@@ -135,6 +124,36 @@ fn apply_prep(l: &mut JsLang, th: &mut JsThread, cx: &ExtCtx<'_, JsLang>) -> Res
             Err(l.abrupt(e))
         }
     }
+}
+
+/// The plain case of [`apply_prep`]: `[f, apply, t]` at `regs[at..]` with the virtual
+/// arguments object's count in `regs[s]` becomes `[t, f, args.., count]` (`w` argument
+/// registers, the arguments from `regs[base..]`). Whether it was that case.
+fn apply_forward(regs: &mut [Value], at: usize, s: usize, base: usize, w: usize) -> bool {
+    let Value::Num(n) = regs[s] else { return false };
+    let n = n as usize;
+    if n > w || !crate::bytecode::is_apply_intrinsic(&regs[at + 1]) || !regs[at].is_callable() {
+        return false;
+    }
+    regs.swap(at, at + 2);
+    regs.swap(at + 1, at + 2);
+    for k in 0..w {
+        regs[at + 2 + k] = if k < n { regs[base + k].clone() } else { Value::Undefined };
+    }
+    regs[at + 2 + w] = Value::Num(n as f64);
+    true
+}
+
+/// `ExtJit::LeafBranch` of `ext::APPLY_PREP`: the plain case of [`apply_prep`], which runs
+/// nothing; anything else declines.
+pub(super) unsafe extern "C" fn apply_leaf(_lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
+    let p = &*(proto as *const lumen_vm::bytecode::Proto<JsLang>);
+    let w = p.code[pc as usize];
+    let (at, base) = (lumen_vm::bytecode::insn::a_of(w), lumen_vm::bytecode::insn::c_of(w));
+    let chunk = p.data.chunk();
+    let Op::ApplyArgs(s, _) = chunk.ops[p.code[pc as usize + 1] as usize] else { return 1 };
+    let regs = std::slice::from_raw_parts_mut(regs as *mut Value, p.max_stack as usize);
+    u32::from(!apply_forward(regs, at, s as usize, base, chunk.n_params - base))
 }
 
 /// `ExtJit::LeafBranch` of `ext::NEW_PREP`: [`new_prep`] when no collector poll is due and
@@ -174,6 +193,27 @@ pub(super) unsafe extern "C" fn new_leaf(lang: *mut u8, proto: *const u8, pc: u3
     std::ptr::write(regs, Value::Obj(inst));
     i.vm_shared.construct_next = true;
     0
+}
+
+/// `ExtStore::leaf` of `ext::STORE_NAME`: a free-name write that hits the chunk's name cache (a
+/// live mutable binding, or a writable data property of the global object); anything else
+/// declines with the value still in its register.
+pub(super) unsafe extern "C" fn store_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
+    let l = &*(lang as *const JsLang);
+    let p = &*(proto as *const lumen_vm::bytecode::Proto<JsLang>);
+    let (w, jpc) = (p.code[pc as usize], p.code[pc as usize + 1] as usize);
+    let chunk = p.data.chunk();
+    let Op::StoreNameCached(_, c) = chunk.ops[jpc] else { return 1 };
+    let Some(f) = l.0.vm_shared.frames.last() else { return 1 };
+    let env: &crate::interpreter::Env = &f.env;
+    let slot = (regs as *mut Value).add(lumen_vm::bytecode::insn::a_of(w));
+    match chunk.store_name_hit(&l.0, env, c, std::mem::take(&mut *slot)) {
+        Ok(()) => 0,
+        Err(v) => {
+            *slot = v;
+            1
+        }
+    }
 }
 
 /// Binding reads and writes by name or capture (`ext::LOAD_NAME`, `LOAD_NAME_CALL`,
@@ -273,14 +313,47 @@ fn generic(l: &mut JsLang, th: &mut JsThread, cx: &ExtCtx<'_, JsLang>) -> Result
 }
 
 /// `ExtJit::Leaf` of `ext::OP_LEAF`: the ops of `translate::leafable` when they neither throw
-/// nor run code (allocations, a cached `instanceof`); anything else declines.
+/// nor run code (allocations, a cached `instanceof`, a virtual `arguments` object's count and
+/// its elements below the count, `++` / `--` of a free name holding a Number through the name
+/// cache); anything else declines.
 pub(super) unsafe extern "C" fn op_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
     let i = &mut (*(lang as *mut JsLang)).0;
     let p = &*(proto as *const lumen_vm::bytecode::Proto<JsLang>);
     let (w, jpc) = (p.code[pc as usize], p.code[pc as usize + 1] as usize);
     let chunk = p.data.chunk();
+    let slots = regs as *const Value;
     let regs = (regs as *mut Value).add(lumen_vm::bytecode::insn::a_of(w));
     let v = match chunk.ops[jpc] {
+        Op::UpdateNameCached(_, c, kind) => {
+            use crate::bytecode::UpdKind;
+            let Some(f) = i.vm_shared.frames.last() else { return 1 };
+            // SAFETY: the frame's environment outlives the op (see `names`).
+            let env = &*(&*f.env as *const crate::interpreter::Env);
+            let Some(Value::Num(old)) = chunk.name_ic_hit(i, env, c) else { return 1 };
+            let new = match kind {
+                UpdKind::PreInc | UpdKind::PostInc | UpdKind::IncDiscard => old + 1.0,
+                UpdKind::PreDec | UpdKind::PostDec | UpdKind::DecDiscard => old - 1.0,
+            };
+            if chunk.store_name_hit(i, env, c, Value::Num(new)).is_err() {
+                return 1;
+            }
+            match kind {
+                UpdKind::PreInc | UpdKind::PreDec => Value::Num(new),
+                UpdKind::PostInc | UpdKind::PostDec => Value::Num(old),
+                UpdKind::IncDiscard | UpdKind::DecDiscard => return 0,
+            }
+        }
+        Op::ArgsLen(s, _) => match &*slots.add(s as usize) {
+            Value::Num(n) => Value::Num(*n),
+            _ => return 1,
+        },
+        Op::ArgsGet(s, tag) => match (&*slots.add(s as usize), &*regs) {
+            (Value::Num(n), Value::Num(k)) if *k >= 0.0 && k < n && k.trunc() == *k => {
+                let base = (tag & !crate::bytecode::VIRT_REST) as usize;
+                (*slots.add(base + *k as usize)).clone()
+            }
+            _ => return 1,
+        },
         Op::InstanceOf(c) => match i.instanceof_ic_hit(&*regs, &*regs.add(1), chunk.caches.at(c as usize)) {
             Some(hit) => {
                 *regs.add(1) = Value::Undefined;

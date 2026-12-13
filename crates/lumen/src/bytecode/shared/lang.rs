@@ -102,7 +102,14 @@ impl Lang for JsLang {
     type Ic = IcState;
     type ProtoData = Data;
 
-    const JIT: Option<JitSpec> = Some(JitSpec {
+    // `===`: undefined and null are units, booleans, numbers and objects compare by payload,
+    // and no two values of different tags are equal. Strings, BigInts and symbols compare by
+    // content: the helper's.
+    const JIT_EQ: Option<lumen_vm::bytecode::jit::EqSpec> = Some(lumen_vm::bytecode::jit::EqSpec {
+        identity: 1 << 3 | 1 << 4 | 1 << 8,
+        unit: 1 << 0 | 1 << 2,
+        distinct: 0x1ff,
+    });    const JIT: Option<JitSpec> = Some(JitSpec {
         num_tag: 4,
         nil_tag: 0,
         // Undefined, Empty, Null, Bool, Num.
@@ -134,6 +141,7 @@ impl Lang for JsLang {
             closure: || 0,
         }),
         int_tag: None,
+        num_ints: true,
         vector: None,
     });
 
@@ -152,6 +160,15 @@ impl Lang for JsLang {
         const NONE: (u8, u8) = (0, 0);
         let (a, b, c) = (insn.a() as u8, insn.b() as u8, insn.c() as u8);
         Some(match insn.opcode() {
+            // A virtual `arguments` op reads the count's slot and the parameters.
+            ext::OP_LEAF
+                if matches!(
+                    p.data.chunk().ops.get(insn.aux as usize),
+                    Some(crate::bytecode::Op::ArgsLen(..) | crate::bytecode::Op::ArgsGet(..))
+                ) =>
+            {
+                [(a, b), (0, p.data.s0 - 1)]
+            }
             ext::OP | ext::OP_LEAF | ext::OP_EXIT => [(a, b), (p.data.s0 - 1, 1)],
             ext::LOAD_LOCAL => [(b, 1), NONE],
             ext::LOOSE_EQ | ext::LOOSE_NE => [(b, 1), (c, 1)],
@@ -175,9 +192,10 @@ impl Lang for JsLang {
             ext::OP_LEAF => return ExtJit::Leaf { writes: range(a, b.max(c) as u16), leaf: super::ext::op_leaf },
             ext::OP_SLOTS => range(0, a as u16 + c as u16),
             ext::APPLY_PREP => {
-                return ExtJit::Call {
+                return ExtJit::LeafBranch {
                     writes: Some((a, 255 - a)),
-                    branch: Some(insn.aux2 as usize),
+                    leaf: super::ext::apply_leaf,
+                    branch: insn.aux2 as usize,
                 }
             }
             ext::NEW_PREP => {
@@ -731,6 +749,7 @@ fn store_jit(reg: u8) -> ExtJit {
         let store = lumen_vm::bytecode::jit::ExtStore {
             slot: binding_store,
             flags: crate::bytecode::jit::layout::binding_flags(),
+            leaf: Some(super::ext::store_leaf),
         };
         ExtJit::Store { reg, store }
     }

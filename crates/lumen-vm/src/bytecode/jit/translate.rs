@@ -37,6 +37,9 @@ pub(crate) struct Hints<'a, V> {
     pub widen_pcs: Vec<u32>,
     /// Pcs that speculate on integers (see `ProtoJit::int_pcs`).
     pub int_pcs: Vec<u32>,
+    /// Pcs whose integers compute as numbers (see `ProtoJit::num_pcs`).
+    pub num_pcs: Vec<u32>,
+    pub num_regs: [u64; 4],
     pub widen_regs: [u64; 4],
     /// Guard operands of unknown kinds as numbers (off for prototypes asked to run natively,
     /// which take the generic path instead and stay native).
@@ -97,6 +100,7 @@ struct Tr<'a, 'f, L: Lang> {
     an: Analysis,
     widen: Vec<u32>,
     ints: Vec<u32>,
+    nums: Vec<u32>,
     fb: FunctionBuilder<'f>,
     frame: V,
     consts: V,
@@ -147,11 +151,15 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
     ints.extend(analyze::int_seeds::<L>(p, &spec, h.regs));
     ints.sort_unstable();
     ints.dedup();
+    let mut nums = h.num_pcs.clone();
+    nums.sort_unstable();
     let assume = Assume {
         regs: h.regs,
         header: h.header,
         widen_pcs: &widen,
         int_pcs: &ints,
+        num_pcs: &nums,
+        num_regs: RegSet::from_bits(h.num_regs),
         widen_regs: RegSet::from_bits(h.widen_regs),
         speculate: h.speculate,
     };
@@ -180,7 +188,9 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
         .map(|r| {
             let mut v = [None; 3];
             for (i, ty) in [Type::F64, Type::I64, Type::I32].into_iter().enumerate() {
-                if an.var_kinds[i].contains(r) {
+                // An integer that is a number also has a number variable, for the instructions
+                // that read it as one.
+                if an.var_kinds[i].contains(r) || (i == 0 && spec.num_ints && an.var_kinds[1].contains(r)) {
                     v[i] = Some(fb.declare_var(ty));
                 }
             }
@@ -194,6 +204,7 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
         an,
         widen,
         ints: ints.clone(),
+        nums,
         fb,
         frame,
         consts,
@@ -346,10 +357,18 @@ impl<L: Lang> Tr<'_, '_, L> {
         let s = self.slots();
         self.fb.load(MemKind::I64, s, Self::roff(r) + PAYLOAD)
     }
+    /// The tag a slot holding an integer has.
     fn int_tag(&self) -> u8 {
+        if self.spec.num_ints {
+            return self.spec.num_tag;
+        }
         self.spec.int_tag.expect("int tag")
     }
     fn raw_int(&mut self, r: usize, v: V) {
+        if self.spec.num_ints {
+            let f = self.fb.convert(ConvOp::FromSint, Type::F64, v);
+            return self.raw_num(r, f);
+        }
         let s = self.slots();
         self.fb.store(MemKind::I64, s, v, Self::roff(r) + PAYLOAD);
         let tag = self.int_tag();
@@ -548,7 +567,9 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
     /// Write an unboxed register to its slot (which holds a trivially droppable value).
     fn sync(&mut self, r: usize) {
-        let k = self.kind(r);
+        // The kind it has, not the one this instruction reads it as (`ints_as_nums`): the
+        // conversion of an integer belongs where it is written back, off the hot path.
+        let k = self.an.kind_in(self.cur, r);
         self.sync_as(r, k);
     }
     fn sync_as(&mut self, r: usize, k: Kind) {
@@ -567,12 +588,20 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
         }
     }
+    /// Unboxed integer register `r` (variable `var`): the value the analysis knows it holds,
+    /// else the variable.
+    fn int_val(&mut self, r: usize, var: Variable) -> V {
+        match self.an.int_consts[self.cur].iter().find(|&&(c, _)| c as usize == r) {
+            Some(&(_, k)) => self.i64c(k),
+            None => self.fb.use_var(var),
+        }
+    }
     /// A numeric operand: the unboxed value (an integer converted), or a boxed slot guarded to
     /// hold a number.
     fn num_in(&mut self, r: usize, pc: usize) -> V {
         match self.var(r) {
             Some(var) if self.kind(r) == Kind::Int => {
-                let i = self.fb.use_var(var);
+                let i = self.int_val(r, var);
                 self.fb.convert(ConvOp::FromSint, Type::F64, i)
             }
             Some(var) => self.fb.use_var(var),
@@ -587,7 +616,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// An integer operand: the unboxed value, or a boxed slot guarded to hold an integer.
     fn int_in(&mut self, r: usize, pc: usize) -> V {
         match self.var(r) {
-            Some(var) => self.fb.use_var(var),
+            Some(var) => self.int_val(r, var),
             None => {
                 let t = self.tag(r);
                 let ok = self.is_tag(t, self.int_tag());
@@ -621,6 +650,10 @@ impl<L: Lang> Tr<'_, '_, L> {
                 Ok(())
             }
             d if d == k => self.def_unboxed(r, k, v),
+            Kind::Num if k == Kind::Int && self.spec.num_ints => {
+                let f = self.fb.convert(ConvOp::FromSint, Type::F64, v);
+                self.def_unboxed(r, Kind::Num, f)
+            }
             d => Err(format!("register {r}: a {k:?} into {d:?}")),
         }
     }
@@ -808,7 +841,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         match (self.var(r), self.kind(r)) {
             (Some(v), Kind::Bool) => return self.fb.use_var(v),
             (Some(v), Kind::Int) => {
-                let x = self.fb.use_var(v);
+                let x = self.int_val(r, v);
                 return self.int_truth(x);
             }
             (Some(v), _) => {
@@ -888,7 +921,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// Truthiness of an unboxed integer as I32 0 / 1.
     fn int_truth(&mut self, x: V) -> V {
         match self.spec.truth_of(self.int_tag()) {
-            Truth::Nonzero => {
+            Truth::Nonzero | Truth::NonzeroNotNan => {
                 let z = self.i64c(0);
                 self.fb.icmp(IntCC::Ne, x, z)
             }
@@ -972,6 +1005,17 @@ impl<L: Lang> Tr<'_, '_, L> {
                     self.fb.switch_to_block(cont);
                     let v = match kind {
                         Kind::Num => self.payload_f64(r),
+                        Kind::Int if self.spec.num_ints => {
+                            let f = self.payload_f64(r);
+                            let bounds = self.an.entry_ints[e].iter().find(|&&(er, _)| er as usize == r).map(|&(_, b)| b);
+                            let i = self.num_int(f, bounds.unwrap_or((-(1 << 53), 1 << 53)), fail);
+                            // Negative zero is no integer.
+                            let bits = self.payload_i64(r);
+                            let nz = self.i64c(i64::MIN);
+                            let ok = self.fb.icmp(IntCC::Ne, bits, nz);
+                            self.guard_or(ok, fail);
+                            i
+                        }
                         Kind::Int => self.payload_i64(r),
                         _ => {
                             let s = self.slots();
@@ -1048,6 +1092,9 @@ impl<L: Lang> Tr<'_, '_, L> {
             if self.an.leader[k] && self.an.headers.binary_search(&pc).is_ok() {
                 self.poll_check(pc);
             }
+            if self.spec.num_ints {
+                self.ints_as_nums(&insn);
+            }
             self.op(pc, &insn)?;
             let next = pc + insn.len as usize;
             if !self.fb.is_filled() && next < self.p.code.len() {
@@ -1059,6 +1106,85 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
         }
         Ok(())
+    }
+
+    /// Integer operands the instruction does not read as integers become numbers for it
+    /// (`JitSpec::num_ints`).
+    fn ints_as_nums(&mut self, insn: &Insn) {
+        let keep = self.int_operands(insn);
+        for r in analyze::op_uses(self.p, insn, self.n()).iter() {
+            if r >= self.n() || self.kv[r] != Kind::Int || keep.contains(r) {
+                continue;
+            }
+            let (Some(iv), Some(nv)) = (self.vars[r][1], self.vars[r][0]) else { continue };
+            let i = self.int_val(r, iv);
+            let f = self.fb.convert(ConvOp::FromSint, Type::F64, i);
+            self.fb.def_var(nv, f);
+            self.kv[r] = Kind::Num;
+        }
+    }
+
+    /// The operands `insn` reads as integers when they are unboxed ones.
+    fn int_operands(&self, insn: &Insn) -> RegSet {
+        let mut s = RegSet::default();
+        let (a, b, c) = (insn.a(), insn.b(), insn.c());
+        match insn.op() {
+            Some(Op::Move | Op::Not | Op::Neg | Op::AddK | Op::SubK | Op::MulK | Op::DivK | Op::IDivK | Op::ModK | Op::PowK) => s.insert(b),
+            Some(
+                Op::Add | Op::Sub | Op::Mul | Op::Div | Op::IDiv | Op::Mod | Op::Pow | Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt
+                | Op::Ge,
+            ) => {
+                s.insert(b);
+                s.insert(c);
+            }
+            Some(Op::JumpIf | Op::JumpIfNot) => s.insert(a),
+            Some(Op::JumpIfEq | Op::JumpIfNe | Op::JumpIfLt | Op::JumpIfLe | Op::JumpIfGt | Op::JumpIfGe) => {
+                s.insert(a);
+                s.insert((insn.aux & 0xff) as usize);
+            }
+            Some(Op::GetIndex | Op::SetIndex) if self.index_takes_int() => s.insert(c),
+            Some(_) => {}
+            None => match L::jit_ext(insn) {
+                ExtJit::Int32 { x, y, .. } => {
+                    s.insert(x as usize);
+                    s.insert(y as usize);
+                }
+                // The registers it leaves as they are keep their kinds.
+                ExtJit::Pass { reg, writes, .. } => {
+                    s.insert(reg as usize);
+                    if let Some((first, count)) = writes {
+                        for r in first as usize..first as usize + count as usize {
+                            s.insert(r);
+                        }
+                    }
+                }
+                _ => {}
+            },
+        }
+        s
+    }
+
+    /// The integer within `bounds` the number `f` is (else to `miss`). Negative zero passes as
+    /// zero.
+    fn num_int(&mut self, f: V, bounds: (i64, i64), miss: Block) -> V {
+        let i = self.fb.convert(ConvOp::ToSintSat, Type::I64, f);
+        let back = self.fb.convert(ConvOp::FromSint, Type::F64, i);
+        let exact = self.fb.fcmp(FloatCC::Eq, back, f);
+        self.guard_or(exact, miss);
+        let lo = self.i64c(bounds.0);
+        let t = self.fb.binary(BinaryOp::Isub, i, lo);
+        let span = self.i64c(bounds.1 - bounds.0);
+        let ok = self.fb.icmp(IntCC::Ule, t, span);
+        self.guard_or(ok, miss);
+        i
+    }
+
+    /// Whether integer `i` is within the magnitude a number keeps exact (2^53).
+    fn num_int_range(&mut self, i: V) -> V {
+        let lim = self.i64c(1 << 53);
+        let t = self.fb.binary(BinaryOp::Iadd, i, lim);
+        let top = self.i64c(1 << 54);
+        self.fb.icmp(IntCC::Ule, t, top)
     }
 
     fn op(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
@@ -1094,7 +1220,8 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             Op::LoadInt => {
                 let k = L::from_int(insn.d() as i64);
-                if let Some(i) = analyze::int_const::<L>(&self.spec, &k) {
+                let as_num = self.spec.num_ints && self.def_kind(a) != Kind::Int;
+                if let Some(i) = analyze::int_const::<L>(&self.spec, &k).filter(|_| !as_num) {
                     let v = self.i64c(i);
                     self.store_int(a, v)?;
                 } else {
@@ -1105,7 +1232,8 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             Op::LoadK | Op::LoadKX => {
                 let k = if op == Op::LoadK { insn.du() } else { insn.aux as usize };
-                match L::num(&self.p.consts[k]) {
+                let as_int = self.spec.num_ints && self.def_kind(a) == Kind::Int;
+                match L::num(&self.p.consts[k]).filter(|_| !as_int) {
                     Some(x) => {
                         let v = self.fb.f64const(x);
                         self.store_num(a, v)?;
@@ -1178,10 +1306,11 @@ impl<L: Lang> Tr<'_, '_, L> {
             | Op::MulK | Op::DivK | Op::IDivK | Op::ModK | Op::PowK | Op::Neg => {
                 let widened = self.widened(pc);
                 let ints = self.ints.binary_search(&(pc as u32)).is_ok();
-                if analyze::arith_int(self.p, &self.spec, insn, &self.kv, widened, ints) {
+                let nums = self.nums.binary_search(&(pc as u32)).is_ok();
+                if analyze::arith_int(self.p, &self.spec, insn, &self.kv, widened, ints, nums) {
                     return self.int_arith(pc, op, a, b, c);
                 }
-                if !analyze::arith_numeric(self.p, insn, &self.kv, widened, self.speculate, ints) {
+                if !analyze::arith_numeric(self.p, &self.spec, insn, &self.kv, widened, self.speculate, ints) {
                     if (widened || !self.speculate) && self.int_dispatch_ok(op, a, b, c) {
                         return self.int_arith_dispatch(pc, insn, op, a, b, c);
                     }
@@ -1232,12 +1361,12 @@ impl<L: Lang> Tr<'_, '_, L> {
             Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge => {
                 let cc = fcc(CmpOp::of(op).ok_or("cmp")?);
                 let widened = self.widened(pc);
-                if !widened && analyze::cmp_unboxed(insn, &self.kv) && self.kind(b) == Kind::Int {
+                if !widened && analyze::cmp_unboxed(&self.spec, insn, &self.kv) && self.kind(b) == Kind::Int && self.kind(c) == Kind::Int {
                     let (x, y) = (self.int_in(b, pc), self.int_in(c, pc));
                     let z = self.fb.icmp(icc(CmpOp::of(op).ok_or("cmp")?), x, y);
                     return self.store_bool(a, z);
                 }
-                if !widened && analyze::cmp_unboxed(insn, &self.kv) {
+                if !widened && analyze::cmp_unboxed(&self.spec, insn, &self.kv) {
                     let x = self.num_in(b, pc);
                     let y = self.num_in(c, pc);
                     let z = self.fb.fcmp(cc, x, y);
@@ -1340,6 +1469,22 @@ impl<L: Lang> Tr<'_, '_, L> {
                     let z = self.fb.fcmp(cc, xv, yv);
                     self.fb.jump(join, &[z]);
                     self.fb.switch_to_block(slow);
+                    let both_boxed = self.kind(a) == Kind::Boxed && self.kind(y) == Kind::Boxed;
+                    if let (Some(eq), true, Op::JumpIfEq | Op::JumpIfNe) = (L::JIT_EQ, both_boxed, op) {
+                        let decided = self.fb.create_block();
+                        let e = self.fb.append_block_param(decided, Type::I32);
+                        let helper = self.fb.create_block();
+                        self.equal_by_tags(a, y, eq, decided, helper);
+                        self.fb.switch_to_block(decided);
+                        let t = if op == Op::JumpIfNe {
+                            let one = self.i32c(1);
+                            self.fb.binary(BinaryOp::Bxor, e, one)
+                        } else {
+                            e
+                        };
+                        self.fb.jump(join, &[t]);
+                        self.fb.switch_to_block(helper);
+                    }
                     let st = self.cmp_helper(pc, a, y);
                     self.fb.jump(join, &[st]);
                     self.fb.switch_to_block(join);
@@ -1492,12 +1637,19 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// An unboxed register that is not a number (a bool or an integer): no inline float path.
     fn unboxed_other(&self, r: usize) -> bool {
-        matches!(self.kind(r), Kind::Bool | Kind::Int)
+        match self.kind(r) {
+            Kind::Bool => true,
+            Kind::Int => !self.spec.num_ints,
+            _ => false,
+        }
     }
 
     /// `R(a) = R(b) op R(c) / K(c)` (`Add`, `Sub`, `Mul`, their constant forms, `Neg`) on
     /// integers; an overflow resumes the interpreter at the op, which takes the slow path.
     fn int_arith(&mut self, pc: usize, op: Op, a: usize, b: usize, c: usize) -> Result<(), String> {
+        if self.spec.num_ints {
+            return self.num_int_arith(pc, op, a, b, c);
+        }
         let x = self.int_in(b, pc);
         let (cop, y) = match op {
             Op::Neg => {
@@ -1524,6 +1676,67 @@ impl<L: Lang> Tr<'_, '_, L> {
         let one = self.i32c(1);
         let ok = self.fb.binary(BinaryOp::Bxor, ov, one);
         self.deopt_unless(ok, pc);
+        self.store_int(a, z)
+    }
+
+    /// [`Self::int_arith`] on numbers kept as integers (`JitSpec::num_ints`): a result that is
+    /// no such integer (out of range, a negative zero) resumes the interpreter at the op.
+    fn num_int_arith(&mut self, pc: usize, op: Op, a: usize, b: usize, c: usize) -> Result<(), String> {
+        let safe = self.an.int_safe[self.cur];
+        let (in_range, no_neg_zero) = (safe & analyze::INT_IN_RANGE != 0, safe & analyze::INT_NO_NEG_ZERO != 0);
+        let x = self.int_in(b, pc);
+        let zero = self.i64c(0);
+        if op == Op::Neg {
+            if !no_neg_zero {
+                let ok = self.fb.icmp(IntCC::Ne, x, zero);
+                self.deopt_unless(ok, pc);
+            }
+            let z = self.fb.binary(BinaryOp::Isub, zero, x);
+            return self.store_int(a, z);
+        }
+        let y = if analyze::is_k(op) {
+            let k = analyze::int_const::<L>(&self.spec, &self.p.consts[c]).ok_or("constant operand")?;
+            self.i64c(k)
+        } else {
+            self.int_in(c, pc)
+        };
+        let mut ok = None;
+        let z = match op {
+            Op::Add | Op::AddK => self.fb.binary(BinaryOp::Iadd, x, y),
+            Op::Sub | Op::SubK => self.fb.binary(BinaryOp::Isub, x, y),
+            _ => {
+                let z = if in_range {
+                    self.fb.binary(BinaryOp::Imul, x, y)
+                } else {
+                    let (z, ov) = self.checked_i64(CheckedOp::ImulOv, x, y);
+                    let one = self.i32c(1);
+                    ok = Some(self.fb.binary(BinaryOp::Bxor, ov, one));
+                    z
+                };
+                if !no_neg_zero {
+                    // Zero with a negative factor is negative zero.
+                    let nz = self.fb.icmp(IntCC::Ne, z, zero);
+                    let signs = self.fb.binary(BinaryOp::Bor, x, y);
+                    let pos = self.fb.icmp(IntCC::Sge, signs, zero);
+                    let sign_ok = self.fb.binary(BinaryOp::Bor, nz, pos);
+                    ok = Some(match ok {
+                        Some(o) => self.fb.binary(BinaryOp::Band, o, sign_ok),
+                        None => sign_ok,
+                    });
+                }
+                z
+            }
+        };
+        if !in_range {
+            let inr = self.num_int_range(z);
+            ok = Some(match ok {
+                Some(o) => self.fb.binary(BinaryOp::Band, o, inr),
+                None => inr,
+            });
+        }
+        if let Some(ok) = ok {
+            self.deopt_unless(ok, pc);
+        }
         self.store_int(a, z)
     }
 
@@ -1839,6 +2052,10 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// A register known (on this path) to hold a number.
     fn num_unguarded(&mut self, r: usize) -> V {
         match self.var(r) {
+            Some(v) if self.kind(r) == Kind::Int => {
+                let i = self.int_val(r, v);
+                self.fb.convert(ConvOp::FromSint, Type::F64, i)
+            }
             Some(v) => self.fb.use_var(v),
             None => self.payload_f64(r),
         }
@@ -2034,10 +2251,6 @@ impl<L: Lang> Tr<'_, '_, L> {
         let alike_b = self.fb.create_block();
         let rest = self.fb.create_block();
         let cmp = self.fb.create_block();
-        let num_b = self.fb.create_block();
-        let other = self.fb.create_block();
-        let bool_b = self.fb.create_block();
-        let word_b = self.fb.create_block();
         let tx = self.tag(x);
         let ty = self.tag(y);
         let ax = self.in_mask(alike, tx);
@@ -2056,6 +2269,53 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.brif(ok, cmp, &[], slow, &[]);
 
         self.fb.switch_to_block(cmp);
+        self.equal_payloads(x, y, tx, done);
+    }
+
+    /// `Lang::equals` of two boxed registers where their tags decide it ([`EqSpec`]): the
+    /// result to `done`, every other pair to `slow`.
+    fn equal_by_tags(&mut self, x: usize, y: usize, eq: super::EqSpec, done: Block, slow: Block) {
+        let same_b = self.fb.create_block();
+        let differ = self.fb.create_block();
+        let unit_b = self.fb.create_block();
+        let rest = self.fb.create_block();
+        let cmp = self.fb.create_block();
+        let never = self.fb.create_block();
+        let tx = self.tag(x);
+        let ty = self.tag(y);
+        let same = self.fb.icmp(IntCC::Eq, tx, ty);
+        self.fb.brif(same, same_b, &[], differ, &[]);
+
+        self.fb.switch_to_block(differ);
+        let dx = self.in_mask(eq.distinct, tx);
+        let dy = self.in_mask(eq.distinct, ty);
+        let any = self.fb.binary(BinaryOp::Bor, dx, dy);
+        self.fb.brif(any, never, &[], slow, &[]);
+        self.fb.switch_to_block(never);
+        let no = self.i32c(0);
+        self.fb.jump(done, &[no]);
+
+        self.fb.switch_to_block(same_b);
+        let unit = self.in_mask(eq.unit, tx);
+        self.fb.brif(unit, unit_b, &[], rest, &[]);
+        self.fb.switch_to_block(unit_b);
+        let yes = self.i32c(1);
+        self.fb.jump(done, &[yes]);
+
+        self.fb.switch_to_block(rest);
+        let idt = self.in_mask(eq.identity, tx);
+        self.fb.brif(idt, cmp, &[], slow, &[]);
+        self.fb.switch_to_block(cmp);
+        self.equal_payloads(x, y, tx, done);
+    }
+
+    /// Whether boxed registers `x` and `y`, both of tag `tx` (one compared by payload), hold
+    /// equal payloads: to `done`.
+    fn equal_payloads(&mut self, x: usize, y: usize, tx: V, done: Block) {
+        let num_b = self.fb.create_block();
+        let other = self.fb.create_block();
+        let bool_b = self.fb.create_block();
+        let word_b = self.fb.create_block();
         let isn = self.is_tag(tx, self.spec.num_tag);
         self.fb.brif(isn, num_b, &[], other, &[]);
         self.fb.switch_to_block(num_b);
@@ -2227,9 +2487,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let (fast, slow) = self.num_pair_split(x, y);
         let join = self.fb.create_block();
         self.fb.switch_to_block(fast);
-        let (xv, yv) = (self.num_unguarded(x), self.num_unguarded(y));
-        let xi = self.fb.convert(ConvOp::ToJsInt32, Type::I32, xv);
-        let yi = self.fb.convert(ConvOp::ToJsInt32, Type::I32, yv);
+        let (xi, yi) = (self.int32_unguarded(x), self.int32_unguarded(y));
         let bop = match op {
             Int32Op::And => BinaryOp::Band,
             Int32Op::Or => BinaryOp::Bor,
@@ -2239,9 +2497,15 @@ impl<L: Lang> Tr<'_, '_, L> {
             Int32Op::UShr => BinaryOp::Ushr,
         };
         let zi = self.fb.binary(bop, xi, yi);
-        let conv = if op == Int32Op::UShr { ConvOp::FromUint } else { ConvOp::FromSint };
-        let z = self.fb.convert(conv, Type::F64, zi);
-        self.store_num(dst as usize, z)?;
+        if self.spec.num_ints {
+            let ext = if op == Int32Op::UShr { ConvOp::Uext } else { ConvOp::Sext };
+            let z = self.fb.convert(ext, Type::I64, zi);
+            self.store_int(dst as usize, z)?;
+        } else {
+            let conv = if op == Int32Op::UShr { ConvOp::FromUint } else { ConvOp::FromSint };
+            let z = self.fb.convert(conv, Type::F64, zi);
+            self.store_num(dst as usize, z)?;
+        }
         self.fb.jump(join, &[]);
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
@@ -2251,6 +2515,41 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         self.fb.switch_to_block(join);
         Ok(())
+    }
+
+    /// ToInt32 of a register known (on this path) to hold a number.
+    fn int32_unguarded(&mut self, r: usize) -> V {
+        match self.var(r) {
+            Some(v) if self.kind(r) == Kind::Int => {
+                let i = self.int_val(r, v);
+                self.fb.convert(ConvOp::Wrap, Type::I32, i)
+            }
+            _ => {
+                // The low bits of the truncated number, unless the truncation saturated (a
+                // magnitude of 2^63 or more, an infinity): only those take the modular
+                // reduction, off the hot path. NaN truncates to zero.
+                let f = self.num_unguarded(r);
+                let i = self.fb.convert(ConvOp::ToSintSat, Type::I64, f);
+                let one = self.i64c(1);
+                let up = self.fb.binary(BinaryOp::Iadd, i, one);
+                // `i + 1` wraps to the minimum for the maximum, and is one above it for the
+                // minimum.
+                let edge = self.i64c(i64::MIN + 1);
+                let ok = self.fb.icmp(IntCC::Sgt, up, edge);
+                let (fast, slow, join) = (self.fb.create_block(), self.fb.create_block(), self.fb.create_block());
+                let res = self.fb.append_block_param(join, Type::I32);
+                self.fb.brif(ok, fast, &[], slow, &[]);
+                self.fb.switch_to_block(fast);
+                let low = self.fb.convert(ConvOp::Wrap, Type::I32, i);
+                self.fb.jump(join, &[low]);
+                self.fb.switch_to_block(slow);
+                self.fb.mark_cold();
+                let wrapped = self.fb.convert(ConvOp::ToJsInt32, Type::I32, f);
+                self.fb.jump(join, &[wrapped]);
+                self.fb.switch_to_block(join);
+                res
+            }
+        }
     }
 
     /// [`Tr::ext_call`] of an op writing only `R(dst)`, which may be unboxed: the op's contract
@@ -2263,6 +2562,10 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.ext_call(pc, insn, None, None)?;
         let v = match kind {
             Kind::Num => self.payload_f64(dst),
+            Kind::Int if self.spec.num_ints => {
+                let f = self.payload_f64(dst);
+                self.fb.convert(ConvOp::ToSintSat, Type::I64, f)
+            }
             Kind::Int => self.payload_i64(dst),
             Kind::Bool => {
                 let s = self.slots();
@@ -2319,46 +2622,45 @@ impl<L: Lang> Tr<'_, '_, L> {
         Ok(())
     }
 
-    /// An [`ExtJit::Store`]: `R(a)` moved over the value the language addresses when that
-    /// needs no release and `R(a)` holds a trivial value or a counted handle; else the helper.
+    /// An [`ExtJit::Store`]: `R(a)` moved over the value the language addresses
+    /// ([`Tr::value_store`], then the register released); else the store's leaf, else the helper.
     fn ext_store(&mut self, pc: usize, insn: &Insn, a: usize, store: super::ExtStore) -> Result<(), String> {
         let writes = Some((a as u8, 1));
         if a >= self.n() || self.aot {
-            return self.ext_call(pc, insn, writes, None);
+            return self.ext_store_slow(pc, insn, writes, store);
         }
         self.boxed(a)?;
         self.sync(a);
         let slow = self.fb.create_block();
         let proto = self.p as *const Proto<L> as *const u8;
         let Some(at) = (store.slot)(&mut self.fb, self.lang, proto, pc, slow) else {
-            return self.ext_call(pc, insn, writes, None);
+            return self.ext_store_slow(pc, insn, writes, store);
         };
         let join = self.fb.create_block();
-        let old = self.fb.load_with(MemKind::I32U8, at, 0, store.flags);
-        let plain = self.in_mask(self.spec.trivial, old);
-        self.guard_or(plain, slow);
-        let t = self.tag(a);
-        let movable = self.in_mask(self.spec.trivial | self.spec.rc.map_or(0, |rc| rc.tags), t);
-        self.guard_or(movable, slow);
-        let s = self.slots();
-        let w0 = self.fb.load(MemKind::I64, s, Self::roff(a));
-        let w1 = self.fb.load(MemKind::I64, s, Self::roff(a) + 8);
-        self.fb.store_with(MemKind::I64, at, w0, 0, store.flags);
-        self.fb.store_with(MemKind::I64, at, w1, 8, store.flags);
+        self.value_store(a, at, store.flags, slow)?;
+        self.drop_reg(a);
         self.store_tag(a, self.spec.nil_tag);
         self.fb.jump(join, &[]);
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
-        self.ext_call(pc, insn, writes, None)?;
+        self.ext_store_slow(pc, insn, writes, store)?;
         if !self.fb.is_filled() {
             self.fb.jump(join, &[]);
         }
         self.fb.switch_to_block(join);
         Ok(())
     }
+
+    fn ext_store_slow(&mut self, pc: usize, insn: &Insn, writes: Option<(u8, u8)>, store: super::ExtStore) -> Result<(), String> {
+        match store.leaf {
+            Some(leaf) => self.ext_leaf_branch(pc, insn, writes, leaf, None),
+            None => self.ext_call(pc, insn, writes, None),
+        }
+    }
+
     /// A clone of the VM value at `at` (loaded with flags `fl`, borrowed) into boxed `R(a)`,
     /// then to `join`: trivial values and counted handles; anything else to `slow`.
-    fn value_to(&mut self, a: usize, at: V, fl: MemFlags, slow: Block, join: Block) {
+    pub(super) fn value_to(&mut self, a: usize, at: V, fl: MemFlags, slow: Block, join: Block) {
         let t = self.fb.load_with(MemKind::I32U8, at, 0, fl);
         let triv = self.in_mask(self.spec.trivial, t);
         let copy = self.fb.create_block();
@@ -2378,9 +2680,10 @@ impl<L: Lang> Tr<'_, '_, L> {
             None => self.fb.jump(slow, &[]),
         }
         self.fb.switch_to_block(copy);
-        self.drop_reg(a);
+        // Read before the release, which may free what holds the value.
         let w0 = self.fb.load_with(MemKind::I64, at, 0, fl);
         let w1 = self.fb.load_with(MemKind::I64, at, 8, fl);
+        self.drop_reg(a);
         let s = self.slots();
         self.fb.store(MemKind::I64, s, w0, Self::roff(a));
         self.fb.store(MemKind::I64, s, w1, Self::roff(a) + 8);
@@ -2997,8 +3300,10 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// `Return a, n + 1` when the frame's caller wants exactly `n` values, no handler of the
     /// frame is left and nothing lies above it: the results move to the callee slot and up, the
-    /// frame's registers are cleared, the frame is popped, and the code returns `EXIT_DONE`
-    /// (without writing unboxed registers back). Otherwise the interpreter returns (`EXIT_RETURN`).
+    /// frame's registers are cleared, the frame is popped, the top is left above the results
+    /// (as the interpreter's return leaves it, so that the caller's own return finds nothing
+    /// above its frame), and the code returns `EXIT_DONE` (without writing unboxed registers
+    /// back). Otherwise the interpreter returns (`EXIT_RETURN`).
     fn fast_return(&mut self, pc: usize, a: usize, n: usize) {
         let lay = &self.lay;
         let (fs, f_extent, f_handlers, f_want, t_fptr, t_flen, t_hlen, t_top) = (
@@ -3019,6 +3324,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         let end = self.fb.binary(BinaryOp::Iadd, fptr, end);
         let fr = self.fb.binary(BinaryOp::Isub, end, fsz);
         let want = self.fb.load(MemKind::I32, fr, f_want);
+        let f_func = self.lay.f_func;
+        let func = self.fb.load(U32_AS_PTR, fr, f_func);
         let nn = self.i32c(n as i64);
         let ok_want = self.fb.icmp(IntCC::Eq, want, nn);
         let hl = self.fb.load(PTR_MEM, th, t_hlen);
@@ -3116,6 +3423,9 @@ impl<L: Lang> Tr<'_, '_, L> {
         let one = self.ptrc(1);
         let below = self.fb.binary(BinaryOp::Isub, flen, one);
         self.fb.store(PTR_MEM, th, below, t_flen);
+        let count = self.ptrc(n as i64);
+        let top = self.fb.binary(BinaryOp::Iadd, func, count);
+        self.fb.store(PTR_MEM, th, top, t_top);
         let w = self.i64c(exit(pc, EXIT_DONE) as i64);
         self.fb.ret(&[w]);
     }

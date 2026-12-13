@@ -13,7 +13,7 @@
 
 use std::cell::Cell;
 
-use super::jit::{ElemSpec, EntryReg, ExtJit, FrameLeaves, IcFieldSpec, JitMode, JitSpec, SlotSpec, TableSpec, CALL_WORDS};
+use super::jit::{ElemSpec, EntryReg, EqSpec, ExtJit, FrameLeaves, IcFieldSpec, JitMode, JitSpec, SlotSpec, TableSpec, CALL_WORDS};
 use super::op::{ArithOp, CmpOp, Op};
 use super::{Closure, Insn, Proto, Thread};
 use crate::exec::{IcSlot, Suspend};
@@ -671,6 +671,9 @@ pub trait Lang: Sized + 'static {
     /// How the shared JIT front end reads this language's values (see [`JitSpec`]); `None`
     /// keeps every prototype interpreted (the tier hooks still run).
     const JIT: Option<JitSpec> = None;
+    /// Equality tests native code decides inline (see [`EqSpec`]); `None` leaves every test of
+    /// values that are not both numbers to the helper.
+    const JIT_EQ: Option<EqSpec> = None;
     /// The tables native code indexes inline (see [`TableSpec`]); `None` runs every table op
     /// through its helper.
     const JIT_TABLE: Option<TableSpec> = None;

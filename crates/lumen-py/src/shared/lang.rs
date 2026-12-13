@@ -123,6 +123,7 @@ impl Lang for Interp {
         // Function objects; `JIT_RESOLVE` finds their closures.
         call: Some(CallSpec { tag: 7, kind: None, closure: || 0 }),
         int_tag: Some(5),
+        num_ints: false,
         vector: None,
     });
 
