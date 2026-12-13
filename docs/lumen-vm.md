@@ -393,6 +393,77 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
   background `worker` thread. The legacy JS JIT keeps its own stack-bytecode translator; JS on
   the shared loop (below) uses the shared JIT.
 
+### Debugging (`bytecode::debug`)
+
+One debugger core for every language on the loop; `lumen-dap` speaks DAP on top of it (see
+[debugging.md](debugging.md)).
+
+- **Variable tables.** `Builder::local(name, reg, start, end, cell)` records a local's register
+  and live pc range, `Builder::upval_names` the upvalue names; they land in `Proto::debug`
+  (`DebugInfo`) and are remapped into twins. The Luau compiler emits exact scopes (repeat-until
+  conditions included); the JS translator records every named slot for the whole function.
+- **Breakpoints** (`set_breakpoint(p, pc)`, `line_breakpoint(root, line, on)` for the first
+  instruction of a line in a chunk and its nested functions) patch the word at the pc to the
+  reserved extension op `BREAK` (255); the original word stays in `DebugInfo`, `Proto::insn`
+  and the instruction iterators decode it, and the twin is patched too. The loop calls
+  `on_break`, then runs the original word. This is the one thing `instrument` cannot do: an
+  activation whose instruction pointer is held by a dispatch loop further up the native stack
+  (a breakpoint set from a metamethod or native callback into the function that called it, as
+  Luau's `breakpointSetFromMetamethod` test does) cannot be moved to a twin, because frames
+  below the running loop's `Thread::loop_stop` belong to outer loops. Setting a breakpoint
+  retires the prototype's native code and keeps it interpreted (`jit::debug_lock`) until the
+  last breakpoint goes. No breakpoint, no cost: the `BREAK` test sits in the extension-op arm.
+- **Stepping, pause and trace events** run on twins built by `instrument` with the language's
+  trap op (`Lang::DEBUG_TRAP`, executed through `debug::trap_op` from `Lang::ext`) before every
+  line start and every `Return`/`TailCall`. Nothing is instrumented until a debugger steps,
+  pauses or enables `trace::{CALL, LINE, RETURN}`; then every registered prototype
+  (`debug::loaded`, called by the language when it loads a chunk) gets a twin, the plain
+  prototype is marked `trapped` so `entry_hook` moves new frames to the twin (`enter_twin`),
+  and frames of the running loop are rebased onto their twins (pc remapped through the twin's
+  map, the function slot holding a twin closure from `Lang::new_closure`). `detach` drops the
+  twins. Twins never tier up (their tier state is dead).
+- **Attention word.** `Thread::attention` carries requests the loop serves at its next poll:
+  `attn::POLL` (run the language's safepoint) and `attn::DEBUG` (move running frames onto
+  twins: step into code that is already running). It is the word the JIT's backedge safepoint
+  poll tests for nonzero (that poll is being added to native loops separately), so native loops
+  will honour debug requests where the interpreter's due backedge does. Until then debugged code
+  stays interpreted: breakpoints lock their prototypes out of native code, twins never tier up,
+  and Luau turns its JIT off while a debugger is attached. A `PauseHandle` (an `Arc<AtomicBool>`, usable from any OS
+  thread) is checked at due backedges; it enables twins and the next trap reports
+  `Event::Pause`. A program with no loops notices a pause at the next call into a registered
+  function once twins are on.
+- **Hook API.** `trait Debugger<L> { fn event(&mut self, lang, th, Event) -> Action; fn
+  loaded(&mut self, lang, proto) }` in the language's `DebugSlot` (`Lang::debug_slot`; `attach`,
+  `pause_handle`, `trace` bits, `roots`). Events: `Breakpoint`, `Step`, `Pause`, `Trap` (the
+  language stopped on its own: JS `debugger;` through `debug::stop`), `Call`, `Line`, `Return`,
+  `Exception { value, uncaught }` (from `throw`, `uncaught` when no handler of the thread
+  catches it). Actions: `Continue`, `StepIn`, `StepOver`, `StepOut` (by frame depth),
+  `Suspend` (yield the coroutine at the stop; it reports again when resumed: Luau's
+  `lua_break`). The hook is taken out of the slot while it runs, so code the debugger runs
+  (evaluating an expression, a condition) reports nothing.
+- **Inspection.** `Thread::debug_frames()` (innermost first: proto, closure, base, pc, line),
+  `frame_locals(level)`, `getlocal` / `setlocal` / `getargument` (Luau numbering),
+  `write_local`, and `debug::upvalues` / `upvalue` / `set_upvalue` (cells read through
+  `Lang::cell_get`). Values render through `Lang::debug_repr` and expand through
+  `Lang::debug_children`.
+- **Cost while off.** Plain prototypes carry no checks; the loop's additions are the `BREAK`
+  compare inside the extension-op arm, a `trapped` flag test in the cold frame-entry hook, a
+  slot test in the cold due-backedge block and in `throw`, and saving `loop_stop` once per
+  loop entry. `cargo bench -p lumen-vm --bench bytecode --profile fast` (JIT off) shows no
+  change.
+
+**Python `sys.settrace` on the same mechanism.** The Python adapter installs a `Debugger` whose
+`event` maps `Call`/`Line`/`Return`/`Exception` to the trace function's `"call"`, `"line"`,
+`"return"` and `"exception"` events, building the frame object from `Thread::debug_frames` and
+the locals from `frame_locals`. `sys.settrace(f)` sets `DebugSlot::trace` to
+`CALL | LINE | RETURN | EXCEPTION` (which enables twins for every chunk registered through
+`debug::loaded`, called from the Python loader); `sys.settrace(None)` clears it and detaches,
+dropping the twins. Per-frame `f_trace` and `f_trace_lines` filter inside the adapter (an
+unset frame-local tracer returns `Action::Continue` without calling Python). Writes to
+`frame.f_lineno` are out of scope. `sys.monitoring` maps onto the same events with per-tool
+filters. Python's `TRACE` ext op becomes `Lang::DEBUG_TRAP`, so there is a single trap op and
+a single twin per prototype whether a tracer, a debugger or both are active.
+
 ## JS on the shared loop
 
 Behind cargo feature `shared-loop` on `lumen`, with `LUMEN_JS_LOOP=shared` at run time (unset
