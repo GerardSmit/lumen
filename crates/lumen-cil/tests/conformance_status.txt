@@ -39,20 +39,21 @@ boxing/value_mutation.cs skip not implemented yet (P1)
 boxing/valuetype_dispatch_and_equals.cs skip not implemented yet (P1)
 collections/array_apis.cs skip not implemented yet (P1)
 collections/bitarray_misc.cs skip not implemented yet (P1)
-collections/collection_initializers.cs skip not implemented yet (P1)
+collections/collection_initializers.cs pass
 collections/custom_comparer_equality.cs skip not implemented yet (P1)
 collections/dictionary_basic.cs skip not implemented yet (P1)
 collections/dictionary_insertion_order.cs skip not implemented yet (P1)
-collections/enumerator_patterns.cs skip not implemented yet (P1)
+collections/enumerator_patterns.cs pass
 collections/hashset.cs skip not implemented yet (P1)
 collections/immutable_readonly.cs skip not implemented yet (P1)
 collections/linkedlist.cs skip not implemented yet (P1)
 collections/list_basic.cs skip not implemented yet (P1)
-collections/list_enumeration_modification.cs skip not implemented yet (P1)
+collections/list_enumeration_modification.cs pass
 collections/queue_stack.cs skip not implemented yet (P1)
 collections/sorted_dictionary.cs skip not implemented yet (P1)
 corelib/math_fcalls.cs pass
 corelib/runtime_services.cs pass
+corelib/threads_handles.cs pass
 delegates/basic.cs skip not implemented yet (P1)
 delegates/begin_invoke_alternatives.cs skip not implemented yet (P1)
 delegates/closure_classes.cs pass
@@ -127,24 +128,24 @@ interfaces/ienumerable_custom.cs skip not implemented yet (P1)
 interfaces/iequatable_hash.cs skip not implemented yet (P1)
 interfaces/interface_inheritance_calls.cs skip not implemented yet (P1)
 linq/aggregates.cs skip not implemented yet (P1)
-linq/custom_iterators.cs skip not implemented yet (P1)
+linq/custom_iterators.cs pass
 linq/deferred_execution.cs skip not implemented yet (P1)
 linq/grouping.cs skip not implemented yet (P1)
-linq/iterator_dispose_finally.cs skip not implemented yet (P1)
-linq/iterator_state_and_exceptions.cs skip not implemented yet (P1)
+linq/iterator_dispose_finally.cs pass
+linq/iterator_state_and_exceptions.cs pass
 linq/ordering.cs skip not implemented yet (P1)
 linq/query_syntax.cs skip not implemented yet (P1)
 linq/set_ops_zip_join.cs skip not implemented yet (P1)
 linq/to_collections_and_paging.cs skip not implemented yet (P1)
 linq/where_select.cs skip not implemented yet (P1)
 math/biginteger_and_int128.cs skip not implemented yet (P1)
-math/bit_ops_and_endian.cs skip not implemented yet (P1)
+math/bit_ops_and_endian.cs pass
 math/conversions_matrix.cs skip not implemented yet (P1)
-math/decimal.cs skip not implemented yet (P1)
-math/float_special.cs skip not implemented yet (P1)
-math/integer_ops.cs skip not implemented yet (P1)
-math/math_functions.cs skip not implemented yet (P1)
-math/mathf_functions.cs skip not implemented yet (P1)
+math/decimal.cs pass
+math/float_special.cs pass
+math/integer_ops.cs pass
+math/math_functions.cs pass
+math/mathf_functions.cs pass
 math/numeric_parsing_formatting_edge.cs skip not implemented yet (P1)
 objects/abstract_classes.cs skip not implemented yet (P1)
 objects/cast_failures.cs skip not implemented yet (P1)
@@ -211,9 +212,9 @@ statics/static_readonly_const.cs skip not implemented yet (P1)
 statics/static_state.cs skip not implemented yet (P1)
 statics/thread_static.cs skip not implemented yet (P1)
 strings/basic_apis.cs skip not implemented yet (P1)
-strings/char_apis.cs skip not implemented yet (P1)
+strings/char_apis.cs pass
 strings/comparison_ordinal.cs skip not implemented yet (P1)
-strings/encoding_format_invariant.cs skip not implemented yet (P1)
+strings/encoding_format_invariant.cs pass
 strings/immutability_interning.cs skip not implemented yet (P1)
 strings/interpolation_formats.cs skip not implemented yet (P1)
 strings/parse_and_convert.cs skip not implemented yet (P1)
@@ -221,9 +222,9 @@ strings/raw_verbatim_escapes.cs skip not implemented yet (P1)
 strings/span_ops.cs skip not implemented yet (P1)
 strings/split_join_lines.cs skip not implemented yet (P1)
 strings/string_builder_and_format_perf.cs skip not implemented yet (P1)
-strings/string_switch_and_lookup.cs skip not implemented yet (P1)
+strings/string_switch_and_lookup.cs pass
 strings/stringbuilder.cs skip not implemented yet (P1)
-strings/unicode_utf8.cs skip not implemented yet (P1)
+strings/unicode_utf8.cs pass
 structs/copy_semantics.cs pass
 structs/ctor_default.cs skip not implemented yet (P1)
 structs/equality.cs skip not implemented yet (P1)

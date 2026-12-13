@@ -1,8 +1,8 @@
 //! The temporary internal-call table of P0: `Console` output as plain natives, keyed
 //! `Namespace.Type::name(param,..)` (see [`SigType::short_name`](crate::metadata::SigType::short_name)).
 //!
-//! It overrides the framework's own `Console` while CoreLib's real implementation cannot run yet;
-//! `corelib::set_legacy_console(false)` (or `LUMEN_CIL_REAL_CONSOLE=1`) turns it off so
+//! It overrides the framework's own `Console` when asked for, as a fallback;
+//! `corelib::set_legacy_console(true)` or `LUMEN_CIL_LEGACY_CONSOLE=1` turns it on; otherwise
 //! `Console.WriteLine` runs CoreLib's IL over `libSystem.Native!SystemNative_Write`.
 
 use crate::heap::NativeEntry;
