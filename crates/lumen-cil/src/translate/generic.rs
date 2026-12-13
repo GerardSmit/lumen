@@ -43,7 +43,7 @@ pub(super) fn kind_of_type(rt: &mut Runtime, t: TypeId) -> Result<Kind> {
         });
     }
     Ok(match rt.ts.ty(t).kind {
-        TypeKind::Struct | TypeKind::Enum | TypeKind::Primitive(_) => return Err("value types are not supported yet (P1-2)".into()),
+        TypeKind::Struct | TypeKind::Enum | TypeKind::Primitive(_) => Kind::Val,
         TypeKind::Class | TypeKind::Interface | TypeKind::Delegate | TypeKind::SzArray | TypeKind::Array { .. } => Kind::Ref,
         TypeKind::ByRef | TypeKind::Pointer => Kind::Ptr,
         TypeKind::GenericParam { .. } => return Err("unbound generic parameter".into()),
@@ -139,6 +139,13 @@ impl Translator<'_> {
         let target = self.rt.ts.resolve_callee_in(self.asm, token, &self.g.args)?;
         let CallTarget::Method(decl) = target else { return self.call_target(target, None, super::objects::CallMode::Call) };
         let is_static = self.rt.ts.method(decl).is_static();
+        if !is_static && self.rt.ts.method(decl).sig.has_this {
+            if self.rt.ts.contains_canon(ct) {
+                return Err(format!("constrained call on a shared type: {NEEDS_EXACT}"));
+            }
+            self.constrained = Some(ct);
+            return self.call_target(target, None, super::objects::CallMode::Callvirt);
+        }
         if self.depends_on_shared(ct) && is_static {
             return Err(format!("static abstract call on a shared type argument: {NEEDS_EXACT}"));
         }

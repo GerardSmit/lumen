@@ -248,7 +248,7 @@ impl Runtime {
         }
     }
 
-    fn obj_type(v: &Value) -> Option<TypeId> {
+    pub(crate) fn obj_type(v: &Value) -> Option<TypeId> {
         match v {
             // SAFETY: only the type handle is read.
             Value::Obj(g) => Some(unsafe { payload(g) }.type_id()).filter(|&t| t != NO_TYPE),
@@ -604,8 +604,12 @@ impl Runtime {
         let m = self.find_instance_method(t, name)?;
         let f = self.method_value(m);
         let th = self.th;
+        let mark = self.frame_stack_mark();
         // SAFETY: the thread that ran the throw is idle while the report is built.
         let r = call1(self, unsafe { &mut *th }, f, std::slice::from_ref(v));
+        if r.is_err() {
+            self.frame_stack_restore(mark);
+        }
         r.ok().and_then(|s| text_value(&s))
     }
 

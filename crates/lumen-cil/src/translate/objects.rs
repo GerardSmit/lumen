@@ -37,6 +37,11 @@ impl Translator<'_> {
         self.type_operand(tok)
     }
 
+    fn store_kind_or_struct(&mut self, t: TypeId) -> Result<(Store, Option<Kind>)> {
+        let s = self.rt.ts.store_of_type(t)?;
+        Ok((s, kind_of_store(s)))
+    }
+
     fn is_ref_type(&self, t: TypeId) -> bool {
         !self.rt.ts.is_value_type(t)
     }
@@ -65,7 +70,12 @@ impl Translator<'_> {
     /// A call of a resolved callee; `dynamic` is the lookup that yields it when it depends on a
     /// shared parameter.
     pub(super) fn call_target(&mut self, target: CallTarget, dynamic: Option<u32>, mode: CallMode) -> Result<()> {
-        let (sig, sig_asm, func, method): (Rc<MethodSignature>, AsmId, Option<(String, Value)>, Option<MethodId>) = match target {
+        if let CallTarget::Method(m) = &target {
+            if mode != CallMode::Newobj && self.try_intrinsic(*m)? {
+                return Ok(());
+            }
+        }
+        let (sig, sig_asm, mut func, mut method): (Rc<MethodSignature>, AsmId, Option<(String, Value)>, Option<MethodId>) = match target {
             CallTarget::ArrayMethod { array, op, sig } => return self.array_method(array, op, &sig, mode),
             CallTarget::Method(m) => {
                 let md = self.rt.ts.method(m);
@@ -98,8 +108,18 @@ impl Translator<'_> {
             return self.newobj(w, &args, method, &func, &sig);
         }
 
+        let mut direct = false;
+        if mode == CallMode::Callvirt && sig.has_this {
+            if let (Some(ct), Some(m)) = (self.constrained.take(), method) {
+                if let Some(target) = self.constrained_this(ct, m, &mut args[0])? {
+                    method = Some(target);
+                    func = Some((format!("fn:{}", target.0), self.rt.method_value(target)));
+                    direct = true;
+                }
+            }
+        }
         let gvm = method.filter(|&m| mode == CallMode::Callvirt && self.rt.ts.generics.method_inst(m).is_some_and(|mi| !mi.args.method.is_empty()));
-        let virt = mode == CallMode::Callvirt && sig.has_this && method.is_some_and(|m| self.rt.ts.method(m).is_virtual());
+        let virt = !direct && mode == CallMode::Callvirt && sig.has_this && method.is_some_and(|m| self.rt.ts.method(m).is_virtual());
         if mode == CallMode::Callvirt && sig.has_this && !virt {
             self.b.ext(extops::NULLCHK, args[0], 0, 0);
             self.last_def = None;
@@ -135,9 +155,16 @@ impl Translator<'_> {
         }
         self.b.abc(Op::Call, w, (argc + 1) as u8, ret.is_some() as u8 + 1);
         self.last_def = None;
-        if let Some(k) = ret {
-            let dst = self.push_slot(k)?;
-            self.mov(dst, w);
+        match ret {
+            Some(Kind::Val) => {
+                let t = self.struct_type_of(sig_asm, &sig.ret.clone())?;
+                self.take_result(t)?;
+            }
+            Some(k) => {
+                let dst = self.push_slot(k)?;
+                self.mov(dst, w);
+            }
+            None => {}
         }
         Ok(())
     }
@@ -218,19 +245,40 @@ impl Translator<'_> {
                 }
             }
             ArrayOp::Get => {
-                let (st, k) = self.store_kind(elem)?;
-                let dst = self.push_slot(k)?;
                 let idx = self.reg(self.w + 2)?;
-                self.ext2(extops::MDELEM, dst, first, idx, rank as u32 | (st as u32) << 8);
+                let (st, k) = self.store_kind_or_struct(elem)?;
+                match k {
+                    Some(k) => {
+                        let dst = self.push_slot(k)?;
+                        self.ext2(extops::MDELEM, dst, first, idx, rank as u32 | (st as u32) << 8);
+                    }
+                    None => {
+                        let w = self.reg(self.w)?;
+                        self.ext2(extops::MDELEM, w, first, idx, rank as u32 | extops::MD_ADDR);
+                        let dst = self.push_temp(elem)?;
+                        self.ext2(extops::COPY, dst, w, 0, elem.0);
+                    }
+                }
             }
             ArrayOp::Set => {
-                let (st, _) = self.store_kind(elem)?;
                 let idx = self.reg(self.w + 2)?;
                 let val = self.reg(self.w + 2 + rank)?;
-                self.ext2(extops::MDELEM, val, first, idx, rank as u32 | (st as u32) << 8 | extops::MD_SET);
+                let (st, k) = self.store_kind_or_struct(elem)?;
+                match k {
+                    Some(_) => self.ext2(extops::MDELEM, val, first, idx, rank as u32 | (st as u32) << 8 | extops::MD_SET),
+                    None => {
+                        let w = self.reg(self.w)?;
+                        self.ext2(extops::MDELEM, w, first, idx, rank as u32 | extops::MD_ADDR);
+                        self.ext2(extops::COPY, w, val, 0, elem.0);
+                    }
+                }
                 self.last_def = None;
             }
-            ArrayOp::Address => return Err("ldelema of an array needs managed pointers (P1-2)".into()),
+            ArrayOp::Address => {
+                let dst = self.push_slot(Kind::Ptr)?;
+                let idx = self.reg(self.w + 2)?;
+                self.ext2(extops::MDELEM, dst, first, idx, rank as u32 | extops::MD_ADDR);
+            }
         }
         Ok(())
     }
@@ -260,7 +308,7 @@ impl Translator<'_> {
     }
 
     fn field_op(&mut self, off: u32, st: Store, obj_kind: Kind, owner_is_value: bool) -> Result<u32> {
-        let from_ptr = obj_kind == Kind::Ptr;
+        let from_ptr = matches!(obj_kind, Kind::Ptr | Kind::Val | Kind::NI);
         let at = if from_ptr || (owner_is_value && obj_kind != Kind::Ref) { off } else { 8 + off };
         field_aux(at, st, from_ptr).ok_or_else(|| "field offset out of range".into())
     }
@@ -410,11 +458,12 @@ impl Translator<'_> {
         let next = self.body.insns.get(i + 1).map(|f| f.instruction.clone());
         let callee_name = |t: &Translator<'_>, ins: &Instruction| -> Option<String> {
             let Operand::Method(m) = ins.operand else { return None };
-            if m.table() != Some(TableId::MemberRef) {
-                return None;
-            }
             let a = t.rt.ts.universe.get(t.asm).clone();
-            a.member_ref(m.rid()).ok().map(|r| r.name.to_string())
+            match m.table() {
+                Some(TableId::MemberRef) => a.member_ref(m.rid()).ok().map(|r| r.name.to_string()),
+                Some(TableId::MethodDef) => Some(a.method_name(m.rid()).to_string()),
+                _ => None,
+            }
         };
         let next_name = next.as_ref().filter(|n| n.opcode == OpCode::Call).and_then(|n| callee_name(self, n));
         let Operand::Tok(tok) = ins.operand else { return Err("bad ldtoken operand".into()) };
@@ -435,7 +484,7 @@ impl Translator<'_> {
                 self.skip = 1;
                 Ok(())
             }
-            _ => Err("ldtoken is only supported as typeof(T) and array data (P1-2)".into()),
+            _ => Err(format!("ldtoken is only supported as typeof(T) and array data (next: {:?})", next.map(|n| (n.opcode, n.operand))).into()),
         }
     }
 }

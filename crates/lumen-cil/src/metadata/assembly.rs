@@ -328,6 +328,11 @@ impl Assembly {
         Ok(SigType::from_cildec(&f.type_))
     }
 
+    pub fn standalone_sig(&self, token: Token) -> Result<MethodSignature> {
+        let row = self.md.tables().stand_alone_sig(token.rid()).map_err(err("StandAloneSig"))?;
+        self.sig_of_blob(row.signature)
+    }
+
     pub fn member_ref(&self, rid: u32) -> Result<MemberRefInfo> {
         let r: MemberRefRow = self.md.tables().member_ref(rid).map_err(err("MemberRef"))?;
         let sig = self.md.blobs().get(r.signature).map_err(err("MemberRef blob"))?;

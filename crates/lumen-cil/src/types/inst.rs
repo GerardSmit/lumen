@@ -42,7 +42,8 @@ impl TypeSystem {
         let arg_names: Vec<String> = args.iter().map(|&a| self.ty(a).name.to_string()).collect();
         let name: Rc<str> = format!("{}<{}>", d.name, arg_names.join(",")).into();
         let (kind, defref, extends, params, before_init) = (d.kind, d.def, d.extends, d.generic_params, d.obj.before_field_init);
-        let mt_flags = (d.mt.flags & mtf::CATEGORY_MASK) | mtf::GENERIC_INST;
+        let category = if &*d.name == "System.Nullable`1" { mtf::CATEGORY_NULLABLE } else { d.mt.flags & mtf::CATEGORY_MASK };
+        let mt_flags = category | mtf::GENERIC_INST;
         let id = self.push_type(|id| {
             let mut td = TypeDesc::blank(id, kind, name, mt_flags);
             td.def = defref;

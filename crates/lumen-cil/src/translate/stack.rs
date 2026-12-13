@@ -20,6 +20,8 @@ pub enum Kind {
     Ref,
     /// `&` and unmanaged pointers.
     Ptr,
+    /// A value type instance: a struct object that may alias storage (see `valuetypes`).
+    Val,
 }
 
 impl Kind {
@@ -55,6 +57,8 @@ pub fn promote(a: Kind, b: Kind) -> Option<Kind> {
         (I4, I4) => I4,
         (I8, I8) => I8,
         (I4 | NI, I4 | NI) => NI,
+        (Ptr, I4 | NI) | (I4 | NI, Ptr) => Ptr,
+        (Ptr, Ptr) => NI,
         (R4, R4) => R4,
         (R4 | R8, R4 | R8) => R8,
         _ => return None,

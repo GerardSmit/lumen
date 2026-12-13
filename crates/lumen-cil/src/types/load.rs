@@ -54,6 +54,9 @@ impl TypeSystem {
         td.def = Some(d);
         td.extends = extends;
         td.generic_params = asm.generic_params(Token::new(TableId::TypeDef, d.rid)).len() as u32;
+        if td.generic_params > 0 {
+            td.mt.flags |= crate::types::method_table::flags::TYPICAL_INST;
+        }
         td.obj.prim.set(prim);
         td.obj.before_field_init = asm.before_field_init(d.rid);
         self.types.push(td);

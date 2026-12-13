@@ -24,12 +24,11 @@
 //! can cross a delegate call. A multicast delegate runs its list in a native loop; the result is
 //! the last one's.
 //!
-//! CoreLib keeps the invocation list as a `Wrapper[]` (an array of structs). Until the
-//! value-type area provides those, the list is an `object[]` holding the delegates in order
-//! and the CoreLib members that read it
-//! (`CombineImpl`, `RemoveImpl`, `Equals`, `HasSingleTarget`, `Target`, `TryGetAt`) are replaced by
-//! natives ([`replacement`]). `GetInvocationList` and `GetHashCode` of a multicast delegate still
-//! run CoreLib code and need the real array.
+//! CoreLib keeps the invocation list as a `Wrapper[]`, an array of `Delegate.Wrapper` structs
+//! (one `Delegate Value` field, 8 bytes), and that is what the runtime builds, so the CoreLib code
+//! that reads it (`GetInvocationList`, `GetHashCode`) runs unmodified. Its members that combine and
+//! compare lists (`CombineImpl`, `RemoveImpl`, `Equals`, `HasSingleTarget`, `Target`, `TryGetAt`)
+//! are replaced by natives ([`replacement`]).
 //!//! # Function pointers
 //!
 //! `ldftn` pushes `native int` = [`FnPtr::encode`], `ldvirtftn` the same after virtual
@@ -118,6 +117,7 @@ pub struct State {
     /// Natives a function pointer can name ([`FnPtr::Native`]).
     pub natives: Vec<Value>,
     native_index: HashMap<usize, u32>,
+    wrapper: Option<TypeId>,
 }
 
 impl Runtime {
@@ -158,6 +158,22 @@ impl Runtime {
         });
         self.dl.layouts.insert(ty, l.clone());
         Ok(l)
+    }
+
+    /// `System.Delegate.Wrapper`, the element type of an invocation list.
+    fn wrapper_type(&mut self) -> R<TypeId> {
+        if let Some(t) = self.dl.wrapper {
+            return Ok(t);
+        }
+        let found = (|| {
+            let delegate = self.ts.type_named("System", "Delegate")?;
+            let def = self.ts.ty(delegate).def?;
+            let rid = self.ts.universe.get(def.asm).nested_type(def.rid, "Wrapper")?;
+            self.ts.type_from_def(crate::metadata::DefRef { asm: def.asm, rid }).ok()
+        })();
+        let Some(t) = found else { return Err(self.delegate_fail("System.Delegate.Wrapper is missing from CoreLib".into())) };
+        self.dl.wrapper = Some(t);
+        Ok(t)
     }
 
     fn delegate_fail(&mut self, msg: String) -> Value {
@@ -267,7 +283,7 @@ fn invocation_items(rt: &mut Runtime, d: &Value) -> Vec<Value> {
     }
     match field_of(g, l.list) {
         Value::Obj(list) => {
-            // SAFETY: the list is the `object[]` `multicast_of` built.
+            // SAFETY: the list is the `Wrapper[]` `multicast_of` built.
             let o = unsafe { payload(&list) };
             (0..o.len()).map(|i| unsafe { load_elem(o, Store::Ref, i) }).collect()
         }
@@ -284,7 +300,14 @@ fn multicast_of(rt: &mut Runtime, like: &Value, items: Vec<Value>) -> R<Value> {
     let Value::Obj(src) = like else { return Err(rt.exc(RtExc::NullReference)) };
     let ty = unsafe { payload(src).type_id() };
     let (d, l) = raw_delegate(rt, ty)?;
-    let list = rt.new_object_array(&items)?;
+    let wrapper = rt.wrapper_type()?;
+    let list = rt.new_array_of(wrapper, items.len() as i64)?;
+    if let Some(o) = crate::objects::obj_of(&list) {
+        for (i, v) in items.iter().enumerate() {
+            // SAFETY: element `i` is the single reference field of a `Wrapper`.
+            unsafe { crate::objects::store(o.body().add(i * 8), Store::Ref, v) };
+        }
+    }
     set_field(&d, l.method_ptr, FnPtr::Multicast.value());
     set_field(&d, l.method_ptr_aux, FnPtr::Invoke.value());
     set_field(&d, l.count, Value::NInt(items.len() as i64));

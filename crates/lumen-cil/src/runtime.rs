@@ -100,6 +100,7 @@ pub struct Runtime {
     pub(crate) native_name: *const str,
     pub dl: crate::delegates::State,
     pub asy: crate::async_rt::State,
+    pub vt: crate::valuetypes::State,
 }
 
 impl Runtime {
@@ -122,6 +123,7 @@ impl Runtime {
             native_name: "" as *const str,
             dl: Default::default(),
             asy: Default::default(),
+            vt: Default::default(),
         }
     }
 

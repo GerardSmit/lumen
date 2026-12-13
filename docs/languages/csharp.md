@@ -178,6 +178,39 @@ All of it is in `exceptions.rs` (runtime) and `translate/eh.rs` (translator); th
 - JIT: `Lang::JIT` is `None`. The tags are laid out for it (`R8` number, `I8` integer); the work is `JitSpec`,
   `jit_ext` lowering for the `int32` ops and the loop shape above (P2).
 
+## Value types and pointers (P1-2)
+
+Details are in the module docs of `valuetypes.rs` and `translate/valuetypes.rs`; the decisions:
+
+- **A struct is its bytes at the CoreCLR field offsets** (`types/layout.rs`), inline in objects, array elements,
+  boxes, statics and frames. A managed pointer, a `ref` and an unmanaged pointer are the raw address (`Value::Ptr`),
+  so `ldflda`, `ldelema`, `ldloca`, `ldind` / `stind` and `Unsafe`-style code are address arithmetic over the same
+  memory that P1-1's `load` / `store` and CoreLib's natives read.
+- **A struct on the evaluation stack is a `Ptr` to its bytes** (translator kind `Val`); every store copies them
+  (`COPY`, counting and releasing the references inside). Calls pass the pointer; a callee that stores to or
+  takes the address of a struct argument copies it at entry. A returned struct goes through a return buffer
+  (`RETV` / `TAKE`).
+- **Frame blocks.** The struct locals, address-taken locals and struct temporaries of a method are one zeroed block
+  laid out while translating. It is taken from the chunk stack of the running VM thread when the method starts
+  (`FRAME`) and given back when it returns (`FRAME_END`), so vector math on small structs allocates nothing;
+  `stackalloc` takes from the same stack. Every block links to the one below it, so a method that catches an
+  exception releases the blocks of the frames the exception unwound through (their references included) when a
+  handler is entered (`FRAME_END` with `FRAME_TRIM`); natives that swallow a failed managed call do the same with
+  `frame_stack_mark` / `frame_stack_restore`; threads and coroutines that end out of order never touch each other's
+  stacks, and a stack that empties returns its chunks to a small pool. Async bodies keep their block in an object (`FRAME_HEAP`). A method
+  that needs a block it did not plan for is translated again with one.
+- **Statics.** A struct static is a box held in its slot; `ref` to a number static turns the slot into a cell that
+  `ldsfld` / `stsfld` read through.
+- **Delegates** keep CoreLib's real `Wrapper[]` invocation list.
+- **Generics.** Value-type instantiations are translated exactly, so the struct locals, fields and temporaries of
+  `Span<T>`, `List<T>.Enumerator` and the like use exact layouts. `Unsafe.*`, `RuntimeHelpers.IsReferenceOrContainsReferences`,
+  `MemoryMarshal.GetArrayDataReference`, `RuntimeHelpers.CreateSpan` and `Interlocked` are translator intrinsics
+  (`translate/intrinsics.rs`) over the raw addresses. `Nullable<T>` boxes to a boxed `T` or null and unboxes back.
+  `ValueType.Equals` / `GetHashCode` are natives over the struct bytes. Arrays implement the generic collection
+  interfaces through `System.Array+SZArrayHelper`. A reference-typed static passed by `ref` gets a cell that holds
+  a counted reference word.
+- Not done: unmanaged `calli`, struct temporaries inside exception filters, and everything that needs CoreLib's
+  reflection (`EqualityComparer<T>.Default` goes through `Type.MakeGenericType`).
 ## Delegates and async (P1-5)
 
 Details are in the module docs of `delegates.rs` and `async_rt.rs`; the decisions:

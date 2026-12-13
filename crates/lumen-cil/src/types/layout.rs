@@ -123,6 +123,7 @@ pub struct ObjState {
     known: HashMap<&'static str, TypeId>,
     arrays: HashMap<(TypeId, u32), TypeId>,
     pub(super) casts: RefCell<HashMap<(TypeId, TypeId), bool>>,
+    frames: HashMap<(u32, Vec<u32>), TypeId>,
 }
 
 pub fn prim_of_name(name: &str) -> Option<Prim> {
@@ -290,6 +291,32 @@ impl TypeSystem {
                 Ok((Store::Struct, o.size.get() as usize, refs))
             }
         }
+    }
+
+    /// A synthetic class of `size` zeroed body bytes whose references are at `refs`: the storage
+    /// of a frame's struct locals and temporaries.
+    pub fn frame_type(&mut self, size: u32, refs: &[u32]) -> TypeId {
+        let size = align_up(size.max(8), 8);
+        if let Some(&t) = self.obj.frames.get(&(size, refs.to_vec())) {
+            return t;
+        }
+        let id = TypeId(self.types.len() as u32);
+        let td = TypeDesc::blank(id, TypeKind::Class, format!("<frame {size}>").into(), 0);
+        td.obj.layout.set(2);
+        td.obj.size.set(size);
+        td.obj.align.set(8);
+        td.obj.has_refs.set(!refs.is_empty());
+        self.types.push(td);
+        self.obj.frames.insert((size, refs.to_vec()), id);
+        let mt = &mut *self.types[id.0 as usize].mt;
+        mt.base_size = 16 + size;
+        mt.shape = Shape::Object;
+        mt.data_off = 8;
+        if !refs.is_empty() {
+            mt.flags |= flags::CONTAINS_GC_POINTERS;
+        }
+        mt.set_refs(refs.to_vec());
+        id
     }
 
     /// How a value of type `t` is stored in a field or element.

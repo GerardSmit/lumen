@@ -90,11 +90,11 @@ exceptions/nested_try.cs pass
 exceptions/stack_unwinding_deep.cs skip not implemented yet (P1)
 exceptions/throw_expressions.cs pass
 game/behaviour_components.cs skip not implemented yet (P1)
-game/coroutines_iterators.cs skip not implemented yet (P1)
+game/coroutines_iterators.cs pass
 game/deterministic_rng_loot.cs skip not implemented yet (P1)
 game/event_bus.cs skip not implemented yet (P1)
 game/fixed_timestep_physics.cs skip not implemented yet (P1)
-game/grid_pathfinding.cs skip not implemented yet (P1)
+game/grid_pathfinding.cs pass
 game/inventory_items.cs skip not implemented yet (P1)
 game/matrix_transforms.cs skip not implemented yet (P1)
 game/serialization_text.cs skip not implemented yet (P1)
@@ -114,8 +114,8 @@ generics/generic_math_numbers.cs skip not implemented yet (P1)
 generics/generic_methods.cs skip not implemented yet (P1)
 generics/generic_struct.cs skip not implemented yet (P1)
 generics/generic_virtual_methods.cs skip not implemented yet (P1)
-generics/static_abstract.cs skip not implemented yet (P1)
 generics/static_abstract_factory.cs pass
+generics/static_abstract.cs skip not implemented yet (P1)
 generics/static_per_instantiation.cs skip not implemented yet (P1)
 interfaces/basic.cs skip not implemented yet (P1)
 interfaces/default_methods.cs skip not implemented yet (P1)
@@ -193,11 +193,11 @@ records/init_required.cs skip not implemented yet (P1)
 records/record_inheritance_equality.cs skip not implemented yet (P1)
 records/record_struct.cs skip not implemented yet (P1)
 records/with_and_nested.cs skip not implemented yet (P1)
-spans/marshal_and_cast.cs skip not implemented yet (P1)
+spans/marshal_and_cast.cs pass
 spans/memory_and_arraypool.cs skip not implemented yet (P1)
 spans/ref_locals_returns.cs skip not implemented yet (P1)
 spans/ref_out_in_params.cs skip not implemented yet (P1)
-spans/ref_struct_user.cs skip not implemented yet (P1)
+spans/ref_struct_user.cs pass
 spans/slicing.cs skip not implemented yet (P1)
 spans/span_methods.cs skip not implemented yet (P1)
 spans/stackalloc_basic.cs skip not implemented yet (P1)
@@ -224,15 +224,24 @@ strings/string_builder_and_format_perf.cs skip not implemented yet (P1)
 strings/string_switch_and_lookup.cs skip not implemented yet (P1)
 strings/stringbuilder.cs skip not implemented yet (P1)
 strings/unicode_utf8.cs skip not implemented yet (P1)
-structs/copy_semantics.cs skip not implemented yet (P1)
+structs/copy_semantics.cs pass
 structs/ctor_default.cs skip not implemented yet (P1)
 structs/equality.cs skip not implemented yet (P1)
-structs/explicit_layout_sizes.cs skip not implemented yet (P1)
-structs/interface_boxing.cs skip not implemented yet (P1)
-structs/nested_fields.cs skip not implemented yet (P1)
+structs/explicit_layout_sizes.cs pass
+structs/interface_boxing.cs pass
+structs/nested_fields.cs pass
 structs/nullable_structs.cs skip not implemented yet (P1)
-structs/readonly_in.cs skip not implemented yet (P1)
-structs/ref_struct_this.cs skip not implemented yet (P1)
+structs/readonly_in.cs pass
+structs/ref_struct_this.cs pass
 structs/struct_in_collections_and_generics.cs skip not implemented yet (P1)
 structs/tuple_struct.cs skip not implemented yet (P1)
 structs/vector_math.cs skip not implemented yet (P1)
+valuetypes/byref_basic.cs pass
+valuetypes/fnptr.cs pass
+valuetypes/struct_basic.cs pass
+valuetypes/struct_calls.cs pass
+valuetypes/struct_exceptions.cs pass
+valuetypes/struct_heap.cs pass
+valuetypes/struct_unwind.cs pass
+valuetypes/unsafe_locals.cs pass
+valuetypes/struct_equals_nullable.cs pass

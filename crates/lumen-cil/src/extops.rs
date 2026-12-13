@@ -113,6 +113,60 @@ pub const ENDFINALLY: u8 = 195;
 /// `endfilter` of a filter proto, before its `Return`: copies the filter's registers `0..aux`
 /// (the arguments and locals of the method it belongs to) back into the frame that owns them.
 pub const ENDFILTER: u8 = 196;
+/// `MDELEM` aux flag: the address of the element rather than its value.
+pub const MD_ADDR: u32 = 1 << 17;
+
+/// P1-2 value types and pointers (`176..=191`). Structs live inline at their CoreCLR offsets;
+/// a struct value on the stack is a `Ptr` to its bytes. Operands are registers.
+///
+/// | op | words | semantics |
+/// |---|---|---|
+/// | [`FRAME`] `A` | 2 | `R(A) =` the frame's storage anchor: a zeroed block of block type `aux` on the runtime's frame stack (an object with [`FRAME_HEAP`]) |
+/// | [`FRAME_END`] `A` | 2 | release the frame stack down to the anchor `R(A)` and the references of block type `aux`; with [`FRAME_TRIM`] only drop what deeper frames left (an exception was caught) |
+/// | [`LEA`] `A B` | 2 | `R(A) =` pointer to byte `aux` of the block anchored by `R(B)` |
+/// | [`COPY`] `A B` | 2 | copy the struct of type `aux` at `R(B)` to `R(A)`, counting and releasing the references |
+/// | [`ZERO`] `A` | 2 | zero the struct of type `aux` at `R(A)` |
+/// | [`LDIND`] `A B` | 2 | `R(A) =` the value at pointer `R(B)`, stored as [`Store`](crate::types::Store) `aux` |
+/// | [`STIND`] `A B` | 2 | the value at pointer `R(A)` `= R(B)` stored as `aux` |
+/// | [`ADDR`] `A B` | 2 | `R(A) =` pointer to the field `aux` ([`field_aux`](crate::objects::field_aux)) of `R(B)` |
+/// | [`LDELEMA`] `A B C` | 2 | `R(A) =` pointer to element `R(C)` of array `R(B)` |
+/// | [`BOXV`] `A B` | 2 | `R(A) =` a box of struct type `aux` holding the struct at `R(B)` |
+/// | [`UNBOXV`] `A B` | 2 | `R(A) =` pointer to the value in box `R(B)` when it is of type `aux` |
+/// | [`RETV`] `A B` | 2 | `R(A) =` pointer to the return buffer holding a copy of the struct of type `aux` at `R(B)` |
+/// | [`TAKE`] `A B` | 2 | move the struct of type `aux` out of the return buffer `R(B)` into `R(A)` |
+/// | [`LDSFLDA`] `A` | 2 | `R(A) =` pointer to the storage of static field `aux` |
+/// | [`LOCALLOC`] `A B` | 2 | `R(A) =` pointer to `R(B)` zeroed bytes released with the frame |
+/// | [`FNPTR`] `A B` | 2 | `R(A) =` the function a function pointer `R(B)` names |
+pub const FRAME: u8 = 176;
+pub const FRAME_END: u8 = 177;
+pub const LEA: u8 = 178;
+pub const COPY: u8 = 179;
+pub const ZERO: u8 = 180;
+pub const LDIND: u8 = 181;
+pub const STIND: u8 = 182;
+pub const ADDR: u8 = 183;
+pub const LDELEMA: u8 = 184;
+pub const BOXV: u8 = 185;
+pub const UNBOXV: u8 = 186;
+pub const RETV: u8 = 187;
+pub const TAKE: u8 = 188;
+pub const LDSFLDA: u8 = 189;
+pub const LOCALLOC: u8 = 190;
+pub const FNPTR: u8 = 191;
+
+/// `FRAME` aux flag: the block is an object (kept alive by the anchor) rather than frame-stack
+/// memory, for bodies that are suspended and resumed out of order.
+pub const FRAME_HEAP: u32 = 1 << 31;
+/// `FRAME_END` aux flag: see [`FRAME_END`].
+pub const FRAME_TRIM: u32 = 1 << 30;
+/// LDIND aux flags: an atomic read-modify-write of the location R(B), operand R(C) (R(C+1) is
+/// the comparand of a compare-exchange). The result is the old value, or the new one for ATOMIC_ADD.
+pub const ATOMIC_XCHG: u32 = 1 << 24;
+pub const ATOMIC_ADD: u32 = 1 << 25;
+pub const ATOMIC_CAS: u32 = 1 << 26;
+/// COPY / ZERO aux: a block operation, memmove(R(A), R(B), R(C)) / memset(R(A), R(B), R(C)).
+pub const BLOCK: u32 = 1 << 31;
+
 /// P1-5 delegates and async (`224..=239`), documented in `delegates` and `async_rt`.
 pub const LDFTN: u8 = 224;
 pub const LDVIRTFTN: u8 = 225;
@@ -144,6 +198,7 @@ pub const fn len(op: u8) -> usize {
     match op {
         ARITH | CONV | CMP | LDSFLD | STSFLD | EH_ENTER | ENDFINALLY | ENDFILTER => 2,
         NEWOBJ | LDFLD | STFLD | LDVIRT | CASTCLASS | ISINST | NEWARR | LDELEM | STELEM | BOX | UNBOX | NEWMDARR | MDELEM | INITARR => 2,
+        FRAME..=FNPTR => 2,
         LDFTN | LDVIRTFTN | NEWDELEGATE | AWAIT | ASYNC_START | ASYNC_RET | ASYNC_CALL => 2,
         crate::generics::GLOOKUP | crate::generics::GLDSFLD | crate::generics::GSTSFLD | crate::generics::GVMTARGET => 2,
         _ => 1,
@@ -177,6 +232,22 @@ pub const fn name(op: u8) -> Option<&'static str> {
         NEWMDARR => "NewMdArr",
         MDELEM => "MdElem",
         INITARR => "InitArr",
+        FRAME => "Frame",
+        FRAME_END => "FrameEnd",
+        LEA => "Lea",
+        COPY => "Copy",
+        ZERO => "Zero",
+        LDIND => "LdInd",
+        STIND => "StInd",
+        ADDR => "Addr",
+        LDELEMA => "LdElemA",
+        BOXV => "BoxV",
+        UNBOXV => "UnboxV",
+        RETV => "RetV",
+        TAKE => "Take",
+        LDSFLDA => "LdSFldA",
+        LOCALLOC => "LocAlloc",
+        FNPTR => "FnPtr",
         LDFTN => "LdFtn",
         LDVIRTFTN => "LdVirtFtn",
         NEWDELEGATE => "NewDelegate",

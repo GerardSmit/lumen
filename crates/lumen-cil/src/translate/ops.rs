@@ -48,6 +48,8 @@ impl Translator<'_> {
                 self.last_def = None;
             }
             let ins = self.body.insns[i].clone();
+            self.cur_insn = i;
+
             self.b.line(ins.first_offset);
             if self.filter.is_none() {
                 self.emit_pushes(i)?;
@@ -78,7 +80,7 @@ impl Translator<'_> {
             let asm = self.rt.ts.universe.get(asm_id).clone();
             let body = IlBody::decode(&asm, rid)?.ok_or("filter of a method without a body")?;
             let fname = format!("{name}#filter{k}");
-            let mut t = Translator::new(&mut *self.rt, self.mid, asm_id, body, &fname, self.g.args.clone(), Some(range))?;
+            let mut t = Translator::new(&mut *self.rt, self.mid, asm_id, body, &fname, self.g.args.clone(), Some(range), false)?;
             t.run()?;
             if t.g.uses_ctx {
                 return Err(format!("filter of a shared instantiation: {NEEDS_EXACT}"));
@@ -91,7 +93,11 @@ impl Translator<'_> {
     }
 
     fn prologue(&mut self) -> Result<()> {
+        self.prologue_storage()?;
         for i in 0..self.locals.len() {
+            if self.homes[self.nargs + i] != Home::Reg || self.local_kinds[i] == Kind::Val {
+                continue;
+            }
             let dst = self.local_reg(i)?;
             let ty = self.locals[i].clone();
             let v = self.rt.ts.default_value(self.asm, &ty);
@@ -120,6 +126,7 @@ impl Translator<'_> {
             let r = self.local_reg(i)?;
             self.b.local(&format!("local{i}"), r, 0, end, false);
         }
+        self.frame_patches()?;
         self.b.reserve((self.w + 2 + self.max_window).min(255) as u8);
         if self.g.uses_ctx {
             self.b.upvals(1);
@@ -129,20 +136,14 @@ impl Translator<'_> {
     }
 
     fn load_arg(&mut self, i: usize) -> Result<()> {
-        let kind = *self.arg_kinds.get(i).ok_or("ldarg out of range")?;
-        let r = self.arg_reg(i)?;
-        self.push_alias(kind, r);
-        Ok(())
+        self.ldarg(i)
     }
 
     fn load_local(&mut self, i: usize) -> Result<()> {
-        let kind = *self.local_kinds.get(i).ok_or("ldloc out of range")?;
-        let r = self.local_reg(i)?;
-        self.push_alias(kind, r);
-        Ok(())
+        self.ldloc(i)
     }
 
-    fn store_to(&mut self, dst: u8, i: usize) -> Result<()> {
+    pub(super) fn store_to(&mut self, dst: u8, i: usize) -> Result<()> {
         let (e, src) = self.pop()?;
         let had_alias = self.spill_aliases_of(dst)?;
         if e.loc == Loc::Slot && !had_alias && !self.leaders[i] {
@@ -215,7 +216,7 @@ impl Translator<'_> {
         } else {
             let k = promote(ea.kind, eb.kind).ok_or_else(|| format!("{op:?} on {:?} and {:?}", ea.kind, eb.kind))?;
             let int_only = !matches!(op, AOp::Add | AOp::Sub | AOp::Mul | AOp::Div | AOp::Rem | AOp::Neg);
-            if int_only && !k.is_int() {
+            if int_only && !k.is_int() && !(k == Kind::Ptr && matches!(op, AOp::And | AOp::Or | AOp::Xor)) {
                 return Err(format!("{op:?} on {k:?}"));
             }
             k
@@ -236,7 +237,7 @@ impl Translator<'_> {
 
     fn convert(&mut self, flags: u32, to: Kind) -> Result<()> {
         let (e, r) = self.pop()?;
-        if !(e.kind.is_int() || e.kind.is_float()) {
+        if !(e.kind.is_int() || e.kind.is_float() || e.kind == Kind::Ptr) {
             return Err(format!("conversion of {:?}", e.kind));
         }
         let dst = self.push_slot(to)?;
@@ -341,30 +342,12 @@ impl Translator<'_> {
             Ldloc2 => self.load_local(2)?,
             Ldloc3 => self.load_local(3)?,
             LdlocS | Ldloc => self.load_local(var(&ins.operand)?)?,
-            Stloc0 => {
-                let r = self.local_reg(0)?;
-                self.store_to(r, i)?
-            }
-            Stloc1 => {
-                let r = self.local_reg(1)?;
-                self.store_to(r, i)?
-            }
-            Stloc2 => {
-                let r = self.local_reg(2)?;
-                self.store_to(r, i)?
-            }
-            Stloc3 => {
-                let r = self.local_reg(3)?;
-                self.store_to(r, i)?
-            }
-            StlocS | Stloc => {
-                let r = self.local_reg(var(&ins.operand)?)?;
-                self.store_to(r, i)?
-            }
-            StargS | Starg => {
-                let r = self.arg_reg(var(&ins.operand)?)?;
-                self.store_to(r, i)?
-            }
+            Stloc0 => self.stloc(0, i)?,
+            Stloc1 => self.stloc(1, i)?,
+            Stloc2 => self.stloc(2, i)?,
+            Stloc3 => self.stloc(3, i)?,
+            StlocS | Stloc => self.stloc(var(&ins.operand)?, i)?,
+            StargS | Starg => self.starg(var(&ins.operand)?, i)?,
             Ldnull => {
                 let r = self.push_slot(Kind::Ref)?;
                 let s = self.def_start();
@@ -441,11 +424,15 @@ impl Translator<'_> {
             Ret => {
                 if self.returns {
                     let (e, r) = self.pop()?;
-                    if Some(e.kind) != self.ret_kind && !(e.kind == Kind::Ref && self.ret_kind == Some(Kind::Ref)) {
+                    let addr = |k: Option<Kind>| matches!(k, Some(Kind::Ptr | Kind::NI));
+                    if Some(e.kind) != self.ret_kind && !(addr(Some(e.kind)) && addr(self.ret_kind)) {
                         return Err(format!("return of {:?} from a method returning {:?}", e.kind, self.ret_kind));
                     }
+                    let r = if e.kind == Kind::Val { self.return_struct(r)? } else { r };
+                    self.frame_end();
                     self.b.abc(Op::Return, r, 2, 0);
                 } else {
+                    self.frame_end();
                     self.b.abc(Op::Return, 0, 1, 0);
                 }
                 self.stack.clear();
@@ -545,18 +532,25 @@ impl Translator<'_> {
             ConvOvfIUn => self.convert(conv::I | conv::OVF | conv::UN, Kind::NI)?,
             ConvOvfUUn => self.convert(conv::U | conv::OVF | conv::UN, Kind::NI)?,
             Ldsfld => {
+                if self.value_insn(i, ins)? {
+                    return Ok(());
+                }
                 let Operand::Field(t) = ins.operand else { return Err("bad ldsfld operand".into()) };
                 let (f, dynamic, kind) = self.static_field(t)?;
                 let r = self.push_slot(kind)?;
                 self.ext2(if dynamic { crate::generics::GLDSFLD } else { extops::LDSFLD }, r, 0, 0, f);
             }
             Stsfld => {
+                if self.value_insn(i, ins)? {
+                    return Ok(());
+                }
                 let Operand::Field(t) = ins.operand else { return Err("bad stsfld operand".into()) };
                 let (f, dynamic, _) = self.static_field(t)?;
                 let (_e, r) = self.pop()?;
                 self.ext2(if dynamic { crate::generics::GSTSFLD } else { extops::STSFLD }, r, 0, 0, f);
                 self.last_def = None;
             }
+            Newobj if self.value_insn(i, ins)? => {}
             Leave | LeaveS => {
                 let t = self.branch_target(ins)?;
                 self.leave(i, t)?
@@ -564,10 +558,9 @@ impl Translator<'_> {
             Endfinally => self.endfinally(i)?,
             Endfilter => self.endfilter()?,
             Throw => self.throw()?,
-            Rethrow => self.rethrow(i)?,
-            Ldftn | Ldvirtftn | Newobj | Callvirt if self.p15(ins)? => {}
+            Rethrow => self.rethrow(i)?,            Ldftn | Ldvirtftn | Newobj | Callvirt if self.p15(ins)? => {}
             other => {
-                if !self.object_insn(i, ins)? {
+                if !self.value_insn(i, ins)? && !self.object_insn(i, ins)? {
                     return Err(format!("IL opcode {} is not supported yet", other.name()));
                 }
             }
