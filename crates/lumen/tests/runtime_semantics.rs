@@ -100,3 +100,18 @@ fn for_await_sync_iterator_close_takes_spec_ticks() {
         );
     }
 }
+
+#[test]
+fn parenthesized_optional_chain_callee_keeps_receiver() {
+    check(
+        r#"
+        var o = { f() { return this === o; }, g: { h() { return this === o.g; } } };
+        function t() {
+            return [(o?.f)(), (o.g?.h)(), (o?.g.h)(), (o?.["f"])(), (o?.f)?.(), ((o?.f))(),
+                    (o?.g?.h)()].join();
+        }
+        t() + '|' + t()
+        "#,
+        "true,true,true,true,true,true,true|true,true,true,true,true,true,true",
+    );
+}
