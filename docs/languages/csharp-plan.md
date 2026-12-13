@@ -54,9 +54,16 @@ layout that P1 agents extend. Conformance harness skeleton.
    SDK, expected output from CoreCLR, compared with Lumen. Plus a runner for runtimelab
    `src/tests/JIT/IL_Conformance` and `CodeGenBringUpTests` where they fit.
 
+Why: on desktop, Ember's hosted CoreCLR plus a warm Roslyn already iterates fast. Lumen-IL is for the web and
+phones: showing a game to friends from a link, or editing and running on a phone, where there is no CoreCLR JIT
+and no hot reload today. The end state is Roslyn itself (IL) running on Lumen in the browser, so C# compiles and
+runs on the device with no .NET install.
+
 **P2:** Ember integration (`Ember.Scripting` `HostApi` calls through `lumen-bind`, `examples/bounce` on
 Lumen desktop then web), hot reload by method-body replacement, JIT performance on typed IL, DAP adapter,
 AOT through the generic shared-bytecode AOT.
+
+**P3:** Roslyn on Lumen-IL in the browser and on phones: compile C# on the device, then hot-load the IL.
 
 ## Rules for every agent
 
