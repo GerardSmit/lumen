@@ -44,7 +44,7 @@ pub fn set_legacy_console(on: bool) {
 /// overrides it. Methods the framework implements as internal calls are not here: they resolve
 /// through [`natives`].
 pub fn lookup(key: &str) -> Option<NativeEntry> {
-    legacy_console().then(|| legacy::lookup(key)).flatten().or_else(|| objects::lookup(key)).or_else(|| crate::exceptions::lookup(key))
+    legacy_console().then(|| legacy::lookup(key)).flatten().or_else(|| objects::lookup(key))
 }
 
 /// The native that replaces the virtual framework method `key`; it is reached only through a

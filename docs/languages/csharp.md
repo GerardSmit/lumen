@@ -145,8 +145,8 @@ All of it is in `exceptions.rs` (runtime) and `translate/eh.rs` (translator); th
   table; no constructor or resource lookup runs), `throw null` raises `NullReferenceException`. The stack trace is
   an `ObjData::Trace` in the `_stackTrace` field: `THROW` resets it, `Lang::throw_at` appends one frame per frame the
   exception passes (method and IL offset), `rethrow` keeps it and adds the "end of stack trace from previous
-  location" marker. `System.Exception::GetStackTrace` is replaced by a native (`exceptions::override_for`, reached through
-  `Runtime::il_override`, the one hook that swaps an IL method of CoreLib for a native) that prints CoreCLR's `   at Type.Method(Type name)` lines
+  location" marker. `System.Exception::GetStackTrace` is replaced by a native (`corelib/natives/exception.rs`, reached through
+  `Runtime::il_override`, the one hook that swaps an IL method of CoreLib for a native) that prints CoreCLR's `   at Type.Method(Type name)` lines (frames of `[StackTraceHidden]` methods and types are skipped). `ExceptionNative_GetFrozenStackTrace` copies the trace for `ExceptionDispatchInfo`; `PrepareForForeignExceptionRaise` makes the next `throw` continue the restored trace after the end-of-previous-location marker. Set `LUMEN_CIL_TRACE_ERRORS` to print translation failures and failing type initialisers
   (parameter names from the `Param` table; no file or line, as without a PDB).
 - **Unhandled.** `Unhandled exception. ` plus the managed `ToString()` (the same text built natively when managed
   code cannot run yet) on stderr, exit code 134. A `StackOverflowException` (frame limit) is not catchable
