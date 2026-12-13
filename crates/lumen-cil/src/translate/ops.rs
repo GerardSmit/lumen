@@ -253,7 +253,7 @@ impl Translator<'_> {
     }
 
     fn static_field(&mut self, token: cildec::Token) -> Result<(FieldId, Kind)> {
-        let f = self.rt.ts.field_from_token(self.asm, token)?;
+        let f = self.rt.ts.resolve_field_ref(self.asm, token)?;
         let fd = self.rt.ts.field(f);
         if !fd.is_static() {
             return Err("instance fields are not supported yet (P1-1)".into());

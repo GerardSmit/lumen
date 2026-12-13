@@ -19,5 +19,5 @@ pub mod sig;
 
 pub use assembly::{AsmId, Assembly, MemberRefInfo, TypeRefInfo};
 pub use il::IlBody;
-pub use resolve::{DefRef, Universe};
+pub use resolve::{framework_dir as installed_framework_dir, DefRef, Universe};
 pub use sig::{MethodSignature, SigType};

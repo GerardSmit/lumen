@@ -214,7 +214,7 @@ impl Translator<'_> {
 
     /// The instance field a token names, laid out, with the operand kind it yields.
     fn instance_field(&mut self, token: cildec::Token) -> Result<(FieldId, u32, Store, Kind, bool)> {
-        let f = self.rt.ts.field_from_token(self.asm, token)?;
+        let f = self.rt.ts.resolve_field_ref(self.asm, token)?;
         let (owner, fasm, fty, is_static) = {
             let fd = self.rt.ts.field(f);
             (fd.owner, fd.asm, fd.ty.clone(), fd.is_static())
@@ -403,7 +403,7 @@ impl Translator<'_> {
                 Ok(())
             }
             (Some(TableId::Field), Some("InitializeArray")) => {
-                let f = self.rt.ts.field_from_token(self.asm, tok)?;
+                let f = self.rt.ts.resolve_field_ref(self.asm, tok)?;
                 let (_e, r) = self.pop()?;
                 self.ext2(extops::INITARR, r, 0, 0, f.0);
                 self.last_def = None;

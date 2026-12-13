@@ -217,6 +217,19 @@ impl Assembly {
         self.md.tables().method_def(rid).map_err(err("MethodDef"))
     }
 
+    /// The `(module, entry point)` of a P/Invoke method (`[DllImport]`, and CoreLib's
+    /// `[LibraryImport]` QCalls, whose module is `QCall`).
+    pub fn pinvoke(&self, rid: u32) -> Option<(&'static str, &'static str)> {
+        let map = self.md.tables().impl_map_of(Token::new(TableId::MethodDef, rid)).ok()??;
+        let module = self.md.tables().module_ref(map.import_scope.get()).ok()?;
+        Some((self.str(module.name), self.str(map.import_name)))
+    }
+
+    /// Attributes of a `TypeDef`.
+    pub fn type_flags(&self, rid: u32) -> u32 {
+        self.type_def(rid).map(|r| r.flags).unwrap_or(0)
+    }
+
     pub fn method_name(&self, rid: u32) -> &'static str {
         self.method_def(rid).map(|r| self.str(r.name)).unwrap_or("?")
     }

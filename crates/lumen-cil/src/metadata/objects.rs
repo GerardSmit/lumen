@@ -84,11 +84,6 @@ impl Assembly {
         self.type_def(rid).map(|r| r.flags & 0x0010_0000 != 0).unwrap_or(false)
     }
 
-    /// The `TypeAttributes` of `TypeDef` `rid`.
-    pub fn type_flags(&self, rid: u32) -> u32 {
-        self.type_def(rid).map(|r| r.flags).unwrap_or(0)
-    }
-
     /// Whether `TypeDef` `rid` is declared `[StructLayout(Sequential)]` or `Explicit` (layout kind 1 or 2).
     pub fn layout_kind(&self, rid: u32) -> u8 {
         self.type_def(rid).map(|r| r.layout_kind()).unwrap_or(0)

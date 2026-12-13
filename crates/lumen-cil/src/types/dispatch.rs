@@ -305,26 +305,6 @@ impl TypeSystem {
         false
     }
 
-    /// The field a `Field` or `MemberRef` token of `asm` names.
-    pub fn field_from_token(&mut self, asm: crate::metadata::AsmId, tok: cildec::Token) -> Result<super::FieldId> {
-        match tok.table() {
-            Some(TableId::Field) => self.field_from_def(asm, tok.rid()),
-            Some(TableId::MemberRef) => {
-                let info = self.universe.get(asm).clone().member_ref(tok.rid())?;
-                let t = self.type_of_token(asm, info.parent)?;
-                let mut cur = Some(t);
-                while let Some(c) = cur {
-                    if let Some(&f) = self.ty(c).fields.iter().find(|&&f| *self.field(f).name == *info.name) {
-                        return Ok(f);
-                    }
-                    cur = self.base_of(c);
-                }
-                Err(format!("field not found: {}::{}", self.ty(t).name, info.name))
-            }
-            _ => Err(format!("bad field token {:#x}", tok.value())),
-        }
-    }
-
     /// The array type a `MethodDefOrRef` member-ref parent names, when it is one.
     pub fn array_parent(&mut self, asm: crate::metadata::AsmId, parent: cildec::Token) -> Option<TypeId> {
         if parent.table() == Some(TableId::TypeSpec) {
