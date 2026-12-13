@@ -1295,11 +1295,9 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// An [`ExtJit::Equal`] of two boxed registers inline (see there), else the helper.
     #[allow(clippy::too_many_arguments)]
     fn equal(&mut self, pc: usize, insn: &Insn, dst: u8, x: usize, y: usize, negate: bool, identity: u64, alike: u64) -> Result<(), String> {
-        let writes = Some((dst, 1));
         if self.vars[x].is_some() || self.vars[y].is_some() {
-            return self.ext_call(pc, insn, writes, None);
+            return self.ext_call_into(pc, insn, dst as usize);
         }
-        self.boxed(dst as usize)?;
         let alike_b = self.fb.create_block();
         let rest = self.fb.create_block();
         let cmp = self.fb.create_block();
@@ -1359,13 +1357,12 @@ impl<L: Lang> Tr<'_, '_, L> {
         } else {
             e
         };
-        self.drop_reg(dst as usize);
-        self.raw_bool(dst as usize, v);
+        self.store_bool(dst as usize, v)?;
         self.fb.jump(join, &[]);
 
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
-        self.ext_call(pc, insn, writes, None)?;
+        self.ext_call_into(pc, insn, dst as usize)?;
         if !self.fb.is_filled() {
             self.fb.jump(join, &[]);
         }
@@ -1407,11 +1404,9 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// An [`ExtJit::Int32`]: inline for two numbers, else the extension op's helper.
     fn int32(&mut self, pc: usize, insn: &Insn, op: Int32Op, dst: u8, x: usize, y: usize) -> Result<(), String> {
-        let writes = Some((dst, 1));
         if self.unboxed_other(x) || self.unboxed_other(y) {
-            return self.ext_call(pc, insn, writes, None);
+            return self.ext_call_into(pc, insn, dst as usize);
         }
-        self.boxed(dst as usize)?;
         let (fast, slow) = self.num_pair_split(x, y);
         let join = self.fb.create_block();
         self.fb.switch_to_block(fast);
@@ -1433,11 +1428,30 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.jump(join, &[]);
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
-        self.ext_call(pc, insn, writes, None)?;
+        self.ext_call_into(pc, insn, dst as usize)?;
         if !self.fb.is_filled() {
             self.fb.jump(join, &[]);
         }
         self.fb.switch_to_block(join);
+        Ok(())
+    }
+
+    /// [`Tr::ext_call`] of an op writing only `R(dst)`, which may be unboxed: the op's contract
+    /// makes its result a value of the register's kind, read back into its variable.
+    fn ext_call_into(&mut self, pc: usize, insn: &Insn, dst: usize) -> Result<(), String> {
+        let Some(var) = self.vars[dst] else {
+            return self.ext_call(pc, insn, Some((dst as u8, 1)), None);
+        };
+        self.ext_call(pc, insn, None, None)?;
+        let v = match self.kind(dst) {
+            Kind::Num => self.payload_f64(dst),
+            Kind::Bool => {
+                let s = self.slots();
+                self.fb.load(MemKind::I32U8, s, Self::roff(dst) + BOOL)
+            }
+            k => return Err(format!("register {dst}: an extension result into {k:?}")),
+        };
+        self.fb.def_var(var, v);
         Ok(())
     }
 

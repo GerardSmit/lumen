@@ -361,7 +361,18 @@ fn writes<L: Lang>(
                     out.push((r, Kind::Boxed));
                 }
             }
-            ExtJit::Int32 { dst, .. } | ExtJit::Equal { dst, .. } if (dst as usize) < n => out.push((dst as usize, Kind::Boxed)),
+            ExtJit::Int32 { dst, x, y, .. } if (dst as usize) < n => {
+                let (kx, ky) = (kinds[x as usize], kinds[y as usize]);
+                let k = if matches!(kx, Kind::Num | Kind::Int) || matches!(ky, Kind::Num | Kind::Int) {
+                    Kind::Num
+                } else if kx == Kind::Undef || ky == Kind::Undef {
+                    return;
+                } else {
+                    Kind::Boxed
+                };
+                out.push((dst as usize, k));
+            }
+            ExtJit::Equal { dst, .. } if (dst as usize) < n => out.push((dst as usize, Kind::Bool)),
             ExtJit::Pass { writes: Some((first, count)), .. } => {
                 for r in first as usize..(first as usize + count as usize).min(n) {
                     out.push((r, Kind::Boxed));

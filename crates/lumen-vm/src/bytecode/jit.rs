@@ -383,12 +383,14 @@ pub enum ExtJit {
     },
     /// `R(dst) = op(ToInt32(R(x)), ToInt32(R(y)))` (ECMAScript semantics: shift counts modulo
     /// 32, `UShr` an unsigned result) when both operands are numbers; otherwise the op runs
-    /// like `Call { writes: Some((dst, 1)), branch: None }`.
+    /// like `Call { writes: Some((dst, 1)), branch: None }`. When either operand is a number the
+    /// result is a number (or the op throws).
     Int32 { op: Int32Op, dst: u8, x: u8, y: u8 },
     /// `R(dst) = R(x) == R(y)` (`!=` when `negate`), a boolean: a value whose tag is in `alike`
     /// equals exactly the values whose tags are in it; two values of one tag in `identity` are
     /// equal when their payloads are (numbers as IEEE doubles, booleans as booleans, others as
-    /// words). Anything else runs like `Call { writes: Some((dst, 1)), branch: None }`.
+    /// words). Anything else runs like `Call { writes: Some((dst, 1)), branch: None }`. The result
+    /// is always a boolean (or the op throws).
     Equal { dst: u8, x: u8, y: u8, negate: bool, identity: u64, alike: u64 },
     /// No effect when the tag of `R(reg)` is in `tags`; otherwise runs like
     /// `Call { writes, branch: None }`.
