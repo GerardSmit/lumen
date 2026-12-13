@@ -2407,6 +2407,186 @@ fn version_hoists_a_trapping_load_behind_the_exit_test_into_the_checked_dispatch
     }
 }
 
+/// A buffer counting the loads at one address.
+struct CountLoads(BufferEnv, u64, std::rc::Rc<std::cell::Cell<u32>>);
+
+impl interp::Env for CountLoads {
+    fn load(&mut self, addr: u64, bytes: u32) -> u64 {
+        if addr == self.1 {
+            self.2.set(self.2.get() + 1);
+        }
+        self.0.load(addr, bytes)
+    }
+    fn store(&mut self, addr: u64, bytes: u32, value: u64) {
+        self.0.store(addr, bytes, value)
+    }
+    fn call(&mut self, _: &ExtFunc, _: &Signature, _: &[u64]) -> Result<Vec<u64>, u32> {
+        unreachable!()
+    }
+    fn call_indirect(&mut self, _: &Signature, _: u64, _: &[u64]) -> Result<Vec<u64>, u32> {
+        unreachable!()
+    }
+}
+
+/// Optimize `f`, check it computes what `f` does over `env`, and return how often nine
+/// iterations of the optimized loop load from `addr`.
+fn loads_in_nine_iterations(f: &Function, env: impl Fn() -> BufferEnv, addr: u64) -> u32 {
+    let o = licm_optimized(f, || Box::new(env()));
+    let n = std::rc::Rc::new(std::cell::Cell::new(0));
+    run(&o, &mut CountLoads(env(), addr, n.clone()), &[0, 9]).unwrap();
+    n.get()
+}
+
+/// A guard on `[p+at] == want` in a loop body: continues in the hot block; a miss steps 1000.
+fn guard_word(b: &mut FunctionBuilder, x: Value, want: i64, join: Block) {
+    let (hot, cold) = (b.create_block(), b.create_block());
+    let k = b.iconst(Type::I64, want);
+    let ok = b.icmp(IntCC::Eq, x, k);
+    b.brif(ok, hot, &[], cold, &[]);
+    b.seal_block(hot);
+    b.seal_block(cold);
+    b.switch_to_block(cold);
+    b.mark_cold();
+    let miss = b.iconst(Type::I64, 1000);
+    b.jump(join, &[miss]);
+    b.switch_to_block(hot);
+}
+
+/// `for i in 0..n { g = [p+8]; [p+8] = 7; if g == 7 { x = [p+16]; guard x == 3; acc += 9x + i }
+/// else { acc += 5 } }`: the load of 16 sits behind a branch the dispatcher cannot compute.
+fn load_behind_a_variant_branch(flags: MemFlags) -> Function {
+    let mut f = Function::new("version_stable", licm_sig());
+    let heap = MemFlags::new(AliasClass::HEAP).notrap();
+    licm_loop(
+        &mut f,
+        |_, _| vec![],
+        |b, p, i, _| {
+            let (inner, join) = (b.create_block(), b.create_block());
+            let v = b.append_block_param(join, Type::I64);
+            let g = b.load_with(MemKind::I64, p, 8, heap);
+            let seven = b.iconst(Type::I64, 7);
+            b.store_with(MemKind::I64, p, seven, 8, heap);
+            let ok = b.icmp(IntCC::Eq, g, seven);
+            let five = b.iconst(Type::I64, 5);
+            b.brif(ok, inner, &[], join, &[five]);
+            b.seal_block(inner);
+            b.switch_to_block(inner);
+            let x = b.load_with(MemKind::I64, p, 16, flags);
+            guard_word(b, x, 3, join);
+            let nine = b.iconst(Type::I64, 9);
+            let y = b.binary(BinaryOp::Imul, x, nine);
+            let s = b.binary(BinaryOp::Iadd, y, i);
+            b.jump(join, &[s]);
+            b.seal_block(join);
+            b.switch_to_block(join);
+            v
+        },
+    );
+    f
+}
+
+#[test]
+fn version_hoists_a_stable_load_past_a_branch_the_dispatcher_cannot_compute() {
+    let heap = MemFlags::new(AliasClass::HEAP);
+    assert!(loads_in_nine_iterations(&load_behind_a_variant_branch(heap.stable()), licm_env, 16) <= 2);
+    assert_eq!(loads_in_nine_iterations(&load_behind_a_variant_branch(heap), licm_env, 16), 9);
+}
+
+/// `for i in 0..n { k = [p+16]; if k == 3 { q = [p+8]; guard q == 7; acc += 9q + i } else
+/// { r = [p+24]; s = [r+8]; guard s == 1; acc += 9s + i } }`: an invariant branch with both
+/// sides hot, the loads of each side valid only when it is taken.
+fn loads_on_both_sides_of_an_invariant_branch() -> Function {
+    let mut f = Function::new("version_arms", licm_sig());
+    let heap = MemFlags::new(AliasClass::HEAP);
+    licm_loop(
+        &mut f,
+        |_, _| vec![],
+        |b, p, i, _| {
+            let (left, right, join) = (b.create_block(), b.create_block(), b.create_block());
+            let v = b.append_block_param(join, Type::I64);
+            let k = b.load_with(MemKind::I64, p, 16, heap.notrap());
+            let three = b.iconst(Type::I64, 3);
+            let is = b.icmp(IntCC::Eq, k, three);
+            b.brif(is, left, &[], right, &[]);
+            b.seal_block(left);
+            b.seal_block(right);
+            let nine = b.iconst(Type::I64, 9);
+            b.switch_to_block(left);
+            let q = b.load_with(MemKind::I64, p, 8, heap.stable());
+            guard_word(b, q, 7, join);
+            let y = b.binary(BinaryOp::Imul, q, nine);
+            let s = b.binary(BinaryOp::Iadd, y, i);
+            b.jump(join, &[s]);
+            b.switch_to_block(right);
+            let r = b.load_with(MemKind::I64, p, 24, heap.stable());
+            let x = b.load_with(MemKind::I64, r, 8, heap.stable());
+            guard_word(b, x, 1, join);
+            let y = b.binary(BinaryOp::Imul, x, nine);
+            let s = b.binary(BinaryOp::Iadd, y, i);
+            b.jump(join, &[s]);
+            b.seal_block(join);
+            b.switch_to_block(join);
+            v
+        },
+    );
+    f
+}
+
+#[test]
+fn version_runs_the_loads_of_an_invariant_branch_only_on_the_side_taken() {
+    let f = loads_on_both_sides_of_an_invariant_branch();
+    // Left: `[p+24]` is no address, and the right side's guard would fail.
+    let left = || {
+        let mut e = licm_env();
+        e.mem[26] = 0xff;
+        e
+    };
+    assert!(loads_in_nine_iterations(&f, left, 8) <= 2);
+    // Right: `[p+24]` is 32 and `[40]` is 1; the left side's guard would fail.
+    let right = || {
+        let mut e = licm_env();
+        (e.mem[8], e.mem[16], e.mem[24], e.mem[40]) = (0, 4, 32, 1);
+        e
+    };
+    assert!(loads_in_nine_iterations(&f, right, 40) <= 2);
+}
+
+/// `for i in 0..n { x = [p+24]; [p+16]:u8 = i; guard x == 0; acc += 9x + i }` over a class of
+/// its own.
+fn store_beside_a_load(cell: Option<u8>) -> Function {
+    let mut f = Function::new("version_cell", licm_sig());
+    let class = AliasClass(10);
+    if let Some(n) = cell {
+        f.set_cell(class, n);
+    }
+    let flags = MemFlags::new(class).notrap();
+    licm_loop(
+        &mut f,
+        |_, _| vec![],
+        |b, p, i, _| {
+            let join = b.create_block();
+            let v = b.append_block_param(join, Type::I64);
+            let x = b.load_with(MemKind::I64, p, 24, flags);
+            let byte = b.convert(ConvOp::Wrap, Type::I32, i);
+            b.store_with(MemKind::I32U8, p, byte, 16, flags);
+            guard_word(b, x, 0, join);
+            let nine = b.iconst(Type::I64, 9);
+            let y = b.binary(BinaryOp::Imul, x, nine);
+            let s = b.binary(BinaryOp::Iadd, y, i);
+            b.jump(join, &[s]);
+            b.seal_block(join);
+            b.switch_to_block(join);
+            v
+        },
+    );
+    f
+}
+
+#[test]
+fn version_keeps_a_load_from_a_cell_the_loop_stores_into() {
+    assert!(loads_in_nine_iterations(&store_beside_a_load(None), licm_env, 24) <= 2);
+    assert_eq!(loads_in_nine_iterations(&store_beside_a_load(Some(16)), licm_env, 24), 9);
+}
 #[test]
 fn version_keeps_a_trapping_load_behind_a_trap() {
     for call_at in [-1, 2] {

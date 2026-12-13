@@ -131,4 +131,8 @@ pub(super) fn classify(func: &mut Function) {
             inward: 1 << SHADOW_FIELD,
         },
     );
+    // Slots and stack entries are tags over payloads.
+    let cell = std::mem::size_of::<crate::value::Value>() as u8;
+    func.set_cell(SLOTS, cell);
+    func.set_cell(STACK, cell);
 }

@@ -383,7 +383,11 @@ pub struct FieldSet<I: 'static> {
             lumen_codegen::Value,
             lumen_codegen::Block,
         ) -> Option<lumen_codegen::Value>,
-    >,    /// `create(fb, cells, obj, word, miss)`: add the field as the cells' creation states
+    >,    /// The alias class of the word `slot` addresses (`AliasClass::HEAP` when the language's
+    /// emitters use no finer classes): a store to it then leaves what they read of the
+    /// object's structure known.
+    pub slot_class: lumen_codegen::ir::AliasClass,
+    /// `create(fb, cells, obj, word, miss)`: add the field as the cells' creation states
     /// record, holding `word` (encoding [`IcFieldSpec::words`]; its reference moves in).
     pub create: for<'f> fn(
         &mut lumen_codegen::FunctionBuilder<'f>,
@@ -573,6 +577,10 @@ pub enum ExtJit {
     /// the op runs like `Call { writes: Some((dst, 1)), branch: None }`. The result is always a
     /// number (or the op throws).
     ToNum { dst: u8, src: u8 },
+    /// [`ExtJit::Call`] of an op that moves `R(reg)` into a place the language can also write
+    /// inline (see [`ExtStore`]), leaving its nil in the register: the inline store first, then
+    /// the helper.
+    Store { reg: u8, store: ExtStore },
 }
 
 /// The operation of an [`ExtJit::Int64`].
@@ -584,6 +592,29 @@ pub enum Int64Op {
     Shl,
     /// Arithmetic.
     Shr,
+}
+
+/// The inline store of an [`ExtJit::Store`].
+#[derive(Clone, Copy)]
+pub struct ExtStore {
+    /// `slot(fb, lang, proto, pc, miss)`: the address of the VM value the op overwrites, every
+    /// guard branching to `miss` and nothing written; `None`, emitting nothing, when the op has
+    /// nothing to inline. Native code stores there only over a value that needs no release.
+    pub slot: for<'f> fn(
+        &mut lumen_codegen::FunctionBuilder<'f>,
+        lumen_codegen::Value,
+        *const u8,
+        usize,
+        lumen_codegen::Block,
+    ) -> Option<lumen_codegen::Value>,
+    /// How accesses through `slot`'s address are flagged.
+    pub flags: lumen_codegen::ir::MemFlags,
+}
+
+impl std::fmt::Debug for ExtStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtStore").finish_non_exhaustive()
+    }
 }
 
 /// The inline read of an [`ExtJit::LeafRead`]: the op writes one value to `R(reg)` and the
@@ -601,6 +632,20 @@ pub struct ExtRead {
         lumen_codegen::Block,
     ) -> Option<lumen_codegen::Value>,
     pub words: PackFns,
+    /// `slot(fb, lang, proto, pc, miss)`, tried before `get`: the address of the value where it
+    /// lives as a VM value (a binding, say), borrowed, under the same contract.
+    pub slot: Option<
+        for<'f> fn(
+            &mut lumen_codegen::FunctionBuilder<'f>,
+            lumen_codegen::Value,
+            *const u8,
+            usize,
+            lumen_codegen::Block,
+        ) -> Option<lumen_codegen::Value>,
+    >,
+    /// How loads through `slot`'s address are flagged (`MemFlags::new(AliasClass::HEAP)` when the
+    /// language has nothing finer).
+    pub slot_flags: lumen_codegen::ir::MemFlags,
     pub reg: u8,
 }
 

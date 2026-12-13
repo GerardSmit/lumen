@@ -253,6 +253,8 @@ fn classify(func: &mut Function, lay: &Layout) {
             inward: 0,
         },
     );
+    // A register is a tag over a payload.
+    func.set_cell(AliasClass(10), VS as u8);
 }
 
 impl<L: Lang> Tr<'_, '_, L> {
@@ -1566,6 +1568,10 @@ impl<L: Lang> Tr<'_, '_, L> {
             Some(ok) => self.fb.brif(ok, fast, &[], slow, &[]),
             None => self.fb.jump(fast, &[]),
         }
+        // Operands that are not numbers are the rare case: off the hot path, so a loop of
+        // numbers keeps its invariant guards hoistable.
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
         (fast, slow)
     }
 
@@ -1630,6 +1636,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             ExtJit::Pass { reg, tags, writes } => self.pass(pc, insn, reg as usize, tags, writes)?,
             ExtJit::Call { writes, branch } => self.ext_call(pc, insn, writes, branch)?,
+            ExtJit::Store { reg, store } => self.ext_store(pc, insn, reg as usize, store)?,
             ExtJit::Leaf { writes, leaf } => self.ext_leaf(pc, insn, writes, leaf)?,
             ExtJit::LeafBranch { writes, leaf, branch } => self.ext_leaf_branch(pc, insn, writes, leaf, branch)?,
             ExtJit::LeafRead { writes, leaf, read } => self.ext_leaf_read(pc, insn, writes, leaf, read)?,
@@ -1950,8 +1957,14 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// An [`ExtJit::LeafRead`]: the inline read, else the leaf, else the helper.
     fn ext_leaf_read(&mut self, pc: usize, insn: &Insn, writes: Option<(u8, u8)>, leaf: super::ExtLeaf, read: super::ExtRead) -> Result<(), String> {
         let slow = self.fb.create_block();
-        let Some(w) = (read.get)(&mut self.fb, self.lang, self.p as *const Proto<L> as *const u8, pc, slow) else {
-            return self.ext_leaf_branch(pc, insn, writes, leaf, None);
+        let proto = self.p as *const Proto<L> as *const u8;
+        let at = read.slot.and_then(|f| f(&mut self.fb, self.lang, proto, pc, slow));
+        let w = match at {
+            Some(_) => None,
+            None => match (read.get)(&mut self.fb, self.lang, proto, pc, slow) {
+                Some(w) => Some(w),
+                None => return self.ext_leaf_branch(pc, insn, writes, leaf, None),
+            },
         };
         let join = self.fb.create_block();
         if let Some((first, count)) = writes {
@@ -1963,7 +1976,11 @@ impl<L: Lang> Tr<'_, '_, L> {
                 }
             }
         }
-        self.word_to(read.reg as usize, w, read.words, slow, join)?;
+        match (at, w) {
+            (Some(at), _) => self.value_to(read.reg as usize, at, read.slot_flags, slow, join),
+            (None, Some(w)) => self.word_to(read.reg as usize, w, read.words, slow, join)?,
+            (None, None) => unreachable!("an inline read has an address or a word"),
+        }
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
         self.ext_leaf_branch(pc, insn, writes, leaf, None)?;
@@ -1974,6 +1991,73 @@ impl<L: Lang> Tr<'_, '_, L> {
         Ok(())
     }
 
+    /// An [`ExtJit::Store`]: `R(a)` moved over the value the language addresses when that
+    /// needs no release and `R(a)` holds a trivial value or a counted handle; else the helper.
+    fn ext_store(&mut self, pc: usize, insn: &Insn, a: usize, store: super::ExtStore) -> Result<(), String> {
+        let writes = Some((a as u8, 1));
+        if a >= self.n() {
+            return self.ext_call(pc, insn, writes, None);
+        }
+        self.boxed(a)?;
+        self.sync(a);
+        let slow = self.fb.create_block();
+        let proto = self.p as *const Proto<L> as *const u8;
+        let Some(at) = (store.slot)(&mut self.fb, self.lang, proto, pc, slow) else {
+            return self.ext_call(pc, insn, writes, None);
+        };
+        let join = self.fb.create_block();
+        let old = self.fb.load_with(MemKind::I32U8, at, 0, store.flags);
+        let plain = self.in_mask(self.spec.trivial, old);
+        self.guard_or(plain, slow);
+        let t = self.tag(a);
+        let movable = self.in_mask(self.spec.trivial | self.spec.rc.map_or(0, |rc| rc.tags), t);
+        self.guard_or(movable, slow);
+        let s = self.slots();
+        let w0 = self.fb.load(MemKind::I64, s, Self::roff(a));
+        let w1 = self.fb.load(MemKind::I64, s, Self::roff(a) + 8);
+        self.fb.store_with(MemKind::I64, at, w0, 0, store.flags);
+        self.fb.store_with(MemKind::I64, at, w1, 8, store.flags);
+        self.store_tag(a, self.spec.nil_tag);
+        self.fb.jump(join, &[]);
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        self.ext_call(pc, insn, writes, None)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
+        Ok(())
+    }
+    /// A clone of the VM value at `at` (loaded with flags `fl`, borrowed) into boxed `R(a)`,
+    /// then to `join`: trivial values and counted handles; anything else to `slow`.
+    fn value_to(&mut self, a: usize, at: V, fl: MemFlags, slow: Block, join: Block) {
+        let t = self.fb.load_with(MemKind::I32U8, at, 0, fl);
+        let triv = self.in_mask(self.spec.trivial, t);
+        let copy = self.fb.create_block();
+        let other = self.fb.create_block();
+        self.fb.brif(triv, copy, &[], other, &[]);
+        self.fb.switch_to_block(other);
+        match self.spec.rc {
+            Some(rc) => {
+                let is_rc = self.in_mask(rc.tags, t);
+                let inc = self.fb.create_block();
+                self.fb.brif(is_rc, inc, &[], slow, &[]);
+                self.fb.switch_to_block(inc);
+                let ptr = self.fb.load_with(PTR_MEM, at, PAYLOAD, fl);
+                self.rc_inc_ptr(ptr);
+                self.fb.jump(copy, &[]);
+            }
+            None => self.fb.jump(slow, &[]),
+        }
+        self.fb.switch_to_block(copy);
+        self.drop_reg(a);
+        let w0 = self.fb.load_with(MemKind::I64, at, 0, fl);
+        let w1 = self.fb.load_with(MemKind::I64, at, 8, fl);
+        let s = self.slots();
+        self.fb.store(MemKind::I64, s, w0, Self::roff(a));
+        self.fb.store(MemKind::I64, s, w1, Self::roff(a) + 8);
+        self.fb.jump(join, &[]);
+    }
     /// An [`ExtJit::LeafBranch`] (`branch` set) or [`ExtJit::Leaf`]: the leaf, else the helper.
     fn ext_leaf_branch(&mut self, pc: usize, insn: &Insn, writes: Option<(u8, u8)>, leaf: super::ExtLeaf, branch: impl Into<Option<usize>>) -> Result<(), String> {
         let branch = branch.into();
@@ -2463,7 +2547,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         let js = self.fb.load(PTR_MEM, jf, jf_slots);
         let ns = self.fb.binary(BinaryOp::Isub, js, win);
         self.fb.store_with(PTR_MEM, self.frame, ns, off::SLOTS, MemFlags::new(AliasClass::FRAME));
-        self.fb.def_var(self.slots, ns);
+        // Read back from the frame, so accesses through it keep the slots' alias class.
+        self.reload();
         let mask = self.i64c(0xff);
         let kind = self.fb.binary(BinaryOp::Band, word, mask);
         let done = self.i64c(EXIT_DONE as i64);
