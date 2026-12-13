@@ -221,6 +221,19 @@ impl Runtime {
                 };
                 th.set_slot(a, Value::Ptr(p + i.aux as usize));
             }
+            extops::COPY if i.aux == extops::BLOCK => {
+                let n = th.slot(c).as_integer().unwrap_or(0) as usize;
+                let (dst, src) = (self.target(&th.slot(a).clone())?, self.target(&th.slot(b).clone())?);
+                // SAFETY: the program asks for `n` valid bytes at both addresses.
+                unsafe { crate::corelib::mem::copy(dst, src, n) };
+            }
+            extops::ZERO if i.aux == extops::BLOCK => {
+                let n = th.slot(c).as_integer().unwrap_or(0) as usize;
+                let byte = th.slot(b).as_integer().unwrap_or(0) as u8;
+                let dst = self.target(&th.slot(a).clone())?;
+                // SAFETY: as above.
+                unsafe { crate::corelib::mem::fill(dst, byte, n) };
+            }
             extops::COPY => {
                 let (dst, src) = (self.target(&th.slot(a).clone())?, self.target(&th.slot(b).clone())?);
                 let (size, refs) = self.struct_facts(TypeId(i.aux));

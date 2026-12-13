@@ -70,6 +70,11 @@ impl Translator<'_> {
     /// A call of a resolved callee; `dynamic` is the lookup that yields it when it depends on a
     /// shared parameter.
     pub(super) fn call_target(&mut self, target: CallTarget, dynamic: Option<u32>, mode: CallMode) -> Result<()> {
+        if let CallTarget::Method(m) = &target {
+            if mode != CallMode::Newobj && self.try_intrinsic(*m)? {
+                return Ok(());
+            }
+        }
         let (sig, sig_asm, mut func, mut method): (Rc<MethodSignature>, AsmId, Option<(String, Value)>, Option<MethodId>) = match target {
             CallTarget::ArrayMethod { array, op, sig } => return self.array_method(array, op, &sig, mode),
             CallTarget::Method(m) => {
@@ -453,11 +458,12 @@ impl Translator<'_> {
         let next = self.body.insns.get(i + 1).map(|f| f.instruction.clone());
         let callee_name = |t: &Translator<'_>, ins: &Instruction| -> Option<String> {
             let Operand::Method(m) = ins.operand else { return None };
-            if m.table() != Some(TableId::MemberRef) {
-                return None;
-            }
             let a = t.rt.ts.universe.get(t.asm).clone();
-            a.member_ref(m.rid()).ok().map(|r| r.name.to_string())
+            match m.table() {
+                Some(TableId::MemberRef) => a.member_ref(m.rid()).ok().map(|r| r.name.to_string()),
+                Some(TableId::MethodDef) => Some(a.method_name(m.rid()).to_string()),
+                _ => None,
+            }
         };
         let next_name = next.as_ref().filter(|n| n.opcode == OpCode::Call).and_then(|n| callee_name(self, n));
         let Operand::Tok(tok) = ins.operand else { return Err("bad ldtoken operand".into()) };
@@ -478,7 +484,7 @@ impl Translator<'_> {
                 self.skip = 1;
                 Ok(())
             }
-            _ => Err("ldtoken is only supported as typeof(T) and array data (P1-2)".into()),
+            _ => Err(format!("ldtoken is only supported as typeof(T) and array data (next: {:?})", next.map(|n| (n.opcode, n.operand))).into()),
         }
     }
 }

@@ -159,6 +159,8 @@ pub const FNPTR: u8 = 191;
 pub const FRAME_HEAP: u32 = 1 << 31;
 /// `FRAME_END` aux flag: see [`FRAME_END`].
 pub const FRAME_TRIM: u32 = 1 << 30;
+/// COPY / ZERO aux: a block operation, memmove(R(A), R(B), R(C)) / memset(R(A), R(B), R(C)).
+pub const BLOCK: u32 = 1 << 31;
 
 /// P1-5 delegates and async (`224..=239`), documented in `delegates` and `async_rt`.
 pub const LDFTN: u8 = 224;

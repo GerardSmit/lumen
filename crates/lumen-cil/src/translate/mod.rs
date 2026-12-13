@@ -125,6 +125,7 @@ struct Translator<'a> {
     frame_trim_pcs: Vec<usize>,
     ret_ty: Option<crate::types::TypeId>,
     constrained: Option<crate::types::TypeId>,
+    cur_insn: usize,
 }
 
 fn kind_of(rt: &mut Runtime, asm: AsmId, t: &SigType) -> Result<Kind> {
@@ -247,6 +248,7 @@ impl<'a> Translator<'a> {
             frame_trim_pcs: Vec::new(),
             ret_ty: None,
             constrained: None,
+            cur_insn: 0,
             body,
         };
         t.setup_homes(&scan, force_frame)?;
@@ -412,6 +414,7 @@ impl<'a> Translator<'a> {
     }
 }
 
+mod intrinsics;
 mod objects;
 mod ops;
 mod p15;

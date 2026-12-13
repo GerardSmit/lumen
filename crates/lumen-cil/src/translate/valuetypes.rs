@@ -68,7 +68,7 @@ pub(super) fn kind_of_prim(p: Prim) -> Kind {
 
 /// How a value of some type is stored through a pointer.
 #[derive(Clone, Copy)]
-enum Cls {
+pub(super) enum Cls {
     Struct(TypeId),
     Scalar(Store),
 }
@@ -113,6 +113,14 @@ impl Translator<'_> {
         self.sig_type(asm, sig)
     }
 
+    pub(super) fn class_of_type(&mut self, t: TypeId) -> Result<Cls> {
+        self.class_of(t)
+    }
+
+    pub(super) fn alloc_scratch(&mut self, size: u32) -> Result<u32> {
+        self.alloc_mem(size, &[])
+    }
+
     fn class_of(&mut self, t: TypeId) -> Result<Cls> {
         if let Some(p) = self.rt.ts.prim_of_type(t) {
             return Ok(Cls::Scalar(Store::of_prim(p)));
@@ -124,8 +132,8 @@ impl Translator<'_> {
         Ok(Cls::Scalar(Store::Ref))
     }
 
-    fn class_of_token(&mut self, tok: Token) -> Result<Cls> {
-        let t = self.type_operand(tok)?;
+    fn class_of_token(&mut self, tok: Token, identity: bool) -> Result<Cls> {
+        let t = if identity { self.type_operand(tok)? } else { self.rt.ts.resolve_type_token(self.asm, tok, &self.g.args)? };
         self.class_of(t)
     }
 
@@ -355,7 +363,7 @@ impl Translator<'_> {
 
     /// Push a copy of the struct `t` at the pointer in register `src` (which may be the register
     /// of the slot the copy goes to).
-    fn push_copy_of(&mut self, src: u8, t: TypeId) -> Result<()> {
+    pub(super) fn push_copy_of(&mut self, src: u8, t: TypeId) -> Result<()> {
         let w = self.reg(self.w)?;
         self.b.abc(Op::Move, w, src, 0);
         let dst = self.push_temp(t)?;
@@ -425,7 +433,7 @@ impl Translator<'_> {
     }
 
     fn sizeof_token(&mut self, tok: Token) -> Result<u32> {
-        let t = self.type_operand(tok)?;
+        let t = self.rt.ts.resolve_type_token(self.asm, tok, &self.g.args)?;
         Ok(match self.class_of(t)? {
             Cls::Struct(t) => self.rt.ts.ty(t).obj.size.get(),
             Cls::Scalar(st) => st.size() as u32,
@@ -471,7 +479,7 @@ impl Translator<'_> {
             StindRef => self.stind(Store::Ref)?,
             Ldobj => {
                 let Operand::Type(tok) = ins.operand else { return Err("bad ldobj operand".into()) };
-                match self.class_of_token(tok)? {
+                match self.class_of_token(tok, false)? {
                     Cls::Struct(t) => {
                         let (_e, p) = self.pop()?;
                         self.push_copy_of(p, t)?;
@@ -481,7 +489,7 @@ impl Translator<'_> {
             }
             Stobj => {
                 let Operand::Type(tok) = ins.operand else { return Err("bad stobj operand".into()) };
-                match self.class_of_token(tok)? {
+                match self.class_of_token(tok, false)? {
                     Cls::Struct(t) => {
                         let (_ev, v) = self.pop()?;
                         let (_ep, p) = self.pop()?;
@@ -495,7 +503,7 @@ impl Translator<'_> {
                 let Operand::Type(tok) = ins.operand else { return Err("bad cpobj operand".into()) };
                 let (_es, src) = self.pop()?;
                 let (_ed, dst) = self.pop()?;
-                match self.class_of_token(tok)? {
+                match self.class_of_token(tok, false)? {
                     Cls::Struct(t) => self.ext2(extops::COPY, dst, src, 0, t.0),
                     Cls::Scalar(st) => {
                         let w = self.reg(self.w)?;
@@ -508,7 +516,7 @@ impl Translator<'_> {
             Initobj => {
                 let Operand::Type(tok) = ins.operand else { return Err("bad initobj operand".into()) };
                 let (_e, p) = self.pop()?;
-                match self.class_of_token(tok)? {
+                match self.class_of_token(tok, false)? {
                     Cls::Struct(t) => self.ext2(extops::ZERO, p, 0, 0, t.0),
                     Cls::Scalar(st) => {
                         let w = self.reg(self.w)?;
@@ -605,7 +613,7 @@ impl Translator<'_> {
             }
             Ldelem => {
                 let Operand::Type(tok) = ins.operand else { return Err("bad ldelem operand".into()) };
-                let Cls::Struct(t) = self.class_of_token(tok)? else { return Ok(false) };
+                let Cls::Struct(t) = self.class_of_token(tok, false)? else { return Ok(false) };
                 let (_ei, ri) = self.pop()?;
                 let (_ea, ra) = self.pop()?;
                 let w = self.reg(self.w)?;
@@ -615,7 +623,7 @@ impl Translator<'_> {
             }
             Stelem => {
                 let Operand::Type(tok) = ins.operand else { return Err("bad stelem operand".into()) };
-                let Cls::Struct(t) = self.class_of_token(tok)? else { return Ok(false) };
+                let Cls::Struct(t) = self.class_of_token(tok, false)? else { return Ok(false) };
                 let (_ev, rv) = self.pop()?;
                 let (_ei, ri) = self.pop()?;
                 let (_ea, ra) = self.pop()?;
@@ -624,6 +632,9 @@ impl Translator<'_> {
                 self.ext2(extops::COPY, w, rv, 0, t.0);
                 self.last_def = None;
             }
+            Cpblk => self.block_copy()?,
+            Initblk => self.block_init()?,
+            Ldtoken if self.is_create_span(_i)? => self.ldtoken_span(ins)?,
             Calli => {
                 let Operand::Sig(t) = ins.operand else { return Err("bad calli operand".into()) };
                 let a = self.rt.ts.universe.get(self.asm).clone();
@@ -632,21 +643,21 @@ impl Translator<'_> {
             }
             Unbox => {
                 let Operand::Type(tok) = ins.operand else { return Err("bad unbox operand".into()) };
-                let Cls::Struct(t) = self.class_of_token(tok)? else { return Ok(false) };
+                let Cls::Struct(t) = self.class_of_token(tok, true)? else { return Ok(false) };
                 let (_e, b) = self.pop()?;
                 let dst = self.push_slot(Kind::Ptr)?;
                 self.ext2(extops::UNBOXV, dst, b, 0, t.0);
             }
             Box => {
                 let Operand::Type(tok) = ins.operand else { return Err("bad box operand".into()) };
-                let Cls::Struct(t) = self.class_of_token(tok)? else { return Ok(false) };
+                let Cls::Struct(t) = self.class_of_token(tok, true)? else { return Ok(false) };
                 let (_e, b) = self.pop()?;
                 let dst = self.push_slot(Kind::Ref)?;
                 self.ext2(extops::BOXV, dst, b, 0, t.0);
             }
             UnboxAny => {
                 let Operand::Type(tok) = ins.operand else { return Err("bad unbox.any operand".into()) };
-                let Cls::Struct(t) = self.class_of_token(tok)? else { return Ok(false) };
+                let Cls::Struct(t) = self.class_of_token(tok, true)? else { return Ok(false) };
                 let (_e, b) = self.pop()?;
                 let w = self.reg(self.w)?;
                 self.ext2(extops::UNBOXV, w, b, 0, t.0);
@@ -687,6 +698,73 @@ impl Translator<'_> {
         }
         *this = scratch;
         Ok(None)
+    }
+
+    /// `ldtoken field; call RuntimeHelpers.CreateSpan<T>`: the span over a field's static data.
+    fn is_create_span(&mut self, i: usize) -> Result<bool> {
+        let Some(next) = self.body.insns.get(i + 1).map(|f| f.instruction.clone()) else { return Ok(false) };
+        let (Operand::Tok(tok), OpCode::Call, Operand::Method(m)) = (self.body.insns[i].instruction.operand.clone(), next.opcode, next.operand) else {
+            return Ok(false);
+        };
+        if tok.table() != Some(cildec::TableId::Field) {
+            return Ok(false);
+        }
+        match self.rt.ts.resolve_callee_in(self.asm, m, &self.g.args)? {
+            CallTarget::Method(m) => Ok(&*self.rt.ts.method(m).name == "CreateSpan"),
+            _ => Ok(false),
+        }
+    }
+
+    fn ldtoken_span(&mut self, ins: &Instruction) -> Result<()> {
+        let Operand::Tok(tok) = ins.operand else { return Err("bad ldtoken operand".into()) };
+        let Operand::Method(m) = self.body.insns[self.cur_insn + 1].instruction.operand.clone() else { return Err("bad CreateSpan call".into()) };
+        let CallTarget::Method(callee) = self.rt.ts.resolve_callee_in(self.asm, m, &self.g.args)? else { return Err("bad CreateSpan call".into()) };
+        let (msig, masm) = {
+            let md = self.rt.ts.method(callee);
+            (md.sig.clone(), md.asm)
+        };
+        let span_ty = self.sig_type(masm, &msig.ret)?;
+        let f = self.rt.ts.resolve_field_token(self.asm, tok, &self.g.args)?;
+        let (fasm, frid, fty) = {
+            let fd = self.rt.ts.field(f);
+            (fd.asm, fd.rid, fd.ty.clone())
+        };
+        let data_ty = self.sig_type(fasm, &fty)?;
+        let bytes = self.facts(data_ty)?.0 as usize;
+        let data = self.rt.ts.universe.get(fasm).field_data(frid, bytes).ok_or("the span data field has no initial data")?;
+        let elem = self.rt.ts.ty(span_ty).generic_args.first().copied().ok_or("CreateSpan result is not a span")?;
+        let esize = match self.class_of(elem)? {
+            Cls::Struct(t) => self.rt.ts.ty(t).obj.size.get() as usize,
+            Cls::Scalar(st) => st.size(),
+        };
+        let len = (bytes / esize.max(1)) as i32;
+        let (ref_off, len_off) = {
+            self.rt.ts.ensure_layout(span_ty)?;
+            let fields = self.rt.ts.ty(span_ty).fields.clone();
+            let mut offs = (None, None);
+            for fid in fields {
+                let fd = self.rt.ts.field(fid);
+                match &*fd.name {
+                    "_reference" => offs.0 = Some(fd.offset),
+                    "_length" => offs.1 = Some(fd.offset),
+                    _ => {}
+                }
+            }
+            (offs.0.ok_or("span without _reference")?, offs.1.ok_or("span without _length")?)
+        };
+        let dst = self.push_temp(span_ty)?;
+        let (w, w2) = (self.reg(self.w)?, self.reg(self.w + 1)?);
+        self.max_window = self.max_window.max(2);
+        let addr = data.as_ptr() as usize;
+        self.load_const(w, format!("rva:{addr}"), Value::Ptr(addr));
+        self.ext2(extops::ADDR, w2, dst, 0, field_aux(ref_off, Store::NInt, true).ok_or("offset")?);
+        self.ext2(extops::STIND, w2, w, 0, Store::Ptr as u32);
+        self.load_const(w, format!("i4:{len}"), Value::i4(len));
+        self.ext2(extops::ADDR, w2, dst, 0, field_aux(len_off, Store::NInt, true).ok_or("offset")?);
+        self.ext2(extops::STIND, w2, w, 0, Store::I4 as u32);
+        self.last_def = None;
+        self.skip = 1;
+        Ok(())
     }
 
     fn static_struct(&mut self, f: FieldId) -> Result<Option<TypeId>> {
@@ -768,7 +846,7 @@ impl Translator<'_> {
     /// `newobj` of a struct constructor: a zeroed temporary becomes `this` of the call and the
     /// result. `Ok(false)` for any other type (a class: P1-1).
     fn newobj_struct(&mut self, t: Token) -> Result<bool> {
-        let target = self.rt.ts.resolve_callee(self.asm, t)?;
+        let target = self.rt.ts.resolve_callee_in(self.asm, t, &self.g.args)?;
         let CallTarget::Method(m) = target else { return Ok(false) };
         let (owner, sig) = {
             let md = self.rt.ts.method(m);
