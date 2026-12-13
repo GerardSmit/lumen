@@ -185,6 +185,27 @@ impl Precompiled {
         &self.bytes
     }
 
+    /// How many units of the blob carry machine code for the shared loop (see
+    /// [`PrecompileBundle::set_shared_native`]).
+    pub fn shared_native_units(&self) -> Result<usize, String> {
+        #[cfg(feature = "shared-loop")]
+        {
+            let mut n = 0;
+            for u in parse_blob(self)?.units {
+                let ast = u.data.split_ast()?;
+                if let Some(bc) = u.data.bytecode()? {
+                    crate::bytecode::serialize::attach_unit(bc, &ast)?;
+                    n += crate::bytecode::serialize::native_tail(&ast).is_some() as usize;
+                }
+            }
+            Ok(n)
+        }
+        #[cfg(not(feature = "shared-loop"))]
+        {
+            Ok(0)
+        }
+    }
+
     /// Decode and validate every AST body and bytecode chunk without running JavaScript.
     /// Unlike lazy loading's AST fallback, this rejects a corrupt cached chunk.
     pub fn validate(&self) -> Result<(), String> {
@@ -522,6 +543,7 @@ pub struct PrecompileBundle {
     no_bytecode: bool,
     compress: bool,
     target: Option<crate::target::TargetSpec>,
+    shared_native: bool,
 }
 
 impl Default for PrecompileBundle {
@@ -532,6 +554,7 @@ impl Default for PrecompileBundle {
             no_bytecode: false,
             compress: true,
             target: None,
+            shared_native: false,
         }
     }
 }
@@ -561,6 +584,14 @@ impl PrecompileBundle {
     /// Whether kept function text is compressed in the blob (default on).
     pub fn set_compress_source(&mut self, on: bool) {
         self.compress = on;
+    }
+
+    /// Whether [`PrecompileBundle::finish`] stores machine code (the shared JIT's ahead-of-time
+    /// path) after every unit's bytecode. It is installed when the blob is loaded with JS on the
+    /// shared loop and the same build; any other loader runs the bytecode. Without the
+    /// `shared-loop` feature this has no effect.
+    pub fn set_shared_native(&mut self, on: bool) {
+        self.shared_native = on;
     }
 
     /// Bind a bundle to an explicit execution target. Portable bytecode needs no binding.
@@ -645,8 +676,31 @@ impl PrecompileBundle {
         Ok(())
     }
 
+    /// Machine code for every unit with bytecode, stored after its section.
+    #[cfg(feature = "shared-loop")]
+    fn attach_native(&mut self) {
+        use std::sync::Arc;
+        let mut engine = crate::Engine::new();
+        let lang = crate::bytecode::JsLang::of(&mut engine.interp);
+        for u in &mut self.units {
+            let Some(section) = &mut u.bytecode else {
+                continue;
+            };
+            let (ast, bodies, base): (Arc<[u8]>, Arc<[u8]>, Arc<[u8]>) =
+                (u.ast.as_slice().into(), u.bodies.as_slice().into(), section.as_slice().into());
+            if let Ok(Some(tail)) = crate::bytecode::shared::image::native_tail(lang, &ast, &bodies, &base) {
+                section.extend_from_slice(&tail);
+            }
+        }
+    }
+
     /// Serialize the blob.
-    pub fn finish(self) -> Vec<u8> {
+    #[cfg_attr(not(feature = "shared-loop"), allow(unused_mut))]
+    pub fn finish(mut self) -> Vec<u8> {
+        #[cfg(feature = "shared-loop")]
+        if self.shared_native {
+            self.attach_native();
+        }
         // Stores: every unit's bodies, bytecode and kept text concatenated, (offset, len) each.
         let mut bodies = Vec::new();
         let mut bytecode = Vec::new();
@@ -1334,8 +1388,8 @@ pub(crate) struct Unit {
 
 impl Unit {
     /// Decode the unit's AST and attach its precompiled bytecode.
-    pub fn decode(&self) -> Result<Vec<Stmt>, String> {
-        decode_unit(&self.data)
+    pub fn decode(&self, interp: &mut Interp) -> Result<Vec<Stmt>, String> {
+        decode_unit(&self.data, interp)
     }
 }
 
@@ -1559,13 +1613,31 @@ fn read_manifest(m: &[u8], sections: &[(u32, u32, Bytes)]) -> Result<Parsed, Str
 
 /// Decode one unit's AST and attach its bytecode: refusals at once, chunks on demand (decoded
 /// when the function first runs) unless `LUMEN_AOT_EAGER` is set, which decodes every chunk
-/// now.
-pub(crate) fn decode_unit(u: &UnitData) -> Result<Vec<Stmt>, String> {
+/// now. A unit with a native image (and JS on the shared loop) decodes every chunk and
+/// installs the machine code before anything runs.
+#[cfg_attr(not(feature = "shared-loop"), allow(unused_variables))]
+pub(crate) fn decode_unit(u: &UnitData, interp: &mut Interp) -> Result<Vec<Stmt>, String> {
     let unit = u.split_unit()?;
     if let Some(bc) = u.bytecode()? {
         static EAGER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let eager = *EAGER.get_or_init(|| std::env::var_os("LUMEN_AOT_EAGER").is_some());
         crate::bytecode::serialize::attach_unit(bc, &unit)?;
+        #[cfg(feature = "shared-loop")]
+        if crate::bytecode::shared::enabled() {
+            if let Some(tail) = crate::bytecode::serialize::native_tail(&unit) {
+                let body = unit.decode_top()?;
+                let funcs = unit.all_functions()?;
+                for f in &funcs {
+                    crate::bytecode::serialize::attach_now(f);
+                }
+                if let Err(e) = crate::bytecode::shared::image::install_native(interp, &unit, &tail) {
+                    if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() {
+                        eprintln!("[vm-jit] native image not loaded: {e}");
+                    }
+                }
+                return Ok(body);
+            }
+        }
         if eager {
             // Every function and chunk now: the unit's functions stay alive through the
             // top-level AST and the chunks that reference them.
@@ -1829,13 +1901,13 @@ pub(crate) fn register_modules(interp: &mut Interp, parsed: &Parsed) {
 }
 
 /// The decoded AST of `key` if it is a registered precompiled module (`None`: not one).
-pub(crate) fn module_body(interp: &Interp, key: &str) -> Option<Result<Vec<Stmt>, String>> {
+pub(crate) fn module_body(interp: &mut Interp, key: &str) -> Option<Result<Vec<Stmt>, String>> {
     if !key.starts_with(KEY_PREFIX) {
         return None;
     }
     let table = interp.host_state.get::<PrecompiledModules>()?;
-    let u = &table.units[*table.modules.get(key)?];
-    Some(decode_unit(&u.data).map_err(|e| format!("{key}: {e}")))
+    let data = table.units[*table.modules.get(key)?].data.clone();
+    Some(decode_unit(&data, interp).map_err(|e| format!("{key}: {e}")))
 }
 
 /// Resolve `specifier` (imported from `referrer`) to a registered precompiled module's key.
@@ -1923,8 +1995,8 @@ fn aot_load(interp: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, 
         return Err(interp.make_error("Error", format!("precompiled: no CommonJS unit {key}")));
     };
     let t_decode = std::time::Instant::now();
-    let body =
-        decode_unit(&data).map_err(|e| interp.make_error("SyntaxError", format!("{key}: {e}")))?;
+    let body = decode_unit(&data, interp)
+        .map_err(|e| interp.make_error("SyntaxError", format!("{key}: {e}")))?;
     crate::modules::load_stats::add(&crate::modules::load_stats::PARSE, t_decode, data.ast.len());
     // The unit's own text starts after the wrapper header, on its first line.
     let src = interp.adopt_parsed_source(Some(&key), CJS_WRAPPER_HEAD.len() as u32);

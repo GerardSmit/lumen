@@ -8,6 +8,7 @@
 //! prototype on a thread of its own ([`run_frame`]).
 
 mod ext;
+pub(crate) mod image;
 mod lang;
 mod translate;
 

@@ -175,6 +175,53 @@ fn runtime_import_union_deduplicates_and_rejects_abi_conflicts() {
     std::fs::remove_dir(dir).unwrap();
 }
 
+/// JavaScript on the shared loop: its AOT-BC image holds the chunks' prototype images and its
+/// AOT-MC image the shared JIT's machine code; both run like the source, with the source gone,
+/// and the legacy loop runs them as bytecode.
+#[cfg(feature = "shared-loop")]
+#[test]
+fn js_images_run_on_the_shared_loop() {
+    let dir = std::env::temp_dir().join(format!("lumen-aot-js-shared-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("app.js"),
+        "function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }\n\
+         class P { constructor(x) { this.x = x; } get double() { return this.x * 2; } }\n\
+         function sum(n) { let s = 0; for (let i = 0; i < n; i++) s += i * 0.5; return s; }\n\
+         const t = [1, 2, 3].map(v => `v${v}`).join(',');\n\
+         console.log(fib(15), sum(3000), new P(4).double, 2n ** 70n, t, /a(b+)/.exec('xabbby')[1]);\n",
+    )
+    .unwrap();
+    let run = |shared: bool, args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_lumen-cli"));
+        command.current_dir(&dir).args(args).env("LUMEN_VM_JIT_LOG", "1");
+        if shared {
+            command.env("LUMEN_JS_LOOP", "shared");
+        } else {
+            command.env_remove("LUMEN_JS_LOOP");
+        }
+        command.output().unwrap()
+    };
+    let want = success(run(true, &["app.js"]));
+    let mut sizes = Vec::new();
+    for tier in ["bc", "mc"] {
+        let image = format!("app.{tier}.l{tier}");
+        success(run(true, &["compile", "app.js", "--script", "--tier", tier, "-o", &image]));
+        sizes.push(std::fs::metadata(dir.join(&image)).unwrap().len());
+        let moved = dir.join("app.js.hidden");
+        std::fs::rename(dir.join("app.js"), &moved).unwrap();
+        for shared in [true, false] {
+            let out = run(shared, &[&image]);
+            let log = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(!log.contains("not loaded"), "{tier} shared={shared}: {log}");
+            assert_eq!(success(out), want, "{tier} shared={shared}");
+        }
+        std::fs::rename(&moved, dir.join("app.js")).unwrap();
+    }
+    assert!(sizes[1] > sizes[0], "the machine code is stored in the AOT-MC image: {sizes:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Every shared-VM language: compile to each image tier, hide the source, and run the image
 /// with the output of the source run.
 #[test]

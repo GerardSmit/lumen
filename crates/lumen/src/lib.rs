@@ -164,6 +164,19 @@ pub fn set_js_shared_loop(on: Option<bool>) {
     bytecode::shared::set_enabled(on);
 }
 
+/// Whether JS runs on the shared register loop in this process (`LUMEN_JS_LOOP=shared` or
+/// [`set_js_shared_loop`]); always false without the `shared-loop` feature.
+pub fn js_shared_loop() -> bool {
+    #[cfg(feature = "shared-loop")]
+    {
+        bytecode::shared::enabled()
+    }
+    #[cfg(not(feature = "shared-loop"))]
+    {
+        false
+    }
+}
+
 /// Set the process-wide local time zone (V8 keeps one per process too): the zone of `Date`'s
 /// local-time methods and `toString`, the default `Intl.DateTimeFormat` time zone and
 /// `Temporal.Now.timeZoneId`. `name` is an IANA zone (`"Europe/Paris"`; POSIX `TZ` spellings such
@@ -878,7 +891,7 @@ impl Engine {
         let mut last = Completion::Value(String::new());
         for unit in parsed.units.iter().filter(|u| u.kind == SourceKind::Script) {
             let body = unit
-                .decode()
+                .decode(&mut self.interp)
                 .map_err(|e| bad(format!("{}: {e}", unit.key)))?;
             if memstats::enabled() {
                 memstats::phase(&format!("  decoded {}", unit.key));
