@@ -54,6 +54,9 @@ pub struct Spec {
     pub uncompressed_source: bool,
     /// Write a conservative module reachability report alongside host-tool output.
     pub trim_modules: bool,
+    /// Store machine code for the shared loop's JIT after every unit's bytecode (needs the
+    /// `shared-loop` feature of `lumen`; see `PrecompileBundle::set_shared_native`).
+    pub shared_native: bool,
 }
 
 /// The finished blob and every file read to build it (for rebuild tracking).
@@ -618,6 +621,7 @@ pub fn bundle_with(
     let mut required_modules = BTreeSet::new();
     let mut out = PrecompileBundle::new();
     out.set_compress_source(!spec.uncompressed_source);
+    out.set_shared_native(spec.shared_native);
     let mut res = Resolver {
         pkg_cache: HashMap::new(),
         pkg_inputs: Vec::new(),

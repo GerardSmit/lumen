@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 
+use lumen_common::aot::wire::{Reader, Writer};
 use lumen_vm::bytecode::{Builder, Label, Op as V, Proto, EXT_BASE};
 
 use super::JsLang;
@@ -115,6 +116,82 @@ impl Data {
     pub(crate) fn chunk(&self) -> &Chunk {
         // SAFETY: the chunk owns this prototype (see `chunk`).
         unsafe { &*self.chunk }
+    }
+
+    /// The image encoding of the translation tables (the chunk is not part of it: an image is
+    /// read back against the chunk it was made from).
+    pub(crate) fn write(&self, w: &mut Writer) {
+        w.usize(self.pc_map.len());
+        for &p in self.pc_map.iter() {
+            w.uv(p as u64);
+        }
+        w.u8(self.s0);
+        w.uv(self.epilogue as u64);
+        w.usize(self.marks.len());
+        for &(pc, m) in self.marks.iter() {
+            w.uv(pc as u64);
+            w.u8(m as u8);
+        }
+        w.usize(self.calls.len());
+        for &c in self.calls.iter() {
+            w.uv(c.wrapping_add(1) as u64);
+        }
+    }
+
+    /// [`Data::write`]'s tables read back for `chunk`, which must outlive the result.
+    pub(crate) fn read(r: &mut Reader<'_>, chunk: *const Chunk) -> Result<Data, String> {
+        let bad = || "prototype data does not match its chunk".to_string();
+        // SAFETY: the caller's chunk is alive for the whole decode.
+        let ops = unsafe { &*chunk }.ops.len();
+        let n = r.count()?;
+        if n != ops + 1 {
+            return Err(bad());
+        }
+        let mut pc_map: Vec<u32> = Vec::with_capacity(n);
+        for _ in 0..n {
+            pc_map.push(r.u32()?);
+        }
+        let s0 = r.u8()?;
+        let epilogue = r.u32()?;
+        if pc_map.last() != Some(&epilogue) {
+            return Err(bad());
+        }
+        let n = r.count()?;
+        let mut marks: Vec<(u32, Mark)> = Vec::with_capacity(n);
+        for _ in 0..n {
+            let pc = r.u32()?;
+            let mark = match r.u8()? {
+                0 => Mark::Inc,
+                1 => Mark::Dec,
+                2 => Mark::ToNumeric,
+                _ => return Err("unknown update mark".into()),
+            };
+            if pc > epilogue || marks.last().is_some_and(|&(last, _)| last >= pc) {
+                return Err(bad());
+            }
+            marks.push((pc, mark));
+        }
+        let n = r.count()?;
+        if n != epilogue as usize + 1 {
+            return Err(bad());
+        }
+        let mut calls: Vec<u32> = Vec::with_capacity(n);
+        for _ in 0..n {
+            let j = r.u32()?.wrapping_sub(1);
+            if j != u32::MAX && j as usize >= ops {
+                return Err(bad());
+            }
+            calls.push(j);
+        }
+        Ok(Data {
+            chunk,
+            pc_map: pc_map.into_boxed_slice(),
+            s0,
+            epilogue,
+            marks: marks.into_boxed_slice(),
+            calls: calls.into_boxed_slice(),
+            fn_flags: std::cell::Cell::new(0),
+        })
     }
 }
 

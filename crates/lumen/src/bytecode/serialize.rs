@@ -54,7 +54,16 @@
 //!                const)) + operands
 //! cache sizes    uv caches, uv obj_maps, uv name_caches (name_paths/name_pins follow
 //!                name_caches; cap_caches/cap_pins follow names)
+//! positions      uv length, the call-site position table
+//! trailer        uv length, then (when non-empty) the chunk's shared-loop prototype: the
+//!                image fingerprint (u64 LE) and the prototype image of
+//!                `lumen_vm::bytecode::image` (see `shared::image`); empty when the chunk does
+//!                not translate or the writer has no shared loop
 //! ```
+//!
+//! ## Native tail
+//! Bytes after the section's own total length (a header field, see [`encode_unit`]) are a native
+//! image of the unit's chunks (see `shared::image::native_tail`); a loader without it ignores them.
 //!
 //! The op codec is generated from one table (`op_codec!` below) with an exhaustive `match`,
 //! so adding an `Op` variant (or changing an operand type) fails to compile here until the
@@ -80,7 +89,7 @@ use crate::value::Value;
 type R<T> = Result<T, String>;
 
 /// Bump on any change to the chunk layout that the tables below do not capture.
-const CODEC_VERSION: u32 = 3;
+const CODEC_VERSION: u32 = 4;
 
 // ---- runtime counters (verification / diagnostics) --------------------------------------------
 
@@ -887,6 +896,16 @@ fn is_run_once(f: &Function) -> bool {
     f.parsed_body().is_some_and(|body| opens_run_once(&body))
 }
 
+#[cfg(feature = "shared-loop")]
+fn chunk_trailer(chunk: &Chunk) -> Vec<u8> {
+    super::shared::image::trailer(chunk)
+}
+
+#[cfg(not(feature = "shared-loop"))]
+fn chunk_trailer(_: &Chunk) -> Vec<u8> {
+    Vec::new()
+}
+
 pub(crate) fn encode_unit(funcs: &[Rc<Function>]) -> (Vec<u8>, SectionStats) {
     let fn_index: HashMap<*const Function, u32> = funcs
         .iter()
@@ -915,6 +934,9 @@ pub(crate) fn encode_unit(funcs: &[Rc<Function>]) -> (Vec<u8>, SectionStats) {
                 let mut buf = Vec::new();
                 match enc_chunk(&mut buf, &mut strings, &fn_index, &chunk) {
                     Ok(()) => {
+                        let trailer = chunk_trailer(&chunk);
+                        uv(&mut buf, trailer.len() as u64);
+                        buf.extend_from_slice(&trailer);
                         stats.chunks += 1;
                         entries.push((i as u32, Some(buf)));
                     }
@@ -990,6 +1012,8 @@ struct Section<'a> {
     data: &'a [u8],
     /// Where the (start, len) pairs begin within the section.
     entries_at: usize,
+    /// The section's own length: what follows is its native tail.
+    base_len: usize,
 }
 
 fn parse_section(section: &[u8], fn_count: usize) -> R<Section<'_>> {
@@ -999,9 +1023,11 @@ fn parse_section(section: &[u8], fn_count: usize) -> R<Section<'_>> {
     }
     let strings = r.usize()?;
     let data_len = r.usize()?;
-    if r.usize()? != section.len() {
+    let base_len = r.usize()?;
+    if base_len > section.len() {
         return Err("bytecode: section length does not match".into());
     }
+    let section = &section[..base_len];
     let bad = || "bytecode: truncated tables".to_string();
     let offsets_end = r
         .pos
@@ -1019,24 +1045,28 @@ fn parse_section(section: &[u8], fn_count: usize) -> R<Section<'_>> {
         offsets: &section[r.pos..offsets_end],
         data: &section[offsets_end..data_end],
         entries_at,
+        base_len,
     })
 }
 
-fn dec_chunk_at(
-    bytes: &[u8],
+/// A chunk of a section and the shared-loop trailer stored after it.
+fn dec_chunk_at<'a>(
+    bytes: &'a [u8],
     strings: &mut StrTable,
     funcs: &dyn Fn(usize) -> Option<Rc<Function>>,
-) -> R<Chunk> {
+) -> R<(Chunk, &'a [u8])> {
     let mut cr = Rd { b: bytes, pos: 0 };
     let max_stack = cr.usize()?;
     let chunk = dec_chunk(&mut cr, strings, funcs)?;
     if super::verify::validate(&chunk)? > max_stack {
         return Err("bytecode: declared stack bound exceeded".into());
     }
+    let n = cr.len()?;
+    let trailer = cr.bytes(n)?;
     if cr.pos != bytes.len() {
         return Err("bytecode: trailing bytes in chunk".into());
     }
-    Ok(chunk)
+    Ok((chunk, trailer))
 }
 
 /// A unit whose chunks decode on demand (see [`attach_unit`]): the unit's AST holds it, and a
@@ -1047,6 +1077,9 @@ pub(crate) struct LazyUnit {
     /// Where each function's entry begins within `section`, by function index: 8 bytes of
     /// `(start, len)` u32 LE, [`NO_ENTRY`], [`REFUSED`], or the chunk's range within `section`.
     entries_at: usize,
+    /// The section's own length; a native image follows it, if there is one.
+    #[cfg_attr(not(feature = "shared-loop"), allow(dead_code))]
+    base_len: usize,
 }
 
 impl LazyUnit {
@@ -1061,7 +1094,21 @@ impl LazyUnit {
         }
     }
 
-    fn chunk(&self, ast: &Rc<crate::snapshot::SplitUnit>, idx: usize) -> R<Option<Chunk>> {
+    /// The native image stored after the section, if any.
+    #[cfg(feature = "shared-loop")]
+    fn tail(&self) -> Option<lumen_common::bytes::Bytes> {
+        if self.base_len >= self.section.len() {
+            return None;
+        }
+        self.section.slice(self.base_len..self.section.len())
+    }
+
+    /// The decoded chunk of function `idx` and its shared-loop trailer.
+    fn chunk(
+        &self,
+        ast: &Rc<crate::snapshot::SplitUnit>,
+        idx: usize,
+    ) -> R<Option<(Chunk, &[u8])>> {
         let (start, len) = self.entry(idx);
         if (start, len) == NO_ENTRY || (start, len) == REFUSED {
             return Ok(None);
@@ -1074,7 +1121,7 @@ impl LazyUnit {
             .get(start as usize..end)
             .ok_or("bytecode: bad chunk range")?;
         let lookup = |i: usize| ast.function(i).ok();
-        let mut chunk = dec_chunk_at(bytes, &mut self.strings.borrow_mut(), &lookup)?;
+        let (mut chunk, trailer) = dec_chunk_at(bytes, &mut self.strings.borrow_mut(), &lookup)?;
         if let Ok(function) = ast.function(idx) {
             chunk.debug_name = function
                 .name
@@ -1083,14 +1130,9 @@ impl LazyUnit {
         }
         #[cfg(feature = "bench")]
         {
-            let mut chunk = chunk;
             chunk.precompiled_origin = Some((idx, len as usize));
-            Ok(Some(chunk))
         }
-        #[cfg(not(feature = "bench"))]
-        {
-            Ok(Some(chunk))
-        }
+        Ok(Some((chunk, trailer)))
     }
 }
 
@@ -1098,10 +1140,39 @@ impl LazyUnit {
 pub(crate) fn validate_unit(ast: &Rc<crate::snapshot::SplitUnit>) -> R<()> {
     if let Some(unit) = ast.chunks() {
         for idx in 0..ast.fn_count() {
+            #[cfg(feature = "shared-loop")]
+            if let Some((chunk, trailer)) = unit.chunk(ast, idx)? {
+                super::shared::image::validate(&Rc::new(chunk), trailer)?;
+            }
+            #[cfg(not(feature = "shared-loop"))]
             unit.chunk(ast, idx)?;
         }
     }
     Ok(())
+}
+
+/// Every function of `ast` that has a chunk in its attached section, decoded (not attached to
+/// the functions), with its function index. A chunk gets the prototype of its trailer.
+#[cfg(feature = "shared-loop")]
+pub(crate) fn unit_chunks(ast: &Rc<crate::snapshot::SplitUnit>) -> R<Vec<(usize, Rc<Chunk>)>> {
+    let Some(unit) = ast.chunks() else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for idx in 0..ast.fn_count() {
+        if let Some((chunk, trailer)) = unit.chunk(ast, idx)? {
+            let chunk = Rc::new(chunk);
+            let _ = super::shared::image::attach(&chunk, trailer);
+            out.push((idx, chunk));
+        }
+    }
+    Ok(out)
+}
+
+/// The native image stored after `ast`'s attached bytecode section, if there is one.
+#[cfg(feature = "shared-loop")]
+pub(crate) fn native_tail(ast: &Rc<crate::snapshot::SplitUnit>) -> Option<lumen_common::bytes::Bytes> {
+    ast.chunks()?.tail()
 }
 
 const NO_ENTRY: (u32, u32) = (0, 0);
@@ -1124,6 +1195,7 @@ pub(crate) fn attach_unit(
         offsets,
         data,
         entries_at,
+        base_len,
     } = parse_section(&section, ast.fn_count())?;
     let offsets_start = offsets.as_ptr() as usize - section.as_ptr() as usize;
     let data_start = data.as_ptr() as usize - section.as_ptr() as usize;
@@ -1139,6 +1211,7 @@ pub(crate) fn attach_unit(
             interned: Default::default(),
         }),
         entries_at,
+        base_len,
     });
     ast.set_chunks(unit.clone());
     ast.set_hook(Box::new(move |idx, f| register(&unit, idx, f)));
@@ -1192,9 +1265,16 @@ pub(crate) fn take_precompiled(func: &Function) -> Option<Rc<Chunk>> {
         (aot.unit.clone(), aot.idx)
     };
     let unit = ast.chunks()?;
-    let chunk = unit.chunk(&ast, idx).ok()??;
+    let (chunk, trailer) = unit.chunk(&ast, idx).ok()??;
     ATTACHED.fetch_add(1, Relaxed);
-    Some(super::jit::track_chunk(Rc::new(chunk)))
+    let chunk = super::jit::track_chunk(Rc::new(chunk));
+    #[cfg(feature = "shared-loop")]
+    if super::shared::enabled() {
+        let _ = super::shared::image::attach(&chunk, trailer);
+    }
+    #[cfg(not(feature = "shared-loop"))]
+    let _ = trailer;
+    Some(chunk)
 }
 
 /// Verification: for every function of a decoded unit, compile it afresh and compare with what

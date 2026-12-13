@@ -643,7 +643,8 @@ pub fn compile(args: &[String]) -> Result<(), String> {
     }
     if !trim_set {
         spec.trim_modules = true;
-        spec.trim_level = Some(if tier == "mc" { "members" } else { "modules" }.into());
+        let native = tier == "mc" && !lumen::js_shared_loop();
+        spec.trim_level = Some(if native { "members" } else { "modules" }.into());
     }
     if tier == "bc" && profile.as_deref() == Some("aot") {
         return Err("Aot profile requires a native-only blob".into());
@@ -935,7 +936,16 @@ pub fn compile(args: &[String]) -> Result<(), String> {
         spec.entry = Some(entry);
     }
     let base = std::env::current_dir().map_err(|e| e.to_string())?;
-    let len = if tier == "mc" {
+    // With JS on the shared loop, AOT-MC is the bytecode bundle with the shared JIT's machine
+    // code stored after each unit's bytecode (`PrecompileBundle::set_shared_native`).
+    let shared_native = tier == "mc" && lumen::js_shared_loop();
+    if shared_native {
+        if snapshot_at.is_some() || feedback.is_some() || strip_lines || signing_key.is_some() || mode == "link" {
+            return Err("AOT-MC on the shared loop does not take --snapshot-at, --profile-data, --strip-lines, --signing-key or --mode link".into());
+        }
+        spec.shared_native = true;
+    }
+    let len = if tier == "mc" && !shared_native {
         if !lumen::native_aot::compiler_ready() {
             return Err(
                 "AOT-MC publishing is disabled until native runtime semantics are complete".into(),
@@ -1499,6 +1509,8 @@ pub fn run_blob(runtime: &mut lumen_runtime::Runtime, path: &str) -> Option<Resu
         std::fs::read(path)
             .map_err(|e| format!("{path}: {e}"))
             .and_then(|bytes| {
+                // A shared-loop AOT-MC image is a bytecode bundle (container format 6).
+                let native = native && bytes.get(8..12) == Some(&7u32.to_le_bytes()[..]);
                 if native {
                     runtime.run_native_owned(bytes.into())
                 } else {
