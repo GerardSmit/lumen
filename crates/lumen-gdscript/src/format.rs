@@ -39,7 +39,7 @@ pub fn sprintf(rt: &mut Runtime, fmt: &str, values: &[Value]) -> Result<String, 
     let mut out = String::new();
     let mut next = 0usize;
     let mut it = fmt.chars().peekable();
-    let mut take = |next: &mut usize| -> Result<Value, &'static str> {
+    let take = |next: &mut usize| -> Result<Value, &'static str> {
         let v = values.get(*next).cloned().ok_or("not enough arguments for format string")?;
         *next += 1;
         Ok(v)

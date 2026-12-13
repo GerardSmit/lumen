@@ -9,7 +9,7 @@ use lumen_vm::heap::Gc;
 use lumen_vm::table::OrderedMap;
 
 use crate::class::{class_ref, instance_ref};
-use crate::obj::{alloc, payload, ArrayObj, CallableObj, DictObj, Obj, ObjKind, PackedData, PackedKind, PackedObj, SignalObj};
+use crate::obj::{alloc, payload, ArrayObj, CallableObj, DictObj, Obj, ObjKind, PackedKind, PackedObj, SignalObj};
 use crate::runtime::Runtime;
 use crate::types::TypeSpec;
 use crate::value::{mix, vt, GStr, Value};

@@ -190,7 +190,6 @@ struct ClassCtx {
     accessors: HashMap<Rc<str>, (Option<Rc<str>>, Option<Rc<str>>)>,
     based: bool,
     resolving: bool,
-    is_main: bool,
 }
 
 #[derive(Clone)]
@@ -370,7 +369,6 @@ impl<'r> Compiler<'r> {
             accessors: HashMap::new(),
             based: false,
             resolving: false,
-            is_main,
         });
         if is_main {
             self.rt.loading_classes.insert(self.path.clone(), obj.clone());

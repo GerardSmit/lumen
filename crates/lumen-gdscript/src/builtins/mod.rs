@@ -17,7 +17,7 @@ use lumen_vm::heap::Gc;
 
 use crate::bind;
 use crate::class::{class_ref, ClassObj};
-use crate::obj::{alloc, payload, CallableObj, Obj, ObjKind, PackedKind};
+use crate::obj::{CallableObj, Obj, PackedKind};
 use crate::ops::{self, err, R};
 use crate::runtime::Runtime;
 use crate::types::{self, TypeSpec};

@@ -64,6 +64,7 @@ pub mod vt {
     pub const FLOAT: i64 = 3;
     pub const STRING: i64 = 4;
     pub const VECTOR2: i64 = 5;
+    pub const COLOR: i64 = 20;
     pub const STRING_NAME: i64 = 21;
     pub const NODE_PATH: i64 = 22;
     pub const RID: i64 = 23;

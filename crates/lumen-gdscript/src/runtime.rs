@@ -58,9 +58,6 @@ pub struct Runtime {
     pub(crate) interned: HashMap<Rc<str>, Value>,
     /// The shared loop's debugger slot.
     pub debug: lumen_vm::bytecode::debug::DebugSlot<Runtime>,
-    pub(crate) depth: u32,
-    /// Messages already printed once (Godot's "printed once" engine warnings).
-    pub(crate) once: std::collections::HashSet<String>,
     /// Method tables of the builtin types by Variant type id.
     pub(crate) builtin_methods: HashMap<i64, HashMap<Rc<str>, Value>>,
     pub(crate) string_statics: HashMap<Rc<str>, Value>,
@@ -104,8 +101,6 @@ impl Runtime {
             rng: 0x853c_49e6_748f_ea9b,
             interned: HashMap::new(),
             debug: Default::default(),
-            depth: 0,
-            once: Default::default(),
             builtin_methods: HashMap::new(),
             string_statics: HashMap::new(),
             deferred: Vec::new(),

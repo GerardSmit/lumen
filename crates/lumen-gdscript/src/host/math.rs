@@ -307,6 +307,7 @@ macro_rules! int_vector {
             }
 
             impl $name {
+                #[allow(dead_code)]
                 pub const fn new($($c: i64),+) -> Self {
                     $name { $($c),+ }
                 }

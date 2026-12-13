@@ -33,7 +33,6 @@ type PResult<T> = Result<T, ParseError>;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Prec {
-    None,
     Assignment,
     Cast,
     Ternary,
@@ -60,7 +59,6 @@ impl Prec {
     fn next(self) -> Prec {
         use Prec::*;
         match self {
-            None => Assignment,
             Assignment => Cast,
             Cast => Ternary,
             Ternary => LogicOr,
@@ -1344,10 +1342,6 @@ impl Parser {
             Tok::Eof => true,
             _ => self.toks[self.p + 1].line_start,
         }
-    }
-
-    fn inline_func_is_lambda(&self) -> bool {
-        matches!(self.peek_tok(1), Tok::P(P::LParen))
     }
 
     fn if_rest(&mut self, line: u32) -> PResult<Stmt> {
