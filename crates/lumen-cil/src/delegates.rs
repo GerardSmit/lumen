@@ -1,5 +1,532 @@
 //! Delegates and function pointers (P1-5): `ldftn` / `ldvirtftn`, delegate construction and
 //! invoke, multicast, events, closures over Roslyn display classes. Extension-op range:
-//! 224..=239 (shared with `async_rt`).
+//! `224..=239` (shared with `async_rt`).
 //!
-//! P0 hook: method values (`Runtime::method_value`) are the callable `ldftn` pushes.
+//! # Object model
+//!
+//! A delegate is an ordinary object of its delegate type whose instance fields are CoreLib's own
+//! (.NET 11 unified every delegate into `Delegate`: `_helperObject`, `_target`, `_methodPtr`,
+//! `_methodPtrAux`, `_extraData`), so the CoreLib code that reads them works on them unmodified.
+//! The slot of each field is found by name over the base chain ([`Layout`]). `_methodPtr` and
+//! `_methodPtrAux` hold function pointers ([`FnPtr`]): a `native int` that names a managed
+//! method, a registered native, or one of three markers. CoreLib decides "closed" by
+//! `_methodPtrAux == 0`, so the conventions are CoreCLR's:
+//!
+//! | delegate | `_target` | `_methodPtr` | `_methodPtrAux` | `_helperObject`, `_extraData` |
+//! |---|---|---|---|---|
+//! | closed over an object (instance method, or a static one closed over its first argument) | the object | the method | 0 | null, 0 |
+//! | static or open instance | null | [`FnPtr::Shuffle`] | the method | null, 0 |
+//! | multicast | null | [`FnPtr::Multicast`] | [`FnPtr::Invoke`] | the invocation list, its count |
+//!
+//! Invoke needs no native recursion: `callvirt D::Invoke` puts the delegate in the callee slot of
+//! the call window, [`Lang::call_other`](lumen_vm::bytecode::Lang::call_other) rewrites the
+//! window (prepending `_target` for the closed form) and retries, so a suspension (runtime async)
+//! can cross a delegate call. A multicast delegate runs its list in a native loop; the result is
+//! the last one's.
+//!
+//! CoreLib keeps the invocation list as a `Wrapper[]` (an array of structs). Until the object and
+//! value-type areas provide those, the list is an internal object holding the delegates in order
+//! (`ObjData::Fields` of an untyped object) and the CoreLib members that read it
+//! (`CombineImpl`, `RemoveImpl`, `Equals`, `HasSingleTarget`, `Target`, `TryGetAt`) are replaced by
+//! natives ([`replacement`]). `GetInvocationList` and `GetHashCode` of a multicast delegate still
+//! run CoreLib code and need the real array.
+//!//! # Function pointers
+//!
+//! `ldftn` pushes `native int` = [`FnPtr::encode`], `ldvirtftn` the same after virtual
+//! resolution. `calli` (value types and pointers area) decodes with [`FnPtr::decode`] and calls
+//! [`func_of`].
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use lumen_vm::bytecode::{CallOther, NativeCall};
+use lumen_vm::heap::Gc;
+
+use crate::heap::{alloc, alloc_instance, payload, NativeEntry, Obj, ObjData, NO_TYPE};
+use crate::runtime::{RtExc, Runtime, VmThread};
+use crate::types::{MethodId, MethodImpl, TypeId, TypeKind};
+use crate::value::Value;
+
+type R<T> = Result<T, Value>;
+
+const TAG_BITS: u32 = 3;
+const TAG_METHOD: i64 = 1;
+const TAG_SHUFFLE: i64 = 2;
+const TAG_MULTICAST: i64 = 3;
+const TAG_INVOKE: i64 = 4;
+const TAG_NATIVE: i64 = 5;
+
+/// A function pointer as `ldftn` pushes it and a delegate stores it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FnPtr {
+    /// A managed method (or an internal call named by a `MethodDesc`).
+    Method(MethodId),
+    /// An index into [`State::natives`].
+    Native(u32),
+    /// `_methodPtr` of a delegate without a bound `this`: the method is in `_methodPtrAux`.
+    Shuffle,
+    /// `_methodPtr` of a multicast delegate.
+    Multicast,
+    /// `_methodPtrAux` of a multicast delegate (CoreLib's `GetInvokeMethod`).
+    Invoke,
+}
+
+impl FnPtr {
+    pub fn encode(self) -> i64 {
+        let (tag, payload) = match self {
+            FnPtr::Method(m) => (TAG_METHOD, m.0 as i64),
+            FnPtr::Native(i) => (TAG_NATIVE, i as i64),
+            FnPtr::Shuffle => (TAG_SHUFFLE, 0),
+            FnPtr::Multicast => (TAG_MULTICAST, 0),
+            FnPtr::Invoke => (TAG_INVOKE, 0),
+        };
+        payload << TAG_BITS | tag
+    }
+
+    /// `None` for null and for anything `encode` did not produce.
+    pub fn decode(v: i64) -> Option<FnPtr> {
+        let payload = v >> TAG_BITS;
+        Some(match v & ((1 << TAG_BITS) - 1) {
+            TAG_METHOD => FnPtr::Method(MethodId(payload as u32)),
+            TAG_NATIVE => FnPtr::Native(payload as u32),
+            TAG_SHUFFLE => FnPtr::Shuffle,
+            TAG_MULTICAST => FnPtr::Multicast,
+            TAG_INVOKE => FnPtr::Invoke,
+            _ => return None,
+        })
+    }
+
+    pub fn value(self) -> Value {
+        Value::NInt(self.encode())
+    }
+}
+
+/// Where each delegate field lives in an instance of one delegate type.
+pub struct Layout {
+    pub defaults: Vec<Value>,
+    pub target: usize,
+    pub method_ptr: usize,
+    pub method_ptr_aux: usize,
+    pub list: usize,
+    pub count: usize,
+}
+
+#[derive(Default)]
+pub struct State {
+    layouts: HashMap<TypeId, Rc<Layout>>,
+    /// Natives a function pointer can name ([`FnPtr::Native`]).
+    pub natives: Vec<Value>,
+    native_index: HashMap<usize, u32>,
+}
+
+impl Runtime {
+    /// The function pointer of a native function value (the same pointer for the same value).
+    pub fn native_fnptr(&mut self, f: Value) -> FnPtr {
+        let id = f.identity();
+        if let Some(&i) = self.dl.native_index.get(&id) {
+            return FnPtr::Native(i);
+        }
+        let i = self.dl.natives.len() as u32;
+        self.dl.natives.push(f);
+        self.dl.native_index.insert(id, i);
+        FnPtr::Native(i)
+    }
+
+    pub fn is_delegate_type(&self, t: TypeId) -> bool {
+        self.ts.ty(t).kind == TypeKind::Delegate
+    }
+
+    pub fn delegate_layout(&mut self, ty: TypeId) -> Result<Rc<Layout>, String> {
+        if let Some(l) = self.dl.layouts.get(&ty) {
+            return Ok(l.clone());
+        }
+        let (defaults, named) = self.ts.instance_fields_by_name(ty);
+        let slot = |n: &str| {
+            named.get(n).copied().ok_or_else(|| {
+                let mut have: Vec<&String> = named.keys().collect();
+                have.sort();
+                format!("{} is not a delegate type: no field {n} (has {have:?})", self.ts.ty(ty).name)
+            })
+        };
+        let l = Rc::new(Layout {
+            target: slot("_target")?,
+            method_ptr: slot("_methodPtr")?,
+            method_ptr_aux: slot("_methodPtrAux")?,
+            list: slot("_helperObject")?,
+            count: slot("_extraData")?,
+            defaults,
+        });
+        self.dl.layouts.insert(ty, l.clone());
+        Ok(l)
+    }
+
+    fn delegate_fail(&mut self, msg: String) -> Value {
+        self.exc(RtExc::InvalidProgram(msg))
+    }
+}
+
+fn field_of(g: &Gc<Obj>, i: usize) -> Value {
+    // SAFETY: instance fields are only written through `set_field`, never while borrowed.
+    match unsafe { &payload(g).data } {
+        ObjData::Fields(f) => f.get(i).cloned().unwrap_or_default(),
+        _ => Value::Null,
+    }
+}
+
+fn set_field(g: &Gc<Obj>, i: usize, v: Value) {
+    if let ObjData::Fields(f) = &mut g.borrow_mut().data {
+        if let Some(s) = f.get_mut(i) {
+            *s = v;
+        }
+    }
+}
+
+fn ptr_of(v: &Value) -> i64 {
+    match v {
+        Value::NInt(p) => *p,
+        _ => 0,
+    }
+}
+
+/// A delegate object of type `ty`.
+fn raw_delegate(rt: &mut Runtime, ty: TypeId) -> R<(Gc<Obj>, Rc<Layout>)> {
+    let l = rt.delegate_layout(ty).map_err(|e| rt.delegate_fail(e))?;
+    Ok((alloc_instance(ty, l.defaults.clone()), l))
+}
+
+/// `new D(target, ptr)`: the delegate `newobj` builds from the `object` and function pointer on
+/// the stack (the delegate's runtime-implemented constructor).
+pub fn new_delegate(rt: &mut Runtime, ty: TypeId, target: Value, ptr: i64) -> R<Value> {
+    let Some(p) = FnPtr::decode(ptr) else {
+        return Err(rt.exc(RtExc::InvalidProgram("delegate constructor: bad function pointer".into())));
+    };
+    let is_static = match p {
+        FnPtr::Method(m) => rt.ts.method(m).is_static(),
+        FnPtr::Native(_) => true,
+        _ => return Err(rt.exc(RtExc::InvalidProgram("delegate constructor: bad function pointer".into()))),
+    };
+    let (d, l) = raw_delegate(rt, ty)?;
+    if is_static && target.is_null() {
+        set_field(&d, l.method_ptr, FnPtr::Shuffle.value());
+        set_field(&d, l.method_ptr_aux, p.value());
+    } else if target.is_null() {
+        return Err(rt.exc(RtExc::NullReference));
+    } else {
+        set_field(&d, l.target, target);
+        set_field(&d, l.method_ptr, p.value());
+    }
+    Ok(Value::Obj(d))
+}
+
+/// The callable value a function pointer names.
+pub fn func_of(rt: &mut Runtime, p: FnPtr) -> R<Value> {
+    match p {
+        FnPtr::Method(m) => Ok(rt.method_value(m)),
+        FnPtr::Native(i) => rt.dl.natives.get(i as usize).cloned().ok_or_else(|| rt.exc(RtExc::InvalidProgram("bad native function pointer".into()))),
+        _ => Err(rt.exc(RtExc::InvalidProgram("function pointer is not callable".into()))),
+    }
+}
+
+/// The method `m` resolves to on an object of type `ty` (`ldvirtftn`, and the target of virtual
+/// calls until the vtables exist): a method of the same name and signature, searched from `ty`
+/// up its base chain. Non-virtual methods and interface-less lookups resolve to themselves.
+pub fn virtual_target(rt: &mut Runtime, ty: TypeId, m: MethodId) -> MethodId {
+    let md = rt.ts.method(m);
+    if !md.is_virtual() {
+        return m;
+    }
+    let (name, asm, sig, owner) = (md.name.clone(), md.asm, md.sig.clone(), md.owner);
+    if let Some(slot) = md.vslot.get() {
+        if let Some(&t) = rt.ts.ty(ty).vtable.get(slot as usize) {
+            return t;
+        }
+    }
+    let mut cur = Some(ty);
+    while let Some(t) = cur {
+        if t == owner {
+            return m;
+        }
+        for c in rt.ts.ty(t).methods.clone() {
+            let cd = rt.ts.method(c);
+            if cd.is_virtual() && !cd.is_abstract() && cd.name == name && cd.sig.params.len() == sig.params.len() {
+                let (casm, csig) = (cd.asm, cd.sig.clone());
+                if rt.ts.canon(casm, &csig.ret) == rt.ts.canon(asm, &sig.ret)
+                    && csig.params.iter().zip(&sig.params).all(|(x, y)| rt.ts.canon(casm, x) == rt.ts.canon(asm, y))
+                {
+                    return c;
+                }
+            }
+        }
+        cur = rt.ts.base_of(t);
+    }
+    m
+}
+
+/// The delegates of a multicast delegate's invocation list, or the delegate itself.
+fn invocation_items(rt: &mut Runtime, d: &Value) -> Vec<Value> {
+    let Value::Obj(g) = d else { return Vec::new() };
+    let ty = unsafe { payload(g).ty };
+    let Ok(l) = rt.delegate_layout(ty) else { return vec![d.clone()] };
+    if FnPtr::decode(ptr_of(&field_of(g, l.method_ptr))) != Some(FnPtr::Multicast) {
+        return vec![d.clone()];
+    }
+    match field_of(g, l.list) {
+        Value::Obj(list) => match unsafe { &payload(&list).data } {
+            ObjData::Fields(items) => items.to_vec(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+fn multicast_of(rt: &mut Runtime, like: &Value, items: Vec<Value>) -> R<Value> {
+    match items.len() {
+        0 => return Ok(Value::Null),
+        1 => return Ok(items.into_iter().next().unwrap_or_default()),
+        _ => {}
+    }
+    let Value::Obj(src) = like else { return Err(rt.exc(RtExc::NullReference)) };
+    let ty = unsafe { payload(src).ty };
+    let (d, l) = raw_delegate(rt, ty)?;
+    set_field(&d, l.method_ptr, FnPtr::Multicast.value());
+    set_field(&d, l.method_ptr_aux, FnPtr::Invoke.value());
+    set_field(&d, l.count, Value::NInt(items.len() as i64));
+    set_field(&d, l.list, Value::Obj(alloc(NO_TYPE, ObjData::Fields(items.into_boxed_slice()))));
+    Ok(Value::Obj(d))
+}
+
+/// Whether two single-cast delegates call the same method on the same target.
+fn same_call(rt: &mut Runtime, a: &Value, b: &Value) -> bool {
+    let (Value::Obj(x), Value::Obj(y)) = (a, b) else { return false };
+    let (tx, ty) = unsafe { (payload(x).ty, payload(y).ty) };
+    if tx != ty {
+        return false;
+    }
+    let Ok(l) = rt.delegate_layout(tx) else { return false };
+    [l.method_ptr, l.method_ptr_aux].iter().all(|&i| ptr_of(&field_of(x, i)) == ptr_of(&field_of(y, i)))
+        && field_of(x, l.target).identity() == field_of(y, l.target).identity()
+}
+
+fn combine_impl(rt: &mut Runtime, a: &[Value]) -> R<Value> {
+    let (this, follow) = (&a[0], a.get(1).cloned().unwrap_or_default());
+    if follow.is_null() {
+        return Ok(this.clone());
+    }
+    let mut items = invocation_items(rt, this);
+    items.extend(invocation_items(rt, &follow));
+    multicast_of(rt, this, items)
+}
+
+fn remove_impl(rt: &mut Runtime, a: &[Value]) -> R<Value> {
+    let (this, value) = (&a[0], a.get(1).cloned().unwrap_or_default());
+    if value.is_null() {
+        return Ok(this.clone());
+    }
+    let mut items = invocation_items(rt, this);
+    let remove = invocation_items(rt, &value);
+    if remove.is_empty() || remove.len() > items.len() {
+        return Ok(this.clone());
+    }
+    for start in (0..=items.len() - remove.len()).rev() {
+        if remove.iter().enumerate().all(|(k, r)| same_call(rt, &items[start + k], r)) {
+            items.drain(start..start + remove.len());
+            return multicast_of(rt, this, items);
+        }
+    }
+    Ok(this.clone())
+}
+
+fn multicast_equals(rt: &mut Runtime, a: &[Value]) -> R<Value> {
+    let (x, y) = (&a[0], a.get(1).cloned().unwrap_or_default());
+    if y.is_null() {
+        return Ok(Value::bool(false));
+    }
+    if x.identity() == y.identity() {
+        return Ok(Value::bool(true));
+    }
+    let (xi, yi) = (invocation_items(rt, x), invocation_items(rt, &y));
+    Ok(Value::bool(xi.len() == yi.len() && xi.iter().zip(&yi).all(|(p, q)| same_call(rt, p, q))))
+}
+
+fn single_target(rt: &mut Runtime, d: &Value) -> Value {
+    let Value::Obj(g) = d else { return Value::Null };
+    let ty = unsafe { payload(g).ty };
+    let Ok(l) = rt.delegate_layout(ty) else { return Value::Null };
+    if ptr_of(&field_of(g, l.method_ptr_aux)) == 0 {
+        field_of(g, l.target)
+    } else {
+        Value::Null
+    }
+}
+
+fn has_single_target(rt: &mut Runtime, a: &[Value]) -> R<Value> {
+    Ok(Value::bool(invocation_items(rt, &a[0]).len() <= 1))
+}
+
+fn get_target(rt: &mut Runtime, a: &[Value]) -> R<Value> {
+    let items = invocation_items(rt, &a[0]);
+    Ok(match items.last() {
+        Some(last) => single_target(rt, last),
+        None => Value::Null,
+    })
+}
+
+fn try_get_at(rt: &mut Runtime, a: &[Value]) -> R<Value> {
+    let index = a.get(1).and_then(Value::as_i4).unwrap_or(-1);
+    let items = invocation_items(rt, &a[0]);
+    Ok(usize::try_from(index).ok().and_then(|i| items.get(i).cloned()).unwrap_or_default())
+}
+fn not_supported(rt: &mut Runtime, _: &[Value]) -> R<Value> {
+    Err(rt.exc(RtExc::Internal("System.PlatformNotSupportedException: Operation is not supported.".into())))
+}
+
+fn runtime_ctor(rt: &mut Runtime, a: &[Value]) -> R<Value> {
+    let Value::Obj(this) = &a[0] else { return Err(rt.exc(RtExc::NullReference)) };
+    let ty = unsafe { payload(this).ty };
+    let target = a.get(1).cloned().unwrap_or_default();
+    let ptr = ptr_of(a.get(2).unwrap_or(&Value::Null));
+    let built = new_delegate(rt, ty, target, ptr)?;
+    let (Value::Obj(b), l) = (&built, rt.delegate_layout(ty).map_err(|e| rt.delegate_fail(e))?) else { return Ok(Value::Null) };
+    for i in [l.target, l.method_ptr, l.method_ptr_aux] {
+        set_field(this, i, field_of(b, i));
+    }
+    Ok(Value::Null)
+}
+
+/// The native replacing a CoreLib method of `System.Delegate` / `System.MulticastDelegate`.
+pub fn replacement(key: &str) -> Option<NativeEntry> {
+    Some(match key {
+        "System.Delegate::CombineImpl(?)" => combine_impl,
+        "System.Delegate::RemoveImpl(?)" => remove_impl,
+        "System.Delegate::Equals(object)" => multicast_equals,
+        "System.Delegate::get_HasSingleTarget()" => has_single_target,
+        "System.Delegate::get_Target()" => get_target,
+        "System.Delegate::TryGetAt(i4)" => try_get_at,
+        _ => return None,
+    })
+}
+
+/// The value of a method the runtime itself implements on a delegate type: the constructor (also
+/// reachable through a generic `newobj`) and `BeginInvoke` / `EndInvoke`, which .NET Core does not
+/// support either. `Invoke` is run by [`invoke`], not through this value.
+pub fn runtime_method(rt: &mut Runtime, m: MethodId) -> Option<Value> {
+    let md = rt.ts.method(m);
+    if md.imp != MethodImpl::NoBody || !rt.is_delegate_type(md.owner) {
+        return None;
+    }
+    let f: NativeEntry = match &*md.name {
+        ".ctor" => runtime_ctor,
+        "BeginInvoke" | "EndInvoke" => not_supported,
+        "Invoke" => invoke_native,
+        _ => return None,
+    };
+    let name = rt.ts.method_name(m);
+    Some(Value::Func(alloc(NO_TYPE, ObjData::Native(crate::heap::NativeFn { f, name: name.into() }))))
+}
+
+fn invoke_native(rt: &mut Runtime, a: &[Value]) -> R<Value> {
+    let th = rt.th;
+    // SAFETY: `th` is the thread the native runs on.
+    lumen_vm::bytecode::call1(rt, unsafe { &mut *th }, a[0].clone(), &a[1..])
+}
+
+/// `callvirt D::Invoke` (and any call of a delegate object): rewrite the call window to call the
+/// delegate's method, or run a multicast list.
+pub fn invoke(rt: &mut Runtime, th: &mut VmThread, call: NativeCall, d: Gc<Obj>) -> R<CallOther> {
+    let ty = unsafe { payload(&d).ty };
+    if ty == NO_TYPE {
+        return invoke_op(rt, th, call, &d);
+    }
+    let l = rt.delegate_layout(ty).map_err(|e| rt.delegate_fail(e))?;
+    let (target, ptr, aux) = (field_of(&d, l.target), ptr_of(&field_of(&d, l.method_ptr)), ptr_of(&field_of(&d, l.method_ptr_aux)));
+    let nargs = call.nargs;
+    match FnPtr::decode(ptr) {
+        Some(FnPtr::Multicast) => {
+            let items = invocation_items(rt, &Value::Obj(d));
+            let args: Vec<Value> = th.args(&call).to_vec();
+            let mut last = Value::Null;
+            for item in items {
+                last = lumen_vm::bytecode::call1(rt, th, item, &args)?;
+            }
+            th.push(last);
+            Ok(CallOther::Return(1))
+        }
+        Some(FnPtr::Shuffle) => {
+            let Some(p) = FnPtr::decode(aux) else { return Err(rt.delegate_fail("delegate has no method".into())) };
+            let f = func_of(rt, p)?;
+            th.set_callee(&call, f);
+            Ok(CallOther::Retry { nargs })
+        }
+        Some(p @ (FnPtr::Method(_) | FnPtr::Native(_))) => {
+            let f = func_of(rt, p)?;
+            th.set_callee(&call, f);
+            th.set_top(call.func + 1 + nargs + 1);
+            let slots = th.slots_mut(call.func + 1, nargs + 1);
+            slots.rotate_right(1);
+            slots[0] = target;
+            Ok(CallOther::Retry { nargs: nargs + 1 })
+        }
+        _ => Err(rt.delegate_fail("delegate has no method".into())),
+    }
+}
+
+/// A call of an `ObjData::Op` object: a closure the runtime itself made, called with the window's
+/// arguments.
+fn invoke_op(rt: &mut Runtime, th: &mut VmThread, call: NativeCall, d: &Gc<Obj>) -> R<CallOther> {
+    let f = match unsafe { &payload(d).data } {
+        ObjData::Op(f) => f.clone(),
+        _ => return Err(rt.exc(RtExc::InvalidProgram("a value of type object is not callable".into()))),
+    };
+    let args: Vec<Value> = th.args(&call).to_vec();
+    let v = f(rt, &args)?;
+    th.push(v);
+    Ok(CallOther::Return(1))
+}
+
+/// The `ext` handler of `LDFTN`, `LDVIRTFTN` and `NEWDELEGATE`.
+pub fn ext(rt: &mut Runtime, th: &mut VmThread, cx: lumen_vm::bytecode::ExtCtx<'_, Runtime>) -> R<()> {
+    use crate::extops;
+    let i = cx.insn;
+    let base = cx.base;
+    let v = match i.opcode() {
+        extops::LDFTN => match i.b() as i64 {
+            TAG_METHOD => FnPtr::Method(MethodId(i.aux)).value(),
+            _ => FnPtr::Native(i.aux).value(),
+        },
+        extops::LDVIRTFTN => match th.slot(base + i.b()).clone() {
+            Value::Obj(g) => {
+                let ty = unsafe { payload(&g).ty };
+                FnPtr::Method(virtual_target(rt, ty, MethodId(i.aux))).value()
+            }
+            Value::Null => return Err(rt.exc(RtExc::NullReference)),
+            _ => FnPtr::Method(MethodId(i.aux)).value(),
+        },
+        extops::NEWDELEGATE => {
+            let target = th.slot(base + i.b()).clone();
+            let ptr = ptr_of(th.slot(base + i.c()));
+            new_delegate(rt, TypeId(i.aux), target, ptr)?
+        }
+        op => return Err(rt.exc(RtExc::InvalidProgram(format!("unknown delegate opcode {op}")))),
+    };
+    th.set_slot(base + i.a(), v);
+    Ok(())
+}
+
+/// The tag `LDFTN` carries in its `B` operand for a managed method.
+pub const LDFTN_METHOD: u8 = TAG_METHOD as u8;
+/// The tag `LDFTN` carries in its `B` operand for a native.
+pub const LDFTN_NATIVE: u8 = TAG_NATIVE as u8;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn function_pointers_round_trip() {
+        for p in [FnPtr::Method(MethodId(0)), FnPtr::Method(MethodId(123_456)), FnPtr::Native(7), FnPtr::Shuffle, FnPtr::Multicast, FnPtr::Invoke] {
+            assert_eq!(FnPtr::decode(p.encode()), Some(p));
+        }
+        assert_eq!(FnPtr::decode(0), None);
+        assert_ne!(FnPtr::Method(MethodId(0)).encode(), 0);
+    }
+}
