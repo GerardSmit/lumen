@@ -114,6 +114,8 @@ fn run_other(lang: lang::Lang, args: &[String]) -> i32 {
         lang::Lang::Py => lumen_py::run_main(args),
         #[cfg(feature = "luau")]
         lang::Lang::Luau => lumen_luau::cli::run(args),
+        #[cfg(feature = "gdscript")]
+        lang::Lang::Gd => lumen_gdscript::cli::run(args),
         #[allow(unreachable_patterns)]
         other => {
             let _ = args;
