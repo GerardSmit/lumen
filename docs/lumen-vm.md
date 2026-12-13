@@ -427,6 +427,20 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
     `JumpIfNe` of two boxed registers test such pairs inline after the number path
     (`Tr::equal_by_tags`, sharing `equal_payloads` with `ExtJit::Equal`); other pairs take
     `h_cmp`.
+  - *Checked moves (TDZ).* A language marks a read that may hit a hole (JS: a `let` read before
+    its initialization) as `ExtJit::Move { dst, src, deny }`. `analyze::checked_moves_proven` runs a
+    forward may-hold-a-hole dataflow over the native-reachable code: the registers some checked
+    move reads start as holes at pc 0, a `LoadK` of a constant with a denied tag (JS: the TDZ
+    marker) and an extension op writing such a register make one, a plain `Move` copies the state,
+    and any other write clears it. A checked move whose source cannot be a hole on any path loses
+    its tag test (`Analysis::move_init`): `let i = 0; for (...) i++` reads `i` unchecked, and
+    JS `UpdateLocal` on a TDZ-able slot translates to a checked read plus `AddK` / `SubK` like
+    any other slot, so the slot stays unboxed. A read some path reaches before a store keeps its
+    check (a real TDZ read throws). A loop entry cannot know the frame: it tests the boxed tracked
+    registers live at the header for a denied tag (`Analysis::entry_holes`) and fails the entry
+    on one, so the loop body sees them as initialized. The contract: only constants and extension
+    ops produce a denied tag, and an extension op writes one only into a register its checked
+    moves read.
   - *Fast returns and the top.* A fast return leaves `Thread::top` just above its results,
     as the interpreter's return does. A native call in the callee had left it above the
     caller's extent, which sent the caller's own return through the interpreter.
