@@ -750,6 +750,7 @@ pub fn trap_op<L: Lang>(lang: &mut L, th: &mut Thread<L>, cx: &ExtCtx<'_, L>) ->
     }
     let tr = slot.trace;
     let pause = slot.pause.clone();
+    th.debug.broken = false;
     let p = cx.proto;
     let pc = cx.pc;
     let depth = th.frames.len() as u32;
