@@ -5,7 +5,7 @@
 
 use crate::events::HtmlTargetExt;
 use crate::{media::VideoFrameSnapshot, DomRealm};
-use lumen::embed::{Ctx, JsObject, OpError, OpResult, Promise, Value, WeakValue};
+use lumen_js::embed::{Ctx, JsObject, OpError, OpResult, Promise, Value, WeakValue};
 use lumen_bind::This;
 use std::{
     cell::{Cell, RefCell},
@@ -914,7 +914,7 @@ pub(crate) fn devices(ctx: &mut Ctx, realm: &Rc<DomRealm>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
 
     fn eval_bool(engine: &mut Engine, source: &str) -> bool {
         match engine.eval_value(source) {

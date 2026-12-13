@@ -1252,7 +1252,7 @@ impl DomRealm {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
 
     fn eval_value_or_panic(engine: &mut Engine, source: &str) -> Value {
         match engine.eval_value(source).expect("JavaScript should parse") {

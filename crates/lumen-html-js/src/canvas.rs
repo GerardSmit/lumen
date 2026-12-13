@@ -1,6 +1,6 @@
 //! Canvas DOM bindings backed by lumen-html-image's shared raster surface.
 use super::*;
-use lumen::embed::{Deferred, JsFunction, TaKind};
+use lumen_js::embed::{Deferred, JsFunction, TaKind};
 use lumen_html::paint::{FontSpec, FontStyle, Rgba, TextShaper};
 use lumen_html_image::{
     canvas::{
@@ -1267,7 +1267,7 @@ impl CanvasRegistry {
             self.drawable_epochs.borrow_mut().insert(canvas,realm.session.borrow().document().version());
             if changed_nodes.is_empty() && !forced_requests.contains(&canvas) {continue;}
             let elements=changed_nodes.into_iter().map(|node|realm.wrap(ctx,node)).collect::<Vec<_>>();
-            let array=<lumen::embed::JsHost as lumen_bind::Host>::from_list(ctx,elements);
+            let array=<lumen_js::embed::JsHost as lumen_bind::Host>::from_list(ctx,elements);
             realm.dispatch_user_agent(ctx,canvas,"paint",false,false,&[("changedElements",array)])?;
         }
         Ok(())
@@ -2266,12 +2266,12 @@ fn append_ellipse_arc(
 #[lumen_bind::class(name = "CanvasPaintEvent", extends = super::events::DomEvent, hint(js(webidl)))]
 pub(crate) struct DomCanvasPaintEvent { base: super::events::DomEvent, elements_slot: String }
 struct CanvasPaintEventConstructor { event: DomCanvasPaintEvent, elements: Vec<Value> }
-impl lumen_bind::CtorRet<lumen::embed::JsHost,DomCanvasPaintEvent> for CanvasPaintEventConstructor {
-    fn into_ctor(self, cx: &<lumen::embed::JsHost as lumen_bind::Host>::Cx<'_>) -> Result<Value,Value> {
+impl lumen_bind::CtorRet<lumen_js::embed::JsHost,DomCanvasPaintEvent> for CanvasPaintEventConstructor {
+    fn into_ctor(self, cx: &<lumen_js::embed::JsHost as lumen_bind::Host>::Cx<'_>) -> Result<Value,Value> {
         let slot=self.event.elements_slot.clone();
-        let instance = <lumen::embed::JsHost as lumen_bind::Host>::construct(cx,self.event)?;
-        <lumen::embed::JsHost as lumen_bind::Host>::with_ctx(cx,|ctx:&mut Ctx| {
-            let array = <lumen::embed::JsHost as lumen_bind::Host>::from_list(ctx,self.elements);
+        let instance = <lumen_js::embed::JsHost as lumen_bind::Host>::construct(cx,self.event)?;
+        <lumen_js::embed::JsHost as lumen_bind::Host>::with_ctx(cx,|ctx:&mut Ctx| {
+            let array = <lumen_js::embed::JsHost as lumen_bind::Host>::from_list(ctx,self.elements);
             ctx.freeze_native_object(&array);
             ctx.define_native_private_value_slot(&instance,&slot,array)?;
             Ok(())
@@ -2313,7 +2313,7 @@ pub(crate) fn paint_event(ctx:&mut Ctx,elements:Vec<Value>)->OpResult<Value> {
     let elements_slot=ctx.allocate_native_private_slot_name();
     let slot=elements_slot.clone();
     let event=ctx.new_instance(DomCanvasPaintEvent{base,elements_slot});
-    let array=<lumen::embed::JsHost as lumen_bind::Host>::from_list(ctx,elements);
+    let array=<lumen_js::embed::JsHost as lumen_bind::Host>::from_list(ctx,elements);
     ctx.freeze_native_object(&array);
     ctx.define_native_private_value_slot(&event,&slot,array).map_err(OpError::thrown)?;
     Ok(event)
@@ -3136,7 +3136,7 @@ pub(crate) fn install_paint_context(ctx: &mut Ctx) -> OpResult<()> {
         "fillText","strokeText","measureText","getImageData","putImageData","createImageData",
         "drawImage","drawElementImage","reset","isContextLost","beginLayer","endLayer","isPointInPath","isPointInStroke"] {
         ctx.call(delete.clone(),reflect.clone(),&[prototype.clone(),Value::from_string(name.into())])
-            .map_err(|error|OpError::thrown(lumen::embed::abrupt_value(error)))?;
+            .map_err(|error|OpError::thrown(lumen_js::embed::abrupt_value(error)))?;
     }
     crate::install_interface(ctx,&global,"PaintRenderingContext2D",constructor).map_err(OpError::thrown)
 }
@@ -5928,7 +5928,7 @@ impl DomTextMetrics {
         }
         let rects = self.layout.selection_rects(start, end);
         let values: Vec<Value> = rects.into_iter().map(|rect| crate::geometry::rect_value(ctx, rect)).collect();
-        Ok(<lumen::embed::JsHost as lumen_bind::Host>::from_list(ctx, values))
+        Ok(<lumen_js::embed::JsHost as lumen_bind::Host>::from_list(ctx, values))
     }
     #[method(name = "getActualBoundingBox", coerce)]
     fn get_actual_bounding_box(&self, ctx: &mut Ctx, start: f64, end: f64) -> OpResult<Value> {
@@ -7355,8 +7355,8 @@ mod tests {
         engine.ctx().collect_garbage();
         assert!(eval_bool(&mut engine,"off.getContext('2d').canvas===off"));
     }
-    use lumen::embed::WeakValue;
-    use lumen::Engine;
+    use lumen_js::embed::WeakValue;
+    use lumen_js::Engine;
 
     fn eval_bool(engine: &mut Engine, source: &str) -> bool {
         let source = format!(

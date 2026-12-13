@@ -5,7 +5,7 @@ pub mod bindings {
     use super::super::abort::{self, SignalState};
     use super::super::*;
     use crate::webidl::usv_string;
-    use lumen::embed::JsHost;
+    use lumen_js::embed::JsHost;
     use lumen_bind::{CtorRet, Host, This};
 
     #[derive(Clone)]
@@ -296,7 +296,7 @@ pub mod bindings {
         }
     }
 
-    impl lumen::embed::NativeIdentityOwner for EventTarget {
+    impl lumen_js::embed::NativeIdentityOwner for EventTarget {
         const TRACES_NATIVE_VALUES: bool = true;
 
         fn trace_native_identities(&self, _: u64, _: &mut dyn FnMut(&Value)) {}
@@ -637,7 +637,7 @@ pub mod bindings {
         }
     }
 
-    impl lumen::embed::NativeIdentityOwner for AbortSignal {
+    impl lumen_js::embed::NativeIdentityOwner for AbortSignal {
         const TRACES_NATIVE_VALUES: bool = true;
 
         fn trace_native_identities(&self, _: u64, _: &mut dyn FnMut(&Value)) {}

@@ -1,6 +1,6 @@
 //! Typed body handle over the shared incremental transport decoder.
 use crate::body_pump::{BodyPump, Take};
-use lumen::embed::{Ctx, Deferred, JsHost, OpResult, Promise, SendError, Value};
+use lumen_js::embed::{Ctx, Deferred, JsHost, OpResult, Promise, SendError, Value};
 use std::sync::Mutex;
 
 /// A body read: the next chunk's bytes, or `null` at the end of the body (what the transport body tests read).

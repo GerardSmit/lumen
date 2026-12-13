@@ -179,7 +179,7 @@ mod tests {
 
     #[test]
     fn specification_embedded_document_capture_preserves_active_svg_view_and_reserved_owner_pixels() {
-        let mut engine=lumen::Engine::new();
+        let mut engine=lumen_js::Engine::new();
         let owner=crate::install(engine.ctx(),"<!doctype html><style>body{margin:0}iframe{display:block;width:20px;height:20px;border:0;background:red}</style><iframe id=e></iframe>",128).unwrap();
         owner.set_document_url("https://web-platform.test/parent.html");
         let node={let session=owner.session.borrow();selector::query_selector(session.document(),session.document().root(),"#e").unwrap().unwrap()};
@@ -238,7 +238,7 @@ mod tests {
                 Command::ReservedImage{image,..}=>Some(image.clone()),_=>None
             }).unwrap()
         }
-        let mut engine=lumen::Engine::new();
+        let mut engine=lumen_js::Engine::new();
         let source="<!doctype html><style>body{margin:0}iframe{display:block;width:10px;height:10px;border:0}</style><iframe id=f></iframe>";
         let owner=crate::install(engine.ctx(),source,128).unwrap();owner.set_document_url("https://web-platform.test/top.html");
         let node={let session=owner.session.borrow();selector::get_element_by_id(session.document(),session.document().root(),"f").unwrap().unwrap()};
@@ -266,7 +266,7 @@ mod tests {
 
     #[test]
     fn render_capture_view_transition_css_uses_canonical_names_and_pseudo_rules() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let realm = crate::install(engine.ctx(), "<style>html{view-transition-name:Hero}::view-transition-old(Hero){opacity:.5}::view-transition-old(*){opacity:.25}::view-transition-group(Hero){animation-duration:2s;animation-play-state:paused}</style>",64).unwrap();
         let font = lumen_html_text::FontFace::new(Arc::from(lumen_html_text::DEFAULT_FONT_BYTES)).unwrap();
         {
@@ -304,7 +304,7 @@ mod tests {
 
     #[test]
     fn render_capture_preserves_viewport_pixels_and_bypasses_frozen_overlay() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let realm = crate::install(engine.ctx(), "<style>body{margin:0}#target{width:8px;height:8px;background:red}</style><div id=target></div>", 64).unwrap();
         let font = Rc::new(lumen_html_text::FontFace::new(Arc::from(lumen_html_text::DEFAULT_FONT_BYTES)).unwrap());
         let backend_font = font.clone();

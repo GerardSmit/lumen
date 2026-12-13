@@ -1,5 +1,5 @@
 //! Randomness from the operating system, shared by Web Crypto and the Blob registry.
-use lumen::embed::OpError;
+use lumen_js::embed::OpError;
 
 /// Fill `buffer` from the operating system's CSPRNG.
 pub fn fill_random(buffer: &mut [u8]) -> Result<(), OpError> {

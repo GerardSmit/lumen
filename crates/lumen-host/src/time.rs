@@ -15,5 +15,5 @@ pub fn unix_ms() -> f64 {
 /// Point the engine's `Date` / `Temporal.Now` at the platform wall clock (a no-op natively,
 /// where the engine's `SystemTime` fallback already works).
 pub fn install_engine_clock() {
-    lumen::set_host_clock(unix_ms);
+    lumen_js::set_host_clock(unix_ms);
 }

@@ -548,7 +548,7 @@ fn closed_write_error() -> std::io::Error {
 
 /// A `Uint8Array` over `bytes`, adopted without a copy.
 fn uint8array_owned(ctx: &mut Ctx, bytes: Vec<u8>) -> Result<Value, Value> {
-    Ok(<lumen::embed::JsHost as lumen_bind::Host>::from_bytes(ctx, bytes))
+    Ok(<lumen_js::embed::JsHost as lumen_bind::Host>::from_bytes(ctx, bytes))
 }
 
 fn completions(ctx: &mut Ctx) -> CompletionSender {

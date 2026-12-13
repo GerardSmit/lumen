@@ -1,6 +1,6 @@
 use super::*;
 use crate::realm_services::RealmServices;
-use lumen::embed::Promise;
+use lumen_js::embed::Promise;
 use lumen_bind::OneOrNumberPair;
 
 pub(crate) fn window_open(ctx: &mut Ctx, source: &Rc<DomRealm>, url: &str, target: &str, features: &str) -> OpResult<Value> {
@@ -737,7 +737,7 @@ crate::event_content_handlers::bind_window_handlers! {
 
 }
 
-impl lumen::embed::NativeIdentityOwner for DomWindow {
+impl lumen_js::embed::NativeIdentityOwner for DomWindow {
     const TRACES_NATIVE_VALUES: bool = true;
 
     fn trace_native_identities(&self, _: u64, _: &mut dyn FnMut(&Value)) {}
@@ -1330,7 +1330,7 @@ pub(crate) fn rebind_document(ctx: &mut Ctx, realm: &Rc<DomRealm>) -> OpResult<(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
 
     fn script(engine: &mut Engine, source: &str) -> Value {
         match engine.eval_value(source).expect("valid script") {

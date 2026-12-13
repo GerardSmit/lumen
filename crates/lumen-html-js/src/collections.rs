@@ -130,7 +130,7 @@ pub struct DomNodeList {
     cache: RefCell<Option<CollectionCache>>,
 }
 
-impl lumen::embed::NativeIdentityOwner for DomNodeList {
+impl lumen_js::embed::NativeIdentityOwner for DomNodeList {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_values(&self, visit: &mut dyn FnMut(&Value)) { visit(&self._owner); }
     fn trace_native_identities(&self, epoch: u64, visit: &mut dyn FnMut(&Value)) {
@@ -997,7 +997,7 @@ impl DomNodeList {
         &self,
         ctx: &mut Ctx,
         this: This<Value>,
-        callback: lumen::embed::JsFunction,
+        callback: lumen_js::embed::JsFunction,
         this_arg: Option<Value>,
     ) -> OpResult<()> {
         for (index, (realm, id)) in self.entries()?.into_iter().enumerate() {
@@ -1024,13 +1024,13 @@ pub struct DomHtmlCollection {
     pub(crate) base: DomNodeList,
 }
 
-impl lumen::embed::NativeIdentityOwner for DomHtmlCollection {
+impl lumen_js::embed::NativeIdentityOwner for DomHtmlCollection {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_values(&self, visit: &mut dyn FnMut(&Value)) {
-        lumen::embed::NativeIdentityOwner::trace_native_values(&self.base, visit);
+        lumen_js::embed::NativeIdentityOwner::trace_native_values(&self.base, visit);
     }
     fn trace_native_identities(&self, epoch: u64, visit: &mut dyn FnMut(&Value)) {
-        lumen::embed::NativeIdentityOwner::trace_native_identities(&self.base, epoch, visit);
+        lumen_js::embed::NativeIdentityOwner::trace_native_identities(&self.base, epoch, visit);
     }
 }
 
@@ -1090,13 +1090,13 @@ pub struct DomHtmlAllCollection {
     base: DomHtmlCollection,
 }
 
-impl lumen::embed::NativeIdentityOwner for DomHtmlAllCollection {
+impl lumen_js::embed::NativeIdentityOwner for DomHtmlAllCollection {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_values(&self, visit: &mut dyn FnMut(&Value)) {
-        lumen::embed::NativeIdentityOwner::trace_native_values(&self.base, visit);
+        lumen_js::embed::NativeIdentityOwner::trace_native_values(&self.base, visit);
     }
     fn trace_native_identities(&self, epoch: u64, visit: &mut dyn FnMut(&Value)) {
-        lumen::embed::NativeIdentityOwner::trace_native_identities(&self.base, epoch, visit);
+        lumen_js::embed::NativeIdentityOwner::trace_native_identities(&self.base, epoch, visit);
     }
 }
 
@@ -1555,12 +1555,12 @@ impl DomCollectionIterator {
         this.0
     }
     #[proto(next)]
-    fn next(&self, ctx: &mut Ctx) -> lumen::embed::OpResult<Option<Value>> {
+    fn next(&self, ctx: &mut Ctx) -> lumen_js::embed::OpResult<Option<Value>> {
         let length = ctx
             .get_member(&self.collection, "length")
-            .map_err(|_| lumen::embed::OpError::new("TypeError", "collection length failed"))?;
+            .map_err(|_| lumen_js::embed::OpError::new("TypeError", "collection length failed"))?;
         let Value::Num(length) = length else {
-            return Err(lumen::embed::OpError::new(
+            return Err(lumen_js::embed::OpError::new(
                 "TypeError",
                 "invalid collection length",
             ));
@@ -1571,7 +1571,7 @@ impl DomCollectionIterator {
         }
         let value = ctx
             .get_member(&self.collection, &index.to_string())
-            .map_err(|_| lumen::embed::OpError::new("TypeError", "collection read failed"))?;
+            .map_err(|_| lumen_js::embed::OpError::new("TypeError", "collection read failed"))?;
         self.index.set(index + 1);
         Ok(Some(value))
     }
@@ -1586,7 +1586,7 @@ pub struct DomTokenList {
     pub(crate) supported: Option<&'static [&'static str]>,
 }
 
-impl lumen::embed::NativeIdentityOwner for DomTokenList {
+impl lumen_js::embed::NativeIdentityOwner for DomTokenList {
     const TRACES_NATIVE_VALUES: bool=true;
     fn trace_native_values(&self,visit:&mut dyn FnMut(&Value)) {visit(&self.owner)}
     fn trace_native_identities(&self,epoch:u64,visit:&mut dyn FnMut(&Value)) {
@@ -1753,7 +1753,7 @@ impl DomTokenList {
 #[cfg(test)]
 mod document_collection_tests {
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
 
     fn check(markup: &str, source: &str) {
         let mut engine = Engine::new();

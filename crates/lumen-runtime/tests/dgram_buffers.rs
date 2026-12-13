@@ -19,7 +19,7 @@ impl Write for Captured {
 #[test]
 fn udp_socket_buffer_sizes_are_native_and_validated() {
     std::thread::Builder::new()
-        .stack_size(lumen::THREAD_STACK_SIZE)
+        .stack_size(lumen_js::THREAD_STACK_SIZE)
         .spawn(udp_socket_buffer_sizes_body)
         .unwrap()
         .join()

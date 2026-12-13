@@ -6,7 +6,7 @@
 //! host task.
 use super::*;
 use crate::realm_services::RealmServices;
-use lumen::embed::{JsFunction, JsHost};
+use lumen_js::embed::{JsFunction, JsHost};
 use lumen_bind::{Host, This};
 use lumen_html::{paint::Rect, NodeId};
 use std::{
@@ -1084,7 +1084,7 @@ pub(crate) fn rendering_checkpoint(ctx:&mut Ctx,realm:&Rc<DomRealm>)->OpResult<(
                 ctx.create_data_property(&options,"message",Value::str("ResizeObserver loop completed with undelivered notifications.")).map_err(OpError::thrown)?;
                 ctx.create_data_property(&options,"cancelable",Value::Bool(true)).map_err(OpError::thrown)?;
                 let constructor=ctx.class_constructor::<lumen_host::events::ErrorEvent>();
-                let event=ctx.construct(constructor,&[Value::str("error"),options]).map_err(lumen::embed::abrupt_value).map_err(OpError::thrown)?;
+                let event=ctx.construct(constructor,&[Value::str("error"),options]).map_err(lumen_js::embed::abrupt_value).map_err(OpError::thrown)?;
                 let event=JsObject::from_value(event).ok_or_else(||OpError::type_error("ErrorEvent required"))?;
                 let window=realm.window_wrapper.borrow().as_ref().and_then(WeakValue::upgrade).and_then(JsObject::from_value);
                 if let Some(window)=window {
@@ -1202,7 +1202,7 @@ pub fn install(ctx: &mut Ctx, realm: &Rc<DomRealm>) -> OpResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
     use lumen_html::{
         html,
         paint::{ShapedRun, TextShaper},

@@ -10,7 +10,7 @@
 use super::transport::{cancel_reader, read_chunk, Failure};
 use crate::blob::uint8_array_from_vec;
 use crate::events::dom_exception;
-use lumen::embed::{Ctx, Deferred, OpError, OpResult, Value, WeakValue};
+use lumen_js::embed::{Ctx, Deferred, OpError, OpResult, Value, WeakValue};
 use std::{any::Any, cell::RefCell, rc::Rc};
 
 const CLONE_BODY: &str = "lumen.cloneBody";

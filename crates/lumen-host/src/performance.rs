@@ -6,7 +6,7 @@
 //! configurable data properties), skipping names the realm already defines.
 
 use crate::events::EventTarget;
-use lumen::embed::{Ctx, OpError, OpResult, Value};
+use lumen_js::embed::{Ctx, OpError, OpResult, Value};
 
 #[lumen_bind::module(name = "performance")]
 pub mod bindings {

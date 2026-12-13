@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate crates/lumen/src/cldr_units.rs from CLDR unit display patterns.
+"""Generate crates/lumen-js/src/cldr_units.rs from CLDR unit display patterns.
 
 Source: unicode-org/cldr-json, package `cldr-units-full` (CLDR 48.2.0).
 For each locale we read `<loc>/units.json` and emit the `unitPattern-count-{one,other}`

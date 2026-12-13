@@ -91,7 +91,7 @@ pub enum Outcome {
 pub struct Settled {
     pub outcome: Outcome,
     /// Admitting realm for decoder failures without a JavaScript callback.
-    pub owner: Option<lumen::embed::RealmHandle>,
+    pub owner: Option<lumen_js::embed::RealmHandle>,
     outer: Value,
 }
 

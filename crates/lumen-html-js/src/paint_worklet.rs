@@ -3,7 +3,7 @@
 use super::*;
 use lumen_html::css;
 use crate::realm_services::{capture_realm_value, RealmServices};
-use lumen::embed::{JsFunction, JsHost, RealmHandle};
+use lumen_js::embed::{JsFunction, JsHost, RealmHandle};
 use lumen_bind::{Host, This};
 use lumen_common::limits::ByteBudget;
 use lumen_html::paint::PaintWorkletRequest;
@@ -269,7 +269,7 @@ pub(crate) fn update(ctx:&mut Ctx,realm:&Rc<DomRealm>)->OpResult<()> {
             let arguments=JsHost::from_list(ctx,arguments);
             let paint=definition.paint.upgrade().ok_or_else(||OpError::new("InvalidStateError","paint method was collected"))?;
             ctx.call(paint,instance,&[context.clone(),size,properties,arguments])
-                .map_err(|error|OpError::thrown(lumen::embed::abrupt_value(error)))?;
+                .map_err(|error|OpError::thrown(lumen_js::embed::abrupt_value(error)))?;
             crate::canvas::paint_context_snapshot(ctx,&context,&state.borrow().pixels)
         }).map_err(crate::browsing_context::host_realm_error)?;
         match result {
@@ -301,7 +301,7 @@ pub(crate) fn retire_document(ctx:&mut Ctx,realm:&Rc<DomRealm>)->OpResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
     fn eval(engine:&mut Engine,source:&str)->Value {
         match engine.eval_value(source).expect("paint test parses") {
             Ok(value)=>value,
@@ -319,7 +319,7 @@ mod tests {
             .map(|_|()).map_err(|error|format!("{error:?}"))));
         install(engine.ctx(),&realm).unwrap();
         engine.ctx().install_module_fetch_loader(Rc::new(move |request|{
-            Some(lumen::ModuleFetchResult {key:request.specifier,source:module.into(),script_context:request.script_context})
+            Some(lumen_js::ModuleFetchResult {key:request.specifier,source:module.into(),script_context:request.script_context})
         }));
         eval(&mut engine,"globalThis.loaded=false;globalThis.modulePromise=CSS.paintWorklet.addModule('painter.js');modulePromise.then(value=>{if(value!==undefined)throw Error('module fulfillment');loaded=true;});");
         engine.ctx().drain_microtasks_for_host();

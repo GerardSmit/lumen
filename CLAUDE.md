@@ -1,6 +1,6 @@
 # Lumen project rules
 
-Lumen hosts more than one language (the JS engine in `crates/lumen`, Python in `crates/lumen-py`)
+Lumen hosts more than one language (the JS engine in `crates/lumen-js`, Python in `crates/lumen-py`)
 on shared infrastructure. These rules apply to every session and every subagent; pass them on
 verbatim when delegating.
 

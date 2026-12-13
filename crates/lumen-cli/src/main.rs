@@ -36,7 +36,7 @@ mod typed;
 /// same-sized blocks (objects, scopes, strings), where the system allocator is slowest.
 #[cfg(all(not(target_arch = "wasm32"), not(feature = "system-allocator")))]
 #[global_allocator]
-static GLOBAL_ALLOC: lumen::fastalloc::ClassAlloc = lumen::fastalloc::ClassAlloc;
+static GLOBAL_ALLOC: lumen_js::fastalloc::ClassAlloc = lumen_js::fastalloc::ClassAlloc;
 
 /// The interpreters, the regex backtracker and the JSON/structured-clone walkers all recurse on
 /// the native stack, so every language runs on a thread with the main-thread stack size.
@@ -140,7 +140,7 @@ fn js_main(all_args: Vec<String>) {
                 die(1, &message);
             }
             runtime.set_process_args(&all_args[0], &[], &all_args);
-            if let Err(message) = runtime.run_precompiled(&lumen::Precompiled::from_static(blob)) {
+            if let Err(message) = runtime.run_precompiled(&lumen_js::Precompiled::from_static(blob)) {
                 die(1, &message);
             }
             finish(&mut runtime);
@@ -443,7 +443,7 @@ fn js_main(all_args: Vec<String>) {
         };
         if let Err(e) = result {
             // A rejected TypeScript entry prints as Node prints it (no `Uncaught` prefix).
-            if lumen::typescript::is_node_uncaught_text(&e) {
+            if lumen_js::typescript::is_node_uncaught_text(&e) {
                 die(1, &e);
             }
             die(1, &format!("Uncaught {e}"));
@@ -509,7 +509,7 @@ fn run_entry(runtime: &mut Runtime, path: &str) {
         runtime.run_main(path)
     };
     if let Err(e) = result {
-        if lumen::typescript::is_node_uncaught_text(&e) {
+        if lumen_js::typescript::is_node_uncaught_text(&e) {
             die(1, &e);
         }
         die(1, &format!("Uncaught {e}"));
@@ -676,9 +676,9 @@ fn check_only(runtime: &mut Runtime, file: Option<&str>, module_input: bool) {
     let wrapper = patched_wrapper(runtime);
     let result = match (&wrapper, module) {
         (Some((open, close)), false) => {
-            lumen::check_script_syntax(&format!("{open}{source}{close}"))
+            lumen_js::check_script_syntax(&format!("{open}{source}{close}"))
         }
-        _ => lumen::check_syntax(&source, module),
+        _ => lumen_js::check_syntax(&source, module),
     };
     if let Err(e) = result {
         let text = source
@@ -728,7 +728,7 @@ fn patched_wrapper(runtime: &mut Runtime) -> Option<(String, String)> {
     let probe = "(function () { const w = require('module').wrapper; \
         if (w[0] === '(function (exports, require, module, __filename, __dirname) { ' && w[1] === '\\n});') return ''; \
         return String(w[0]) + '\\u0001' + String(w[1]); })()";
-    let Ok(lumen::Completion::Value(pair)) = runtime.eval(probe) else {
+    let Ok(lumen_js::Completion::Value(pair)) = runtime.eval(probe) else {
         return None;
     };
     let (open, close) = pair.split_once('\u{1}')?;
@@ -775,9 +775,9 @@ fn eval_global(runtime: &mut Runtime, code: &str, name: &str, print: bool) {
     }
 }
 
-/// `LUMEN_MEM_STATS=1`: the memory breakdown at a normal exit (see `lumen::memstats`).
+/// `LUMEN_MEM_STATS=1`: the memory breakdown at a normal exit (see `lumen_js::memstats`).
 fn mem_report(runtime: &mut Runtime) {
-    if lumen::memstats::enabled() {
+    if lumen_js::memstats::enabled() {
         runtime.engine().ctx().mem_report();
     }
 }

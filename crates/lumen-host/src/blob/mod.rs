@@ -14,7 +14,7 @@
 //! replaces `Blob` or `FormData.prototype.append` cannot intercept them.
 
 use crate::webidl::{coded, invalid_arg_type};
-use lumen::embed::{Ctx, OpError, OpResult, Value};
+use lumen_js::embed::{Ctx, OpError, OpResult, Value};
 use lumen_common::buffer::{ByteStore, Snapshot};
 use std::{ops::Deref, rc::Rc};
 
@@ -335,7 +335,7 @@ pub(crate) fn uint8_array(ctx: &mut Ctx, buffer: Value) -> OpResult<Value> {
 
 /// A mutable `Uint8Array` holding `bytes`, adopted without copying.
 pub(crate) fn uint8_array_from_vec(ctx: &mut Ctx, bytes: Vec<u8>) -> OpResult<Value> {
-    Ok(<lumen::embed::JsHost as lumen_bind::Host>::from_bytes(ctx, bytes))
+    Ok(<lumen_js::embed::JsHost as lumen_bind::Host>::from_bytes(ctx, bytes))
 }
 
 /// A read-only `Uint8Array` sharing `bytes`.

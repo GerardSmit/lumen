@@ -1,4 +1,4 @@
-"""Generate crates/lumen/src/tznames.rs: the en-US display names of every zone in
+"""Generate crates/lumen-js/src/tznames.rs: the en-US display names of every zone in
 crates/lumen-common/src/tzdata.rs (rows in `ZONES` order).
 
 Asks a Node.js built with full ICU (`node` on PATH) for each zone's long/short specific names

@@ -1,8 +1,8 @@
 //! Window messaging uses the host's single structured-clone/transfer implementation
 //! and the HTML owner task queue. Messages belong to a Window realm, not a mutable proxy.
 use super::*;
-use lumen::embed::{JsHost, Slot, WeakValue};
-use lumen::embed::{WindowProxyOperation, WindowProxyResult};
+use lumen_js::embed::{JsHost, Slot, WeakValue};
+use lumen_js::embed::{WindowProxyOperation, WindowProxyResult};
 use lumen_bind::{FromArg, Host, Methods};
 use lumen_host::messaging::{deserialize_message, serialize_message, MessageEvent};
 
@@ -20,7 +20,7 @@ impl Default for PostMessageTarget {
 }
 
 impl<'a> FromArg<'a, JsHost> for PostMessageTarget {
-    fn from_arg(cx: &'a lumen::embed::ArgCx<'_>, value: &'a Value, _at: Slot) -> Result<Self, Value> {
+    fn from_arg(cx: &'a lumen_js::embed::ArgCx<'_>, value: &'a Value, _at: Slot) -> Result<Self, Value> {
         <JsHost as Host>::with_ctx(cx, |ctx| {
             match value {
                 Value::Undefined | Value::Null => Ok(Self::default()),

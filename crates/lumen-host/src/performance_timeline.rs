@@ -1,7 +1,7 @@
 //! Per-realm traced adapter for the shared Performance Timeline. The JS facade only owns
 //! WebIDL conversion, entry prototypes and callback dispatch; retained state lives here.
 use crate::{Ctx, OpError, Value};
-use lumen::embed::OpResult;
+use lumen_js::embed::OpResult;
 use lumen_common::performance::Timeline;
 use std::cell::RefCell;
 
@@ -14,13 +14,13 @@ pub mod bindings {
     use super::*;
 
     #[op]
-    pub fn install_resource_publisher(ctx:&mut Ctx,callback:lumen::embed::JsFunction)->OpResult<()> {
+    pub fn install_resource_publisher(ctx:&mut Ctx,callback:lumen_js::embed::JsFunction)->OpResult<()> {
         let global=ctx.global_object();
         ctx.define_native_internal_value_slot(&global,RESOURCE_PUBLISHER,callback.into_value()).map_err(OpError::thrown)
     }
 
     #[op]
-    pub fn install_paint_hooks(ctx:&mut Ctx,enable:lumen::embed::JsFunction,publish:lumen::embed::JsFunction)->OpResult<()> {
+    pub fn install_paint_hooks(ctx:&mut Ctx,enable:lumen_js::embed::JsFunction,publish:lumen_js::embed::JsFunction)->OpResult<()> {
         let global=ctx.global_object();
         ctx.define_native_internal_value_slot(&global,PAINT_ENABLER,enable.into_value()).map_err(OpError::thrown)?;
         ctx.define_native_internal_value_slot(&global,PAINT_PUBLISHER,publish.into_value()).map_err(OpError::thrown)
@@ -81,7 +81,7 @@ pub mod bindings {
         fn dropped(&self, id: u32) -> f64 { self.timeline.borrow_mut().dropped(id) as f64 }
     }
 
-    impl lumen::embed::NativeIdentityOwner for PerformanceTimeline {
+    impl lumen_js::embed::NativeIdentityOwner for PerformanceTimeline {
         const TRACES_NATIVE_VALUES: bool = true;
         fn trace_native_identities(&self, _: u64, _: &mut dyn FnMut(&Value)) {}
         fn trace_native_values(&self, visit: &mut dyn FnMut(&Value)) {

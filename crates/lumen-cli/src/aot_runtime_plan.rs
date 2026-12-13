@@ -237,21 +237,21 @@ pub fn select(
         }
         let bytes = std::fs::read(&selection.descriptor)
             .map_err(|error| format!("{}: {error}", selection.descriptor.display()))?;
-        let target = lumen::target::TargetSpec::decode(&bytes)?;
+        let target = lumen_js::target::TargetSpec::decode(&bytes)?;
         let expected_arch = if arch == "aarch64" {
-            lumen::target::Arch::Aarch64
+            lumen_js::target::Arch::Aarch64
         } else {
-            lumen::target::Arch::X86_64
+            lumen_js::target::Arch::X86_64
         };
         let expected_profile = match profile {
-            "nojit" => lumen::target::Profile::NoJit,
-            _ => lumen::target::Profile::Full,
+            "nojit" => lumen_js::target::Profile::NoJit,
+            _ => lumen_js::target::Profile::Full,
         };
         let expected_abi = match (os, expected_arch) {
-            ("windows", _) => lumen::target::Abi::Win64,
-            ("macos", lumen::target::Arch::Aarch64) => lumen::target::Abi::Apple64,
-            ("linux", lumen::target::Arch::Aarch64) => lumen::target::Abi::Aapcs64,
-            _ => lumen::target::Abi::SysV64,
+            ("windows", _) => lumen_js::target::Abi::Win64,
+            ("macos", lumen_js::target::Arch::Aarch64) => lumen_js::target::Abi::Apple64,
+            ("linux", lumen_js::target::Arch::Aarch64) => lumen_js::target::Abi::Aapcs64,
+            _ => lumen_js::target::Abi::SysV64,
         };
         if target.arch != expected_arch
             || target.abi != expected_abi

@@ -129,7 +129,7 @@ fn browser_host_realm_installs_isolated_globals_on_shared_runtime_state() {
 
 fn eval_host_value(
     runtime: &mut Runtime,
-    realm: &lumen::embed::RealmHandle,
+    realm: &lumen_js::embed::RealmHandle,
     source: &str,
 ) -> Value {
     runtime
@@ -170,7 +170,7 @@ fn specification_browser_reports_timer_microtask_and_task_exceptions_once_in_sou
     runtime.engine().call_function(&microtask, Value::Undefined, &[child_callback])
         .unwrap_or_else(|_| panic!("cross-realm Error does not determine reporting source"));
     runtime.engine().ctx().with_host_realm(&child, |ctx| {
-        lumen_html_js::scheduling::queue_task(ctx, |_| Err(lumen::embed::OpError::new("Error", "child-task")))
+        lumen_html_js::scheduling::queue_task(ctx, |_| Err(lumen_js::embed::OpError::new("Error", "child-task")))
     }).expect("child task realm exists").unwrap_or_else(|_| panic!("child task admits"));
     let native_task = runtime.engine().ctx().with_host_realm(&child, |ctx| {
         lumen_host::register_task(ctx, Value::Undefined, None, |ctx, _| Err(ctx.make_error("Error", "child-native")))
@@ -214,7 +214,7 @@ fn specification_browser_timer_conversion_classic_globals_repetition_and_error_p
     let (mut runtime, _, stderr) = browser_test_runtime();
     let realm = lumen_html_js::install(runtime.engine().ctx(), "<!doctype html><body>", 1024)
         .unwrap_or_else(|_| panic!("DOM installs"));
-    let context = Rc::new(lumen::ClassicScriptContext { base_url: "https://timer.test/origin/entry.js".into(),
+    let context = Rc::new(lumen_js::ClassicScriptContext { base_url: "https://timer.test/origin/entry.js".into(),
         nonce: "captured-nonce".into(), credentials_mode: "include".into(), referrer_policy: "no-referrer".into() });
     runtime.engine().ctx().run_classic_script(r#"
         globalThis.timerLog = [];
@@ -236,7 +236,7 @@ fn specification_browser_timer_conversion_classic_globals_repetition_and_error_p
         registrationComplete = true;
         globalThis.retainedTimerSource = () => setTimeout('globalThis.sourceKept = true', 0);
     "#, context.clone()).unwrap_or_else(|error| {
-        let error = lumen::embed::abrupt_value(error);
+        let error = lumen_js::embed::abrupt_value(error);
         match runtime.engine().describe_throw(error) {
             Completion::Throw { name, message } => panic!("timer registration: {name}: {message}"),
             Completion::Value(_) => panic!("timer registration failed"),
@@ -1667,7 +1667,7 @@ fn bun_jsc_uses_live_heap_gc_and_microtask_instrumentation() {
 #[test]
 fn bun_transpiler_transforms_typescript_jsx_and_scans_modules() {
     std::thread::Builder::new()
-        .stack_size(lumen::THREAD_STACK_SIZE)
+        .stack_size(lumen_js::THREAD_STACK_SIZE)
         .spawn(bun_transpiler_transforms_typescript_jsx_and_scans_modules_body)
         .unwrap()
         .join()
@@ -4705,7 +4705,7 @@ fn node_require_resolution() {
 /// debug-build test thread.
 fn on_engine_stack(body: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new()
-        .stack_size(lumen::THREAD_STACK_SIZE)
+        .stack_size(lumen_js::THREAD_STACK_SIZE)
         .spawn(body)
         .unwrap()
         .join()

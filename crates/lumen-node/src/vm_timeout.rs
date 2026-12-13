@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use lumen::embed::OpError;
+use lumen_js::embed::OpError;
 use lumen_host::{Ctx, Value};
 use lumen_os::sched::Deadline;
 

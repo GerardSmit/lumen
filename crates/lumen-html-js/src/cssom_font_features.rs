@@ -1,7 +1,7 @@
 //! Typed, live CSS Font Feature Values maps over the canonical CSSOM source.
 use super::*;
 use css::font_feature_values::{FeatureKind,FeatureAlias,MAX_FEATURE_ALIASES,MAX_FEATURE_INDICES};
-use lumen::embed::{ArgCx,NativeIdentityOwner};
+use lumen_js::embed::{ArgCx,NativeIdentityOwner};
 use lumen_bind::Slot;
 
 #[derive(Default)]
@@ -172,7 +172,7 @@ mod tests {
     #[test]
     fn specification_font_family_scopes_preserve_inheritance_contents_and_slotted_origins() {
         use lumen_html::{selector,css};
-        let mut engine=lumen::Engine::new();
+        let mut engine=lumen_js::Engine::new();
         let realm=crate::install(engine.ctx(),r#"<style>
             @font-face{font-family:Fancy;src:url(outer.otf)}
             @font-feature-values Fancy{@stylistic{pick:1}}
@@ -222,7 +222,7 @@ mod tests {
 
     #[test]
     fn specification_shadow_styles_follow_custom_host_connection_and_family_provenance() {
-        let mut engine=lumen::Engine::new();
+        let mut engine=lumen_js::Engine::new();
         let realm=crate::install(engine.ctx(),"<body></body>",256).unwrap();
         assert!(matches!(engine.eval_value(r#"(() => {
             customElements.define('font-host',class extends HTMLElement {
@@ -249,7 +249,7 @@ mod tests {
 
     #[test]
     fn specification_font_feature_values_maps_keep_live_identity_iteration_and_detached_sources() {
-        let mut engine=lumen::Engine::new();
+        let mut engine=lumen_js::Engine::new();
         let _realm=crate::install(engine.ctx(),"<style>@font-feature-values Fancy { @stylistic { first:1; } @styleset { pair:1 3; } }</style><body></body>",128).unwrap();
         let script=r#"(() => {
           const rule=document.styleSheets[0].cssRules[0];

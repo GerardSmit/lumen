@@ -386,7 +386,7 @@ pub(super) fn parse(ctx:&mut Ctx,text:&str)->OpResult<Value>{
 
 #[cfg(test)]
 mod tests {
-    fn evaluate(engine: &mut lumen::Engine, source: &str) {
+    fn evaluate(engine: &mut lumen_js::Engine, source: &str) {
         let result=engine.eval_value(source).unwrap();
         if let Err(error)=result {
             let message=engine.ctx().coerce_string(&error).map(|value|value.to_string()).unwrap_or_else(|_|"unprintable transform exception".into());
@@ -395,7 +395,7 @@ mod tests {
     }
     #[test]
     fn specification_typed_om_deferred_transform_source_remains_unresolved() {
-        let mut engine=lumen::Engine::new();let _realm=crate::install(engine.ctx(),"<div id=subject></div>",256).unwrap();
+        let mut engine=lumen_js::Engine::new();let _realm=crate::install(engine.ctx(),"<div id=subject></div>",256).unwrap();
         evaluate(&mut engine,r#"(() => {
             const source='transform-interpolate(0.5, 0: translateX(50%), 1: scale(4))';
             const value=CSSStyleValue.parse('transform',source);
@@ -411,7 +411,7 @@ mod tests {
 
     #[test]
     fn specification_typed_transforms_live_components_validation_and_shared_matrices() {
-        let mut engine=lumen::Engine::new();let _realm=crate::install(engine.ctx(),"<div id=subject></div>",256).unwrap();
+        let mut engine=lumen_js::Engine::new();let _realm=crate::install(engine.ctx(),"<div id=subject></div>",256).unwrap();
         evaluate(&mut engine,r#"(() => {
             const check=(ok,msg)=>{if(!ok)throw Error(msg)};
             const throws=(name,f)=>{let error;try{f()}catch(e){error=e}check(error&&error.name===name,'expected '+name)};
@@ -452,7 +452,7 @@ mod tests {
     }
     #[test]
     fn specification_typed_transforms_reification_property_map_and_relative_source_identity() {
-        let mut engine=lumen::Engine::new();let _realm=crate::install(engine.ctx(),"<div id=subject></div>",256).unwrap();
+        let mut engine=lumen_js::Engine::new();let _realm=crate::install(engine.ctx(),"<div id=subject></div>",256).unwrap();
         evaluate(&mut engine,r#"(() => {
             const check=(ok,msg)=>{if(!ok)throw Error(msg)};
             const parse=text=>CSSStyleValue.parse('transform',text);

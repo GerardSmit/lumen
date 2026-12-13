@@ -12,7 +12,7 @@ use crate::net_class::{
     Connection, Started,
 };
 use crate::sse::{close_stream, connect_stream};
-use lumen::embed::{Ctx, NativeIdentityOwner, OpError, OpResult, Value};
+use lumen_js::embed::{Ctx, NativeIdentityOwner, OpError, OpResult, Value};
 use lumen_common::encoding::TextDecoder;
 use lumen_host::events::{node_handler_get, node_handler_set, EventTarget, TargetData};
 use lumen_host::messaging::MessageEvent;

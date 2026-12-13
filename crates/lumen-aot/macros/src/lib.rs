@@ -10,7 +10,7 @@ mod assets;
 #[allow(dead_code)]
 mod walk;
 
-/// Precompile JavaScript at compile time into a `lumen::Precompiled` (see `lumen-aot`).
+/// Precompile JavaScript at compile time into a `lumen_js::Precompiled` (see `lumen-aot`).
 #[proc_macro]
 pub fn include_js(input: TokenStream) -> TokenStream {
     match expand(input) {
@@ -181,9 +181,9 @@ fn expand(input: TokenStream) -> Result<TokenStream, String> {
     let mut code = String::from("{\n");
     code.push_str(&format!(
         "const _: () = ::lumen_aot::__check_versions({}, {}, {});\n",
-        lumen::precompiled::FORMAT_VERSION,
-        lumen::precompiled::AST_VERSION,
-        lumen::precompiled::LAYOUT_FINGERPRINT
+        lumen_js::precompiled::FORMAT_VERSION,
+        lumen_js::precompiled::AST_VERSION,
+        lumen_js::precompiled::LAYOUT_FINGERPRINT
     ));
     // Rebuild tracking only: an unreferenced const is never code-generated, so these bytes do
     // not reach the binary (see the crate docs).

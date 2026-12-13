@@ -285,7 +285,7 @@ fn has_ink(image: &ImageData) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
     use lumen_host::Extension;
     use lumen_html::paint::Rgba;
     use std::sync::Arc;

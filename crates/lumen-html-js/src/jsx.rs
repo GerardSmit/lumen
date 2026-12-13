@@ -1,5 +1,5 @@
 use super::*;
-use lumen::embed::{JsFunction, JsObject, OpError, OpResult};
+use lumen_js::embed::{JsFunction, JsObject, OpError, OpResult};
 
 fn invoke(ctx: &mut Ctx, object: &Value, name: &str, args: &[Value]) -> OpResult<Value> {
     let function = ctx

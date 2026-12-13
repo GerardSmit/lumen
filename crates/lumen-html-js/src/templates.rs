@@ -1,5 +1,5 @@
 use super::*;
-use lumen::embed::{OpError, OpResult};
+use lumen_js::embed::{OpError, OpResult};
 use std::rc::Weak;
 
 struct TemplateData {

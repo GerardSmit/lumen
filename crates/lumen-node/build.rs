@@ -2,7 +2,7 @@
 //! the static glue on every boot is the dominant cold-start cost). Assembles the same IIFE `lib.rs` used to `concat!` and writes the
 //! source + snapshot to `OUT_DIR`, the single source of truth.
 //!
-//! The snapshot is an ahead-of-time blob (`lumen::precompiled::precompile_glue`): the glue's
+//! The snapshot is an ahead-of-time blob (`lumen_js::precompiled::precompile_glue`): the glue's
 //! AST, its bytecode, and its function text compressed (for `Function.prototype.toString`, which
 //! shows a builtin's source as Node's JS builtins do) — no plain glue text in the binary.
 //!
@@ -383,7 +383,7 @@ fn main() {
 
     // A build without the compiler cannot load the blob; it gets an empty one.
     let blob = if std::env::var_os("CARGO_FEATURE_COMPILER").is_some() {
-        lumen::precompiled::precompile_glue(&glue, "node-glue")
+        lumen_js::precompiled::precompile_glue(&glue, "node-glue")
             .unwrap_or_else(|e| panic!("node glue failed to precompile: {e}"))
     } else {
         Vec::new()

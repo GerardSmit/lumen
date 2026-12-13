@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Mutex, OnceLock};
 
-use lumen::Engine;
+use lumen_js::Engine;
 #[cfg(feature = "runtime")]
 use lumen_runtime::Runtime;
 
@@ -58,7 +58,7 @@ pub fn eval(src: String, fresh: bool) {
             let mut slot = slot.borrow_mut();
             if fresh || slot.is_none() {
                 *slot = Some(Engine::new());
-                lumen::collect_disposed_realms();
+                lumen_js::collect_disposed_realms();
             }
             let _ = slot.as_mut().unwrap().eval(&src, false);
         });

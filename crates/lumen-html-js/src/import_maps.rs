@@ -1,5 +1,5 @@
 use std::rc::Rc;
-use lumen::embed::{Ctx, OpResult};
+use lumen_js::embed::{Ctx, OpResult};
 use lumen_html::NodeId;
 use crate::{DomRealm,script_loading,browsing_context};
 impl DomRealm {

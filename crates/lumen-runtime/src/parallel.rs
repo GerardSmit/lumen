@@ -6,8 +6,8 @@ use lumen_os::sched::Unpark;
 struct Driver(Runtime);
 
 pub(super) fn install(engine: &mut Engine) {
-    let host = Arc::new(lumen::parallel::ThreadHost::with_turn(configure, turn));
-    lumen::parallel::install(engine, host);
+    let host = Arc::new(lumen_js::parallel::ThreadHost::with_turn(configure, turn));
+    lumen_js::parallel::install(engine, host);
 }
 
 fn configure(engine: &mut Engine, unpark: Arc<dyn Unpark>) {

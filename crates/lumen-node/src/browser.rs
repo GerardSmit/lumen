@@ -2,7 +2,7 @@
 //! threads (`wasm32-unknown-unknown`). The tables keep the names the JS glue reads; calling one
 //! throws `ERR_NOT_SUPPORTED_IN_BROWSER`, so `require('node:net')` loads and only use fails.
 
-use lumen::embed::OpError;
+use lumen_js::embed::OpError;
 use lumen_host::{Ctx, Value};
 
 fn unsupported_error() -> OpError {

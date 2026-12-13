@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::window_globals::DomWindow;
-use lumen::embed::{Ctx, JsHost, Nullable, OpError, OpResult, Value};
+use lumen_js::embed::{Ctx, JsHost, Nullable, OpError, OpResult, Value};
 use lumen_bind::{CtorRet, Host};
 
 pub(crate) fn dictionary_member(
@@ -51,7 +51,7 @@ pub(crate) fn dictionary_string(
     };
     let value = ctx.coerce_string(&value).map_err(OpError::thrown)?;
     if usv {
-        Ok(lumen::well_formed_utf8(&value).into_owned())
+        Ok(lumen_js::well_formed_utf8(&value).into_owned())
     } else {
         Ok(value.to_string())
     }
@@ -1329,7 +1329,7 @@ impl DomCompositionEvent {
         #[default(Value::Null)] view: Value,
         #[default("")] data: &str,
     ) -> OpResult<()> {
-        let data = lumen::well_formed_utf8(data).into_owned();
+        let data = lumen_js::well_formed_utf8(data).into_owned();
         if legacy_ui(ctx, &self.base, kind, bubbles, cancelable, view, 0)? {
             *self.data.borrow_mut() = data;
         }
@@ -1396,7 +1396,7 @@ impl DomInputEvent {
             None | Some(Value::Null) => None,
             Some(value) => {
                 let value = ctx.coerce_string(&value).map_err(OpError::thrown)?;
-                Some(lumen::well_formed_utf8(&value).into_owned())
+                Some(lumen_js::well_formed_utf8(&value).into_owned())
             }
         };
         let input_type = dictionary_string(ctx, &dictionary, "inputType", "", false)?;
@@ -1442,7 +1442,7 @@ impl DomInputEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
     use lumen_runtime::Runtime;
 
     fn expose_test_constructors(engine: &mut Engine) {

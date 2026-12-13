@@ -48,7 +48,7 @@ pub use service_scope::{
 };
 
 use crate::lazy_globals;
-use lumen::embed::{Ctx, Value};
+use lumen_js::embed::{Ctx, Value};
 
 /// Publish `Worker` and `SharedWorker` as lazy globals of the realm.
 pub fn install_page_classes(ctx: &mut Ctx) -> Result<(), Value> {

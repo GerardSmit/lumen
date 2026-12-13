@@ -4,7 +4,7 @@
 //! Each realm stages at most 1024 capabilities per message and 32 nested serialization frames.
 //! A getter may post another message without overwriting the outer frame. Delivery replaces the incoming
 //! frame; deserialization's `finish` releases it, and realm teardown drops both frames.
-use lumen::embed::SharedBufferHandle;
+use lumen_js::embed::SharedBufferHandle;
 use lumen_bind::NativeError;
 use crate::{Ctx, Extension, OpError, Value};
 

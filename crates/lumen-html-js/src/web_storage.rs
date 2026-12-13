@@ -9,7 +9,7 @@
 //! reach the same operations as the methods.
 use super::*;
 use crate::events::DomEvent;
-use lumen::embed::JsHost;
+use lumen_js::embed::JsHost;
 use lumen_bind::Host;
 use lumen_common::web_storage::{MemoryBackend, QuotaExceeded, SharedBackend};
 use lumen_host::events::EventInit;
@@ -61,7 +61,7 @@ fn storage_key(realm: &DomRealm) -> Option<String> {
 
 /// The other active documents that share the storage area `source` wrote: the same origin for
 /// `localStorage`, additionally the same top-level traversable for `sessionStorage`.
-fn recipients(source: &Rc<DomRealm>, origin: &str, session: bool) -> Vec<(Rc<DomRealm>, lumen::embed::RealmHandle)> {
+fn recipients(source: &Rc<DomRealm>, origin: &str, session: bool) -> Vec<(Rc<DomRealm>, lumen_js::embed::RealmHandle)> {
     let Some(context) = source.browsing_context() else { return Vec::new() };
     let top = session.then(|| context.top_context());
     context
@@ -332,13 +332,13 @@ pub(crate) struct DomStorageEvent {
     fields: RefCell<StorageEventFields>,
 }
 
-impl lumen::embed::NativeIdentityOwner for DomStorageEvent {
+impl lumen_js::embed::NativeIdentityOwner for DomStorageEvent {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_identities(&self, id: u64, visit: &mut dyn FnMut(&Value)) {
-        lumen::embed::NativeIdentityOwner::trace_native_identities(&self.base, id, visit);
+        lumen_js::embed::NativeIdentityOwner::trace_native_identities(&self.base, id, visit);
     }
     fn trace_native_values(&self, visit: &mut dyn FnMut(&Value)) {
-        lumen::embed::NativeIdentityOwner::trace_native_values(&self.base, visit);
+        lumen_js::embed::NativeIdentityOwner::trace_native_values(&self.base, visit);
         visit(&self.fields.borrow().storage_area);
     }
 }
@@ -451,7 +451,7 @@ impl DomStorageEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
 
     fn eval(engine: &mut Engine, source: &str) -> Value {
         match engine.eval_value(source).unwrap() {

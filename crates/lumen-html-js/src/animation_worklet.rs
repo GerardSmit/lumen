@@ -4,7 +4,7 @@
 use super::*;
 use crate::animations::{self, WorkletEffectBinding};
 use crate::realm_services::{capture_realm_value, RealmServices};
-use lumen::embed::{Deferred, JsHost, Nullable, RealmHandle};
+use lumen_js::embed::{Deferred, JsHost, Nullable, RealmHandle};
 use lumen_bind::{Host, This};
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -61,7 +61,7 @@ fn service(ctx: &mut Ctx) -> OpResult<Rc<RefCell<WorkletState>>> {
 }
 
 fn member(ctx: &mut Ctx, value: &Value, key: &str) -> OpResult<Value> {
-    ctx.get_member(value, key).map_err(|error| OpError::thrown(lumen::embed::abrupt_value(error)))
+    ctx.get_member(value, key).map_err(|error| OpError::thrown(lumen_js::embed::abrupt_value(error)))
 }
 
 #[lumen_bind::module(name = "animation_worklet_scope")]
@@ -171,7 +171,7 @@ pub(crate) fn load_module_in_scope(ctx: &mut Ctx, owner: &Rc<DomRealm>, scope: &
     url: &str, credentials: &str) -> OpResult<Value> {
         let base = owner.document_url().unwrap_or_else(|| "about:blank".into());
         let loader = ctx.module_fetch_loader_for_host();
-        let context = Rc::new(lumen::ClassicScriptContext { base_url: url.into(), nonce: String::new(),
+        let context = Rc::new(lumen_js::ClassicScriptContext { base_url: url.into(), nonce: String::new(),
             credentials_mode: credentials.into(), referrer_policy: owner.script_fetch_referrer().policy.name().into() });
         let resource = if url.starts_with("blob:") {
             let policies = owner.module_fetch_policy_snapshot()?;
@@ -188,10 +188,10 @@ pub(crate) fn load_module_in_scope(ctx: &mut Ctx, owner: &Rc<DomRealm>, scope: &
                 return Err(OpError::new("QuotaExceededError", "worklet module budget exhausted"));
             }
             let text = String::from_utf8_lossy(&resource.bytes);
-            lumen::ModuleFetchResult { key: url.into(), source: text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned(), script_context: Some(context.clone()) }
+            lumen_js::ModuleFetchResult { key: url.into(), source: text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned(), script_context: Some(context.clone()) }
         } else {
             let loader = loader.as_ref().ok_or_else(|| OpError::new("NetworkError", "browser module loader is unavailable"))?;
-            loader(lumen::ModuleFetchRequest { settings_key: ctx.global_object().object_identity().unwrap_or(0),
+            loader(lumen_js::ModuleFetchRequest { settings_key: ctx.global_object().object_identity().unwrap_or(0),
                 resolution: None, specifier: url.into(), referrer: base,
                 attribute_type: None, script_context: Some(context.clone()) })
                 .ok_or_else(|| OpError::new("NetworkError", "worklet module fetch failed"))?
@@ -483,7 +483,7 @@ pub(crate) fn install(ctx: &mut Ctx, realm: &Rc<DomRealm>) -> OpResult<()> {
     crate::install_interface(ctx, &global, "Worklet", constructor)?;
     let css = member(ctx, &global, "CSS")?;
     let worklet = ctx.new_instance(DomAnimationWorklet { loader: WorkletLoader::Animation(state) });
-    ctx.set_member(&css, "animationWorklet", worklet).map_err(|error| OpError::thrown(lumen::embed::abrupt_value(error)))?;
+    ctx.set_member(&css, "animationWorklet", worklet).map_err(|error| OpError::thrown(lumen_js::embed::abrupt_value(error)))?;
     Ok(())
 }
 
@@ -507,7 +507,7 @@ pub(crate) fn retire_document(ctx: &mut Ctx, realm: &Rc<DomRealm>) -> OpResult<(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
 
     fn eval(engine: &mut Engine, source: &str) -> Value {
         match engine.eval_value(source).expect("parse test script") {
@@ -525,7 +525,7 @@ mod tests {
             let source = if url == "https://example.test/animator.js" { module }
                 else if url == "https://example.test/dependency.js" { "export const localTime=250;" }
                 else { return None };
-            Some(lumen::ModuleFetchResult { key: url, source: source.into(), script_context: None })
+            Some(lumen_js::ModuleFetchResult { key: url, source: source.into(), script_context: None })
         }));
         eval(&mut engine, "globalThis.loaded=false;globalThis.rejected=false;globalThis.modulePromise=CSS.animationWorklet.addModule('animator.js');modulePromise.then(value=>loaded=value===undefined,()=>rejected=true)");
         assert!(matches!(eval(&mut engine, "modulePromise instanceof Promise"), Value::Bool(true)));
@@ -648,7 +648,7 @@ mod tests {
                 "import './dependency.js';registerAnimator('fetch',class{animate(){}});"
             } else { "export const value=1;" };
             let key = request.resolution.map_or_else(||request.specifier.clone(), |resolution| resolution.url);
-            Some(lumen::ModuleFetchResult { key, source: source.into(), script_context: request.script_context })
+            Some(lumen_js::ModuleFetchResult { key, source: source.into(), script_context: request.script_context })
         }));
         eval(&mut engine, "CSS.animationWorklet.addModule('animator.js',{credentials:'include'})");
         engine.ctx().drain_microtasks_for_host();

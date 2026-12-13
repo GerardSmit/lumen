@@ -3,7 +3,7 @@
 Lumen is one engine that hosts several languages on shared infrastructure, plus a runtime
 (event loop, Node and Web APIs) built on top of the JavaScript host.
 
-- **JavaScript / TypeScript** (`crates/lumen`): a from-scratch engine, test262-complete.
+- **JavaScript / TypeScript** (`crates/lumen-js`): a from-scratch engine, test262-complete.
 - **Python** (`crates/lumen-py`): a from-scratch implementation targeting CPython 3.14 semantics.
 - **Luau** (`crates/lumen-luau`): a from-scratch Luau implementation, checked against upstream
   Luau's own conformance scripts.
@@ -23,7 +23,7 @@ and the N-API addon loader's `dlopen` bridge.
 
 | | JavaScript / TypeScript | Python | Luau |
 |---|---|---|---|
-| Crate | `crates/lumen` | `crates/lumen-py` | `crates/lumen-luau` |
+| Crate | `crates/lumen-js` | `crates/lumen-py` | `crates/lumen-luau` |
 | Executes on | the shared register bytecode loop and JIT (generators, async functions and derived constructors on its stack VM) | its own bytecode VM on the shared heap and collector | the shared register bytecode loop and JIT |
 | Semantics target | ECMAScript (latest), TypeScript syntax parsed | CPython 3.14 | Luau release 750 |
 | Reference check | test262: 53,577/53,577, on the bytecode tier and `LUMEN_TIER=interp` | corpus compared with CPython output; CPython's own `Lib/test` | 53 of 55 runnable upstream conformance scripts |
@@ -128,7 +128,7 @@ language is selected (`-m module` for Python, `--disasm` for Luau); the AOT and 
 by default) build those languages in; selecting one that is left out fails with "built without
 Python support". `lumen-py` and `lumen-luau` remain as standalone binaries over the same library
 entry points (`lumen_py::run_main`, `lumen_luau::cli::run`). The binary becomes `lumen` once
-`crates/lumen` is renamed to `crates/lumen-js` and the test262 host gets its own name.
+`crates/lumen-js` is renamed to `crates/lumen-js` and the test262 host gets its own name.
 
 ### JavaScript
 
@@ -163,7 +163,7 @@ its initialization body until settlement; imports never rerun a completed body.
 The engine also ships a minimal standalone shell (the test262 host, no runtime/host APIs):
 
 ```sh
-cargo build --release -p lumen --bin lumen
+cargo build --release -p lumen-js --bin lumen
 ./target/release/lumen file.js [more.js ...]
 ```
 
@@ -475,7 +475,7 @@ language.
 ## Benchmarks
 
 For warm Map/Set build and lookup scaling at 100, 1,000, and 10,000 keys, run
-`cargo bench -p lumen --bench collections`. Functions are defined once and reused
+`cargo bench -p lumen-js --bench collections`. Functions are defined once and reused
 across samples; the small invocation expression still passes through `Engine::eval`.
 
 ```sh

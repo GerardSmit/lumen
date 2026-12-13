@@ -5,7 +5,7 @@ use super::wire::*;
 use super::Bridge;
 use crate::blob::{self, BlobSnapshot, Bytes};
 use crate::clone_transfer;
-use lumen::embed::{Ctx, OpError, OpResult, TaKind, Value};
+use lumen_js::embed::{Ctx, OpError, OpResult, TaKind, Value};
 use lumen_common::bigint::BigInt;
 
 #[cfg(test)]
@@ -15,7 +15,7 @@ mod signed_bigint_tests {
 
     #[test]
     fn signed_bigint_storage_and_transport_preserve_boxed_aliases_and_reject_malformed_signs() {
-        let mut engine=lumen::Engine::new();
+        let mut engine=lumen_js::Engine::new();
         let value=engine.eval_value("const boxed=Object(-12345678901234567890n);[-12345678901234567890n,-1n,0n,1n,12345678901234567890n,boxed,boxed]").unwrap().ok().expect("signed BigInt fixture");
         let ctx=engine.ctx();
         let stored=serialize_for_storage(ctx,&value,4096).ok().expect("storage serialization");
@@ -28,7 +28,7 @@ mod signed_bigint_tests {
             }
             let boxed=ctx.member_get(&clone,"5").ok().expect("cloned box");let alias=ctx.member_get(&clone,"6").ok().expect("cloned alias");
             assert_eq!(boxed.object_identity(),alias.object_identity());
-            assert!(matches!(ctx.clone_brand(&boxed),lumen::embed::CloneBrand::BigInt(Value::BigInt(ref number)) if number.to_string_radix(10)=="-12345678901234567890"));
+            assert!(matches!(ctx.clone_brand(&boxed),lumen_js::embed::CloneBrand::BigInt(Value::BigInt(ref number)) if number.to_string_radix(10)=="-12345678901234567890"));
             assert_ne!(boxed.object_identity(),ctx.member_get(&value,"5").ok().expect("original box").object_identity());
         }
         for text in ["","-","--1","+1","-x"] {

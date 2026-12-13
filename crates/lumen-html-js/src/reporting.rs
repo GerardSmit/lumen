@@ -1,7 +1,7 @@
 //! Realm-scoped Reporting observers. Endpoint parsing and report bodies are shared.
 use super::*;
 use lumen_bind::{CtorRet,Host};
-use lumen::embed::{JsFunction,JsHost};
+use lumen_js::embed::{JsFunction,JsHost};
 use lumen_common::reporting::{CspBody,PermissionsBody,ReportBody,Endpoints};
 use std::{cell::Cell,collections::VecDeque,rc::Weak,time::Instant};
 
@@ -153,7 +153,7 @@ pub(crate) fn deliver(realm:&Rc<DomRealm>,ctx:&mut Ctx,body:ReportBody,group:Opt
 }
 #[lumen_bind::class(name="ReportingObserver",hint(js(webidl)))]
 pub struct DomReportingObserver {state:Rc<State>,data:Rc<ObserverData>}
-impl lumen::embed::NativeIdentityOwner for DomReportingObserver {
+impl lumen_js::embed::NativeIdentityOwner for DomReportingObserver {
     const TRACES_NATIVE_VALUES:bool=true;
     fn trace_native_values(&self,visit:&mut dyn FnMut(&Value)){visit(self.data.callback.value());}
     fn trace_native_identities(&self,_epoch:u64,_visit:&mut dyn FnMut(&Value)){}

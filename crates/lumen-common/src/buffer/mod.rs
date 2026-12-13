@@ -43,7 +43,7 @@
 //! | `OutOfBounds`  | `RangeError` / `TypeError` per spec  | `IndexError` / `ValueError` per call                          |
 //! | `Borrowed`     | engine bug (a guard held across JS)  | `BufferError` (re-entrant mutation)                           |
 //!
-//! # JS facade (crates/lumen)
+//! # JS facade (crates/lumen-js)
 //!
 //! `Interp::array_buffers` maps an ArrayBuffer object to its [`StoreSlot`] (inline until
 //! `Interp::array_buffer_store` shares it, so unshared buffers skip the `Rc` allocation); a detached buffer

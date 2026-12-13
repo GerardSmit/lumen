@@ -6,7 +6,7 @@
 //! height with [`set_visual_viewport`], which fires `resize` and `scroll`.
 use super::*;
 use crate::realm_services::RealmServices;
-use lumen::embed::JsObject;
+use lumen_js::embed::JsObject;
 use lumen_bind::This;
 use std::{cell::Cell, rc::Weak};
 
@@ -201,7 +201,7 @@ mod tests {
         }
     }
 
-    fn eval(engine: &mut lumen::Engine, source: &str) -> Value {
+    fn eval(engine: &mut lumen_js::Engine, source: &str) -> Value {
         match engine.eval_value(source) {
             Ok(Ok(value)) => value,
             _ => panic!("script failed: {source}"),
@@ -210,7 +210,7 @@ mod tests {
 
     #[test]
     fn the_visual_viewport_follows_the_layout_viewport_until_the_host_reports_otherwise() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let realm = crate::install(engine.ctx(), "<style>body{margin:0}</style><div style='height:600px'></div>", 128).unwrap();
         realm.set_layout_flusher(Rc::new(|session| session.display_list(80, 200, &NoText).map(|_| ()).map_err(|error| format!("{error:?}"))));
         assert!(matches!(

@@ -42,7 +42,7 @@ jobs:
       - name: WASM decoder tests under ASan
         run: cargo test -Zbuild-std --target x86_64-unknown-linux-gnu -p lumen-web wasm
       - name: Realm cleanup tests under ASan
-        run: cargo test -Zbuild-std --target x86_64-unknown-linux-gnu -p lumen --lib realm_cleanup
+        run: cargo test -Zbuild-std --target x86_64-unknown-linux-gnu -p lumen-js --lib realm_cleanup
       - name: Build lumen-cli with the system allocator under ASan
         run: cargo build -Zbuild-std --target x86_64-unknown-linux-gnu -p lumen-cli --features system-allocator
       - name: Smoke-run the ASan build

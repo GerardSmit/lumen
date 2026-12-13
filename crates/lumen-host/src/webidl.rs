@@ -1,7 +1,7 @@
 //! Argument types and Node-style errors shared by the native Web API classes
 //! (`encoding`, `url`, ...).
-use lumen::embed::bind::FromArg;
-use lumen::embed::{ArgCx, Ctx, JsHost, OpError, Slot, Value};
+use lumen_js::embed::bind::FromArg;
+use lumen_js::embed::{ArgCx, Ctx, JsHost, OpError, Slot, Value};
 
 /// Attach Node's `err.code` to an error.
 pub fn coded(error: OpError, code: &'static str) -> OpError {
@@ -103,10 +103,10 @@ pub fn received_suffix(ctx: &mut Ctx, value: &Value) -> String {
 /// WebIDL `USVString` conversion: ToString, then lone surrogates become U+FFFD.
 pub fn usv_string(ctx: &mut Ctx, value: &Value) -> Result<String, Value> {
     if let Value::Str(text) = value {
-        return Ok(lumen::well_formed_utf8(text.as_str()).into_owned());
+        return Ok(lumen_js::well_formed_utf8(text.as_str()).into_owned());
     }
     let text = ctx.coerce_string(value)?;
-    Ok(lumen::well_formed_utf8(&text).into_owned())
+    Ok(lumen_js::well_formed_utf8(&text).into_owned())
 }
 
 /// A `USVString` parameter.

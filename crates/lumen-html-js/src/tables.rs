@@ -428,7 +428,7 @@ mod tests {
         })()"#);
     }
     fn check(source: &str) {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let _realm = crate::install(engine.ctx(), "<!doctype html><body></body>", 512).unwrap();
         let result = engine.eval_value(source).unwrap().unwrap_or_else(|exception| {
             let message = engine.ctx().member_get(&exception, "stack").ok()
@@ -440,7 +440,7 @@ mod tests {
 
     #[test]
     fn specification_window_table_live_collection_retains_actual_detached_owner_through_gc() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let _realm = crate::install(engine.ctx(), "<!doctype html><body></body>", 128).unwrap();
         let row = engine.eval_value(r#"(() => {
             const other=document.implementation.createHTMLDocument('retained');

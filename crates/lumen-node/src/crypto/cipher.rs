@@ -18,7 +18,7 @@ use cipher::{
 };
 use ghash::universal_hash::UniversalHash;
 use ghash::GHash;
-use lumen::embed::OpError;
+use lumen_js::embed::OpError;
 use poly1305::Poly1305;
 
 #[lumen_bind::module(name = "crypto")]

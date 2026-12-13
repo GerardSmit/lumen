@@ -43,7 +43,7 @@ impl Captured {
 /// enough in a debug build to overflow a default 2 MiB test thread.
 fn on_engine_stack(body: fn()) {
     std::thread::Builder::new()
-        .stack_size(lumen::THREAD_STACK_SIZE)
+        .stack_size(lumen_js::THREAD_STACK_SIZE)
         .spawn(body)
         .unwrap()
         .join()

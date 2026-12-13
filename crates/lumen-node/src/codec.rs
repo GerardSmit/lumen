@@ -5,7 +5,7 @@
 //!
 //! JS strings reach Rust as lumen's internal UTF-8 in which a lone surrogate is *smuggled* as the
 //! scalar `U+10F800 + (unit - 0xD800)` and a real character in that range is written as its
-//! smuggled surrogate pair (see `lumen::jstr`). Encoders undo that: utf8 turns a lone surrogate
+//! smuggled surrogate pair (see `lumen_js::jstr`). Encoders undo that: utf8 turns a lone surrogate
 //! into U+FFFD's bytes and a smuggled pair back into the real 4-byte character; the unit-based
 //! encoders (latin1, utf16le) see the original UTF-16 units. Decoders producing a character at or
 //! above U+10F800 write it as its smuggled pair.
@@ -20,7 +20,7 @@ pub const BASE64URL: u32 = 5;
 pub const UTF16LE: u32 = 6;
 
 use lumen_common::smuggle::{may_contain as may_smuggle, smuggle, smuggled, Spelling};
-use lumen::embed::Value;
+use lumen_js::embed::Value;
 use lumen_common::utf;
 use std::borrow::Cow;
 use std::convert::Infallible;

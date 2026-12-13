@@ -11,7 +11,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-lumen = { path = "../lumen", default-features = false, features = ["embed"] }
+lumen-js = { path = "../lumen-js", default-features = false, features = ["embed"] }
 lumen-bind = { path = "../lumen-bind" }
 lumen-common = { path = "../lumen-common", features = ["compress", "web-encoding"] }
 lumen-os = { path = "../lumen-os" }
@@ -23,11 +23,11 @@ web-time = "1"
 default = ["compiler", "jit", "intl", "typed", "webcrypto"]
 # `webcrypto`: the Web Crypto globals (`lumen_host::webcrypto`), which need the digest crates.
 webcrypto = ["lumen-common/hash"]
-compiler = ["lumen/compiler"]
-jit = ["compiler", "lumen/jit"]
-intl = ["lumen/intl"]
-typed = ["compiler", "lumen/typed"]
-parallel = ["lumen/parallel"]
+compiler = ["lumen-js/compiler"]
+jit = ["compiler", "lumen-js/jit"]
+intl = ["lumen-js/intl"]
+typed = ["compiler", "lumen-js/typed"]
+parallel = ["lumen-js/parallel"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }

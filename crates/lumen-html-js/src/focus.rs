@@ -1,6 +1,6 @@
 //! Script adapter for shared HTML focus scopes and autofocus lifecycle.
 use super::*;
-use lumen::embed::{JsHost, Slot};
+use lumen_js::embed::{JsHost, Slot};
 use lumen_bind::{FromArg, Host};
 use std::sync::atomic::{AtomicU64,Ordering};
 static INSERTION_SEQUENCE: AtomicU64=AtomicU64::new(1);
@@ -12,7 +12,7 @@ pub(crate) struct FocusOptions {
 }
 
 impl<'a> FromArg<'a, JsHost> for FocusOptions {
-    fn from_arg(cx: &'a lumen::embed::ArgCx<'_>, value: &'a Value, _at: Slot) -> Result<Self, Value> {
+    fn from_arg(cx: &'a lumen_js::embed::ArgCx<'_>, value: &'a Value, _at: Slot) -> Result<Self, Value> {
         if matches!(value, Value::Undefined | Value::Null) { return Ok(Self::default()); }
         <JsHost as Host>::with_ctx(cx, |ctx| {
             if !matches!(value, Value::Obj(_)) { return Err(ctx.make_error("TypeError", "FocusOptions requires an object")); }
@@ -76,29 +76,29 @@ macro_rules! bind_focus_mixin {
         impl $ty {
             $($body)*
             #[getter]
-            fn tab_index(&self) -> lumen::embed::OpResult<i32> {
+            fn tab_index(&self) -> lumen_js::embed::OpResult<i32> {
                 let (realm,node)=self.base.base.realm.resolve_adopted_node(self.base.base.id);
                 let index=lumen_html::focus::idl_tabindex(realm.session.borrow().document(),node);
                 Ok(index)
             }
             #[setter(hint(js(ce_reactions)))]
-            fn set_tab_index(&self, index:i32) -> lumen::embed::OpResult<()> {
+            fn set_tab_index(&self, index:i32) -> lumen_js::embed::OpResult<()> {
                 self.base.base.set_attribute_core("tabindex", &index.to_string())
             }
             #[getter]
-            fn autofocus(&self) -> lumen::embed::OpResult<bool> {
+            fn autofocus(&self) -> lumen_js::embed::OpResult<bool> {
                 Ok(self.base.base.get_null_attribute("autofocus")?.is_some())
             }
             #[setter(hint(js(ce_reactions)))]
-            fn set_autofocus(&self, value:bool) -> lumen::embed::OpResult<()> {
+            fn set_autofocus(&self, value:bool) -> lumen_js::embed::OpResult<()> {
                 if value { self.base.base.set_attribute_core("autofocus", "") }
                 else { self.base.base.remove_attribute_core("autofocus") }
             }
-            fn focus(ctx: &mut lumen::embed::Ctx, this:lumen_bind::This<lumen::embed::Value>, options:Option<crate::focus::FocusOptions>) -> lumen::embed::OpResult<()> {
+            fn focus(ctx: &mut lumen_js::embed::Ctx, this:lumen_bind::This<lumen_js::embed::Value>, options:Option<crate::focus::FocusOptions>) -> lumen_js::embed::OpResult<()> {
                 let (realm,node)=ctx.with_instance::<$ty,_>(&this.0,|element|(element.base.base.realm.clone(),element.base.base.id))?;
                 crate::focus::focus_element(ctx,&realm,node,options.unwrap_or_default())
             }
-            fn blur(ctx:&mut lumen::embed::Ctx, this:lumen_bind::This<lumen::embed::Value>) -> lumen::embed::OpResult<()> {
+            fn blur(ctx:&mut lumen_js::embed::Ctx, this:lumen_bind::This<lumen_js::embed::Value>) -> lumen_js::embed::OpResult<()> {
                 let (realm,node)=ctx.with_instance::<$ty,_>(&this.0,|element|(element.base.base.realm.clone(),element.base.base.id))?;
                 crate::focus::blur_element(ctx,&realm,node)
             }
@@ -577,13 +577,13 @@ impl DomRealm {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
     fn check(engine: &mut Engine, source: &str) {
         match engine.eval_value(source) {
             Ok(Ok(Value::Bool(true)))=>{},
             Ok(Err(error))=>match engine.describe_throw(error) {
-                lumen::Completion::Throw {name,message}=>panic!("focus guard exception: {name}: {message}"),
-                lumen::Completion::Value(message)=>panic!("focus guard exception: {message}"),
+                lumen_js::Completion::Throw {name,message}=>panic!("focus guard exception: {name}: {message}"),
+                lumen_js::Completion::Value(message)=>panic!("focus guard exception: {message}"),
             },
             _=>panic!("focus guard did not return true"),
         }

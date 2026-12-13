@@ -1,7 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use lumen::bench_api::{decode, encode, parse_script};
+use lumen_js::bench_api::{decode, encode, parse_script};
 
 const SRC: &str = "function f(a, b) { return a + b * 2; }\nlet o = { x: [1, 2, 3], y: `t${f(1, 2)}` };\nf(o.x[0], 4);";
 

@@ -62,7 +62,7 @@ enum Input {
 pub mod bindings {
     use super::*;
     use crate::webidl::{usv_string, OptUsv};
-    use lumen::embed::{Ctx, OpError, OpResult, Value};
+    use lumen_js::embed::{Ctx, OpError, OpResult, Value};
     use lumen_bind::Passed;
 
     fn read_init(ctx: &mut Ctx, object: &Value) -> OpResult<RawInit> {

@@ -1,6 +1,6 @@
 //! HTML event-handler content attributes backed by the native event-target list.
 use super::*;
-use lumen::embed::{JsFunction, Value};
+use lumen_js::embed::{JsFunction, Value};
 
 pub(crate) enum Compilation {
     Inactive,
@@ -104,7 +104,7 @@ fn compile_in_realm(ctx:&mut Ctx,realm:&Rc<DomRealm>,source:&events::RawContentH
             None => Compilation::Failed,
         },
         Err(exception) => {
-            DomRealm::report_exception(ctx, lumen::embed::abrupt_value(exception));
+            DomRealm::report_exception(ctx, lumen_js::embed::abrupt_value(exception));
             Compilation::Failed
         }
     }
@@ -307,20 +307,20 @@ macro_rules! handler_bindings {
 const HANDLERS:&[(&str,&str)]=&[$(($idl,$event)),*,$(($li,$le)),*,$(($wi,$we)),*];
 const WINDOW_HANDLERS:&[&str]=&[$($wi),*];
 pub(crate) const WINDOW_IDL_HANDLERS:&[&str]=&[$($idl),*,$($li),*,$($wi),*];
-macro_rules! bind_node_handlers {($d ty:ident {$d($d body:tt)*})=>{#[lumen_bind::methods] impl $d ty {$(#[getter(name=$idl)] fn $getter(&self,ctx:&mut lumen::embed::Ctx,this:lumen_bind::This<lumen::embed::Value>)->lumen::embed::OpResult<lumen::embed::Value> {crate::event_content_handlers::node_handler_get::<$d ty>(ctx,&this.0,$event,false)}
-#[setter(name=$idl)] fn $setter(&self,ctx:&mut lumen::embed::Ctx,this:lumen_bind::This<lumen::embed::Value>,callback:crate::events::EventHandler)->lumen::embed::OpResult<()> {crate::event_content_handlers::node_handler_set::<$d ty>(ctx,&this.0,$event,callback,false)})*
-$(#[getter(name=$li)] fn $lg(ctx:&mut lumen::embed::Ctx,this:lumen_bind::This<lumen::embed::Value>)->lumen::embed::OpResult<lumen::embed::Value> {crate::event_content_handlers::node_handler_get::<$d ty>(ctx,&this.0,$le,true)}
-#[setter(name=$li)] fn $ls(ctx:&mut lumen::embed::Ctx,this:lumen_bind::This<lumen::embed::Value>,callback:crate::events::EventHandler)->lumen::embed::OpResult<()> {crate::event_content_handlers::node_handler_set::<$d ty>(ctx,&this.0,$le,callback,true)})*
+macro_rules! bind_node_handlers {($d ty:ident {$d($d body:tt)*})=>{#[lumen_bind::methods] impl $d ty {$(#[getter(name=$idl)] fn $getter(&self,ctx:&mut lumen_js::embed::Ctx,this:lumen_bind::This<lumen_js::embed::Value>)->lumen_js::embed::OpResult<lumen_js::embed::Value> {crate::event_content_handlers::node_handler_get::<$d ty>(ctx,&this.0,$event,false)}
+#[setter(name=$idl)] fn $setter(&self,ctx:&mut lumen_js::embed::Ctx,this:lumen_bind::This<lumen_js::embed::Value>,callback:crate::events::EventHandler)->lumen_js::embed::OpResult<()> {crate::event_content_handlers::node_handler_set::<$d ty>(ctx,&this.0,$event,callback,false)})*
+$(#[getter(name=$li)] fn $lg(ctx:&mut lumen_js::embed::Ctx,this:lumen_bind::This<lumen_js::embed::Value>)->lumen_js::embed::OpResult<lumen_js::embed::Value> {crate::event_content_handlers::node_handler_get::<$d ty>(ctx,&this.0,$le,true)}
+#[setter(name=$li)] fn $ls(ctx:&mut lumen_js::embed::Ctx,this:lumen_bind::This<lumen_js::embed::Value>,callback:crate::events::EventHandler)->lumen_js::embed::OpResult<()> {crate::event_content_handlers::node_handler_set::<$d ty>(ctx,&this.0,$le,callback,true)})*
 $d($d body)*}}}
 pub(crate) use bind_node_handlers;
-macro_rules! bind_namespace_handlers {($d ty:ident {$d($d body:tt)*})=>{crate::focus::bind_focus_mixin! {$d ty {$(#[getter(name=$idl)] fn $getter(&self,ctx:&mut lumen::embed::Ctx,this:lumen_bind::This<lumen::embed::Value>)->lumen::embed::OpResult<lumen::embed::Value> {crate::event_content_handlers::node_handler_get::<$d ty>(ctx,&this.0,$event,false)}
-#[setter(name=$idl)] fn $setter(&self,ctx:&mut lumen::embed::Ctx,this:lumen_bind::This<lumen::embed::Value>,callback:crate::events::EventHandler)->lumen::embed::OpResult<()> {crate::event_content_handlers::node_handler_set::<$d ty>(ctx,&this.0,$event,callback,false)})*
-$(#[getter(name=$li)] fn $lg(ctx:&mut lumen::embed::Ctx,this:lumen_bind::This<lumen::embed::Value>)->lumen::embed::OpResult<lumen::embed::Value> {crate::event_content_handlers::node_handler_get::<$d ty>(ctx,&this.0,$le,true)}
-#[setter(name=$li)] fn $ls(ctx:&mut lumen::embed::Ctx,this:lumen_bind::This<lumen::embed::Value>,callback:crate::events::EventHandler)->lumen::embed::OpResult<()> {crate::event_content_handlers::node_handler_set::<$d ty>(ctx,&this.0,$le,callback,true)})*
+macro_rules! bind_namespace_handlers {($d ty:ident {$d($d body:tt)*})=>{crate::focus::bind_focus_mixin! {$d ty {$(#[getter(name=$idl)] fn $getter(&self,ctx:&mut lumen_js::embed::Ctx,this:lumen_bind::This<lumen_js::embed::Value>)->lumen_js::embed::OpResult<lumen_js::embed::Value> {crate::event_content_handlers::node_handler_get::<$d ty>(ctx,&this.0,$event,false)}
+#[setter(name=$idl)] fn $setter(&self,ctx:&mut lumen_js::embed::Ctx,this:lumen_bind::This<lumen_js::embed::Value>,callback:crate::events::EventHandler)->lumen_js::embed::OpResult<()> {crate::event_content_handlers::node_handler_set::<$d ty>(ctx,&this.0,$event,callback,false)})*
+$(#[getter(name=$li)] fn $lg(ctx:&mut lumen_js::embed::Ctx,this:lumen_bind::This<lumen_js::embed::Value>)->lumen_js::embed::OpResult<lumen_js::embed::Value> {crate::event_content_handlers::node_handler_get::<$d ty>(ctx,&this.0,$le,true)}
+#[setter(name=$li)] fn $ls(ctx:&mut lumen_js::embed::Ctx,this:lumen_bind::This<lumen_js::embed::Value>,callback:crate::events::EventHandler)->lumen_js::embed::OpResult<()> {crate::event_content_handlers::node_handler_set::<$d ty>(ctx,&this.0,$le,callback,true)})*
 $d($d body)*}}}}
 pub(crate) use bind_namespace_handlers;
-macro_rules! bind_body_handlers {($d ty:ident {$d($d body:tt)*})=>{#[lumen_bind::methods] impl $d ty {$(#[getter(name=$wi)] fn $wg(&self,ctx:&mut lumen::embed::Ctx,this:lumen_bind::This<lumen::embed::Value>)->lumen::embed::OpResult<lumen::embed::Value> {crate::event_content_handlers::node_handler_get::<$d ty>(ctx,&this.0,$we,false)}
-#[setter(name=$wi)] fn $ws(&self,ctx:&mut lumen::embed::Ctx,this:lumen_bind::This<lumen::embed::Value>,callback:crate::events::EventHandler)->lumen::embed::OpResult<()> {crate::event_content_handlers::node_handler_set::<$d ty>(ctx,&this.0,$we,callback,false)})*
+macro_rules! bind_body_handlers {($d ty:ident {$d($d body:tt)*})=>{#[lumen_bind::methods] impl $d ty {$(#[getter(name=$wi)] fn $wg(&self,ctx:&mut lumen_js::embed::Ctx,this:lumen_bind::This<lumen_js::embed::Value>)->lumen_js::embed::OpResult<lumen_js::embed::Value> {crate::event_content_handlers::node_handler_get::<$d ty>(ctx,&this.0,$we,false)}
+#[setter(name=$wi)] fn $ws(&self,ctx:&mut lumen_js::embed::Ctx,this:lumen_bind::This<lumen_js::embed::Value>,callback:crate::events::EventHandler)->lumen_js::embed::OpResult<()> {crate::event_content_handlers::node_handler_set::<$d ty>(ctx,&this.0,$we,callback,false)})*
 $d($d body)*}}}
 pub(crate) use bind_body_handlers;
 macro_rules! bind_declared_html_handlers {
@@ -329,12 +329,12 @@ macro_rules! bind_declared_html_handlers {
 }
 pub(crate) use bind_declared_html_handlers;
 macro_rules! bind_window_handlers {($d($d body:tt)*)=>{#[lumen_bind::methods] impl DomWindow {
-$(#[getter(name=$idl)] fn $getter(&self,ctx:&mut lumen::embed::Ctx,this:lumen_bind::This<lumen::embed::Value>)->lumen::embed::OpResult<lumen::embed::Value> {crate::window_globals::handler_get(ctx,&this.0,$event,false)}
-#[setter(name=$idl)] fn $setter(&self,ctx:&mut lumen::embed::Ctx,this:lumen_bind::This<lumen::embed::Value>,callback:crate::events::EventHandler)->lumen::embed::OpResult<()> {crate::window_globals::handler_set(ctx,&this.0,$event,callback,false)})*
-$(#[getter(name=$li)] fn $lg(ctx:&mut lumen::embed::Ctx,this:lumen_bind::This<lumen::embed::Value>)->lumen::embed::OpResult<lumen::embed::Value> {crate::window_globals::handler_get(ctx,&this.0,$le,true)}
-#[setter(name=$li)] fn $ls(ctx:&mut lumen::embed::Ctx,this:lumen_bind::This<lumen::embed::Value>,callback:crate::events::EventHandler)->lumen::embed::OpResult<()> {crate::window_globals::handler_set(ctx,&this.0,$le,callback,true)})*
-$(#[getter(name=$wi)] fn $wg(&self,ctx:&mut lumen::embed::Ctx,this:lumen_bind::This<lumen::embed::Value>)->lumen::embed::OpResult<lumen::embed::Value> {crate::window_globals::handler_get(ctx,&this.0,$we,false)}
-#[setter(name=$wi)] fn $ws(&self,ctx:&mut lumen::embed::Ctx,this:lumen_bind::This<lumen::embed::Value>,callback:crate::events::EventHandler)->lumen::embed::OpResult<()> {crate::window_globals::handler_set(ctx,&this.0,$we,callback,false)})*
+$(#[getter(name=$idl)] fn $getter(&self,ctx:&mut lumen_js::embed::Ctx,this:lumen_bind::This<lumen_js::embed::Value>)->lumen_js::embed::OpResult<lumen_js::embed::Value> {crate::window_globals::handler_get(ctx,&this.0,$event,false)}
+#[setter(name=$idl)] fn $setter(&self,ctx:&mut lumen_js::embed::Ctx,this:lumen_bind::This<lumen_js::embed::Value>,callback:crate::events::EventHandler)->lumen_js::embed::OpResult<()> {crate::window_globals::handler_set(ctx,&this.0,$event,callback,false)})*
+$(#[getter(name=$li)] fn $lg(ctx:&mut lumen_js::embed::Ctx,this:lumen_bind::This<lumen_js::embed::Value>)->lumen_js::embed::OpResult<lumen_js::embed::Value> {crate::window_globals::handler_get(ctx,&this.0,$le,true)}
+#[setter(name=$li)] fn $ls(ctx:&mut lumen_js::embed::Ctx,this:lumen_bind::This<lumen_js::embed::Value>,callback:crate::events::EventHandler)->lumen_js::embed::OpResult<()> {crate::window_globals::handler_set(ctx,&this.0,$le,callback,true)})*
+$(#[getter(name=$wi)] fn $wg(&self,ctx:&mut lumen_js::embed::Ctx,this:lumen_bind::This<lumen_js::embed::Value>)->lumen_js::embed::OpResult<lumen_js::embed::Value> {crate::window_globals::handler_get(ctx,&this.0,$we,false)}
+#[setter(name=$wi)] fn $ws(&self,ctx:&mut lumen_js::embed::Ctx,this:lumen_bind::This<lumen_js::embed::Value>,callback:crate::events::EventHandler)->lumen_js::embed::OpResult<()> {crate::window_globals::handler_set(ctx,&this.0,$we,callback,false)})*
 $d($d body)*}}}
 pub(crate) use bind_window_handlers;
 };
@@ -498,7 +498,7 @@ mod tests {
         match engine.eval_value(source).expect("valid event-handler test") {
             Ok(value) => value,
             Err(error) => match engine.describe_throw(error) {
-                lumen::Completion::Throw { name, message } => panic!("{name}: {message}"),
+                lumen_js::Completion::Throw { name, message } => panic!("{name}: {message}"),
                 _ => unreachable!("describe_throw returns a throw completion"),
             },
         }
@@ -607,7 +607,7 @@ mod tests {
             require(window.onresize===object,'adoption does not reactivate an ignored body source');
             true
         "#).expect("valid sandbox-handler guard").unwrap_or_else(|error|match engine.describe_throw(error) {
-            lumen::Completion::Throw{name,message}=>panic!("sandbox handler guard: {name}: {message}"),
+            lumen_js::Completion::Throw{name,message}=>panic!("sandbox handler guard: {name}: {message}"),
             _=>unreachable!("describe_throw returns a throw completion"),
         });
         assert!(matches!(value,Value::Bool(true)));
@@ -637,7 +637,7 @@ mod tests {
             true
         "#).expect("valid foreign handler source");
         match value {Ok(Value::Bool(true))=>(),Err(error)=>match engine.describe_throw(error){
-            lumen::Completion::Throw{name,message}=>panic!("{name}: {message}"),_=>unreachable!(),
+            lumen_js::Completion::Throw{name,message}=>panic!("{name}: {message}"),_=>unreachable!(),
         },_=>panic!("foreign handler assertion result")}
     }
 
@@ -792,7 +792,7 @@ mod tests {
         let engine = runtime.engine();
         let realm = crate::install(engine.ctx(),
             r#"<audio id="audio" onvolumechange="calls.push('content')"></audio>"#, 64).unwrap();
-        let evaluate = |engine: &mut lumen::Engine, source: &str| {
+        let evaluate = |engine: &mut lumen_js::Engine, source: &str| {
             engine.eval_value(source).expect("valid media-handler script")
                 .ok().expect("media-handler script threw")
         };

@@ -1,6 +1,6 @@
 # lumen-vm: the shared VM core
 
-Lumen runs several languages (JavaScript in `crates/lumen`, Python in `crates/lumen-py`, Luau in
+Lumen runs several languages (JavaScript in `crates/lumen-js`, Python in `crates/lumen-py`, Luau in
 `crates/lumen-luau`). Each engine used to have its own heap, collector, strings, containers,
 frames and coroutine machinery. `crates/lumen-vm` is the one implementation of those pieces;
 each language keeps only what is its semantics.
@@ -46,11 +46,11 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
   JIT front end is shared the same way: one translator for core ops, a per-language hook for
   extension ops, all over `lumen-codegen`.
 - **Performance gate.** No language may get slower. JS moves onto the shared loop only when its
-  benchmarks (`cargo bench -p lumen --bench engine`, the v8-v7 / Octane / ARES-6 scripts) are on
+  benchmarks (`cargo bench -p lumen-js --bench engine`, the v8-v7 / Octane / ARES-6 scripts) are on
   par with the baseline recorded at `54992c94`; until then its current loop stays. Python moves
   when its corpus timings are on par or better. Each step records before / after numbers.
 - **Coroutines are frame-based.** `exec::Coroutine` parks frames on the heap (as the JS bytecode
-  tier's `VmCoro` and Python generators do). JS's OS-thread `ThreadCoro` stays in `crates/lumen`
+  tier's `VmCoro` and Python generators do). JS's OS-thread `ThreadCoro` stays in `crates/lumen-js`
   as the tree-walker's fallback only.
 - **No copies.** Code moves from an engine into `lumen-vm`; the engine then uses it (type aliases
   such as `pub type Gc = lumen_vm::heap::Gc<Object>` keep call sites unchanged). Never leave two
@@ -256,7 +256,7 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
   `exec::depth_ceiling`; `TierCounters::entry_due` / `backedge_due` run at frame entry and at
   `JumpBack` / `ForNLoop` / `ForGenLoop`.
 - **Performance** (toy language of `crates/lumen-vm/tests/support/toy.rs`, `cargo bench -p
-  lumen-vm --bench bytecode --profile fast`, against `crates/lumen` at `--profile fast` with
+  lumen-vm --bench bytecode --profile fast`, against `crates/lumen-js` at `--profile fast` with
   `LUMEN_NO_JIT=1` on the same programs, Windows x86-64): fib(30) 105 ms vs 225-231 ms; a 10M-turn
   numeric loop 44 ms vs 124-130 ms; 1M closure calls 50 ms vs 93 ms. With the shared JIT (default
   tier-up, OSR into the loop) the numeric loop runs in 10 ms (JS JIT: 9 ms), fib(30) in 39-41 ms
@@ -640,7 +640,7 @@ the trap op before `debug::trap_op`, rather than as a `Debugger`, because `sys.s
 
 The way compiled JS runs: the JS-specific JIT and its native AOT tier are gone, and the JIT is
 the shared one (`lumen_vm::bytecode::jit`, policy from `Engine::set_jit_mode` /
-`LUMEN_VM_JIT`). Code: `crates/lumen/src/bytecode/shared{.rs,/translate.rs,/lang.rs,/ext.rs}`,
+`LUMEN_VM_JIT`). Code: `crates/lumen-js/src/bytecode/shared{.rs,/translate.rs,/lang.rs,/ext.rs}`,
 the JS emitters the shared JIT calls in `shared/emit{.rs,/layout.rs,/mem.rs}`.
 
 - **Front end.** The JS compiler is unchanged: each compiled `Chunk` is translated to a
@@ -713,7 +713,7 @@ the JS emitters the shared JIT calls in `shared/emit{.rs,/layout.rs,/mem.rs}`.
 
 ### Mechanisms of the deleted JS JIT: shared-JIT status
 
-The deleted JS JIT (formerly `crates/lumen/src/bytecode/jit/`; the file names below are its
+The deleted JS JIT (formerly `crates/lumen-js/src/bytecode/jit/`; the file names below are its
 files, recoverable from git history) is the checklist: a mechanism it had comes back as
 generic code in `lumen_vm::bytecode::jit` (a spec or hook the JS side fills). Ordered roughly
 by v8-v7 payoff.
@@ -1008,7 +1008,7 @@ generator's parked thread.
   `osmods`).
 ## Phases
 
-1. **Base (done).** Each module above is extracted from `crates/lumen` into `lumen-vm`, made generic,
+1. **Base (done).** Each module above is extracted from `crates/lumen-js` into `lumen-vm`, made generic,
    and JS switched to it through aliases.
 2. **Shared bytecode.** `bytecode` module and loop; Luau compiles to it first (no legacy loop to
    match; done), then JS behind the performance gate (opt-in, in progress), then Python (the only loop it has; the JIT is opt-in).

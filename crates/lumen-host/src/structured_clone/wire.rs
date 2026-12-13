@@ -2,7 +2,7 @@
 //! little-endian. Objects register in the memory table before their contents are written, so a
 //! repeat or a cycle is a back-reference (`T_REF` and an index).
 
-use lumen::embed::{OpError, OpResult};
+use lumen_js::embed::{OpError, OpResult};
 
 pub(super) const T_UNDEFINED: u8 = 0;
 pub(super) const T_NULL: u8 = 1;

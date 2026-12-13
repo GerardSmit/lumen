@@ -283,7 +283,7 @@ impl DomSlotElement {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
     fn check(engine: &mut Engine, source: &str) {
         match engine.eval_value(source).unwrap() {
             Ok(Value::Bool(true)) => (),

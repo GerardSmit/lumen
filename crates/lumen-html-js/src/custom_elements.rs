@@ -4,7 +4,7 @@
 //! in `lumen-html`. The hub is installed per JavaScript realm and attached to the document's
 //! mutation fanout, so custom-element reactions do not replace mutation/observer consumers.
 use super::*;
-use lumen::embed::{Deferred, JsFunction, JsHost};
+use lumen_js::embed::{Deferred, JsFunction, JsHost};
 use lumen_bind::{CtorRet, Host, IntoError};
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -543,7 +543,7 @@ impl DomCustomElementRegistry {
 // The JavaScript registry owns its definitions. Realm service lookup and the
 // queued delivery handle are weak, so an unreachable registry/document can be
 // collected while an author-retained registry still keeps its callbacks alive.
-impl lumen::embed::NativeIdentityOwner for DomCustomElementRegistry {
+impl lumen_js::embed::NativeIdentityOwner for DomCustomElementRegistry {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_identities(&self, _: u64, _: &mut dyn FnMut(&Value)) {}
     fn trace_native_values(&self, visit: &mut dyn FnMut(&Value)) {
@@ -593,7 +593,7 @@ impl CtorRet<JsHost, DomCustomElementRegistry> for RegistryConstructorResult {
 
 struct FormValueArgument(Option<Value>);
 impl<'a> lumen_bind::FromArg<'a,JsHost> for FormValueArgument {
-    fn from_arg(cx:&'a lumen::embed::ArgCx<'_>,value:&'a Value,_:lumen_bind::Slot)->Result<Self,Value> {
+    fn from_arg(cx:&'a lumen_js::embed::ArgCx<'_>,value:&'a Value,_:lumen_bind::Slot)->Result<Self,Value> {
         cx.before_js();cx.with_ctx(|ctx| {
             if matches!(value,Value::Null|Value::Undefined){return Ok(Self(None));}
             if lumen_host::blob::is_file(ctx,value)||lumen_host::blob::is_form_data(ctx,value){return Ok(Self(Some(value.clone())));}
@@ -604,7 +604,7 @@ impl<'a> lumen_bind::FromArg<'a,JsHost> for FormValueArgument {
 }
 struct ValidityFlags(lumen_html::forms::ValidityState);
 impl<'a> lumen_bind::FromArg<'a,JsHost> for ValidityFlags {
-    fn from_arg(cx:&'a lumen::embed::ArgCx<'_>,value:&'a Value,_:lumen_bind::Slot)->Result<Self,Value>{
+    fn from_arg(cx:&'a lumen_js::embed::ArgCx<'_>,value:&'a Value,_:lumen_bind::Slot)->Result<Self,Value>{
         cx.before_js();cx.with_ctx(|ctx| {
             let mut flags=lumen_html::forms::ValidityState::default();
             if matches!(value,Value::Null|Value::Undefined){return Ok(Self(flags));}
@@ -620,36 +620,36 @@ impl<'a> lumen_bind::FromArg<'a,JsHost> for ValidityFlags {
             Ok(Self(flags))
         })
     }
-    fn from_missing(_: &'a lumen::embed::ArgCx<'_>,_:lumen_bind::Slot)->Result<Self,Value>{Ok(Self(lumen_html::forms::ValidityState::default()))}
+    fn from_missing(_: &'a lumen_js::embed::ArgCx<'_>,_:lumen_bind::Slot)->Result<Self,Value>{Ok(Self(lumen_html::forms::ValidityState::default()))}
 }
 struct ValidationMessage(String);
 impl<'a> lumen_bind::FromArg<'a,JsHost> for ValidationMessage {
-    fn from_arg(cx:&'a lumen::embed::ArgCx<'_>,value:&'a Value,_:lumen_bind::Slot)->Result<Self,Value>{
+    fn from_arg(cx:&'a lumen_js::embed::ArgCx<'_>,value:&'a Value,_:lumen_bind::Slot)->Result<Self,Value>{
         if matches!(value,Value::Undefined){return Ok(Self(String::new()));}
         cx.before_js();cx.with_ctx(|ctx|ctx.coerce_string(value).map(|text|Self(text.to_string())))
     }
-    fn from_missing(_: &'a lumen::embed::ArgCx<'_>,_:lumen_bind::Slot)->Result<Self,Value>{Ok(Self(String::new()))}
+    fn from_missing(_: &'a lumen_js::embed::ArgCx<'_>,_:lumen_bind::Slot)->Result<Self,Value>{Ok(Self(String::new()))}
 }
 struct OptionalValidationAnchor(Option<Value>);
 impl<'a> lumen_bind::FromArg<'a,JsHost> for OptionalValidationAnchor {
-    fn from_arg(cx:&'a lumen::embed::ArgCx<'_>,value:&'a Value,_:lumen_bind::Slot)->Result<Self,Value>{
+    fn from_arg(cx:&'a lumen_js::embed::ArgCx<'_>,value:&'a Value,_:lumen_bind::Slot)->Result<Self,Value>{
         if matches!(value,Value::Undefined){return Ok(Self(None));}
         cx.with_ctx(|ctx|ctx.with_instance::<DomHtmlElement,_>(value,|_|()).map_err(|error|error.to_value(ctx)))?;
         Ok(Self(Some(value.clone())))
     }
-    fn from_missing(_: &'a lumen::embed::ArgCx<'_>,_:lumen_bind::Slot)->Result<Self,Value>{Ok(Self(None))}
+    fn from_missing(_: &'a lumen_js::embed::ArgCx<'_>,_:lumen_bind::Slot)->Result<Self,Value>{Ok(Self(None))}
 }
 
 pub(crate) struct AriaStringArgument(pub(crate) Option<String>);
 impl<'a> lumen_bind::FromArg<'a,JsHost> for AriaStringArgument {
-    fn from_arg(cx:&'a lumen::embed::ArgCx<'_>,value:&'a Value,_:lumen_bind::Slot)->Result<Self,Value>{
+    fn from_arg(cx:&'a lumen_js::embed::ArgCx<'_>,value:&'a Value,_:lumen_bind::Slot)->Result<Self,Value>{
         if matches!(value,Value::Null|Value::Undefined){return Ok(Self(None));}
         cx.before_js();cx.with_ctx(|ctx|ctx.coerce_string(value).map(|value|Self(Some(value.to_string()))))
     }
 }
 pub(crate) struct AriaElementArgument(pub(crate) Option<Vec<Value>>);
 impl<'a> lumen_bind::FromArg<'a,JsHost> for AriaElementArgument {
-    fn from_arg(cx:&'a lumen::embed::ArgCx<'_>,value:&'a Value,_:lumen_bind::Slot)->Result<Self,Value>{
+    fn from_arg(cx:&'a lumen_js::embed::ArgCx<'_>,value:&'a Value,_:lumen_bind::Slot)->Result<Self,Value>{
         if matches!(value,Value::Null|Value::Undefined){return Ok(Self(None));}
         cx.with_ctx(|ctx|ctx.with_instance::<DomElement,_>(value,|_|()).map_err(|error|error.to_value(ctx)))?;
         Ok(Self(Some(vec![value.clone()])))
@@ -657,7 +657,7 @@ impl<'a> lumen_bind::FromArg<'a,JsHost> for AriaElementArgument {
 }
 pub(crate) struct AriaElementsArgument(pub(crate) Option<Vec<Value>>);
 impl<'a> lumen_bind::FromArg<'a,JsHost> for AriaElementsArgument {
-    fn from_arg(cx:&'a lumen::embed::ArgCx<'_>,value:&'a Value,_:lumen_bind::Slot)->Result<Self,Value>{
+    fn from_arg(cx:&'a lumen_js::embed::ArgCx<'_>,value:&'a Value,_:lumen_bind::Slot)->Result<Self,Value>{
         if matches!(value,Value::Null|Value::Undefined){return Ok(Self(None));}
         cx.before_js();cx.with_ctx(|ctx| {
             let values=ctx.convert_iterable(value,MAX_REGISTRY_ENTRIES,|ctx,value| {
@@ -788,7 +788,7 @@ aria_properties! { $; strings[
 #[getter]
 fn states(&self,ctx:&mut Ctx)->OpResult<Value> {
     if let Some(value)=self.states.borrow().as_ref().and_then(WeakValue::upgrade){return Ok(value);}
-    let data=self.form.borrow_mut().states.get_or_insert_with(||Rc::new(RefCell::new(lumen::embed::DomStringSet::default()))).clone();
+    let data=self.form.borrow_mut().states.get_or_insert_with(||Rc::new(RefCell::new(lumen_js::embed::DomStringSet::default()))).clone();
     let value=ctx.new_instance(DomCustomStateSet{target:self.target.clone(),realm:self.realm.clone(),node:self.node,data});
     ctx.set_native_identity_owner::<DomCustomStateSet>(&value)?;
     self.states.replace(ctx.weak_value(&value));Ok(value)
@@ -891,7 +891,7 @@ pub(crate) struct DomElementInternals {
     states:RefCell<Option<WeakValue>>,
     aria:RefCell<Option<HashMap<&'static str,AriaContent>>>,
 }
-impl lumen::embed::NativeIdentityOwner for DomElementInternals {
+impl lumen_js::embed::NativeIdentityOwner for DomElementInternals {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_identities(&self, _: u64, _: &mut dyn FnMut(&Value)) {}
     fn trace_native_values(&self, visit: &mut dyn FnMut(&Value)) { visit(&self.target); self.form.borrow().trace_values(visit);if let Some(aria)=self.aria.borrow().as_ref(){for value in aria.values(){value.trace_values(visit);}} }
@@ -939,7 +939,7 @@ fn aria_reference_value(&self,ctx:&mut Ctx,key:&str,multiple:bool)->OpResult<Val
     if !multiple{return Ok(values.into_iter().next().unwrap_or(Value::Null));}
     let cached={let aria=self.aria.borrow();match aria.as_ref().and_then(|map|map.get(key)){Some(AriaContent::Reference(reference))=>reference.cached.clone(),_=>None}};
     if let Some((previous,cached))=cached {
-        if previous.len()==values.len() && previous.iter().zip(&values).all(|(a,b)|a.upgrade().is_some_and(|a|lumen::embed::object_identity(&a)==lumen::embed::object_identity(b))){return Ok(cached);}
+        if previous.len()==values.len() && previous.iter().zip(&values).all(|(a,b)|a.upgrade().is_some_and(|a|lumen_js::embed::object_identity(&a)==lumen_js::embed::object_identity(b))){return Ok(cached);}
     }
     let identities=values.iter().filter_map(|value|ctx.weak_value(value)).collect();
     let array=JsHost::from_list(ctx,values);ctx.freeze_native_object(&array);
@@ -961,9 +961,9 @@ pub(crate) struct DomCustomStateSet {
     target: Value,
     realm: Rc<DomRealm>,
     node: NodeId,
-    data: Rc<RefCell<lumen::embed::DomStringSet>>,
+    data: Rc<RefCell<lumen_js::embed::DomStringSet>>,
 }
-impl lumen::embed::NativeIdentityOwner for DomCustomStateSet {
+impl lumen_js::embed::NativeIdentityOwner for DomCustomStateSet {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_identities(&self, _:u64, _: &mut dyn FnMut(&Value)) {}
     fn trace_native_values(&self, visit:&mut dyn FnMut(&Value)) {visit(&self.target);}
@@ -1002,12 +1002,12 @@ impl DomCustomStateSet {
 #[lumen_bind::class(name = "CustomStateSetIterator")]
 pub(crate) struct DomCustomStateIterator {
     pub(crate) owner:Value,
-    pub(crate) data:Rc<RefCell<lumen::embed::DomStringSet>>,
+    pub(crate) data:Rc<RefCell<lumen_js::embed::DomStringSet>>,
     pub(crate) cursor:Cell<u64>,
     pub(crate) done:Cell<bool>,
     pub(crate) entries:bool,
 }
-impl lumen::embed::NativeIdentityOwner for DomCustomStateIterator {
+impl lumen_js::embed::NativeIdentityOwner for DomCustomStateIterator {
     const TRACES_NATIVE_VALUES: bool=true;
     fn trace_native_identities(&self,_:u64,_:&mut dyn FnMut(&Value)){}
     fn trace_native_values(&self,visit:&mut dyn FnMut(&Value)){visit(&self.owner);}
@@ -1975,7 +1975,7 @@ let constructor=ctx.class_constructor::<DomCustomStateSet>();
 let prototype=ctx.member_get(&constructor,"prototype").map_err(OpError::thrown)?;
 let values=ctx.member_get(&prototype,"values").map_err(OpError::thrown)?;
 ctx.member_set(&prototype,"keys",values).map_err(OpError::thrown)?;
-    ctx.op_state().put(lumen::embed::NativeOperationHooks {
+    ctx.op_state().put(lumen_js::embed::NativeOperationHooks {
         begin: begin_reaction_scope, end: end_reaction_scope, abort: abort_reaction_scope,
     });
     let hub = CustomElementHub::new(realm, ctx.deferred_microtasks());
@@ -2752,7 +2752,7 @@ fn construct_for_superclass(
     let prototype = if matches!(prototype, Value::Obj(_)) {
         prototype
     } else {
-        let function = lumen::embed::JsFunction::from_value(target)
+        let function = lumen_js::embed::JsFunction::from_value(target)
             .ok_or_else(|| OpError::new("TypeError", "new.target is not a constructor"))?;
         let target_realm = ctx.function_host_realm(&function).map_err(OpError::thrown)?;
         ctx.with_host_realm(&target_realm, |ctx| {
@@ -2920,7 +2920,7 @@ impl HtmlElementCtor {
 macro_rules! custom_ctor_ret {
     ($ty:ty, $interface:literal) => {
         impl CtorRet<JsHost, $ty> for HtmlElementCtor {
-            fn into_ctor(self, cx: &lumen::embed::ArgCx<'_>) -> Result<Value, Value> {
+            fn into_ctor(self, cx: &lumen_js::embed::ArgCx<'_>) -> Result<Value, Value> {
                 <JsHost as Host>::with_ctx(cx, |ctx: &mut Ctx| self.into_ctor_for(ctx, $interface))
             }
         }
@@ -3566,7 +3566,7 @@ mod tests {
     }
 
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
 
     fn eval(engine: &mut Engine, source: &str) -> Value {
         match engine.eval_value(source).unwrap() {

@@ -76,7 +76,7 @@ const ERROR_SHIM_AOT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/error_sh
 pub(crate) fn run_aot(
     engine: &mut Engine,
     blob: &'static [u8],
-) -> Result<lumen::Completion, lumen::ParseError> {
+) -> Result<lumen_js::Completion, lumen_js::ParseError> {
     let tier = engine.tier();
     engine.set_tier(lumen_host::Tier::Interp);
     let result = lumen_host::load_glue(engine, blob);
@@ -106,7 +106,7 @@ fn install_browser_timers(ctx: &mut Ctx) -> Result<(), Value> {
     lumen_timers::install_browser(ctx, lumen_timers::BrowserHooks {
         capture: |ctx, _, _| Ok(ctx.current_classic_script_context().unwrap_or_else(|| ctx.default_classic_script_context())),
         eligible: |_| true,
-        script: |ctx, source, context| ctx.run_classic_script(source, context).map(|_| ()).map_err(lumen::embed::abrupt_value),
+        script: |ctx, source, context| ctx.run_classic_script(source, context).map(|_| ()).map_err(lumen_js::embed::abrupt_value),
         report: |ctx, error| lumen_html_js::DomRealm::report_browser_exception(ctx, error).is_some(),
     }).map_err(|error| error.to_value(ctx))
 }
@@ -188,8 +188,8 @@ pub enum RealmExit {
 /// event loop if it is blocked waiting for I/O, a timer or a worker. The loop then unwinds with
 /// the same termination an interrupt raised inside JS gives, stops the realm's workers and
 /// closes its sockets and listeners. Interrupting is permanent for the realm.
-pub use lumen::limits::InterruptHandle;
-use lumen::limits::InterruptSubscription;
+pub use lumen_js::limits::InterruptHandle;
+use lumen_js::limits::InterruptSubscription;
 
 /// The wake-up that carries a signal for the realm's own `process.on` listeners: its payload is
 /// the signal number.
@@ -507,7 +507,7 @@ impl Runtime {
         let (tx, rx) = mpsc::channel();
         let tx = CompletionTx::new(tx);
         let pool = ThreadPool::new(tx.clone());
-        lumen::set_tail_calls(false);
+        lumen_js::set_tail_calls(false);
         let mut engine = Engine::new();
         engine.set_jsx_options_loader(|filename, defaults| {
             tsconfig::load_jsx_for(std::path::Path::new(filename), defaults)
@@ -674,7 +674,7 @@ impl Runtime {
         if let Some(t0) = boot {
             eprintln!("[startup] runtime built    {:?}", t0.elapsed());
         }
-        lumen::memstats::phase("runtime built");
+        lumen_js::memstats::phase("runtime built");
         lumen_host::perf::mark(lumen_host::perf::Milestone::BootstrapComplete);
         #[cfg(all(feature = "parallel", feature = "compiler", not(target_os = "none")))]
         parallel::install(&mut engine);
@@ -742,13 +742,13 @@ impl Runtime {
     /// namespaces, and wrapper functions. Node and process providers are intentionally excluded.
     pub fn install_browser_realm(
         &mut self,
-        realm: &lumen::embed::RealmHandle,
+        realm: &lumen_js::embed::RealmHandle,
     ) -> Result<(), String> {
         lumen_host::install_registered_host_realm(self.engine.ctx(), realm)
     }
 
     /// Commit a browser's top-level realm between owner-loop turns.
-    pub fn replace_browser_root_realm(&mut self, realm: &lumen::embed::RealmHandle) -> Result<(), String> {
+    pub fn replace_browser_root_realm(&mut self, realm: &lumen_js::embed::RealmHandle) -> Result<(), String> {
         if self.root_providers != RootProviders::Browser { return Err("root realm replacement requires browser providers".into()); }
         self.engine.ctx().replace_root_host_realm(realm).map(|_| ()).map_err(|error| error.to_string())
     }
@@ -758,7 +758,7 @@ impl Runtime {
     /// The timer heap remains shared by the runtime; this removes only entries created while
     /// `realm` was the active timer-global realm and drops their callback values immediately.
     /// It deliberately does not cancel other async tasks or retained JavaScript callbacks.
-    pub fn cancel_timers_for_realm(&mut self, realm: &lumen::embed::RealmHandle) -> usize {
+    pub fn cancel_timers_for_realm(&mut self, realm: &lumen_js::embed::RealmHandle) -> usize {
         self.engine
             .ctx()
             .host_mut::<lumen_timers::Timers>()
@@ -769,7 +769,7 @@ impl Runtime {
     /// Cancel pending async settlements admitted by a browser realm being navigated or
     /// discarded. This releases their JavaScript callbacks immediately; underlying native I/O
     /// may still finish, but its completion will be ignored by the shared task registry.
-    pub fn cancel_tasks_for_realm(&mut self, realm: &lumen::embed::RealmHandle) -> usize {
+    pub fn cancel_tasks_for_realm(&mut self, realm: &lumen_js::embed::RealmHandle) -> usize {
         self.engine
             .ctx()
             .host_mut::<TaskRegistry>()
@@ -788,7 +788,7 @@ impl Runtime {
     /// Register native user-agent task admission for one live browser document.
     /// The sink should retain its document weakly; no Runtime/Engine is captured.
     pub fn set_browser_rejection_sink(
-        &mut self, owner: &lumen::embed::RealmHandle,
+        &mut self, owner: &lumen_js::embed::RealmHandle,
         sink: impl Fn(&mut Ctx, Vec<BrowserRejectionEvent>, BrowserRejectionDelivery) -> Vec<Value> + 'static,
     ) {
         self.browser_rejections.set_sink(&mut self.engine, owner, Rc::new(sink));
@@ -833,7 +833,7 @@ impl Runtime {
 
     fn run_worker_rejection_task(&mut self, task: lumen_html_js::BrowserRejectionTask) {
         let delivery = self.browser_rejections.delivery();
-        let result: Result<(), lumen::embed::OpError> = lumen_html_js::run_rejection_task(self.engine.ctx(), &delivery, task, |ctx, kind, promise, reason| {
+        let result: Result<(), lumen_js::embed::OpError> = lumen_html_js::run_rejection_task(self.engine.ctx(), &delivery, task, |ctx, kind, promise, reason| {
             lumen_host::workers::dispatch_rejection(ctx, kind, promise, reason)
         });
         if let Err(error) = result {
@@ -858,7 +858,7 @@ impl Runtime {
     /// queued for their own host task pumps.
     pub fn take_browser_rejection_events_for_realm(
         &mut self,
-        realm: &lumen::embed::RealmHandle,
+        realm: &lumen_js::embed::RealmHandle,
     ) -> Vec<BrowserRejectionEvent> {
         self.browser_rejections.take_events_for_realm(&mut self.engine, realm)
     }
@@ -867,7 +867,7 @@ impl Runtime {
     /// A weak global marker also suppresses promises that reject after this call.
     pub fn cancel_browser_rejection_events_for_realm(
         &mut self,
-        realm: &lumen::embed::RealmHandle,
+        realm: &lumen_js::embed::RealmHandle,
     ) -> usize {
         self.browser_rejections.cancel_for_realm(&mut self.engine, realm)
     }
@@ -880,7 +880,7 @@ impl Runtime {
         source: &str,
         record_key: &str,
         module_url: &str,
-    ) -> Result<lumen::ModuleEvaluationHandle, lumen::ParseError> {
+    ) -> Result<lumen_js::ModuleEvaluationHandle, lumen_js::ParseError> {
         let (loader, cache) = self.make_cached_module_loader();
         let result = self
             .engine
@@ -900,7 +900,7 @@ impl Runtime {
         record_key: &str,
         module_url: &str,
         prefetched: PrefetchedModuleResources,
-    ) -> Result<lumen::ModuleEvaluationHandle, lumen::ParseError> {
+    ) -> Result<lumen_js::ModuleEvaluationHandle, lumen_js::ParseError> {
         self.eval_module_pending_with_prefetched_resources_and_base(
             source, record_key, module_url, module_url, prefetched,
         )
@@ -916,7 +916,7 @@ impl Runtime {
         module_url: &str,
         resolution_url: &str,
         prefetched: PrefetchedModuleResources,
-    ) -> Result<lumen::ModuleEvaluationHandle, lumen::ParseError> {
+    ) -> Result<lumen_js::ModuleEvaluationHandle, lumen_js::ParseError> {
         self.eval_module_pending_with_prefetched_resources_and_context(source, record_key, module_url, resolution_url, prefetched, None)
     }
 
@@ -928,8 +928,8 @@ impl Runtime {
         module_url: &str,
         resolution_url: &str,
         prefetched: PrefetchedModuleResources,
-        context: Option<std::rc::Rc<lumen::ClassicScriptContext>>,
-    ) -> Result<lumen::ModuleEvaluationHandle, lumen::ParseError> {
+        context: Option<std::rc::Rc<lumen_js::ClassicScriptContext>>,
+    ) -> Result<lumen_js::ModuleEvaluationHandle, lumen_js::ParseError> {
         let builtins = self.builtin_modules();
         let fetch_config = self
             .engine
@@ -943,7 +943,7 @@ impl Runtime {
             fetch_config,
             prefetched,
         );
-        let evaluate = |engine: &mut lumen::Engine| engine.eval_module_attrs_pending_with_base(
+        let evaluate = |engine: &mut lumen_js::Engine| engine.eval_module_attrs_pending_with_base(
             source, record_key, module_url, resolution_url, loader,
         );
         let result = match context {
@@ -965,13 +965,13 @@ impl Runtime {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn prepare_browser_module_loader(&mut self, client: BrowserModuleClient, prefetched: PrefetchedModuleResources,
         violations: std::sync::Arc<std::sync::Mutex<Vec<lumen_common::csp::Violation>>>)
-        -> std::rc::Rc<dyn Fn(lumen::ModuleFetchRequest) -> Option<lumen::ModuleFetchResult>> {
+        -> std::rc::Rc<dyn Fn(lumen_js::ModuleFetchRequest) -> Option<lumen_js::ModuleFetchResult>> {
         self.prepare_browser_module_loader_with_client(move ||Some(client.clone()), prefetched, violations)
     }
     #[cfg(not(target_arch = "wasm32"))]
     pub fn prepare_browser_module_loader_with_client(&mut self, client: impl Fn() -> Option<BrowserModuleClient> + 'static,
         prefetched: PrefetchedModuleResources, violations: std::sync::Arc<std::sync::Mutex<Vec<lumen_common::csp::Violation>>>)
-        -> std::rc::Rc<dyn Fn(lumen::ModuleFetchRequest) -> Option<lumen::ModuleFetchResult>> {
+        -> std::rc::Rc<dyn Fn(lumen_js::ModuleFetchRequest) -> Option<lumen_js::ModuleFetchResult>> {
         let config = self.engine.ctx().op_state().get::<lumen_web::FetchConfig>().cloned().unwrap_or_default();
         let captured_map=self.engine.ctx().import_map_for_host();
         std::rc::Rc::new(esm::make_browser_module_loader(move|| {
@@ -1012,7 +1012,7 @@ impl Runtime {
     /// `__filename`/`require` in scope), then loop to quiescence. `Err` is the rendered
     /// uncaught error. This is what the CLI uses for `lumen-cli file.js`.
     pub fn run_main(&mut self, path: &str) -> Result<(), String> {
-        let _mem = lumen::memstats::enter(lumen::memstats::Cat::Runtime);
+        let _mem = lumen_js::memstats::enter(lumen_js::memstats::Cat::Runtime);
         self.run_main_from(path, None)
     }
 
@@ -1117,7 +1117,7 @@ impl Runtime {
     /// (and the `node:` builtins), then the loop runs to quiescence so top-level `await`,
     /// timers, and I/O settle. `Err` is the rendered uncaught error.
     pub fn run_module(&mut self, path: &str) -> Result<(), String> {
-        let _mem = lumen::memstats::enter(lumen::memstats::Cat::Runtime);
+        let _mem = lumen_js::memstats::enter(lumen_js::memstats::Cat::Runtime);
         let source = lumen_host::sysfs::read_to_string(path)
             .map_err(|e| format!("cannot read {path}: {e}"))?;
         let source = import_source_text(source);
@@ -1131,7 +1131,7 @@ impl Runtime {
     /// Run `source` as an ES module identified by `key` (relative imports resolve against it),
     /// then the loop to quiescence. `--input-type=module` eval and piped stdin use this.
     pub fn run_module_source(&mut self, source: &str, key: &str) -> Result<(), String> {
-        let _mem = lumen::memstats::enter(lumen::memstats::Cat::Runtime);
+        let _mem = lumen_js::memstats::enter(lumen_js::memstats::Cat::Runtime);
         self.run_module_text(&import_source_text(source.to_string()), key)
     }
 
@@ -1144,7 +1144,7 @@ impl Runtime {
         if let Some(t0) = t_eval {
             report_load_stats("entry module evaluated", t0);
         }
-        lumen::memstats::phase("entry module evaluated");
+        lumen_js::memstats::phase("entry module evaluated");
         match result {
             Ok(Completion::Value(_)) => {
                 self.run_entry_loop();
@@ -1173,8 +1173,8 @@ impl Runtime {
     /// disk resolution (bare packages from the current directory's `node_modules`). `Err` is the
     /// rendered uncaught error.
     #[cfg(feature = "compiler")]
-    pub fn run_precompiled(&mut self, blob: &lumen::Precompiled) -> Result<(), String> {
-        let _mem = lumen::memstats::enter(lumen::memstats::Cat::Runtime);
+    pub fn run_precompiled(&mut self, blob: &lumen_js::Precompiled) -> Result<(), String> {
+        let _mem = lumen_js::memstats::enter(lumen_js::memstats::Cat::Runtime);
         let loader = self.make_module_loader();
         self.engine.set_module_loader_attrs(loader);
         let t_load = lumen_host::startup_timing().then(Instant::now);
@@ -1200,13 +1200,13 @@ impl Runtime {
     }
 
     #[cfg(not(feature = "compiler"))]
-    pub fn run_precompiled(&mut self, _: &lumen::Precompiled) -> Result<(), String> {
+    pub fn run_precompiled(&mut self, _: &lumen_js::Precompiled) -> Result<(), String> {
         Err("precompiled programs require the compiler feature".into())
     }
 
     #[cfg(feature = "compiler")]
     pub fn run_precompiled_owned(&mut self, bytes: std::sync::Arc<[u8]>) -> Result<(), String> {
-        self.run_precompiled(&lumen::Precompiled::from_bytes(bytes))
+        self.run_precompiled(&lumen_js::Precompiled::from_bytes(bytes))
     }
 
     #[cfg(not(feature = "compiler"))]
@@ -1229,16 +1229,16 @@ impl Runtime {
         self.engine.set_import_base(base);
         let result = if is_module {
             let loader = self.make_module_loader();
-            let context = Rc::new(lumen::ClassicScriptContext { base_url: base.to_owned(),
+            let context = Rc::new(lumen_js::ClassicScriptContext { base_url: base.to_owned(),
                 credentials_mode: "same-origin".into(), ..Default::default() });
             self.engine.with_classic_script_context(context, |engine| engine.eval_module_attrs(source, base, loader))
         } else {
-            let context = Rc::new(lumen::ClassicScriptContext { base_url: base.to_owned(),
+            let context = Rc::new(lumen_js::ClassicScriptContext { base_url: base.to_owned(),
                 credentials_mode: "same-origin".into(), ..Default::default() });
             let result = self.engine.ctx().run_classic_script(source, context);
             Ok(match result {
                 Ok(_) => Completion::Value(String::new()),
-                Err(error) => self.engine.describe_throw(lumen::embed::abrupt_value(error)),
+                Err(error) => self.engine.describe_throw(lumen_js::embed::abrupt_value(error)),
             })
         };
         // Drain the checkpoint from top-level code, but not the macrotask loop.
@@ -1363,7 +1363,7 @@ impl Runtime {
     /// Evaluate a script, then run the event loop until quiescent — timers fired, spawned
     /// work completed, promise queue empty.
     pub fn eval(&mut self, src: &str) -> Result<Completion, lumen_host::ParseError> {
-        let _mem = lumen::memstats::enter(lumen::memstats::Cat::Runtime);
+        let _mem = lumen_js::memstats::enter(lumen_js::memstats::Cat::Runtime);
         let result = self.engine.eval(src, false);
         self.run_to_completion();
         match (result, self.fatal_error.take()) {
@@ -1903,7 +1903,7 @@ impl Runtime {
             let Some(document)=self.browser_stylesheet_documents.borrow()[index].upgrade() else {continue};
             if document.is_document_destroyed() {continue}
             let Ok(owner)=document.child_realm_handle() else {continue};
-            let work=|ctx:&mut lumen::embed::Ctx| {
+            let work=|ctx:&mut lumen_js::embed::Ctx| {
                 let count = document.queue_stylesheet_tasks(ctx).map_err(|error|error.to_value(ctx))?;
                 let objects = document.queue_object_tasks(ctx).map_err(|error|error.to_value(ctx))?;
                 Ok::<_,Value>(count + objects)
@@ -2171,7 +2171,7 @@ impl Runtime {
 
     /// Fire a timer with the registering realm's global-this value. The callback's lexical
     /// realm is still selected by the engine from the callback object itself.
-    fn fire_timer(&mut self, callback: &Value, args: &[Value], owner: &lumen::embed::RealmHandle) {
+    fn fire_timer(&mut self, callback: &Value, args: &[Value], owner: &lumen_js::embed::RealmHandle) {
         let this = self
             .engine
             .ctx()
@@ -2197,7 +2197,7 @@ impl Runtime {
             self.checkpoint();
         }
         let owner=if self.root_providers==RootProviders::Browser {
-            lumen::embed::JsFunction::from_value(callback.clone())
+            lumen_js::embed::JsFunction::from_value(callback.clone())
                 .and_then(|function|self.engine.ctx().function_host_realm(&function).ok())
                 .or_else(||Some(self.engine.ctx().current_host_realm()))
         } else {None};
@@ -2222,7 +2222,7 @@ impl Runtime {
         self.report_fatal(error, "Uncaught", "uncaughtException");
     }
 
-    fn report_uncaught_in_realm(&mut self,error:&Value,owner:&lumen::embed::RealmHandle) {
+    fn report_uncaught_in_realm(&mut self,error:&Value,owner:&lumen_js::embed::RealmHandle) {
         if self.root_providers==RootProviders::Browser {
             let reported=self.engine.ctx().with_host_realm(owner,|ctx|
                 lumen_html_js::DomRealm::report_browser_exception(ctx,error.clone()));
@@ -2286,7 +2286,7 @@ impl Runtime {
         let ts_text = member(ctx, "code")
             .filter(|c| c.ends_with("_TYPESCRIPT_SYNTAX"))
             .and_then(|code| {
-                member(ctx, "stack").map(|s| lumen::typescript::node_uncaught_text(&s, &code))
+                member(ctx, "stack").map(|s| lumen_js::typescript::node_uncaught_text(&s, &code))
             });
         let line = match ts_text {
             Some(t) => t,
@@ -2539,8 +2539,8 @@ mod tests;
 
 /// `LUMEN_STARTUP_TIMING` report: wall time since `t0`, plus the module-load counters.
 fn report_load_stats(what: &str, t0: Instant) {
-    let (pms, pn, pb) = lumen::load_stats::get(&lumen::load_stats::PARSE);
-    let (fms, fn_, _) = lumen::load_stats::get(&lumen::load_stats::FETCH);
+    let (pms, pn, pb) = lumen_js::load_stats::get(&lumen_js::load_stats::PARSE);
+    let (fms, fn_, _) = lumen_js::load_stats::get(&lumen_js::load_stats::FETCH);
     eprintln!(
         "[startup] {what} {:?} (parse/decode {pms:.1} ms, {pn} modules, {pb} bytes; fetch {fms:.1} ms, {fn_} loads)",
         t0.elapsed()
@@ -2553,7 +2553,7 @@ static TRACE_ATOMICS_WAIT: std::sync::atomic::AtomicBool =
 /// Print each `Atomics.wait` step of `engine` the way Node's `--trace-atomics-wait` does; the
 /// thread id is Node's (0 for the main thread, a worker's `threadId` otherwise).
 pub(crate) fn install_atomics_wait_trace(engine: &mut Engine, thread_id: u64) {
-    use lumen::AtomicsWaitPhase::*;
+    use lumen_js::AtomicsWaitPhase::*;
     engine.set_atomics_wait_hook(Some(Box::new(move |event| {
         let call = format!(
             "[Thread {thread_id}] Atomics.wait({:#x} + {:x}, {}, {})",

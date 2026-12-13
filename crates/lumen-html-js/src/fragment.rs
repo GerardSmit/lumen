@@ -309,7 +309,7 @@ pub(crate) fn checkpoint(ctx: &mut Ctx, realm: &Rc<DomRealm>, final_parser_turn:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
     struct NoText;
     impl lumen_html::paint::TextShaper for NoText {
         fn shape(&self,_:&str,_:f32)->Result<lumen_html::paint::ShapedRun,()> { Err(()) }

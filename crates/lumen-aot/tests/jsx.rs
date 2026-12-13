@@ -1,4 +1,4 @@
-use lumen::{Completion, Engine, Precompiled};
+use lumen_js::{Completion, Engine, Precompiled};
 
 static TSX: Precompiled = lumen_aot::include_js!(entry = "tests/tsx/main.tsx");
 static COMPILED: Precompiled = lumen_aot::include_js!(entry = "tests/tsx/compiled.tsx");

@@ -1,4 +1,4 @@
-use lumen::embed::Value;
+use lumen_js::embed::Value;
 
 #[test]
 fn xml_prefixed_template_fragment_contents_are_real_and_namespace_aware() {
@@ -139,7 +139,7 @@ fn adjacent_node_insertion_preserves_identity_adoption_and_literal_text() {
 
 #[test]
 fn adjacent_markup_reclaims_failed_fragment_allocations() {
-    let mut engine = lumen::Engine::new();
+    let mut engine = lumen_js::Engine::new();
     let realm =
         lumen_html_js::install(engine.ctx(), "<!doctype html><main id=host></main>", 24).unwrap();
     let initial = realm.with_session(|session| session.document().node_count());
@@ -187,7 +187,7 @@ fn adjacent_markup_reclaims_failed_fragment_allocations() {
 
 #[test]
 fn adjacent_markup_uses_shared_context_parser_and_preserves_existing_nodes() {
-    let mut engine = lumen::Engine::new();
+    let mut engine = lumen_js::Engine::new();
     lumen_html_js::install(engine.ctx(),
         "<!doctype html><main><div id='host'><span id='seed'>seed</span></div><table></table><svg></svg><template></template><textarea></textarea></main>",
         256).unwrap();

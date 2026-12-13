@@ -1,4 +1,4 @@
-use lumen::embed::Value;
+use lumen_js::embed::Value;
 
 #[test]
 fn static_node_list_index_of_preserves_length_prototype_identity_and_coercion() {

@@ -1,8 +1,8 @@
 //! Focused regression contracts for HTML forms collection, disabledness, and
 //! date conversion behavior.
 
-use lumen::Engine;
-use lumen::embed::Value;
+use lumen_js::Engine;
+use lumen_js::embed::Value;
 use lumen_runtime::Runtime;
 
 fn eval(engine: &mut Engine, source: &str) -> Value {

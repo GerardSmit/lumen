@@ -9,7 +9,7 @@
 
 use super::*;
 use crate::realm_services::RealmServices;
-use lumen::embed::{Deferred, JsFunction, JsHost, Promise, Slot, WeakValue};
+use lumen_js::embed::{Deferred, JsFunction, JsHost, Promise, Slot, WeakValue};
 use lumen_bind::{FromArg, Host};
 use std::time::Instant;
 use std::{cell::RefCell, collections::{HashMap, VecDeque}, rc::Rc, time::Duration};
@@ -2126,7 +2126,7 @@ fn visible_element_center(realm: &Rc<DomRealm>, node: NodeId) -> OpResult<(f64, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
 
     fn eval_value(engine: &mut Engine, source: &str) -> Value {
         match engine.eval_value(source).expect("valid action fixture") {
@@ -2775,7 +2775,7 @@ struct PointerCoordinates {
 
 impl<'a> FromArg<'a, JsHost> for PointerCoordinates {
     fn from_arg(
-        cx: &'a lumen::embed::ArgCx<'_>,
+        cx: &'a lumen_js::embed::ArgCx<'_>,
         value: &'a Value,
         _at: Slot,
     ) -> Result<Self, Value> {

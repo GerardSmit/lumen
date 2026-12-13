@@ -80,7 +80,7 @@ fn native_fn_survives_the_bytecode_tier() {
     // The embed hooks must work on every execution tier (a native call from bytecode
     // frames goes through the same Callable::Native dispatch, but verify, don't assume).
     let mut engine = Engine::new();
-    engine.set_tier(lumen::bytecode::Tier::Bytecode);
+    engine.set_tier(lumen_js::bytecode::Tier::Bytecode);
     engine.set_tier_threshold(0);
     engine.define_global("hostAdd", 2, host_add);
     assert_eq!(
@@ -242,7 +242,7 @@ mod owner_loop_tests {
     #[lumen_bind::module(name = "nativeTest")]
     mod native_test {
         use super::*;
-        use lumen::embed::OpResult;
+        use lumen_js::embed::OpResult;
 
         /// A pair whose first end delivers to `target` natively; returns the other end's id.
         #[op(name = "open")]

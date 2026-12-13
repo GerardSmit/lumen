@@ -4,11 +4,11 @@ fn run_in_web_realm(name: &'static str, source: &'static str) {
         .name(name.into())
         .stack_size(16 * 1024 * 1024)
         .spawn(move || {
-            let mut engine = lumen::Engine::new();
+            let mut engine = lumen_js::Engine::new();
             lumen_host::install(&mut engine, &[lumen_web::extension()]);
             match engine.eval(source, false).expect("parse web realm contract") {
-                lumen::Completion::Value(value) => assert_eq!(value, "true"),
-                lumen::Completion::Throw { name, message } => panic!("{name}: {message}"),
+                lumen_js::Completion::Value(value) => assert_eq!(value, "true"),
+                lumen_js::Completion::Throw { name, message } => panic!("{name}: {message}"),
             }
         })
         .unwrap()

@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use lumen::embed::SharedBufferHandle;
+use lumen_js::embed::SharedBufferHandle;
 
 use super::parse::{FuncType, MAX_MEMORY_PAGES, MAX_TABLE_SIZE, Module, ValType};
 

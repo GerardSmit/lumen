@@ -1463,7 +1463,7 @@ mod tests {
 
     #[test]
     fn specification_window_platform_path_alias_controls_at_target_identity_and_callback_receiver() {
-        let mut engine=lumen::Engine::new();
+        let mut engine=lumen_js::Engine::new();
         crate::globals::<super::super::bindings::Module>(engine.ctx()).ok().expect("event globals");
         let hooks=Rc::new(AliasPath(RefCell::new(None)));
         let data=TargetData::new(Some(hooks.clone()));
@@ -1511,7 +1511,7 @@ mod tests {
     }
     #[test]
     fn specification_window_shared_activation_phases_surround_dispatch_and_reset_event_state() {
-        let mut engine=lumen::Engine::new();
+        let mut engine=lumen_js::Engine::new();
         crate::globals::<super::super::bindings::Module>(engine.ctx()).ok().expect("event globals");
         let target=engine.ctx().new_instance(EventTarget::from_data(TargetData::new(Some(Rc::new(PhaseHooks)))));
         let global=engine.ctx().global_this_value();

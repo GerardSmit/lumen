@@ -1,5 +1,5 @@
 //! `jsloop <which> <iters>`: one JS loop calling an op, for instruction counts.
-use lumen::Engine;
+use lumen_js::Engine;
 use lumen_ext_demo::install;
 
 fn main() {

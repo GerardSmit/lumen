@@ -1,4 +1,4 @@
-use lumen::embed::Value;
+use lumen_js::embed::Value;
 
 #[test]
 fn literal_colon_element_names_remain_distinct_across_clone_import_and_adoption() {

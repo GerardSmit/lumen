@@ -4,7 +4,7 @@
 //! host attached, construction fails instead of returning a fake connection.
 
 use super::*;
-use lumen::embed::{JsObject, Promise, This};
+use lumen_js::embed::{JsObject, Promise, This};
 use std::{cell::RefCell, collections::HashMap};
 
 #[derive(Clone, Debug)]
@@ -989,7 +989,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> OpResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
 
     #[derive(Default)]
     struct FakeHost {

@@ -2,7 +2,7 @@
 //! (`crypto.Certificate`). Certificate reading, the name and time text formats and PEM framing are
 //! shared (`lumen_common::x509`); signatures and key checks use the RustCrypto crates.
 
-use lumen::embed::OpError;
+use lumen_js::embed::OpError;
 use lumen_common::codec::{self, Padding};
 use lumen_common::pem::{self, PemError};
 use lumen_common::x509::*;

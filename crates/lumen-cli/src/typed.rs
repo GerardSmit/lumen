@@ -14,9 +14,9 @@
 
 use std::path::{Path, PathBuf};
 
-use lumen::typescript::strip_types;
+use lumen_js::typescript::strip_types;
 #[cfg(feature = "typed")]
-use lumen::typescript::{analyze, dump_facts, report_json, report_text, AnalyzeOptions, Lang};
+use lumen_js::typescript::{analyze, dump_facts, report_json, report_text, AnalyzeOptions, Lang};
 #[cfg(feature = "typed")]
 use lumen_runtime::tsconfig;
 

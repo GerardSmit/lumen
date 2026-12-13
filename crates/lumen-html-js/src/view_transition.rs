@@ -1,8 +1,8 @@
 //! View-transition promises belong to the native transition, never to an
 //! author-replaced Promise constructor or `then` method.
 use super::*;
-use lumen::embed::JsFunction;
-use lumen::embed::{Deferred, NativeIdentityOwner};
+use lumen_js::embed::JsFunction;
+use lumen_js::embed::{Deferred, NativeIdentityOwner};
 use lumen_bind::This;
 use lumen_html::render_capture::ReservedImageData;
 use lumen_html::{
@@ -238,7 +238,7 @@ struct TransitionState {
     scope_root: Option<NodeId>,
     captures: Vec<CapturedElement>,
     roles: Vec<Role>,
-    types: Rc<RefCell<lumen::embed::DomStringSet>>,
+    types: Rc<RefCell<lumen_js::embed::DomStringSet>>,
     types_wrapper: Option<Value>,
     wait_pending: usize,
     new_frame_id: Option<u64>,
@@ -367,7 +367,7 @@ impl DomViewTransition {
 
 #[lumen_bind::class(name = "ViewTransitionTypeSet", hint(js(webidl)))]
 pub struct DomViewTransitionTypeSet {
-    data: Rc<RefCell<lumen::embed::DomStringSet>>,
+    data: Rc<RefCell<lumen_js::embed::DomStringSet>>,
 }
 
 /// The `ViewTransitionTypeSet` interface object, with `keys` aliased to
@@ -466,7 +466,7 @@ fn new_transition(ctx: &mut Ctx, callback: Option<Value>) -> OpResult<Value> {
             scope_root: None,
             captures: Vec::new(),
             roles: Vec::new(),
-            types: Rc::new(RefCell::new(lumen::embed::DomStringSet::default())),
+            types: Rc::new(RefCell::new(lumen_js::embed::DomStringSet::default())),
             types_wrapper: None,
             wait_pending: 0,
             new_frame_id: None,
@@ -1757,7 +1757,7 @@ fn retire_inner(ctx: &mut Ctx, document: &Rc<DomRealm>) -> OpResult<()> {
 mod tests {
     use super::*;
 
-    fn evaluate(engine: &mut lumen::Engine, source: &str) -> Value {
+    fn evaluate(engine: &mut lumen_js::Engine, source: &str) -> Value {
         engine
             .eval_value(source)
             .expect("view-transition syntax")
@@ -1773,7 +1773,7 @@ mod tests {
 
     #[test]
     fn rendering_checkpoint_is_skipped_until_a_transition_starts() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let realm = crate::install(engine.ctx(), "<body><div id=target></div></body>", 128).unwrap();
         assert!(!realm.view_transition_started.get());
         realm.update_rendered_focus(engine.ctx()).unwrap();
@@ -1783,7 +1783,7 @@ mod tests {
         realm.update_rendered_focus(engine.ctx()).unwrap();
     }
 
-    fn viewport(engine: &mut lumen::Engine) -> (Rc<DomRealm>, Rc<lumen_html_text::FontFace>) {
+    fn viewport(engine: &mut lumen_js::Engine) -> (Rc<DomRealm>, Rc<lumen_html_text::FontFace>) {
         let realm = crate::install(engine.ctx(), "<style>body{margin:0}#target{width:8px;height:8px;background:red}::view-transition-old(root),::view-transition-new(root){animation-duration:1s;animation-timing-function:linear}</style><div id=target></div>", 128).unwrap();
         let font = Rc::new(
             lumen_html_text::FontFace::new(Arc::from(lumen_html_text::DEFAULT_FONT_BYTES)).unwrap(),
@@ -1814,13 +1814,13 @@ mod tests {
         (realm, font)
     }
 
-    fn checkpoint(engine: &mut lumen::Engine) {
+    fn checkpoint(engine: &mut lumen_js::Engine) {
         while engine.run_one_job() {}
     }
 
     #[test]
     fn specification_view_transition_native_task_quota_releases_capture_and_settles_promises() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let (realm, _) = viewport(&mut engine);
         evaluate(&mut engine, "globalThis.quotaCalls=0;globalThis.quotaNames=[];globalThis.quotaTransition=document.startViewTransition(()=>quotaCalls++);for(const promise of [quotaTransition.ready,quotaTransition.updateCallbackDone,quotaTransition.finished])promise.catch(error=>quotaNames.push(error.name));");
         for _ in 0..scheduling::MAX_PENDING_HTML_TASKS {
@@ -1837,7 +1837,7 @@ mod tests {
 
     #[test]
     fn specification_view_transition_native_live_capture_reuses_only_unchanged_real_frames() {
-        let mut engine=lumen::Engine::new();
+        let mut engine=lumen_js::Engine::new();
         let (realm,font)=viewport(&mut engine);
         let captures=Rc::new(std::cell::Cell::new(0usize));
         let count=captures.clone();
@@ -1874,7 +1874,7 @@ mod tests {
         }).ok().expect("live transition state");
         let samples=capture_state.2.iter().map(|id|animations::capture_animation_sample(engine.ctx(),*id).unwrap()).collect::<Vec<_>>();
         assert_eq!(captures.get(),3,"real source style change rerasterizes the live-new view: before={before_source:?}, changed={changed_version}, normal_frame={}, state={capture_state:?}, samples={samples:?}",realm.session.borrow().frame_id());
-        let pixels=|engine:&mut lumen::Engine| engine.ctx().with_instance::<DomViewTransition,_>(&transition,|transition| {
+        let pixels=|engine:&mut lumen_js::Engine| engine.ctx().with_instance::<DomViewTransition,_>(&transition,|transition| {
             let state=transition.state.borrow();
             state.new.as_ref().unwrap().image.pixels.chunks_exact(4).all(|pixel|pixel==[0,255,0,255])
         }).ok().expect("real transition carrier");
@@ -1899,7 +1899,7 @@ mod tests {
 
     #[test]
     fn specification_view_transition_native_capture_tasks_pixels_and_real_animation_completion() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let (realm, font) = viewport(&mut engine);
         evaluate(&mut engine, "globalThis.phases=[];globalThis.calls=0;globalThis.transition=document.startViewTransition(()=>{calls++;target.style.backgroundColor='blue'});transition.updateCallbackDone.then(()=>phases.push('update'));transition.ready.then(()=>phases.push('ready'));transition.finished.then(()=>phases.push('finished'));if(calls!==0)throw 'synchronous callback'");
         realm.update_rendered_focus(engine.ctx()).unwrap();
@@ -1973,7 +1973,7 @@ mod tests {
 
     #[test]
     fn specification_view_transition_native_skip_queue_order_failure_and_retired_document() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let (realm, _) = viewport(&mut engine);
         evaluate(&mut engine, "globalThis.calls=[];globalThis.errors=[];globalThis.first=document.startViewTransition(()=>calls.push('first'));first.ready.catch(e=>errors.push(e.name));first.finished.then(()=>calls.push('first-finished'));globalThis.second=document.startViewTransition(()=>calls.push('second'));second.skipTransition();second.ready.catch(e=>errors.push(e.name));second.finished.then(()=>calls.push('second-finished'));");
         assert!(scheduling::run_tasks(&mut engine, 8).is_empty());
@@ -2066,7 +2066,7 @@ mod tests {
 
     #[test]
     fn view_transition_constructor_getter_throw_preserves_reason_and_skips_then_lookup() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let _realm = crate::install(engine.ctx(), "", 64).unwrap();
         let callback = engine
             .eval_value(
@@ -2104,7 +2104,7 @@ mod tests {
 
     #[test]
     fn view_transition_skip_preserves_one_intrinsic_async_update_and_original_error() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let _realm = crate::install(engine.ctx(), "", 64).unwrap();
         let callback = engine.eval_value("globalThis.calls=0; globalThis.reason={marker:1}; () => { calls++; return Promise.reject(reason); }")
             .unwrap().unwrap_or_else(|_|panic!("transition callback setup threw"));

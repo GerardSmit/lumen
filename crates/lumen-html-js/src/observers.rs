@@ -1,6 +1,6 @@
 use super::*;
 use crate::realm_services::RealmServices;
-use lumen::embed::{JsFunction, JsHost};
+use lumen_js::embed::{JsFunction, JsHost};
 use lumen_bind::{Host, This};
 use lumen_html::observe::{ObservedKind, ObservedMutation};
 use std::rc::Weak;
@@ -20,7 +20,7 @@ struct ObserverOptions(Options);
 
 impl<'a> lumen_bind::FromArg<'a, JsHost> for ObserverOptions {
     fn from_arg(
-        cx: &'a lumen::embed::ArgCx<'_>,
+        cx: &'a lumen_js::embed::ArgCx<'_>,
         value: &'a Value,
         _: lumen_bind::Slot,
     ) -> Result<Self, Value> {
@@ -494,7 +494,7 @@ pub(crate) struct DomMutationRecord {
     old: Option<String>,
 }
 
-impl lumen::embed::NativeIdentityOwner for DomMutationRecord {
+impl lumen_js::embed::NativeIdentityOwner for DomMutationRecord {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_identities(&self, _epoch: u64, visit: &mut dyn FnMut(&Value)) {
         // These are the actual existing wrappers. The runtime follows their
@@ -521,11 +521,11 @@ impl DomMutationRecord {
     #[getter]
     fn next_sibling(&self) -> Value { self.next.clone() }
     #[getter]
-    fn attribute_name(&self) -> lumen::embed::Nullable<&str> { lumen::embed::Nullable(self.attribute.as_deref()) }
+    fn attribute_name(&self) -> lumen_js::embed::Nullable<&str> { lumen_js::embed::Nullable(self.attribute.as_deref()) }
     #[getter]
-    fn attribute_namespace(&self) -> lumen::embed::Nullable<&str> { lumen::embed::Nullable(self.attribute_namespace.as_deref()) }
+    fn attribute_namespace(&self) -> lumen_js::embed::Nullable<&str> { lumen_js::embed::Nullable(self.attribute_namespace.as_deref()) }
     #[getter]
-    fn old_value(&self) -> lumen::embed::Nullable<&str> { lumen::embed::Nullable(self.old.as_deref()) }
+    fn old_value(&self) -> lumen_js::embed::Nullable<&str> { lumen_js::embed::Nullable(self.old.as_deref()) }
 }
 
 fn records(ctx: &mut Ctx, observer: &ObserverData) -> OpResult<Vec<Value>> {
@@ -641,7 +641,7 @@ pub struct DomMutationObserver {
     data: Rc<ObserverData>,
 }
 
-impl lumen::embed::NativeIdentityOwner for DomMutationObserver {
+impl lumen_js::embed::NativeIdentityOwner for DomMutationObserver {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_values(&self, visit: &mut dyn FnMut(&Value)) {
         visit(self.data.callback.value());
@@ -991,7 +991,7 @@ pub(crate) fn adopt_nodes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
 
     fn assert_script(ctx: &mut Ctx, source: &str) {
         let global = ctx.global_object();

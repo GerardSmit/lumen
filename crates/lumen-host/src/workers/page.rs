@@ -20,7 +20,7 @@ use crate::events::{
 };
 use crate::messaging::{listen_native, new_port, NativeReceiver, Receiver};
 use crate::{ports, TaskId};
-use lumen::embed::{Ctx, JsHost, NativeIdentityOwner, OpError, OpResult, Value, WeakValue};
+use lumen_js::embed::{Ctx, JsHost, NativeIdentityOwner, OpError, OpResult, Value, WeakValue};
 use lumen_bind::{CtorRet, Host, This};
 use lumen_common::cors::Credentials;
 use lumen_common::worker::SharedWorkerKey;

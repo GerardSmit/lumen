@@ -1,8 +1,8 @@
 //! Runs the extension from JS and checks every conversion, the error cases, the classes and the
 //! promise paths. Exits non-zero on the first mismatch.
 
-use lumen::embed::Value;
-use lumen::Engine;
+use lumen_js::embed::Value;
+use lumen_js::Engine;
 use lumen_ext_demo::{install, settle_pending, RESPONSES_DROPPED};
 
 /// Evaluate `src`; render the completion (or the thrown error as `Name: message`).

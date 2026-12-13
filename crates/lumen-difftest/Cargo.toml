@@ -9,7 +9,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-lumen = { path = "../lumen" }
+lumen-js = { path = "../lumen-js" }
 lumen-common = { path = "../lumen-common" }
 lumen-os = { path = "../lumen-os" }
 

@@ -30,7 +30,7 @@ is quoted from. Where a host behaves differently from the others, the text says 
 FnDesc  ClassDesc  ModuleDesc                  neutral descriptors: names, parameters, flags, hints
 Native<H>  Methods<H>  Module<H>               thunks generic over `H: Host`
             |
-            +-- JsHost   lumen::embed          crates/lumen/src/embed_convert.rs      NAME = "js"
+            +-- JsHost   lumen::embed          crates/lumen-js/src/embed_convert.rs      NAME = "js"
             +-- PyHost   lumen_py::bind        crates/lumen-py/src/bind/              NAME = "py"
             +-- Luau     lumen_luau::bind      crates/lumen-luau/src/bind.rs          NAME = "luau"
 ```
@@ -1294,7 +1294,7 @@ The Python host reads these hints (`crates/lumen-py/src/bind/args.rs`, `class.rs
   `aliases = "a, b"` (extra names for the same native);
 - on a class: `unhashable`, `native_iter`, `final`, `base = "module.Class"`, `shared`, `mutable`.
 
-The JS host reads these (`crates/lumen/src/embed_convert.rs`): `webidl` on a class or op (enumerable,
+The JS host reads these (`crates/lumen-js/src/embed_convert.rs`): `webidl` on a class or op (enumerable,
 Web IDL descriptors), `symbol_for = "key"` on a method or getter (registered symbol key),
 `unforgeable` on a getter, `invalid_this` and `error` on a class, `missing_message` and
 `missing_code` on an op or member, `length = "N"` on a method, `also_iterator` on a method,

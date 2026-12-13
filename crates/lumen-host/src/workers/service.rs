@@ -26,7 +26,7 @@ use crate::events::{
 use crate::messaging::{deserialize_message, serialize_message, MessageEvent};
 use crate::webidl::usv_string;
 use crate::{lazy_globals, TaskId, TaskRegistry};
-use lumen::embed::{
+use lumen_js::embed::{
     Ctx, Deferred, NativeIdentityOwner, OpError, OpResult, Promise, Value, WeakValue,
 };
 use lumen_bind::{Passed, This};

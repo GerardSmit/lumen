@@ -28,7 +28,7 @@ use lumen_host::{
 use crate::{Embedding, RealmExit, Runtime, SharedWriter, Terminator};
 
 /// The same stack the standalone binary gives its main thread: the engine recurses natively.
-const CHILD_REALM_STACK_BYTES: usize = lumen::MAIN_THREAD_STACK_SIZE;
+const CHILD_REALM_STACK_BYTES: usize = lumen_js::MAIN_THREAD_STACK_SIZE;
 
 /// Live children one realm may have at a time.
 pub(crate) const MAX_CHILDREN_PER_REALM: usize = 8;
@@ -235,7 +235,7 @@ impl RealmLauncher for ChildRealms {
             .name("lumen-child-realm".into())
             .stack_size(CHILD_REALM_STACK_BYTES)
             .spawn(move || {
-                lumen::set_thread_stack_size(CHILD_REALM_STACK_BYTES);
+                lumen_js::set_thread_stack_size(CHILD_REALM_STACK_BYTES);
                 let mut runtime = Runtime::new_child(embedding, Arc::clone(&tree));
                 if let Some(realm) = runtime.engine().ctx().host_mut::<RealmProcess>() {
                     realm.owned_fds = owned_fds.clone();

@@ -21,12 +21,12 @@ cd "$ROOT"
 suite="${1:-all}"
 
 case "$suite" in
-  engine)    cargo bench -p lumen --bench engine ;;
-  internals) cargo bench -p lumen --features bench --bench internals ;;
+  engine)    cargo bench -p lumen-js --bench engine ;;
+  internals) cargo bench -p lumen-js --features bench --bench internals ;;
   runtime)   cargo bench -p lumen-runtime --bench runtime ;;
   all)
-    cargo bench -p lumen --bench engine
-    cargo bench -p lumen --features bench --bench internals
+    cargo bench -p lumen-js --bench engine
+    cargo bench -p lumen-js --features bench --bench internals
     cargo bench -p lumen-runtime --bench runtime
     ;;
   *) echo "unknown suite '$suite' (want: engine | internals | runtime | all)" >&2; exit 1 ;;

@@ -3,7 +3,7 @@
 //! This module intentionally does not emulate a clipboard. Without host callbacks the API
 //! rejects, so page code cannot mistake an empty fake clipboard for the system clipboard.
 use super::*;
-use lumen::embed::{Deferred, JsObject, Promise};
+use lumen_js::embed::{Deferred, JsObject, Promise};
 use lumen_bind::{IntoError, This};
 use lumen_host::navigator::Navigator;
 use std::{
@@ -275,7 +275,7 @@ pub struct DomNavigator {
 /// Fetch's limit on the bodies of in-flight `keepalive` requests.
 const KEEPALIVE_QUOTA: usize = 64 * 1024;
 
-impl lumen::embed::NativeIdentityOwner for DomNavigator {
+impl lumen_js::embed::NativeIdentityOwner for DomNavigator {
     const TRACES_NATIVE_VALUES: bool=true;
     fn trace_native_identities(&self,_:u64,_:&mut dyn FnMut(&Value)){}
     fn trace_native_values(&self,visit:&mut dyn FnMut(&Value)) {
@@ -865,7 +865,7 @@ pub(crate) fn install(ctx: &mut Ctx, realm: &Rc<DomRealm>) -> OpResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
 
     fn eval(engine: &mut Engine, source: &str) -> Value {
         match engine.eval_value(source).unwrap() {

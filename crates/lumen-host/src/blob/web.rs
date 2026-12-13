@@ -4,7 +4,7 @@ use super::{
     blob_of, normalize_type, require_dictionary, uint8_array_from_vec, Bytes, Source,
 };
 use crate::webidl::{coded, invalid_arg_type, invalid_this, usv_string};
-use lumen::embed::{Ctx, OpError, OpResult, Value};
+use lumen_js::embed::{Ctx, OpError, OpResult, Value};
 use std::{cell::Cell, rc::Rc};
 
 /// How much of a file-backed blob one stream chunk reads.
@@ -279,7 +279,7 @@ pub mod bindings {
         entries_of, file_entry, populate_from_form, push_entry, Entries, FormBridge,
     };
     use super::*;
-    use lumen::embed::{JsHost, Promise};
+    use lumen_js::embed::{JsHost, Promise};
     use lumen_bind::{CtorRet, Host, This};
 
     #[class(name = "Blob", hint(js(webidl, invalid_this)))]
@@ -540,7 +540,7 @@ pub mod bindings {
         }
     }
 
-    impl lumen::embed::NativeIdentityOwner for FormData {
+    impl lumen_js::embed::NativeIdentityOwner for FormData {
         const TRACES_NATIVE_VALUES: bool = true;
 
         fn trace_native_identities(&self, _: u64, _: &mut dyn FnMut(&Value)) {}

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use lumen_host::sysfs::PathExt as _;
 
-pub use lumen::typescript::CompilerOptions;
+pub use lumen_js::typescript::CompilerOptions;
 
 /// The raw option values of one config file chain (later files override earlier ones).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -72,14 +72,14 @@ impl RawOptions {
     }
 
     /// JSX options override the embedder defaults; the native parser applies file pragmas last.
-    pub fn resolve_jsx(&self, defaults: &lumen::JsxOptions) -> Result<lumen::JsxOptions, String> {
+    pub fn resolve_jsx(&self, defaults: &lumen_js::JsxOptions) -> Result<lumen_js::JsxOptions, String> {
         let mut options = defaults.clone();
         if let Some(jsx) = &self.jsx {
             options.runtime = match jsx.as_str() {
-                "react" => lumen::JsxRuntime::Classic,
-                "react-jsx" => lumen::JsxRuntime::Automatic,
-                "react-jsxdev" => lumen::JsxRuntime::Development,
-                "preserve" => lumen::JsxRuntime::Preserve,
+                "react" => lumen_js::JsxRuntime::Classic,
+                "react-jsx" => lumen_js::JsxRuntime::Automatic,
+                "react-jsxdev" => lumen_js::JsxRuntime::Development,
+                "preserve" => lumen_js::JsxRuntime::Preserve,
                 _ => return Err(format!("unsupported tsconfig jsx option: {jsx}")),
             };
         }
@@ -215,8 +215,8 @@ pub fn load_for(file: &Path) -> Result<CompilerOptions, String> {
 
 pub fn load_jsx_for(
     file: &Path,
-    defaults: &lumen::JsxOptions,
-) -> Result<lumen::JsxOptions, String> {
+    defaults: &lumen_js::JsxOptions,
+) -> Result<lumen_js::JsxOptions, String> {
     match find_config(file)? {
         Some(path) => load_raw(&path, 0)?.resolve_jsx(defaults),
         None => Ok(defaults.clone()),
@@ -252,15 +252,15 @@ mod tests {
         raw.merge_from(&raw_from(
             &parse_jsonc(r#"{"compilerOptions":{"jsx":"react"}}"#).unwrap(),
         ));
-        let options = raw.resolve_jsx(&lumen::JsxOptions::default()).unwrap();
-        assert_eq!(options.runtime, lumen::JsxRuntime::Classic);
+        let options = raw.resolve_jsx(&lumen_js::JsxOptions::default()).unwrap();
+        assert_eq!(options.runtime, lumen_js::JsxRuntime::Classic);
         assert_eq!(options.factory, "h");
         assert_eq!(options.fragment_factory, "F");
         assert_eq!(options.import_source, "preact");
         raw.jsx = Some("preserve".into());
         assert_eq!(
             raw.resolve_jsx(&options).unwrap().runtime,
-            lumen::JsxRuntime::Preserve
+            lumen_js::JsxRuntime::Preserve
         );
         raw.jsx = Some("unknown".into());
         assert!(raw.resolve_jsx(&options).is_err());

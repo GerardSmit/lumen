@@ -2,8 +2,8 @@
 //! checks it), so every declaration and script shown there is compiled and run here against the
 //! JS, Python and Luau hosts.
 
-use lumen::embed::{js_name, Ctx, JsHost, OpError, SyncFn, Value};
-use lumen::{Completion, Engine};
+use lumen_js::embed::{js_name, Ctx, JsHost, OpError, SyncFn, Value};
+use lumen_js::{Completion, Engine};
 use lumen_bind::{BigInt, Callback, Data, FnItem, Index, Methods, NativeError, NativeResult, ParamKind, State};
 use lumen_luau::bind::{install_module, Multi};
 use lumen_luau::{LResult, LuauCtx, Runtime};

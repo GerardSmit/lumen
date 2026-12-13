@@ -1,5 +1,5 @@
 //! DOM objects for one Lumen realm, backed by the shared Rust render session.
-use lumen::embed::{Ctx, JsObject, Nullable, OpError, OpResult, Value, WeakValue};
+use lumen_js::embed::{Ctx, JsObject, Nullable, OpError, OpResult, Value, WeakValue};
 use lumen_html::selector::next_descendant;
 use lumen_html::{html, selector, session::RenderSession, Error, Namespace, NodeId, NodeKind};
 use std::{
@@ -196,7 +196,7 @@ pub fn set_webrtc_host(ctx: &mut Ctx, host: Option<Rc<dyn WebRtcHost>>) {
     webrtc::set_host(ctx, host);
 }
 
-pub fn pump_webrtc(ctx: &mut Ctx) -> lumen::embed::OpResult<()> {
+pub fn pump_webrtc(ctx: &mut Ctx) -> lumen_js::embed::OpResult<()> {
     webrtc::pump(ctx)
 }
 
@@ -225,8 +225,8 @@ pub fn install_worker_geometry(ctx: &mut Ctx) -> OpResult<()> {
 }
 
 #[inline(always)]
-fn enter_html_allocation_category() -> lumen::memstats::CatGuard {
-    lumen::memstats::enter(lumen::memstats::Cat::Html)
+fn enter_html_allocation_category() -> lumen_js::memstats::CatGuard {
+    lumen_js::memstats::enter(lumen_js::memstats::Cat::Html)
 }
 
 /// Source facades to bundle with an app; their implementation is installed natively.
@@ -923,7 +923,7 @@ pub struct DomRealm {
     pending_frame_contexts: RefCell<HashMap<NodeId, Rc<browsing_context::BrowsingContext>>>,
     /// Connected `iframe`, `object` and `embed` elements, valid for one document version.
     frame_candidates: RefCell<Option<(u64, Rc<[NodeId]>)>>,
-    pending_frame_realms: RefCell<Vec<lumen::embed::RealmHandle>>,
+    pending_frame_realms: RefCell<Vec<lumen_js::embed::RealmHandle>>,
     pending_iframe_post_connections: RefCell<VecDeque<NodeId>>,
     pending_inserted_content_handlers: RefCell<Vec<NodeId>>,
     focused: Cell<Option<NodeId>>,
@@ -961,7 +961,7 @@ impl DomRealm {
         }
     }
 
-    pub(crate) fn relevant_host_realm(&self, ctx: &mut Ctx) -> Option<lumen::embed::RealmHandle> {
+    pub(crate) fn relevant_host_realm(&self, ctx: &mut Ctx) -> Option<lumen_js::embed::RealmHandle> {
         if let Some(context) = self.browsing_context() {
             return Some(browsing_context::context_realm_handle(&context));
         }
@@ -985,7 +985,7 @@ impl DomRealm {
 
     /// Return this document's active child host realm. The root document has no
     /// child handle, and a replaced or detached frame document is not current.
-    pub fn child_realm_handle(&self) -> OpResult<Option<lumen::embed::RealmHandle>> {
+    pub fn child_realm_handle(&self) -> OpResult<Option<lumen_js::embed::RealmHandle>> {
         if let Some(context) = self.browsing_context() {
             return browsing_context::active_child_realm_handle(&context, self);
         }
@@ -1431,7 +1431,7 @@ impl DomRealm {
                         ctx.run_classic_script(&source, self.classic_script_context(node, None))
                     };
                     if let Err(exception) = completion {
-                        Self::report_exception(ctx, lumen::embed::abrupt_value(exception));
+                        Self::report_exception(ctx, lumen_js::embed::abrupt_value(exception));
                     }
                 }
             }
@@ -2646,7 +2646,7 @@ impl DomRealm {
                 ctx.with_host_realm(&handle, |ctx| {
                     let _current_script = self.enter_script(Some(node));
                     if let Err(exception) = ctx.run_classic_script(&source, self.classic_script_context(node, None)) {
-                        Self::report_exception(ctx, lumen::embed::abrupt_value(exception));
+                        Self::report_exception(ctx, lumen_js::embed::abrupt_value(exception));
                     }
                 })
                 .map_err(browsing_context::host_realm_error)?;
@@ -3913,7 +3913,7 @@ impl DomRealm {
         bubbles: bool,
         cancelable: bool,
         properties: &[(&str, Value)],
-    ) -> lumen::embed::OpResult<bool> {
+    ) -> lumen_js::embed::OpResult<bool> {
         self.dispatch_with_trust(ctx, node, kind, bubbles, cancelable, properties, false)
     }
 
@@ -3960,7 +3960,7 @@ impl DomRealm {
             ("composed", Value::Bool(true)),
         ] {
             ctx.set_member(&options, name, value)
-                .map_err(|error| OpError::thrown(lumen::embed::abrupt_value(error)))?;
+                .map_err(|error| OpError::thrown(lumen_js::embed::abrupt_value(error)))?;
         }
         let window = self
             .window_wrapper
@@ -3969,11 +3969,11 @@ impl DomRealm {
             .and_then(WeakValue::upgrade);
         if let Some(window) = window {
             ctx.set_member(&options, "view", window)
-                .map_err(|error| OpError::thrown(lumen::embed::abrupt_value(error)))?;
+                .map_err(|error| OpError::thrown(lumen_js::embed::abrupt_value(error)))?;
         }
         for (name, value) in properties {
             ctx.set_member(&options, name, value.clone())
-                .map_err(|error| OpError::thrown(lumen::embed::abrupt_value(error)))?;
+                .map_err(|error| OpError::thrown(lumen_js::embed::abrupt_value(error)))?;
         }
         let event = ui_events::user_agent_keyboard_event(ctx, kind, options)?;
         self.dispatch_event_to_target(ctx, node, target, event, true)
@@ -3990,14 +3990,14 @@ impl DomRealm {
         trusted: bool,
     ) -> OpResult<bool> {
         self.session.borrow().document().kind(node).map_err(|_| {
-            lumen::embed::OpError::new("InvalidStateError", "event target no longer exists")
+            lumen_js::embed::OpError::new("InvalidStateError", "event target no longer exists")
         })?;
         let value = self.wrap(ctx, node);
         let options = ctx.new_object_with_proto(&Value::Null);
         ctx.set_member(&options, "bubbles", Value::Bool(bubbles))
-            .map_err(|_| lumen::embed::OpError::new("TypeError", "event initialization failed"))?;
+            .map_err(|_| lumen_js::embed::OpError::new("TypeError", "event initialization failed"))?;
         ctx.set_member(&options, "cancelable", Value::Bool(cancelable))
-            .map_err(|_| lumen::embed::OpError::new("TypeError", "event initialization failed"))?;
+            .map_err(|_| lumen_js::embed::OpError::new("TypeError", "event initialization failed"))?;
         let composed = matches!(
             kind,
             "click"
@@ -4017,7 +4017,7 @@ impl DomRealm {
         ) || kind.starts_with("pointer")
             || kind.starts_with("mouse");
         ctx.set_member(&options, "composed", Value::Bool(composed))
-            .map_err(|_| lumen::embed::OpError::new("TypeError", "event initialization failed"))?;
+            .map_err(|_| lumen_js::embed::OpError::new("TypeError", "event initialization failed"))?;
         if trusted && kind == "submit" {
             let submitter = properties
                 .iter()
@@ -4043,10 +4043,10 @@ impl DomRealm {
                 .and_then(WeakValue::upgrade)
                 .unwrap_or(Value::Null);
             ctx.set_member(&options, "view", view)
-                .map_err(|error| OpError::thrown(lumen::embed::abrupt_value(error)))?;
+                .map_err(|error| OpError::thrown(lumen_js::embed::abrupt_value(error)))?;
             for (name, property) in properties {
                 ctx.set_member(&options, name, property.clone())
-                    .map_err(|error| OpError::thrown(lumen::embed::abrupt_value(error)))?;
+                    .map_err(|error| OpError::thrown(lumen_js::embed::abrupt_value(error)))?;
             }
             let event = ui_events::user_agent_focus_event(ctx, kind, options)?;
             return self.dispatch_event_to_target(ctx, node, value, event, true);
@@ -4062,11 +4062,11 @@ impl DomRealm {
                     .and_then(WeakValue::upgrade)
                     .unwrap_or(Value::Null);
                 ctx.set_member(&options, "view", view)
-                    .map_err(|error| OpError::thrown(lumen::embed::abrupt_value(error)))?;
+                    .map_err(|error| OpError::thrown(lumen_js::embed::abrupt_value(error)))?;
             }
             for (name, property) in properties {
                 ctx.set_member(&options, name, property.clone())
-                    .map_err(|error| OpError::thrown(lumen::embed::abrupt_value(error)))?;
+                    .map_err(|error| OpError::thrown(lumen_js::embed::abrupt_value(error)))?;
             }
             let event = ui_events::input_event(ctx, kind, options)?;
             return self.dispatch_event_to_target(ctx, node, value, event, trusted);
@@ -4074,7 +4074,7 @@ impl DomRealm {
         if kind.starts_with("pointer") || kind.starts_with("mouse") {
             for (name, property) in properties {
                 ctx.set_member(&options, name, property.clone())
-                    .map_err(|error| OpError::thrown(lumen::embed::abrupt_value(error)))?;
+                    .map_err(|error| OpError::thrown(lumen_js::embed::abrupt_value(error)))?;
             }
             if let Some(event) = ui_events::host_pointer_or_mouse_event(ctx, kind, options.clone())?
             {
@@ -4111,7 +4111,7 @@ impl DomRealm {
             if !matches!(*name, "relatedTarget" | "movementX" | "movementY") {
                 ctx.set_member(&event, name, property.clone())
                     .map_err(|_| {
-                        lumen::embed::OpError::new(
+                        lumen_js::embed::OpError::new(
                             "TypeError",
                             "event property initialization failed",
                         )
@@ -4139,7 +4139,7 @@ impl DomRealm {
             .get(&node)
             .and_then(std::rc::Weak::upgrade)
             .ok_or_else(|| OpError::new("InvalidStateError", "event target no longer exists"))?;
-        let event = lumen::embed::JsObject::from_value(event).expect("event object");
+        let event = lumen_js::embed::JsObject::from_value(event).expect("event object");
         let result = if trusted {
             events::dispatch_user_agent_event(ctx, lumen_bind::This(target), event)
         } else {
@@ -4175,7 +4175,7 @@ impl DomRealm {
         ctx.member_set(&options, "cancelable", Value::Bool(cancelable))
             .map_err(OpError::thrown)?;
         let event = DomEvent::new(ctx, kind, Some(options))?;
-        let event = lumen::embed::JsObject::from_value(ctx.new_instance(event))
+        let event = lumen_js::embed::JsObject::from_value(ctx.new_instance(event))
             .expect("native Event object");
         if matches!(kind, "load" | "unload") {
             if kind == "load" { self.lifecycle.page_showing.set(true); self.lifecycle.times.load_started(); }
@@ -4218,7 +4218,7 @@ impl DomRealm {
             ctx, kind, promise, reason,
         )?;
         let event =
-            lumen::embed::JsObject::from_value(event).expect("native PromiseRejectionEvent object");
+            lumen_js::embed::JsObject::from_value(event).expect("native PromiseRejectionEvent object");
         events::dispatch_user_agent_event(ctx, lumen_bind::This(window), event)
     }
 
@@ -5793,8 +5793,8 @@ struct ImportNodeOptions {
     registry: Option<Value>,
 }
 
-impl<'a> lumen_bind::FromArg<'a, lumen::embed::JsHost> for ImportNodeOptions {
-    fn from_arg(cx: &'a lumen::embed::ArgCx<'_>, value: &'a Value, _: lumen_bind::Slot) -> Result<Self, Value> {
+impl<'a> lumen_bind::FromArg<'a, lumen_js::embed::JsHost> for ImportNodeOptions {
+    fn from_arg(cx: &'a lumen_js::embed::ArgCx<'_>, value: &'a Value, _: lumen_bind::Slot) -> Result<Self, Value> {
         cx.with_ctx(|ctx| {
             if !matches!(value, Value::Obj(_) | Value::Null) {
                 return Ok(Self { deep: ctx.to_boolean(value), registry: None });
@@ -5810,8 +5810,8 @@ impl<'a> lumen_bind::FromArg<'a, lumen::embed::JsHost> for ImportNodeOptions {
     }
 }
 
-impl<'a> lumen_bind::FromArg<'a, lumen::embed::JsHost> for DomNodeIdentity {
-    fn from_arg(cx: &'a lumen::embed::ArgCx<'_>, value: &'a Value, _: lumen_bind::Slot) -> Result<Self, Value> {
+impl<'a> lumen_bind::FromArg<'a, lumen_js::embed::JsHost> for DomNodeIdentity {
+    fn from_arg(cx: &'a lumen_js::embed::ArgCx<'_>, value: &'a Value, _: lumen_bind::Slot) -> Result<Self, Value> {
         cx.with_ctx(|ctx| {
             let (realm, id) = ctx.with_instance::<DomNode, _>(value, |node| (node.realm.clone(), node.id)).map_err(|error| error.to_value(ctx))?;
             Ok(Self { value: value.clone(), _keep: NodeRetention::new(&realm, id), _source: realm })
@@ -5829,8 +5829,8 @@ enum NodeOrDOMString {
 
 impl lumen_bind::Elem for NodeOrDOMString {}
 
-impl<'a> lumen_bind::FromArg<'a, lumen::embed::JsHost> for NodeOrDOMString {
-    fn from_arg(cx: &'a lumen::embed::ArgCx<'_>, value: &'a Value, _: lumen_bind::Slot) -> Result<Self, Value> {
+impl<'a> lumen_bind::FromArg<'a, lumen_js::embed::JsHost> for NodeOrDOMString {
+    fn from_arg(cx: &'a lumen_js::embed::ArgCx<'_>, value: &'a Value, _: lumen_bind::Slot) -> Result<Self, Value> {
         cx.with_ctx(|ctx| {
             if let Ok((realm, id)) = ctx.with_instance::<DomNode, _>(value, |node| (node.realm.clone(), node.id)) {
                 Ok(Self::Node(DomNodeIdentity { value: value.clone(), _keep: NodeRetention::new(&realm, id), _source: realm }))
@@ -6159,19 +6159,19 @@ fn element_scroll(
     element: NodeId,
     args: scrolling::ScrollArgs,
     relative: bool,
-) -> lumen::embed::Promise<Value> {
+) -> lumen_js::embed::Promise<Value> {
     let args = match args.0 {
         Ok(args) => args,
-        Err(error) => return lumen::embed::Promise::rejected(OpError::thrown(error)),
+        Err(error) => return lumen_js::embed::Promise::rejected(OpError::thrown(error)),
     };
     match scrolling::element_scroll_target(realm, element, scrolling::ElementScrollPurpose::Method)
     {
         Ok(Some(node)) => window_globals::scroll_node(ctx, realm.clone(), node, args, relative),
         Ok(None) => {
             let result = scrolling::scroll_result(ctx, false);
-            lumen::embed::Promise::ready::<OpError>(Ok(result))
+            lumen_js::embed::Promise::ready::<OpError>(Ok(result))
         }
-        Err(error) => lumen::embed::Promise::rejected(error),
+        Err(error) => lumen_js::embed::Promise::rejected(error),
     }
 }
 
@@ -6746,8 +6746,8 @@ custom_elements::bind_element_aria! {
         attributes::remove_attribute_node(ctx, &self.base, attribute)
     }
 
-    fn request_fullscreen(&self, ctx: &mut Ctx) -> lumen::embed::Promise<()> {
-        lumen::embed::Promise::ready(presentation::request_fullscreen(
+    fn request_fullscreen(&self, ctx: &mut Ctx) -> lumen_js::embed::Promise<()> {
+        lumen_js::embed::Promise::ready(presentation::request_fullscreen(
             ctx,
             &self.base.realm,
             self.base.id,
@@ -6758,8 +6758,8 @@ custom_elements::bind_element_aria! {
         &self,
         ctx: &mut Ctx,
         options: Option<Value>,
-    ) -> lumen::embed::Promise<()> {
-        lumen::embed::Promise::ready(presentation::request_pointer_lock(
+    ) -> lumen_js::embed::Promise<()> {
+        lumen_js::embed::Promise::ready(presentation::request_pointer_lock(
             ctx,
             &self.base.realm,
             self.base.id,
@@ -6800,7 +6800,7 @@ custom_elements::bind_element_aria! {
         ctx: &mut Ctx,
         this: lumen_bind::This<Value>,
         options: Option<scrolling::IntoViewOptions>,
-    ) -> OpResult<lumen::embed::Promise<Value>> {
+    ) -> OpResult<lumen_js::embed::Promise<Value>> {
         let (realm, node) = ctx.with_instance::<Self, _>(&this.0, |element| {
             (element.base.realm.clone(), element.base.id)
         })?;
@@ -7004,7 +7004,7 @@ custom_elements::bind_element_aria! {
         &self,
         ctx: &mut Ctx,
         #[varargs] args: scrolling::ScrollArgs,
-    ) -> lumen::embed::Promise<Value> {
+    ) -> lumen_js::embed::Promise<Value> {
         element_scroll(ctx, &self.base.realm, self.base.id, args, false)
     }
 
@@ -7013,7 +7013,7 @@ custom_elements::bind_element_aria! {
         &self,
         ctx: &mut Ctx,
         #[varargs] args: scrolling::ScrollArgs,
-    ) -> lumen::embed::Promise<Value> {
+    ) -> lumen_js::embed::Promise<Value> {
         element_scroll(ctx, &self.base.realm, self.base.id, args, false)
     }
 
@@ -7022,7 +7022,7 @@ custom_elements::bind_element_aria! {
         &self,
         ctx: &mut Ctx,
         #[varargs] args: scrolling::ScrollArgs,
-    ) -> lumen::embed::Promise<Value> {
+    ) -> lumen_js::embed::Promise<Value> {
         element_scroll(ctx, &self.base.realm, self.base.id, args, true)
     }
 
@@ -7194,8 +7194,8 @@ struct HtmlElementIdentity {
     id: NodeId,
 }
 
-impl<'a> lumen_bind::FromArg<'a, lumen::embed::JsHost> for HtmlElementIdentity {
-    fn from_arg(cx: &'a lumen::embed::ArgCx<'_>, value: &'a Value, _: lumen_bind::Slot) -> Result<Self, Value> {
+impl<'a> lumen_bind::FromArg<'a, lumen_js::embed::JsHost> for HtmlElementIdentity {
+    fn from_arg(cx: &'a lumen_js::embed::ArgCx<'_>, value: &'a Value, _: lumen_bind::Slot) -> Result<Self, Value> {
         cx.with_ctx(|ctx| ctx.with_instance::<DomHtmlElement, _>(value, |element| Self {
             realm: element.base.base.realm.clone(), id: element.base.base.id,
         }).map_err(|error| error.to_value(ctx)))
@@ -7374,7 +7374,7 @@ impl DomHtmlBaseElement {
             html_base_href(session.document(), id, owner.is_html_document)
         };
         let href = href.unwrap_or_default();
-        let href = lumen::well_formed_utf8(&href);
+        let href = lumen_js::well_formed_utf8(&href);
         let fallback = owner.fallback_base_url();
         Ok(lumen_common::url::parse(&href, Some(&fallback))
             .map(|url| url.href())
@@ -7857,7 +7857,7 @@ impl DomHtmlImageElement {
     }
 
     fn decode(&self, ctx: &mut Ctx) -> Value {
-        let deferred = lumen::embed::Deferred::new(ctx);
+        let deferred = lumen_js::embed::Deferred::new(ctx);
         let promise = deferred.promise();
         let (realm, node) = self.image_node().realm.resolve_adopted_node(self.image_node().id);
         if !realm.is_fully_active() {
@@ -10677,7 +10677,7 @@ impl<T> NodeConstructorResult<T> {
     }
 }
 
-impl<T: lumen_bind::Methods<lumen::embed::JsHost>> NodeConstructorResult<T> {
+impl<T: lumen_bind::Methods<lumen_js::embed::JsHost>> NodeConstructorResult<T> {
     /// Legacy HTML factories return a real element with the new target's
     /// prototype, while sharing its native brand and DOM identity cache.
     pub(crate) fn into_factory(self, ctx: &mut Ctx, this: Value) -> Result<Value, Value> {
@@ -10701,7 +10701,7 @@ impl<T: lumen_bind::Methods<lumen::embed::JsHost>> NodeConstructorResult<T> {
                         prototype
                     } else {
                         let function =
-                            lumen::embed::JsFunction::from_value(target).ok_or_else(|| {
+                            lumen_js::embed::JsFunction::from_value(target).ok_or_else(|| {
                                 ctx.make_error("TypeError", "new.target is not a constructor")
                             })?;
                         let realm = ctx.function_host_realm(&function)?;
@@ -10797,20 +10797,20 @@ fn install_legacy_element_factory(
     // must remain the HTML interface rather than the legacy alias.
     let descriptor = ctx.new_object_with_proto(&Value::Null);
     ctx.set_member(&descriptor, "value", prototype)
-        .map_err(lumen::embed::abrupt_value)?;
+        .map_err(lumen_js::embed::abrupt_value)?;
     ctx.define_property_value(&constructor, Value::str("prototype"), &descriptor)?;
     crate::install_interface(ctx, global, name, constructor)
 }
 
-impl<T: lumen_bind::Class> lumen_bind::CtorRet<lumen::embed::JsHost, T>
+impl<T: lumen_bind::Class> lumen_bind::CtorRet<lumen_js::embed::JsHost, T>
     for NodeConstructorResult<T>
 {
     fn into_ctor(
         self,
-        cx: &<lumen::embed::JsHost as lumen_bind::Host>::Cx<'_>,
+        cx: &<lumen_js::embed::JsHost as lumen_bind::Host>::Cx<'_>,
     ) -> Result<Value, Value> {
         let _html_allocations = enter_html_allocation_category();
-        let value = match <lumen::embed::JsHost as lumen_bind::Host>::construct(cx, self.native) {
+        let value = match <lumen_js::embed::JsHost as lumen_bind::Host>::construct(cx, self.native) {
             Ok(value) => value,
             Err(error) => {
                 let _ = self
@@ -10825,7 +10825,7 @@ impl<T: lumen_bind::Class> lumen_bind::CtorRet<lumen::embed::JsHost, T>
         // Ordinary native construction allocates the final object after the
         // typed constructor returns. Cache that object, including subclass
         // prototypes, rather than the provisional constructor receiver.
-        <lumen::embed::JsHost as lumen_bind::Host>::with_ctx(cx, |ctx: &mut Ctx| {
+        <lumen_js::embed::JsHost as lumen_bind::Host>::with_ctx(cx, |ctx: &mut Ctx| {
             remember_constructed_node(ctx, &self.realm, self.id, &value)
         })?;
         Ok(value)
@@ -10924,13 +10924,13 @@ pub struct DomDocument {
     editing: RefCell<Option<Value>>,
 }
 
-impl lumen::embed::NativeIdentityOwner for DomDocument {
+impl lumen_js::embed::NativeIdentityOwner for DomDocument {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_identities(&self, epoch:u64, visit:&mut dyn FnMut(&Value)) {
-        lumen::embed::NativeIdentityOwner::trace_native_identities(&self.base,epoch,visit);
+        lumen_js::embed::NativeIdentityOwner::trace_native_identities(&self.base,epoch,visit);
     }
     fn trace_native_values(&self, visit:&mut dyn FnMut(&Value)) {
-        lumen::embed::NativeIdentityOwner::trace_native_values(&self.base,visit);
+        lumen_js::embed::NativeIdentityOwner::trace_native_values(&self.base,visit);
         if let Some(fonts)=self.fonts.borrow().as_ref() {visit(fonts);}
         if let Some(editing)=self.editing.borrow().as_ref() {visit(editing);}
     }
@@ -10976,13 +10976,13 @@ pub struct DomXmlDocument {
     base: DomDocument,
 }
 
-impl lumen::embed::NativeIdentityOwner for DomXmlDocument {
+impl lumen_js::embed::NativeIdentityOwner for DomXmlDocument {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_identities(&self, epoch:u64, visit:&mut dyn FnMut(&Value)) {
-        lumen::embed::NativeIdentityOwner::trace_native_identities(&self.base,epoch,visit);
+        lumen_js::embed::NativeIdentityOwner::trace_native_identities(&self.base,epoch,visit);
     }
     fn trace_native_values(&self, visit:&mut dyn FnMut(&Value)) {
-        lumen::embed::NativeIdentityOwner::trace_native_values(&self.base,visit);
+        lumen_js::embed::NativeIdentityOwner::trace_native_values(&self.base,visit);
     }
 }
 #[lumen_bind::methods]
@@ -10995,13 +10995,13 @@ pub struct DomHtmlDocument {
     base: DomDocument,
 }
 
-impl lumen::embed::NativeIdentityOwner for DomHtmlDocument {
+impl lumen_js::embed::NativeIdentityOwner for DomHtmlDocument {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_identities(&self, epoch:u64, visit:&mut dyn FnMut(&Value)) {
-        lumen::embed::NativeIdentityOwner::trace_native_identities(&self.base,epoch,visit);
+        lumen_js::embed::NativeIdentityOwner::trace_native_identities(&self.base,epoch,visit);
     }
     fn trace_native_values(&self, visit:&mut dyn FnMut(&Value)) {
-        lumen::embed::NativeIdentityOwner::trace_native_values(&self.base,visit);
+        lumen_js::embed::NativeIdentityOwner::trace_native_values(&self.base,visit);
     }
 }
 #[lumen_bind::methods]
@@ -11703,8 +11703,8 @@ event_content_handlers::bind_node_handlers! { DomDocument {
             .wrap_option(ctx, self.realm.pointer_lock_element())
     }
 
-    fn exit_fullscreen(&self, ctx: &mut Ctx) -> lumen::embed::Promise<()> {
-        lumen::embed::Promise::ready(presentation::exit_fullscreen(ctx, &self.realm))
+    fn exit_fullscreen(&self, ctx: &mut Ctx) -> lumen_js::embed::Promise<()> {
+        lumen_js::embed::Promise::ready(presentation::exit_fullscreen(ctx, &self.realm))
     }
 
     fn exit_pointer_lock(&self, ctx: &mut Ctx) -> OpResult<()> {
@@ -12375,7 +12375,7 @@ pub struct DomNode {
     collections: CollectionCache,
 }
 
-impl lumen::embed::NativeIdentityOwner for DomNode {
+impl lumen_js::embed::NativeIdentityOwner for DomNode {
     const TRACES_NATIVE_VALUES: bool = true;
 
     fn trace_native_values(&self, visit: &mut dyn FnMut(&Value)) {
@@ -14627,7 +14627,7 @@ struct StreamScripts {
 }
 
 struct PendingScriptActivation {
-    classic_context: Rc<lumen::ClassicScriptContext>,
+    classic_context: Rc<lumen_js::ClassicScriptContext>,
     script: ScriptDescriptor,
     base_url: String,
     target: Rc<TargetData>,
@@ -14637,7 +14637,7 @@ struct PendingScriptActivation {
 /// A module preparation snapshot and lease on its native event target. The host
 /// owns evaluation and scheduling; this object does not evaluate JavaScript.
 pub struct ScriptActivation {
-    pub classic_context: Rc<lumen::ClassicScriptContext>,
+    pub classic_context: Rc<lumen_js::ClassicScriptContext>,
     pub script: ScriptDescriptor,
     pub base_url: String,
     // Drop the node retention while the original realm is still alive, so
@@ -14656,7 +14656,7 @@ impl ScriptActivation {
             return Err(OpError::type_error("invalid script terminal event type"));
         }
         let event = DomEvent::new(ctx, kind, None)?;
-        let event = lumen::embed::JsObject::from_value(ctx.new_instance(event))
+        let event = lumen_js::embed::JsObject::from_value(ctx.new_instance(event))
             .expect("native script Event object");
         let dispatched = events::dispatch_user_agent_event(ctx, lumen_bind::This(self._wrapper.clone()), event)?;
         self.realm.stream_script_finished(ctx, self.script.node)?;
@@ -15290,7 +15290,7 @@ fn install_document_with_context_metadata(
     crate::install_interface(
         ctx,
         &global,
-        lumen::embed::class_name::<DomHtmlDivElement>(),
+        lumen_js::embed::class_name::<DomHtmlDivElement>(),
         div_constructor,
     )
     .map_err(|_| InstallError::Global)?;
@@ -15298,7 +15298,7 @@ fn install_document_with_context_metadata(
     crate::install_interface(
         ctx,
         &global,
-        lumen::embed::class_name::<DomHtmlBrElement>(),
+        lumen_js::embed::class_name::<DomHtmlBrElement>(),
         br_constructor,
     )
     .map_err(|_| InstallError::Global)?;
@@ -15696,7 +15696,7 @@ mod tests {
             let context=realm.classic_script_context(descriptor.node,None);
             let _current_script=realm.enter_script(Some(descriptor.node));
             if let Err(error)=engine.ctx().run_classic_script(&descriptor.text,context) {
-                let error=lumen::embed::abrupt_value(error);
+                let error=lumen_js::embed::abrupt_value(error);
                 panic!("host classic execution: {}",engine.ctx().coerce_string(&error).map(|value|value.to_string()).unwrap_or_default());
             }
         }
@@ -15706,7 +15706,7 @@ mod tests {
 
     #[test]
     fn specification_replacement_fragment_scripts_run_after_atomic_insertion_and_keep_identity() {
-        let mut engine=lumen::Engine::new();
+        let mut engine=lumen_js::Engine::new();
         let _realm=install(engine.ctx(),r#"<div id=container><div id=target></div><b></b></div><template id=source><span>New </span><script>globalThis.executions=(globalThis.executions||0)+1;globalThis.executedScript=document.currentScript;globalThis.atomicTail=document.currentScript.nextSibling.textContent;document.querySelector("b").remove();</script><span>content</span></template>"#,256).unwrap();
         let result=engine.eval_value(r#"(() => {
             const source=document.getElementById('source');
@@ -15727,7 +15727,7 @@ mod tests {
     }
     #[test]
     fn specification_element_metadata_native_reflection_coercion_reactions_and_adoption() {
-        let mut engine=lumen::Engine::new();let _realm=install(engine.ctx(),"<div id=parent translate=no spellcheck=false contenteditable><span id=child></span></div>",256).unwrap();
+        let mut engine=lumen_js::Engine::new();let _realm=install(engine.ctx(),"<div id=parent translate=no spellcheck=false contenteditable><span id=child></span></div>",256).unwrap();
         let result=engine.eval_value(r#"(() => {
             const check=(ok,message)=>{if(!ok)throw Error(message)};
             const parent=document.getElementById('parent'),child=document.getElementById('child');
@@ -15772,7 +15772,7 @@ mod tests {
 
     #[test]
     fn specification_editability_design_mode_resets_active_range_once_and_preserves_ownership() {
-        let mut engine=lumen::Engine::new();let _realm=install(engine.ctx(),"<p id=t>text</p><div id=f contenteditable=false><b id=c>locked</b></div><div id=h contenteditable=plaintext-only></div>",128).unwrap();
+        let mut engine=lumen_js::Engine::new();let _realm=install(engine.ctx(),"<p id=t>text</p><div id=f contenteditable=false><b id=c>locked</b></div><div id=h contenteditable=plaintext-only></div>",128).unwrap();
         let result=engine.eval_value(r#"(() => {
             const check=(ok,message)=>{if(!ok)throw Error(message)};
             const p=document.getElementById('t'),text=p.firstChild,selection=document.getSelection();selection.setBaseAndExtent(text,1,text,3);const range=selection.getRangeAt(0);
@@ -15795,7 +15795,7 @@ mod tests {
     }
 
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
     use lumen_html_image::render_with_font;
     use lumen_html_text::{FontFace, DEFAULT_FONT_BYTES};
     use std::sync::Arc;
@@ -17362,9 +17362,9 @@ mod tests {
         engine.ctx().install_module_fetch_loader(Rc::new(move|request|{
             let resolution=request.resolution.as_ref()?;
             captured.borrow_mut().push((resolution.url.clone(),resolution.integrity.clone()));
-            Some(lumen::ModuleFetchResult {key:resolution.url.clone(),source:"export const value=9;".into(),script_context:None})
+            Some(lumen_js::ModuleFetchResult {key:resolution.url.clone(),source:"export const value=9;".into(),script_context:None})
         }));
-        let context=Rc::new(lumen::ClassicScriptContext {base_url:"https://example.test/app/page.html".into(),nonce:String::new(),credentials_mode:"same-origin".into(),referrer_policy:String::new()});
+        let context=Rc::new(lumen_js::ClassicScriptContext {base_url:"https://example.test/app/page.html".into(),nonce:String::new(),credentials_mode:"same-origin".into(),referrer_policy:String::new()});
         let result=engine.ctx().run_prepared_module_for_host("import {value} from 'x';export {value};export const resolved=import.meta.resolve('pkg/sub.js');",
             "inline-import-map-test","https://example.test/document.html","https://example.test/app/page.html",Some(context)).ok().expect("actual typed module graph");
         assert!(matches!(engine.ctx().get_member(result.namespace(),"value"),Ok(Value::Num(9.0))));
@@ -20987,7 +20987,7 @@ mod tests {
         let mut engine = Engine::new();
         let realm = install(engine.ctx(), "<main></main>", 128).unwrap();
         let result = engine.eval_module_jsx("/** @jsxImportSource lumen */ const state = __lumen.signal('one'); globalThis.updateSlot = state[1]; globalThis.compiledTree = <div title={state[0]()}><span>{state[0]()}</span><b>static</b></div>; document.querySelector('main').appendChild(compiledTree);", "app.tsx", true, |_, _| None).unwrap();
-        assert!(!matches!(result, lumen::Completion::Throw { .. }));
+        assert!(!matches!(result, lumen_js::Completion::Throw { .. }));
         script(&mut engine, "updateSlot('two');");
         engine.ctx().drain_microtasks_for_host();
         assert!(matches!(
@@ -21027,7 +21027,7 @@ mod tests {
         let mut engine = Engine::new();
         install(engine.ctx(), "<main></main>", 128).unwrap();
         let result = engine.eval_module_jsx("/** @jsxImportSource lumen */ const state=__lumen.signal({width:0,height:10,opacity:0,zIndex:2,'--Size':0}); globalThis.updateStyles=state[1]; globalThis.styled=<div style={state[0]()}/>; document.querySelector('main').appendChild(styled);", "style.tsx", true, |_, _| None).unwrap();
-        assert!(!matches!(result, lumen::Completion::Throw { .. }));
+        assert!(!matches!(result, lumen_js::Completion::Throw { .. }));
         assert!(matches!(
             script(
                 &mut engine,
@@ -21054,7 +21054,7 @@ mod tests {
         let mut engine = Engine::new();
         install(engine.ctx(), "<main></main>", 128).unwrap();
         let result = engine.eval_module_jsx("/** @jsxImportSource lumen */ const state = __lumen.signal(2); globalThis.updateMixed = state[1]; globalThis.mixed = <div>before {state[0]()}<span>{state[0]()}</span>{[state[0](),3]}</div>; document.querySelector('main').appendChild(mixed);", "mixed.tsx", true, |_, _| None).unwrap();
-        assert!(!matches!(result, lumen::Completion::Throw { .. }));
+        assert!(!matches!(result, lumen_js::Completion::Throw { .. }));
         script(
             &mut engine,
             "var staticSpan = mixed.querySelector('span'); updateMixed(4);",

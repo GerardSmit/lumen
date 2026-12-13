@@ -1,5 +1,5 @@
 > **Scope:** JavaScript only. A prioritized list of optimizations for the deleted JS JIT
-> (formerly `crates/lumen/src/bytecode/jit/`; file references are to git history), compared
+> (formerly `crates/lumen-js/src/bytecode/jit/`; file references are to git history), compared
 > against RyuJIT. JS now runs on the shared JIT of `lumen-vm` ([lumen-vm.md](lumen-vm.md)); items
 > here apply to it only where they are about the shared IR or `lumen-codegen`. Statements about the code and measured numbers date
 > from September 2026 and are not re-verified.
@@ -7,7 +7,7 @@
 # RyuJIT optimizations for lumen's JIT: prioritized todo
 
 This list compares the .NET JIT (dotnet/runtime `src/coreclr/jit`, read at HEAD in 2026-09) with
-lumen's optimizing tier (`crates/lumen/src/bytecode/jit/`, `crates/lumen-codegen/`). It
+lumen's optimizing tier (`crates/lumen-js/src/bytecode/jit/`, `crates/lumen-codegen/`). It
 complements [jit.md](jit.md), which has the roadmap, and `docs/jit-notes/`, which has the RyuJIT
 notes on LSRA, lowering and tiering. Each .NET idea is translated into its JavaScript-engine
 equivalent. RyuJIT can rely on static types. lumen has to speculate with guards and exit to the

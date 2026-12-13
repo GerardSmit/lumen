@@ -15,14 +15,14 @@ pub struct TlsRegistry;
 
 #[cfg(not(all(unix, not(target_os = "android"))))]
 mod unsupported {
-    use lumen::embed::Value;
+    use lumen_js::embed::Value;
 
     pub(crate) use bindings::Module;
 
     #[lumen_bind::module(name = "__tls")]
     pub(crate) mod bindings {
         use super::*;
-        use lumen::embed::{NativeError, NativeResult};
+        use lumen_js::embed::{NativeError, NativeResult};
 
         fn unavailable() -> NativeResult<()> {
             Err(NativeError::runtime(
@@ -106,7 +106,7 @@ mod unsupported {
 mod imp {
     use std::collections::HashMap;
 
-    use lumen::embed::{Ctx, OpError, State, Value};
+    use lumen_js::embed::{Ctx, OpError, State, Value};
     use lumen_bind::{Data, Flag, Lenient, NativeError};
     use lumen_tls::engine::{ClientHello, Context, EngineError, Event, Io, Session};
 

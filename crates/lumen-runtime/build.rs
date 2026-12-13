@@ -17,7 +17,7 @@ fn main() {
         let blob = if compiler {
             let src = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-            lumen::precompiled::precompile_glue(&src, name)
+            lumen_js::precompiled::precompile_glue(&src, name)
                 .unwrap_or_else(|e| panic!("{name}.js failed to precompile: {e}"))
         } else {
             Vec::new()

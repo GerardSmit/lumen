@@ -5,7 +5,7 @@
 //! `lumen_host::performance::install_globals`); realms that already install `lumen-web`'s
 //! extension already have the facade and must not install this one.
 use super::*;
-use lumen::embed::JsFunction;
+use lumen_js::embed::JsFunction;
 use lumen_host::Extension;
 use std::cell::Cell;
 
@@ -240,7 +240,7 @@ fn install_legacy_members(ctx: &mut Ctx) -> Result<(), Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
 
     fn eval(engine: &mut Engine, source: &str) -> Value {
         match engine.eval_value(source).unwrap() {

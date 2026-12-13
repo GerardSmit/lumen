@@ -24,7 +24,7 @@ mod transport;
 mod xhr;
 
 use crate::events::DomException;
-use lumen::embed::{Ctx, OpError, Value};
+use lumen_js::embed::{Ctx, OpError, Value};
 
 pub use body::{extract_body, ExtractedBody};
 pub use flow::{start, start_cached, start_policy_report, start_reporting_report, start_resource, ResourcePolicy, RequestControl, RequestSpec, Response, ResponseKind};

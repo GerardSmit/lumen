@@ -1,6 +1,6 @@
 # Architecture
 
-Lumen is one engine hosting several languages: JavaScript / TypeScript (`crates/lumen`), Python
+Lumen is one engine hosting several languages: JavaScript / TypeScript (`crates/lumen-js`), Python
 (`crates/lumen-py`) and Luau (`crates/lumen-luau`). This page explains the crate map, what is
 shared and what is per language, how a value, a string, a table and a call move through the
 shared core, and how a new language is added. The shared core itself is specified in

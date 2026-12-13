@@ -23,7 +23,7 @@ mod frontmatter;
 mod report;
 
 use frontmatter::{Frontmatter, Phase};
-use lumen::{Completion, Engine};
+use lumen_js::{Completion, Engine};
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -934,7 +934,7 @@ fn run_module(path: &Path, src: &str, harness: &Harness, fm: &Frontmatter) -> Ou
     judge_module(result, fm)
 }
 
-fn judge_module(result: Result<Completion, lumen::ParseError>, fm: &Frontmatter) -> Outcome {
+fn judge_module(result: Result<Completion, lumen_js::ParseError>, fm: &Frontmatter) -> Outcome {
     match (&fm.negative, result) {
         (None, Ok(Completion::Value(_))) => Outcome::Pass,
         (None, Ok(Completion::Throw { name, message })) => {

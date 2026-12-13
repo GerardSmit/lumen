@@ -46,7 +46,7 @@ fn geometry_values_math_native_clone_and_intrinsic_reconstruction() {
             true
         "#).unwrap();
         match result {
-            Ok(lumen::embed::Value::Bool(true)) => {},
+            Ok(lumen_js::embed::Value::Bool(true)) => {},
             Err(error) => panic!("geometry test: {}", engine.ctx().coerce_string(&error).unwrap_or_default()),
             _ => panic!("geometry assertions did not complete"),
         }

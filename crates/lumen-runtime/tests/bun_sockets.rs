@@ -33,7 +33,7 @@ impl Captured {
 fn run(source: &str) -> Vec<String> {
     let source = source.to_string();
     std::thread::Builder::new()
-        .stack_size(lumen::THREAD_STACK_SIZE)
+        .stack_size(lumen_js::THREAD_STACK_SIZE)
         .spawn(move || run_on_this_thread(&source))
         .unwrap()
         .join()

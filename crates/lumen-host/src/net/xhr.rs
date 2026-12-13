@@ -13,7 +13,7 @@ use lumen_common::http_body::is_token;
 use crate::blob::new_blob;
 use crate::events::{Event, EventTarget};
 use crate::timers::{set_timeout, Timer};
-use lumen::embed::{Ctx, OpError, OpResult, Value};
+use lumen_js::embed::{Ctx, OpError, OpResult, Value};
 use lumen_common::cors::{is_forbidden_request_header, is_forbidden_response_header, Credentials, Mode, Redirect};
 use std::{cell::RefCell, rc::Rc};
 
@@ -883,7 +883,7 @@ pub mod bindings {
     use super::*;
     use crate::events::{node_handler_get, node_handler_set, TargetData};
     use crate::messaging::{member, Owned};
-    use lumen::embed::NativeIdentityOwner;
+    use lumen_js::embed::NativeIdentityOwner;
     use lumen_bind::This;
 
     #[class(name = "ProgressEvent", extends = Event, hint(js(webidl, invalid_this)))]
@@ -1508,8 +1508,8 @@ mod tests {
 
     fn eval(engine: &mut Engine, source: &str) -> String {
         match engine.eval(source, false).expect("parse") {
-            lumen::Completion::Value(v) => v,
-            lumen::Completion::Throw { name, message } => panic!("uncaught {name}: {message}"),
+            lumen_js::Completion::Value(v) => v,
+            lumen_js::Completion::Throw { name, message } => panic!("uncaught {name}: {message}"),
         }
     }
 

@@ -1,5 +1,5 @@
 > **Scope:** JavaScript only. The front half exists: the TypeScript / JSDoc analysis and soundness
-> checker (`crates/lumen/src/typescript/`, feature `typed`, `lumen-cli typed`), which the source
+> checker (`crates/lumen-js/src/typescript/`, feature `typed`, `lumen-cli typed`), which the source
 > comments cite by section. The tier that generates faster code from the type facts is a design
 > and is not implemented. The "Status" line below says "nothing implemented"; read it as
 > referring to that code-generation half. References to the old cycle GC refer to the collector
@@ -11,7 +11,7 @@ Status: design, nothing implemented. Companion to [jit.md](jit.md) and
 [jit-optimizations.md](jit-optimizations.md). Read the "Where lumen is today" table in the
 latter first. This document assumes the tiers described there: tree-walker, bytecode VM,
 template/whole-function JIT with `Kind::{Num, Bool, Boxed}`, and the AOT blob of
-`crates/lumen/src/precompiled.rs`.
+`crates/lumen-js/src/precompiled.rs`.
 
 The plan has three stages. Each stage is useful without the next one.
 
@@ -45,7 +45,7 @@ throws, like Static Hermes, is possible later but is not part of this plan.
   (`(Array(s), Array(t)) => is_assignable(s, t)`). Both are unsound, and section 4 has to
   change them.
 - **The JIT** (the JS JIT this section was written against, formerly
-  `crates/lumen/src/bytecode/jit/` and now deleted; JS runs on the shared JIT) had two parts. A loop tier enters by OSR at
+  `crates/lumen-js/src/bytecode/jit/` and now deleted; JS runs on the shared JIT) had two parts. A loop tier enters by OSR at
   loop headers. A whole-function tier (`FuncState`, `on_entry`, `compile_fn`) looks at
   compiling a function every `CALL_MASK + 1` = 1024 calls, and at the first call under
   `LUMEN_JIT_EAGER`. Local kinds are chosen from the **slot values at compile time**
@@ -155,7 +155,7 @@ throws, like Static Hermes, is possible later but is not part of this plan.
 ### 3.1 Front end (`crates/lumen-typescript`)
 
 > **Layout update:** the `lumen-typescript` crate is gone. TypeScript *syntax* is parsed by the
-> engine parser itself (`crates/lumen/src/parser/ts.rs`, always compiled; strips in place and
+> engine parser itself (`crates/lumen-js/src/parser/ts.rs`, always compiled; strips in place and
 > records a per-source side table of type/JSDoc spans keyed by file byte offset). The checker
 > (`types`/`check`/`table`/`walk`/`jsdoc`) is `lumen::typescript`, behind cargo feature `typed`
 > (default on); `lumen::typescript::type_table(&FnSource::Range.src)` returns the cached

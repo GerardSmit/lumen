@@ -80,10 +80,10 @@ fn serialize(pairs: &[Pair]) -> String {
 
 /// `Object.keys`-style copy of an inspect options object (`{ ...options }`, string keys).
 fn spread_options(
-    ctx: &mut lumen::embed::Ctx,
-    options: &lumen::embed::Value,
-) -> lumen::embed::OpResult<lumen::embed::Value> {
-    use lumen::embed::{OpError, Value};
+    ctx: &mut lumen_js::embed::Ctx,
+    options: &lumen_js::embed::Value,
+) -> lumen_js::embed::OpResult<lumen_js::embed::Value> {
+    use lumen_js::embed::{OpError, Value};
     let copy = ctx.plain_object(&[]);
     if !matches!(options, Value::Obj(_)) {
         return Ok(copy);
@@ -110,12 +110,12 @@ fn spread_options(
 
 /// What `util.inspect` shows of a `URLSearchParams` iterator or list, with Node's own layout.
 fn inspect_value(
-    ctx: &mut lumen::embed::Ctx,
-    inspect: &lumen::embed::Value,
-    value: lumen::embed::Value,
-    options: &lumen::embed::Value,
-) -> lumen::embed::OpResult<String> {
-    use lumen::embed::{OpError, Value};
+    ctx: &mut lumen_js::embed::Ctx,
+    inspect: &lumen_js::embed::Value,
+    value: lumen_js::embed::Value,
+    options: &lumen_js::embed::Value,
+) -> lumen_js::embed::OpResult<String> {
+    use lumen_js::embed::{OpError, Value};
     if !inspect.is_callable() {
         return Err(OpError::type_error("inspect must be a function"));
     }
@@ -127,12 +127,12 @@ fn inspect_value(
 
 /// `ctx.stylize(text, style)` of a `util.inspect` options object.
 fn stylize(
-    ctx: &mut lumen::embed::Ctx,
-    options: &lumen::embed::Value,
+    ctx: &mut lumen_js::embed::Ctx,
+    options: &lumen_js::embed::Value,
     text: &str,
     style: &str,
-) -> lumen::embed::OpResult<lumen::embed::Value> {
-    use lumen::embed::{OpError, Value};
+) -> lumen_js::embed::OpResult<lumen_js::embed::Value> {
+    use lumen_js::embed::{OpError, Value};
     let stylize = ctx.member_get(options, "stylize").map_err(OpError::thrown)?;
     ctx.invoke(
         stylize,
@@ -144,11 +144,11 @@ fn stylize(
 
 /// The depth-limited options `util.inspect` hands nested values: `{ ...options, depth: depth - 1 }`.
 fn nested_options(
-    ctx: &mut lumen::embed::Ctx,
-    options: &lumen::embed::Value,
-    recurse_times: &lumen::embed::Value,
-) -> lumen::embed::OpResult<lumen::embed::Value> {
-    use lumen::embed::{OpError, Value};
+    ctx: &mut lumen_js::embed::Ctx,
+    options: &lumen_js::embed::Value,
+    recurse_times: &lumen_js::embed::Value,
+) -> lumen_js::embed::OpResult<lumen_js::embed::Value> {
+    use lumen_js::embed::{OpError, Value};
     let nested = spread_options(ctx, options)?;
     if let Value::Num(depth) = recurse_times {
         ctx.member_set(&nested, "depth", Value::Num(depth - 1.0))
@@ -222,7 +222,7 @@ pub mod bindings {
     use crate::webidl::{
         coded, invalid_arg_type, invalid_this, usv_string, OptUsv, Usv,
     };
-    use lumen::embed::{Ctx, OpError, OpResult, This, Value};
+    use lumen_js::embed::{Ctx, OpError, OpResult, This, Value};
     use std::collections::HashMap;
 
     const SEARCH_PARAMS_SLOT: &str = "#\u{0}url_search_params";
@@ -343,8 +343,8 @@ pub mod bindings {
                 base => Some(ctx.coerce_string(base).map_err(OpError::thrown)?),
             };
             let parsed = parse_with_base(
-                &lumen::well_formed_utf8(&input),
-                base.as_deref().map(lumen::well_formed_utf8).as_deref(),
+                &lumen_js::well_formed_utf8(&input),
+                base.as_deref().map(lumen_js::well_formed_utf8).as_deref(),
             )
             .ok_or_else(|| invalid_url(&input, base.as_deref()))?;
             Ok(Self {

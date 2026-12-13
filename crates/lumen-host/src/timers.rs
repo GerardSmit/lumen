@@ -2,7 +2,7 @@
 //! (XMLHttpRequest timeouts, EventSource reconnection) share the realm's timer queue, clamping
 //! and event-loop liveness instead of keeping a second clock.
 
-use lumen::embed::{Ctx, OpError, OpResult, Value};
+use lumen_js::embed::{Ctx, OpError, OpResult, Value};
 use std::rc::Rc;
 
 /// An armed timer: the handle `setTimeout` returned (a `Timeout` object or a number).

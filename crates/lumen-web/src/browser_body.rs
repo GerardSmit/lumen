@@ -1,5 +1,5 @@
 //! Typed, demand-driven response reads through the browser's actual Fetch body.
-use lumen::embed::{Ctx, Deferred, OpError, OpResult, Promise};
+use lumen_js::embed::{Ctx, Deferred, OpError, OpResult, Promise};
 use lumen_host::{browser::{Arg, Event, call_host}, Value};
 use lumen_bind::Data;
 use wasm_bindgen::JsValue;

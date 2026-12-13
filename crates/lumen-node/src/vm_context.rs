@@ -1,8 +1,8 @@
-//! `node:vm` contexts and compilation (see `lumen::builtins::vm_context`): the glue in
+//! `node:vm` contexts and compilation (see `lumen_js::builtins::vm_context`): the glue in
 //! `js/vm.js` validates arguments and keeps the sandbox → context map; these ops create the
 //! realms and run code in them.
 
-use lumen::embed::OpError;
+use lumen_js::embed::OpError;
 use lumen_host::{Ctx, Value};
 
 pub(crate) use bindings::Module;

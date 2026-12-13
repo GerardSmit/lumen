@@ -1946,8 +1946,8 @@ mod tests {
     }
     fn eval_value(engine: &mut lumen_host::Engine, source: &str) -> String {
         match engine.eval(source, false).expect("parse test") {
-            lumen::Completion::Value(value) => value,
-            lumen::Completion::Throw { name, message } => panic!("{name}: {message}"),
+            lumen_js::Completion::Value(value) => value,
+            lumen_js::Completion::Throw { name, message } => panic!("{name}: {message}"),
         }
     }
     unsafe extern "C" fn property_callback(env: napi_env, info: napi_callback_info) -> napi_value {

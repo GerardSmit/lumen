@@ -1,7 +1,7 @@
 //! Host-driven rendering callbacks. A rendering opportunity is supplied by the
 //! embedder; requesting a callback never manufactures a timer or a frame.
 use super::*;
-use lumen::embed::{JsFunction, JsObject};
+use lumen_js::embed::{JsFunction, JsObject};
 use lumen_host::time::Instant;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -9,18 +9,18 @@ use std::{
 };
 
 #[derive(Clone)]
-struct CheckpointHook(Rc<dyn Fn(&mut lumen::Engine) -> Vec<Value>>);
+struct CheckpointHook(Rc<dyn Fn(&mut lumen_js::Engine) -> Vec<Value>>);
 
 /// Attach the embedder's native notification phase to genuine HTML callback
 /// checkpoints. The callback must not retain the engine or invoke author hooks.
 pub fn set_checkpoint_hook(
-    engine: &mut lumen::Engine,
-    hook: impl Fn(&mut lumen::Engine) -> Vec<Value> + 'static,
+    engine: &mut lumen_js::Engine,
+    hook: impl Fn(&mut lumen_js::Engine) -> Vec<Value> + 'static,
 ) {
     engine.ctx().op_state().put(CheckpointHook(Rc::new(hook)));
 }
 
-fn checkpoint(engine: &mut lumen::Engine) -> Vec<Value> {
+fn checkpoint(engine: &mut lumen_js::Engine) -> Vec<Value> {
     while engine.run_one_job() {}
     lumen_host::indexed_db::end_task(engine.ctx());
     let hook = engine.ctx().op_state().get::<CheckpointHook>().cloned();
@@ -33,7 +33,7 @@ fn checkpoint(engine: &mut lumen::Engine) -> Vec<Value> {
 
 struct HtmlTask {
     id: u64,
-    realm: lumen::embed::RealmHandle,
+    realm: lumen_js::embed::RealmHandle,
     document: Option<std::rc::Weak<DomRealm>>,
     navigation: bool,
     callback: Option<HtmlTaskCallback>,
@@ -150,7 +150,7 @@ fn drain_task_diagnostics(ctx: &mut Ctx) -> Vec<Value> {
 struct TaskQueue(Rc<RefCell<TaskQueueState>>);
 
 struct TaskOwner {
-    realm: lumen::embed::RealmHandle,
+    realm: lumen_js::embed::RealmHandle,
     document: Option<std::rc::Weak<DomRealm>>,
 }
 
@@ -205,7 +205,7 @@ pub(crate) fn task_sender(ctx: &mut Ctx) -> OpResult<TaskSender> {
 
 fn admit_task(
     queue: &Rc<RefCell<TaskQueueState>>,
-    realm: lumen::embed::RealmHandle,
+    realm: lumen_js::embed::RealmHandle,
     document: Option<std::rc::Weak<DomRealm>>,
     navigation: bool,
     callback: HtmlTaskCallback,
@@ -312,7 +312,7 @@ impl TaskSender {
 
 /// Release queued user-agent and rendering callbacks owned by a retired realm.
 /// Other realms' work and separately retained author functions remain intact.
-pub fn cancel_tasks_for_realm(ctx: &mut Ctx, realm: &lumen::embed::RealmHandle) -> usize {
+pub fn cancel_tasks_for_realm(ctx: &mut Ctx, realm: &lumen_js::embed::RealmHandle) -> usize {
     let mut count = 0;
     let mut callbacks = Vec::new();
     if let Some(queue) = ctx.op_state().get::<TaskQueue>().cloned() {
@@ -429,13 +429,13 @@ fn task_ready(task: &HtmlTask) -> bool {
 
 /// Run admitted tasks with checkpoints between callbacks. New tasks wait for
 /// a later host turn, and one callback's exception does not drop other tasks.
-pub fn run_tasks(engine: &mut lumen::Engine, budget: usize) -> Vec<Value> {
+pub fn run_tasks(engine: &mut lumen_js::Engine, budget: usize) -> Vec<Value> {
     run_task_source(engine, budget, false,false).into_iter().map(|failure|failure.value).collect()
 }
 
 /// HTML task sources are independently ordered. A navigation transaction can
 /// drive its source without dispatching older posted-message/rendering work.
-pub fn run_navigation_tasks(engine: &mut lumen::Engine, budget: usize) -> Vec<Value> {
+pub fn run_navigation_tasks(engine: &mut lumen_js::Engine, budget: usize) -> Vec<Value> {
     run_task_source(engine, budget, true,false).into_iter().map(|failure|failure.value).collect()
 }
 
@@ -443,11 +443,11 @@ pub fn run_navigation_tasks(engine: &mut lumen::Engine, budget: usize) -> Vec<Va
 /// remain available without making an embedder dispatch their error event twice.
 pub struct TaskFailure {pub value:Value,pub reported:bool}
 
-pub fn run_tasks_with_reporting(engine:&mut lumen::Engine,budget:usize,navigation_only:bool)->Vec<TaskFailure> {
+pub fn run_tasks_with_reporting(engine:&mut lumen_js::Engine,budget:usize,navigation_only:bool)->Vec<TaskFailure> {
     run_task_source(engine,budget,navigation_only,true)
 }
 
-fn run_task_source(engine: &mut lumen::Engine, budget: usize, navigation_only: bool,report:bool) -> Vec<TaskFailure> {
+fn run_task_source(engine: &mut lumen_js::Engine, budget: usize, navigation_only: bool,report:bool) -> Vec<TaskFailure> {
     let embed_errors=if navigation_only {Vec::new()} else {super::object_loading::checkpoint_embed_tasks(engine)};
     let mut errors:Vec<_> = embed_errors.into_iter().chain(checkpoint(engine)).into_iter().map(|value|TaskFailure{value,reported:false}).collect();
     let queue = engine.ctx().op_state().get::<TaskQueue>().cloned();
@@ -742,7 +742,7 @@ fn invoke_rendering_callback(
 /// immediately before invocation: an earlier callback may cancel a later one.
 /// Requests made by callbacks are left for the next opportunity. Returned author
 /// callback errors have already been reported to their Window.
-pub fn run_animation_frame(engine: &mut lumen::Engine) -> Vec<Value> {
+pub fn run_animation_frame(engine: &mut lumen_js::Engine) -> Vec<Value> {
     let realm = engine.ctx().current_host_realm();
     run_animation_frame_in_realm(engine, &realm)
 }
@@ -750,8 +750,8 @@ pub fn run_animation_frame(engine: &mut lumen::Engine) -> Vec<Value> {
 /// Supply a rendering opportunity to one document without replacing the host's
 /// active realm or draining another document's rendering requests.
 pub fn run_animation_frame_in_realm(
-    engine: &mut lumen::Engine,
-    realm: &lumen::embed::RealmHandle,
+    engine: &mut lumen_js::Engine,
+    realm: &lumen_js::embed::RealmHandle,
 ) -> Vec<Value> {
     run_animation_frame_in_realm_at(engine,realm,lumen_host::perf::web_now_ms())
 }
@@ -759,7 +759,7 @@ pub fn run_animation_frame_in_realm(
 /// Supply one host rendering opportunity with its actual timeline timestamp.
 /// All rendering services and callbacks share this same opportunity time.
 pub(crate) fn run_animation_frame_in_realm_at(
-    engine:&mut lumen::Engine,realm:&lumen::embed::RealmHandle,timestamp:f64,
+    engine:&mut lumen_js::Engine,realm:&lumen_js::embed::RealmHandle,timestamp:f64,
 )->Vec<Value> {
     let blocked=engine.ctx().with_host_realm(realm,|ctx|super::window_globals::current_dom_realm(ctx)
         .is_some_and(|document|document.rendering_blocked_at(timestamp)));
@@ -864,15 +864,15 @@ fn notify_media_tree(ctx: &mut Ctx) -> OpResult<()> {
 /// Run idle work within a host supplied budget (at most 50ms). Expired timeout
 /// requests run even with no remaining idle time. Reentrant requests wait for
 /// the next idle opportunity. Returned author callback errors are already reported.
-pub fn run_idle_callbacks(engine: &mut lumen::Engine, budget_ms: u32) -> Vec<Value> {
+pub fn run_idle_callbacks(engine: &mut lumen_js::Engine, budget_ms: u32) -> Vec<Value> {
     let realm = engine.ctx().current_host_realm();
     run_idle_callbacks_in_realm(engine, &realm, budget_ms)
 }
 
 /// Supply an idle opportunity to one document, preserving other realm queues.
 pub fn run_idle_callbacks_in_realm(
-    engine: &mut lumen::Engine,
-    realm: &lumen::embed::RealmHandle,
+    engine: &mut lumen_js::Engine,
+    realm: &lumen_js::embed::RealmHandle,
     budget_ms: u32,
 ) -> Vec<Value> {
     let deadline = Instant::now() + Duration::from_millis(u64::from(budget_ms.min(50)));
@@ -960,7 +960,7 @@ mod tests {
 
     #[test]
     fn specification_window_navigation_source_scan_preserves_ready_gated_dom_tasks() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let sender = task_sender(engine.ctx()).unwrap();
         let ready = Rc::new(Cell::new(true));
         let calls = Rc::new(Cell::new(0));
@@ -976,7 +976,7 @@ mod tests {
 
     #[test]
     fn prepared_task_readiness_preserves_initial_turn_order() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let sender = task_sender(engine.ctx()).unwrap();
         let ready = Rc::new(Cell::new(false));
         let calls = Rc::new(RefCell::new(Vec::new()));
@@ -1007,7 +1007,7 @@ mod tests {
 
     #[test]
     fn producer_diagnostics_wake_without_tasks_preserve_causes_and_checkpoint_hook() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let sender = task_sender(engine.ctx()).unwrap();
         let queue = engine.ctx().op_state().get::<TaskQueue>().unwrap().0.clone();
         // Exercise an actual exhausted queue sequence, not a fabricated error.
@@ -1036,7 +1036,7 @@ mod tests {
 
     #[test]
     fn producer_queue_quota_diagnostic_survives_canceled_callbacks() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let child = engine.ctx().create_host_realm();
         let sender = engine.ctx().with_host_realm(&child, task_sender).unwrap().unwrap();
         for _ in 0..MAX_PENDING_HTML_TASKS { assert!(sender.queue(|_| Ok(())).is_ok()); }
@@ -1060,7 +1060,7 @@ mod tests {
 
     #[test]
     fn producer_diagnostics_survive_retirement_and_explicit_count_overflow() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let child = engine.ctx().create_host_realm();
         let sender = engine.ctx().with_host_realm(&child, task_sender).unwrap().unwrap();
         assert!(sender.is_live());
@@ -1091,7 +1091,7 @@ mod tests {
 
     #[test]
     fn html_task_queue_bounds_admission_and_releases_retired_callbacks() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let mut ctx = engine.ctx();
         let realm = ctx.current_host_realm();
         let retained = Rc::new(());
@@ -1120,7 +1120,7 @@ mod tests {
         assert_eq!(cancel_tasks_for_realm(&mut ctx, &realm), 1);
     }
 
-    fn eval(engine: &mut lumen::Engine, source: &str) -> Value {
+    fn eval(engine: &mut lumen_js::Engine, source: &str) -> Value {
         match engine.eval_value(source) {
             Ok(Ok(value)) => value,
             Ok(Err(_)) => panic!("scheduling test script threw"),
@@ -1130,7 +1130,7 @@ mod tests {
 
     #[test]
     fn captured_task_sender_shares_order_and_preserves_failed_callback_until_cleanup() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let sender = task_sender(engine.ctx()).unwrap();
         let order = Rc::new(RefCell::new(Vec::new()));
         let first = order.clone();
@@ -1159,7 +1159,7 @@ mod tests {
 
     #[test]
     fn captured_task_sender_retirement_invalidates_clones_and_reentrant_cleanup_is_safe() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let parent = task_sender(engine.ctx()).unwrap();
         let child = engine.ctx().create_host_realm();
         let child_sender = engine.ctx().with_host_realm(&child, task_sender).unwrap().unwrap();
@@ -1187,7 +1187,7 @@ mod tests {
 
     #[test]
     fn rendering_exceptions_use_callback_realm_for_bound_and_proxy_functions() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let _parent_dom = crate::install(engine.ctx(), "<main></main>", 64).unwrap();
         let parent = engine.ctx().current_host_realm();
         let child = engine.ctx().create_host_realm();
@@ -1232,7 +1232,7 @@ mod tests {
 
     #[test]
     fn animation_frame_and_document_timelines_share_one_stable_coarsened_sample() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         crate::install(engine.ctx(), "<main></main>", 64).unwrap();
         eval(&mut engine, r#"
             globalThis.timelineSamples = [];
@@ -1280,7 +1280,7 @@ mod tests {
 
     #[test]
     fn rendering_queues_are_isolated_and_retirement_releases_only_owned_work() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         assert!(install(engine.ctx()).is_ok());
         let parent = engine.ctx().current_host_realm();
         eval(&mut engine, "var parentFrames=0,parentIdles=0;requestAnimationFrame(()=>parentFrames++);requestIdleCallback(()=>parentIdles++,{timeout:0})");
@@ -1356,7 +1356,7 @@ mod tests {
 
     #[test]
     fn retirement_during_a_task_keeps_new_admissions_for_the_next_turn() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let child = engine.ctx().create_host_realm();
         let retired = child.clone();
         queue_task(engine.ctx(), move |ctx| {
@@ -1390,7 +1390,7 @@ mod tests {
 
     #[test]
     fn adopted_task_survives_source_retirement_without_changing_queue_position() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let parent = engine.ctx().current_host_realm();
         let child = engine.ctx().create_host_realm();
         let order = Rc::new(RefCell::new(Vec::new()));
@@ -1414,7 +1414,7 @@ mod tests {
 
     #[test]
     fn user_agent_tasks_enter_their_enqueue_realm_and_restore_the_host() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let parent = engine.ctx().current_host_realm();
         let child = engine.ctx().create_host_realm();
         let parent_global = parent.global();
@@ -1469,7 +1469,7 @@ mod tests {
 
     #[test]
     fn user_agent_tasks_checkpoint_snapshot_and_preserve_queue_after_errors() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         assert!(install(engine.ctx()).is_ok());
         eval(
             &mut engine,
@@ -1516,7 +1516,7 @@ mod tests {
 
     #[test]
     fn wrapped_handles_preserve_registration_order() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         assert!(install(engine.ctx()).is_ok());
         scheduler(engine.ctx()).unwrap().borrow_mut().next = u32::MAX - 1;
         eval(
@@ -1542,7 +1542,7 @@ mod tests {
 
     #[test]
     fn cancellation_handles_follow_webidl_unsigned_long_conversion() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         assert!(install(engine.ctx()).is_ok());
         eval(&mut engine, r#"
             var frames = 0, idles = 0, conversionCalls = 0;
@@ -1570,7 +1570,7 @@ mod tests {
 
     #[test]
     fn animation_callbacks_snapshot_cancel_reenter_and_checkpoint() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         assert!(install(engine.ctx()).is_ok());
         eval(
             &mut engine,
@@ -1595,7 +1595,7 @@ mod tests {
 
     #[test]
     fn callback_failure_does_not_drop_following_callbacks() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         assert!(install(engine.ctx()).is_ok());
         eval(
             &mut engine,
@@ -1607,7 +1607,7 @@ mod tests {
 
     #[test]
     fn idle_budget_timeout_cancel_and_reentrant_requests() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         assert!(install(engine.ctx()).is_ok());
         eval(
             &mut engine,

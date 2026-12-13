@@ -70,7 +70,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
         &[],
         &args,
     );
-    runtime.run_precompiled(&lumen::Precompiled::from_static(blob))?;
+    runtime.run_precompiled(&lumen_js::Precompiled::from_static(blob))?;
     runtime.run_to_completion();
     Ok(runtime.finish_process())
 }

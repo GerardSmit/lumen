@@ -1,6 +1,6 @@
 //! Prime generation and testing (`generatePrime`, `checkPrime`).
 
-use lumen::embed::{OpError, SendError};
+use lumen_js::embed::{OpError, SendError};
 
 use crate::crypto::send_error;
 

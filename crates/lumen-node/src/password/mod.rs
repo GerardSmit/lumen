@@ -230,7 +230,7 @@ pub(crate) use bindings::Module;
 #[lumen_bind::module(name = "__password")]
 pub(crate) mod bindings {
     use super::*;
-    use lumen::embed::SendError;
+    use lumen_js::embed::SendError;
     use lumen_bind::{NativeError, NativeResult};
 
     /// Saturating f64 to u32 (the glue has already validated sign/type per Bun's messages).

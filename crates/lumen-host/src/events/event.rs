@@ -84,7 +84,7 @@ impl std::ops::Deref for Event {
     }
 }
 
-impl lumen::embed::NativeIdentityOwner for Event {
+impl lumen_js::embed::NativeIdentityOwner for Event {
     const TRACES_NATIVE_VALUES: bool = true;
 
     fn trace_native_identities(&self, _: u64, _: &mut dyn FnMut(&Value)) {}

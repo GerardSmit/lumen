@@ -1,8 +1,8 @@
-use lumen::embed::Value;
+use lumen_js::embed::Value;
 
 #[test]
 fn dom_callback_owner_preserves_connected_function_object_and_content_handlers() {
-    let mut engine = lumen::Engine::new();
+    let mut engine = lumen_js::Engine::new();
     lumen_html_js::install(engine.ctx(), "<body></body>", 64).unwrap();
     let result = engine.eval_value(r#"(() => {
         globalThis.callbackOwnerCalls = [];
@@ -36,7 +36,7 @@ fn dom_callback_owner_preserves_connected_function_object_and_content_handlers()
 
 #[test]
 fn dom_callback_owner_collects_unreachable_persistent_function_object_and_content_cycles() {
-    let mut engine = lumen::Engine::new();
+    let mut engine = lumen_js::Engine::new();
     lumen_html_js::install(engine.ctx(), "<body></body>", 64).unwrap();
     let result = engine.eval_value(r#"(() => {
         const functionNode = document.createElement('div');
@@ -66,7 +66,7 @@ fn dom_callback_owner_collects_unreachable_persistent_function_object_and_conten
 
 #[test]
 fn dom_callback_owner_event_target_edge_follows_event_reachability() {
-    let mut engine = lumen::Engine::new();
+    let mut engine = lumen_js::Engine::new();
     lumen_html_js::install(engine.ctx(), "<body></body>", 64).unwrap();
     engine.eval_value(r#"(() => {
         const target = document.createElement('div');
@@ -89,7 +89,7 @@ fn dom_callback_owner_event_target_edge_follows_event_reachability() {
 
 #[test]
 fn ontoggle_uses_native_handlers_and_retains_callback_across_gc() {
-    let mut engine = lumen::Engine::new();
+    let mut engine = lumen_js::Engine::new();
     lumen_html_js::install(engine.ctx(), "<details></details><svg></svg>", 64).unwrap();
     let result = engine.eval_value(r#"(() => {
         globalThis.toggleTarget = document.querySelector('details');
@@ -142,7 +142,7 @@ fn ontoggle_uses_native_handlers_and_retains_callback_across_gc() {
 
 #[test]
 fn css_rules_keep_identity_across_insert_delete_and_replacement() {
-    let mut engine = lumen::Engine::new();
+    let mut engine = lumen_js::Engine::new();
     lumen_html_js::install(
         engine.ctx(),
         "<style>.a {color:red} .b {color:blue}</style>",

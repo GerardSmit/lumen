@@ -24,7 +24,7 @@ use crate::messaging::{
 };
 use crate::net::{self, fetch_bindings};
 use crate::webidl::{invalid_arg_type, usv_string};
-use lumen::embed::{Ctx, NativeIdentityOwner, OpError, OpResult, Promise, Value};
+use lumen_js::embed::{Ctx, NativeIdentityOwner, OpError, OpResult, Promise, Value};
 use lumen_bind::This;
 use lumen_os::channel::Pop;
 use std::cell::{Cell, OnceCell, RefCell};

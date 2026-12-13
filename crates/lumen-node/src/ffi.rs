@@ -35,7 +35,7 @@ use std::collections::HashMap;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use lumen::embed::OpError;
+use lumen_js::embed::OpError;
 use lumen_bind::NativeError;
 use lumen_codegen::ffi::{self, CallThunk, Thunk};
 use lumen_codegen::ir::{Signature, Type};
@@ -261,7 +261,7 @@ fn arr_len(ctx: &mut Ctx, v: &Value) -> usize {
 #[lumen_bind::module(name = "__ffi")]
 mod bindings {
     use super::*;
-    use lumen::embed::JsArrayBuffer;
+    use lumen_js::embed::JsArrayBuffer;
 
     /// `__ffi.dlopen(path)` -> an opaque library id (kept mapped for the process lifetime).
     #[op(coerce, name = "dlopen")]

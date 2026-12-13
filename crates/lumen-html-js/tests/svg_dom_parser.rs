@@ -1,4 +1,4 @@
-use lumen::embed::Value;
+use lumen_js::embed::Value;
 
 fn check(source: &str) {
     let mut runtime = lumen_runtime::Runtime::new_browser();

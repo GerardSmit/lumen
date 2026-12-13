@@ -3,14 +3,14 @@
 //!
 //! Install with `lazy_globals::<bindings::Module>`: `crypto`, `Crypto`, `SubtleCrypto` and
 //! `CryptoKey` are built when a program first touches one of them.
-use lumen::embed::OpError;
+use lumen_js::embed::OpError;
 
 pub use crate::random::{fill_random, random_bytes, random_uuid};
 
 #[lumen_bind::module(name = "webCrypto")]
 pub mod bindings {
     use super::*;
-    use lumen::embed::{Ctx, OpResult, Promise, TaKind, This, Value};
+    use lumen_js::embed::{Ctx, OpResult, Promise, TaKind, This, Value};
 
     /// The most `getRandomValues` fills in one call.
     const QUOTA_BYTES: usize = 65536;

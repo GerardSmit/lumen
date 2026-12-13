@@ -8,7 +8,7 @@ fn main() {
         .unwrap_or_else(|error| panic!("read {}: {error}", source.display()));
     // A build without the compiler cannot load the blob; it gets an empty one.
     let blob = if env::var_os("CARGO_FEATURE_COMPILER").is_some() {
-        lumen::precompiled::precompile_glue(&glue, "web-streams-glue")
+        lumen_js::precompiled::precompile_glue(&glue, "web-streams-glue")
             .unwrap_or_else(|error| panic!("web streams glue failed to precompile: {error}"))
     } else {
         Vec::new()

@@ -1,6 +1,6 @@
 //! JavaScript form adapters over the host-testable shared HTML algorithms.
 use super::*;
-use lumen::embed::JsHost;
+use lumen_js::embed::JsHost;
 use lumen_bind::{FromArg, Host, Slot};
 use lumen_html::forms as core_forms;
 use std::cell::Cell;
@@ -13,7 +13,7 @@ pub(crate) struct SelectAddElement(Value);
 
 impl<'a> FromArg<'a, JsHost> for SelectAddElement {
     fn from_arg(
-        cx: &'a lumen::embed::ArgCx<'_>,
+        cx: &'a lumen_js::embed::ArgCx<'_>,
         value: &'a Value,
         _at: Slot,
     ) -> Result<Self, Value> {
@@ -57,7 +57,7 @@ pub(crate) enum SelectAddBefore {
 
 impl<'a> FromArg<'a, JsHost> for SelectAddBefore {
     fn from_arg(
-        cx: &'a lumen::embed::ArgCx<'_>,
+        cx: &'a lumen_js::embed::ArgCx<'_>,
         value: &'a Value,
         at: Slot,
     ) -> Result<Self, Value> {
@@ -146,7 +146,7 @@ const USER_VALIDITY_INTERACTED: u8 = 1 << 1;
 #[derive(Default)]
 pub(crate) struct CustomFormState {
     pub completed:bool,
-    pub states:Option<Rc<RefCell<lumen::embed::DomStringSet>>>,
+    pub states:Option<Rc<RefCell<lumen_js::embed::DomStringSet>>>,
     pub submission:Option<Value>,
     pub restore:Option<Value>,
     pub validity:ValidityState,
@@ -2525,7 +2525,7 @@ pub struct DomFileList {
     data: Rc<RefCell<FileListData>>,
 }
 
-impl lumen::embed::NativeIdentityOwner for DomFileList {
+impl lumen_js::embed::NativeIdentityOwner for DomFileList {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_identities(&self, _: u64, _: &mut dyn FnMut(&Value)) {}
     fn trace_native_values(&self, visit: &mut dyn FnMut(&Value)) {
@@ -2593,7 +2593,7 @@ pub struct DomValidityState {
     owner: Value,
 }
 
-impl lumen::embed::NativeIdentityOwner for DomValidityState {
+impl lumen_js::embed::NativeIdentityOwner for DomValidityState {
     const TRACES_NATIVE_VALUES:bool=true;
     fn trace_native_identities(&self,_:u64,_:&mut dyn FnMut(&Value)){}
     fn trace_native_values(&self,visit:&mut dyn FnMut(&Value)){visit(&self.owner);}
@@ -4225,7 +4225,7 @@ fn dispatch_pointer_sequence_event(
     event_value: Value,
 ) -> OpResult<bool> {
     let receiver = realm.wrap(ctx, node);
-    let event = lumen::embed::JsObject::from_value(event_value)
+    let event = lumen_js::embed::JsObject::from_value(event_value)
         .ok_or_else(|| OpError::type_error("user-agent input event is not an object"))?;
     super::events::dispatch_user_agent_event(ctx, lumen_bind::This(receiver), event)
 }
@@ -4390,7 +4390,7 @@ fn click_with_event(
     impl Drop for ClickScope<'_> { fn drop(&mut self) { if self.enabled { self.target.end_click(); } } }
     let _scope=ClickScope {target,enabled:set_click_in_progress};
     let receiver=realm.wrap(ctx,node);
-    let event=lumen::embed::JsObject::from_value(event_value)
+    let event=lumen_js::embed::JsObject::from_value(event_value)
         .ok_or_else(||OpError::type_error("click event constructor returned a non-object"))?;
     if trusted { events::dispatch_user_agent_event(ctx,lumen_bind::This(receiver),event)?; }
     else { events::dispatch_event(ctx,lumen_bind::This(receiver),event)?; }
@@ -4400,7 +4400,7 @@ fn click_with_event(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
 
     #[test]
     fn specification_window_shared_activation_pre_cancel_post_and_path_arbitration() {

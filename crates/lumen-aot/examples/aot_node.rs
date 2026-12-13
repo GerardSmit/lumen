@@ -9,7 +9,7 @@
 
 use lumen_runtime::Runtime;
 
-static APP: lumen::Precompiled = lumen_aot::include_js!(
+static APP: lumen_js::Precompiled = lumen_aot::include_js!(
     entry = "examples/node/main.mjs",
     node_modules = true,
     keep_source = "examples/node/*.mjs",

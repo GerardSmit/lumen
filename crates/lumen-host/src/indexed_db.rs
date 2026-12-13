@@ -2,7 +2,7 @@
 //! task admission; records and atomic snapshots live in lumen-common.
 use crate::events::{self, Event, EventTarget, TargetData};
 use crate::realm_services::RealmServices;
-use lumen::embed::{Ctx, JsHost, OpError, OpResult, Value};
+use lumen_js::embed::{Ctx, JsHost, OpError, OpResult, Value};
 use lumen_bind::This;
 use lumen_common::indexed_db as core;
 use std::{cell::{Cell, RefCell}, rc::{Rc, Weak}, collections::VecDeque};
@@ -31,7 +31,7 @@ pub fn install(ctx: &mut Ctx, environment: Environment) -> OpResult<()> {
 fn service(ctx: &mut Ctx) -> OpResult<Rc<Service>> {
     RealmServices::current(ctx).ok_or_else(|| OpError::new("InvalidStateError", "IndexedDB host environment unavailable"))
 }
-fn traced<T: lumen_bind::Methods<JsHost> + lumen::embed::NativeIdentityOwner>(ctx: &mut Ctx, native: T) -> OpResult<Value> {
+fn traced<T: lumen_bind::Methods<JsHost> + lumen_js::embed::NativeIdentityOwner>(ctx: &mut Ctx, native: T) -> OpResult<Value> {
     let value = ctx.new_instance(native);
     ctx.set_native_identity_owner::<T>(&value)?;
     Ok(value)
@@ -167,7 +167,7 @@ struct Connection {
     closing: Cell<bool>, transactions: Cell<usize>,
     previous_version: u64,
     upgrade: RefCell<Option<Rc<TransactionState>>>,
-    wrapper: RefCell<Option<lumen::embed::WeakValue>>,
+    wrapper: RefCell<Option<lumen_js::embed::WeakValue>>,
     target: Rc<TargetData>,
 }
 struct TransactionState {
@@ -191,7 +191,7 @@ impl events::TargetHooks for RequestTarget {
         let mut entries = vec![events::PathEntry { value: receiver.clone(), target: data.clone(), adjusted: initial.clone(), closed: vec![], related: event.related_original() }];
         let parent = transaction.wrapper.borrow().clone();
         if matches!(parent, Value::Obj(_)) { entries.push(events::PathEntry { value: parent, target: transaction.target.clone(), adjusted: initial.clone(), closed: vec![], related: event.related_original() }); }
-        if let Some(parent) = transaction.connection.wrapper.borrow().as_ref().and_then(lumen::embed::WeakValue::upgrade) {
+        if let Some(parent) = transaction.connection.wrapper.borrow().as_ref().and_then(lumen_js::embed::WeakValue::upgrade) {
             entries.push(events::PathEntry { value: parent, target: transaction.connection.target.clone(), adjusted: initial.clone(), closed: vec![], related: event.related_original() });
         }
         Ok(Some(events::EventPath { entries, clear_target: false }))
@@ -211,7 +211,7 @@ impl events::TargetHooks for TransactionTarget {
 }
 fn new_transaction(ctx: &mut Ctx, connection: &Rc<Connection>, snapshot: core::Database, scope: Vec<String>, mode: core::Mode) -> OpResult<(Value, Rc<TransactionState>)> {
     let transaction = core::Transaction::begin(snapshot, scope, mode).map_err(|e| error(ctx, e))?;
-    let database = connection.wrapper.borrow().as_ref().and_then(lumen::embed::WeakValue::upgrade).ok_or_else(|| error(ctx, core::Error::InvalidState))?;
+    let database = connection.wrapper.borrow().as_ref().and_then(lumen_js::embed::WeakValue::upgrade).ok_or_else(|| error(ctx, core::Error::InvalidState))?;
     let state = Rc::new_cyclic(|weak| TransactionState { connection: connection.clone(), database, core: RefCell::new(transaction), pending: Cell::new(0), active: Cell::new(true), finished: Cell::new(false), wrapper: RefCell::new(Value::Undefined), error: RefCell::new(Value::Null), open: RefCell::new(None), dispatch_failed: Cell::new(false), target: TargetData::new(Some(Rc::new(TransactionTarget(weak.clone())))) });
     let value = traced(ctx, bindings::IDBTransaction { base: EventTarget::from_data(state.target.clone()), state: state.clone() })?;
     *state.wrapper.borrow_mut() = value.clone();
@@ -670,7 +670,7 @@ pub mod bindings {
 
 fn html_handler(ctx: &mut Ctx, target: &Value, kind: &str, value: Value) -> OpResult<()> {
     let (data, _) = EventTarget::of_receiver(ctx, target)?;
-    let callback = lumen::embed::JsFunction::from_value(value).map(events::Callback::Function);
+    let callback = lumen_js::embed::JsFunction::from_value(value).map(events::Callback::Function);
     data.set_handler(kind, callback, events::HandlerKind::Html); Ok(())
 }
 fn open_database(ctx: &mut Ctx, service: &Rc<Service>, storage_key: &str, name: &str, requested: Option<u64>, target: Value, state: Rc<RequestState>) -> OpResult<()> {
@@ -711,7 +711,7 @@ fn negotiate(ctx: &mut Ctx, service: &Rc<Service>, storage_key: &str, name: &str
     // Release every registry borrow before invoking author versionchange code.
     let connections: Vec<_> = service.connections.borrow().iter().filter_map(Weak::upgrade).filter(|connection| connection.storage_key == storage_key && connection.name == name && !connection.closed.get()).collect();
     for connection in &connections {
-        let target = connection.wrapper.borrow().as_ref().and_then(lumen::embed::WeakValue::upgrade);
+        let target = connection.wrapper.borrow().as_ref().and_then(lumen_js::embed::WeakValue::upgrade);
         if let Some(target) = target { version_event(ctx, &target, "versionchange", old, new)?; }
         else { connection.closed.set(true); }
     }
@@ -777,7 +777,7 @@ fn track_active(ctx: &mut Ctx, transaction: &Rc<TransactionState>) {
     ctx.op_state().get_mut::<ActiveTransactions>().unwrap().0.push(Rc::downgrade(transaction));
 }
 
-impl lumen::embed::NativeIdentityOwner for bindings::IDBFactory {
+impl lumen_js::embed::NativeIdentityOwner for bindings::IDBFactory {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_identities(&self, _: u64, _: &mut dyn FnMut(&Value)) {}
     fn trace_native_values(&self, visit: &mut dyn FnMut(&Value)) {
@@ -785,37 +785,37 @@ impl lumen::embed::NativeIdentityOwner for bindings::IDBFactory {
     }
 }
 
-impl lumen::embed::NativeIdentityOwner for bindings::IDBRequest {
+impl lumen_js::embed::NativeIdentityOwner for bindings::IDBRequest {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_identities(&self, _: u64, _: &mut dyn FnMut(&Value)) {}
     fn trace_native_values(&self, visit: &mut dyn FnMut(&Value)) { self.base.data_handle().trace_callbacks(visit); self.state.trace(visit); }
 }
-impl lumen::embed::NativeIdentityOwner for bindings::IDBOpenDBRequest {
+impl lumen_js::embed::NativeIdentityOwner for bindings::IDBOpenDBRequest {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_identities(&self, _: u64, _: &mut dyn FnMut(&Value)) {}
     fn trace_native_values(&self, visit: &mut dyn FnMut(&Value)) { self.base.trace_native_values(visit); }
 }
-impl lumen::embed::NativeIdentityOwner for bindings::IDBDatabase {
+impl lumen_js::embed::NativeIdentityOwner for bindings::IDBDatabase {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_identities(&self, _: u64, _: &mut dyn FnMut(&Value)) {}
     fn trace_native_values(&self, visit: &mut dyn FnMut(&Value)) { self.base.data_handle().trace_callbacks(visit); if let Some(state) = self.connection.upgrade.borrow().as_ref() { visit(&state.wrapper.borrow()); } }
 }
-impl lumen::embed::NativeIdentityOwner for bindings::IDBTransaction {
+impl lumen_js::embed::NativeIdentityOwner for bindings::IDBTransaction {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_identities(&self, _: u64, _: &mut dyn FnMut(&Value)) {}
     fn trace_native_values(&self, visit: &mut dyn FnMut(&Value)) { self.base.data_handle().trace_callbacks(visit); visit(&self.state.wrapper.borrow()); visit(&self.state.database); visit(&self.state.error.borrow()); if let Some((request, state)) = self.state.open.borrow().as_ref() { visit(request); state.trace(visit); } }
 }
-impl lumen::embed::NativeIdentityOwner for bindings::IDBObjectStore {
+impl lumen_js::embed::NativeIdentityOwner for bindings::IDBObjectStore {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_identities(&self, _: u64, _: &mut dyn FnMut(&Value)) {}
     fn trace_native_values(&self, visit: &mut dyn FnMut(&Value)) { visit(&self.state.wrapper.borrow()); }
 }
-impl lumen::embed::NativeIdentityOwner for bindings::IDBIndex {
+impl lumen_js::embed::NativeIdentityOwner for bindings::IDBIndex {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_identities(&self, _: u64, _: &mut dyn FnMut(&Value)) {}
     fn trace_native_values(&self, visit: &mut dyn FnMut(&Value)) { visit(&self.object_store); visit(&self.state.wrapper.borrow()); }
 }
-impl lumen::embed::NativeIdentityOwner for bindings::IDBVersionChangeEvent {
+impl lumen_js::embed::NativeIdentityOwner for bindings::IDBVersionChangeEvent {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_identities(&self, _: u64, _: &mut dyn FnMut(&Value)) {}
     fn trace_native_values(&self, visit: &mut dyn FnMut(&Value)) { self.base.trace_native_values(visit); }
@@ -827,7 +827,7 @@ mod tests {
     #[test]
     fn indexed_db_native_async_vertical_slice() {
         std::thread::Builder::new().stack_size(64 * 1024 * 1024).spawn(|| {
-            let mut engine = lumen::Engine::new();
+            let mut engine = lumen_js::Engine::new();
             assert!(crate::globals::<events::bindings::Module>(engine.ctx()).is_ok(), "event bindings installation");
             let tasks: Rc<RefCell<VecDeque<Task>>> = Rc::new(RefCell::new(VecDeque::new()));
             let admission = tasks.clone();
@@ -836,7 +836,7 @@ mod tests {
                 backend: Arc::new(Mutex::new(core::MemoryBackend::new(16, 1024 * 1024))),
                 queue: Rc::new(move |_, task| { if admission.borrow().len() >= 256 { return Err(OpError::new("QuotaExceededError", "Test queue full")); } admission.borrow_mut().push_back(task); Ok(()) }),
             }).unwrap();
-            fn eval(engine: &mut lumen::Engine, script: &str) -> Value {
+            fn eval(engine: &mut lumen_js::Engine, script: &str) -> Value {
                 match engine.eval_value(script).unwrap() {
                     Ok(value) => value,
                     Err(value) => { let text = engine.ctx().coerce_string(&value).unwrap_or_default(); panic!("Native IDB script failed: {text}"); }

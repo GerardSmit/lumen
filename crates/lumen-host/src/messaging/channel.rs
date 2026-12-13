@@ -16,7 +16,7 @@ use crate::events::{
 use crate::messaging::{MessageEvent, Slotted};
 use crate::ports::{self, DeadPorts, Posted, RawPolled};
 use crate::{clone_transfer, structured_clone};
-use lumen::embed::{Ctx, NativeIdentityOwner, OpError, OpResult, Value, WeakValue};
+use lumen_js::embed::{Ctx, NativeIdentityOwner, OpError, OpResult, Value, WeakValue};
 use lumen_bind::NativeError;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -594,7 +594,7 @@ pub fn install_port_clone(ctx: &mut Ctx) -> Result<(), Value> {
 #[lumen_bind::module(name = "messageChannels")]
 pub mod bindings {
     use super::*;
-    use lumen::embed::JsHost;
+    use lumen_js::embed::JsHost;
     use lumen_bind::{CtorRet, Host, This};
 
     #[class(name = "MessagePort", extends = EventTarget, hint(js(webidl, invalid_this)))]

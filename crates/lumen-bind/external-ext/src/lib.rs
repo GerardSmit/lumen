@@ -2,11 +2,11 @@
 //! structs, bound with `lumen_bind` (`#[module]`, `#[op]`, `#[class]`, `#[methods]`) and
 //! exposed through lumen's JS host.
 
-use lumen::embed::{
+use lumen_js::embed::{
     BigI64, BigU64, Ctx, Deferred, JsArrayBuffer, JsFunction, JsObject, OpError, Promise, SendError,
     State, This, Value,
 };
-use lumen::Engine;
+use lumen_js::Engine;
 use std::borrow::Cow;
 use std::cell::Cell;
 

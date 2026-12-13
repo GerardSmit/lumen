@@ -273,7 +273,7 @@ ICU later, per entry point, on shared code where it exists: `ChangeCase*` onto `
 `NormalizeString`, `IsNormalized` onto `lumen_common::unicode_norm`; `ToAscii`, `ToUnicode` onto
 `lumen_common::url::idna`; time-zone names and IDs onto `lumen_common::tz*`; collation (`GetSortHandle`,
 `CompareString`, `IndexOf`, `StartsWith`, `GetSortKey`) and locale and calendar data onto
-`crates/lumen/src/intl/{collator,locale}.rs`, whose language-neutral core must first move out of the engine crate.
+`crates/lumen-js/src/intl/{collator,locale}.rs`, whose language-neutral core must first move out of the engine crate.
 
 ## 6. Size on wasm
 

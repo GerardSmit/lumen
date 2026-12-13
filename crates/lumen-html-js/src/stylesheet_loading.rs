@@ -1389,7 +1389,7 @@ fn publish_timings(ctx:&mut Ctx,timings:Vec<StylesheetResourceTiming>)->OpResult
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
     #[test]
     fn specification_inline_style_policy_failure_tasks_follow_real_attempts() {
         let mut engine=Engine::new();
@@ -1438,8 +1438,8 @@ mod tests {
         match engine.eval_value(source) {
             Ok(Ok(Value::Bool(true)))=>{},
             Ok(Err(error))=>match engine.describe_throw(error) {
-                lumen::Completion::Throw{name,message}=>panic!("stylesheet guard: {name}: {message}"),
-                lumen::Completion::Value(message)=>panic!("stylesheet guard: {message}"),
+                lumen_js::Completion::Throw{name,message}=>panic!("stylesheet guard: {name}: {message}"),
+                lumen_js::Completion::Value(message)=>panic!("stylesheet guard: {message}"),
             },
             _=>panic!("stylesheet guard did not return true"),
         }

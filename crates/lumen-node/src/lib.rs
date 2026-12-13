@@ -131,7 +131,7 @@ include!(concat!(env!("OUT_DIR"), "/esm_exports.rs"));
 #[lumen_bind::module(name = "__node")]
 mod node_bindings {
     use super::*;
-    use lumen::embed::OpError;
+    use lumen_js::embed::OpError;
     use lumen_bind::{NativeError, NativeResult};
 
     /// `() -> string | undefined` — the embedded realm's working directory, or `undefined` when the
@@ -389,11 +389,11 @@ mod node_bindings {
     #[op(name = "gcObserve")]
     pub fn gc_observe(ctx: &mut Ctx, callback: Value) {
         if callback.is_callable() {
-            let mut observer = lumen::gc_log::GcObserver::new(callback);
+            let mut observer = lumen_js::gc_log::GcObserver::new(callback);
             observer.epoch_ms = lumen_host::perf::now_ms();
             ctx.op_state().put(observer);
         } else {
-            ctx.op_state().take::<lumen::gc_log::GcObserver>();
+            ctx.op_state().take::<lumen_js::gc_log::GcObserver>();
         }
     }
 
@@ -401,7 +401,7 @@ mod node_bindings {
     /// the `performance.now()` clock), clearing the log.
     #[op(name = "gcTake")]
     pub fn gc_take(ctx: &mut Ctx) -> Value {
-        let (events, base_ms) = match ctx.op_state().get_mut::<lumen::gc_log::GcObserver>() {
+        let (events, base_ms) = match ctx.op_state().get_mut::<lumen_js::gc_log::GcObserver>() {
             Some(observer) => {
                 observer.queued = false;
                 (std::mem::take(&mut observer.events), observer.epoch_ms)
@@ -479,11 +479,11 @@ mod node_bindings {
     #[op(coerce, name = "transformJsx")]
     pub fn transform_jsx(source: &str, ts: Option<bool>) -> Result<String, OpError> {
         // Bun's default classic output keeps transformSync usable as a standalone script.
-        let options = lumen::JsxOptions {
-            runtime: lumen::JsxRuntime::Classic,
+        let options = lumen_js::JsxOptions {
+            runtime: lumen_js::JsxRuntime::Classic,
             ..Default::default()
         };
-        lumen::transpile_jsx(source, ts.unwrap_or(false), &options).map_err(|error| {
+        lumen_js::transpile_jsx(source, ts.unwrap_or(false), &options).map_err(|error| {
             OpError::syntax_error(format!("{} (line {})", error.message, error.line))
         })
     }
@@ -494,9 +494,9 @@ mod node_bindings {
     /// ERR_INVALID_TYPESCRIPT_SYNTAX).
     #[op(coerce, name = "stripTypes")]
     pub fn strip_types(code: &str) -> Result<String, OpError> {
-        lumen::typescript::strip_types(code).map_err(|e| {
+        lumen_js::typescript::strip_types(code).map_err(|e| {
             // Node's `stack` for these: the code frame (no file name), then the header.
-            let stack = lumen::typescript::node_error_text(
+            let stack = lumen_js::typescript::node_error_text(
                 "",
                 code,
                 Some((e.offset, e.end)),
@@ -524,7 +524,7 @@ mod node_bindings {
         ts: Value,
     ) -> Result<Value, Value> {
         let ts = matches!(ts, Value::Bool(true));
-        ctx.compile_cjs_function(source, &lumen::typescript::CJS_PARAMS, filename, ts)
+        ctx.compile_cjs_function(source, &lumen_js::typescript::CJS_PARAMS, filename, ts)
     }
 }
 

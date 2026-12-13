@@ -12,7 +12,7 @@ fn instance(document: &DomDocument, ctx: &mut Ctx) -> OpResult<Value> {
     let global = ctx.global_object();
     let factory = ctx
         .eval_in_realm(&global, SOURCE)
-        .map_err(|abrupt| OpError::thrown(lumen::embed::abrupt_value(abrupt)))?;
+        .map_err(|abrupt| OpError::thrown(lumen_js::embed::abrupt_value(abrupt)))?;
     let wrapper = document.realm.wrap(ctx, document.base.id);
     let instance = ctx
         .invoke(factory, Value::Undefined, &[wrapper])
@@ -30,7 +30,7 @@ pub(crate) fn call(
     let instance = instance(document, ctx)?;
     let function = ctx
         .get_member(&instance, method)
-        .map_err(|abrupt| OpError::thrown(lumen::embed::abrupt_value(abrupt)))?;
+        .map_err(|abrupt| OpError::thrown(lumen_js::embed::abrupt_value(abrupt)))?;
     ctx.invoke(function, instance, args).map_err(OpError::thrown)
 }
 
@@ -65,7 +65,7 @@ mod tests {
     }
 
     fn run(html: &str, script: &str) {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let realm = crate::install(engine.ctx(), html, 4096).unwrap();
         realm.set_layout_flusher(Rc::new(|session| {
             session

@@ -1,6 +1,6 @@
 use super::*;
-use lumen::embed::Value;
-use lumen::Engine;
+use lumen_js::embed::Value;
+use lumen_js::Engine;
 use lumen_runtime::Runtime;
 
 fn eval(engine: &mut Engine, source: &str) -> Value {

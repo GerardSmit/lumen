@@ -56,7 +56,7 @@ pub(crate) mod http_ops {
                 for name in ["mode", "credentials", "redirect"] {
                     let option = ctx
                         .get_member(&value, name)
-                        .map_err(|abrupt| OpError::thrown(lumen::embed::abrupt_value(abrupt)))?;
+                        .map_err(|abrupt| OpError::thrown(lumen_js::embed::abrupt_value(abrupt)))?;
                     if !matches!(option, Value::Undefined) {
                         let option = ctx.coerce_string(&option)?.to_string();
                         js_sys::Reflect::set(
@@ -70,7 +70,7 @@ pub(crate) mod http_ops {
                 for name in ["uploadProgress", "forcePreflight"] {
                     let option = ctx
                         .get_member(&value, name)
-                        .map_err(|abrupt| OpError::thrown(lumen::embed::abrupt_value(abrupt)))?;
+                        .map_err(|abrupt| OpError::thrown(lumen_js::embed::abrupt_value(abrupt)))?;
                     if let Value::Bool(flag) = option {
                         js_sys::Reflect::set(
                             &options,

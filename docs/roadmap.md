@@ -19,7 +19,7 @@ previous implementation.
    slower. The JS-only JIT design docs ([jit.md](jit.md), [jit-optimizations.md](jit-optimizations.md),
    the `jit-notes/`) describe the deleted JS JIT; what still applies moves into the `lumen-vm`
    documentation.
-3. **Rename `crates/lumen` to `crates/lumen-js`**, with the package, binary and path updates that
+3. **Rename `crates/lumen-js` to `crates/lumen-js`**, with the package, binary and path updates that
    follow (`lumen-cli` keeps the runtime entry point). Planned; not started.
 4. **Typed tier code generation** from the TypeScript / JSDoc facts ([typed-tier.md](typed-tier.md))
    on top of the shared JIT.

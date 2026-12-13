@@ -19,7 +19,7 @@ use crate::events::{
 };
 use crate::messaging::{listen_native, new_port, MessageEvent, NativeReceiver, PromiseRejectionEvent, Receiver};
 use crate::{lazy_globals, ports, TaskId};
-use lumen::embed::{Ctx, HostRealmEvalError, OpError, OpResult, Value};
+use lumen_js::embed::{Ctx, HostRealmEvalError, OpError, OpResult, Value};
 use lumen_bind::This;
 use lumen_common::url::Url;
 use lumen_os::channel::Pop;

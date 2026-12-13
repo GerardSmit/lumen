@@ -21,8 +21,8 @@ mod layer_counter;
 #[path="cssom_parser_api.rs"]
 mod parser_api;
 use crate::realm_services::RealmServices;
-use lumen::embed::{Deferred, Promise};
-use lumen::embed::{JsFunction, JsHost, JsObject};
+use lumen_js::embed::{Deferred, Promise};
+use lumen_js::embed::{JsFunction, JsHost, JsObject};
 use lumen_bind::{CtorRet, FromArg, Host, IntoRet, Passed, This};
 use lumen_html::css;
 #[cfg(test)]
@@ -1211,7 +1211,7 @@ fn define_data_property(
         ("configurable", Value::Bool(configurable)),
     ] {
         ctx.set_member(&descriptor, name, field)
-            .map_err(lumen::embed::abrupt_value)?;
+            .map_err(lumen_js::embed::abrupt_value)?;
     }
     ctx.define_property_value(target, key, &descriptor)
 }
@@ -1228,7 +1228,7 @@ impl CtorRet<JsHost, DomCssUnparsedValue> for UnparsedValueConstructor {
             });
             for (index, segment) in self.segments.into_iter().enumerate() {
                 ctx.set_member(&value, &index.to_string(), segment)
-                    .map_err(lumen::embed::abrupt_value)?;
+                    .map_err(lumen_js::embed::abrupt_value)?;
             }
             Ok(value)
         })
@@ -1305,7 +1305,7 @@ fn segment_value(ctx: &mut Ctx, value: Value) -> OpResult<Value> {
         return Ok(value);
     }
     let text = ctx.coerce_string(&value).map_err(OpError::thrown)?;
-    Ok(Value::str(lumen::well_formed_utf8(&text).into_owned()))
+    Ok(Value::str(lumen_js::well_formed_utf8(&text).into_owned()))
 }
 
 fn segment_byte_length(ctx: &mut Ctx, segment: &Value) -> OpResult<usize> {
@@ -1327,7 +1327,7 @@ fn unparsed_value_from_members(ctx: &mut Ctx, segments: Vec<Value>) -> OpResult<
     });
     for (index, segment) in segments.into_iter().enumerate() {
         ctx.set_member(&value, &index.to_string(), segment)
-            .map_err(|error| OpError::thrown(lumen::embed::abrupt_value(error)))?;
+            .map_err(|error| OpError::thrown(lumen_js::embed::abrupt_value(error)))?;
     }
     Ok(value)
 }
@@ -1936,7 +1936,7 @@ impl DomCssVariableReferenceValue {
         variable: String,
         fallback: Option<Value>,
     ) -> OpResult<VariableReferenceConstructor> {
-        let variable = lumen::well_formed_utf8(&variable).into_owned();
+        let variable = lumen_js::well_formed_utf8(&variable).into_owned();
         if variable.len() > MAX_UNPARSED_BYTES {
             return Err(OpError::range_error(
                 "CSS variable name exceeds its size limit",
@@ -1971,7 +1971,7 @@ impl DomCssVariableReferenceValue {
 
     #[setter(coerce)]
     fn set_variable(&mut self, variable: String) -> OpResult<()> {
-        let variable = lumen::well_formed_utf8(&variable).into_owned();
+        let variable = lumen_js::well_formed_utf8(&variable).into_owned();
         if variable.len() > MAX_UNPARSED_BYTES {
             return Err(OpError::range_error(
                 "CSS variable name exceeds its size limit",
@@ -2505,7 +2505,7 @@ struct PropertyDefinition {
 }
 
 impl<'a> FromArg<'a, JsHost> for PropertyDefinition {
-    fn from_arg(cx: &'a lumen::embed::ArgCx<'_>, value: &'a Value, at: lumen_bind::Slot) -> Result<Self, Value> {
+    fn from_arg(cx: &'a lumen_js::embed::ArgCx<'_>, value: &'a Value, at: lumen_bind::Slot) -> Result<Self, Value> {
         if !matches!(value, Value::Obj(_) | Value::Null | Value::Undefined) {
             return Err(JsHost::with_ctx(cx, |ctx| ctx.make_error("TypeError", "PropertyDefinition must be a dictionary")));
         }
@@ -4772,7 +4772,7 @@ pub fn notify_media(ctx: &mut Ctx, realm: &Rc<DomRealm>) -> OpResult<()> {
 #[derive(Default)]
 struct CssStyleSheetInit { base_url: Option<String>, media: String, disabled: bool }
 impl<'a> FromArg<'a, JsHost> for CssStyleSheetInit {
-    fn from_arg(cx: &'a lumen::embed::ArgCx<'_>, value: &'a Value, at: lumen_bind::Slot) -> Result<Self, Value> {
+    fn from_arg(cx: &'a lumen_js::embed::ArgCx<'_>, value: &'a Value, at: lumen_bind::Slot) -> Result<Self, Value> {
         if !matches!(value,Value::Obj(_)|Value::Null|Value::Undefined) {
             return Err(JsHost::with_ctx(cx,|ctx|ctx.make_error("TypeError","CSSStyleSheetInit must be a dictionary")));
         }
@@ -5713,7 +5713,7 @@ struct AdoptedArrayLocation {
     scope:Option<NodeId>,
     document:NodeId,
 }
-impl lumen::embed::NativeIdentityOwner for AdoptedStyleSheetArrayHandler {
+impl lumen_js::embed::NativeIdentityOwner for AdoptedStyleSheetArrayHandler {
     const TRACES_NATIVE_VALUES:bool=true;
     fn trace_native_identities(&self,_:u64,_:&mut dyn FnMut(&Value)){}
     fn trace_native_values(&self,visit:&mut dyn FnMut(&Value)) {
@@ -5725,7 +5725,7 @@ impl lumen::embed::NativeIdentityOwner for AdoptedStyleSheetArrayHandler {
     }
 }
 fn adopted_array_index(key:&Value)->Option<usize> {
-    if let Value::Str(key)=key {lumen::embed::array_index(key.as_str()).map(|index|index as usize)}else{None}
+    if let Value::Str(key)=key {lumen_js::embed::array_index(key.as_str()).map(|index|index as usize)}else{None}
 }
 fn adopted_length_key(key:&Value)->bool {matches!(key,Value::Str(key) if key.as_str()=="length")}
 fn adopted_sheet(ctx:&mut Ctx,realm:&Rc<DomRealm>,document:NodeId,value:Value)->OpResult<AdoptedSheet> {
@@ -6134,7 +6134,7 @@ fn style_elements(realm:&Rc<DomRealm>,root:NodeId,ctx:&mut Ctx)->OpResult<Vec<No
 /// synthetic module's actual default export, with shared live rule ownership.
 pub(crate) fn create_module_stylesheet(ctx: &mut Ctx, source: &str) -> OpResult<Value> {
     let sheet = DomCssStyleSheet::new(ctx, None)?;
-    sheet.replace_sync(ctx,lumen_host::webidl::Usv(lumen::well_formed_utf8(source).into_owned()))?;
+    sheet.replace_sync(ctx,lumen_host::webidl::Usv(lumen_js::well_formed_utf8(source).into_owned()))?;
     Ok(ctx.new_instance(sheet))
 }
 
@@ -6482,7 +6482,7 @@ impl DomCssStyleSheet {
         let parsed=ctx.spawn_blocking(move || {
             let mut sheet=CssStyleSheetText::parse("").expect("empty stylesheet");
             sheet.replace_constructed(&source).map(|()|sheet.text)
-                .map_err(|error|lumen::embed::SendError::new("SyntaxError",format!("CSS error at {}: {}",error.offset,error.message)))
+                .map_err(|error|lumen_js::embed::SendError::new("SyntaxError",format!("CSS error at {}: {}",error.offset,error.message)))
         }).into_ret(ctx);
         let parsed=match parsed {Ok(value)=>value,Err(reason)=>{
             let (deferred,lock)=completion.borrow_mut().take().expect("replacement completion");drop(lock);deferred.reject(ctx,OpError::thrown(reason));return pending;
@@ -6752,7 +6752,7 @@ impl DomCssomCollectionIterator {
     fn next(&self, ctx: &mut Ctx) -> OpResult<Option<Value>> {
         let length = ctx
             .get_member(&self.collection, "length")
-            .map_err(|error| OpError::thrown(lumen::embed::abrupt_value(error)))?;
+            .map_err(|error| OpError::thrown(lumen_js::embed::abrupt_value(error)))?;
         let length = match length {
             Value::Num(length) if length.is_finite() && length >= 0.0 => length as usize,
             _ => return Err(OpError::new("TypeError", "invalid CSSOM collection length")),
@@ -6763,7 +6763,7 @@ impl DomCssomCollectionIterator {
         }
         let value = ctx
             .get_member(&self.collection, &index.to_string())
-            .map_err(|error| OpError::thrown(lumen::embed::abrupt_value(error)))?;
+            .map_err(|error| OpError::thrown(lumen_js::embed::abrupt_value(error)))?;
         self.index.set(index + 1);
         Ok(Some(value))
     }
@@ -8401,7 +8401,7 @@ impl DomCssRuleStyle {
 mod tests {
     #[test]
     fn specification_readonly_style_maps_share_live_values_iteration_and_registry_epoch() {
-        let mut engine=lumen::Engine::new();
+        let mut engine=lumen_js::Engine::new();
         let realm=crate::install(engine.ctx(),r#"<style id=registry>@property --items {syntax: '<length>+';inherits:false;initial-value:1px 2px}</style><div id=parent style='--inherited:parent'><div id=target style='--Z:z; width:50%; --A:a; transition-duration:1s, 2s; --empty:;'></div></div>"#,512).unwrap();
         realm.set_layout_flusher(Rc::new(|session|session.display_list(200,100,crate::canvas::canvas_fallback_fonts()).map(|_|()).map_err(|error|format!("{error:?}"))));
         let result=engine.eval_value(r#"(()=>{
@@ -8464,7 +8464,7 @@ mod tests {
 
     #[test]
     fn specification_cssom_border_image_uses_canonical_longhands_resets_and_live_rule_identity() {
-        let mut engine=lumen::Engine::new();let realm=crate::install(engine.ctx(),"<div id=subject></div>",256).unwrap();install_cssom_layout(&realm);
+        let mut engine=lumen_js::Engine::new();let realm=crate::install(engine.ctx(),"<div id=subject></div>",256).unwrap();install_cssom_layout(&realm);
         let result=engine.eval_value(r#"(() => {
             const check=(ok,message)=>{if(!ok)throw Error(message)};
             const style=document.getElementById('subject').style;
@@ -8493,7 +8493,7 @@ mod tests {
     }
     #[test]
     fn specification_cssom_all_removed_component_family_restores_real_ua_fallback(){
-        let mut engine=lumen::Engine::new();let realm=crate::install(engine.ctx(),"<input id=subject type=button value=label>",128).unwrap();install_cssom_layout(&realm);
+        let mut engine=lumen_js::Engine::new();let realm=crate::install(engine.ctx(),"<input id=subject type=button value=label>",128).unwrap();install_cssom_layout(&realm);
         let result=engine.eval_value(r#"(() => {
             const element=document.getElementById('subject'),style=element.style;
             style.borderStyle='solid';const expected=getComputedStyle(element).borderTopWidth;
@@ -8518,7 +8518,7 @@ mod tests {
 
     #[test]
     fn specification_svg_style_element_uses_shared_associated_stylesheet_lifecycle() {
-        let mut engine=lumen::Engine::new();let realm=crate::install(engine.ctx(),"<!doctype html><body></body>",512).unwrap();install_cssom_layout(&realm);
+        let mut engine=lumen_js::Engine::new();let realm=crate::install(engine.ctx(),"<!doctype html><body></body>",512).unwrap();install_cssom_layout(&realm);
         let result=engine.eval_value(r#"(() => {
 const check=(value,message)=>{if(!value)throw Error(message)};
 const ns='http://www.w3.org/2000/svg';
@@ -8544,7 +8544,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn specification_cssom_all_live_inline_rule_and_detached_declarations(){
-        let mut engine=lumen::Engine::new();let realm=crate::install(engine.ctx(),"<div id=subject></div>",256).unwrap();install_cssom_layout(&realm);
+        let mut engine=lumen_js::Engine::new();let realm=crate::install(engine.ctx(),"<div id=subject></div>",256).unwrap();install_cssom_layout(&realm);
         let result=engine.eval_value(r#"(() => {
             const check=(value,message)=>{if(!value)throw Error(message)};
             const element=document.getElementById('subject'),style=element.style;
@@ -8617,7 +8617,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn specification_cssom_shadow_sheet_association_media_disabled_and_retained_replay() {
-        let mut engine=lumen::Engine::new();let realm=crate::install(engine.ctx(),"<head></head><body><div id=host></div></body>",256).unwrap();
+        let mut engine=lumen_js::Engine::new();let realm=crate::install(engine.ctx(),"<head></head><body><div id=host></div></body>",256).unwrap();
         install_cssom_layout(&realm);
         let result=engine.eval_value(r#"(() => {
             const check=(ok,message)=>{if(!ok)throw Error(message)};
@@ -8643,7 +8643,7 @@ return true;})()"#).unwrap();
     }
     #[test]
     fn specification_cssom_shadow_csp_policy_and_unloaded_import_rule_order_remain_authoritative() {
-        let mut engine=lumen::Engine::new();let realm=crate::install(engine.ctx(),"<head></head><body><div id=host></div></body>",256).unwrap();
+        let mut engine=lumen_js::Engine::new();let realm=crate::install(engine.ctx(),"<head></head><body><div id=host></div></body>",256).unwrap();
         install_cssom_layout(&realm);
         realm.set_content_security_policy_headers(&[("Content-Security-Policy".into(),"style-src 'none'".into())]).unwrap();
         let result=engine.eval_value(r#"(() => {
@@ -8655,7 +8655,7 @@ return true;})()"#).unwrap();
             return true;
         })()"#).unwrap();
         let value=result.unwrap_or_else(|error|panic!("shadow stylesheet policy: {}",engine.ctx().coerce_string(&error).map(|value|value.to_string()).unwrap_or_default()));assert!(matches!(value,Value::Bool(true)));
-        let mut other=lumen::Engine::new();let _realm=crate::install(other.ctx(),"<head></head><body></body>",256).unwrap();
+        let mut other=lumen_js::Engine::new();let _realm=crate::install(other.ctx(),"<head></head><body></body>",256).unwrap();
         let result=other.eval_value(r#"(() => {
             const check=(ok,message)=>{if(!ok)throw Error(message)};
             const owner=document.createElement('style');document.head.append(owner);
@@ -8669,7 +8669,7 @@ return true;})()"#).unwrap();
     }
     #[test]
     fn specification_css_module_default_uses_installed_settings_factory_and_live_adopted_sheet() {
-        let mut engine=lumen::Engine::new();
+        let mut engine=lumen_js::Engine::new();
         let realm=crate::install(engine.ctx(),"<div id=target></div>",128).unwrap();
         install_cssom_layout(&realm);
         let calls=Rc::new(Cell::new(0));
@@ -8677,7 +8677,7 @@ return true;})()"#).unwrap();
         engine.ctx().install_module_fetch_loader(Rc::new(move |request| {
             assert_eq!(request.attribute_type.as_deref(),Some("css"));
             fetched.set(fetched.get()+1);
-            Some(lumen::ModuleFetchResult { key:request.specifier,
+            Some(lumen_js::ModuleFetchResult { key:request.specifier,
                 source:"@import 'ignored.css'; #target { width:12px }".into(),script_context:request.script_context })
         }));
         let handle=engine.ctx().run_prepared_module_for_host(
@@ -8705,7 +8705,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn specification_constructed_sheet_async_locking_retention_and_document_cancellation() {
-        let mut engine=lumen::Engine::new();let realm=crate::install(engine.ctx(),"<div id=target></div>",128).unwrap();install_cssom_layout(&realm);
+        let mut engine=lumen_js::Engine::new();let realm=crate::install(engine.ctx(),"<div id=target></div>",128).unwrap();install_cssom_layout(&realm);
         let result=engine.eval_value(r#"(() => {
             const check=(ok,message)=>{if(!ok)throw Error(message)};
             globalThis.sheet=new CSSStyleSheet();sheet.replaceSync('#target{width:12px}');document.adoptedStyleSheets=[sheet];
@@ -8733,7 +8733,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn specification_cssom_replacement_recovery_and_single_rule_entry_points_share_parser() {
-        let mut engine=lumen::Engine::new();
+        let mut engine=lumen_js::Engine::new();
         let realm=crate::install(engine.ctx(),"<div id=target></div>",128).unwrap();
         install_cssom_layout(&realm);
         let result=engine.eval_value(r#"(() => {
@@ -8777,7 +8777,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn specification_constructed_sheet_options_media_disabled_and_source_url_reach_cascade() {
-        let mut engine=lumen::Engine::new();let realm=crate::install(engine.ctx(),"<div id=target></div>",128).unwrap();
+        let mut engine=lumen_js::Engine::new();let realm=crate::install(engine.ctx(),"<div id=target></div>",128).unwrap();
         realm.set_document_url("https://example.test/document/page.html");install_cssom_layout(&realm);
         let result=engine.eval_value(r#"(() => {
             const check=(ok,message)=>{if(!ok)throw Error(message)};let order=[];
@@ -8801,7 +8801,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn specification_constructed_sheet_replacement_removes_imports_and_keeps_live_rule_owners() {
-        let mut engine=lumen::Engine::new();
+        let mut engine=lumen_js::Engine::new();
         let realm=crate::install(engine.ctx(),"<div id=target></div>",128).unwrap();
         install_cssom_layout(&realm);
         let result=engine.eval_value(r#"(() => {
@@ -8987,7 +8987,7 @@ return true;})()"#).unwrap();
             session.display_list(300, 200, &NoText).map(|_| ()).map_err(|error| format!("{error:?}"))
         }));
     }
-    fn assert_script_true(engine: &mut lumen::Engine, result: Result<Result<Value, Value>, lumen::ParseError>, label: &str) {
+    fn assert_script_true(engine: &mut lumen_js::Engine, result: Result<Result<Value, Value>, lumen_js::ParseError>, label: &str) {
         match result {
             Ok(Ok(Value::Bool(true))) => {}
             Ok(Ok(_)) => panic!("{label}: script did not return true"),
@@ -9161,7 +9161,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn stylesheet_source_epoch_prevents_aba_topology_and_rule_identity_resurrection() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         crate::install(engine.ctx(), "<style id=source>.host {}</style>", 64).unwrap();
         let result = engine.eval_value(r#"(() => {
             const owner = document.getElementById('source'), sheet = owner.sheet;
@@ -9275,7 +9275,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn cssom_detached_nested_rules_keep_live_styles_descendants_and_external_source_identity() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let _realm = crate::install(engine.ctx(), r#"<style id="source">
             .outer { color:red; > .child {width:10px} background:blue }
             .other {height:11px}
@@ -9323,7 +9323,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn shared_nesting_cssom_mutations_update_real_cascade_and_child_geometry() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let realm = crate::install(engine.ctx(), r#"<style>
             .outer, #missing { --edge: 7px; color: red;
                 > .child { width: 20px; height: 10px; }
@@ -9358,7 +9358,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn inline_cssom_pending_shorthands_keep_live_cascade_and_mixed_priority() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         crate::install(engine.ctx(), "<div id=target></div>", 64).unwrap();
         let result = engine.eval_value(r#"
             const element = document.getElementById('target');
@@ -9387,7 +9387,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn stylesheet_cssom_pending_shorthands_survive_adoption_reindex_and_detachment() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         crate::install(engine.ctx(), "<div id=target></div>", 64).unwrap();
         let result = engine.eval_value(r#"
             const element = document.getElementById('target');
@@ -9414,7 +9414,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn css_escape_preserves_code_units_conversion_and_selector_roundtrip() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         crate::install(engine.ctx(), "<div id=target></div>", 64).unwrap();
         let result = engine
             .eval_value(
@@ -9445,7 +9445,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn typed_om_unparsed_values_reify_mutate_iterate_and_bound_cycles() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         crate::install(engine.ctx(), "<main><div id='typed'></div></main>", 64).unwrap();
         let result = engine
             .eval_value(
@@ -9524,7 +9524,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn color_scheme_typed_values_and_escaped_custom_properties_round_trip() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         crate::install(
             engine.ctx(),
             "<div id='parent' style='color-scheme: dark only'><span id='child'></span></div><div id='typed' style='color-scheme: bar/*comment*/var(--foo)'></div><div id='escaped' style='--a\\,fail: pass; --unparsed:var(--a\\,fail)'></div>",
@@ -9575,7 +9575,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn import_stylesheet_is_backed_by_loaded_child_and_edits_renderer_source() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let realm = crate::install(
             engine.ctx(),
             "<style>@import 'theme.css';</style><div class='after'></div>",
@@ -9630,7 +9630,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn specification_cssom_import_disabled_preserves_occurrences_nested_graphs_and_detached_state() {
-        let mut engine=lumen::Engine::new();
+        let mut engine=lumen_js::Engine::new();
         let text="@import 'dup.css'; @import 'dup.css'; div{background-color:blue}";
         let realm=crate::install(engine.ctx(),&format!("<style>{text}</style><div id=box></div>"),192).unwrap();
         let node=realm.with_session(|session|lumen_html::selector::query_selector(session.document(),session.document().root(),"style").unwrap().unwrap());
@@ -9674,7 +9674,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn specification_cssom_import_media_identity_detachment_and_replacement_errors() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let text = "@import 'theme.css' screen;";
         let realm = crate::install(engine.ctx(), &format!("<style>{text}</style><div></div>"), 64).unwrap();
         let node = realm.with_session(|session| lumen_html::selector::query_selector(session.document(), session.document().root(), "style").unwrap().unwrap());
@@ -9721,7 +9721,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn imported_cssom_duplicate_occurrences_rebase_live_owners_and_detached_nested_graphs() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let text = "@import 'dup.css'; @import 'dup.css'; .box {height:3px}";
         let realm = crate::install(engine.ctx(), &format!("<style>{text}</style><div class=box></div>"), 64).unwrap();
         let node = realm.with_session(|session| lumen_html::selector::query_selector(session.document(), session.document().root(), "style").unwrap().unwrap());
@@ -9787,7 +9787,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn font_face_cssom_mutations_update_the_renderer_font_records() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let realm = crate::install(engine.ctx(),
             "<style>@FONT-FACE /* descriptors */ {font-family: ExistingFace;src:url('initial.woff');font-weight:700/* weight */;font-weight:invalid;unicode-range:U+41}</style><main>AB</main>", 64).unwrap();
         let before = realm.session.borrow_mut().font_faces().unwrap();
@@ -9902,7 +9902,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn specification_cssom_selector_serialization_live_detached_and_namespace_context() {
-        let mut engine=lumen::Engine::new();let _realm=crate::install(engine.ctx(),"<style id=owner>@namespace url('http://www.w3.org/1999/xhtml');@namespace same url('http://www.w3.org/1999/xhtml');@namespace foreign url('urn:foreign'); same|*.target {color:green} @media all {foreign|e{height:3px}}</style><span class=target></span>",256).unwrap();
+        let mut engine=lumen_js::Engine::new();let _realm=crate::install(engine.ctx(),"<style id=owner>@namespace url('http://www.w3.org/1999/xhtml');@namespace same url('http://www.w3.org/1999/xhtml');@namespace foreign url('urn:foreign'); same|*.target {color:green} @media all {foreign|e{height:3px}}</style><span class=target></span>",256).unwrap();
         let result=engine.eval_value(r#"(() => {
             const check=(value,message)=>{if(!value)throw Error(message)};
             const sheet=document.getElementById('owner').sheet, rule=sheet.cssRules[3], group=sheet.cssRules[4], child=group.cssRules[0];
@@ -9931,7 +9931,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn specification_cssom_namespace_interfaces_scoped_mutations_and_detached_identity() {
-        let mut engine=lumen::Engine::new();let realm=crate::install(engine.ctx(),"<body><div id=container></div></body>",192).unwrap();install_cssom_layout(&realm);
+        let mut engine=lumen_js::Engine::new();let realm=crate::install(engine.ctx(),"<body><div id=container></div></body>",192).unwrap();install_cssom_layout(&realm);
         let result=engine.eval_value(r#"(() => {
             const check=(ok,message)=>{if(!ok)throw Error(message)};
             const sheet=new CSSStyleSheet({baseURL:'https://namespace.test/base/'});
@@ -9997,7 +9997,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn specification_cssom_rule_mutation_errors_follow_method_and_parser_phases() {
-        let mut engine=lumen::Engine::new();
+        let mut engine=lumen_js::Engine::new();
         crate::install(engine.ctx(),"<style id=source>@import url(a.css); @namespace n url(urn:n);</style>",64).unwrap();
         let value=engine.eval_value(r#"(() => {
             const sheet=document.getElementById("source").sheet;
@@ -10055,7 +10055,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn specification_starting_style_cssom_is_live_grouping_and_preserves_nested_global_rules() {
-        let mut engine=lumen::Engine::new();
+        let mut engine=lumen_js::Engine::new();
         crate::install(engine.ctx(),"<style id=source>@starting-style{.target{opacity:0}}.target{@starting-style{opacity:.2}}</style><div class=target></div>",64).unwrap();
         let result=engine.eval_value(r#"
             const sheet=document.getElementById('source').sheet;
@@ -10079,7 +10079,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn specification_keyframe_cssom_applies_shared_declaration_policy_to_live_and_detached_rules() {
-        let mut engine=lumen::Engine::new();
+        let mut engine=lumen_js::Engine::new();
         crate::install(engine.ctx(),"<style id=source>@keyframes policy{from{width:10px;width:999px!important;animation-timing-function:steps(2,start);animation-duration:7s;animation-name:invalid}to{width:100px}}</style>",64).unwrap();
         let script=r#"
             const keys=document.getElementById('source').sheet.cssRules[0];
@@ -10111,7 +10111,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn keyframes_and_import_cssom_edit_the_live_stylesheet_source() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let realm = crate::install(
             engine.ctx(),
             "<style>@import url('theme.css') layer(theme) supports(display: grid) screen; @keyframes pulse { from { opacity: 0 } 50% { opacity: .5 } to { opacity: 1 } }</style>",
@@ -10256,7 +10256,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn appended_rules_match_inserted_ones_and_apply() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         // The author text ends inside a comment; appending to it verbatim
         // would hide every later rule.
         crate::install(engine.ctx(), "<style>.a { color: red } /* open</style><p class=b>x</p>", 64).unwrap();
@@ -10288,7 +10288,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn inserted_rule_css_text_serializes_declaration_spacing_and_omitted_index() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         crate::install(engine.ctx(), "<style>nosuchelement { color: red; }</style>", 64).unwrap();
         assert!(matches!(engine.eval_value(r#"(() => {
             const sheet = document.querySelector('style').sheet;
@@ -10306,7 +10306,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn grouping_rule_mutations_keep_live_lists_parentage_and_order() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         crate::install(engine.ctx(), "<style></style>", 64).unwrap();
         let result = engine
             .eval_value(
@@ -10435,7 +10435,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn public_css_supports_and_media_query_events_are_live_and_reentrant() {
-        use lumen::Engine;
+        use lumen_js::Engine;
 
         let mut engine = Engine::new();
         let realm = crate::install(engine.ctx(), "<main></main>", 64).unwrap();
@@ -10584,7 +10584,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn css_typed_numeric_units_factories_and_property_reification() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         crate::install(engine.ctx(), "<main><div id='typed'></div></main>", 64).unwrap();
         let result = engine
             .eval_value(
@@ -10873,7 +10873,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn media_query_registries_and_change_events_are_realm_scoped() {
-        use lumen::Engine;
+        use lumen_js::Engine;
 
         let mut engine = Engine::new();
         let ctx = engine.ctx();
@@ -10977,7 +10977,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn specification_media_query_handler_owners_preserve_callback_identity_and_collect_unretained_cycles() {
-        let mut engine=lumen::Engine::new();
+        let mut engine=lumen_js::Engine::new();
         let _realm=crate::install(engine.ctx(),"<body></body>",128).unwrap();
         for callback in ["({list})","function(){return list.media}"] {
             let source=format!("(()=>{{const list=matchMedia('(width:100px)');list.onchange={callback};return list}})()");
@@ -11005,7 +11005,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn css_declaration_read_cache_is_shared_bounded_and_coherent_with_source_edits() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let _realm = crate::install(engine.ctx(), "<style id=first>div {color:red; margin:1px}</style><style id=second>div {color:blue}</style><div></div>", 128).unwrap();
         let result = engine.eval_value("globalThis.firstStyle=document.getElementById('first').sheet.cssRules[0].style; firstStyle.length===5 && firstStyle[0]==='color' && firstStyle.getPropertyValue('color')==='red'").unwrap().ok().unwrap();
         assert!(matches!(result, Value::Bool(true)));
@@ -11039,7 +11039,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn css_declaration_iteration_reuses_live_indexed_collection_protocol() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let _realm = crate::install(engine.ctx(), "<div id=target style='margin:1px;top:2px'></div><style>div {padding:3px}</style>", 128).unwrap();
         let result = engine.eval_value(r#"(() => {
             const inline = document.getElementById('target').style;
@@ -11059,7 +11059,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn specification_cssom_replacement_uses_canonical_usv_conversion_before_lock_and_parser() {
-        let mut engine=lumen::Engine::new();let _realm=crate::install(engine.ctx(),"<span></span>",128).unwrap();
+        let mut engine=lumen_js::Engine::new();let _realm=crate::install(engine.ctx(),"<span></span>",128).unwrap();
         let result=engine.eval_value(r#"(() => {
             const check=(ok,message)=>{if(!ok)throw Error(message)};
             globalThis.scalarSheet=new CSSStyleSheet();
@@ -11086,7 +11086,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn specification_cssom_adoption_checks_logical_documents_and_real_dom_exceptions() {
-        let mut engine=lumen::Engine::new();let _realm=crate::install(engine.ctx(),"<div id=host></div>",256).unwrap();
+        let mut engine=lumen_js::Engine::new();let _realm=crate::install(engine.ctx(),"<div id=host></div>",256).unwrap();
         let result=engine.eval_value(r#"(() => {
             const check=(ok,message)=>{if(!ok)throw Error(message)};
             const sheet=new CSSStyleSheet();sheet.replaceSync('span{color:green}');
@@ -11117,7 +11117,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn specification_cssom_adopted_snapshot_budget_admits_before_copy_and_rolls_back() {
-        let mut engine=lumen::Engine::new();let _realm=crate::install(engine.ctx(),"<span id=target>text</span>",128).unwrap();
+        let mut engine=lumen_js::Engine::new();let _realm=crate::install(engine.ctx(),"<span id=target>text</span>",128).unwrap();
         let result=engine.eval_value(r#"(() => {
             const payload='x'.repeat(7000);
             const source=Array.from({length:100},(_,index)=>'.budget'+index+'{--payload:"'+payload+'"}').join('\n')+'span{color:green}';
@@ -11137,7 +11137,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn specification_adopted_stylesheets_are_live_observable_arrays_with_canonical_mutations() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let _realm = crate::install(engine.ctx(), "<div id=target></div><div id=host></div>", 256).unwrap();
         let result = engine.eval_value(r#"(() => {
             const check = (ok, message) => { if (!ok) throw new Error(message); };
@@ -11180,7 +11180,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn duplicated_adopted_stylesheets_preserve_occurrences_and_typed_mutations() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let _realm = crate::install(engine.ctx(), "<div id=target></div><div id=host></div>", 128).unwrap();
         let result = engine.eval_value(r#"(() => {
             const red = new CSSStyleSheet(); red.replaceSync('#target {color:red}');
@@ -11206,7 +11206,7 @@ return true;})()"#).unwrap();
 
     #[test]
     fn constructed_stylesheets_are_adopted_scoped_and_mutate_the_real_cascade() {
-        use lumen::Engine;
+        use lumen_js::Engine;
 
         let mut engine = Engine::new();
         let realm = crate::install(

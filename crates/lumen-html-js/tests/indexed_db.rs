@@ -1,4 +1,4 @@
-use lumen::embed::Value;
+use lumen_js::embed::Value;
 
 fn run(source: &str, expected: &str) {
     let source = source.to_owned(); let expected = expected.to_owned();
@@ -8,7 +8,7 @@ fn run(source: &str, expected: &str) {
         let engine = runtime.engine();
         let realm = lumen_html_js::install(engine.ctx(), "<!doctype html><body></body>", 1024).unwrap();
         realm.set_document_url("https://database.test/basic.html");
-        fn eval(engine: &mut lumen::Engine, source: &str) -> Value {
+        fn eval(engine: &mut lumen_js::Engine, source: &str) -> Value {
             match engine.eval_value(source).unwrap() {
                 Ok(value) => value,
                 Err(error) => { let detail = engine.ctx().get_member(&error, "stack").ok().and_then(|value| engine.ctx().coerce_string(&value).ok()); panic!("IndexedDB test threw: {detail:?}"); }

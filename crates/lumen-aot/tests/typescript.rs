@@ -32,7 +32,7 @@ fn bundles_and_runs_typescript() {
     lumen_aot::build::precompile_spec(&out, &spec).expect("bundle");
     let bytes: &'static [u8] = Box::leak(std::fs::read(&out).unwrap().into_boxed_slice());
     let _ = std::fs::remove_file(&out);
-    let blob = lumen::Precompiled::from_static(bytes);
+    let blob = lumen_js::Precompiled::from_static(bytes);
 
     let mut runtime = Runtime::new();
     let captured = Captured::default();

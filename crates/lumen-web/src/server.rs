@@ -38,7 +38,7 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::rc::Rc;
 use std::time::Duration;
 
-use lumen::embed::{Deferred, OpResult};
+use lumen_js::embed::{Deferred, OpResult};
 use lumen_bind::NativeError;
 use lumen_common::http_body::{Decoder, Framing};
 use lumen_host::net::{

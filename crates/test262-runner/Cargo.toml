@@ -13,7 +13,7 @@ name = "test262-runner"
 path = "src/main.rs"
 
 [dependencies]
-lumen = { path = "../lumen" }
+lumen-js = { path = "../lumen-js" }
 lumen-common = { path = "../lumen-common" }
 lumen-os = { path = "../lumen-os" }
 

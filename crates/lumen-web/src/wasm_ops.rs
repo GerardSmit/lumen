@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::MutexGuard;
 
-use lumen::embed::{JsHost, OpResult, SharedBufferHandle, WeakValue};
+use lumen_js::embed::{JsHost, OpResult, SharedBufferHandle, WeakValue};
 use lumen_bind::Methods;
 use lumen_host::{Ctx, OpError, Value};
 
@@ -642,7 +642,7 @@ fn alloc_memory(
         let bytes = (max as usize)
             .checked_mul(wasm::exec::PAGE_SIZE)
             .ok_or_else(|| OpError::range_error("WebAssembly shared memory is too large"))?;
-        if bytes > lumen::embed::MAX_BUFFER_BYTES {
+        if bytes > lumen_js::embed::MAX_BUFFER_BYTES {
             return Err(OpError::range_error(
                 "WebAssembly shared memory exceeds the shared buffer limit",
             ));
@@ -1110,7 +1110,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Result<(), Value> {
 #[lumen_bind::module(name = "WebAssembly")]
 pub(crate) mod api {
     use super::*;
-    use lumen::embed::{Promise, This};
+    use lumen_js::embed::{Promise, This};
 
     #[class(name = "Module", hint(js(webidl, invalid_this)))]
     pub struct ModuleObject {

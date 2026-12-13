@@ -6,7 +6,7 @@ use super::web::bindings::{Entry, EntryValue, File, FormData};
 use super::{blob_of, new_file, normalize_type, Bytes};
 use crate::realm_services::RealmServices;
 use crate::webidl::usv_string;
-use lumen::embed::{Ctx, OpError, OpResult, Value};
+use lumen_js::embed::{Ctx, OpError, OpResult, Value};
 use lumen_common::multipart;
 use std::rc::Rc;
 

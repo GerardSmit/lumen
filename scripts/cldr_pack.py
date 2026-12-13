@@ -1,4 +1,4 @@
-"""Emit a CLDR table as a packed Rust module (see crates/lumen/src/cldr_pack.rs).
+"""Emit a CLDR table as a packed Rust module (see crates/lumen-js/src/cldr_pack.rs).
 
 A table of string tuples costs 16 bytes per `&str` field plus a base relocation for each in
 the binary (~10x the text itself). Packed, every distinct string is stored once in a sorted

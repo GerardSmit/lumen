@@ -6,7 +6,7 @@
 #[lumen_bind::module(name = "webEncoding")]
 pub mod bindings {
     use crate::webidl::{coded, received_suffix};
-    use lumen::embed::{Ctx, OpError, OpResult, TaKind, This, Value};
+    use lumen_js::embed::{Ctx, OpError, OpResult, TaKind, This, Value};
     use std::{cell::RefCell, rc::Rc};
 
     /// An `options` argument: absent, `null` or an object. Anything else is Node's
@@ -66,7 +66,7 @@ pub mod bindings {
         /// A lone surrogate encodes as U+FFFD.
         #[method(coerce)]
         fn encode(&self, #[default("")] input: &str) -> Vec<u8> {
-            lumen::well_formed_utf8(input).into_owned().into_bytes()
+            lumen_js::well_formed_utf8(input).into_owned().into_bytes()
         }
 
         /// Encoding §8.1.2: as much of `source` as fits, whole UTF-8 sequences only; `read`
@@ -83,7 +83,7 @@ pub mod bindings {
                     "TextEncoder.encodeInto: destination must be a Uint8Array",
                 ));
             }
-            let text = lumen::well_formed_utf8(source);
+            let text = lumen_js::well_formed_utf8(source);
             let (read, written) = ctx
                 .with_typed_array_bytes_mut(&destination, |destination| {
                     if text.len() <= destination.len() {
@@ -295,10 +295,10 @@ pub mod bindings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::embed::Value;
+    use lumen_js::embed::Value;
 
     fn eval(source: &str) -> Value {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         crate::globals::<bindings::Module>(engine.ctx())
             .ok()
             .expect("encoding globals");

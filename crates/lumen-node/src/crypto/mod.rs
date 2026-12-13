@@ -11,7 +11,7 @@
 //! Each submodule declares a `#[lumen_bind::module]`; `op_crypto_binding` (called once by
 //! preamble.js) builds the `__cryptoBinding` object holding all of them.
 
-use lumen::embed::{Ctx, OpError, SendError, Value};
+use lumen_js::embed::{Ctx, OpError, SendError, Value};
 use lumen_crypto::{CryptoError, ErrorKind};
 
 mod cipher;

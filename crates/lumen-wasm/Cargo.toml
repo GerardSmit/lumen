@@ -12,7 +12,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-lumen = { path = "../lumen" }
+lumen-js = { path = "../lumen-js" }
 lumen-host = { path = "../lumen-host", optional = true }
 lumen-os = { path = "../lumen-os", optional = true }
 lumen-runtime = { path = "../lumen-runtime", optional = true }

@@ -1,8 +1,8 @@
-use lumen::embed::Value;
+use lumen_js::embed::Value;
 
 #[test]
 fn document_stream_does_not_execute_detached_document_scripts_in_the_callers_window() {
-    let mut engine = lumen::Engine::new();
+    let mut engine = lumen_js::Engine::new();
     lumen_html_js::install(engine.ctx(), "<!doctype html><p>active</p>", 128).unwrap();
     let result = engine
         .eval_value(
@@ -39,7 +39,7 @@ fn document_stream_does_not_execute_detached_document_scripts_in_the_callers_win
 
 #[test]
 fn document_stream_uses_incremental_parser_and_preserves_document_options() {
-    let mut engine = lumen::Engine::new();
+    let mut engine = lumen_js::Engine::new();
     lumen_html_js::install(
         engine.ctx(),
         "<!doctype html><div id='old'>original</div>",
@@ -106,7 +106,7 @@ fn document_stream_uses_incremental_parser_and_preserves_document_options() {
 
 #[test]
 fn document_stream_executes_inline_parser_scripts_at_reentrant_checkpoints() {
-    let mut engine = lumen::Engine::new();
+    let mut engine = lumen_js::Engine::new();
     lumen_html_js::install(engine.ctx(), "<!doctype html><p>initial</p>", 128).unwrap();
 
     let result = engine
@@ -208,7 +208,7 @@ fn document_stream_executes_inline_parser_scripts_at_reentrant_checkpoints() {
 
 #[test]
 fn document_open_erases_old_event_listeners_and_keeps_new_listeners() {
-    let mut engine = lumen::Engine::new();
+    let mut engine = lumen_js::Engine::new();
     lumen_html_js::install(
         engine.ctx(),
         "<!doctype html><body onload='globalThis.oldBodyHandler++'><button id=old onclick='globalThis.oldNodeHandler++'>old</button></body>",

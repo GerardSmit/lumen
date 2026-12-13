@@ -13,7 +13,7 @@ lumen-common = { path = "../crates/lumen-common" }
 lumen-html = { path = "../crates/lumen-html" }
 lumen-html-image = { path = "../crates/lumen-html-image" }
 lumen-html-text = { path = "../crates/lumen-html-text", default-features = false, features = ["std"] }
-lumen = { path = "../crates/lumen", features = ["bench"] }
+lumen-js = { path = "../crates/lumen-js", features = ["bench"] }
 lumen-runtime = { path = "../crates/lumen-runtime", optional = true }
 
 [features]

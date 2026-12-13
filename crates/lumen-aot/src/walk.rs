@@ -6,8 +6,8 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
 
-use lumen::precompiled::{CompileOptions, CompiledUnit, PrecompileBundle};
-use lumen::SourceKind;
+use lumen_js::precompiled::{CompileOptions, CompiledUnit, PrecompileBundle};
+use lumen_js::SourceKind;
 
 /// What to precompile. Relative paths resolve against the `base` handed to [`bundle`] (the
 /// invoking crate's `CARGO_MANIFEST_DIR` for the macro).
@@ -86,7 +86,7 @@ fn read(path: &Path) -> Result<String, String> {
     // TypeScript: the engine's strip-only erasure (what it runs for a `.ts` file), every
     // offset kept, so the precompiled bytecode is plain JavaScript.
     if is_ts(path) {
-        return lumen::typescript::strip_types(&text)
+        return lumen_js::typescript::strip_types(&text)
             .map_err(|e| format!("{}:{}:{}: {e}", path.display(), e.line, e.column));
     }
     Ok(text)
@@ -765,7 +765,7 @@ pub fn bundle(base: &Path, spec: &Spec) -> Result<Bundle, String> {
             (SourceKind::Module, FileKind::Esm) => {
                 let src = read(&path).map_err(with_importer)?;
                 let extension = path.extension().and_then(|e| e.to_str());
-                let jsx_options = lumen::JsxOptions {
+                let jsx_options = lumen_js::JsxOptions {
                     filename: path.display().to_string(),
                     ..Default::default()
                 };

@@ -520,7 +520,7 @@ fn is_connected(realm: &DomRealm, node: NodeId) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
 
     fn eval(engine: &mut Engine, source: &str) -> Value {
         match engine.eval_value(source).unwrap() {

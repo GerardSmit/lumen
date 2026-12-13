@@ -5,7 +5,7 @@
 
 use crate::events::HtmlTargetExt;
 use crate::{DomDocument, DomRealm};
-use lumen::embed::{Ctx, Deferred, JsObject, Nullable, OpError, OpResult, Value, WeakValue};
+use lumen_js::embed::{Ctx, Deferred, JsObject, Nullable, OpError, OpResult, Value, WeakValue};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -590,7 +590,7 @@ impl DomRealm {
                 let global = ctx.global_object();
                 let constructor = ctx
                     .get_member(&global, "Event")
-                    .map_err(lumen::embed::abrupt_value)
+                    .map_err(lumen_js::embed::abrupt_value)
                     .map_err(OpError::thrown)?;
                 let event = ctx
                     .construct_value(constructor, &[Value::str("ended")])
@@ -1740,7 +1740,7 @@ mod tests {
 
     #[test]
     fn oscillator_bindings_create_and_connect_a_real_graph_node() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         crate::install(engine.ctx(), "<body></body>", 64).unwrap();
         let value = engine
             .eval_value(
@@ -1769,7 +1769,7 @@ mod tests {
 
     #[test]
     fn buffer_source_freezes_channel_samples_and_playback_parameters_at_start() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         crate::install(engine.ctx(), "<body></body>", 64).unwrap();
         let result = engine.eval_value(
             "(() => { const c=new AudioContext(); const b=c.createBuffer(1,4,8000); b.getChannelData(0).set([1,.5,-.5,-1]); let rejectsWrongArray=false; try { b.copyToChannel(new Uint32Array(1),0) } catch(e) { rejectsWrongArray=e.name==='TypeError' }; const g=c.createGain(); g.gain.value=.25; g.gain.linearRampToValueAtTime(0,1); g.connect(c.destination); const s=c.createBufferSource(); s.buffer=b; s.playbackRate.value=2; s.playbackRate.setValueAtTime(3,1); s.loop=true; s.loopStart=.000125; s.loopEnd=.000375; s.connect(g); s.start(0,.000125); return rejectsWrongArray && b.length===4 && b.numberOfChannels===1; })()",
@@ -1793,7 +1793,7 @@ mod tests {
 
     #[test]
     fn graph_supports_chains_fan_in_fan_out_and_disconnect_overloads() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         crate::install(engine.ctx(), "<body></body>", 64).unwrap();
         let result = engine.eval_value(
             "(() => { const c=new AudioContext(); globalThis.a=c.createOscillator(); const b=c.createOscillator(); globalThis.g1=c.createGain(); globalThis.g2=c.createGain(); a.connect(g1); a.connect(g1); b.connect(g1); g1.connect(g2); g1.connect(c.destination); g2.connect(c.destination); let cycle=false, badIndex=false; try { g2.connect(g1) } catch(e) { cycle=e.name==='InvalidAccessError' }; try { a.connect(g2,1,0) } catch(e) { badIndex=e.name==='IndexSizeError' }; return cycle && badIndex; })()",

@@ -579,7 +579,7 @@ pub(crate) struct DomHistory {
     data: Rc<HistoryData>,
 }
 
-impl lumen::embed::NativeIdentityOwner for DomHistory {
+impl lumen_js::embed::NativeIdentityOwner for DomHistory {
     const TRACES_NATIVE_VALUES: bool = true;
 
     fn trace_native_identities(&self, _: u64, _: &mut dyn FnMut(&Value)) {}
@@ -608,7 +608,7 @@ impl DomHistory {
             None | Some("") => current_url.clone(),
             Some(input) => {
                 if input.len() > MAX_URL_BYTES { return Err(error(ctx, "QuotaExceededError", "history URL limit")); }
-                let input = lumen::well_formed_utf8(input);
+                let input = lumen_js::well_formed_utf8(input);
                 let parsed = lumen_common::url::parse(&input, Some(&realm.base_url()))
                     .map_err(|_| error(ctx, "SecurityError", "invalid history URL"))?;
                 let original = lumen_common::url::parse(&current_url, None)
@@ -824,7 +824,7 @@ mod tests {
         assert!(weak_binding.upgrade().is_none(), "history must not retain an obsolete native binding");
         assert!(weak_child.upgrade().is_none(), "a saved resource must not retain its old native document: document strong={}, global identity={global_identity:x?}, global alive={}, document wrapper alive={}, registry hub strong={}, admitted host tasks={}, timer tasks={}",
             weak_child.strong_count(),weak_global.upgrade().is_some(),
-            weak_wrapper.as_ref().and_then(lumen::embed::WeakValue::upgrade).is_some(),weak_hub.strong_count(),host_tasks,timer_tasks);
+            weak_wrapper.as_ref().and_then(lumen_js::embed::WeakValue::upgrade).is_some(),weak_hub.strong_count(),host_tasks,timer_tasks);
         assert!(parent_state.nested.borrow().iter().any(|saved| Rc::ptr_eq(saved, &history)));
         let state = history.active.borrow().document_state();
         assert!(state.document.borrow().upgrade().is_none());

@@ -1,6 +1,6 @@
 //! HTML reflected Element? association state, allocated only for explicit targets.
 use super::*;
-use lumen::embed::JsHost;
+use lumen_js::embed::JsHost;
 use lumen_bind::Host;
 
 #[derive(Default)]

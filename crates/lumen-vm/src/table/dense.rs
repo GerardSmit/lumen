@@ -2,7 +2,7 @@
 //!
 //! The language owns the element semantics (which values may be packed, when the mirror may
 //! hold an element, how keys map to indices); this module owns the storage and its layout. JS
-//! arrays use `DenseStorage<PackedValue>` (`crates/lumen/src/value/props`).
+//! arrays use `DenseStorage<PackedValue>` (`crates/lumen-js/src/value/props`).
 use super::packed_vec::{DenseSlot, NoSlot, PackedVec};
 use std::ptr::NonNull;
 

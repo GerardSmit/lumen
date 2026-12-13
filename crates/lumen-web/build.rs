@@ -7,7 +7,7 @@ fn main() {
     let glue = fs::read_to_string(&source).expect("read shared Performance facade");
     // A build without the compiler cannot load the blob; it gets an empty one.
     let blob = if env::var_os("CARGO_FEATURE_COMPILER").is_some() {
-        lumen::precompiled::precompile_glue(&glue, "performance-timeline")
+        lumen_js::precompiled::precompile_glue(&glue, "performance-timeline")
             .unwrap_or_else(|error| panic!("Performance facade failed to precompile: {error}"))
     } else {
         Vec::new()

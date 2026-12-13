@@ -2,7 +2,7 @@
 resolver = "2"
 members = [
     "crates/cpython-test-runner",
-    "crates/lumen",
+    "crates/lumen-js",
     "crates/lumen-aot",
     "crates/lumen-cli",
     "crates/lumen-dap",

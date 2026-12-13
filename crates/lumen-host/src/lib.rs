@@ -19,14 +19,14 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::mpsc;
 
-pub use lumen::bytecode::Tier;
+pub use lumen_js::bytecode::Tier;
 #[cfg(feature = "compiler")]
-use lumen::embed::HostRealmEvalError;
-pub use lumen::embed::{
+use lumen_js::embed::HostRealmEvalError;
+pub use lumen_js::embed::{
     Ctx, NativeClosure, NativeFn, OpError, OpState, ResourceId, ResourceTable, Value,
 };
-use lumen::embed::{JsHost, RealmHandle};
-pub use lumen::{well_formed_utf8, Completion, Engine, ParseError};
+use lumen_js::embed::{JsHost, RealmHandle};
+pub use lumen_js::{well_formed_utf8, Completion, Engine, ParseError};
 
 /// Compression codecs (zlib, Brotli, Zstandard), shared by web CompressionStream, node:zlib and
 /// the Bun APIs.
@@ -87,7 +87,7 @@ pub mod browser;
 mod mem_mark {
     #[op(coerce, name = "__lumenMemMark")]
     pub fn mem_mark(label: String) {
-        lumen::memstats::phase(&format!("    glue {label}"));
+        lumen_js::memstats::phase(&format!("    glue {label}"));
     }
 }
 
@@ -132,7 +132,7 @@ pub struct Extension {
     /// is a pure optimization. `js_init` must still be set: it is the fallback source, and the
     /// text the snapshot's functions read their source ranges and unparsed bodies from.
     ///
-    /// It may instead be an ahead-of-time blob (`lumen::precompiled::precompile_glue`, starting
+    /// It may instead be an ahead-of-time blob (`lumen_js::precompiled::precompile_glue`, starting
     /// `LUMENAOT`): the glue's AST, bytecode and (compressed) function text, loaded with
     /// `Engine::load_precompiled` — then `js_init` may be `None` (it is only a fallback).
     pub js_init_snapshot: Option<&'static [u8]>,
@@ -261,8 +261,8 @@ fn defer_glue(ctx: &mut Ctx, extension: &Extension) {
 /// then JS glue.
 pub fn install(engine: &mut Engine, extensions: &[Extension]) {
     let timing = startup_timing();
-    lumen::memstats::phase("engine created");
-    if lumen::memstats::enabled() {
+    lumen_js::memstats::phase("engine created");
+    if lumen_js::memstats::enabled() {
         // Per-file checkpoints of a glue built with LUMEN_GLUE_MEM_MARKS=1 (see lumen-node's
         // build.rs).
         if globals::<mem_mark::Module>(engine.ctx()).is_err() {
@@ -270,7 +270,7 @@ pub fn install(engine: &mut Engine, extensions: &[Extension]) {
         }
     }
     for ext in extensions {
-        let _mem = lumen::memstats::enter(lumen::memstats::Cat::Glue);
+        let _mem = lumen_js::memstats::enter(lumen_js::memstats::Cat::Glue);
         let t0 = timing.then(crate::time::Instant::now);
         if let Some(init) = ext.state_init {
             init(engine.ctx().op_state());
@@ -296,7 +296,7 @@ pub fn install(engine: &mut Engine, extensions: &[Extension]) {
         let aot = ext.js_init_snapshot.filter(|b| b.starts_with(b"LUMENAOT"));
         if let Some(blob) = aot {
             let tier = engine.tier();
-            engine.set_tier(lumen::bytecode::Tier::Interp);
+            engine.set_tier(lumen_js::bytecode::Tier::Interp);
             let loaded = load_glue(engine, blob);
             let completion = match (loaded, ext.js_init) {
                 #[cfg(feature = "compiler")]
@@ -323,7 +323,7 @@ pub fn install(engine: &mut Engine, extensions: &[Extension]) {
                 // body of every function it defines (the capture scan needs them) for code that
                 // never runs again. Functions it defines tier up on their own calls as usual.
                 let tier = engine.tier();
-                engine.set_tier(lumen::bytecode::Tier::Interp);
+                engine.set_tier(lumen_js::bytecode::Tier::Interp);
                 // Prefer the precompiled snapshot (skips lex+parse); on a decode failure fall back to
                 // parsing the source, so the snapshot can never change behavior — only speed.
                 let completion = ext
@@ -348,8 +348,8 @@ pub fn install(engine: &mut Engine, extensions: &[Extension]) {
         if let Some(t0) = t0 {
             eprintln!("[startup] install {:<8} {:?}", ext.name, t0.elapsed());
         }
-        if lumen::memstats::enabled() {
-            lumen::memstats::phase(&format!("install {}", ext.name));
+        if lumen_js::memstats::enabled() {
+            lumen_js::memstats::phase(&format!("install {}", ext.name));
         }
     }
 }
@@ -548,7 +548,7 @@ fn host_error_property(ctx: &mut Ctx, object: &Value, name: &str) -> Option<Stri
 pub fn load_glue(engine: &mut Engine, blob: &'static [u8]) -> Result<Completion, ParseError> {
     #[cfg(feature = "compiler")]
     {
-        engine.load_precompiled(&lumen::Precompiled::from_static(blob))
+        engine.load_precompiled(&lumen_js::Precompiled::from_static(blob))
     }
     #[cfg(not(feature = "compiler"))]
     {
@@ -706,16 +706,16 @@ pub fn spawn_thread<F: FnOnce() + Send + 'static>(
     f: F,
 ) -> Result<lumen_os::sched::ThreadHandle, lumen_os::sched::SchedError> {
     let mut spec = lumen_os::sched::ThreadSpec::new(name, purpose);
-    spec.stack_bytes = lumen::THREAD_STACK_SIZE;
+    spec.stack_bytes = lumen_js::THREAD_STACK_SIZE;
     lumen_os::sched::current().spawn_thread(
         spec,
         Box::new(move |start| {
             let stack = if start.stack_bytes > 0 {
                 start.stack_bytes
             } else {
-                lumen::THREAD_STACK_SIZE
+                lumen_js::THREAD_STACK_SIZE
             };
-            lumen::set_thread_stack_size(stack);
+            lumen_js::set_thread_stack_size(stack);
             f()
         }),
     )
@@ -803,7 +803,7 @@ impl SpawnHandle {
     }
 
     /// Run `job` on a pool thread; it reports back by itself (e.g. through a
-    /// [`lumen::embed::Completer`]), so no completion is sent for it.
+    /// [`lumen_js::embed::Completer`]), so no completion is sent for it.
     pub fn spawn_detached(&self, job: Box<dyn FnOnce() + Send>) {
         self.shared.submit(job);
     }
@@ -888,22 +888,22 @@ impl CompletionSender {
     }
 }
 
-/// The event loop's [`AsyncHost`](lumen::embed::AsyncHost): what `#[op(async)]`,
+/// The event loop's [`AsyncHost`](lumen_js::embed::AsyncHost): what `#[op(async)]`,
 /// [`Ctx::spawn_blocking`] and [`Ctx::completer`] run on inside a lumen runtime. A pending
 /// promise is a [`TaskRegistry`] entry (so it keeps the loop alive) whose resolve/reject pair
 /// the loop calls when the completion arrives; the completion's payload is the
-/// [`Settle`](lumen::embed::Settle) closure, run on the loop thread to build the JS value.
+/// [`Settle`](lumen_js::embed::Settle) closure, run on the loop thread to build the JS value.
 pub struct LoopAsyncHost {
     pub spawn: SpawnHandle,
     pub completions: CompletionSender,
 }
 
-impl lumen::embed::AsyncHost for LoopAsyncHost {
-    fn pending(&self, ctx: &mut Ctx, deferred: lumen::embed::Deferred) -> lumen::embed::Completer {
+impl lumen_js::embed::AsyncHost for LoopAsyncHost {
+    fn pending(&self, ctx: &mut Ctx, deferred: lumen_js::embed::Deferred) -> lumen_js::embed::Completer {
         let (resolve, reject) = deferred.resolving_functions(ctx);
         let id = crate::register_task(ctx, resolve, Some(reject), decode_settle);
         let completions = self.completions.clone();
-        lumen::embed::Completer::new(move |settle| completions.send(id, Box::new(settle)))
+        lumen_js::embed::Completer::new(move |settle| completions.send(id, Box::new(settle)))
     }
 
     fn spawn(&self, job: Box<dyn FnOnce() + Send>, dedicated: bool) {
@@ -922,7 +922,7 @@ impl lumen::embed::AsyncHost for LoopAsyncHost {
 /// [`TaskDecoder`] for [`LoopAsyncHost`] completions: run the `Settle` on the loop thread.
 fn decode_settle(ctx: &mut Ctx, payload: Box<dyn Any + Send>) -> Result<Vec<Value>, Value> {
     let settle = payload
-        .downcast::<lumen::embed::Settle>()
+        .downcast::<lumen_js::embed::Settle>()
         .expect("async completion carries a Settle");
     settle(ctx).map(|v| vec![v])
 }

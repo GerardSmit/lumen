@@ -1,7 +1,7 @@
 //! HTML exception reporting, shared by script evaluation and event dispatch.
 use super::*;
 use crate::realm_services::RealmServices;
-use lumen::embed::{JsFunction, JsObject, OpError, OpResult};
+use lumen_js::embed::{JsFunction, JsObject, OpError, OpResult};
 
 #[derive(Clone)]
 struct Reporter {
@@ -120,7 +120,7 @@ pub(crate) fn create_legacy_event(ctx: &mut Ctx, interface: &str) -> OpResult<Va
         .ok_or_else(|| dom_exception(ctx, "NotSupportedError", "event interface is not exposed"))?;
     let event = ctx
         .construct(constructor, &[Value::str("")])
-        .map_err(lumen::embed::abrupt_value)
+        .map_err(lumen_js::embed::abrupt_value)
         .map_err(OpError::thrown)?;
     events::mark_event_uninitialized(ctx, &event)?;
     Ok(event)
@@ -179,7 +179,7 @@ pub(crate) fn report_browser_exception(ctx: &mut Ctx, exception: Value)->Option<
                     reporter.constructor.upgrade().ok_or_else(|| OpError::new("InvalidStateError", "ErrorEvent realm is unavailable"))?,
                     &[Value::str("error"), options],
                 )
-                .map_err(lumen::embed::abrupt_value)
+                .map_err(lumen_js::embed::abrupt_value)
                 .map_err(OpError::thrown)?;
             let event = JsObject::from_value(event)
                 .ok_or_else(|| OpError::type_error("ErrorEvent object required"))?;

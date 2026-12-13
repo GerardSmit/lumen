@@ -61,8 +61,8 @@ mod http_policy {
         headers: Value,
         body: Option<Value>,
         options: Value,
-    ) -> lumen::embed::OpResult<Value> {
-        use lumen::embed::OpError;
+    ) -> lumen_js::embed::OpResult<Value> {
+        use lumen_js::embed::OpError;
 
         let headers = read_header_pairs(ctx, &headers).map_err(OpError::thrown)?;
         let body = body

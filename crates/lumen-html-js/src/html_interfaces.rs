@@ -2,7 +2,7 @@
 //! HTMLElement behavior. Their interface-specific attributes and methods remain
 //! separate work where they are not already implemented by another subsystem.
 use super::{DomElement, DomHtmlElement, DomNode};
-use lumen::embed::{Ctx, OpError, OpResult, Value, WeakValue};
+use lumen_js::embed::{Ctx, OpError, OpResult, Value, WeakValue};
 use lumen_html::NodeId;
 use std::vec::Vec;
 
@@ -20,9 +20,9 @@ impl HiddenAttribute {
     }
 }
 
-impl<'a> lumen_bind::FromArg<'a, lumen::embed::JsHost> for HiddenAttribute {
-    fn from_arg(cx: &'a lumen::embed::ArgCx<'_>, value: &'a Value, _at: lumen::embed::Slot) -> Result<Self, Value> {
-        <lumen::embed::JsHost as lumen_bind::Host>::with_ctx(cx, |ctx| {
+impl<'a> lumen_bind::FromArg<'a, lumen_js::embed::JsHost> for HiddenAttribute {
+    fn from_arg(cx: &'a lumen_js::embed::ArgCx<'_>, value: &'a Value, _at: lumen_js::embed::Slot) -> Result<Self, Value> {
+        <lumen_js::embed::JsHost as lumen_bind::Host>::with_ctx(cx, |ctx| {
             Ok(match value {
                 Value::Undefined | Value::Null | Value::Bool(false) => Self::Absent,
                 Value::Num(number) if *number == 0.0 || number.is_nan() => Self::Absent,
@@ -55,17 +55,17 @@ macro_rules! define_plain_html_interfaces {
                 $($($members)*)?
             }}
 
-            impl lumen_bind::CtorRet<lumen::embed::JsHost, $ty> for crate::custom_elements::HtmlElementCtor {
-                fn into_ctor(self, cx: &lumen::embed::ArgCx<'_>) -> Result<Value, Value> {
-                    <lumen::embed::JsHost as lumen_bind::Host>::with_ctx(cx, |ctx: &mut Ctx| self.into_ctor_for(ctx, $interface))
+            impl lumen_bind::CtorRet<lumen_js::embed::JsHost, $ty> for crate::custom_elements::HtmlElementCtor {
+                fn into_ctor(self, cx: &lumen_js::embed::ArgCx<'_>) -> Result<Value, Value> {
+                    <lumen_js::embed::JsHost as lumen_bind::Host>::with_ctx(cx, |ctx: &mut Ctx| self.into_ctor_for(ctx, $interface))
                 }
             }
         )+
 
         $(
-            impl lumen_bind::CtorRet<lumen::embed::JsHost, $existing> for crate::custom_elements::HtmlElementCtor {
-                fn into_ctor(self, cx: &lumen::embed::ArgCx<'_>) -> Result<Value, Value> {
-                    <lumen::embed::JsHost as lumen_bind::Host>::with_ctx(cx, |ctx: &mut Ctx| self.into_ctor_for(ctx, $existing_interface))
+            impl lumen_bind::CtorRet<lumen_js::embed::JsHost, $existing> for crate::custom_elements::HtmlElementCtor {
+                fn into_ctor(self, cx: &lumen_js::embed::ArgCx<'_>) -> Result<Value, Value> {
+                    <lumen_js::embed::JsHost as lumen_bind::Host>::with_ctx(cx, |ctx: &mut Ctx| self.into_ctor_for(ctx, $existing_interface))
                 }
             }
         )+
@@ -1274,8 +1274,8 @@ fn set_reflected_double(node: &DomNode, ctx: &mut Ctx, attribute: &str, value: f
     node.set_attribute_core(attribute, &serialized)
 }
 
-pub(super) fn reflected_cors(node: &DomNode) -> OpResult<lumen::embed::Nullable<String>> {
-    Ok(lumen::embed::Nullable(node.get_null_attribute("crossorigin")?.map(|value|
+pub(super) fn reflected_cors(node: &DomNode) -> OpResult<lumen_js::embed::Nullable<String>> {
+    Ok(lumen_js::embed::Nullable(node.get_null_attribute("crossorigin")?.map(|value|
         if value.eq_ignore_ascii_case("use-credentials") { "use-credentials".into() } else { "anonymous".into() })))
 }
 
@@ -1295,7 +1295,7 @@ pub(super) fn reflected_url_value(node:&DomNode,attribute:&str)->OpResult<String
 
 pub(super) fn reflected_usv_value(node:&DomNode,attribute:&str)->OpResult<String> {
     let value=node.get_null_attribute(attribute)?.unwrap_or_default();
-    match lumen::well_formed_utf8(&value) {
+    match lumen_js::well_formed_utf8(&value) {
         std::borrow::Cow::Borrowed(_)=>Ok(value),
         std::borrow::Cow::Owned(value)=>Ok(value),
     }
@@ -1303,7 +1303,7 @@ pub(super) fn reflected_usv_value(node:&DomNode,attribute:&str)->OpResult<String
 
 pub(super) fn reflected_usv_url_value(node:&DomNode,attribute:&str)->OpResult<String> {
     let Some(value)=node.get_null_attribute(attribute)? else{return Ok(String::new());};
-    let value=lumen::well_formed_utf8(&value);
+    let value=lumen_js::well_formed_utf8(&value);
     let (owner,_)=node.realm.resolve_adopted_node(node.id);
     Ok(owner.parse_document_url(&value).map(|url|url.href()).unwrap_or_else(|_|value.into_owned()))
 }
@@ -1324,7 +1324,7 @@ pub(crate) fn action_attribute_value(node: &DomNode, attribute: &str) -> OpResul
             .document_url()
             .unwrap_or_else(|| "about:blank".into()));
     }
-    let action = lumen::well_formed_utf8(&action);
+    let action = lumen_js::well_formed_utf8(&action);
     Ok(owner.parse_document_url(&action)
         .map(|url| url.href())
         .unwrap_or_else(|_| action.into_owned()))
@@ -1434,8 +1434,8 @@ pub(crate) fn wrap_unknown(ctx: &mut Ctx, id: NodeId, node: DomNode) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use lumen::embed::Value;
-    use lumen::Engine;
+    use lumen_js::embed::Value;
+    use lumen_js::Engine;
 
     #[test]
     fn specification_html_metadata_reflection_uses_idl_conversion_and_shared_reactions() {

@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 #[cfg(not(unix))]
 use std::net::ToSocketAddrs;
 
-use lumen::embed::SendError;
+use lumen_js::embed::SendError;
 use lumen_bind::Data;
 
 pub(crate) use bindings::Module;

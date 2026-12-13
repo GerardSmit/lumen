@@ -29,7 +29,7 @@ pub struct DomPluginArray {
     plugins: Vec<Value>,
 }
 
-impl lumen::embed::NativeIdentityOwner for DomPluginArray {
+impl lumen_js::embed::NativeIdentityOwner for DomPluginArray {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_identities(&self, _: u64, _: &mut dyn FnMut(&Value)) {}
     fn trace_native_values(&self, visit: &mut dyn FnMut(&Value)) {
@@ -74,7 +74,7 @@ pub struct DomMimeTypeArray {
     mime_types: Vec<Value>,
 }
 
-impl lumen::embed::NativeIdentityOwner for DomMimeTypeArray {
+impl lumen_js::embed::NativeIdentityOwner for DomMimeTypeArray {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_identities(&self, _: u64, _: &mut dyn FnMut(&Value)) {}
     fn trace_native_values(&self, visit: &mut dyn FnMut(&Value)) {
@@ -119,7 +119,7 @@ pub struct DomPlugin {
     mime_types: Vec<Value>,
 }
 
-impl lumen::embed::NativeIdentityOwner for DomPlugin {
+impl lumen_js::embed::NativeIdentityOwner for DomPlugin {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_identities(&self, _: u64, _: &mut dyn FnMut(&Value)) {}
     fn trace_native_values(&self, visit: &mut dyn FnMut(&Value)) {

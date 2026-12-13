@@ -2,9 +2,9 @@
 //! store in the read/write mode. Items removed from the store keep their wrapper and turn into
 //! disabled items.
 use super::*;
-use lumen::embed::JsFunction;
+use lumen_js::embed::JsFunction;
 use lumen_bind::{Host, Passed};
-use lumen::embed::JsHost;
+use lumen_js::embed::JsHost;
 
 const EFFECTS: &[&str] = &["none", "copy", "link", "move"];
 const EFFECTS_ALLOWED: &[&str] =
@@ -105,7 +105,7 @@ pub struct DomDataTransfer {
     files: RefCell<Option<(u64, Value)>>,
 }
 
-impl lumen::embed::NativeIdentityOwner for DomDataTransfer {
+impl lumen_js::embed::NativeIdentityOwner for DomDataTransfer {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_identities(&self, _: u64, _: &mut dyn FnMut(&Value)) {}
     fn trace_native_values(&self, visit: &mut dyn FnMut(&Value)) {
@@ -277,7 +277,7 @@ pub struct DomDataTransferItemList {
     owner: Value,
 }
 
-impl lumen::embed::NativeIdentityOwner for DomDataTransferItemList {
+impl lumen_js::embed::NativeIdentityOwner for DomDataTransferItemList {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_identities(&self, _: u64, _: &mut dyn FnMut(&Value)) {}
     fn trace_native_values(&self, visit: &mut dyn FnMut(&Value)) {
@@ -354,7 +354,7 @@ pub struct DomDataTransferItem {
     item: ItemRef,
 }
 
-impl lumen::embed::NativeIdentityOwner for DomDataTransferItem {
+impl lumen_js::embed::NativeIdentityOwner for DomDataTransferItem {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_identities(&self, _: u64, _: &mut dyn FnMut(&Value)) {}
     fn trace_native_values(&self, visit: &mut dyn FnMut(&Value)) {

@@ -18,7 +18,7 @@ use lumen_host::time::Instant;
 #[cfg(not(feature = "hosted"))]
 use std::time::Instant;
 
-use lumen::embed::{Ctx, NativeError, OpError, RealmHandle, Value};
+use lumen_js::embed::{Ctx, NativeError, OpError, RealmHandle, Value};
 #[cfg(feature = "hosted")]
 use lumen_host::{CallbackQueue, Extension};
 
@@ -40,7 +40,7 @@ pub fn extension() -> Extension {
 
 /// Install only the timer globals, without the hosted event-loop substrate (no `setImmediate`).
 /// At most `max_timers` timers may be pending at once.
-pub fn install(engine: &mut lumen::Engine, max_timers: usize) {
+pub fn install(engine: &mut lumen_js::Engine, max_timers: usize) {
     engine.ctx().op_state().put(Timers {
         limit: Some(max_timers),
         ..Timers::default()
@@ -68,16 +68,16 @@ struct Entry {
 /// Browser adapters supply actual settings/policy and classic-script execution.
 /// These function pointers own no realm or JavaScript handles.
 pub struct BrowserHooks {
-    pub capture: fn(&mut Ctx, &str, bool) -> Result<Rc<lumen::ClassicScriptContext>, OpError>,
+    pub capture: fn(&mut Ctx, &str, bool) -> Result<Rc<lumen_js::ClassicScriptContext>, OpError>,
     pub eligible: fn(&mut Ctx) -> bool,
-    pub script: fn(&mut Ctx, &str, Rc<lumen::ClassicScriptContext>) -> Result<(), Value>,
+    pub script: fn(&mut Ctx, &str, Rc<lumen_js::ClassicScriptContext>) -> Result<(), Value>,
     pub report: fn(&mut Ctx, Value) -> bool,
 }
 
 #[derive(Clone)]
 pub struct TimerScript {
     pub source: String,
-    pub context: Rc<lumen::ClassicScriptContext>,
+    pub context: Rc<lumen_js::ClassicScriptContext>,
 }
 
 struct BrowserEntry {
@@ -106,7 +106,7 @@ struct BrowserFiring {
 
 impl TimerFiring {
     pub fn is_browser(&self) -> bool { self.browser.is_some() }
-    pub fn script_context(&self) -> Option<&lumen::ClassicScriptContext> {
+    pub fn script_context(&self) -> Option<&lumen_js::ClassicScriptContext> {
         self.browser.as_ref()?.script.as_ref().map(|script| script.context.as_ref())
     }
 }
@@ -347,7 +347,7 @@ pub fn run_browser_firing(ctx: &mut Ctx, firing: TimerFiring) -> Option<(Value, 
     if !valid { return None; }
     let old_nesting = ctx.host_mut::<Timers>().expect("timer heap").current_nesting.replace(ticket.nesting);
     let owner = if ticket.script.is_some() { firing.owner.clone() } else {
-        lumen::embed::JsFunction::from_value(firing.callback.clone())
+        lumen_js::embed::JsFunction::from_value(firing.callback.clone())
             .and_then(|function| ctx.function_host_realm(&function).ok()).unwrap_or_else(|| firing.owner.clone())
     };
     let mut aborted = false;
@@ -639,14 +639,14 @@ mod tests {
     fn hooks() -> BrowserHooks {
         BrowserHooks {
             capture: |ctx, _, _| Ok(ctx.default_classic_script_context()), eligible: |_| true,
-            script: |ctx, source, context| ctx.run_classic_script(source, context).map(|_| ()).map_err(lumen::embed::abrupt_value),
+            script: |ctx, source, context| ctx.run_classic_script(source, context).map(|_| ()).map_err(lumen_js::embed::abrupt_value),
             report: |_, _| false,
         }
     }
 
     #[test]
     fn specification_browser_timer_generations_repeat_after_execution_and_reset_nesting() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         install_browser(engine.ctx(), hooks()).unwrap_or_else(|_| panic!("browser timers install"));
         engine.eval_value("globalThis.calls=0; globalThis.repeat=setInterval(()=>{calls++;},0)")
             .expect("interval parses").ok().expect("interval registers");
@@ -682,7 +682,7 @@ mod tests {
 
     #[test]
     fn specification_browser_timer_public_ids_wrap_without_aliasing_ready_handles() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         install_browser(engine.ctx(), hooks()).unwrap_or_else(|_| panic!("browser timers install"));
         engine.eval_value("globalThis.oldCalls=0;globalThis.newCalls=0;globalThis.oldId=setTimeout(()=>{oldCalls++},0)")
             .expect("old timer parses").ok().expect("old timer registers");
@@ -701,12 +701,12 @@ mod tests {
 
     #[test]
     fn specification_browser_timer_cancellation_releases_actual_function_and_source_owners() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let child = engine.ctx().create_host_realm();
         let weak = engine.ctx().weak_value(&child.global()).expect("child global");
         let (ignored_argument, function_argument) = engine.ctx().with_host_realm(&child, |ctx| {
             install_browser(ctx, hooks()).unwrap_or_else(|_| panic!("browser timers install"));
-            let context = Rc::new(lumen::ClassicScriptContext { base_url: "https://timer.test/captured.js".into(), ..Default::default() });
+            let context = Rc::new(lumen_js::ClassicScriptContext { base_url: "https://timer.test/captured.js".into(), ..Default::default() });
             let ignored = ctx.run_classic_script("({ marker: 'unused string argument' })", context.clone()).ok().expect("ignored object evaluates");
             let passed = ctx.run_classic_script("({ marker: 'function argument' })", context.clone()).ok().expect("function argument evaluates");
             let ignored_argument = ctx.weak_value(&ignored).expect("ignored object weak identity");

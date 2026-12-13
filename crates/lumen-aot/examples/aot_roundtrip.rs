@@ -1,7 +1,7 @@
 //! Bytecode round-trip over real-world code: every `.js` file under the given paths (files or
 //! directories, recursively; `node_modules` included) is precompiled with bytecode, loaded
 //! back, and every attached chunk is compared with a fresh compile of the decoded function
-//! (`lumen::precompiled::verify_bytecode`). Files that parse as neither a script nor a module
+//! (`lumen_js::precompiled::verify_bytecode`). Files that parse as neither a script nor a module
 //! are skipped.
 //!
 //! `--run` also executes each file twice — once from source, once from its precompiled blob —
@@ -19,8 +19,8 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use lumen::precompiled::{CompiledUnit, PrecompileBundle, SourceKind};
-use lumen::{Completion, Engine, Precompiled};
+use lumen_js::precompiled::{CompiledUnit, PrecompileBundle, SourceKind};
+use lumen_js::{Completion, Engine, Precompiled};
 
 fn collect(p: &Path, out: &mut Vec<PathBuf>) {
     if p.is_dir() {
@@ -48,7 +48,7 @@ fn blob(src: &str, kind: SourceKind, bytecode: bool) -> Result<&'static [u8], St
     Ok(Box::leak(b.finish().into_boxed_slice()))
 }
 
-fn completion(c: Result<Completion, lumen::ParseError>) -> String {
+fn completion(c: Result<Completion, lumen_js::ParseError>) -> String {
     match c {
         Ok(Completion::Value(v)) => format!("value {v}"),
         Ok(Completion::Throw { name, message }) => format!("throw {name}: {message}"),
@@ -60,19 +60,19 @@ fn completion(c: Result<Completion, lumen::ParseError>) -> String {
 fn time_load(
     blob: &'static [u8],
     then: Option<&str>,
-) -> (Duration, lumen::precompiled::PrecompiledStats, String) {
+) -> (Duration, lumen_js::precompiled::PrecompiledStats, String) {
     let mut best = Duration::MAX;
     let (mut st, mut result) = (Default::default(), String::new());
     for _ in 0..5 {
         let mut e = Engine::new();
-        lumen::precompiled::reset_stats();
+        lumen_js::precompiled::reset_stats();
         let t = Instant::now();
         result = completion(e.load_precompiled(&Precompiled::from_static(blob)));
         if let Some(js) = then {
             result = completion(e.eval(js, false));
         }
         best = best.min(t.elapsed());
-        st = lumen::precompiled::stats();
+        st = lumen_js::precompiled::stats();
     }
     (best, st, result)
 }
@@ -123,7 +123,7 @@ fn main() {
                 }
             },
         };
-        match lumen::precompiled::verify_bytecode(b) {
+        match lumen_js::precompiled::verify_bytecode(b) {
             Ok(r) => {
                 ok += 1;
                 functions += r.functions;

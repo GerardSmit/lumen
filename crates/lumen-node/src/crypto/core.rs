@@ -1,6 +1,6 @@
 //! Digests, HMAC, KDFs and randomness.
 
-use lumen::embed::{JsArrayBuffer, OpError, SendError};
+use lumen_js::embed::{JsArrayBuffer, OpError, SendError};
 
 use crate::hash::{self, Algo, Hasher, Hmac};
 

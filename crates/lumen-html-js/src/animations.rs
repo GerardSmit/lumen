@@ -2,7 +2,7 @@
 //! retained style/cascade pipeline.
 use super::*;
 use crate::realm_services::RealmServices;
-use lumen::embed::{Deferred, JsFunction, JsObject, JsHost};
+use lumen_js::embed::{Deferred, JsFunction, JsObject, JsHost};
 use lumen_bind::{Class, FromArg, Host, Slot, This};
 use lumen_html::animation::{
     self, CompositeMode, Direction, FillMode, Keyframe, PlaybackState, Timing,
@@ -38,9 +38,9 @@ enum TimelineChoice {
     Timeline(TimelineArgument),
 }
 
-impl<'a> FromArg<'a, lumen::embed::JsHost> for TimelineChoice {
+impl<'a> FromArg<'a, lumen_js::embed::JsHost> for TimelineChoice {
     fn from_arg(
-        cx: &'a lumen::embed::ArgCx<'_>,
+        cx: &'a lumen_js::embed::ArgCx<'_>,
         value: &'a Value,
         at: Slot,
     ) -> Result<Self, Value> {
@@ -51,18 +51,18 @@ impl<'a> FromArg<'a, lumen::embed::JsHost> for TimelineChoice {
         }
     }
 
-    fn from_missing(_: &'a lumen::embed::ArgCx<'_>, _: Slot) -> Result<Self, Value> {
+    fn from_missing(_: &'a lumen_js::embed::ArgCx<'_>, _: Slot) -> Result<Self, Value> {
         Ok(Self::Default)
     }
 }
 
-impl<'a, T: Class + Clone> FromArg<'a, lumen::embed::JsHost> for NativeClassArgument<T> {
+impl<'a, T: Class + Clone> FromArg<'a, lumen_js::embed::JsHost> for NativeClassArgument<T> {
     fn from_arg(
-        cx: &'a lumen::embed::ArgCx<'_>,
+        cx: &'a lumen_js::embed::ArgCx<'_>,
         value: &'a Value,
         at: Slot,
     ) -> Result<Self, Value> {
-        let native = <lumen::embed::JsHost as Host>::class_ref::<T>(cx, value, at)?.clone();
+        let native = <lumen_js::embed::JsHost as Host>::class_ref::<T>(cx, value, at)?.clone();
         Ok(Self {
             native,
             value: value.clone(),
@@ -461,7 +461,7 @@ fn normalize_effect_options(ctx: &mut Ctx, options: Option<Value>) -> OpResult<O
     let duration = ctx.coerce_number(&options).map_err(OpError::thrown)?;
     let object = ctx.new_object_with_proto(&Value::Null);
     ctx.set_member(&object, "duration", Value::Num(duration))
-        .map_err(|error| OpError::thrown(lumen::embed::abrupt_value(error)))?;
+        .map_err(|error| OpError::thrown(lumen_js::embed::abrupt_value(error)))?;
     Ok(Some(object))
 }
 
@@ -473,7 +473,7 @@ fn parse_options(ctx: &mut Ctx, options: Option<&Value>) -> OpResult<(Timing, St
     let number = |ctx: &mut Ctx, name: &str, default: f64| -> OpResult<f64> {
         let value = ctx
             .get_member(options, name)
-            .map_err(|error| OpError::thrown(lumen::embed::abrupt_value(error)))?;
+            .map_err(|error| OpError::thrown(lumen_js::embed::abrupt_value(error)))?;
         if matches!(value, Value::Undefined) {
             Ok(default)
         } else {
@@ -483,7 +483,7 @@ fn parse_options(ctx: &mut Ctx, options: Option<&Value>) -> OpResult<(Timing, St
     let string = |ctx: &mut Ctx, name: &str, default: &str| -> OpResult<String> {
         let value = ctx
             .get_member(options, name)
-            .map_err(|error| OpError::thrown(lumen::embed::abrupt_value(error)))?;
+            .map_err(|error| OpError::thrown(lumen_js::embed::abrupt_value(error)))?;
         if matches!(value, Value::Undefined) {
             Ok(default.to_owned())
         } else {
@@ -495,7 +495,7 @@ fn parse_options(ctx: &mut Ctx, options: Option<&Value>) -> OpResult<(Timing, St
     };
     let duration_value = ctx
         .get_member(options, "duration")
-        .map_err(|error| OpError::thrown(lumen::embed::abrupt_value(error)))?;
+        .map_err(|error| OpError::thrown(lumen_js::embed::abrupt_value(error)))?;
     // Web IDL selects the numeric union member only for a Number. All other
     // values use DOMString conversion, whose sole accepted value is "auto".
     let (duration_ms, duration_auto) = match duration_value {
@@ -1183,13 +1183,13 @@ pub fn animate(
     {
         let id = ctx
             .get_member(options, "id")
-            .map_err(|error| OpError::thrown(lumen::embed::abrupt_value(error)))?;
+            .map_err(|error| OpError::thrown(lumen_js::embed::abrupt_value(error)))?;
         if !matches!(id, Value::Undefined) {
             public_id = ctx.coerce_string(&id).map_err(OpError::thrown)?.to_string();
         }
         let timeline = ctx
             .get_member(options, "timeline")
-            .map_err(|error| OpError::thrown(lumen::embed::abrupt_value(error)))?;
+            .map_err(|error| OpError::thrown(lumen_js::embed::abrupt_value(error)))?;
         selected_timeline = match timeline {
             Value::Undefined => None,
             Value::Null => Some(None),
@@ -2534,9 +2534,9 @@ fn keyframe_object(ctx: &mut Ctx, frame: &Keyframe) -> OpResult<Value> {
     let object = Value::Obj(ctx.new_object());
     ctx.set_member(&object, "offset", if frame.offset_is_specified {Value::Num(frame.offset)} else {Value::Null})
         .map_err(|_| OpError::new("Error", "keyframe offset assignment failed"))?;
-    ctx.set_member(&object,"computedOffset",Value::Num(frame.offset)).map_err(|error|OpError::thrown(lumen::embed::abrupt_value(error)))?;
+    ctx.set_member(&object,"computedOffset",Value::Num(frame.offset)).map_err(|error|OpError::thrown(lumen_js::embed::abrupt_value(error)))?;
     ctx.set_member(&object,"easing",Value::Str(frame.easing.as_deref().unwrap_or("linear").into()))
-        .map_err(|error|OpError::thrown(lumen::embed::abrupt_value(error)))?;
+        .map_err(|error|OpError::thrown(lumen_js::embed::abrupt_value(error)))?;
     let composite = match frame.composite {
         None => "auto",
         Some(CompositeMode::Replace) => "replace",
@@ -2606,7 +2606,7 @@ fn timing_object(
             Value::Num(timing.duration_ms)
         },
     )
-    .map_err(|error| OpError::thrown(lumen::embed::abrupt_value(error)))?;
+    .map_err(|error| OpError::thrown(lumen_js::embed::abrupt_value(error)))?;
     let fill = if fill_auto {
         "auto"
     } else {
@@ -3921,7 +3921,7 @@ pub(crate) fn worklet_timing_object(ctx: &mut Ctx, binding: &WorkletEffectBindin
             ("progress", sample.and_then(|sample| sample.progress.and_then(|progress| animation::ease_with_before(&easing, progress, sample.before)))),
         ] {
             ctx.set_member(&object, name, value.map(Value::Num).unwrap_or(Value::Null))
-                .map_err(|error| OpError::thrown(lumen::embed::abrupt_value(error)))?;
+                .map_err(|error| OpError::thrown(lumen_js::embed::abrupt_value(error)))?;
         }
     }
     Ok(object)
@@ -4699,13 +4699,13 @@ impl DomCssTransition {
 pub struct DomTransitionEvent {
     base:DomEvent, property_name:String, elapsed_time:f64, pseudo_element:String, animation:Value,
 }
-impl lumen::embed::NativeIdentityOwner for DomTransitionEvent {
+impl lumen_js::embed::NativeIdentityOwner for DomTransitionEvent {
     const TRACES_NATIVE_VALUES:bool=true;
     fn trace_native_identities(&self,id:u64,visit:&mut dyn FnMut(&Value)) {
-        lumen::embed::NativeIdentityOwner::trace_native_identities(&self.base,id,visit);
+        lumen_js::embed::NativeIdentityOwner::trace_native_identities(&self.base,id,visit);
     }
     fn trace_native_values(&self,visit:&mut dyn FnMut(&Value)) {
-        lumen::embed::NativeIdentityOwner::trace_native_values(&self.base,visit);visit(&self.animation);
+        lumen_js::embed::NativeIdentityOwner::trace_native_values(&self.base,visit);visit(&self.animation);
     }
 }
 struct TransitionEventConstructor(DomTransitionEvent);
@@ -5739,7 +5739,7 @@ fn set_iteration_composite(&self,ctx:&mut Ctx,value:String)->OpResult<()> {
             ] {
                 let value = ctx
                     .get_member(&options, key)
-                    .map_err(|error| OpError::thrown(lumen::embed::abrupt_value(error)))?;
+                    .map_err(|error| OpError::thrown(lumen_js::embed::abrupt_value(error)))?;
                 if matches!(value, Value::Undefined) {
                     continue;
                 }
@@ -7235,7 +7235,7 @@ fn specification_css_transition_all_and_logical_lists_create_one_physical_effect
         "#),Value::Bool(true)));
     }
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
     use lumen_html::selector;
 
     fn eval_ok(engine: &mut Engine, source: &str) -> Value {

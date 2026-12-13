@@ -3,7 +3,7 @@
 //! The Web IDL named-property behavior is represented by a JavaScript Proxy, while every read and
 //! mutation is performed by the typed native backend against the element's live attribute list.
 use crate::{DomNode, DomRealm};
-use lumen::embed::{Ctx, OpError, OpResult, Value, WeakValue};
+use lumen_js::embed::{Ctx, OpError, OpResult, Value, WeakValue};
 use lumen_html::{NodeId, NodeKind};
 use std::{cell::RefCell, collections::HashSet, rc::Rc};
 
@@ -186,7 +186,7 @@ struct DomStringMapProxyHandler {
     proxy: RefCell<Option<WeakValue>>,
 }
 
-impl lumen::embed::NativeIdentityOwner for DomStringMapProxyHandler {
+impl lumen_js::embed::NativeIdentityOwner for DomStringMapProxyHandler {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_identities(&self, _:u64, _: &mut dyn FnMut(&Value)) {}
     fn trace_native_values(&self, visit:&mut dyn FnMut(&Value)) {
@@ -339,7 +339,7 @@ struct DomStringMapBackend {
     _element_wrapper: Value,
 }
 
-impl lumen::embed::NativeIdentityOwner for DomStringMapBackend {
+impl lumen_js::embed::NativeIdentityOwner for DomStringMapBackend {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_identities(&self, _:u64, _: &mut dyn FnMut(&Value)) {}
     fn trace_native_values(&self, visit:&mut dyn FnMut(&Value)) {visit(&self._element_wrapper);}
@@ -512,7 +512,7 @@ fn attribute_for_set(ctx: &mut Ctx, name: &str) -> OpResult<String> {
 mod tests {
     #[test]
     fn specification_dataset_namespace_mutation_and_foreign_same_object_adoption() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let _realm = crate::install(engine.ctx(), "<!doctype html><body></body>", 192).unwrap();
         let result = engine.eval_value(r#"(() => {
             const check=(value,label)=>{if(!value)throw Error(label)};
@@ -534,6 +534,6 @@ mod tests {
             check(document.createElementNS("urn:other","other").dataset===undefined,"mixin applies only to supported namespaces");
             return true;
         })()"#).unwrap().unwrap_or_else(|error|panic!("dataset guard: {}",engine.ctx().coerce_string(&error).map(|value|value.to_string()).unwrap_or_default()));
-        assert!(matches!(result,lumen::embed::Value::Bool(true)));
+        assert!(matches!(result,lumen_js::embed::Value::Bool(true)));
     }
 }

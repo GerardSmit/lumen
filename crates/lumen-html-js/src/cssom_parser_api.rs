@@ -57,7 +57,7 @@ fn token(ctx:&mut Ctx,value:Value)->OpResult<Value> {
         return Ok(value);
     }
     let text=ctx.coerce_string(&value).map_err(OpError::thrown)?;
-    Ok(Value::str(lumen::well_formed_utf8(&text).into_owned()))
+    Ok(Value::str(lumen_js::well_formed_utf8(&text).into_owned()))
 }
 
 fn rule(ctx:&mut Ctx,value:Value)->OpResult<Value> {

@@ -6,7 +6,7 @@
 //! completion channel. The JS side drains one message per wake, so each message is its own
 //! macrotask (microtasks run between messages, as with Node's per-message callback scopes).
 use crate::clone_transfer::{self, CloneAttachment, CloneMessage};
-use lumen::embed::JsFunction;
+use lumen_js::embed::JsFunction;
 use lumen_bind::NativeError;
 use crate::{CompletionSender, Ctx, Extension, OpError, TaskId, TaskRegistry, Value};
 use lumen_os::channel::{Pop, Queue};

@@ -16,7 +16,7 @@
 
 use crate::events::same;
 use crate::{lazy_globals, namespace, Extension};
-use lumen::embed::{Ctx, JsHost, NativeIdentityOwner, OpError, OpResult, Value};
+use lumen_js::embed::{Ctx, JsHost, NativeIdentityOwner, OpError, OpResult, Value};
 use lumen_bind::{Class, CtorRet, Host};
 
 mod channel;

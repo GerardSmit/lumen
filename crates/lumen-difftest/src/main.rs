@@ -33,8 +33,8 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use lumen::bytecode::Tier;
-use lumen::{Completion, Engine};
+use lumen_js::bytecode::Tier;
+use lumen_js::{Completion, Engine};
 
 /// Uncapped in the parent; a `--check` child engages the cap, so a runaway program dies the
 /// instant it asks for too much instead of spiking RSS between polls.

@@ -1,7 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use lumen::bench_api::{parse_module, parse_script};
+use lumen_js::bench_api::{parse_module, parse_script};
 
 fuzz_target!(|data: &str| {
     let src = data.to_owned();

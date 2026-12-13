@@ -45,7 +45,7 @@ COMBINED="$DEST/combined.js"
 } > "$COMBINED"
 
 echo "Building lumen (release) ..." >&2
-cargo build --release -q -p lumen --bin lumen
+cargo build --release -q -p lumen-js --bin lumen
 
 LUMEN_ARGS=("$DEST/base.js")
 for s in "${SUITES[@]}"; do LUMEN_ARGS+=("$DEST/$s.js"); done

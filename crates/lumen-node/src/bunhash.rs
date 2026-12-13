@@ -1146,7 +1146,7 @@ pub(crate) use bindings::Module;
 #[lumen_bind::module(name = "__bunhash")]
 mod bindings {
     use super::*;
-    use lumen::embed::BigU64;
+    use lumen_js::embed::BigU64;
 
     #[op(name = "wyhash")]
     fn op_wyhash(bytes: &[u8], seed: BigU64) -> BigU64 {

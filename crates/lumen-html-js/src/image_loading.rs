@@ -187,7 +187,7 @@ pub(crate) struct ImageLoader {
     input_fetches: RefCell<Option<InputFetches>>,
     input_budget_failed: Cell<bool>,
     /// `HTMLImageElement.decode()` promises waiting for the element's request to settle.
-    decode_waiters: RefCell<Vec<(NodeId, lumen::embed::Deferred)>>,
+    decode_waiters: RefCell<Vec<(NodeId, lumen_js::embed::Deferred)>>,
     /// Decoded `blob:` image resources for the current completion pass. Object URLs live in
     /// interpreter state the embedder's resolver cannot reach, so the realm decodes them first.
     blob_images: RefCell<HashMap<String, ImageState>>,
@@ -753,11 +753,11 @@ impl ImageLoader {
         self.request_natural_dimensions(node,self.requests.borrow().get(&node)?,scheme)
     }
 
-    pub(crate) fn add_decode_waiter(&self, node: NodeId, deferred: lumen::embed::Deferred) {
+    pub(crate) fn add_decode_waiter(&self, node: NodeId, deferred: lumen_js::embed::Deferred) {
         self.decode_waiters.borrow_mut().push((node, deferred));
     }
 
-    pub(crate) fn take_decode_waiters(&self) -> Vec<(NodeId, lumen::embed::Deferred)> {
+    pub(crate) fn take_decode_waiters(&self) -> Vec<(NodeId, lumen_js::embed::Deferred)> {
         std::mem::take(&mut *self.decode_waiters.borrow_mut())
     }
 

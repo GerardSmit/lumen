@@ -1,7 +1,7 @@
 //! One module, declared once with `lumen_bind`, bound into both the JS engine and Python.
 
-use lumen::embed::Value;
-use lumen::Engine;
+use lumen_js::embed::Value;
+use lumen_js::Engine;
 use lumen_py::vm::Interp;
 
 #[lumen_bind::module(name = "demo")]

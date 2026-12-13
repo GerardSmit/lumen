@@ -538,7 +538,7 @@ fn remember_range(ctx: &mut Ctx, data: &RangeData, value: &Value) {
     ctx.set_native_identity_owner::<DomRange>(value).expect("Range has its native brand");
 }
 
-impl lumen::embed::NativeIdentityOwner for DomRange {
+impl lumen_js::embed::NativeIdentityOwner for DomRange {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_identities(&self, epoch: u64, visit: &mut dyn FnMut(&Value)) {
         let realm = self.data.realm.borrow();
@@ -550,11 +550,11 @@ impl lumen::embed::NativeIdentityOwner for DomRange {
 }
 
 struct RangeConstructorResult(DomRange);
-impl lumen_bind::CtorRet<lumen::embed::JsHost, DomRange> for RangeConstructorResult {
-    fn into_ctor(self, cx: &<lumen::embed::JsHost as Host>::Cx<'_>) -> Result<Value, Value> {
+impl lumen_bind::CtorRet<lumen_js::embed::JsHost, DomRange> for RangeConstructorResult {
+    fn into_ctor(self, cx: &<lumen_js::embed::JsHost as Host>::Cx<'_>) -> Result<Value, Value> {
         let data = self.0.data.clone();
-        let value = <lumen::embed::JsHost as Host>::construct(cx, self.0)?;
-        <lumen::embed::JsHost as Host>::with_ctx(cx, |ctx| remember_range(ctx, &data, &value));
+        let value = <lumen_js::embed::JsHost as Host>::construct(cx, self.0)?;
+        <lumen_js::embed::JsHost as Host>::with_ctx(cx, |ctx| remember_range(ctx, &data, &value));
         Ok(value)
     }
 }
@@ -1089,13 +1089,13 @@ struct StaticRangeNode {
     endpoint: StaticEndpoint,
 }
 
-impl<'a> FromArg<'a, lumen::embed::JsHost> for StaticRangeNode {
+impl<'a> FromArg<'a, lumen_js::embed::JsHost> for StaticRangeNode {
     fn from_arg(
-        cx: &'a lumen::embed::ArgCx<'_>,
+        cx: &'a lumen_js::embed::ArgCx<'_>,
         value: &'a Value,
         at: Slot,
     ) -> Result<Self, Value> {
-        let node = <lumen::embed::JsHost as Host>::class_ref::<DomNode>(cx, value, at)?;
+        let node = <lumen_js::embed::JsHost as Host>::class_ref::<DomNode>(cx, value, at)?;
         Ok(Self {
             endpoint: StaticEndpoint {
                 point: Boundary {
@@ -1115,40 +1115,40 @@ struct StaticRangeInit {
     start_offset: u32,
 }
 
-impl<'a> FromArg<'a, lumen::embed::JsHost> for StaticRangeInit {
-    fn from_arg(cx: &'a lumen::embed::ArgCx<'_>, init: &'a Value, at: Slot) -> Result<Self, Value> {
+impl<'a> FromArg<'a, lumen_js::embed::JsHost> for StaticRangeInit {
+    fn from_arg(cx: &'a lumen_js::embed::ArgCx<'_>, init: &'a Value, at: Slot) -> Result<Self, Value> {
         // StaticRangeInit members are converted in Web IDL dictionary order.
         // Leave the interpreter context before invoking each typed conversion;
         // numeric ToUint32 conversion then goes through the shared FromArg impl.
-        let end_container_value = <lumen::embed::JsHost as Host>::with_ctx(cx, |ctx| {
+        let end_container_value = <lumen_js::embed::JsHost as Host>::with_ctx(cx, |ctx| {
             required_static_range_member(ctx, init, "endContainer")
         })?;
-        let end_container = <StaticRangeNode as FromArg<'_, lumen::embed::JsHost>>::from_arg(
+        let end_container = <StaticRangeNode as FromArg<'_, lumen_js::embed::JsHost>>::from_arg(
             cx,
             &end_container_value,
             at,
         )?;
 
-        let end_offset_value = <lumen::embed::JsHost as Host>::with_ctx(cx, |ctx| {
+        let end_offset_value = <lumen_js::embed::JsHost as Host>::with_ctx(cx, |ctx| {
             required_static_range_member(ctx, init, "endOffset")
         })?;
         let end_offset =
-            <u32 as FromArg<'_, lumen::embed::JsHost>>::from_arg(cx, &end_offset_value, at)?;
+            <u32 as FromArg<'_, lumen_js::embed::JsHost>>::from_arg(cx, &end_offset_value, at)?;
 
-        let start_container_value = <lumen::embed::JsHost as Host>::with_ctx(cx, |ctx| {
+        let start_container_value = <lumen_js::embed::JsHost as Host>::with_ctx(cx, |ctx| {
             required_static_range_member(ctx, init, "startContainer")
         })?;
-        let start_container = <StaticRangeNode as FromArg<'_, lumen::embed::JsHost>>::from_arg(
+        let start_container = <StaticRangeNode as FromArg<'_, lumen_js::embed::JsHost>>::from_arg(
             cx,
             &start_container_value,
             at,
         )?;
 
-        let start_offset_value = <lumen::embed::JsHost as Host>::with_ctx(cx, |ctx| {
+        let start_offset_value = <lumen_js::embed::JsHost as Host>::with_ctx(cx, |ctx| {
             required_static_range_member(ctx, init, "startOffset")
         })?;
         let start_offset =
-            <u32 as FromArg<'_, lumen::embed::JsHost>>::from_arg(cx, &start_offset_value, at)?;
+            <u32 as FromArg<'_, lumen_js::embed::JsHost>>::from_arg(cx, &start_offset_value, at)?;
 
         Ok(Self {
             end_container,
@@ -1207,7 +1207,7 @@ pub struct DomSelection {
     pub(crate) data: Rc<SelectionData>,
 }
 
-impl lumen::embed::NativeIdentityOwner for DomSelection {
+impl lumen_js::embed::NativeIdentityOwner for DomSelection {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_identities(&self, _: u64, _: &mut dyn FnMut(&Value)) {}
     fn trace_native_values(&self, visit: &mut dyn FnMut(&Value)) { self.data.trace_values(visit); }
@@ -1858,7 +1858,7 @@ impl DomRealm {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
 
     #[test]
     fn a_host_selection_reaches_get_selection_paint_and_selectionchange() {

@@ -10,7 +10,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 [ -f code.js ] || ./fetch.sh
 
 ROOT="$(cd ../.. && pwd)"
-cargo build --release -q -p lumen --bin lumen
+cargo build --release -q -p lumen-js --bin lumen
 
 run() {
   local label="$1"

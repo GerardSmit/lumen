@@ -112,7 +112,7 @@ mod activation_tests {
     use super::*;
     #[test]
     fn specification_window_hyperlink_activation_uses_dispatch_path_cancellation_and_live_document() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let realm = crate::install(engine.ctx(), "<!doctype html><base target=_self><a id=link href=#first><span id=child></span></a><div id=first></div><div id=second></div>", 256).unwrap();
         realm.set_document_url("https://links.test/path/page.html");
         let value = engine.eval_value(r#"(() => {
@@ -143,7 +143,7 @@ mod activation_tests {
 
     #[test]
     fn specification_window_hyperlink_ismap_captures_source_base_and_real_pending_navigation() {
-        let mut engine=lumen::Engine::new();
+        let mut engine=lumen_js::Engine::new();
         let realm=crate::install(engine.ctx(), "<!doctype html><base href='https://links.test/assets/'><a id=link href=map><img id=image ismap></a>",256).unwrap();
         realm.set_document_url("https://links.test/path/page.html");
         assert!(matches!(engine.eval_value("document.getElementById('image').click();true").unwrap().ok(),Some(Value::Bool(true))));
@@ -427,7 +427,7 @@ mod tests {
 
     #[test]
     fn hyperlink_query_uses_the_document_encoding_for_special_urls_only() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let realm = install(engine.ctx(), "<a id=a></a>", 64).unwrap();
         realm.set_document_url("https://origin.test/page.html");
         assert!(realm.set_document_encoding("big5"));
@@ -446,7 +446,7 @@ mod tests {
 
     #[test]
     fn hyperlink_reflection_uses_live_bases_and_shared_url_setters() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let realm = install(engine.ctx(), "<base href='https://example.test/a/'><a href='../page?q=1#old'>link</a><area href='child'>", 128).unwrap();
         realm.set_document_url("https://origin.test/root/index");
         let result = engine.eval_value(r#"(() => {

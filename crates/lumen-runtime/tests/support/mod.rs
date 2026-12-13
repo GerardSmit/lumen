@@ -90,7 +90,7 @@ pub fn output_within(child: Child, limit: Duration) -> Output {
 /// RangeError thrown inside a loop callback.
 pub fn on_engine_stack(body: fn()) {
     std::thread::Builder::new()
-        .stack_size(lumen::THREAD_STACK_SIZE)
+        .stack_size(lumen_js::THREAD_STACK_SIZE)
         .spawn(body)
         .unwrap()
         .join()

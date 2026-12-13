@@ -8,7 +8,7 @@ const GLUE_PATH: &str = "../lumen-host/src/performance_timeline.js";
 fn precompile(glue: &str) -> Vec<u8> {
     #[cfg(feature = "compiler")]
     {
-        lumen::precompiled::precompile_glue(glue, "html-performance-timeline")
+        lumen_js::precompiled::precompile_glue(glue, "html-performance-timeline")
             .unwrap_or_else(|error| panic!("Performance facade failed to precompile: {error}"))
     }
     #[cfg(not(feature = "compiler"))]

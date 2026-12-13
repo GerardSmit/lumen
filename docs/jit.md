@@ -1,4 +1,4 @@
-> **Scope:** JavaScript only (`crates/lumen`). This describes the JS engine's own optimizing JIT
+> **Scope:** JavaScript only (`crates/lumen-js`). This describes the JS engine's own optimizing JIT
 > (formerly `bytecode/jit/`, on `lumen-codegen`), which is deleted: JS runs on the shared JIT of
 > `lumen-vm` ([lumen-vm.md](lumen-vm.md), [roadmap.md](roadmap.md)). File references below are to
 > that code in git history. The status below is a roadmap written for the deleted JIT; read it as
@@ -10,7 +10,7 @@
 
 ## Status
 
-Milestone 1 is partly in: the loop tier in `crates/lumen/src/bytecode/jit/` (contract in its
+Milestone 1 is partly in: the loop tier in `crates/lumen-js/src/bytecode/jit/` (contract in its
 `mod.rs`). A hot loop of a bytecode chunk (1024 backedges; `LUMEN_JIT_EAGER` compiles at the
 first one) is translated to `lumen-codegen` IR, optimized, and entered by OSR at its header.
 Locals holding numbers or booleans at entry live unboxed in SSA behind entry guards; anything
@@ -28,7 +28,7 @@ Verification: test262 passes unchanged with `LUMEN_JIT_EAGER=1`; a differential 
 JIT, wasm32 and Node output. Env flags: `LUMEN_NO_JIT`, `LUMEN_TIER_LOG`, `LUMEN_JIT_DUMP=<dir>`.
 
 Not yet: whole-function compilation, inlining, invalidation dependencies, loops with handlers
-or iterator ops, and ahead-of-time native sections (see `crates/lumen/src/precompiled.rs`).
+or iterator ops, and ahead-of-time native sections (see `crates/lumen-js/src/precompiled.rs`).
 
 The current JIT is a per-op template compiler over the stack bytecode. It never deoptimizes: a
 function compiles whole or not at all, and every op carries its generic fallback in line. Speed

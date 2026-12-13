@@ -2,7 +2,7 @@
 
 use crate::blob::{blob_of, encode_form_data, is_form_data};
 use crate::url::bindings::WebUrlSearchParams;
-use lumen::embed::{Ctx, OpError, OpResult, Value};
+use lumen_js::embed::{Ctx, OpError, OpResult, Value};
 
 /// A request body ready for the transport.
 pub struct ExtractedBody {

@@ -714,7 +714,7 @@ mod tests {
     #[test]
     fn specification_window_client_dimensions_use_viewport_root_and_quirks_body() {
         for (doctype, viewport_owner) in [("<!doctype html>", "document.documentElement"), ("", "document.body")] {
-            let mut engine = lumen::Engine::new();
+            let mut engine = lumen_js::Engine::new();
             let source = format!("{doctype}<style>html{{width:400px;height:900px;border:7px solid;padding:11px;transform:scale(2)}}body{{margin:0;width:200px;height:300px}}#box{{width:20px;height:30px;padding:5px;border:3px solid;transform:scale(2)}}#inline{{padding:5px;border:3px solid}}</style><div id=box></div><span id=inline></span>");
             let realm = super::super::install(engine.ctx(), &source, 128).unwrap();
             realm.set_layout_flusher(Rc::new(|session| session.display_list(80, 60, &NoText)
@@ -732,7 +732,7 @@ mod tests {
                 return true;
             }})()"#)).unwrap();
             let value=result.unwrap_or_else(|error|match engine.describe_throw(error) {
-                lumen::Completion::Throw {name,message}=>panic!("client-dimension guard: {name}: {message}"),
+                lumen_js::Completion::Throw {name,message}=>panic!("client-dimension guard: {name}: {message}"),
                 _=>unreachable!("describe_throw returns a throw completion"),
             });
             assert!(matches!(value,Value::Bool(true)),"client-dimension guard must return true");
@@ -742,7 +742,7 @@ mod tests {
     #[test]
     fn specification_window_scroll_dimensions_use_viewport_area_without_double_counting_root_box() {
         for doctype in ["<!doctype html>", ""] {
-            let mut engine=lumen::Engine::new();
+            let mut engine=lumen_js::Engine::new();
             let source=format!("{doctype}<style>html{{width:240px;height:300px}}body{{margin:0;width:80px;height:30px}}#child{{height:100px}}</style><div id=child></div>");
             let realm=super::super::install(engine.ctx(),&source,128).unwrap();
             realm.set_layout_flusher(Rc::new(|session|session.display_list(80,60,&NoText)
@@ -759,7 +759,7 @@ mod tests {
                 return true;
             })()"#).unwrap();
             let value=result.unwrap_or_else(|error|match engine.describe_throw(error) {
-                lumen::Completion::Throw {name,message}=>panic!("scroll-dimension guard: {name}: {message}"),
+                lumen_js::Completion::Throw {name,message}=>panic!("scroll-dimension guard: {name}: {message}"),
                 _=>unreachable!("describe_throw returns a throw completion"),
             });
             assert!(matches!(value,Value::Bool(true)),"scroll-dimension guard must return true");
@@ -776,12 +776,12 @@ mod tests {
             ("<!doctype html><style>html,body{margin:0}#owner{position:relative;width:40px;height:30px;overflow:auto}#middle{width:20px;height:15px;overflow:auto}#box{position:absolute;left:70px;top:80px;width:50px;height:60px}</style><div id=owner><div id=middle><div id=box></div></div></div>",
              "owner.scrollWidth===120&&owner.scrollHeight===140&&middle.scrollWidth===20&&middle.scrollHeight===15&&document.documentElement.scrollWidth===80&&document.documentElement.scrollHeight===60"),
         ] {
-            let mut engine=lumen::Engine::new();
+            let mut engine=lumen_js::Engine::new();
             let realm=super::super::install(engine.ctx(),source,128).unwrap();
             realm.set_layout_flusher(Rc::new(|session|session.display_list(80,60,&NoText)
                 .map(|_|()).map_err(|error|format!("{error:?}"))));
             let result=engine.eval_value(assertions).unwrap().unwrap_or_else(|error|match engine.describe_throw(error) {
-                lumen::Completion::Throw{name,message}=>panic!("positioned scroll area: {name}: {message}"),
+                lumen_js::Completion::Throw{name,message}=>panic!("positioned scroll area: {name}: {message}"),
                 _=>unreachable!("describe_throw returns a throw completion"),
             });
             assert!(matches!(result,Value::Bool(true)),"containing-block routing: {assertions}");
@@ -790,7 +790,7 @@ mod tests {
 
     #[test]
     fn specification_widget_client_geometry_uses_shared_used_display_and_preserves_computed_style() {
-        let mut engine=lumen::Engine::new();
+        let mut engine=lumen_js::Engine::new();
         let realm=super::super::install(engine.ctx(),"<!doctype html><style>html,body{margin:0}button,input,span{display:inline;width:100px;height:20px;padding:5px;border:3px solid;box-sizing:content-box}</style><button id=button></button><input id=input type=button value=''><span id=ordinary></span>",128).unwrap();
         realm.set_layout_flusher(Rc::new(|session|session.display_list(300,100,&NoText)
             .map(|_|()).map_err(|error|format!("{error:?}"))));
@@ -802,7 +802,7 @@ mod tests {
             if(ordinary.clientWidth!==0||ordinary.clientHeight!==0)throw Error('ordinary inline box stays zero');
             return true;
         })()"#).unwrap().unwrap_or_else(|error|match engine.describe_throw(error) {
-            lumen::Completion::Throw{name,message}=>panic!("widget geometry: {name}: {message}"),
+            lumen_js::Completion::Throw{name,message}=>panic!("widget geometry: {name}: {message}"),
             _=>unreachable!("describe_throw returns a throw completion"),
         });
         assert!(matches!(result,Value::Bool(true)));
@@ -810,7 +810,7 @@ mod tests {
 
     #[test]
     fn specification_float_bfc_border_admission_preserves_signed_margins_actual_height_and_replay() {
-        let mut engine=lumen::Engine::new();
+        let mut engine=lumen_js::Engine::new();
         let realm=super::super::install(engine.ctx(),r#"<!doctype html><style>
             html,body{margin:0}main{display:flow-root;width:100px;margin-top:100px}
             #float{float:left;width:50px;height:100px}
@@ -844,7 +844,7 @@ mod tests {
             check(50,0,50,75,'negative margin plane may overlap but border plane must avoid float');
             return true;
         })()"#).unwrap().unwrap_or_else(|error|match engine.describe_throw(error) {
-            lumen::Completion::Throw{name,message}=>panic!("BFC float admission: {name}: {message}"),
+            lumen_js::Completion::Throw{name,message}=>panic!("BFC float admission: {name}: {message}"),
             _=>unreachable!("describe_throw returns a throw completion"),
         });
         assert!(matches!(result,Value::Bool(true)));
@@ -852,7 +852,7 @@ mod tests {
 
     #[test]
     fn viewport_reads_use_the_shared_viewport_without_laying_out() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let realm = super::super::install(engine.ctx(), "<body><p id=a></p></body>", 128).unwrap();
         let layouts = Rc::new(std::cell::Cell::new(0u32));
         let counted = layouts.clone();
@@ -862,7 +862,7 @@ mod tests {
         }));
         let viewport = Rc::new(std::cell::Cell::new((30u32, 30u32)));
         realm.set_viewport_source(viewport.clone());
-        let read = |engine: &mut lumen::Engine, script: &str| match engine.eval_value(script) {
+        let read = |engine: &mut lumen_js::Engine, script: &str| match engine.eval_value(script) {
             Ok(Ok(Value::Bool(true))) => (),
             _ => panic!("viewport script failed: {script}"),
         };
@@ -885,7 +885,7 @@ mod tests {
 
     #[test]
     fn document_point_queries_use_live_layout_pointer_events_and_root_fallback() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let realm = super::super::install(engine.ctx(), "<style>body{margin:0}#outer{width:20px;height:20px}#inner{width:5px;height:5px}</style><div id=outer><div id=inner></div></div>", 128).unwrap();
         realm.set_layout_flusher(Rc::new(|session| {
             session

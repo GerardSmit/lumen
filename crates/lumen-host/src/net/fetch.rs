@@ -24,7 +24,7 @@ use super::xhr::{document_base, without_fragment};
 use crate::blob::{append_text, decode_multipart, new_blob, new_form_data, Bytes};
 use crate::events::{add_owned_step, follow_signal, new_signal, signal_state};
 use crate::messaging::member;
-use lumen::embed::{Ctx, Deferred, OpError, OpResult, Value};
+use lumen_js::embed::{Ctx, Deferred, OpError, OpResult, Value};
 use lumen_common::cors::{Credentials, Mode, Redirect};
 use std::{
     any::Any,
@@ -957,7 +957,7 @@ fn rejected(ctx: &mut Ctx, error: OpError) -> Value {
 pub mod bindings {
     use super::*;
     use crate::webidl::invalid_this;
-    use lumen::embed::NativeIdentityOwner;
+    use lumen_js::embed::NativeIdentityOwner;
     use crate::messaging::Owned;
     use lumen_bind::This;
 

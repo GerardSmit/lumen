@@ -46,4 +46,4 @@ lumen-common = { path = "../lumen-common", features = ["compress"] }
 
 [dev-dependencies]
 # Only for tests/dual_lang.rs: one `#[op]` bound into both engines.
-lumen = { path = "../lumen", default-features = false, features = ["embed"] }
+lumen-js = { path = "../lumen-js", default-features = false, features = ["embed"] }

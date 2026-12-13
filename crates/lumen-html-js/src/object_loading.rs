@@ -1239,7 +1239,7 @@ mod tests {
             self.replies.borrow_mut().remove(&id);
         }
     }
-    fn environment(engine: &mut lumen::Engine) -> Rc<Loader> {
+    fn environment(engine: &mut lumen_js::Engine) -> Rc<Loader> {
         let loader = Rc::new(Loader::default());
         let provider = loader.clone();
         engine.ctx().op_state().put(ObjectEnvironment::new(
@@ -1248,7 +1248,7 @@ mod tests {
         ));
         loader
     }
-    fn pump(engine: &mut lumen::Engine, realm: &Rc<DomRealm>) {
+    fn pump(engine: &mut lumen_js::Engine, realm: &Rc<DomRealm>) {
         realm
             .queue_object_tasks(engine.ctx())
             .expect("queue actual object work");
@@ -1263,7 +1263,7 @@ mod tests {
             panic!("object task: {text}");
         }
     }
-    fn check(engine: &mut lumen::Engine, source: &str) {
+    fn check(engine: &mut lumen_js::Engine, source: &str) {
         match engine
             .eval_value(source)
             .expect("compile native object guard")
@@ -1301,7 +1301,7 @@ mod tests {
     }
     #[test]
     fn specification_embed_eligibility_reflection_source_supersession_and_network_error_phases() {
-        let mut engine=lumen::Engine::new();
+        let mut engine=lumen_js::Engine::new();
         let loader=environment(&mut engine);
         let realm=crate::install(engine.ctx(),"<!doctype html><embed id=empty><embed id=typeOnly type='application/unknown'><embed id=hidden style='display:none' src='/hidden'><video><embed src='/media'></video><object data='/outer'><embed src='/fallback'></object><embed id=e src='/first'>",256).unwrap();
         realm.set_document_url("https://web-platform.test/parent.html");
@@ -1334,7 +1334,7 @@ mod tests {
 
     #[test]
     fn specification_embed_last_turn_eligibility_cancels_at_next_turn_and_adoption_starts_new_owner() {
-        let mut engine=lumen::Engine::new();
+        let mut engine=lumen_js::Engine::new();
         let loader=environment(&mut engine);
         let realm=crate::install(engine.ctx(),"<!doctype html><embed id=e src='/first'>",128).unwrap();
         realm.set_document_url("https://web-platform.test/parent.html");
@@ -1362,7 +1362,7 @@ mod tests {
 
     #[test]
     fn specification_embed_supported_responses_create_real_navigables_non_ok_status_and_nothing_teardown() {
-        let mut engine=lumen::Engine::new();
+        let mut engine=lumen_js::Engine::new();
         let loader=environment(&mut engine);
         let realm=crate::install(engine.ctx(),"<!doctype html><embed id=e src='/document'>",128).unwrap();
         realm.set_document_url("https://web-platform.test/parent.html");
@@ -1394,7 +1394,7 @@ mod tests {
     }
     #[test]
     fn specification_embed_committed_svg_intrinsic_identity_precedes_load_and_tracks_child_changes() {
-        let mut engine=lumen::Engine::new();
+        let mut engine=lumen_js::Engine::new();
         let loader=environment(&mut engine);
         let owner=crate::install(engine.ctx(),"<!doctype html><embed id=e src='/actual.svg'>",128).unwrap();
         owner.set_document_url("https://web-platform.test/parent.html");
@@ -1423,7 +1423,7 @@ mod tests {
 
     #[test]
     fn specification_object_parser_completion_media_fallback_and_image_task_phases() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let loader = environment(&mut engine);
         let realm=crate::install_live_html(engine.ctx(),r#"<!doctype html><object id=outer data='/outer'><object id=inner data='/inner'></object><script>0</script></object><video><object data='/ignored'></object></video>"#,256).unwrap();
         realm.set_document_url("https://web-platform.test/parent.html");
@@ -1479,7 +1479,7 @@ mod tests {
     }
     #[test]
     fn specification_object_error_before_fallback_source_cancellation_and_adoption() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let loader = environment(&mut engine);
         let realm = crate::install(
             engine.ctx(),
@@ -1533,7 +1533,7 @@ mod tests {
     }
     #[test]
     fn specification_object_error_precedes_document_teardown_and_cancels_ready_source() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let loader = environment(&mut engine);
         let realm = crate::install(
             engine.ctx(),
@@ -1570,7 +1570,7 @@ mod tests {
     }
     #[test]
     fn specification_object_blob_capture_charges_actual_source_until_request_reclamation() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         assert!(lumen_host::lazy_globals::<lumen_host::blob::bindings::Module>(engine.ctx()).is_ok());
         assert!(lumen_host::lazy_globals::<lumen_host::url::bindings::Module>(engine.ctx()).is_ok());
         let loader = environment(&mut engine);
@@ -1618,7 +1618,7 @@ mod tests {
 
     #[test]
     fn specification_object_empty_data_uses_fallback_while_nonempty_url_is_parsed() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let loader = environment(&mut engine);
         let realm = crate::install(
             engine.ctx(),
@@ -1665,7 +1665,7 @@ mod tests {
 /// Sample the two embed history conditions once at the host's next event-loop
 /// turn, not at parser/microtask checkpoints. The existing environment contains
 /// weak document owners, so this adds no browsing-context lifetime root.
-pub(crate) fn checkpoint_embed_tasks(engine: &mut lumen::Engine) -> Vec<Value> {
+pub(crate) fn checkpoint_embed_tasks(engine: &mut lumen_js::Engine) -> Vec<Value> {
     let environment = engine.ctx().op_state().get::<ObjectEnvironment>().map(|environment|(environment.documents.clone(),environment.metadata.clone()));
     let Some((documents,metadata)) = environment else {return Vec::new()};
     let owner_count=documents.borrow().iter().filter_map(std::rc::Weak::upgrade).filter(|owner|(owner.object_resources.has_embeds.get() || owner.object_resources.has_document_representation.get()) && !owner.lifecycle.destroyed.get()).count();

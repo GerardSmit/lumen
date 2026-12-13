@@ -1,5 +1,5 @@
 use super::*;
-use lumen::embed::{JsFunction, JsHost, JsObject, OpError, OpResult};
+use lumen_js::embed::{JsFunction, JsHost, JsObject, OpError, OpResult};
 use lumen_bind::Host;
 use std::{collections::VecDeque, rc::Weak};
 
@@ -1328,7 +1328,7 @@ pub(crate) fn install(ctx: &mut Ctx, realm: &Rc<DomRealm>) -> OpResult<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
 
     #[test]
     fn specification_reactive_scheduler_uses_origin_realm_without_pinning_retired_globals() {

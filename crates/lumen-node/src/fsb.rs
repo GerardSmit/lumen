@@ -9,7 +9,7 @@
 //! fds 0-2 are the realm's standard streams (lumen-host routes them) unless the file system has
 //! a descriptor of that number open, handled by the sync ops only.
 
-use lumen::embed::{Ctx, OpError, SendError, Value};
+use lumen_js::embed::{Ctx, OpError, SendError, Value};
 use lumen_os::fs::{DirentKind, Stat, StatFs, Timespec};
 use lumen_os::vfs::FileSystem;
 use lumen_os::FsError;

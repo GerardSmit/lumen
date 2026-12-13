@@ -1,7 +1,7 @@
 //! Native InterestEvent and its DOM-retargeted source association.
 use super::*;
 use events::DomEvent;
-use lumen::embed::JsHost;
+use lumen_js::embed::JsHost;
 use lumen_bind::{CtorRet, Host, This};
 
 #[lumen_bind::class(name = "InterestEvent", extends = DomEvent, hint(js(webidl)))]

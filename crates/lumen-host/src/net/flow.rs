@@ -4,7 +4,7 @@
 //! filtering.
 
 use super::transport::{Failure, Head, Raw, ResponseBody, SendOptions, Transport};
-use lumen::embed::{Ctx, Value};
+use lumen_js::embed::{Ctx, Value};
 use lumen_common::cors::{
     Credentials, FetchPolicy, Mode, PolicyError, Redirect, ResponseType,
 };

@@ -1,7 +1,7 @@
 //! Native SVG prototype identities with one inherited Node/wrapper state.
 //! Animated properties and geometry operations are separate from these DOM identities.
 use super::{dom_error, DomElement, DomNode};
-use lumen::embed::{Ctx, OpResult, Value};
+use lumen_js::embed::{Ctx, OpResult, Value};
 use lumen_html::{selector, svg_dom, NodeId};
 
 pub(crate) trait FromNode {

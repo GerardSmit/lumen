@@ -1,7 +1,7 @@
 //! Shared CSSOM scroll option conversion and DOM scrolling operations.
 use super::*;
 use crate::realm_services::RealmServices;
-use lumen::embed::{Deferred, JsHost, Promise, Slot};
+use lumen_js::embed::{Deferred, JsHost, Promise, Slot};
 use lumen_bind::{FromArg, Host};
 use std::collections::HashMap;
 
@@ -24,7 +24,7 @@ pub(crate) struct ScrollToOptions {
 
 impl<'a> FromArg<'a, JsHost> for ScrollToOptions {
     fn from_arg(
-        cx: &'a lumen::embed::ArgCx<'_>,
+        cx: &'a lumen_js::embed::ArgCx<'_>,
         value: &'a Value,
         _at: Slot,
     ) -> Result<Self, Value> {
@@ -54,7 +54,7 @@ impl<'a> FromArg<'a, JsHost> for ScrollToOptions {
 pub(crate) struct ScrollArgs(pub Result<lumen_bind::OneOrNumberPair<ScrollToOptions>, Value>);
 
 impl<'a> lumen_bind::FromRest<'a, JsHost> for ScrollArgs {
-    fn from_rest(cx: &'a lumen::embed::ArgCx<'_>, values: &'a [Value], first: u32) -> Result<Self, Value> {
+    fn from_rest(cx: &'a lumen_js::embed::ArgCx<'_>, values: &'a [Value], first: u32) -> Result<Self, Value> {
         Ok(Self(<lumen_bind::OneOrNumberPair<ScrollToOptions> as lumen_bind::FromRest<'a, JsHost>>::from_rest(cx, values, first)))
     }
 }
@@ -134,7 +134,7 @@ impl Default for IntoViewOptions {
 
 impl<'a> FromArg<'a, JsHost> for IntoViewOptions {
     fn from_arg(
-        cx: &'a lumen::embed::ArgCx<'_>,
+        cx: &'a lumen_js::embed::ArgCx<'_>,
         value: &'a Value,
         at: Slot,
     ) -> Result<Self, Value> {
@@ -909,7 +909,7 @@ pub(crate) fn dispatch_wheel(
         delta_y,
         modifiers,
     )?;
-    let event = lumen::embed::JsObject::from_value(event)
+    let event = lumen_js::embed::JsObject::from_value(event)
         .ok_or_else(|| OpError::type_error("user-agent WheelEvent is not an object"))?;
     let receiver = realm.wrap(ctx, target);
     if events::dispatch_user_agent_event(ctx, lumen_bind::This(receiver), event)? {
@@ -1286,7 +1286,7 @@ fn into_view_waiting(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
 
     struct NoText;
     impl lumen_html::paint::TextShaper for NoText {

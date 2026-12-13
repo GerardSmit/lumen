@@ -8,9 +8,9 @@
 //! Each op is timed twice: called directly from Rust through its `NativeFn` pointer (isolates the
 //! wrapper), and from a JS loop (what a script sees; includes the engine's call overhead).
 
-use lumen::embed::{Ctx, JsHost, NativeFn, Value};
+use lumen_js::embed::{Ctx, JsHost, NativeFn, Value};
 use lumen_bind::Host;
-use lumen::Engine;
+use lumen_js::Engine;
 use lumen_ext_demo::{blen, clamp, install, sum};
 use std::hint::black_box;
 use std::time::Instant;

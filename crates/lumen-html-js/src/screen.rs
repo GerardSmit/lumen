@@ -183,7 +183,7 @@ impl DomRealm {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
 
     fn eval_bool(engine: &mut Engine, source: &str) -> bool {
         matches!(engine.eval_value(source), Ok(Ok(Value::Bool(true))))

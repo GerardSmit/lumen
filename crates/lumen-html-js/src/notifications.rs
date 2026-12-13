@@ -3,7 +3,7 @@
 //! Banner creation, permission prompts, clicks, and closes come from the native host. This
 //! adapter never turns a missing host callback into a successful no-op.
 use super::*;
-use lumen::embed::{Deferred, JsFunction, JsObject};
+use lumen_js::embed::{Deferred, JsFunction, JsObject};
 use lumen_bind::This;
 use std::{collections::HashMap, rc::Weak};
 
@@ -893,7 +893,7 @@ pub(crate) fn install(ctx: &mut Ctx, realm: &Rc<DomRealm>) -> OpResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
 
     fn eval(engine: &mut Engine, source: &str) -> Value {
         match engine.eval_value(source).unwrap() {

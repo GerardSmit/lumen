@@ -25,7 +25,7 @@ fn browser_rejection_caught_before_delivery_has_no_handled_notification() {
     drop(pending);
 }
 
-fn pending_browser_rejection(runtime: &mut Runtime) -> (lumen::embed::RealmHandle, lumen::embed::Value, lumen::embed::Value) {
+fn pending_browser_rejection(runtime: &mut Runtime) -> (lumen_js::embed::RealmHandle, lumen_js::embed::Value, lumen_js::embed::Value) {
     let mut pending = runtime.take_browser_rejection_events();
     assert_eq!(pending.len(), 1);
     match pending.pop().unwrap() {

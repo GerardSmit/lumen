@@ -1,7 +1,7 @@
 //! The event-loop examples of `docs/embedding.md`. The guide quotes this file verbatim
 //! (`crates/lumen-bind/tests/docs_sync.rs` checks it).
 
-use lumen::embed::SendError;
+use lumen_js::embed::SendError;
 use lumen_runtime::{Completion, ConsoleOut, Embedding, RealmExit, Runtime, SharedWriter};
 use std::cell::RefCell;
 use std::io::Write;

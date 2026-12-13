@@ -6,7 +6,7 @@
 //! `__deserializeClone`, the byte-level halves the worker and `worker_threads` glue call from
 //! script; Rust embedders use [`serialize`] and [`deserialize`] directly.
 //!
-//! The serializer classifies objects by internal slots ([`lumen::embed::CloneBrand`]) and walks
+//! The serializer classifies objects by internal slots ([`lumen_js::embed::CloneBrand`]) and walks
 //! them in the order of HTML's StructuredSerializeInternal: it takes the own enumerable string
 //! keys first, then checks `HasOwnProperty` and runs `[[Get]]` for each, so a getter that
 //! deletes a later property or mutates the graph behaves as in browsers. Attachments that cannot
@@ -20,7 +20,7 @@ mod write;
 use crate::clone_transfer;
 use crate::events;
 use crate::webidl::invalid_arg_type;
-use lumen::embed::{Ctx, OpError, OpResult, Value};
+use lumen_js::embed::{Ctx, OpError, OpResult, Value};
 use read::Reader;
 use wire::clone_error;
 use write::{same_object, Writer, UNTRANSFERABLE};
@@ -413,7 +413,7 @@ mod storage_tests {
 
     #[test]
     fn storage_clone_rejects_attachments_without_consuming_an_outer_message_frame() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let shared = engine.eval_value("new SharedArrayBuffer(4)").unwrap().ok().expect("shared buffer fixture");
         let ctx = engine.ctx();
         let bytes = serialize(ctx, &shared, &[], true, &Value::Null).ok().expect("transport fixture");

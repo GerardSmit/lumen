@@ -11,7 +11,7 @@
 
 use std::time::Instant;
 
-use lumen::precompiled::{kept_sources, list_units, SourceKind};
+use lumen_js::precompiled::{kept_sources, list_units, SourceKind};
 use lumen_runtime::Runtime;
 
 /// The program. `node_modules = true` follows the bare imports (`puppeteer-core`, `ws`,
@@ -19,7 +19,7 @@ use lumen_runtime::Runtime;
 /// `import()`s included (the WebSocket transport, `LaunchOptions`, the BiDi mapper). Puppeteer
 /// ships functions to the page as `fn.toString()` text: our own `evaluate` callbacks (js/) and
 /// puppeteer-core's helpers keep their function source; nothing else does.
-static APP: lumen::Precompiled = lumen_aot::include_js!(
+static APP: lumen_js::Precompiled = lumen_aot::include_js!(
     entry = "js/test.mjs",
     node_modules = true,
     keep_source = ["js/**", "puppeteer-core/**"],
@@ -29,7 +29,7 @@ static APP: lumen::Precompiled = lumen_aot::include_js!(
 /// blob's ASTs) is millions of small same-sized blocks, where the system allocator is slowest.
 #[cfg(not(target_arch = "wasm32"))]
 #[global_allocator]
-static GLOBAL_ALLOC: lumen::fastalloc::ClassAlloc = lumen::fastalloc::ClassAlloc;
+static GLOBAL_ALLOC: lumen_js::fastalloc::ClassAlloc = lumen_js::fastalloc::ClassAlloc;
 
 const MAIN_STACK_BYTES: usize = 256 * 1024 * 1024;
 
@@ -74,7 +74,7 @@ fn real_main(t0: Instant) -> i32 {
         return 1;
     }
     let code = runtime.finish_process();
-    if lumen::memstats::enabled() {
+    if lumen_js::memstats::enabled() {
         runtime.engine().ctx().mem_report();
     }
     code

@@ -1,7 +1,7 @@
 //! Typed cancellation handle returned by the existing HTTP transport operation.
 #[cfg(target_arch = "wasm32")]
-use lumen::embed::OpError;
-use lumen::embed::{Ctx, OpResult};
+use lumen_js::embed::OpError;
+use lumen_js::embed::{Ctx, OpResult};
 
 #[lumen_bind::class(name = "HttpRequestControl")]
 pub(crate) struct RequestControl {

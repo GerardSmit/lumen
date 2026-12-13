@@ -1,7 +1,7 @@
 //! Custom Highlight API. Strong traced entries keep live ranges and registered
 //! highlights alive; rendering snapshots read the shared boundary data afresh.
 use super::*;
-use lumen::embed::{ArgCx, JsHost, NativeIdentityOwner};
+use lumen_js::embed::{ArgCx, JsHost, NativeIdentityOwner};
 use lumen_bind::{FromArg, Host, Slot, This, CtorRet};
 
 #[derive(Clone)]
@@ -71,7 +71,7 @@ impl DomHighlight {
     fn values(&self, ctx: &mut Ctx, this: This<Value>) -> OpResult<Value> { make_iterator(ctx, this.0, Collection::Highlight(self.state.clone()), IteratorKind::Values) }
     fn keys(&self, ctx: &mut Ctx, this: This<Value>) -> OpResult<Value> { self.values(ctx, this) }
     fn entries(&self, ctx: &mut Ctx, this: This<Value>) -> OpResult<Value> { make_iterator(ctx, this.0, Collection::Highlight(self.state.clone()), IteratorKind::Entries) }
-    fn for_each(&self, ctx: &mut Ctx, this: This<Value>, callback: lumen::embed::JsFunction, #[default(Value::Undefined)] this_arg: Value) -> OpResult<()> {
+    fn for_each(&self, ctx: &mut Ctx, this: This<Value>, callback: lumen_js::embed::JsFunction, #[default(Value::Undefined)] this_arg: Value) -> OpResult<()> {
         for_each(ctx, this.0, Collection::Highlight(self.state.clone()), callback, this_arg)
     }
 }
@@ -126,7 +126,7 @@ impl DomHighlightRegistry {
     fn entries(&self, ctx: &mut Ctx, this: This<Value>) -> OpResult<Value> { make_iterator(ctx, this.0, Collection::Registry(self.state.clone()), IteratorKind::Entries) }
     fn keys(&self, ctx: &mut Ctx, this: This<Value>) -> OpResult<Value> { make_iterator(ctx, this.0, Collection::Registry(self.state.clone()), IteratorKind::Keys) }
     fn values(&self, ctx: &mut Ctx, this: This<Value>) -> OpResult<Value> { make_iterator(ctx, this.0, Collection::Registry(self.state.clone()), IteratorKind::Values) }
-    fn for_each(&self, ctx: &mut Ctx, this: This<Value>, callback: lumen::embed::JsFunction, #[default(Value::Undefined)] this_arg: Value) -> OpResult<()> {
+    fn for_each(&self, ctx: &mut Ctx, this: This<Value>, callback: lumen_js::embed::JsFunction, #[default(Value::Undefined)] this_arg: Value) -> OpResult<()> {
         for_each(ctx, this.0, Collection::Registry(self.state.clone()), callback, this_arg)
     }
 }
@@ -152,7 +152,7 @@ pub(crate) fn install(ctx: &mut Ctx, realm: &Rc<DomRealm>) -> OpResult<()> {
     let getter = ctx.bound_function(&lumen_bind::FnItem::of::<highlights_getter::Op>());
     let descriptor = ctx.new_object_with_proto(&Value::Null);
     for (name, value) in [("get", getter), ("enumerable", Value::Bool(true)), ("configurable", Value::Bool(true))] {
-        ctx.set_member(&descriptor, name, value).map_err(lumen::embed::abrupt_value).map_err(OpError::thrown)?;
+        ctx.set_member(&descriptor, name, value).map_err(lumen_js::embed::abrupt_value).map_err(OpError::thrown)?;
     }
     ctx.define_property_value(&css, Value::str("highlights"), &descriptor).map_err(OpError::thrown)?;
     Ok(())
@@ -227,7 +227,7 @@ fn make_iterator(ctx: &mut Ctx, owner: Value, collection: Collection, kind: Iter
     let value = ctx.new_instance(HighlightIterator { owner, collection, cursor: Cell::new(0), done: Cell::new(false), kind });
     ctx.set_native_identity_owner::<HighlightIterator>(&value)?; Ok(value)
 }
-fn for_each(ctx: &mut Ctx, owner: Value, collection: Collection, callback: lumen::embed::JsFunction, this_arg: Value) -> OpResult<()> {
+fn for_each(ctx: &mut Ctx, owner: Value, collection: Collection, callback: lumen_js::embed::JsFunction, this_arg: Value) -> OpResult<()> {
     collection.iterators().set(collection.iterators().get() + 1);
     let guard = HighlightIterator { owner: owner.clone(), collection, cursor: Cell::new(0), done: Cell::new(false), kind: IteratorKind::Entries };
     let mut cursor = 0;
@@ -238,7 +238,7 @@ fn for_each(ctx: &mut Ctx, owner: Value, collection: Collection, callback: lumen
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn evaluate(engine: &mut lumen::Engine, source: &str) {
+    fn evaluate(engine: &mut lumen_js::Engine, source: &str) {
         match engine.eval_value(&format!("(()=>{{ try {{ {source}; return true }} catch(e) {{ return String(e.stack || e) }} }})()")) {
             Ok(Ok(Value::Bool(true))) => (),
             Ok(Ok(Value::Str(message))) => panic!("highlight regression failed: {}", message.as_str()),
@@ -248,7 +248,7 @@ mod tests {
 
     #[test]
     fn custom_highlight_registry_is_typed_iterable_and_mutation_safe() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let realm = crate::install(engine.ctx(), "<p>alpha</p>", 128).unwrap();
         evaluate(&mut engine, r#"
             const check=(v,m)=>{if(!v)throw Error(m)}, a=new Range(), b=new Range(), c=new Range();
@@ -277,7 +277,7 @@ mod tests {
 
     #[test]
     fn custom_highlight_live_boundaries_and_registered_gc_ownership() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let realm = crate::install(engine.ctx(), "<p>abcdef</p>", 128).unwrap();
         evaluate(&mut engine, r#"
             globalThis.text=document.querySelector('p').firstChild;

@@ -1,6 +1,6 @@
 //! Realm-owned environment data. SHARE_ENV passes this backing only to admitted child workers;
 //! writes never mutate the embedding process's OS environment.
-use lumen::embed::OpError;
+use lumen_js::embed::OpError;
 use lumen_bind::NativeError;
 use lumen_host::{Ctx, Extension, OpState, Value};
 use std::sync::{Arc, Mutex};
@@ -88,8 +88,8 @@ pub(crate) fn own_time_zone(ctx: &mut Ctx) {
 /// unset re-detect the system zone.
 fn apply_time_zone(tz: Option<&str>) {
     match tz {
-        Some(tz) => lumen::set_local_time_zone(Some(tz)),
-        None => lumen::set_local_time_zone(lumen_os::time::system_zone().as_deref()),
+        Some(tz) => lumen_js::set_local_time_zone(Some(tz)),
+        None => lumen_js::set_local_time_zone(lumen_os::time::system_zone().as_deref()),
     };
 }
 

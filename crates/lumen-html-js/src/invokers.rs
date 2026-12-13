@@ -153,7 +153,7 @@ fn run_popover_action(ctx: &mut Ctx, realm: &Rc<DomRealm>, node: NodeId, action:
 mod tests {
     use super::*;
     fn check(source: &str) {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let _realm = crate::install(engine.ctx(), "<!doctype html><body></body>", 512).unwrap();
         match engine.eval_value(source).unwrap() {
             Ok(Value::Bool(true)) => {},

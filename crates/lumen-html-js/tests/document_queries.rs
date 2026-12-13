@@ -1,4 +1,4 @@
-use lumen::embed::Value;
+use lumen_js::embed::Value;
 
 #[test]
 fn element_class_list_put_forwards_preserves_live_target_conversion_and_errors() {

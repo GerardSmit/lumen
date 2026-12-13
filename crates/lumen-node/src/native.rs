@@ -4,10 +4,10 @@
 //! (`__node.native()` builds the namespace once, in preamble.js).
 //!
 //! `#[op(async)]` ops run their body on the runtime's worker pool and settle the returned promise
-//! on the JS thread when it finishes (see `lumen::embed::AsyncHost`), so a 100k-iteration PBKDF2
+//! on the JS thread when it finishes (see `lumen_js::embed::AsyncHost`), so a 100k-iteration PBKDF2
 //! or an 8 MB file read no longer blocks timers and I/O.
 
-use lumen::embed::{SendError, Value};
+use lumen_js::embed::{SendError, Value};
 use lumen_common::search;
 
 use crate::codec;

@@ -131,7 +131,7 @@ pub struct PrefetchedModuleResource {
     pub final_url: String,
     pub content_type: Option<String>,
     pub bytes: Arc<[u8]>,
-    pub script_context: Option<lumen::ClassicScriptContext>,
+    pub script_context: Option<lumen_js::ClassicScriptContext>,
 }
 
 #[derive(Default)]
@@ -311,7 +311,7 @@ pub struct BrowserModuleFetch {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl BrowserModuleFetch {
-    pub fn descendant(client: BrowserModuleClient, referrer: &str, context: Option<&lumen::ClassicScriptContext>) -> Self {
+    pub fn descendant(client: BrowserModuleClient, referrer: &str, context: Option<&lumen_js::ClassicScriptContext>) -> Self {
         Self {
             referrer: referrer.into(), nonce: context.map_or_else(String::new, |context|context.nonce.clone()),
             credentials: context.map_or_else(|| "same-origin".into(), |context|context.credentials_mode.clone()),
@@ -320,9 +320,9 @@ impl BrowserModuleFetch {
             integrity: String::new(), parser_inserted: false, client,
         }
     }
-    pub fn context_after_response(&self, resource: &PrefetchedModuleResource) -> std::rc::Rc<lumen::ClassicScriptContext> {
+    pub fn context_after_response(&self, resource: &PrefetchedModuleResource) -> std::rc::Rc<lumen_js::ClassicScriptContext> {
         if let Some(context) = &resource.script_context { return std::rc::Rc::new(context.clone()); }
-        std::rc::Rc::new(lumen::ClassicScriptContext {
+        std::rc::Rc::new(lumen_js::ClassicScriptContext {
             base_url: resource.final_url.clone(), nonce: self.nonce.clone(), credentials_mode: self.credentials.clone(),
             referrer_policy: self.referrer_policy.name().into(),
         })
@@ -385,7 +385,7 @@ pub fn fetch_browser_module_resource(url: &str, module_type:Option<&str>, fetch:
                 return Err("data module body failed Subresource Integrity".into());
             }
             Ok(PrefetchedModuleResource { final_url:url.into(),content_type:Some(mime.into()),bytes:bytes.into(),
-                script_context:Some(lumen::ClassicScriptContext { base_url:url.into(),nonce:fetch.nonce.clone(),
+                script_context:Some(lumen_js::ClassicScriptContext { base_url:url.into(),nonce:fetch.nonce.clone(),
                     credentials_mode:fetch.credentials.clone(),referrer_policy:fetch.referrer_policy.name().into() }) })
         })();
         return (result.and_then(validate),reports);
@@ -401,7 +401,7 @@ pub fn fetch_browser_module_resource(url: &str, module_type:Option<&str>, fetch:
     let result = lumen_web::load_script_resource_with_config(&wire_url, &fetch.client.origin, &fetch.credentials,
         config, PREFETCHED_MODULE_BYTES, 30_000, &mut metadata).and_then(|response| {
         if !(200..300).contains(&response.status) { return Err(format!("module response returned HTTP {}", response.status)); }
-        Ok(PrefetchedModuleResource { script_context: Some(lumen::ClassicScriptContext {
+        Ok(PrefetchedModuleResource { script_context: Some(lumen_js::ClassicScriptContext {
                 base_url: response.url.clone(), nonce: fetch.nonce.clone(), credentials_mode: fetch.credentials.clone(),
                 referrer_policy: metadata.referrer.policy.name().into() }), final_url: response.url,
             content_type: response.headers.iter().find(|(name,_)|name.eq_ignore_ascii_case("content-type")).map(|(_,value)|value.clone()),
@@ -418,7 +418,7 @@ pub fn make_browser_module_loader(
     client: impl Fn() -> Option<BrowserModuleClient> + 'static, config: lumen_web::FetchConfig,
     prefetched: PrefetchedModuleResources,
     violations: Arc<Mutex<Vec<lumen_common::csp::Violation>>>,
-) -> impl Fn(lumen::ModuleFetchRequest) -> Option<lumen::ModuleFetchResult> {
+) -> impl Fn(lumen_js::ModuleFetchRequest) -> Option<lumen_js::ModuleFetchResult> {
     move |request| {
         if !matches!(request.attribute_type.as_deref(), None | Some("json" | "text" | "css")) { return None; }
         let client = client()?;
@@ -446,8 +446,8 @@ pub fn make_browser_module_loader(
             if !allowed { return None; }
             let context = fetch.context_after_response(&resource);
             let text = String::from_utf8_lossy(&resource.bytes);
-            return Some(lumen::ModuleFetchResult { key:key.clone(),source:text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned(),
-                script_context:Some(std::rc::Rc::new(lumen::ClassicScriptContext { base_url:key,..context.as_ref().clone() })) });
+            return Some(lumen_js::ModuleFetchResult { key:key.clone(),source:text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned(),
+                script_context:Some(std::rc::Rc::new(lumen_js::ClassicScriptContext { base_url:key,..context.as_ref().clone() })) });
         };
         let requested = lumen_common::url::parse(&resolution.url, None).ok()?;
         let mut fetch = BrowserModuleFetch::descendant(client, &request.referrer, request.script_context.as_deref());
@@ -471,9 +471,9 @@ pub fn make_browser_module_loader(
         if response.fragment.is_none() { response.fragment = requested.fragment.clone(); }
         let context = fetch.context_after_response(&resource);
         let text = String::from_utf8_lossy(&resource.bytes);
-        Some(lumen::ModuleFetchResult { key: requested.href(),
+        Some(lumen_js::ModuleFetchResult { key: requested.href(),
             source: text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned(),
-            script_context: Some(std::rc::Rc::new(lumen::ClassicScriptContext { base_url: response.href(), ..context.as_ref().clone() })) })
+            script_context: Some(std::rc::Rc::new(lumen_js::ClassicScriptContext { base_url: response.href(), ..context.as_ref().clone() })) })
     }
 }
 
@@ -491,7 +491,7 @@ pub struct BrowserModuleGraphRequest {
 pub struct BrowserModuleGraphResource {
     request:BrowserModuleGraphRequest,
     resource:Result<PrefetchedModuleResource,String>,
-    requests:Vec<lumen::ModuleRequest>,
+    requests:Vec<lumen_js::ModuleRequest>,
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub struct BrowserModuleGraph {
@@ -545,7 +545,7 @@ pub fn fetch_browser_module_graph_resource(request:BrowserModuleGraphRequest,con
             if !lumen_common::mime::is_javascript_module_mime(resource.content_type.as_deref()) {return Err("module response has unsupported JavaScript MIME type".into());}
             let text=String::from_utf8_lossy(&resource.bytes);
             // Parse errors remain attached to the real module evaluation, not a host replacement.
-            if let Ok(parsed)=lumen::module_requests(text.strip_prefix('\u{feff}').unwrap_or(&text)) {requests=parsed;}
+            if let Ok(parsed)=lumen_js::module_requests(text.strip_prefix('\u{feff}').unwrap_or(&text)) {requests=parsed;}
         }
         Ok(resource)
     })();
@@ -766,7 +766,7 @@ impl LoaderCache {
         attr_type: Option<&str>,
         uncached: impl FnOnce(&str, &str, Option<&str>) -> Option<(String, String)>,
     ) -> Option<(String, String)> {
-        if lumen::memstats::enabled() {
+        if lumen_js::memstats::enabled() {
             let lookups = self.diagnostic_lookups.get().wrapping_add(1);
             self.diagnostic_lookups.set(lookups);
             if lookups % 4096 == 0 {
@@ -1365,9 +1365,9 @@ fn detect_module_syntax(src: &str, ts: bool) -> bool {
     });
     candidate
         && if ts {
-            !lumen::typescript::parses_as_commonjs(src)
+            !lumen_js::typescript::parses_as_commonjs(src)
         } else {
-            lumen::compile_snapshot(src).is_err()
+            lumen_js::compile_snapshot(src).is_err()
         }
 }
 
@@ -1877,7 +1877,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize,Ordering};
         let resources = PrefetchedModuleResources::default();
         let fetches = AtomicUsize::new(0);
-        let response_context = lumen::ClassicScriptContext {
+        let response_context = lumen_js::ClassicScriptContext {
             base_url:"https://cdn.test/final.js".into(), nonce:"first".into(),
             credentials_mode:"include".into(), referrer_policy:"no-referrer".into(),
         };
@@ -1905,9 +1905,9 @@ mod tests {
             policies:Arc::new(lumen_common::csp::PolicySet::default()),import_map:None,
         };
         let loader = make_browser_module_loader(move ||Some(client.clone()),lumen_web::FetchConfig::default(),resources.clone(),Arc::new(Mutex::new(Vec::new())));
-        let request = |kind:Option<&str>|lumen::ModuleFetchRequest {
+        let request = |kind:Option<&str>|lumen_js::ModuleFetchRequest {
             settings_key:1,resolution:None,specifier:"https://page.test/data#identity".into(),referrer:"https://page.test/source.js".into(),
-            attribute_type:kind.map(str::to_owned),script_context:Some(std::rc::Rc::new(lumen::ClassicScriptContext {
+            attribute_type:kind.map(str::to_owned),script_context:Some(std::rc::Rc::new(lumen_js::ClassicScriptContext {
                 base_url:"https://page.test/source.js".into(),nonce:"later".into(),credentials_mode:"omit".into(),referrer_policy:"origin".into(),
             })),
         };
@@ -1985,7 +1985,7 @@ mod tests {
         let mapped=client.resolve("mapped",root).unwrap();
         assert!(resources.get(&mapped.url).is_some(),"the real graph loader fetched mapped dependencies through canonical resource routing");
         let loader=make_browser_module_loader(move||Some(client.clone()),lumen_web::FetchConfig::default(),resources.clone(),Arc::new(Mutex::new(Vec::new())));
-        let module=loader(lumen::ModuleFetchRequest {settings_key:1,resolution:Some(mapped.clone()),specifier:"mapped".into(),referrer:root.into(),attribute_type:None,script_context:None}).expect("same typed requested-URL module cache");
+        let module=loader(lumen_js::ModuleFetchRequest {settings_key:1,resolution:Some(mapped.clone()),specifier:"mapped".into(),referrer:root.into(),attribute_type:None,script_context:None}).expect("same typed requested-URL module cache");
         assert_eq!(module.key,mapped.url);
         assert_eq!(module.source,"export const value=9;");
         assert!(state.lock().unwrap().resolve("blocked",root).is_err());
@@ -2032,7 +2032,7 @@ mod tests {
             policies:Arc::new(lumen_common::csp::PolicySet::default()),import_map:None};
         let resources=PrefetchedModuleResources::default();let config=lumen_web::FetchConfig::default();
         let loader=make_browser_module_loader({let client=client.clone();move||Some(client.clone())},config.clone(),resources.clone(),Arc::new(Mutex::new(Vec::new())));
-        let mut engine=lumen::Engine::new();
+        let mut engine=lumen_js::Engine::new();
         engine.ctx().install_module_fetch_loader(Rc::new(loader));
         engine.ctx().install_module_api_base_for_host(Rc::new(move||format!("{origin}/document")));
         let queued=Rc::new(RefCell::new(Vec::new()));let queue=queued.clone();
@@ -2056,7 +2056,7 @@ mod tests {
                 repeatedDone=true;
             })().catch(error=>{repeatedError=String(error);});
         "#,false).expect("authored repeated imports");
-        assert!(matches!(result,lumen::Completion::Value(_)),"authored imports must start without throwing");
+        assert!(matches!(result,lumen_js::Completion::Value(_)),"authored imports must start without throwing");
         let mut completed=0;
         for _ in 0..32 {
             let requests=std::mem::take(&mut *queued.borrow_mut());
@@ -2076,7 +2076,7 @@ mod tests {
         stopping.store(true,Ordering::Relaxed);
         let requests=server.join().expect("module server completion");
         assert_eq!(completed,12,"every authored dynamic import receives one real completion");
-        assert!(matches!(engine.eval("repeatedDone && repeatedError === ''",false),Ok(lumen::Completion::Value(ref result)) if result=="true"),"authored imports must finish; requests={requests:?}");
+        assert!(matches!(engine.eval("repeatedDone && repeatedError === ''",false),Ok(lumen_js::Completion::Value(ref result)) if result=="true"),"authored imports must finish; requests={requests:?}");
         assert_eq!(requests.get("/retry"),Some(&2),"failed MIME admission must permit a later fetch");
         assert_eq!(requests.get("/firsttext"),Some(&2),"type isolates cache and successful text reuse makes no request");
         assert_eq!(requests.get("/firstjs"),Some(&2),"JavaScript reuse preserves its own namespace and response");
@@ -2218,16 +2218,16 @@ const x = require("./not-a-reexport");"#;
         let (key, source) = super::load_as_module(&file, false).unwrap();
         std::fs::remove_file(&file).unwrap();
         assert_eq!(source, "export default <div>");
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let result = engine.eval_module(&source, &key, |_, _| None).unwrap();
         match result {
-            lumen::Completion::Throw { name, message } => {
+            lumen_js::Completion::Throw { name, message } => {
                 assert_eq!(name, "SyntaxError");
                 assert!(message.contains(&key), "{message}");
                 assert!(message.contains(":1:21:"), "{message}");
                 assert!(message.contains("unterminated JSX element"), "{message}");
             }
-            lumen::Completion::Value(_) => panic!("malformed JSX evaluated"),
+            lumen_js::Completion::Value(_) => panic!("malformed JSX evaluated"),
         }
     }
 

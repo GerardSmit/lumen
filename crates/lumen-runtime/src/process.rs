@@ -6,7 +6,7 @@
 use lumen_host::time::Instant;
 use std::io::{Read, Write};
 
-use lumen::embed::{JsFunction, OpError};
+use lumen_js::embed::{JsFunction, OpError};
 use lumen_bind::NativeError;
 use lumen_host::{
     CompletionSender, Ctx, Engine, Extension, OpState, RealmProcess, TaskId, TaskRegistry, Value,
@@ -319,7 +319,7 @@ unsafe fn overwrite_args(start: *mut u8, cap: usize, title: &str) {
 /// every safe point after this, so a `catch` around the call cannot keep the program running.
 fn end_realm_or_process(ctx: &mut Ctx, code: i32) -> Result<(), NativeError> {
     let Some(realm) = ctx.host_mut::<RealmProcess>() else {
-        if lumen::memstats::enabled() {
+        if lumen_js::memstats::enabled() {
             ctx.mem_report();
         }
         ctx.write_cpu_profile();

@@ -502,7 +502,7 @@ pub(crate) struct DomPermissionsPolicy {
     owner: Value,
     document: bool,
 }
-impl lumen::embed::NativeIdentityOwner for DomPermissionsPolicy {
+impl lumen_js::embed::NativeIdentityOwner for DomPermissionsPolicy {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_values(&self, visit: &mut dyn FnMut(&Value)) {
         visit(&self.owner);
@@ -542,16 +542,16 @@ impl DomPermissionsPolicy {
     }
 }
 struct OriginArgument(Option<String>);
-impl<'a> lumen_bind::FromArg<'a, lumen::embed::JsHost> for OriginArgument {
+impl<'a> lumen_bind::FromArg<'a, lumen_js::embed::JsHost> for OriginArgument {
     fn from_arg(
-        cx: &'a lumen::embed::ArgCx<'_>,
+        cx: &'a lumen_js::embed::ArgCx<'_>,
         value: &'a Value,
         _at: lumen_bind::Slot,
     ) -> Result<Self, Value> {
         if matches!(value, Value::Undefined) {
             return Ok(Self(None));
         }
-        <lumen::embed::JsHost as lumen_bind::Host>::with_ctx(cx, |ctx| {
+        <lumen_js::embed::JsHost as lumen_bind::Host>::with_ctx(cx, |ctx| {
             ctx.coerce_string(value)
                 .map(|value| Self(Some(value.to_string())))
         })

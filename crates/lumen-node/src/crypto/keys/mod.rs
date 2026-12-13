@@ -19,8 +19,8 @@
 //! Errors are [`SendError`]s carrying Node's codes; OpenSSL-style messages
 //! (`error:<hex>:<library>::<reason>`) get their `library`/`reason` fields in the JS binding.
 
-use lumen::embed::OpError;
-pub use lumen::embed::SendError;
+use lumen_js::embed::OpError;
+pub use lumen_js::embed::SendError;
 
 pub(crate) mod asn1;
 mod curves;

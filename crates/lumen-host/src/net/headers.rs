@@ -6,8 +6,8 @@
 //! (an immutable response).
 
 use crate::webidl::usv_string;
-use lumen::embed::{ArgCx, Ctx, JsHost, OpError, OpResult, Slot, Value};
-use lumen::embed::bind::FromArg;
+use lumen_js::embed::{ArgCx, Ctx, JsHost, OpError, OpResult, Slot, Value};
+use lumen_js::embed::bind::FromArg;
 use lumen_common::cors::{is_forbidden_request_header, is_forbidden_response_header, is_no_cors_safelisted_header};
 use lumen_common::http_body::is_token;
 use std::{cell::RefCell, rc::Rc};

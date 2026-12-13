@@ -25,7 +25,7 @@ fi
 # The upstream driver uses the shell `load()`; the lumen CLI takes files in sequence instead.
 sed '/^load(/d' "$DEST/run.js" > "$DEST/driver.js"
 
-cargo build --release -q -p lumen --bin lumen
+cargo build --release -q -p lumen-js --bin lumen
 
 if [ $# -ge 1 ]; then
   SUITES=("$@")

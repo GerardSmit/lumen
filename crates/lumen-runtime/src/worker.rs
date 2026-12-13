@@ -49,7 +49,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use lumen::embed::JsFunction;
+use lumen_js::embed::JsFunction;
 use lumen_host::workers::{
     self, Control, DedicatedSpec, ScopeInstall, ScopeKind, SharedSpec, WorkerBackend, WorkerEvent,
     WorkerScopeHost,
@@ -411,16 +411,16 @@ fn start_thread(
     // Same reasoning as the CLI's main thread: the engine recurses natively, and a debug build's
     // frames overflow the 2 MiB default long before the depth guard trips.
     let mut thread = lumen_os::sched::ThreadSpec::new(name, lumen_os::sched::Purpose::Engine);
-    thread.stack_bytes = lumen::THREAD_STACK_SIZE;
+    thread.stack_bytes = lumen_js::THREAD_STACK_SIZE;
     lumen_os::sched::current()
         .spawn_thread(
             thread,
             Box::new(move |start| {
                 let stack = match start.stack_bytes {
-                    0 => lumen::THREAD_STACK_SIZE,
+                    0 => lumen_js::THREAD_STACK_SIZE,
                     bytes => bytes,
                 };
-                lumen::set_thread_stack_size(stack);
+                lumen_js::set_thread_stack_size(stack);
                 run_worker(spec, stop, kill, wake);
             }),
         )
@@ -805,7 +805,7 @@ struct WorkerExit {
 impl Drop for WorkerExit {
     fn drop(&mut self) {
         if !std::thread::panicking() {
-            lumen::collect_disposed_realms();
+            lumen_js::collect_disposed_realms();
         }
         if self.out_of_memory {
             self.parent.send(ToMain::OutOfMemory);
@@ -931,9 +931,9 @@ fn run_worker(
             rt.engine().set_live_object_limit(limit);
         }
         if spec.limits.max_old_mb.is_some() {
-            lumen::Engine::scope_heap_bytes_to_thread();
+            lumen_js::Engine::scope_heap_bytes_to_thread();
         }
-        if let (Some(mb), Some(used)) = (spec.limits.max_old_mb, lumen::Engine::heap_bytes()) {
+        if let (Some(mb), Some(used)) = (spec.limits.max_old_mb, lumen_js::Engine::heap_bytes()) {
             rt.engine().set_heap_limit_fatal(true);
             rt.engine()
                 .set_heap_limit(used + (mb * 1024.0 * 1024.0) as usize);

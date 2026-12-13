@@ -1,6 +1,6 @@
 //! DOM parsing and node traversal utilities backed by Lumen's shared document arena.
 use super::*;
-use lumen::embed::JsFunction;
+use lumen_js::embed::JsFunction;
 
 const SHOW_ALL: u32 = 0xFFFF_FFFF;
 const FILTER_ACCEPT: u8 = 1;
@@ -49,7 +49,7 @@ impl DomParser {
         }
         // XML consumes Unicode scalar values. Keep ordinary input borrowed and
         // repair only the WTF-8 lone surrogates admitted by JS DOMString.
-        let input = lumen::well_formed_utf8(input);
+        let input = lumen_js::well_formed_utf8(input);
         let prepared = super::dialog_popover::DetailsController::prepare(ctx)?;
         let (document, controller) = match lumen_html::xml::parse_initialized(
             &input, MAX_PARSED_NODES, |document| prepared.attach(document),
@@ -993,7 +993,7 @@ fn is_descendant(document: &lumen_html::Document, node: NodeId, root: NodeId) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
 
     fn eval_bool(engine: &mut Engine, source: &str) -> bool {
         let source = format!(

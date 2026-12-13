@@ -12,16 +12,16 @@ crate-type = ["staticlib"]
 test = false
 
 [dependencies]
-lumen = { path = "../lumen", default-features = false }
+lumen-js = { path = "../lumen-js", default-features = false }
 lumen-runtime = { path = "../lumen-runtime", default-features = false }
 
 [features]
 default = ["full"]
 full = ["compiler", "jit", "intl", "typed", "bun", "http2", "cluster", "dgram", "wasi"]
 nojit = ["compiler", "intl", "typed"]
-compiler = ["lumen/compiler", "lumen-runtime/compiler"]
-jit = ["lumen/jit", "lumen-runtime/jit"]
-parallel = ["lumen/parallel", "lumen-runtime/parallel"]
+compiler = ["lumen-js/compiler", "lumen-runtime/compiler"]
+jit = ["lumen-js/jit", "lumen-runtime/jit"]
+parallel = ["lumen-js/parallel", "lumen-runtime/parallel"]
 intl = ["lumen-runtime/intl"]
 typed = ["lumen-runtime/typed"]
 bundled-sqlite = ["lumen-runtime/bundled-sqlite"]

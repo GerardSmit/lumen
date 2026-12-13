@@ -2,7 +2,7 @@
 //! (`lumen_host::events`); this module adds what only a DOM has: the propagation path through
 //! the tree and shadow roots, content-attribute handlers and the realm bookkeeping.
 use super::*;
-use lumen::embed::{JsFunction, JsHost, JsObject, OpError, OpResult};
+use lumen_js::embed::{JsFunction, JsHost, JsObject, OpError, OpResult};
 use lumen_bind::{CtorRet, Host, This};
 use lumen_host::events::{
     Callback, DeferredCompile, EventInit, EventPath, HandlerKind, PathEntry, TargetHooks,
@@ -16,7 +16,7 @@ pub(crate) use lumen_host::events::{Event as DomEvent, EventTarget as DomEventTa
 /// clears primitive values, without invoking any author conversion hooks.
 pub(crate) struct EventHandler(pub(crate) Option<Value>);
 impl<'a> lumen_bind::FromArg<'a, JsHost> for EventHandler {
-    fn from_arg(_: &'a lumen::embed::ArgCx<'_>, value: &'a Value, _: lumen::embed::Slot) -> Result<Self, Value> {
+    fn from_arg(_: &'a lumen_js::embed::ArgCx<'_>, value: &'a Value, _: lumen_js::embed::Slot) -> Result<Self, Value> {
         Ok(Self((matches!(value, Value::Obj(_)) || value.is_callable()).then(|| value.clone())))
     }
 }
@@ -142,7 +142,7 @@ impl TargetHooks for HtmlTarget {
             let is_window = realm.window_target.borrow().as_ref()
                 .is_some_and(|window| Rc::ptr_eq(window, data));
             if !is_window { return Ok(None); }
-            let Some(window) = realm.window_wrapper.borrow().as_ref().and_then(lumen::embed::WeakValue::upgrade) else {
+            let Some(window) = realm.window_wrapper.borrow().as_ref().and_then(lumen_js::embed::WeakValue::upgrade) else {
                 return Ok(None);
             };
             let adjusted = if same(initial_target, receiver) { window.clone() } else { initial_target.clone() };
@@ -717,7 +717,7 @@ impl DomFormDataEvent {
 #[cfg(test)]
 mod tests {
     use super::super::install;
-    use lumen::embed::Value;
+    use lumen_js::embed::Value;
     use lumen_runtime::Runtime;
 
     fn eval(source: &str) -> Value {
@@ -727,7 +727,7 @@ mod tests {
         let value = match engine.eval_value(source).expect("valid event contract") {
             Ok(value) => value,
             Err(error) => match engine.describe_throw(error) {
-                lumen::Completion::Throw { name, message } => panic!("{name}: {message}"),
+                lumen_js::Completion::Throw { name, message } => panic!("{name}: {message}"),
                 _ => unreachable!("describe_throw returns a throw completion"),
             },
         };

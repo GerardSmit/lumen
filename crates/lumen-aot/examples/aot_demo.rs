@@ -10,8 +10,8 @@
 //!
 //! `cargo run -p lumen-aot --example aot_demo [--release]`
 
-use lumen::precompiled::{reset_stats, stats};
-use lumen::{Completion, Engine, Precompiled};
+use lumen_js::precompiled::{reset_stats, stats};
+use lumen_js::{Completion, Engine, Precompiled};
 
 /// The whole bundle: the prelude script runs first, then the entry module.
 static APP: Precompiled = lumen_aot::include_js!(
@@ -52,7 +52,7 @@ fn rev(s: &str) -> String {
 
 /// Load a bundle in a fresh engine (the host supplies only the bare import) and return it with
 /// the bytecode-tier counters of the load and top-level run.
-fn load_bundle(blob: &Precompiled) -> (Engine, lumen::precompiled::PrecompiledStats) {
+fn load_bundle(blob: &Precompiled) -> (Engine, lumen_js::precompiled::PrecompiledStats) {
     let mut e = Engine::new();
     // Only the bare specifier reaches the host; every `aot:/` module resolves in the blob.
     e.set_module_loader(|spec, referrer| {
@@ -221,7 +221,7 @@ fn main() {
         println!("ok  corrupted {what} rejected: {}", err.message);
     }
     // Every attached chunk equals a fresh compile of the decoded function.
-    let report = lumen::precompiled::verify_bytecode(APP.as_bytes()).expect("bytecode verifies");
+    let report = lumen_js::precompiled::verify_bytecode(APP.as_bytes()).expect("bytecode verifies");
     println!(
         "ok  verified {} chunks + {} refusals over {} functions against fresh compiles",
         report.chunks, report.refusals, report.functions

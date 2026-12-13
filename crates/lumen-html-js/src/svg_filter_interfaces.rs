@@ -3,7 +3,7 @@
 //! `animVal` equals `baseVal` because no SMIL/CSS animation drives SVG attributes.
 use super::svg_interfaces::{DomSvgElement, FromNode};
 use super::{DomElement, DomNode};
-use lumen::embed::{Ctx, OpError, OpResult, Value};
+use lumen_js::embed::{Ctx, OpError, OpResult, Value};
 use lumen_bind::This;
 use lumen_html::NodeId;
 

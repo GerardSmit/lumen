@@ -9,7 +9,7 @@ use crate::events::HtmlTargetExt;
 use super::{
     browsing_context, error_reporting, events, scheduling, ui_events, DomElement, DomRealm,
 };
-use lumen::embed::{Ctx, JsHost, OpError, OpResult, Value};
+use lumen_js::embed::{Ctx, JsHost, OpError, OpResult, Value};
 use lumen_bind::{CtorRet, Host};
 use lumen_common::toggle_task::{PrepareError, Prepared, ToggleTasks};
 use lumen_html::{popover_stack, top_layer, NodeId};
@@ -710,8 +710,8 @@ impl DetailsController {
             realm: realm.clone(),
             _node: super::NodeRetention::new(realm, slot.node.get()),
             _target: target,
-            _wrapper: realm.wrappers.borrow().get(&slot.node.get()).and_then(lumen::embed::WeakValue::upgrade),
-            _document: realm.document_wrapper.borrow().as_ref().and_then(lumen::embed::WeakValue::upgrade),
+            _wrapper: realm.wrappers.borrow().get(&slot.node.get()).and_then(lumen_js::embed::WeakValue::upgrade),
+            _document: realm.document_wrapper.borrow().as_ref().and_then(lumen_js::embed::WeakValue::upgrade),
             _controller: controller.clone(),
         });
     }
@@ -1482,7 +1482,7 @@ fn dispatch_popover_close_beforetoggle_with_source(ctx: &mut Ctx, realm: &Rc<Dom
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::{embed::WeakValue, Engine};
+    use lumen_js::{embed::WeakValue, Engine};
     use lumen_runtime::Runtime;
 
     #[test]
@@ -1573,18 +1573,18 @@ mod tests {
     fn boolean(engine: &mut Engine, source: &str) {
         assert!(matches!(
             eval_value(engine, source),
-            lumen::embed::Value::Bool(true)
+            lumen_js::embed::Value::Bool(true)
         ));
     }
 
-    fn eval_value(engine: &mut Engine, source: &str) -> lumen::embed::Value {
+    fn eval_value(engine: &mut Engine, source: &str) -> lumen_js::embed::Value {
         match engine.eval_value(source) {
             Ok(Ok(value)) => value,
             Ok(Err(thrown)) => match engine.describe_throw(thrown) {
-                lumen::Completion::Throw { name, message } => {
+                lumen_js::Completion::Throw { name, message } => {
                     panic!("dialog/popover script threw {name}: {message}")
                 }
-                lumen::Completion::Value(message) => {
+                lumen_js::Completion::Value(message) => {
                     panic!("dialog/popover script threw: {message}")
                 }
             },
@@ -1754,7 +1754,7 @@ mod tests {
     fn toggle_event_exposes_old_and_new_state_as_a_native_interface() {
         let mut engine = engine();
         let result = engine.eval_value("let e = new ToggleEvent('toggle', {oldState:'closed', newState:'open'}); e instanceof Event && e instanceof ToggleEvent && e.oldState === 'closed' && e.newState === 'open' && e.source === null");
-        assert!(matches!(result, Ok(Ok(lumen::embed::Value::Bool(true)))));
+        assert!(matches!(result, Ok(Ok(lumen_js::embed::Value::Bool(true)))));
     }
 
     #[test]
@@ -2002,7 +2002,7 @@ mod tests {
             .member_get(&closed, "identityMarker")
             .ok()
             .expect("closed-shadow expando remains available");
-        assert!(matches!(marker, lumen::embed::Value::Num(value) if value == 33.0));
+        assert!(matches!(marker, lumen_js::embed::Value::Num(value) if value == 33.0));
     }
 
     #[test]
@@ -2318,7 +2318,7 @@ mod tests {
                     choseModelessDialog && choseModalDialog;
             })()"#,
         );
-        assert!(matches!(result, Ok(Ok(lumen::embed::Value::Bool(true)))));
+        assert!(matches!(result, Ok(Ok(lumen_js::embed::Value::Bool(true)))));
     }
 
     #[test]
@@ -2337,7 +2337,7 @@ mod tests {
                     other.getElementsByTagName('dialog')[0] === dialog;
             })()"#,
         );
-        assert!(matches!(result, Ok(Ok(lumen::embed::Value::Bool(true)))));
+        assert!(matches!(result, Ok(Ok(lumen_js::embed::Value::Bool(true)))));
     }
 
     #[test]
@@ -2372,7 +2372,7 @@ mod tests {
                     invalidOrder.join(',') === 'bubbles,cancelable,composed,newState,oldState,source';
             })()"#,
         );
-        assert!(matches!(result, Ok(Ok(lumen::embed::Value::Bool(true)))));
+        assert!(matches!(result, Ok(Ok(lumen_js::embed::Value::Bool(true)))));
     }
 
     #[test]
@@ -2389,12 +2389,12 @@ mod tests {
                 return dialog.open;
             })()"#,
         );
-        assert!(matches!(result, Ok(Ok(lumen::embed::Value::Bool(true)))));
+        assert!(matches!(result, Ok(Ok(lumen_js::embed::Value::Bool(true)))));
         assert!(super::scheduling::run_tasks(&mut engine, 16).is_empty());
         boolean(&mut engine, "dialogToggleStates.length = 0; document.querySelector('dialog').close(); document.querySelector('dialog').show(); true");
         assert!(super::scheduling::run_tasks(&mut engine, 16).is_empty());
         let result = engine.eval_value("dialogToggleStates.join(',') === 'open/open'");
-        assert!(matches!(result, Ok(Ok(lumen::embed::Value::Bool(true)))));
+        assert!(matches!(result, Ok(Ok(lumen_js::embed::Value::Bool(true)))));
     }
 
     #[test]
@@ -2435,6 +2435,6 @@ mod tests {
                 return dialog.returnValue === 'closed';
             })()"#,
         );
-        assert!(matches!(result, Ok(Ok(lumen::embed::Value::Bool(true)))));
+        assert!(matches!(result, Ok(Ok(lumen_js::embed::Value::Bool(true)))));
     }
 }

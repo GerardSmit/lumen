@@ -64,7 +64,7 @@ pub fn compile(req: Request<'_>) -> Result<(), String> {
             stub,
             &out,
             &blob,
-            lumen::target::host().arch,
+            lumen_js::target::host().arch,
             req.windows_gui,
             req.icon.as_deref(),
         )?,

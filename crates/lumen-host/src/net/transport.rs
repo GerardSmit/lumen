@@ -7,7 +7,7 @@
 //! calls them with native callbacks, so no script function is involved.
 
 use crate::realm_services::RealmServices;
-use lumen::embed::{Ctx, NativeIdentityOwner, OpError, OpResult, Value};
+use lumen_js::embed::{Ctx, NativeIdentityOwner, OpError, OpResult, Value};
 use lumen_common::cors::{Credentials, Mode, Redirect};
 use std::{cell::RefCell, rc::{Rc, Weak}};
 
@@ -208,7 +208,7 @@ mod ownership_tests {
     #[test]
     fn specification_http_transport_retains_live_request_handles_and_releases_retired_realms() {
         for reinstall in [false,true] {
-        let mut engine=lumen::Engine::new();
+        let mut engine=lumen_js::Engine::new();
         let child=engine.ctx().create_host_realm();
         let weak_global=engine.ctx().weak_value(&child.global()).expect("child global");
         let transport=engine.ctx().with_host_realm(&child,|ctx| {

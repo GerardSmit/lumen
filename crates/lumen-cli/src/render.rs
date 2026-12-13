@@ -96,8 +96,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let options = lumen_html_image::SettleOptions::default();
         let mut runtime = lumen_runtime::Runtime::new();
         runtime.set_deadline(options.timeout);
-        runtime.engine().set_jsx_options(lumen::JsxOptions {
-            runtime: lumen::JsxRuntime::Automatic,
+        runtime.engine().set_jsx_options(lumen_js::JsxOptions {
+            runtime: lumen_js::JsxRuntime::Automatic,
             import_source: "lumen".into(),
             ..Default::default()
         });
@@ -129,13 +129,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let engine = runtime.engine();
         let global = engine.global_this();
         match engine.ctx().get_member(&global, "__lumenRenderImport") {
-            Ok(lumen::embed::Value::Bool(true)) if !runtime.is_interrupted() => {
+            Ok(lumen_js::embed::Value::Bool(true)) if !runtime.is_interrupted() => {
                 if let Some(path) = dump {
                     realm.with_session(|session| write_dump(session, path))?;
                 }
                 image
             }
-            Ok(lumen::embed::Value::Str(message)) => {
+            Ok(lumen_js::embed::Value::Str(message)) => {
                 return Err(format!("{script_path}: {message}"))
             }
             _ => return Err(format!("{script_path}: app did not settle")),
@@ -178,7 +178,7 @@ fn write_dump(session: &mut lumen_html::session::RenderSession, path: &str) -> R
 mod tests {
     #[test]
     fn tsx_imports_and_promise_dom_mutation_render_the_static_golden() {
-        std::thread::Builder::new().stack_size(lumen::THREAD_STACK_SIZE).spawn(|| {
+        std::thread::Builder::new().stack_size(lumen_js::THREAD_STACK_SIZE).spawn(|| {
             let directory = std::env::temp_dir().join(format!("lumen-render-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
             std::fs::create_dir(&directory).unwrap();
             let html = directory.join("index.html");

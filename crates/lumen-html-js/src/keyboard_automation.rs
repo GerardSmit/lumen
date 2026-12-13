@@ -5,7 +5,7 @@
 //! claim support for modifier/composition keys that the runtime cannot model.
 
 use super::{DomRealm, NodeId};
-use lumen::embed::{Ctx, OpError, Value};
+use lumen_js::embed::{Ctx, OpError, Value};
 use std::rc::Rc;
 
 const MAX_KEY_INPUT_BYTES: usize = 64 * 1024;
@@ -535,7 +535,7 @@ pub fn trusted_send_keys(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
 
     fn evaluate(engine: &mut Engine, source: &str) -> Value {
         engine

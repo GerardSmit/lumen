@@ -4,18 +4,18 @@
 //! this store for state that belongs to one global (a document's animation timeline, the event
 //! exception reporter) without creating a second interpreter or looking up mutable JS globals.
 
-use lumen::embed::{Ctx, Value, WeakValue};
+use lumen_js::embed::{Ctx, Value, WeakValue};
 use std::{collections::HashMap, rc::Rc};
 
 /// Capture a realm intrinsic or callback without making the service an
 /// independent GC root. The actual realm global owns the exact original Value
 /// in a private traced slot; native metadata keeps only its weak identity.
-pub fn capture_realm_value(ctx: &mut Ctx, value: Value) -> lumen::embed::OpResult<WeakValue> {
+pub fn capture_realm_value(ctx: &mut Ctx, value: Value) -> lumen_js::embed::OpResult<WeakValue> {
     let weak = ctx.weak_value(&value)
-        .ok_or_else(|| lumen::embed::OpError::type_error("realm capture requires an object"))?;
+        .ok_or_else(|| lumen_js::embed::OpError::type_error("realm capture requires an object"))?;
     let global = ctx.global_object();
     let slot = ctx.allocate_native_private_slot_name();
-    ctx.define_native_private_value_slot(&global, &slot, value).map_err(lumen::embed::OpError::thrown)?;
+    ctx.define_native_private_value_slot(&global, &slot, value).map_err(lumen_js::embed::OpError::thrown)?;
     Ok(weak)
 }
 
@@ -110,7 +110,7 @@ impl<T: 'static> RealmServices<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
     use std::cell::RefCell;
 
     #[test]

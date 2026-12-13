@@ -220,7 +220,7 @@ pub fn write_target(args: &[String]) -> Result<(), String> {
     let [out] = args else {
         return Err("usage: lumen-cli target TARGET_FILE".into());
     };
-    let bytes = lumen::target::host().encode()?;
+    let bytes = lumen_js::target::host().encode()?;
     std::fs::write(out, bytes).map_err(|e| format!("{out}: {e}"))
 }
 
@@ -555,7 +555,7 @@ pub fn compile(args: &[String]) -> Result<(), String> {
             )?;
             let bytes = std::fs::read(&variant.descriptor)
                 .map_err(|error| format!("{}: {error}", variant.descriptor.display()))?;
-            selected_runtime_target = Some(lumen::target::TargetSpec::decode(&bytes)?);
+            selected_runtime_target = Some(lumen_js::target::TargetSpec::decode(&bytes)?);
             if target.is_none() {
                 target = Some(variant.descriptor.to_string_lossy().into_owned());
             }
@@ -567,23 +567,23 @@ pub fn compile(args: &[String]) -> Result<(), String> {
             }
         }
     }
-    let mut native_target = lumen::target::host();
+    let mut native_target = lumen_js::target::host();
     if let Some(path) = target {
         let spec = if let Some(device) = path.strip_prefix('@') {
             crate::aot_transport::target_from_reference(device)?
         } else {
             host_inputs.push(PathBuf::from(&path));
             let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
-            lumen::target::TargetSpec::decode(&bytes)?
+            lumen_js::target::TargetSpec::decode(&bytes)?
         };
-        let host = lumen::target::host();
+        let host = lumen_js::target::host();
         if profile.as_deref().is_some_and(|name| {
-            (name == "full" && spec.profile != lumen::target::Profile::Full)
-                || (name == "nojit" && spec.profile != lumen::target::Profile::NoJit)
+            (name == "full" && spec.profile != lumen_js::target::Profile::Full)
+                || (name == "nojit" && spec.profile != lumen_js::target::Profile::NoJit)
         }) {
             return Err("target profile differs from project configuration".into());
         }
-        if spec.profile == lumen::target::Profile::Aot
+        if spec.profile == lumen_js::target::Profile::Aot
             || spec.bytecode_fp != host.bytecode_fp
             || spec.lumen_version != host.lumen_version
         {
@@ -596,10 +596,10 @@ pub fn compile(args: &[String]) -> Result<(), String> {
     }
     if executable {
         let expected = match (target_os.as_str(), native_target.arch) {
-            ("windows", _) => lumen::target::Abi::Win64,
-            ("macos", lumen::target::Arch::Aarch64) => lumen::target::Abi::Apple64,
-            ("linux", lumen::target::Arch::Aarch64) => lumen::target::Abi::Aapcs64,
-            _ => lumen::target::Abi::SysV64,
+            ("windows", _) => lumen_js::target::Abi::Win64,
+            ("macos", lumen_js::target::Arch::Aarch64) => lumen_js::target::Abi::Apple64,
+            ("linux", lumen_js::target::Arch::Aarch64) => lumen_js::target::Abi::Aapcs64,
+            _ => lumen_js::target::Abi::SysV64,
         };
         if native_target.abi != expected {
             return Err(
@@ -609,8 +609,8 @@ pub fn compile(args: &[String]) -> Result<(), String> {
     }
     if let Some(arch) = named_arch {
         let arch = match arch.as_str() {
-            "x86_64" => lumen::target::Arch::X86_64,
-            _ => lumen::target::Arch::Aarch64,
+            "x86_64" => lumen_js::target::Arch::X86_64,
+            _ => lumen_js::target::Arch::Aarch64,
         };
         if native_target.arch != arch {
             return Err(
@@ -620,8 +620,8 @@ pub fn compile(args: &[String]) -> Result<(), String> {
     }
     if tier == "mc"
         && profile.as_deref().is_some_and(|name| match name {
-            "full" => native_target.profile != lumen::target::Profile::Full,
-            "nojit" => native_target.profile != lumen::target::Profile::NoJit,
+            "full" => native_target.profile != lumen_js::target::Profile::Full,
+            "nojit" => native_target.profile != lumen_js::target::Profile::NoJit,
             _ => false,
         })
     {
@@ -752,7 +752,7 @@ pub fn compile(args: &[String]) -> Result<(), String> {
 
 fn link_executable(
     blob: &[u8],
-    target: &lumen::target::TargetSpec,
+    target: &lumen_js::target::TargetSpec,
     target_os: &str,
     out: &std::path::Path,
     runtime: &std::path::Path,
@@ -840,7 +840,7 @@ fn link_executable(
                 } else {
                     "/SUBSYSTEM:CONSOLE"
                 })
-                .arg(if target.arch == lumen::target::Arch::Aarch64 {
+                .arg(if target.arch == lumen_js::target::Arch::Aarch64 {
                     "/MACHINE:ARM64"
                 } else {
                     "/MACHINE:X64"
@@ -860,13 +860,13 @@ fn link_executable(
                     "ntdll.lib",
                 ]);
         } else {
-            if target.arch != lumen::target::host().arch
+            if target.arch != lumen_js::target::host().arch
                 && command.get_program().to_string_lossy().contains("clang")
             {
                 command.arg(match (target_os, target.arch) {
-                    ("macos", lumen::target::Arch::Aarch64) => "--target=arm64-apple-darwin",
+                    ("macos", lumen_js::target::Arch::Aarch64) => "--target=arm64-apple-darwin",
                     ("macos", _) => "--target=x86_64-apple-darwin",
-                    ("linux", lumen::target::Arch::Aarch64) => "--target=aarch64-unknown-linux-gnu",
+                    ("linux", lumen_js::target::Arch::Aarch64) => "--target=aarch64-unknown-linux-gnu",
                     _ => "--target=x86_64-unknown-linux-gnu",
                 });
             }

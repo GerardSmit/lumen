@@ -1,4 +1,4 @@
-use lumen::embed::Value;
+use lumen_js::embed::Value;
 
 #[test]
 fn html_parsed_colon_names_are_literal_in_html_svg_and_mathml() {

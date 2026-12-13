@@ -5,7 +5,7 @@
 //! read callback until the URL is revoked.
 
 use super::{blob_of, Blob, Bytes, Source};
-use lumen::embed::{Ctx, OpError, OpResult, Value};
+use lumen_js::embed::{Ctx, OpError, OpResult, Value};
 use std::{any::Any, borrow::Cow, cell::Cell, collections::HashMap, rc::Rc};
 
 const MAX_ID_BYTES: usize = 128;

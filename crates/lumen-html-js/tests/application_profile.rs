@@ -7,7 +7,7 @@ use std::{
 
 #[cfg(not(target_arch = "wasm32"))]
 #[global_allocator]
-static APPLICATION_PROFILE_ALLOCATOR: lumen::fastalloc::ClassAlloc = lumen::fastalloc::ClassAlloc;
+static APPLICATION_PROFILE_ALLOCATOR: lumen_js::fastalloc::ClassAlloc = lumen_js::fastalloc::ClassAlloc;
 
 const VIEWPORT: (u32, u32) = (320, 200);
 const MAX_FRAME_WALL_NS: u128 = 250_000_000;
@@ -131,7 +131,7 @@ fn compiled_jsx_preact_and_react_todomvc_profile() {
 #[test]
 fn html_allocation_category_guard_restores_the_prior_thread_tag() {
     let before = lumen_common::memcat::current();
-    let counting_enabled = lumen::memstats::categories().is_some();
+    let counting_enabled = lumen_js::memstats::categories().is_some();
     {
         let _guard = lumen_common::memcat::enter(lumen_common::memcat::CategoryTag::HTML);
         assert_eq!(
@@ -174,7 +174,7 @@ fn run_profile(
     let entry = entry.to_owned();
     std::thread::Builder::new()
         .name(thread_name)
-        .stack_size(lumen::THREAD_STACK_SIZE)
+        .stack_size(lumen_js::THREAD_STACK_SIZE)
         .spawn(move || run_profile_inner(name, &entry, compiled_jsx, goldens))
         .unwrap()
         .join()
@@ -218,8 +218,8 @@ fn run_profile_inner(
             .eval_module_jsx(&fixture, &key, true, |_, _| None)
             .unwrap_or_else(|error| panic!("compiled JSX parse failed: {error:?}"))
         {
-            lumen::Completion::Value(_) => {}
-            lumen::Completion::Throw { name, message } => {
+            lumen_js::Completion::Value(_) => {}
+            lumen_js::Completion::Throw { name, message } => {
                 panic!("compiled JSX threw: {name}: {message}")
             }
         }
@@ -238,8 +238,8 @@ fn run_profile_inner(
         );
         runtime.run_until_idle();
         match eval(&mut runtime, "__profileLoad") {
-            lumen::embed::Value::Str(value) if value.as_str() == "ready" => {}
-            lumen::embed::Value::Str(error) => {
+            lumen_js::embed::Value::Str(value) if value.as_str() == "ready" => {}
+            lumen_js::embed::Value::Str(error) => {
                 panic!("{name} module failed to load: {error}")
             }
             _ => panic!("{name} module loader returned a non-string value"),
@@ -518,7 +518,7 @@ fn run_profile_inner(
     let process_cpu_total = process_cpu_start
         .zip(process_cpu_end)
         .map(|(before, after)| after.saturating_sub(before));
-    let engine_allocator = lumen::memstats::allocator();
+    let engine_allocator = lumen_js::memstats::allocator();
     let html_category_end = html_category_live_bytes();
     let slab_category_end = slab_category_live_bytes();
     let html_category_overhead_end = html_category_allocation_overhead();
@@ -1001,8 +1001,8 @@ fn dispatch_tab(
             true,
             true,
             &[
-                ("key", lumen::embed::Value::str("Tab")),
-                ("shiftKey", lumen::embed::Value::Bool(backwards)),
+                ("key", lumen_js::embed::Value::str("Tab")),
+                ("shiftKey", lumen_js::embed::Value::Bool(backwards)),
             ],
         )
         .unwrap();
@@ -1022,7 +1022,7 @@ fn dispatch_key_at(
             "keydown",
             true,
             true,
-            &[("key", lumen::embed::Value::str(key))],
+            &[("key", lumen_js::embed::Value::str(key))],
         )
         .unwrap();
     runtime.run_until_idle();
@@ -1039,7 +1039,7 @@ fn click(runtime: &mut lumen_runtime::Runtime, id: &str) {
 }
 
 fn assert_js_true(runtime: &mut lumen_runtime::Runtime, source: &str, operation: &str) {
-    if matches!(eval(runtime, source), lumen::embed::Value::Bool(true)) {
+    if matches!(eval(runtime, source), lumen_js::embed::Value::Bool(true)) {
         return;
     }
     let details = eval(
@@ -1047,7 +1047,7 @@ fn assert_js_true(runtime: &mut lumen_runtime::Runtime, source: &str, operation:
         "'label=' + ((document.getElementById('label-2')||{}).textContent||'?') + '; row=' + ((document.getElementById('todo-2')||{}).className||'?') + '; editor=' + ((document.getElementById('editor-2')||{}).value||'?')",
     );
     let details = match details {
-        lumen::embed::Value::Str(details) => details.to_string(),
+        lumen_js::embed::Value::Str(details) => details.to_string(),
         _ => "unavailable".to_string(),
     };
     panic!(
@@ -1055,14 +1055,14 @@ fn assert_js_true(runtime: &mut lumen_runtime::Runtime, source: &str, operation:
     );
 }
 
-fn eval(runtime: &mut lumen_runtime::Runtime, source: &str) -> lumen::embed::Value {
+fn eval(runtime: &mut lumen_runtime::Runtime, source: &str) -> lumen_js::embed::Value {
     runtime
         .engine()
         .eval_value(source)
         .unwrap()
         .unwrap_or_else(|error| {
             let message = runtime.engine().ctx().get_member(&error, "stack").ok();
-            if let Some(lumen::embed::Value::Str(message)) = message {
+            if let Some(lumen_js::embed::Value::Str(message)) = message {
                 panic!("{message}\nwhile evaluating: {source}");
             }
             panic!("JavaScript threw while evaluating: {source}");
@@ -1090,28 +1090,28 @@ fn process_peak_rss_kib() -> Option<u64> {
 }
 
 fn html_category_live_bytes() -> Option<isize> {
-    lumen::memstats::categories().map(|categories| categories[lumen::memstats::Cat::Html as usize])
+    lumen_js::memstats::categories().map(|categories| categories[lumen_js::memstats::Cat::Html as usize])
 }
 
 fn slab_category_live_bytes() -> Option<isize> {
-    lumen::memstats::categories().map(|categories| categories[lumen::memstats::Cat::Slab as usize])
+    lumen_js::memstats::categories().map(|categories| categories[lumen_js::memstats::Cat::Slab as usize])
 }
 
 fn html_category_allocation_overhead() -> Option<(isize, isize)> {
-    let (counts, overhead) = lumen::memstats::category_allocation_overhead()?;
-    let category = lumen::memstats::Cat::Html as usize;
+    let (counts, overhead) = lumen_js::memstats::category_allocation_overhead()?;
+    let category = lumen_js::memstats::Cat::Html as usize;
     Some((counts[category], overhead[category]))
 }
 
 fn html_overaligned_requests() -> Option<(usize, usize)> {
-    let (counts, bytes) = lumen::memstats::overaligned_requests_by_category()?;
-    let category = lumen::memstats::Cat::Html as usize;
+    let (counts, bytes) = lumen_js::memstats::overaligned_requests_by_category()?;
+    let category = lumen_js::memstats::Cat::Html as usize;
     Some((counts[category], bytes[category]))
 }
 
 fn html_overaligned_live() -> Option<(isize, isize, bool)> {
-    let (counts, bytes, overflow) = lumen::memstats::overaligned_live_by_category()?;
-    let category = lumen::memstats::Cat::Html as usize;
+    let (counts, bytes, overflow) = lumen_js::memstats::overaligned_live_by_category()?;
+    let category = lumen_js::memstats::Cat::Html as usize;
     Some((counts[category], bytes[category], overflow))
 }
 
@@ -1228,7 +1228,7 @@ fn write_profile_evidence(
             Some(memory_final),
         ) => format!(
             "{{\"available\":true,\"category_id\":{},\"category\":\"HTML DOM and rendering\",\"scope\":\"process-wide sampled requested live payload bytes for alignments <=16 + exact ClassAlloc inner-layout overhead (16-byte category header plus size-class rounding) + exact ledger-tracked requested live bytes for alignments >16 by original allocation category. It excludes system allocator metadata/pages and is not realm-local\",\"baseline_live_payload_bytes_le16\":{start},\"final_live_payload_bytes_le16\":{end},\"baseline_outstanding_allocations_le16\":{start_allocations},\"final_outstanding_allocations_le16\":{end_allocations},\"baseline_classalloc_overhead_bytes_le16\":{start_overhead},\"final_classalloc_overhead_bytes_le16\":{end_overhead},\"max_sampled_payload_delta_bytes_le16\":{peak_delta},\"final_payload_delta_bytes_le16\":{end_delta},\"max_sampled_payload_overhead_and_overaligned_live_delta_bytes\":{memory_peak},\"final_payload_overhead_and_overaligned_live_delta_bytes\":{memory_final},\"max_sampled_delta_limit_bytes\":{MAX_HTML_PROFILE_PEAK_BYTES}}}",
-            lumen::memstats::Cat::Html as u8,
+            lumen_js::memstats::Cat::Html as u8,
         ),
         _ => "{\"available\":false,\"reason\":\"lumen/mem-stats feature is not enabled\"}"
             .to_string(),
@@ -1236,7 +1236,7 @@ fn write_profile_evidence(
     let over_aligned_attribution_json = match (html_overaligned_start, html_overaligned_end) {
         (Some((start_count, start_bytes)), Some((end_count, end_bytes))) => format!(
             "{{\"available\":true,\"category_id\":{},\"alignment_greater_than_bytes\":16,\"scope\":\"process-wide cumulative HTML-tagged allocation and reallocation request traffic; diagnostic only, not included in the live-byte bound\",\"baseline_request_count\":{start_count},\"final_request_count\":{end_count},\"request_count_delta\":{},\"baseline_requested_bytes\":{start_bytes},\"final_requested_bytes\":{end_bytes},\"requested_bytes_delta\":{}}}",
-            lumen::memstats::Cat::Html as u8,
+            lumen_js::memstats::Cat::Html as u8,
             end_count.saturating_sub(start_count),
             end_bytes.saturating_sub(start_bytes)
         ),
@@ -1256,7 +1256,7 @@ fn write_profile_evidence(
             Some(bytes_delta),
         ) => format!(
             "{{\"available\":true,\"category_id\":{},\"alignment_greater_than_bytes\":16,\"scope\":\"exact outstanding requested payload bytes, retaining the original allocation category through reallocation\",\"ledger_capacity_blocks\":4096,\"ledger_overflow\":{},\"baseline_outstanding_allocations\":{start_count},\"final_outstanding_allocations\":{end_count},\"outstanding_allocation_delta\":{count_delta},\"baseline_live_requested_bytes\":{start_bytes},\"final_live_requested_bytes\":{end_bytes},\"live_requested_bytes_delta\":{bytes_delta}}}",
-            lumen::memstats::Cat::Html as u8,
+            lumen_js::memstats::Cat::Html as u8,
             start_overflow || end_overflow
         ),
         _ => "{\"available\":false,\"reason\":\"lumen/mem-stats feature is not enabled\"}"
@@ -1318,11 +1318,11 @@ fn runtime_provider_initialization_profile() {
         parent_after_join: Option<usize>,
     }
     fn sample(profile: &'static str, warmup: bool, pair: usize, order: usize) -> Sample {
-        let parent_before_spawn = lumen::Engine::heap_bytes();
+        let parent_before_spawn = lumen_js::Engine::heap_bytes();
         let mut result = std::thread::Builder::new()
             .stack_size(64 * 1024 * 1024)
             .spawn(move || {
-                let before = lumen::Engine::heap_bytes();
+                let before = lumen_js::Engine::heap_bytes();
                 let started = Instant::now();
                 let mut runtime = if profile == "browser" {
                     lumen_runtime::Runtime::new_browser()
@@ -1330,7 +1330,7 @@ fn runtime_provider_initialization_profile() {
                     lumen_runtime::Runtime::new()
                 };
                 let init_us = started.elapsed().as_micros();
-                let initialized = lumen::Engine::heap_bytes();
+                let initialized = lumen_js::Engine::heap_bytes();
                 let started = Instant::now();
                 let realm = lumen_html_js::install(
                     runtime.engine().ctx(),
@@ -1339,7 +1339,7 @@ fn runtime_provider_initialization_profile() {
                 )
                 .unwrap();
                 let dom_us = started.elapsed().as_micros();
-                let dom_installed = lumen::Engine::heap_bytes();
+                let dom_installed = lumen_js::Engine::heap_bytes();
                 // Assert actual profile semantics after the measured snapshots;
                 // no wall-time or allocation threshold is used as correctness.
                 let node_surface = if profile == "browser" {
@@ -1353,12 +1353,12 @@ fn runtime_provider_initialization_profile() {
                      typeof setTimeout==='function' && typeof fetch==='function' && typeof Worker==='function'"
                 );
                 match runtime.engine().eval(&source, false).unwrap() {
-                    lumen::Completion::Value(value) => assert_eq!(value, "true"),
-                    lumen::Completion::Throw { name, message } => panic!("{name}: {message}"),
+                    lumen_js::Completion::Value(value) => assert_eq!(value, "true"),
+                    lumen_js::Completion::Throw { name, message } => panic!("{name}: {message}"),
                 }
                 drop(realm);
                 drop(runtime);
-                let dropped = lumen::Engine::heap_bytes();
+                let dropped = lumen_js::Engine::heap_bytes();
                 Sample {
                     profile,
                     warmup,
@@ -1377,7 +1377,7 @@ fn runtime_provider_initialization_profile() {
             .unwrap()
             .join()
             .unwrap();
-        result.parent_after_join = lumen::Engine::heap_bytes();
+        result.parent_after_join = lumen_js::Engine::heap_bytes();
         result
     }
     fn delta(after: Option<usize>, before: Option<usize>) -> Option<isize> {
@@ -1447,11 +1447,11 @@ fn runtime_provider_retained_memory_isolation() {
         thread_requested_after_drop: isize,
         thread_held_after_drop: Option<usize>,
         thread_cached_after_drop: usize,
-        thread_cache: lumen::fastalloc::ThreadCacheStats,
+        thread_cache: lumen_js::fastalloc::ThreadCacheStats,
         process_cached_after_drop: Option<usize>,
         process_cached_before: Option<usize>,
         process_cached_after_join: Option<usize>,
-        parent_cache_after_join: Option<lumen::fastalloc::ThreadCacheStats>,
+        parent_cache_after_join: Option<lumen_js::fastalloc::ThreadCacheStats>,
         dom_alive_after_engine_drop: Option<bool>,
     }
     let modes = ["no-runtime", "engine-only", "engine-held-function", "engine-released-function", "engine-dom", "browser-only", "node-only", "browser-dom", "node-dom"];
@@ -1459,13 +1459,13 @@ fn runtime_provider_retained_memory_isolation() {
     for round in 0..4 {
         for index in 0..modes.len() {
             let mode = modes[if round % 2 == 0 {index} else {modes.len()-1-index}];
-            let before_held = lumen::Engine::heap_bytes();
-            let process_cached_before = lumen::memstats::allocator().map(|(_, _, cached, _)| cached);
+            let before_held = lumen_js::Engine::heap_bytes();
+            let process_cached_before = lumen_js::memstats::allocator().map(|(_, _, cached, _)| cached);
             let mut sample = std::thread::Builder::new().stack_size(64*1024*1024).spawn(move || {
-                let requested_before = lumen::fastalloc::thread_live_bytes();
+                let requested_before = lumen_js::fastalloc::thread_live_bytes();
                 let mut engine = None;
                 let mut runtime = None;
-                if mode.starts_with("engine") { engine = Some(lumen::Engine::new()); }
+                if mode.starts_with("engine") { engine = Some(lumen_js::Engine::new()); }
                 if mode.starts_with("browser") { runtime = Some(lumen_runtime::Runtime::new_browser()); }
                 if mode.starts_with("node") { runtime = Some(lumen_runtime::Runtime::new()); }
                 // Mimic Runtime's independently held JS callback fields, without a
@@ -1488,19 +1488,19 @@ fn runtime_provider_retained_memory_isolation() {
                 drop(weak);
                 Sample { mode, round, before_held, after_join_held: None,
                     thread_requested_before: requested_before,
-                    thread_requested_after_drop: lumen::fastalloc::thread_live_bytes(),
-                    thread_held_after_drop: lumen::Engine::heap_bytes(),
-                    thread_cached_after_drop: lumen::fastalloc::cached_bytes_for_test(),
-                    thread_cache: lumen::fastalloc::thread_cache_stats(),
-                    process_cached_after_drop: lumen::memstats::allocator().map(|(_, _, cached, _)| cached),
+                    thread_requested_after_drop: lumen_js::fastalloc::thread_live_bytes(),
+                    thread_held_after_drop: lumen_js::Engine::heap_bytes(),
+                    thread_cached_after_drop: lumen_js::fastalloc::cached_bytes_for_test(),
+                    thread_cache: lumen_js::fastalloc::thread_cache_stats(),
+                    process_cached_after_drop: lumen_js::memstats::allocator().map(|(_, _, cached, _)| cached),
                     process_cached_before,
                     process_cached_after_join: None,
                     parent_cache_after_join: None,
                     dom_alive_after_engine_drop: dom_alive }
             }).unwrap().join().unwrap();
-            sample.after_join_held = lumen::Engine::heap_bytes();
-            sample.process_cached_after_join = lumen::memstats::allocator().map(|(_, _, cached, _)| cached);
-            sample.parent_cache_after_join = Some(lumen::fastalloc::thread_cache_stats());
+            sample.after_join_held = lumen_js::Engine::heap_bytes();
+            sample.process_cached_after_join = lumen_js::memstats::allocator().map(|(_, _, cached, _)| cached);
+            sample.parent_cache_after_join = Some(lumen_js::fastalloc::thread_cache_stats());
             samples.push(sample);
         }
     }
@@ -1517,7 +1517,7 @@ fn runtime_provider_retained_memory_isolation() {
             _ => None,
         };
         let cached_delta = sample.process_cached_after_join.zip(sample.process_cached_before).map(|(after, before)| after as isize - before as isize);
-        let classes = |stats: &lumen::fastalloc::ThreadCacheStats| {
+        let classes = |stats: &lumen_js::fastalloc::ThreadCacheStats| {
             let mut classes = stats.classes.clone();
             classes.sort_by_key(|class| std::cmp::Reverse(class.block_bytes * class.blocks));
             classes.iter().take(8).map(|class| format!("{{\"block_bytes\":{},\"blocks\":{},\"bytes\":{}}}", class.block_bytes, class.blocks, class.block_bytes * class.blocks)).collect::<Vec<_>>().join(",")

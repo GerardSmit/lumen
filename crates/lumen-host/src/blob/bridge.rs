@@ -10,7 +10,7 @@ pub mod internals {
         Bytes, Source,
     };
     use crate::webidl::invalid_arg_type;
-    use lumen::embed::{Ctx, OpResult, Value};
+    use lumen_js::embed::{Ctx, OpResult, Value};
     use lumen_bind::This;
 
     /// `globalThis.__lumenBlobInternals`.

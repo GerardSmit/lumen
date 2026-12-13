@@ -25,7 +25,7 @@ impl Write for Captured {
 /// swallowed RangeError inside a callback, leaving the peer waiting forever).
 fn on_engine_stack(body: fn()) {
     std::thread::Builder::new()
-        .stack_size(lumen::THREAD_STACK_SIZE)
+        .stack_size(lumen_js::THREAD_STACK_SIZE)
         .spawn(body)
         .unwrap()
         .join()

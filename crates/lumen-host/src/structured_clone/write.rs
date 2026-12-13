@@ -7,7 +7,7 @@ use super::wire::*;
 use super::Bridge;
 use crate::blob;
 use crate::clone_transfer;
-use lumen::embed::{CloneBrand, Ctx, OpError, OpResult, Value};
+use lumen_js::embed::{CloneBrand, Ctx, OpError, OpResult, Value};
 use std::collections::HashMap;
 
 pub(super) const TRANSFER_CLONE: &str = "lumen.transferable.clone";
@@ -15,7 +15,7 @@ pub(super) const UNTRANSFERABLE: &str = "nodejs.untransferable";
 
 fn pointer(value: &Value) -> usize {
     match value {
-        Value::Obj(_) => lumen::embed::object_identity(value),
+        Value::Obj(_) => lumen_js::embed::object_identity(value),
         _ => 0,
     }
 }

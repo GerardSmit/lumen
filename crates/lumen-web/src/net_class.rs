@@ -2,7 +2,7 @@
 //! connection once the wrapper exists, the strong references that keep a listening connection
 //! alive, native URL parsing against the shared API base, and event helpers.
 
-use lumen::embed::{Ctx, JsHost, NativeIdentityOwner, OpResult, Value};
+use lumen_js::embed::{Ctx, JsHost, NativeIdentityOwner, OpResult, Value};
 use lumen_bind::{Class, CtorRet, Host};
 use lumen_host::events::{Event, EventTarget};
 use std::collections::HashMap;
@@ -82,7 +82,7 @@ pub(crate) struct ParsedUrl {
 /// Parse a scalar URL against the relevant settings object's API base URL.
 pub(crate) fn parse_url(ctx: &mut Ctx, text: &str) -> Option<ParsedUrl> {
     let base=lumen_host::net::api_base_url(ctx);
-    let text=lumen::well_formed_utf8(text);
+    let text=lumen_js::well_formed_utf8(text);
     let url=lumen_common::url::parse(&text,base.as_deref()).ok()?;
     Some(ParsedUrl {
         href: url.href(),

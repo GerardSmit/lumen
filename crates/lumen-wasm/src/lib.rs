@@ -1,5 +1,5 @@
 //! WebAssembly bindings for the lumen engine: a persistent [`Session`] wrapping one
-//! [`lumen::Engine`], with the wall clock bridged to the host page's `Date.now()` (the engine's
+//! [`lumen_js::Engine`], with the wall clock bridged to the host page's `Date.now()` (the engine's
 //! `SystemTime` fallback panics on wasm32-unknown-unknown).
 
 use wasm_bindgen::prelude::*;
@@ -12,7 +12,7 @@ fn js_clock_ms() -> f64 {
     js_sys::Date::now()
 }
 
-/// The engine's WebAssembly JIT host (see `lumen::set_wasm_jit_host`): instantiate a compiled
+/// The engine's WebAssembly JIT host (see `lumen_js::set_wasm_jit_host`): instantiate a compiled
 /// loop over this module's own memory and function table and append its entry to the table.
 /// Browsers cap *synchronous* compilation on the main thread (Chrome: 4 KB modules), so a larger
 /// loop fails here and stays interpreted — run the engine in a Worker for the full tier.
@@ -80,8 +80,8 @@ pub fn enable_vm_jit_log() {
 
 /// Process-wide set-up every session needs: the wall clock and the JIT host.
 fn init() {
-    lumen::set_host_clock(js_clock_ms);
-    lumen::set_wasm_jit_host(jit_instantiate);
+    lumen_js::set_host_clock(js_clock_ms);
+    lumen_js::set_wasm_jit_host(jit_instantiate);
 }
 
 /// The shared VM's JIT mode (every language on lumen-vm: JS, Luau, Python, GDScript):
@@ -268,7 +268,7 @@ impl Default for PySession {
 /// side is just dropping it and constructing a new one.
 #[wasm_bindgen]
 pub struct Session {
-    engine: lumen::Engine,
+    engine: lumen_js::Engine,
 }
 
 #[wasm_bindgen]
@@ -276,7 +276,7 @@ impl Session {
     #[wasm_bindgen(constructor)]
     pub fn new() -> Session {
         init();
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         // The $262 test harness object is meaningless for an embedder, and its agent machinery
         // needs OS threads (a trap on wasm) — drop it from the global.
         let _ = engine.eval("delete globalThis.$262;", false);
@@ -286,7 +286,7 @@ impl Session {
     /// Turn this realm's JS JIT tiers off (alse) or back to the default (`true`).
     #[wasm_bindgen(js_name = setJit)]
     pub fn set_jit(&mut self, on: bool) {
-        self.engine.set_jit_mode(if on { lumen::JitMode::Hot } else { lumen::JitMode::Disabled });
+        self.engine.set_jit_mode(if on { lumen_js::JitMode::Hot } else { lumen_js::JitMode::Disabled });
     }
 
     /// Evaluate `src` as a script. Returns `{ ok, value?, error?, console: string[] }`:
@@ -303,11 +303,11 @@ impl Session {
             let _ = js_sys::Reflect::set(&out, &JsValue::from_str(k), v);
         };
         match result {
-            Ok(lumen::Completion::Value(v)) => {
+            Ok(lumen_js::Completion::Value(v)) => {
                 set("ok", &JsValue::TRUE);
                 set("value", &JsValue::from_str(&v));
             }
-            Ok(lumen::Completion::Throw { name, message }) => {
+            Ok(lumen_js::Completion::Throw { name, message }) => {
                 set("ok", &JsValue::FALSE);
                 let text = if name.is_empty() {
                     format!("Uncaught: {message}")

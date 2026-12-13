@@ -5,7 +5,7 @@
 //! cache already used by other SameObject collections.
 
 use super::{DomRealm, collections::DomNodeList};
-use lumen::embed::{Ctx, OpResult, Value, WeakValue};
+use lumen_js::embed::{Ctx, OpResult, Value, WeakValue};
 use lumen_html::{NodeId, labels as core_labels};
 use std::rc::Rc;
 
@@ -75,8 +75,8 @@ pub(crate) fn control_labels(
 
 #[cfg(test)]
 mod tests {
-    use lumen::Engine;
-    use lumen::embed::Value;
+    use lumen_js::Engine;
+    use lumen_js::embed::Value;
 
     fn eval(engine: &mut Engine, source: &str) -> String {
         let result = engine.eval_value(source).expect("script parses");

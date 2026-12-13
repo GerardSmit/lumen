@@ -4,7 +4,7 @@
 //! The policy collects `unhandledrejection` / `rejectionhandled` notifications at genuine
 //! checkpoints, keeps the creating realm and the original reason with each one, and lets each host
 //! admit them on its own task source through a registered sink.
-use lumen::embed::{Ctx, RealmHandle, Value, WeakValue};
+use lumen_js::embed::{Ctx, RealmHandle, Value, WeakValue};
 use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
@@ -50,7 +50,7 @@ pub type BrowserRejectionSink = Rc<dyn Fn(&mut Ctx, Vec<BrowserRejectionEvent>, 
 type BrowserRejectionSinks = Rc<RefCell<HashMap<usize, (WeakValue, BrowserRejectionSink)>>>;
 type PendingRejections = Rc<RefCell<VecDeque<BrowserRejectionEvent>>>;
 
-fn browser_realm_key(engine: &mut lumen::Engine, realm: &RealmHandle) -> Option<usize> {
+fn browser_realm_key(engine: &mut lumen_js::Engine, realm: &RealmHandle) -> Option<usize> {
     let key = engine.ctx().object_addr(&realm.global())?;
     engine.host_realm_for_key(key).filter(|registered| registered.same_realm(realm)).map(|_| key)
 }
@@ -99,7 +99,7 @@ pub(crate) fn drain_browser_admission_errors(ctx: &mut Ctx, state: &Rc<RefCell<B
     if errors.count > 1 || errors.overflow {
         let qualifier = if errors.overflow { "at least " } else { "" };
         result.push(
-            lumen::embed::OpError::new(
+            lumen_js::embed::OpError::new(
                 "Error",
                 format!(
                     "{qualifier}{} additional browser rejection task admission failures",
@@ -124,7 +124,7 @@ fn collect_browser_handled(ctx: &mut Ctx, promise: Value, delivery: &BrowserReje
     Some(BrowserRejectionEvent::Handled { owner, promise, reason })
 }
 
-fn collect_browser_rejections(engine: &mut lumen::Engine, delivery: &BrowserRejectionDelivery, pending: &PendingRejections) {
+fn collect_browser_rejections(engine: &mut lumen_js::Engine, delivery: &BrowserRejectionDelivery, pending: &PendingRejections) {
     // The host receives an actual UA task in the Promise's creating realm. Preserve only a weak
     // Promise identity between notifications so an unhandled Promise does not by itself keep a
     // retired document alive.
@@ -370,7 +370,7 @@ impl BrowserRejectionPolicy {
 
     /// Start collecting browser notifications and install the exact handler-attachment hook and
     /// the genuine HTML checkpoint hook. Idempotent.
-    pub fn enable(&mut self, engine: &mut lumen::Engine) {
+    pub fn enable(&mut self, engine: &mut lumen_js::Engine) {
         if self.enabled {
             return;
         }
@@ -407,7 +407,7 @@ impl BrowserRejectionPolicy {
 
     /// Collect, admit through registered sinks and return admission failures for the host to
     /// report. Used by loops that have their own checkpoint instead of the HTML one.
-    pub fn checkpoint(&self, engine: &mut lumen::Engine) -> Vec<Value> {
+    pub fn checkpoint(&self, engine: &mut lumen_js::Engine) -> Vec<Value> {
         collect_browser_rejections(engine, &self.delivery, &self.pending);
         let mut errors = drain_browser_admission_errors(engine.ctx(), &self.errors);
         errors.extend(admit_browser_rejections(engine.ctx(), &self.delivery, &self.pending, &self.sinks));
@@ -415,7 +415,7 @@ impl BrowserRejectionPolicy {
     }
 
     /// Register native task admission for one live realm. The sink must retain its owner weakly.
-    pub fn set_sink(&mut self, engine: &mut lumen::Engine, owner: &RealmHandle, sink: BrowserRejectionSink) {
+    pub fn set_sink(&mut self, engine: &mut lumen_js::Engine, owner: &RealmHandle, sink: BrowserRejectionSink) {
         self.enable(engine);
         if let (Some(key), Some(global)) = (browser_realm_key(engine, owner), engine.ctx().weak_value(&owner.global())) {
             self.delivery.0.borrow_mut().cancelled_realms.retain(|(cancelled, _)| *cancelled != key);
@@ -432,7 +432,7 @@ impl BrowserRejectionPolicy {
     }
 
     /// Take only notifications belonging to one live realm, leaving other realms' events queued.
-    pub fn take_events_for_realm(&self, engine: &mut lumen::Engine, realm: &RealmHandle) -> Vec<BrowserRejectionEvent> {
+    pub fn take_events_for_realm(&self, engine: &mut lumen_js::Engine, realm: &RealmHandle) -> Vec<BrowserRejectionEvent> {
         let Some(key) = browser_realm_key(engine, realm) else {
             return Vec::new();
         };
@@ -456,7 +456,7 @@ impl BrowserRejectionPolicy {
 
     /// Cancel pending notifications and tracking for a realm being retired. A weak global marker
     /// also suppresses promises that reject after this call.
-    pub fn cancel_for_realm(&self, engine: &mut lumen::Engine, realm: &RealmHandle) -> usize {
+    pub fn cancel_for_realm(&self, engine: &mut lumen_js::Engine, realm: &RealmHandle) -> usize {
         let Some(key) = browser_realm_key(engine, realm) else {
             return 0;
         };
@@ -482,7 +482,7 @@ impl BrowserRejectionPolicy {
 
     /// Teardown: detach the handler hook and release every retained payload outside the
     /// `RefCell` borrows, since native owners captured by sinks can run teardown while dropping.
-    pub fn release(&mut self, engine: &mut lumen::Engine) {
+    pub fn release(&mut self, engine: &mut lumen_js::Engine) {
         engine.ctx().set_native_rejection_handled_hook(None);
         let pending = std::mem::take(&mut *self.pending.borrow_mut());
         let sinks = std::mem::take(&mut *self.sinks.borrow_mut());
@@ -502,7 +502,7 @@ struct BrowserSinkDocuments(HashMap<usize, std::rc::Weak<DomRealm>>);
 /// frames, the current root realm otherwise). Idempotent per document.
 pub fn register_document_rejection_sink(
     policy: &mut BrowserRejectionPolicy,
-    engine: &mut lumen::Engine,
+    engine: &mut lumen_js::Engine,
     realm: &Rc<DomRealm>,
 ) -> Result<(), String> {
     let key = Rc::as_ptr(realm) as usize;
@@ -549,7 +549,7 @@ pub fn register_document_rejection_sink(
 /// Admit the document realm's pending notifications as real UA tasks now.
 pub fn queue_document_rejection_events(
     policy: &mut BrowserRejectionPolicy,
-    engine: &mut lumen::Engine,
+    engine: &mut lumen_js::Engine,
     realm: &Rc<DomRealm>,
 ) -> Result<(), String> {
     register_document_rejection_sink(policy, engine, realm)?;
@@ -596,13 +596,13 @@ mod tests {
 
     #[test]
     fn browser_rejection_admission_errors_preserve_first_identity_and_bound_additional_causes() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let state = Rc::new(RefCell::new(BrowserAdmissionErrors::default()));
-        let first = lumen::embed::OpError::new("RangeError", "task quota exhausted").to_value(engine.ctx());
+        let first = lumen_js::embed::OpError::new("RangeError", "task quota exhausted").to_value(engine.ctx());
         let identity = engine.ctx().object_addr(&first);
         record_browser_admission_errors(&state, vec![first]);
         for _ in 0..100 {
-            let error = lumen::embed::OpError::new("Error", "additional task admission failed").to_value(engine.ctx());
+            let error = lumen_js::embed::OpError::new("Error", "additional task admission failed").to_value(engine.ctx());
             record_browser_admission_errors(&state, vec![error]);
         }
         assert_eq!(state.borrow().count, 101);
@@ -615,7 +615,7 @@ mod tests {
         );
         assert!(drain_browser_admission_errors(engine.ctx(), &state).is_empty());
         state.borrow_mut().count = u64::MAX;
-        let first = lumen::embed::OpError::new("Error", "overflow admission").to_value(engine.ctx());
+        let first = lumen_js::embed::OpError::new("Error", "overflow admission").to_value(engine.ctx());
         record_browser_admission_errors(&state, vec![first]);
         assert!(state.borrow().overflow);
         assert_eq!(drain_browser_admission_errors(engine.ctx(), &state).len(), 2);

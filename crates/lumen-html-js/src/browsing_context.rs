@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::realm_services::RealmServices;
-use lumen::embed::{
+use lumen_js::embed::{
     HostRealmScopeError, RealmHandle, WeakValue, WindowProxyDisposition, WindowProxyOperation,
     WindowProxyPolicy,
 };
@@ -1622,7 +1622,7 @@ impl BrowsingContext {
         Ok(context)
     }
 
-    fn make_window_proxy(&self, ctx: &mut Ctx) -> Result<Value, lumen::embed::WindowProxyError> {
+    fn make_window_proxy(&self, ctx: &mut Ctx) -> Result<Value, lumen_js::embed::WindowProxyError> {
         if let Some(proxy) = self
             .window_proxy
             .borrow()
@@ -1637,7 +1637,7 @@ impl BrowsingContext {
                 group: self.group.clone(),
                 metadata: self
                     .metadata_registry()
-                    .ok_or(lumen::embed::WindowProxyError::UnknownRealm)?,
+                    .ok_or(lumen_js::embed::WindowProxyError::UnknownRealm)?,
                 target_metadata: self.proxy_metadata.clone(),
             }),
         )?;
@@ -1912,8 +1912,8 @@ impl BrowsingContext {
             let completion=match ctx.eval_value_in_host_realm_named(&context.realm_handle(),&script,false,Some(&href)) {
                 Ok(Ok(value))=>value,
                 Ok(Err(exception))=>return Err(OpError::thrown(exception)),
-                Err(lumen::embed::HostRealmEvalError::Parse(error))=>return Err(OpError::new("SyntaxError",error.message)),
-                Err(lumen::embed::HostRealmEvalError::Scope(error))=>return Err(host_realm_error(error)),
+                Err(lumen_js::embed::HostRealmEvalError::Parse(error))=>return Err(OpError::new("SyntaxError",error.message)),
+                Err(lumen_js::embed::HostRealmEvalError::Scope(error))=>return Err(host_realm_error(error)),
             };
             if let Value::Str(html)=completion {
                 if !is_active_document(&context,&document) || context.navigation_generation.get()!=generation {return Ok(());}
@@ -2999,7 +2999,7 @@ pub(crate) fn host_realm_error(_: HostRealmScopeError) -> OpError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
 
     fn eval(engine: &mut Engine, source: &str) -> Value {
         match engine.eval_value(source).expect("valid browser test source") {
@@ -3236,7 +3236,7 @@ mod tests {
             super::super::scheduling::queue_task(engine.ctx(), move |ctx| {
                 let global = ctx.global_object();
                 let record = ctx.member_get(&global, "recordFrameAdoptionStep").map_err(OpError::thrown)?;
-                lumen::embed::JsFunction::from_value(record).unwrap().call(ctx, global, &[Value::str(step)])?;
+                lumen_js::embed::JsFunction::from_value(record).unwrap().call(ctx, global, &[Value::str(step)])?;
                 Ok(())
             }).unwrap();
         };

@@ -4,14 +4,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn eval(runtime: &mut Runtime, source: &str) -> lumen::embed::Value {
+fn eval(runtime: &mut Runtime, source: &str) -> lumen_js::embed::Value {
     runtime
         .engine()
         .eval_value(source)
         .unwrap()
         .unwrap_or_else(|error| {
             let message = runtime.engine().ctx().get_member(&error, "stack").ok();
-            if let Some(lumen::embed::Value::Str(message)) = message {
+            if let Some(lumen_js::embed::Value::Str(message)) = message {
                 panic!("{message}");
             }
             panic!("JavaScript threw");
@@ -21,7 +21,7 @@ fn eval(runtime: &mut Runtime, source: &str) -> lumen::embed::Value {
 #[test]
 fn preact_todo() {
     std::thread::Builder::new()
-        .stack_size(lumen::THREAD_STACK_SIZE)
+        .stack_size(lumen_js::THREAD_STACK_SIZE)
         .spawn(|| run("preact.mjs"))
         .unwrap()
         .join()
@@ -31,7 +31,7 @@ fn preact_todo() {
 #[test]
 fn react_todo() {
     std::thread::Builder::new()
-        .stack_size(lumen::THREAD_STACK_SIZE)
+        .stack_size(lumen_js::THREAD_STACK_SIZE)
         .spawn(|| run("react.mjs"))
         .unwrap()
         .join()
@@ -40,11 +40,11 @@ fn react_todo() {
 
 #[test]
 fn event_handler_properties_preserve_listener_order_and_custom_case() {
-    std::thread::Builder::new().stack_size(lumen::THREAD_STACK_SIZE).spawn(|| {
+    std::thread::Builder::new().stack_size(lumen_js::THREAD_STACK_SIZE).spawn(|| {
         let mut runtime = Runtime::new();
         let _realm = lumen_html_js::install(runtime.engine().ctx(), "<button></button>", 32).unwrap();
         let result = eval(&mut runtime, "const b=document.querySelector('button'); const calls=[]; b.addEventListener('click',()=>calls.push('first')); b.onclick=()=>calls.push('old'); b.addEventListener('click',()=>calls.push('last')); b.onclick=()=>{calls.push('new');return false}; const canceled=!b.dispatchEvent(new Event('click',{cancelable:true})); b.onclick=null; b.dispatchEvent(new Event('click')); b.addEventListener('Input',()=>calls.push('custom')); b.dispatchEvent(new Event('input')); b.dispatchEvent(new Event('Input')); canceled && b.onclick===null && ('oninput' in b) && calls.join(',')==='first,new,last,first,last,custom'");
-        assert!(matches!(result, lumen::embed::Value::Bool(true)));
+        assert!(matches!(result, lumen_js::embed::Value::Bool(true)));
     }).unwrap().join().unwrap();
 }
 
@@ -67,7 +67,7 @@ fn run(entry: &str) {
     eval(&mut runtime, &format!("globalThis.result='pending'; import('{path}').then(()=>result='ready',e=>result=String(e)+' '+e.stack)" ));
     runtime.run_until_idle();
     let result = eval(&mut runtime, "result");
-    if let lumen::embed::Value::Str(message) = &result {
+    if let lumen_js::embed::Value::Str(message) = &result {
         assert_eq!(message.as_str(), "ready");
     } else {
         panic!("module did not load");
@@ -82,7 +82,7 @@ fn run(entry: &str) {
                 "keydown",
                 true,
                 true,
-                &[("key", lumen::embed::Value::str(key.to_string()))],
+                &[("key", lumen_js::embed::Value::str(key.to_string()))],
             )
             .unwrap();
         runtime.run_until_idle();
@@ -98,7 +98,7 @@ fn run(entry: &str) {
         "document.querySelector('li').textContent + ':' + document.getElementById('draft').value",
     );
     assert!(
-        matches!(&result, lumen::embed::Value::Str(s) if s.as_str()=="Buy milk:"),
+        matches!(&result, lumen_js::embed::Value::Str(s) if s.as_str()=="Buy milk:"),
         "controlled update failed"
     );
     eval(&mut runtime, "document.activeElement.blur();");

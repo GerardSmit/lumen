@@ -115,7 +115,7 @@ mod tests {
 
     #[test]
     fn opaque_document_cookies_reject_before_host_access() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let realm = crate::install(engine.ctx(), "<body></body>", 64).unwrap();
         realm.set_document_url("https://example.test/");
         realm.set_document_origin(browsing_context::Origin::opaque());

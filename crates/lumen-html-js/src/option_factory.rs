@@ -79,7 +79,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> OpResult<()> {
     let interface_constructor = ctx.class_constructor::<DomOptionElement>();
     let prototype = ctx
         .get_member(&interface_constructor, "prototype")
-        .map_err(|error| OpError::thrown(lumen::embed::abrupt_value(error)))?;
+        .map_err(|error| OpError::thrown(lumen_js::embed::abrupt_value(error)))?;
     let constructor_key = Value::str("constructor");
     let constructor_descriptor = ctx
         .reflect_get_own_property_descriptor(&prototype, &constructor_key)
@@ -98,7 +98,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> OpResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
 
     fn eval(engine: &mut Engine, source: &str) -> Value {
         match engine.eval_value(source).expect("script parses") {

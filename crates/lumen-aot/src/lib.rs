@@ -2,7 +2,7 @@
 //! program, not its source.
 //!
 //! ```ignore
-//! static APP: lumen::Precompiled = lumen_aot::include_js!(
+//! static APP: lumen_js::Precompiled = lumen_aot::include_js!(
 //!     entry = "js/app.mjs",
 //!     node_modules = true,                 // bundle puppeteer-core, ws, @puppeteer/browsers…
 //!     keep_source = ["js/**", "puppeteer-core/**"], // fn.toString() text they send to the page
@@ -10,7 +10,7 @@
 //!
 //! // Under the lumen runtime (node:* builtins, require): see lumen-runtime's
 //! // `Runtime::run_precompiled`. On a bare engine:
-//! let mut engine = lumen::Engine::new();
+//! let mut engine = lumen_js::Engine::new();
 //! engine.set_module_loader(host_loader); // whatever the blob does not contain (node:*)
 //! engine.load_precompiled(&APP)?;
 //! ```
@@ -20,7 +20,7 @@
 //!
 //! ```ignore
 //! #[global_allocator]
-//! static ALLOC: lumen::fastalloc::ClassAlloc = lumen::fastalloc::ClassAlloc;
+//! static ALLOC: lumen_js::fastalloc::ClassAlloc = lumen_js::fastalloc::ClassAlloc;
 //! ```
 //!
 //! # `include_js!`
@@ -65,14 +65,14 @@
 //!   loader at run time), e.g. to drop an optional dynamic-import target.
 //!
 //! Every file is parsed eagerly at compile time, so a syntax error anywhere in the bundle is a
-//! compile error. The expansion is a `lumen::Precompiled` constant expression holding the blob
-//! (a byte-string literal) — see [`lumen::precompiled`] for the format.
+//! compile error. The expansion is a `lumen_js::Precompiled` constant expression holding the blob
+//! (a byte-string literal) — see [`lumen_js::precompiled`] for the format.
 //!
 //! # Precompiled bytecode
 //! Every function the bytecode compiler accepts is compiled at build time and its chunk stored
 //! next to the AST; loading attaches it to the function, so the first call runs on the VM with
 //! no compile at run time. Functions the compiler refuses run on the tree-walker as usual.
-//! `lumen::precompiled::stats()` counts attached chunks and run-time compiles.
+//! `lumen_js::precompiled::stats()` counts attached chunks and run-time compiles.
 //!
 //! # No source text in the binary
 //! The blob holds the parsed AST with all function source text stripped
@@ -95,7 +95,7 @@
 //! and lumen version; the expansion also asserts at compile time that the macro's lumen and the
 //! one this crate links agree on all of them.
 
-pub use lumen::precompiled::Precompiled;
+pub use lumen_js::precompiled::Precompiled;
 pub use lumen_aot_macros::include_js;
 
 mod assets;
@@ -113,7 +113,7 @@ mod walk;
 ///     lumen_aot::build::precompile_to(&out, "js/main.js").unwrap();
 /// }
 /// // main.rs
-/// static APP: lumen::Precompiled = lumen_aot::include_precompiled!("app.aot");
+/// static APP: lumen_js::Precompiled = lumen_aot::include_precompiled!("app.aot");
 /// ```
 pub mod build {
     use std::path::{Path, PathBuf};
@@ -251,9 +251,9 @@ macro_rules! include_precompiled {
 #[doc(hidden)]
 pub const fn __check_versions(format: u32, ast: u32, layout: u64) {
     assert!(
-        format == lumen::precompiled::FORMAT_VERSION
-            && ast == lumen::precompiled::AST_VERSION
-            && layout == lumen::precompiled::LAYOUT_FINGERPRINT,
+        format == lumen_js::precompiled::FORMAT_VERSION
+            && ast == lumen_js::precompiled::AST_VERSION
+            && layout == lumen_js::precompiled::LAYOUT_FINGERPRINT,
         "include_js!: lumen-aot-macros and lumen disagree on the precompiled format; use one lumen version"
     );
 }

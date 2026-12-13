@@ -5,7 +5,7 @@ pub mod bindings {
     use crate::events::{Event, EventInit};
     use crate::messaging::{frozen_array, inherits_global, is_port, member, Owned};
     use crate::webidl::{invalid_arg_type, usv_string};
-    use lumen::embed::{Ctx, NativeIdentityOwner, OpError, OpResult, Value};
+    use lumen_js::embed::{Ctx, NativeIdentityOwner, OpError, OpResult, Value};
     use std::cell::RefCell;
 
     #[class(name = "MessageEvent", extends = Event, hint(js(webidl, invalid_this)))]

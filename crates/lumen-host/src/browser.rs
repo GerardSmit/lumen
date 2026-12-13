@@ -59,7 +59,7 @@ impl Event {
 pub fn arg_value(ctx: &mut Ctx, arg: Arg) -> Result<Value, Value> {
     match arg {
         Arg::Null => Ok(Value::Null),
-        Arg::Data(d) => IntoRet::<lumen::embed::JsHost>::into_ret(d, ctx),
+        Arg::Data(d) => IntoRet::<lumen_js::embed::JsHost>::into_ret(d, ctx),
     }
 }
 

@@ -2,7 +2,7 @@
 use super::*;
 use events::{DomEvent, DomEventTarget};
 use lumen_host::events::EventInit;
-use lumen::embed::JsHost;
+use lumen_js::embed::JsHost;
 use lumen_bind::Host;
 
 #[derive(Default)]
@@ -106,13 +106,13 @@ impl DomPageTransitionEvent {
 
 #[lumen_bind::class(name = "PopStateEvent", extends = DomEvent, hint(js(webidl)))]
 pub(crate) struct DomPopStateEvent { base: DomEvent, state: Value, has_ua_visual_transition: bool }
-impl lumen::embed::NativeIdentityOwner for DomPopStateEvent {
+impl lumen_js::embed::NativeIdentityOwner for DomPopStateEvent {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_identities(&self, id: u64, visit: &mut dyn FnMut(&Value)) {
-        lumen::embed::NativeIdentityOwner::trace_native_identities(&self.base, id, visit);
+        lumen_js::embed::NativeIdentityOwner::trace_native_identities(&self.base, id, visit);
     }
     fn trace_native_values(&self, visit: &mut dyn FnMut(&Value)) {
-        lumen::embed::NativeIdentityOwner::trace_native_values(&self.base, visit);
+        lumen_js::embed::NativeIdentityOwner::trace_native_values(&self.base, visit);
         visit(&self.state);
     }
 }
@@ -296,7 +296,7 @@ impl Drop for PhaseLease {
     }
 }
 
-pub(crate) fn queue_phase(ctx: &mut Ctx, documents: Vec<(Rc<DomRealm>, lumen::embed::RealmHandle)>, unloading: bool) -> OpResult<NavigationPhase> {
+pub(crate) fn queue_phase(ctx: &mut Ctx, documents: Vec<(Rc<DomRealm>, lumen_js::embed::RealmHandle)>, unloading: bool) -> OpResult<NavigationPhase> {
     let phase = NavigationPhase { remaining: Rc::new(Cell::new(documents.len())), accepted: Rc::new(Cell::new(true)) };
     let prompt_shown = Rc::new(Cell::new(false));
     for (document, handle) in documents {
@@ -322,7 +322,7 @@ mod reveal_tests {
 
     #[test]
     fn page_reveal_can_present_partial_document_before_load() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let _document = crate::install(engine.ctx(), "<main></main>", 64).unwrap();
         engine.eval_value("var revealedBeforeLoad = false; onpagereveal = () => { revealedBeforeLoad = document.readyState === 'loading'; }; requestAnimationFrame(() => {});").unwrap().unwrap_or_else(|_| panic!("page reveal test setup threw"));
         assert!(!reveal_pending(engine.ctx()));
@@ -332,7 +332,7 @@ mod reveal_tests {
 
     #[test]
     fn page_reveal_uses_first_real_frame_and_precedes_animation_callbacks() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let document = crate::install(engine.ctx(), "<!doctype html><main></main>", 64).unwrap();
         engine.eval_value(r#"
             var revealOrder = [];
@@ -356,7 +356,7 @@ mod reveal_tests {
 
     #[test]
     fn page_reveal_native_constructor_defaults_and_brand_checks() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let _document = crate::install(engine.ctx(), "<main></main>", 64).unwrap();
         assert!(engine.eval_value(r#"
             (() => {

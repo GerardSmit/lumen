@@ -478,7 +478,7 @@ fn define_css_property_accessor(
         std::rc::Rc::new(move |ctx: &mut Ctx, this: Value, _args: &[Value]| {
             let method = ctx
                 .get_member(&this, "getPropertyValue")
-                .map_err(lumen::embed::abrupt_value)?;
+                .map_err(lumen_js::embed::abrupt_value)?;
             ctx.invoke(method, this, &[Value::str(property)])
         }),
     );
@@ -488,7 +488,7 @@ fn define_css_property_accessor(
         std::rc::Rc::new(move |ctx: &mut Ctx, this: Value, args: &[Value]| {
             let method = ctx
                 .get_member(&this, "setProperty")
-                .map_err(lumen::embed::abrupt_value)?;
+                .map_err(lumen_js::embed::abrupt_value)?;
             let value = match args.first() {
                 Some(Value::Null) => Value::str(""),
                 Some(value) => value.clone(),
@@ -795,10 +795,10 @@ impl DomStyle {
 }
 
 pub(crate) struct ComputedStyleElement(DomNodeIdentity);
-impl<'a> lumen_bind::FromArg<'a, lumen::embed::JsHost> for ComputedStyleElement {
-    fn from_arg(cx: &'a lumen::embed::ArgCx<'_>, value: &'a Value, at: lumen_bind::Slot) -> Result<Self, Value> {
+impl<'a> lumen_bind::FromArg<'a, lumen_js::embed::JsHost> for ComputedStyleElement {
+    fn from_arg(cx: &'a lumen_js::embed::ArgCx<'_>, value: &'a Value, at: lumen_bind::Slot) -> Result<Self, Value> {
         cx.with_ctx(|ctx| ctx.with_instance::<DomElement, _>(value, |_| ()).map_err(|error| error.to_value(ctx)))?;
-        <DomNodeIdentity as lumen_bind::FromArg<'a, lumen::embed::JsHost>>::from_arg(cx, value, at).map(Self)
+        <DomNodeIdentity as lumen_bind::FromArg<'a, lumen_js::embed::JsHost>>::from_arg(cx, value, at).map(Self)
     }
 }
 
@@ -841,7 +841,7 @@ pub(crate) fn get_computed_style(ctx: &mut Ctx, element: ComputedStyleElement, p
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
 
     struct NoText;
     impl lumen_html::paint::TextShaper for NoText {

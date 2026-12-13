@@ -1,7 +1,7 @@
 //! Diffie-Hellman: finite-field DH through `lumen_crypto::backend()`, ECDH and the stateless key
 //! agreement of `crypto.diffieHellman` (EC, X25519, X448, DH).
 
-use lumen::embed::OpError;
+use lumen_js::embed::OpError;
 use lumen_crypto::{backend, DhParams, DH_CHECK_PUBKEY_TOO_LARGE, DH_CHECK_PUBKEY_TOO_SMALL};
 use num_bigint_dig::BigUint;
 

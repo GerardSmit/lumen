@@ -67,7 +67,7 @@ if [ ! -f "$WEB_TOOLING_BENCHMARK_DIR/dist/cli.js" ]; then
 fi
 
 if [ -z "${LUMEN_BIN:-}" ]; then
-  cargo build --release -q -p lumen --bin lumen
+  cargo build --release -q -p lumen-js --bin lumen
   LUMEN_BIN="$ROOT/target/release/lumen"
 fi
 

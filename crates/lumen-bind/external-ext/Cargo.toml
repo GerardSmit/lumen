@@ -12,7 +12,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
-lumen = { path = "../../lumen", features = ["embed"] }
+lumen-js = { path = "../../lumen-js", features = ["embed"] }
 lumen-bind = { path = ".." }
 
 [workspace]

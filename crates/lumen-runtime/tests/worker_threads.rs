@@ -74,7 +74,7 @@ fn blob_worker_registry_denies_other_opaque_partition_and_retired_owner() {
     let ctx = runtime.engine().ctx();
     let global = ctx.global_object();
     let url = match ctx.member_get(&global, "fixtureBlobUrl") {
-        Ok(lumen::embed::Value::Str(url)) => url.to_string(),
+        Ok(lumen_js::embed::Value::Str(url)) => url.to_string(),
         _ => panic!("expected Blob URL"),
     };
     partition.set(2);

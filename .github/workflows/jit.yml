@@ -4,11 +4,11 @@ on:
   push:
     branches: [main]
     paths:
-      - 'crates/lumen/**'
+      - 'crates/lumen-js/**'
       - '.github/workflows/jit.yml'
   pull_request:
     paths:
-      - 'crates/lumen/**'
+      - 'crates/lumen-js/**'
       - '.github/workflows/jit.yml'
 
 permissions:
@@ -41,4 +41,4 @@ jobs:
               "https://raw.githubusercontent.com/mozilla/arewefastyet/${V8_BENCHMARK_REV}/benchmarks/v8-v7/${fixture}" \
               --output "v8-v7/${fixture}"
           done
-      - run: cargo test -p lumen
+      - run: cargo test -p lumen-js

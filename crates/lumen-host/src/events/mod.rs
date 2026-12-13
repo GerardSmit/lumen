@@ -9,7 +9,7 @@
 
 use crate::realm_services::RealmServices;
 use crate::webidl::{invalid_arg_type, invalid_this};
-use lumen::embed::{Ctx, JsFunction, OpError, OpResult, Value, WeakValue};
+use lumen_js::embed::{Ctx, JsFunction, OpError, OpResult, Value, WeakValue};
 use std::rc::Rc;
 
 mod abort;

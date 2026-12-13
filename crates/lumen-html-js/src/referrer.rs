@@ -87,7 +87,7 @@ mod tests {
     use super::*;
     #[test]
     fn specification_window_referrer_metadata_tracks_meta_chronology_and_hyperlink_capture() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let realm = crate::install(engine.ctx(), "<!doctype html><meta id=first name=referrer content=origin><meta id=last name=referrer content=no-referrer><a id=link href=https://destination.test/page target=_self></a>", 128).unwrap();
         realm.set_document_url("https://source.test/path?query#fragment");
         realm.set_navigation_referrer(Some("https://previous.test/"), &[]);
@@ -120,7 +120,7 @@ mod tests {
 
     #[test]
     fn specification_window_iframe_referrer_capture_is_generation_qualified_and_srcdoc_inherits_policy() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let realm = crate::install(engine.ctx(), "<!doctype html><body></body>", 128).unwrap();
         realm.set_document_url("https://parent.test/path?q#fragment");
         engine.eval_value("const iframe=document.createElement('iframe');iframe.id='child';iframe.src='https://child.test/first';iframe.referrerPolicy='origin';document.body.append(iframe)").unwrap().ok().expect("iframe creation");
@@ -145,11 +145,11 @@ mod tests {
     }
     #[test]
     fn specification_language_http_and_meta_insertion_chronology_use_live_parser_and_selectors() {
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let realm = crate::install_live_html(engine.ctx(), "<!doctype html><meta id=languageMeta http-equiv=content-language content='nl extra'><script>0</script><body><span id=target></span></body>", 128).unwrap();
         realm.set_content_language_headers(&[("Content-Language".into(), "fr".into())]).unwrap();
         assert!(realm.next_document_parser_script(engine.ctx()).unwrap().is_some());
-        let check = |engine: &mut lumen::Engine, source: &str| {
+        let check = |engine: &mut lumen_js::Engine, source: &str| {
             let value = engine.eval_value(source).expect("compile real language guard").ok().expect("execute real language guard");
             assert!(matches!(value, Value::Bool(true)), "language guard: {source}");
         };

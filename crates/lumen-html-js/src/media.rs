@@ -1,7 +1,7 @@
 //! HTML audio element state and its owner-local media command queue.
 
 use crate::events::HtmlTargetExt;
-use lumen::embed::{Ctx, Deferred, OpError, OpResult, Value, WeakValue};
+use lumen_js::embed::{Ctx, Deferred, OpError, OpResult, Value, WeakValue};
 use std::{
     collections::{HashMap, VecDeque},
     rc::Rc,
@@ -760,7 +760,7 @@ impl DomHtmlMediaElement {
             #[setter(name = "defaultMuted", coerce, hint(js(ce_reactions)))]
             fn set_default_muted(&self, value: bool) -> OpResult<()> { (self.node()).set_nullable_attribute_core("muted", value.then_some("")) }
     #[getter(name = "crossOrigin")]
-    fn cross_origin(&self) -> OpResult<lumen::embed::Nullable<String>> {
+    fn cross_origin(&self) -> OpResult<lumen_js::embed::Nullable<String>> {
         crate::html_interfaces::reflected_cors(self.node())
     }
     #[setter(name = "crossOrigin", coerce, hint(js(ce_reactions)))]
@@ -1154,7 +1154,7 @@ impl DomHtmlAudioElement {
 
 #[cfg(test)]
 mod tests {
-    use lumen::{embed::Value, Engine};
+    use lumen_js::{embed::Value, Engine};
 
     #[test]
     fn muted_defaults_follow_content_attributes_until_explicit_override_and_survive_adoption() {

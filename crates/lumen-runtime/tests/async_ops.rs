@@ -5,7 +5,7 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use lumen::embed::SendError;
+use lumen_js::embed::SendError;
 use lumen_runtime::Runtime;
 
 static REPORT: Mutex<Vec<String>> = Mutex::new(Vec::new());

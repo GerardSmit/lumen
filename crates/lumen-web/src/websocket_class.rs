@@ -13,7 +13,7 @@ use crate::net_class::{
     text_arg, Connection, Started,
 };
 use crate::websocket::{abandon_socket, close_socket, connect_socket, send_frame};
-use lumen::embed::{Ctx, NativeIdentityOwner, OpError, OpResult, Value};
+use lumen_js::embed::{Ctx, NativeIdentityOwner, OpError, OpResult, Value};
 use lumen_host::events::{node_handler_get, node_handler_set, EventTarget, TargetData};
 use lumen_host::messaging::{CloseEvent, MessageEvent};
 use std::cell::{Cell, RefCell};

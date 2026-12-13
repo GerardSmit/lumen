@@ -8,7 +8,7 @@
 
 Status: design proposal (no code yet). Sources: dotnet/runtime at `5b82fc4` (2026-09-23), lumen
 working tree on `perf/gc-handle` (2026-09-24). Paths prefixed `rt:` are relative to the
-dotnet/runtime root; bare paths are relative to `crates/lumen/src/`.
+dotnet/runtime root; bare paths are relative to `crates/lumen-js/src/`.
 
 ## 1. What .NET runtime-async is
 

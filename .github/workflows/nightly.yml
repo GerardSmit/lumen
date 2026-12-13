@@ -35,7 +35,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Set the nightly version suffix
         run: echo "LUMEN_VERSION_SUFFIX=-nightly (${GITHUB_SHA:0:7})" >> "$GITHUB_ENV"
-      - run: cargo build --release -p lumen --bin lumen
+      - run: cargo build --release -p lumen-js --bin lumen
       - run: cargo build --release -p lumen-cli --bin lumen-cli
       - run: cp target/release/lumen lumen-${{ matrix.target }}
       - run: cp target/release/lumen-cli lumen-cli-${{ matrix.target }}

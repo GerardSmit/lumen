@@ -3,7 +3,7 @@
 //! PSS key restrictions, salt lengths, DER vs IEEE P1363 encoding) into the backend's neutral
 //! schemes. ECDSA and EdDSA run on RustCrypto.
 
-use lumen::embed::OpError;
+use lumen_js::embed::OpError;
 use lumen_crypto::{backend, CryptoError, PssSalt, RsaPadding, RsaScheme};
 use signature::hazmat::{PrehashSigner, PrehashVerifier, RandomizedPrehashSigner};
 use signature::Signer;

@@ -11,11 +11,11 @@ fuzz_target!(|data: &[u8]| {
         let _ = lumen_common::aot::Container::parse(&bytes);
         let _ = lumen_common::aot::NativeContainer::parse(&bytes);
         let _ = lumen_common::target::TargetSpec::decode(&bytes);
-        let blob = lumen::Precompiled::from_bytes(bytes);
+        let blob = lumen_js::Precompiled::from_bytes(bytes);
         let _ = blob.validate();
-        let mut engine = lumen::Engine::new();
+        let mut engine = lumen_js::Engine::new();
         let _ = engine.register_precompiled(&blob);
         drop(engine);
-        lumen::collect_disposed_realms();
+        lumen_js::collect_disposed_realms();
     });
 });

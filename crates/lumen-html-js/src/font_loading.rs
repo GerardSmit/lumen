@@ -4,7 +4,7 @@
 //! parsing, matching, object identity, task settlement, and DOM set membership
 //! remain in the native DOM adapter.
 use super::*;
-use lumen::embed::{
+use lumen_js::embed::{
     Deferred, JsFunction, JsHost, JsObject, OpError, OpResult, Promise, Value, WeakValue,
 };
 use lumen_bind::Host;
@@ -1707,7 +1707,7 @@ pub(crate) struct DomFontFace {
     data: Rc<FaceData>,
 }
 
-impl lumen::embed::NativeIdentityOwner for DomFontFace {
+impl lumen_js::embed::NativeIdentityOwner for DomFontFace {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_identities(&self, _:u64, _: &mut dyn FnMut(&Value)) {}
     fn trace_native_values(&self, visit: &mut dyn FnMut(&Value)) {
@@ -2185,7 +2185,7 @@ pub(crate) struct DomFontFaceSet {
     state: Rc<RefCell<FontFaceSetState>>,
 }
 
-impl lumen::embed::NativeIdentityOwner for DomFontFaceSet {
+impl lumen_js::embed::NativeIdentityOwner for DomFontFaceSet {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_identities(&self, _:u64, _: &mut dyn FnMut(&Value)) {}
     fn trace_native_values(&self, visit: &mut dyn FnMut(&Value)) {
@@ -2785,7 +2785,7 @@ pub(crate) struct DomFontFaceSetIterator {
     seen: RefCell<std::collections::HashSet<u64>>,
 }
 
-impl lumen::embed::NativeIdentityOwner for DomFontFaceSetIterator {
+impl lumen_js::embed::NativeIdentityOwner for DomFontFaceSetIterator {
     const TRACES_NATIVE_VALUES: bool = true;
     fn trace_native_identities(&self, _:u64, _: &mut dyn FnMut(&Value)) {}
     fn trace_native_values(&self, visit: &mut dyn FnMut(&Value)) {
@@ -2829,13 +2829,13 @@ pub(crate) struct DomFontFaceSetLoadEvent {
     font_faces: Value,
 }
 
-impl lumen::embed::NativeIdentityOwner for DomFontFaceSetLoadEvent {
+impl lumen_js::embed::NativeIdentityOwner for DomFontFaceSetLoadEvent {
     const TRACES_NATIVE_VALUES:bool=true;
     fn trace_native_identities(&self,epoch:u64,visit:&mut dyn FnMut(&Value)) {
-        lumen::embed::NativeIdentityOwner::trace_native_identities(&self.base,epoch,visit);
+        lumen_js::embed::NativeIdentityOwner::trace_native_identities(&self.base,epoch,visit);
     }
     fn trace_native_values(&self,visit:&mut dyn FnMut(&Value)) {
-        lumen::embed::NativeIdentityOwner::trace_native_values(&self.base,visit);
+        lumen_js::embed::NativeIdentityOwner::trace_native_values(&self.base,visit);
         visit(&self.font_faces);
     }
 }
@@ -3075,7 +3075,7 @@ impl FontLoading {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::Engine;
+    use lumen_js::Engine;
     use lumen_runtime::Runtime;
 
     #[test]

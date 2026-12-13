@@ -13,8 +13,8 @@ Every Rust block below is quoted from a test that compiles and runs:
 
 | Language | Test file | Run with |
 |---|---|---|
-| JS engine | [`crates/lumen/tests/embed_guide.rs`](../crates/lumen/tests/embed_guide.rs) | `cargo test -p lumen --no-default-features --features embed,compiler --test embed_guide` |
-| JS heap budget | [`crates/lumen/tests/embed_guide_heap.rs`](../crates/lumen/tests/embed_guide_heap.rs) | `cargo test -p lumen --no-default-features --features embed,compiler --test embed_guide_heap` |
+| JS engine | [`crates/lumen-js/tests/embed_guide.rs`](../crates/lumen-js/tests/embed_guide.rs) | `cargo test -p lumen-js --no-default-features --features embed,compiler --test embed_guide` |
+| JS heap budget | [`crates/lumen-js/tests/embed_guide_heap.rs`](../crates/lumen-js/tests/embed_guide_heap.rs) | `cargo test -p lumen-js --no-default-features --features embed,compiler --test embed_guide_heap` |
 | JS event loop | [`crates/lumen-runtime/tests/embed_guide.rs`](../crates/lumen-runtime/tests/embed_guide.rs) | `cargo test -p lumen-runtime --test embed_guide` |
 | Python | [`crates/lumen-py/tests/embed_guide.rs`](../crates/lumen-py/tests/embed_guide.rs) | `cargo test -p lumen-py --test embed_guide` |
 | Luau | [`crates/lumen-luau/tests/embed_guide.rs`](../crates/lumen-luau/tests/embed_guide.rs) | `cargo test -p lumen-luau --test embed_guide` |
@@ -85,7 +85,7 @@ budget for the interpreter underneath, not a limit you tune. JS has `set_max_dep
 the completion value as text or the thrown error's name and message. A syntax error is the
 `ParseError` of the outer `Result`.
 
-<!-- from: crates/lumen/tests/embed_guide.rs -->
+<!-- from: crates/lumen-js/tests/embed_guide.rs -->
 ```rust
 fn evaluate_a_script() {
     on_big_stack(|| {
@@ -101,7 +101,7 @@ fn evaluate_a_script() {
 
 `Completion::Throw` is a script error as data:
 
-<!-- from: crates/lumen/tests/embed_guide.rs -->
+<!-- from: crates/lumen-js/tests/embed_guide.rs -->
 ```rust
 fn errors_come_back_as_data() {
     on_big_stack(|| {
@@ -123,7 +123,7 @@ completion, `Ok(Err(v))` for a throw, `Err(ParseError)` for a syntax error), and
 microtask queue to you: call `engine.run_microtasks()` when you want promise jobs to run. A `Value`
 has no `Debug`, so check it with `is_ok()` or a `match`, not `unwrap`.
 
-<!-- from: crates/lumen/tests/embed_guide.rs -->
+<!-- from: crates/lumen-js/tests/embed_guide.rs -->
 ```rust
 fn the_caller_owns_the_microtask_queue() {
     on_big_stack(|| {
@@ -144,7 +144,7 @@ fn the_caller_owns_the_microtask_queue() {
 
 A promise that rejects with no handler is collected, not printed:
 
-<!-- from: crates/lumen/tests/embed_guide.rs -->
+<!-- from: crates/lumen-js/tests/embed_guide.rs -->
 ```rust
 fn unhandled_rejections_are_collected() {
     on_big_stack(|| {
@@ -166,7 +166,7 @@ A `Value` is `Undefined`, `Null`, `Bool`, `Num`, `BigInt`, `Str`, `Sym` or `Obj`
 the `Ctx` (the interpreter), which reads and writes object members, builds objects, parses JSON and
 makes errors.
 
-<!-- from: crates/lumen/tests/embed_guide.rs -->
+<!-- from: crates/lumen-js/tests/embed_guide.rs -->
 ```rust
 fn call_a_function_from_rust() {
     on_big_stack(|| {
@@ -192,7 +192,7 @@ fn call_a_function_from_rust() {
 A thrown value comes back as the `Err` of `call_function`, with the error object's `name` and
 `message` readable through `get_member`:
 
-<!-- from: crates/lumen/tests/embed_guide.rs -->
+<!-- from: crates/lumen-js/tests/embed_guide.rs -->
 ```rust
 fn read_a_thrown_error() {
     on_big_stack(|| {
@@ -215,7 +215,7 @@ fn read_a_thrown_error() {
 
 Objects are built on the `Ctx`:
 
-<!-- from: crates/lumen/tests/embed_guide.rs -->
+<!-- from: crates/lumen-js/tests/embed_guide.rs -->
 ```rust
 fn build_and_read_objects() {
     on_big_stack(|| {
@@ -241,7 +241,7 @@ fn build_and_read_objects() {
 `lumen::embed::abrupt_value(ctx, abrupt)` turns the interpreter's internal `Abrupt` (what a native
 gets back when it calls script code) into a `Value`:
 
-<!-- from: crates/lumen/tests/embed_guide.rs -->
+<!-- from: crates/lumen-js/tests/embed_guide.rs -->
 ```rust
 fn abrupt_completions_convert_to_values() {
     on_big_stack(|| {
@@ -267,7 +267,7 @@ The `lumen-bind` route is the one to use: declare once, install with `engine.def
 `JsFunction`, `Promise` and `SyncFn` (mark such an op `only(js)` when the module is also installed
 in another language); `State<T>` and `Callback` are neutral:
 
-<!-- from: crates/lumen/tests/embed_guide.rs -->
+<!-- from: crates/lumen-js/tests/embed_guide.rs -->
 ```rust
 #[lumen_bind::module(name = "host")]
 pub mod host {
@@ -283,7 +283,7 @@ pub mod host {
     }
 }
 ```
-<!-- from: crates/lumen/tests/embed_guide.rs -->
+<!-- from: crates/lumen-js/tests/embed_guide.rs -->
 ```rust
 fn natives_declared_with_lumen_bind() {
     on_big_stack(|| {
@@ -305,7 +305,7 @@ A hand-written native is a `fn(&mut Ctx, Value, &[Value]) -> Result<Value, Value
 `engine.define_global(name, length, fn)`. Use it only when nothing in `lumen-bind` fits: it has no
 argument checking, names or signature of its own.
 
-<!-- from: crates/lumen/tests/embed_guide.rs -->
+<!-- from: crates/lumen-js/tests/embed_guide.rs -->
 ```rust
 fn host_add(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     match args {
@@ -314,7 +314,7 @@ fn host_add(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value>
     }
 }
 ```
-<!-- from: crates/lumen/tests/embed_guide.rs -->
+<!-- from: crates/lumen-js/tests/embed_guide.rs -->
 ```rust
 fn a_bare_native_function() {
     on_big_stack(|| {
@@ -342,7 +342,7 @@ fn a_bare_native_function() {
   over throws a catchable `RangeError` (`set_heap_limit_fatal` terminates instead);
   `heap_limit_hit()` and `Engine::heap_bytes()` report it.
 
-<!-- from: crates/lumen/tests/embed_guide.rs -->
+<!-- from: crates/lumen-js/tests/embed_guide.rs -->
 ```rust
 fn stop_a_script_from_another_thread() {
     on_big_stack(|| {
@@ -362,7 +362,7 @@ fn stop_a_script_from_another_thread() {
     });
 }
 ```
-<!-- from: crates/lumen/tests/embed_guide.rs -->
+<!-- from: crates/lumen-js/tests/embed_guide.rs -->
 ```rust
 fn bound_the_call_depth() {
     on_big_stack(|| {
@@ -378,12 +378,12 @@ fn bound_the_call_depth() {
 
 The heap budget test is its own binary because it installs the global allocator:
 
-<!-- from: crates/lumen/tests/embed_guide_heap.rs -->
+<!-- from: crates/lumen-js/tests/embed_guide_heap.rs -->
 ```rust
 #[global_allocator]
 static ALLOC: ClassAlloc = ClassAlloc;
 ```
-<!-- from: crates/lumen/tests/embed_guide_heap.rs -->
+<!-- from: crates/lumen-js/tests/embed_guide_heap.rs -->
 ```rust
 fn heap_budget() {
     std::thread::Builder::new()

@@ -1,6 +1,6 @@
 use super::*;
-use lumen::Engine;
-use lumen::embed::Value;
+use lumen_js::Engine;
+use lumen_js::embed::Value;
 use lumen_runtime::Runtime;
 use std::{cell::RefCell, rc::Rc};
 

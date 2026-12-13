@@ -6,7 +6,7 @@
 //! directly from the live Element each time.
 
 use super::{dom_error, error_reporting, event_content_handlers, forms, DomNode, DomRealm};
-use lumen::embed::{Ctx, Nullable, OpError, OpResult, This, Value, WeakValue};
+use lumen_js::embed::{Ctx, Nullable, OpError, OpResult, This, Value, WeakValue};
 use lumen_html::{Error, Namespace, NodeId, NodeKind};
 use std::rc::Rc;
 
@@ -651,10 +651,10 @@ fn missing_attribute(ctx: &mut Ctx, name: &str) -> OpError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen::Completion;
+    use lumen_js::Completion;
     use lumen_runtime::Runtime;
 
-    fn eval_value_or_panic(engine: &mut lumen::Engine, source: &str, contract: &str) -> Value {
+    fn eval_value_or_panic(engine: &mut lumen_js::Engine, source: &str, contract: &str) -> Value {
         match engine.eval_value(source) {
             Ok(Ok(value)) => value,
             Ok(Err(thrown)) => match engine.describe_throw(thrown) {

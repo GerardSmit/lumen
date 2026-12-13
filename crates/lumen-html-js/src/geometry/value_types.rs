@@ -1,6 +1,6 @@
 //! Typed homogeneous geometry values. Numerical operations live in lumen-common.
 use super::{DomRect, DomRectReadOnly};
-use lumen::embed::{CloneBrand, Ctx, JsHost, OpError, OpResult, TaKind, Value};
+use lumen_js::embed::{CloneBrand, Ctx, JsHost, OpError, OpResult, TaKind, Value};
 use lumen_bind::This;
 use lumen_common::dom_geometry::{self as core, Matrix, Point};
 use lumen_host::realm_services::RealmServices;
