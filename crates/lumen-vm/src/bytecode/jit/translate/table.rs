@@ -318,6 +318,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         let hi = self.fb.binary(BinaryOp::Band, w, npm);
         let pm = self.i64c(lay.payload_mask as i64);
         let pay = self.fb.binary(BinaryOp::Band, w, pm);
+        // The tags that store a tag and a payload release the register's old value at one place.
+        let mut commit: Option<Block> = None;
         for (t, &bw) in lay.by_tag.iter().enumerate().take(64) {
             let unique = lay.by_tag.iter().filter(|&&x| x == bw).count() == 1;
             if t as u8 == lay.num_tag || bw == lay.hole || !unique {
@@ -337,20 +339,31 @@ impl<L: Lang> Tr<'_, '_, L> {
             let next = self.fb.create_block();
             self.fb.brif(eq, hit, &[], next, &[]);
             self.fb.switch_to_block(hit);
-            if handle {
-                let ptr = if PTR == Type::I64 { pay } else { self.fb.convert(ConvOp::Wrap, PTR, pay) };
-                self.rc_inc_ptr(ptr);
-            }
-            self.drop_reg(a);
-            let s = self.slots();
-            if handle {
-                self.fb.store(MemKind::I64, s, pay, Self::roff(a) + PAYLOAD);
-            } else if t as u8 == bt {
+            if t as u8 == bt {
+                self.drop_reg(a);
+                let s = self.slots();
                 let byte = self.fb.convert(ConvOp::Wrap, Type::I32, pay);
                 self.fb.store(MemKind::I32U8, s, byte, Self::roff(a) + Self::BOOL);
+                self.store_tag(a, t as u8);
+                self.fb.jump(join, &[]);
+            } else {
+                if handle {
+                    let ptr = if PTR == Type::I64 { pay } else { self.fb.convert(ConvOp::Wrap, PTR, pay) };
+                    self.rc_inc_ptr(ptr);
+                }
+                let cb = match commit {
+                    Some(cb) => cb,
+                    None => {
+                        let cb = self.fb.create_block();
+                        self.fb.append_block_param(cb, Type::I32);
+                        self.fb.append_block_param(cb, Type::I64);
+                        commit = Some(cb);
+                        cb
+                    }
+                };
+                let tv = self.i32c(t as i64);
+                self.fb.jump(cb, &[tv, pay]);
             }
-            self.store_tag(a, t as u8);
-            self.fb.jump(join, &[]);
             self.fb.switch_to_block(next);
         }
         self.fb.mark_cold();
@@ -364,6 +377,16 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.store(MemKind::I64, s, w0, Self::roff(a));
         self.fb.store(MemKind::I64, s, w1, Self::roff(a) + 8);
         self.fb.jump(join, &[]);
+        if let Some(cb) = commit {
+            self.fb.switch_to_block(cb);
+            let tv = self.fb.block_params(cb)[0];
+            let pv = self.fb.block_params(cb)[1];
+            self.drop_reg(a);
+            let s = self.slots();
+            self.fb.store(MemKind::I64, s, pv, Self::roff(a) + PAYLOAD);
+            self.fb.store(MemKind::I32U8, s, tv, Self::roff(a));
+            self.fb.jump(join, &[]);
+        }
     }
 
     /// `SetIndex a, b, c` with the element written inline (the old word released after).
@@ -549,18 +572,17 @@ impl<L: Lang> Tr<'_, '_, L> {
         let ent = self.field_entry(&fs, insn, h, slow);
         let vt = self.fb.load(MemKind::I32U8, ent, fs.val);
 
+        let copy = self.fb.create_block();
         let nilb = self.fb.create_block();
         let some = self.fb.create_block();
         let is_nil = self.is_tag(vt, self.spec.nil_tag);
         self.fb.brif(is_nil, nilb, &[], some, &[]);
+        // A nil entry copies like any trivial value once the table is known to miss for it.
         self.fb.switch_to_block(nilb);
         self.zeros_ok(h, ts.miss_ok, slow);
-        self.drop_reg(a);
-        self.store_tag(a, self.spec.nil_tag);
-        self.fb.jump(join, &[]);
+        self.fb.jump(copy, &[]);
 
         self.fb.switch_to_block(some);
-        let copy = self.fb.create_block();
         let other = self.fb.create_block();
         let triv = self.in_mask(self.spec.trivial, vt);
         self.fb.brif(triv, copy, &[], other, &[]);
@@ -1016,6 +1038,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let handles = self.inline_handles_of(lay);
         let bt = <L::Value as VmValue>::BOOL_TAG;
         let mut seen: Vec<u64> = Vec::new();
+        let mut handle_dec: Option<Block> = None;
         for pass in 0..2 {
             for t in 0..lay.by_tag.len().min(64) {
                 let tagw = lay.by_tag[t];
@@ -1035,30 +1058,40 @@ impl<L: Lang> Tr<'_, '_, L> {
                     self.fb.switch_to_block(next);
                     continue;
                 }
-                let hit = self.fb.create_block();
-                self.fb.brif(is, hit, &[], next, &[]);
-                self.fb.switch_to_block(hit);
-                let rc = self.spec.rc.expect("rc spec");
-                let (mk, ty) = if rc.wide { (MemKind::I64, Type::I64) } else { (MemKind::I32, Type::I32) };
-                let ptr = self.i64_to_ptr(ptr);
-                let n = self.fb.load_with(mk, ptr, rc.offset, lumen_codegen::MemFlags::new(super::RC_CLASS));
-                let one = self.fb.iconst(ty, 1);
-                let mut last = self.fb.icmp(IntCC::Ule, n, one);
-                if rc.sticky {
-                    let max = self.fb.iconst(ty, -1);
-                    let stuck = self.fb.icmp(IntCC::Eq, n, max);
-                    last = self.fb.binary(BinaryOp::Bor, last, stuck);
-                }
-                let dec = self.fb.create_block();
-                self.fb.brif(last, rel, &[], dec, &[]);
-                self.fb.switch_to_block(dec);
-                let n1 = self.fb.binary(BinaryOp::Isub, n, one);
-                self.fb.store_with(mk, ptr, n1, rc.offset, lumen_codegen::MemFlags::new(super::RC_CLASS));
-                self.fb.jump(join, &[]);
+                let hd = match handle_dec {
+                    Some(b) => b,
+                    None => {
+                        let b = self.fb.create_block();
+                        handle_dec = Some(b);
+                        b
+                    }
+                };
+                self.fb.brif(is, hd, &[], next, &[]);
                 self.fb.switch_to_block(next);
             }
         }
         self.fb.jump(rel, &[]);
+        if let Some(hd) = handle_dec {
+            // Every counted handle tag shares the decrement.
+            self.fb.switch_to_block(hd);
+            let rc = self.spec.rc.expect("rc spec");
+            let (mk, ty) = if rc.wide { (MemKind::I64, Type::I64) } else { (MemKind::I32, Type::I32) };
+            let ptr = self.i64_to_ptr(ptr);
+            let n = self.fb.load_with(mk, ptr, rc.offset, lumen_codegen::MemFlags::new(super::RC_CLASS));
+            let one = self.fb.iconst(ty, 1);
+            let mut last = self.fb.icmp(IntCC::Ule, n, one);
+            if rc.sticky {
+                let max = self.fb.iconst(ty, -1);
+                let stuck = self.fb.icmp(IntCC::Eq, n, max);
+                last = self.fb.binary(BinaryOp::Bor, last, stuck);
+            }
+            let dec = self.fb.create_block();
+            self.fb.brif(last, rel, &[], dec, &[]);
+            self.fb.switch_to_block(dec);
+            let n1 = self.fb.binary(BinaryOp::Isub, n, one);
+            self.fb.store_with(mk, ptr, n1, rc.offset, lumen_codegen::MemFlags::new(super::RC_CLASS));
+            self.fb.jump(join, &[]);
+        }
         self.fb.switch_to_block(rel);
         let f = self.helper(words.release as usize, &[Type::I64], None);
         self.fb.call_fn(f, &[old]);

@@ -113,12 +113,10 @@ wait for that, and there is no DAP adapter for JS yet.
 
 ## Python
 
-`lumen-cli dap --lang py` runs the program on the shared loop (it sets `LUMEN_PY_LOOP=shared`;
-the build needs `lumen-py`'s `shared-loop` feature, which `lumen-dap/python` turns on). The
+`lumen-cli dap --lang py` runs the program on the shared loop. The
 adapter is `crates/lumen-dap/src/python.rs`. Conditions and watches are Python expressions
 evaluated with `eval` over the frame's locals. Code registers with the debugger on its first
-call, so a breakpoint in a function that has not run yet shows as unverified until then. Code
-that stays on the legacy interpreter (more than 250 registers) is invisible to the debugger.
+call, so a breakpoint in a function that has not run yet shows as unverified until then.
 `sys.settrace` and the debugger share the same trap op and twins (see "Python `sys.settrace`
 on the same mechanism" in [lumen-vm.md](lumen-vm.md)).
 

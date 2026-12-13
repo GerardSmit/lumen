@@ -184,7 +184,7 @@ pub mod _testcapi {
     /// get_recursion_depth() -> int
     #[op]
     fn get_recursion_depth(it: &mut Interp) -> i64 {
-        it.frames.len() as i64
+        it.py_depth() as i64
     }
 
     #[init]

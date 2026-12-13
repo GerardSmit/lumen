@@ -1,6 +1,6 @@
 //! `impl Lang for Interp`: Python's values, fast paths and runtime on the shared loop. Fast
 //! hooks cover exact ints, floats, strings, lists, tuples and globals; everything else calls
-//! the runtime operations the legacy interpreter uses (`binary_op`, `compare_op`, `get_attr`,
+//! the runtime operations (`binary_op`, `compare_op`, `get_attr`,
 //! `getitem`, `call`, ...).
 
 use std::cell::Cell;
@@ -8,7 +8,7 @@ use std::cell::Cell;
 use lumen_vm::bytecode::{
     ArithOp, CallOther, Callee, Closure, CmpOp, ExtCtx, ExtFlow, Lang, NativeCall, NativeRet, Site, Thread, VmError,
 };
-use lumen_vm::bytecode::jit::{CallSpec, ExtJit, IntDivSpec, IntRound, JitMode, JitSpec, RcSpec, Truth};
+use lumen_vm::bytecode::jit::{CallSpec, ExtJit, IntDivSpec, IntRound, JitSpec, RcSpec, Truth};
 use lumen_vm::bytecode::Insn;
 use lumen_vm::exec::IcSlot;
 use lumen_vm::heap::GcBox;
@@ -125,6 +125,7 @@ impl Lang for Interp {
         int_tag: Some(5),
         num_ints: false,
         int_div: Some(IntDivSpec { div: ArithOp::IDiv, round: IntRound::Floor }),
+        float_mod: None,
         vector: None,
     });
 
@@ -133,19 +134,6 @@ impl Lang for Interp {
     const JIT_FAST_HOOKS: bool = true;
     const JIT_SLOT_FIELD: Option<lumen_vm::bytecode::jit::SlotSpec<PyIc>> = Some(super::jit_field::SPEC);
     const JIT_SLOT_GLOBAL: Option<lumen_vm::bytecode::jit::SlotSpec<PyIc>> = Some(super::global_ic::SPEC);
-
-    /// Off unless `LUMEN_VM_JIT` asks for it: attribute, method and native-call sites run
-    /// through helpers that write every register back first (`JIT_FRAME_VISIBLE`), which costs
-    /// more than the interpreter's inline caches, so attribute- and call-heavy code runs slower
-    /// compiled. Python objects have no IR field emitter (`JIT_FIELD`) yet.
-    fn jit_mode(&self) -> JitMode {
-        static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *SET.get_or_init(|| std::env::var_os("LUMEN_VM_JIT").is_some()) {
-            JitMode::from_env()
-        } else {
-            JitMode::Off
-        }
-    }
 
     /// Frame introspection reads the locals and cells (`shared_snapshot`), not the operand stack.
     fn jit_visible(p: &lumen_vm::bytecode::Proto<Self>) -> usize {
@@ -299,7 +287,7 @@ impl Lang for Interp {
             return r;
         }
         // `local += x`: the local's own reference is released first, so a uniquely held `str`
-        // grows in place (the legacy loop's `str_append_in_place`).
+        // grows in place.
         if let (Some(slot), ArithOp::Add, Value::Obj(ao)) = (same, op, &a) {
             if let (Kind::Str(ax), Some(by), true) = (&ao.kind, b.as_pystr(), ao.cls.is_none()) {
                 self.check_str_len(ax.s.len() + by.s.len()).map_err(err)?;

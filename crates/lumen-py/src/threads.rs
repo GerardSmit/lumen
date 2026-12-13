@@ -21,7 +21,7 @@
 //! asynchronous signals.
 
 use crate::object::*;
-use crate::vm::{dict_get_str, Frame, Interp};
+use crate::vm::{dict_get_str, Interp};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -162,11 +162,8 @@ impl Gil {
 
 /// What a thread keeps in the interpreter while it runs and parks while it does not.
 pub struct ThreadState {
-    frames: Vec<Frame>,
-    #[cfg(feature = "shared-loop")]
     segs: Vec<crate::shared::Seg>,
     handled: Option<Obj>,
-    yielded: Option<Frame>,
     no_tb: bool,
     repr_stack: Vec<usize>,
     ret_val: Value,
@@ -308,11 +305,8 @@ impl Interp {
 
     fn take_thread_state(&mut self) -> ThreadState {
         ThreadState {
-            frames: std::mem::take(&mut self.frames),
-            #[cfg(feature = "shared-loop")]
             segs: std::mem::take(&mut self.sh.segs),
             handled: self.handled.take(),
-            yielded: self.yielded.take(),
             no_tb: std::mem::replace(&mut self.no_tb, false),
             repr_stack: std::mem::take(&mut self.repr_stack),
             ret_val: std::mem::replace(&mut self.ret_val, Value::None),
@@ -321,13 +315,8 @@ impl Interp {
     }
 
     fn put_thread_state(&mut self, s: ThreadState) {
-        self.frames = s.frames;
-        #[cfg(feature = "shared-loop")]
-        {
-            self.sh.segs = s.segs;
-        }
+        self.sh.segs = s.segs;
         self.handled = s.handled;
-        self.yielded = s.yielded;
         self.no_tb = s.no_tb;
         self.repr_stack = s.repr_stack;
         self.ret_val = s.ret_val;
@@ -486,10 +475,8 @@ impl Interp {
         }
         drop(func);
         self.handled = None;
-        self.yielded = None;
         self.context = None;
         self.ret_val = Value::None;
-        self.frames.clear();
         self.repr_stack.clear();
         let sentinel = self.threads.sentinels.remove(&ident);
         crate::builtins::threadm::_thread::thread_finished(self, ident, sentinel);
@@ -503,14 +490,8 @@ impl Interp {
             out.push((lumen_os::thread::ident(), top));
         }
         for (ident, state) in &self.threads.parked {
-            let back = (!state.frames.is_empty()).then(|| self.frame_chain_snapshot(&state.frames));
-            #[cfg(feature = "shared-loop")]
-            if let Some(fr) = self.seg_top_snapshot(&state.segs, state.frames.len()) {
-                out.push((*ident, self.snapshot_frame_object(fr, back)));
-                continue;
-            }
-            if let Some(b) = back {
-                out.push((*ident, b));
+            if let Some(fr) = self.seg_top_snapshot(&state.segs) {
+                out.push((*ident, self.snapshot_frame_object(fr, None)));
             }
         }
         out

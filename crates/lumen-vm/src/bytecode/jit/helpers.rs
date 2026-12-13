@@ -96,6 +96,16 @@ pub(super) unsafe extern "C" fn h_drop<L: Lang>(f: *mut Frame<L>, r: u32) {
     *(*f).slots.offset(r as i32 as isize) = Default::default();
 }
 
+/// [`h_drop`] for the slots `base + i` of each bit `i` set in `mask`.
+pub(super) unsafe extern "C" fn h_drop_mask<L: Lang>(f: *mut Frame<L>, base: u32, mask: u64) {
+    let mut m = mask;
+    while m != 0 {
+        let i = m.trailing_zeros();
+        m &= m - 1;
+        *(*f).slots.add(base as usize + i as usize) = Default::default();
+    }
+}
+
 /// Finish the return of the innermost frame, which exited with `word` (`EXIT_RETURN`) after a
 /// direct call from native code: its results placed as the caller wants them, the frame popped.
 pub(super) unsafe extern "C" fn h_finish<L: Lang>(f: *mut Frame<L>, word: u64) {
@@ -522,17 +532,17 @@ pub(super) unsafe extern "C" fn h_ext<L: Lang>(f: *mut Frame<L>, pc: u32) -> u32
         pc,
         insn,
     };
-    let branch = match L::jit_ext(&insn) {
+    let mark = super::hint::mark(th);
+    let flow = lang.ext(th, cx);
+    super::hint::unmark(th, mark);
+    let branch = || match L::jit_ext(&insn) {
         super::ExtJit::Call { branch, .. } => branch,
         super::ExtJit::LeafBranch { branch, .. } => Some(branch),
         _ => None,
     };
-    let mark = super::hint::mark(th);
-    let flow = lang.ext(th, cx);
-    super::hint::unmark(th, mark);
     let r = match flow {
         Ok(ExtFlow::Next) => 0,
-        Ok(ExtFlow::Jump(t)) if Some(t) == branch => 3,
+        Ok(ExtFlow::Jump(t)) if Some(t) == branch() => 3,
         Ok(_) => {
             let e = lang.vm_error(VmError::BadOp(insn.opcode()));
             return fail(f, th, e);
@@ -549,6 +559,8 @@ pub(super) type H1<L> = unsafe extern "C" fn(*mut Frame<L>, u32) -> u32;
 pub(super) type H2<L> = unsafe extern "C" fn(*mut Frame<L>, u32, u32) -> u32;
 /// `h_drop`.
 pub(super) type HDrop<L> = unsafe extern "C" fn(*mut Frame<L>, u32);
+/// `h_drop_mask`.
+pub(super) type HDropMask<L> = unsafe extern "C" fn(*mut Frame<L>, u32, u64);
 /// `h_finish`.
 pub(super) type HFinish<L> = unsafe extern "C" fn(*mut Frame<L>, u64);
 

@@ -44,11 +44,6 @@ impl Adapter for Python {
         if let Some(cwd) = args["cwd"].as_str().filter(|s| !s.is_empty()) {
             std::env::set_current_dir(cwd).map_err(|e| format!("{cwd}: {e}"))?;
         }
-        // The debugger works on the shared loop only.
-        std::env::set_var("LUMEN_PY_LOOP", "shared");
-        if !lumen_py::shared::enabled() {
-            return Err("the shared loop was already turned off in this process".into());
-        }
         self.program = program.to_string();
         self.args = args["args"]
             .as_array()

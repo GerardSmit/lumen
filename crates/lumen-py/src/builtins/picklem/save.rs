@@ -152,7 +152,7 @@ impl<'a> Pk<'a> {
 
     fn enter(&self, it: &mut Interp) -> R<()> {
         let d = self.p.depth.get() + 1;
-        if it.frames.len() + d >= it.recursion_limit || lumen_common::stack::exhausted() {
+        if it.py_depth() + d >= it.recursion_limit || lumen_common::stack::exhausted() {
             return Err(it.new_exc_str("RecursionError", "maximum recursion depth exceeded while pickling an object"));
         }
         self.p.depth.set(d);

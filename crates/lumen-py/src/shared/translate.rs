@@ -2,7 +2,7 @@
 //!
 //! The front end (lexer, parser, symbol tables, compiler) is unchanged; each code object is
 //! translated on its function's first call. Registers: the code's locals (`varnames`, in
-//! `bind_frame`'s order) first, then its cells (`cellvars`, then `freevars`), then the operand
+//! `bind_into`'s order) first, then its cells (`cellvars`, then `freevars`), then the operand
 //! stack (depth `d` is register `sbase + d`), then one scratch register.
 //!
 //! The operand stack is simulated: an entry is a register it lives in (a local's own register,
@@ -268,7 +268,7 @@ fn has(set: &[u64], i: usize) -> bool {
     set.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 != 0)
 }
 
-/// Why a code object stays on the legacy interpreter, or its prototype.
+/// The prototype of a code object, or why it does not translate.
 pub fn translate(code: &Rc<Code>) -> Result<Proto<Interp>, String> {
     let nlocals = code.varnames.len();
     let ncells = code.cellvars.len() + code.freevars.len();

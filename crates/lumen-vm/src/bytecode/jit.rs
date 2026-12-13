@@ -148,6 +148,8 @@ pub struct JitSpec {
     pub num_ints: bool,
     /// Integer division native code does inline (with [`JitSpec::int_tag`]).
     pub int_div: Option<IntDivSpec>,
+    /// What `Lang::arith_num` of `Mod` computes, if native code can do it inline.
+    pub float_mod: Option<FloatMod>,
     /// Float vectors held inline in the value, whose arithmetic native code does as SIMD.
     pub vector: Option<VecSpec>,
 }
@@ -196,6 +198,17 @@ impl IntDivSpec {
     pub fn covers(&self, op: Op) -> bool {
         ArithOp::of(op).is_some_and(|a| a == ArithOp::Mod || a == self.div)
     }
+}
+
+/// The float remainder `Lang::arith_num` computes for `Mod` ([`JitSpec::float_mod`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloatMod {
+    /// C `fmod` (JavaScript `%`): the result takes the dividend's sign, a zero divisor, an
+    /// infinite dividend or a NaN gives NaN, and an infinite divisor gives the dividend. Native
+    /// code computes it inline for integral operands within 2^53 and calls the helper otherwise.
+    Fmod,
+    /// `a - floor(a / b) * b` in IEEE arithmetic (Luau `%`), with no special cases.
+    Floored,
 }
 
 /// Inline float vectors ([`JitSpec::vector`]): a value with tag `tag` is four `f32` lanes over its
@@ -781,7 +794,15 @@ impl std::fmt::Debug for ExtRead {
 /// (a `*mut L`, a `*const Proto<L>`, the frame's register 0 as `*mut L::Value`). It returns 0
 /// when it did the op (writing only registers in the op's `writes`, reading only those
 /// `Lang::jit_ext_reads` names), nonzero to decline having changed nothing. It must not
-/// throw, run code, collect or grow the stack.
+/// throw, collect, grow the stack or otherwise touch the thread's slots beyond its `writes`.
+///
+/// Native code calls the op's helper right after a leaf declines, for the same instruction and
+/// with nothing in between, so a language may let a leaf decline after doing work its helper
+/// then finishes (raising an error the leaf parked, say). A leaf may also run code that leaves
+/// the thread alone (on threads of its own, without a collection that needs this thread's
+/// slots): native code writes back every register the instruction uses before the call, the
+/// visible ones included (`Lang::JIT_FRAME_VISIBLE`), and treats the call as writing any
+/// memory.
 pub type ExtLeaf = unsafe extern "C" fn(*mut u8, *const u8, u32, *mut u8) -> u32;
 
 /// The operation of an [`ExtJit::Int32`].
@@ -988,6 +1009,24 @@ pub(super) const FB_NUM: u8 = 1;
 pub(super) const FB_OTHER: u8 = 2;
 
 impl ProtoJit {
+    /// What a compile of the prototype starts from now, entered with registers `regs` (at loop
+    /// header `header`, if any).
+    fn hints<'a, V>(&self, regs: &'a [V], header: Option<usize>, call_epoch: usize) -> translate::Hints<'a, V> {
+        translate::Hints {
+            regs,
+            header,
+            widen_pcs: self.widen_pcs.borrow().clone(),
+            int_pcs: self.int_pcs.borrow().clone(),
+            num_pcs: self.num_pcs.borrow().clone(),
+            num_regs: self.num_regs.get(),
+            widen_regs: self.widen_regs.get(),
+            exit_pcs: self.exit_pcs.borrow().clone(),
+            speculate: !self.hint.eager.get(),
+            call_epoch,
+            aot: false,
+        }
+    }
+
     /// The JIT state of a prototype of `words` code words.
     pub(super) fn new<L: Lang>(words: usize) -> ProtoJit {
         ProtoJit {
@@ -1466,19 +1505,7 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: 
         return;
     }
     j.compiles.set(j.compiles.get() + 1);
-    let hints = translate::Hints {
-        regs,
-        header,
-        widen_pcs: j.widen_pcs.borrow().clone(),
-        int_pcs: j.int_pcs.borrow().clone(),
-        num_pcs: j.num_pcs.borrow().clone(),
-        num_regs: j.num_regs.get(),
-        widen_regs: j.widen_regs.get(),
-        exit_pcs: j.exit_pcs.borrow().clone(),
-        speculate: !j.hint.eager.get(),
-        call_epoch: lang.jit_call_epoch() as usize,
-        aot: false,
-    };
+    let hints = j.hints(regs, header, lang.jit_call_epoch() as usize);
     let built = match translate::build(p, &hints) {
         Ok(b) => b,
         Err(e) => {

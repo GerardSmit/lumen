@@ -57,7 +57,7 @@ previous implementation.
      `_hashlib` / `_ssl` / `_socket`, Unicode 16.0 UCD, `_ast` for 3.14, native `OrderedDict`.
    - Rerun the CPython suite against 3.14 and write a new baseline
      (`crates/cpython-test-runner`).
-2. **Python on the shared bytecode and JIT**: compile to `lumen_vm::bytecode` with Python
+2. **Python on the shared bytecode and JIT** (the shared loop is the only Python loop; the JIT is still opt-in): compile to `lumen_vm::bytecode` with Python
    extension ops (`__add__` dispatch, `with`, comprehension helpers), implement `Lang` and
    `JitSpec` / `TableSpec` for Python, behind the same gate (corpus timings on par or better).
 3. **CPython suite failures**: by cluster; timeouts under parallel load, `test_bz2` and

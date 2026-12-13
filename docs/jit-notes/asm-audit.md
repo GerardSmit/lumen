@@ -100,8 +100,9 @@ kept because the loads could trap), `mov edx,1FFF0h; shrx; and; test; je` tag-ma
 
 ### Luau numeric loop (`s = s + i * 0.5 - (i % 7)`) and table fill/sum
 
-- `i % 7` on floats is a helper call per iteration, with the loop variables stored to the
-  frame before it and reloaded after: the hot path is call-bound (translator; not fixed).
+- `i % 7` on floats was a helper call per iteration, with the loop variables stored to the
+  frame before it and reloaded after. `JitSpec::float_mod` now compiles it inline (Luau: `a - floor(a/b)*b`;
+  JS: integer remainder for integral operands within 2^53, the helper otherwise).
 - The safepoint (`attention != 0 | --budget <= 0`) was
   `test/setne/movzx/sub/test/setle/movzx/or/test/jne`; now `cmp; jne; sub; jle`.
 - Values crossing the cold `h_poll` call were forced into callee-saved registers or spills.
@@ -187,15 +188,15 @@ and the `i + 1` guard from 5 instructions to 1.
 ## Left (largest first)
 
 1. **Shared JIT on wasm32** (see above): the biggest win available for the browser.
-2. **Hot-path helper calls in the translator**: Luau float `%`, Python `range` stepping and
+2. **Hot-path helper calls in the translator**: JS % on fractional operands, Python `range` stepping and
    mixed int/float arithmetic, JS free-variable access. Each also writes all live unboxed
    registers back before the call.
 3. **Range/numeric-for test** on a step that is a loop parameter: specialize the loop on the
    step's sign (or unswitch `select(invariant, a, b)` branches) to remove ~6 instructions per
    iteration.
-4. **Deopt exits keep pre-increment values alive**: `mov rcx,r8; add rcx,1; jo; mov r8,rcx`
-   because the exit wants the old `i`; recomputing it on the exit path (`z - 1`) would allow
-   `add r8,1; jo`.
+4. **Deopt exits keep pre-increment values alive** (done for `i = i +/- y` on unboxed integers: the exit
+   recomputes the old value from the result on the cold path, `deopt_unless_undo` in
+   `jit/translate.rs`; other operations still keep the old operand alive).
 5. **Prologues** save every callee-saved register the function uses anywhere (fib saves 7 per
    call): shrink-wrapping or saving around the few hot calls.
 6. **Inline slot drops on unboxed writes** (`am3`): track which slots are known trivial so the

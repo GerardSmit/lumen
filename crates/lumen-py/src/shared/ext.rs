@@ -1,6 +1,5 @@
 //! Python's extension ops (`EXT_BASE..=255`) and their handler. Each runs the same runtime
-//! operation (`Interp::get_iter`, `make_function`, `do_raise`, ...) as the legacy interpreter's
-//! arm for the op, on the frame's registers. Operands are read before the result is written, so
+//! operation (`Interp::get_iter`, `make_function`, `do_raise`, ...) on the frame's registers. Operands are read before the result is written, so
 //! a result register may be one of the operands (the translator retargets results onto locals).
 
 use std::cell::RefCell;
@@ -253,6 +252,9 @@ impl Interp {
                 set!(a, v);
             }
             FOR_ITER => {
+                if let Some(e) = self.sh.leaf_err.take() {
+                    return Err(e);
+                }
                 let it = r(th, b);
                 match t!(self.iter_step(&it)) {
                     Some(v) => set!(a, v),
@@ -835,7 +837,7 @@ impl Interp {
         e
     }
 
-    /// Pending weakref callbacks and watcher events run where the legacy loop runs them.
+    /// Runs the pending weakref callbacks and watcher events.
     #[inline]
     pub(super) fn drain_pending(&mut self) {
         if crate::weak::has_pending() {

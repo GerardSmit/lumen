@@ -4,7 +4,6 @@
 
 use super::{bad_internal_call, builtin, call_builtin, system_error};
 use crate::builtins::funcs::{frame_globals, locals_value};
-use crate::builtins::sysextra::frame_generator;
 use crate::bytecode::{Code, Op};
 use crate::object::*;
 use crate::vm::{dict_del_str, dict_get_str, dict_set_str, Interp};
@@ -90,7 +89,6 @@ fn new_empty_code(filename: &str, name: &str, first_line: i64) -> Rc<Code> {
         doc: None,
         pyobj: Default::default(),
         info: Default::default(),
-        #[cfg(feature = "shared-loop")]
         shared: Default::default(),
     })
 }
@@ -227,10 +225,7 @@ pub mod evalm {
 
     #[op]
     fn eval_getframe(it: &mut Interp) -> Value {
-        match it.frames.len() {
-            0 => Value::None,
-            n => it.frame_object(n - 1),
-        }
+        it.py_frame_object(0)
     }
 
     #[op]
@@ -321,7 +316,6 @@ pub mod evalm {
             annotations: RefCell::new(None),
             annotate: RefCell::new(None),
             type_params: RefCell::new(None),
-            #[cfg(feature = "shared-loop")]
             shared: Default::default(),
         };
         let func = Value::Obj(Object::new(Kind::Function(Box::new(f))));
@@ -345,7 +339,7 @@ pub mod evalm {
     #[op]
     fn frame_getgenerator(it: &mut Interp, frame: &Value) -> R<Value> {
         frame_arg(it, frame)?;
-        Ok(frame_generator(it, frame).unwrap_or(Value::None))
+        Ok(Value::None)
     }
 
     #[op]

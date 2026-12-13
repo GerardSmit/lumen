@@ -902,3 +902,29 @@ fn stack_limit_traps() {
     let got = run_native(&f, &config(), &[0], &mut ctx).unwrap();
     assert_eq!(got, vec![&ctx as *const Ctx as u64]);
 }
+
+#[test]
+fn float_mod_fast_path_runs_natively_like_the_interpreter() {
+    use crate::tests::{fmod_expected, fmod_fast_path_function, fmod_operands};
+    let f = fmod_fast_path_function();
+    let mut opt = f.clone();
+    crate::opt::optimize(&mut opt);
+    let mut baseline = config();
+    baseline.features = Features {
+        popcnt: true,
+        sse41: true,
+        ..Features::default()
+    };
+    for (func, cfg) in [(&f, config()), (&opt, config()), (&opt, baseline)] {
+        for &x in &fmod_operands() {
+            for &y in &fmod_operands() {
+                let mut ctx = Ctx {
+                    entry_sp: 0,
+                    stack_limit: 0,
+                };
+                let got = run_native(func, &cfg, &[0, x.to_bits(), y.to_bits()], &mut ctx).unwrap();
+                assert_eq!(got, vec![fmod_expected(x, y)], "{x:?} % {y:?}\n{func}");
+            }
+        }
+    }
+}
