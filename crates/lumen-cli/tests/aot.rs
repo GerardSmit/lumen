@@ -200,13 +200,15 @@ fn shared_vm_images_run_like_their_sources() {
     ];
     for (name, src, tiers) in sources {
         std::fs::write(dir.join(name), src).unwrap();
-        let want = success(cli(&dir, &[name, "a"]));
+        // GDScript scripts take no command-line arguments.
+        let arg: &[&str] = if name.ends_with(".gd") { &[] } else { &["a"] };
+        let want = success(cli(&dir, &[&[*name][..], arg].concat()));
         for tier in *tiers {
             let out = format!("{name}.{tier}.l{tier}");
             success(cli(&dir, &["compile", name, "--tier", tier, "-o", &out]));
             let moved = dir.join(format!("{name}.hidden"));
             std::fs::rename(dir.join(name), &moved).unwrap();
-            assert_eq!(success(cli(&dir, &[&out, "a"])), want, "{name} --tier {tier}");
+            assert_eq!(success(cli(&dir, &[&[out.as_str()][..], arg].concat())), want, "{name} --tier {tier}");
             std::fs::rename(&moved, dir.join(name)).unwrap();
         }
     }
