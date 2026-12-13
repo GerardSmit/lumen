@@ -44,7 +44,8 @@ throws, like Static Hermes, is possible later but is not part of this plan.
   Its assignability is TS-flavoured: `Any` is assignable both ways, and arrays are covariant
   (`(Array(s), Array(t)) => is_assignable(s, t)`). Both are unsound, and section 4 has to
   change them.
-- **The JIT** (`crates/lumen/src/bytecode/jit/`) has two parts. A loop tier enters by OSR at
+- **The JIT** (the JS JIT this section was written against, formerly
+  `crates/lumen/src/bytecode/jit/` and now deleted; JS runs on the shared JIT) had two parts. A loop tier enters by OSR at
   loop headers. A whole-function tier (`FuncState`, `on_entry`, `compile_fn`) looks at
   compiling a function every `CALL_MASK + 1` = 1024 calls, and at the first call under
   `LUMEN_JIT_EAGER`. Local kinds are chosen from the **slot values at compile time**

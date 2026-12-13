@@ -224,169 +224,98 @@ pub(super) fn operands(c: &Chunk) -> Result<(), String> {
     Ok(())
 }
 
-/// Validate serialized code before publishing it to the execution cache. Unsupported
-/// stack effects reject the cached chunk; the stored AST remains the fallback.
+/// Validate serialized code before publishing it to the execution cache: every operand in
+/// range and a consistent stack depth and handler stack at every reachable op, no edge leaving
+/// the chunk. Returns the maximum stack depth. Unsupported stack effects reject the cached
+/// chunk; the stored AST remains the fallback.
 pub(super) fn validate(c: &Chunk) -> Result<usize, String> {
     operands(c)?;
-    let end = c.ops.len().checked_sub(1).ok_or("bytecode: empty chunk")?;
-    let (_, _, max_stack) = stack_region(c, 0, end, true, false)?;
-    Ok(max_stack)
-}
-
-/// Shared by cached-bytecode validation and JIT region analysis. JIT regions may
-/// exit to the VM; serialized chunks must keep every edge inside their code.
-pub(crate) fn stack_region(
-    chunk: &Chunk,
-    header: usize,
-    backedge: usize,
-    func: bool,
-    jit: bool,
-) -> Result<(Vec<Option<usize>>, Vec<Vec<(usize, usize)>>, usize), String> {
-    stack_region_inner(chunk, header, backedge, func, jit, jit)
-}
-
-/// Native safepoints and helper failures can enter any lexical catch, including
-/// a handler whose source body contains only non-throwing bytecode operations.
-#[cfg(feature = "jit")]
-pub(crate) fn native_stack_region(
-    chunk: &Chunk,
-) -> Result<(Vec<Option<usize>>, Vec<Vec<(usize, usize)>>, usize), String> {
-    let end = chunk
-        .ops
-        .len()
-        .checked_sub(1)
-        .ok_or("bytecode: empty chunk")?;
-    stack_region_inner(chunk, 0, end, true, false, true)
-}
-
-fn stack_region_inner(
-    chunk: &Chunk,
-    header: usize,
-    backedge: usize,
-    func: bool,
-    jit: bool,
-    handler_roots: bool,
-) -> Result<(Vec<Option<usize>>, Vec<Vec<(usize, usize)>>, usize), String> {
-    let ops = &chunk.ops;
-    if header > backedge || backedge >= ops.len() {
-        return Err("bytecode: invalid analysis region".into());
+    let ops = &c.ops;
+    if ops.is_empty() {
+        return Err("bytecode: empty chunk".into());
     }
-    let inr = |pc: usize| pc >= header && pc <= backedge;
-    let n = backedge - header + 1;
+    let n = ops.len();
     let mut depth: Vec<Option<usize>> = vec![None; n];
     let mut hs: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
     depth[0] = Some(0);
-    let mut work = vec![header];
+    let mut work = vec![0];
     let mut max_stack = 0;
     while let Some(pc) = work.pop() {
         let op = &ops[pc];
-        match op {
-            // Function code leaves it to the interpreter (an exit before it).
-            Op::ForInStepL(..) if jit && !func => {
-                return Err(format!("iteration op {op:?} at {pc}"));
+        let d = depth[pc].expect("queued ops have a depth");
+        let (pops, pushes) = match op {
+            Op::SwitchLK(..) | Op::InitialYield => (0, 0),
+            Op::Yield => (1, 2),
+            Op::YieldDelegate(_) => (2, 2),
+            Op::GetAsyncIter | Op::AsyncDelegateInit => (1, 3),
+            Op::AsyncIterNext(..) => (0, 1),
+            Op::AsyncIterResult(_) | Op::AsyncDelegateCall(..) | Op::AsyncDelegateResult(..) => {
+                (1, 2)
             }
-            _ => {}
-        }
-        let d = depth[pc - header].expect("queued ops have a depth");
-        let effect = if jit {
-            None
-        } else {
-            Some(match op {
-                Op::SwitchLK(..) | Op::InitialYield => (0, 0),
-                Op::Yield => (1, 2),
-                Op::YieldDelegate(_) => (2, 2),
-                Op::GetAsyncIter | Op::AsyncDelegateInit => (1, 3),
-                Op::AsyncIterNext(..) => (0, 1),
-                Op::AsyncIterResult(_)
-                | Op::AsyncDelegateCall(..)
-                | Op::AsyncDelegateResult(..) => (1, 2),
-                Op::AsyncCloseCheck(_)
-                | Op::AsyncDelegateCloseReject(..)
-                | Op::AsyncDelegateSpecial(_, true) => (1, 0),
-                Op::AsyncDelegateSpecial(_, false) => (0, 0),
-                // Its two depths are resolved with the following conditional below.
-                Op::AsyncCloseCall(..) => (0, 0),
-                _ => chunk
-                    .jit_stack_effect(pc)
-                    .ok_or_else(|| format!("no stack effect for {op:?} at {pc}"))?,
-            })
+            Op::AsyncCloseCheck(_)
+            | Op::AsyncDelegateCloseReject(..)
+            | Op::AsyncDelegateSpecial(_, true) => (1, 0),
+            Op::AsyncDelegateSpecial(_, false) => (0, 0),
+            // Its two depths are resolved with the following conditional below.
+            Op::AsyncCloseCall(..) => (0, 0),
+            _ => c
+                .jit_stack_effect(pc)
+                .ok_or_else(|| format!("no stack effect for {op:?} at {pc}"))?,
         };
-        let (pops, pushes) = effect
-            .or_else(|| chunk.jit_stack_effect(pc))
-            .ok_or_else(|| format!("no stack effect for {op:?} at {pc}"))?;
         if d < pops {
             return Err(format!("stack underflow at {pc}"));
         }
         let after = d - pops + pushes;
         max_stack = max_stack.max(d).max(after);
-        let h = hs[pc - header].clone();
-        if !jit
-            && !matches!(
-                op,
-                Op::Await
-                    | Op::Yield
-                    | Op::Return
-                    | Op::ReturnUndef
-                    | Op::DerivedReturn
-                    | Op::Throw
-                    | Op::IterAbortL(_)
-                    | Op::AsyncDelegateCloseReject(..)
-                    | Op::AsyncDelegateSpecial(_, true)
-            )
-            && h.last().is_some_and(|&(_, saved)| d - pops < saved)
+        let h = hs[pc].clone();
+        if !matches!(
+            op,
+            Op::Await
+                | Op::Yield
+                | Op::Return
+                | Op::ReturnUndef
+                | Op::DerivedReturn
+                | Op::Throw
+                | Op::IterAbortL(_)
+                | Op::AsyncDelegateCloseReject(..)
+                | Op::AsyncDelegateSpecial(_, true)
+        ) && h.last().is_some_and(|&(_, saved)| d - pops < saved)
         {
             return Err(format!("stack drops below handler depth at {pc}"));
         }
-        if jit && matches!(op, Op::Await) && (!h.is_empty() || !func) {
-            // Under a region handler, the exit's handlers would be finished by a nested driver
-            // the suspension leaves. A loop would enter and exit its code once per iteration
-            // (until resume entries exist).
-            return Err(format!(
-                "await at {pc} inside a region handler or loop region"
-            ));
-        }
         let mut h_after = h.clone();
-        // (successor pc, depth, handlers): the op's own edges, plus the throw edge of a region
-        // handler to its catch pad.
+        // (successor pc, depth, handlers): the op's own edges, plus the throw edge of the
+        // innermost handler to its catch pad.
         let mut edges: Vec<(usize, usize, Vec<(usize, usize)>)> = Vec::new();
         match *op {
-            Op::PushHandler(t) => {
-                h_after.push((t as usize, d));
-                if handler_roots {
-                    edges.push((t as usize, d + 1, h.clone()));
-                }
-            }
+            Op::PushHandler(t) => h_after.push((t as usize, d)),
             Op::PopHandler => {
                 if h_after.pop().is_none() {
-                    return Err(format!(
-                        "PopHandler at {pc} pops a handler from outside the loop"
-                    ));
+                    return Err(format!("PopHandler at {pc} pops a handler it did not push"));
                 }
             }
             _ => {}
         }
-        if !jit
-            && !matches!(
-                op,
-                Op::PushHandler(_)
-                    | Op::PopHandler
-                    | Op::Jump(_)
-                    | Op::JumpIfFalse(_)
-                    | Op::JumpIfFalsePeek(_)
-                    | Op::JumpIfTruePeek(_)
-                    | Op::JumpIfNotNullishPeek(_)
-                    | Op::Const(_)
-                    | Op::Undef
-                    | Op::Pop
-                    | Op::Dup
-                    | Op::Dup2
-                    | Op::Nip
-                    | Op::Return
-                    | Op::ReturnUndef
-                    | Op::DerivedReturn
-                    | Op::InitialYield
-            )
-        {
+        if !matches!(
+            op,
+            Op::PushHandler(_)
+                | Op::PopHandler
+                | Op::Jump(_)
+                | Op::JumpIfFalse(_)
+                | Op::JumpIfFalsePeek(_)
+                | Op::JumpIfTruePeek(_)
+                | Op::JumpIfNotNullishPeek(_)
+                | Op::Const(_)
+                | Op::Undef
+                | Op::Pop
+                | Op::Dup
+                | Op::Dup2
+                | Op::Nip
+                | Op::Return
+                | Op::ReturnUndef
+                | Op::DerivedReturn
+                | Op::InitialYield
+        ) {
             if let Some(&(catch, saved)) = h.last() {
                 // Await/yield can suspend after consuming an operand. A rejected
                 // resume truncates what remains; truncate cannot restore that value.
@@ -395,7 +324,7 @@ fn stack_region_inner(
                 edges.push((catch, saved.min(d - pops) + 1, outer));
             }
         }
-        if !jit && matches!(op, Op::AsyncCloseCall(..)) {
+        if matches!(op, Op::AsyncCloseCall(..)) {
             // The absent-return path pushes only false; the callable-return path
             // pushes an awaitable and true. Consume the flag in the adjacent branch.
             let Some(Op::JumpIfFalse(t)) = ops.get(pc + 1) else {
@@ -407,33 +336,29 @@ fn stack_region_inner(
         } else {
             let (falls, target) = successors(op);
             let falls = falls
-                && (jit
-                    || !matches!(
-                        op,
-                        Op::AsyncDelegateCloseReject(..) | Op::AsyncDelegateSpecial(_, true)
-                    ));
+                && !matches!(
+                    op,
+                    Op::AsyncDelegateCloseReject(..) | Op::AsyncDelegateSpecial(_, true)
+                );
             for q in falls.then_some(pc + 1).into_iter().chain(target) {
                 edges.push((q, after, h_after.clone()));
             }
         }
         for (q, dq, hq) in edges {
             max_stack = max_stack.max(dq);
-            if !inr(q) {
-                if !jit {
-                    return Err(format!("control flow leaves chunk at {pc}"));
-                }
-                continue;
+            if q >= n {
+                return Err(format!("control flow leaves chunk at {pc}"));
             }
-            match depth[q - header] {
+            match depth[q] {
                 None => {
-                    depth[q - header] = Some(dq);
-                    hs[q - header] = hq;
+                    depth[q] = Some(dq);
+                    hs[q] = hq;
                     work.push(q);
                 }
                 Some(e) if e != dq => {
                     return Err(format!("inconsistent stack depth at {q}"));
                 }
-                Some(_) if hs[q - header] != hq => {
+                Some(_) if hs[q] != hq => {
                     return Err(format!("inconsistent handlers at {q}"));
                 }
                 Some(_) => {}
@@ -441,10 +366,9 @@ fn stack_region_inner(
         }
     }
     if !hs[0].is_empty() {
-        return Err("handlers at the loop header".into());
+        return Err("handlers at the chunk entry".into());
     }
-
-    Ok((depth, hs, max_stack))
+    Ok(max_stack)
 }
 
 /// Whether control can continue to `pc + 1`, and the jump target.
@@ -462,7 +386,7 @@ pub(crate) fn successors(op: &Op) -> (bool, Option<usize>) {
     // exception pushed and the handler popped).
     let target = match op {
         Op::PushHandler(_) => None,
-        _ => crate::jit_ir::jump_target(op),
+        _ => crate::bytecode::jump_target(op),
     };
     (falls, target)
 }

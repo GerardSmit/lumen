@@ -381,12 +381,13 @@ fn main() {
     let mem_marks = std::env::var_os("LUMEN_GLUE_MEM_MARKS").is_some();
     let glue = glue::assemble(&entries, read, feature_on, mem_marks);
 
+    // A build without the compiler cannot load the blob; it gets an empty one.
     let blob = if std::env::var_os("CARGO_FEATURE_COMPILER").is_some() {
         lumen::precompiled::precompile_glue(&glue, "node-glue")
+            .unwrap_or_else(|e| panic!("node glue failed to precompile: {e}"))
     } else {
-        lumen_aot::native::precompile_glue_for_build(&glue, "node-glue")
-    }
-    .unwrap_or_else(|e| panic!("node glue failed to precompile: {e}"));
+        Vec::new()
+    };
 
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     // node_glue.js is for reference only (not linked).

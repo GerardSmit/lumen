@@ -189,9 +189,9 @@ chain in one dispatcher loop. Real applications see ~10%.
 * The body runs on `drive_vm` (`bytecode.rs:4667`) as a root frame; `Op::Await` returns
   `VmStep::Await(v)` (`bytecode.rs:6414`). Async callees never run as inline frames
   (`inline_callee` excludes `is_async`, `bytecode.rs:4847`; `debug_assert!(… "only the root
-  frame can await")` at `:4720`), and the whole-function JIT refuses any chunk containing
-  `Op::Await` (`bytecode/jit/build.rs:671`) and any async callee (`bytecode/jit/call.rs:541`).
-  Async bodies are therefore always interpreted.
+  frame can await")` at `:4720`), and async chunks do not translate to the shared loop, so
+  its JIT never compiles them. (The deleted JS JIT refused them the same way.) Async bodies are
+  therefore always interpreted.
 * Bodies that do not compile fall back to OS-thread coroutines (`coroutine.rs`, ~µs per
   handoff). Any `CaptureScan` bail (e.g. a closure capturing a per-iteration `let`) puts the
   *whole* async function there.
@@ -337,7 +337,8 @@ Resumption stays one job per level (constraint 2). Two cheap refinements:
 A `VmCoro` today keeps all `n_slots` slots plus the operand stack across a suspension. Copying
 is not the cost (the spill is a move); retention is: dead slots keep objects alive across long
 awaits. Borrow .NET's liveness idea cheaply: the compiler already has per-op stack analysis for
-the JIT (`jit_ir.rs:1029` `analyze_stack`); compute a per-`Await` live-slot bitset once per chunk
+the verifier and the shared-loop translator (`bytecode::verify`, `shared::translate::depths`);
+compute a per-`Await` live-slot bitset once per chunk
 and, at spill time, overwrite dead slots with `Undefined`. A compacted continuation (only live
 slots, GC-refs first, .NET §1.3) pays off only once native code owns the frame (4.6).
 
@@ -361,8 +362,8 @@ Note .NET's continuation *reuse* is free in lumen: a `VmCoro` persists across al
 
 1. **Await as an exit.** Let `analyze` accept `Op::Await` in function mode as a terminator that
    exits: native code writes back SSA locals to `slots`, materializes the operand stack, and
-   returns a new `EXIT_AWAIT` kind (the existing exit-word contract, `bytecode/jit/mod.rs`
-   header). `on_entry` maps it to `VmStep::Await`. Only the part up to the first await runs
+   returns a new `EXIT_AWAIT` kind (an exit-word contract like the deleted JS JIT's, which
+   now has to be the shared JIT's). `on_entry` maps it to `VmStep::Await`. Only the part up to the first await runs
    native; the rest resumes in the interpreter. This alone makes the synchronous prologue and
    await-free async functions (common: `async` wrappers that return a value) JIT-able.
 2. **Resume entries.** Give function code a second entry that takes a state number (the await

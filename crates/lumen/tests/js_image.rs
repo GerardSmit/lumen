@@ -1,6 +1,6 @@
 //! JS AOT blobs on the shared loop: the prototype images stored with each chunk, and the machine
 //! code stored after a unit's bytecode, run the program the source runs.
-#![cfg(feature = "shared-loop")]
+#![cfg(feature = "compiler")]
 
 use lumen::precompiled::{PrecompileBundle, SourceKind};
 use lumen::{Completion, Engine, Precompiled};
@@ -45,7 +45,6 @@ fn run_blob(blob: &[u8]) -> String {
 
 #[test]
 fn images_run_like_their_source() {
-    lumen::set_js_shared_loop(Some(false));
     let want = run_source();
     assert!(want.starts_with("2584|"), "{want}");
 
@@ -57,12 +56,6 @@ fn images_run_like_their_source() {
     Precompiled::from_bytes(plain.clone().into()).validate().unwrap();
     Precompiled::from_bytes(native.clone().into()).validate().unwrap();
 
-    assert_eq!(run_blob(&plain), want, "bytecode on the legacy loop");
-    assert_eq!(run_blob(&native), want, "a native image is ignored by the legacy loop");
-
-    lumen::set_js_shared_loop(Some(true));
-    assert_eq!(run_source(), want, "source on the shared loop");
-    assert_eq!(run_blob(&plain), want, "bytecode with prototype images on the shared loop");
-    assert_eq!(run_blob(&native), want, "machine code on the shared loop");
-    lumen::set_js_shared_loop(None);
+    assert_eq!(run_blob(&plain), want, "bytecode with prototype images");
+    assert_eq!(run_blob(&native), want, "machine code");
 }

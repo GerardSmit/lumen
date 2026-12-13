@@ -123,9 +123,8 @@ pub(crate) use lumen_vm::table::f64_exact_i32;
 // `elems` hole marker (also caps how many entries dense slots can address).
 pub(super) use lumen_vm::table::NO_SLOT;
 
-/// Byte offsets the optimizing tier's inline element / `length` reads rely on
-/// (`bytecode::jit::layout`): `offset_of!` facts plus one measured `Rc<Shape>` distance (std's
-/// `Rc` layout is not public). `props_*` are relative to the `Props`, `dense_*` / `packed_*` to
+/// Byte offsets the JIT's inline element / `length` reads rely on (`bytecode::shared::emit::layout`):
+/// `offset_of!` facts plus one measured `Rc<Shape>` distance (std's `Rc` layout is not public). `props_*` are relative to the `Props`, `dense_*` / `packed_*` to
 /// the `DenseBuffers` the sidecar word points at, `classic_*` to its boxed classic storage.
 pub(crate) struct PropsLayout {
     /// `EntryVec` pointer / `u32` length / `u32` capacity (capacity 0 with a length = shared,
@@ -168,7 +167,7 @@ const _: () = {
     assert!(std::mem::size_of::<Option<Box<Classic>>>() == std::mem::size_of::<usize>());
     // In-box element slots follow the buffers directly.
     assert!(std::mem::size_of::<DenseBuffers>() % std::mem::align_of::<PackedValue>() == 0);
-    // The JIT reads these at fixed offsets (`bytecode::jit::layout`).
+    // The JIT reads these at fixed offsets (`bytecode::shared::emit::layout`).
     assert!(lumen_vm::table::entry_vec::ENTRY_VEC_PTR == 0);
     assert!(lumen_vm::table::entry_vec::ENTRY_VEC_LEN == std::mem::size_of::<usize>());
     assert!(lumen_vm::table::entry_vec::ENTRY_VEC_CAP == std::mem::size_of::<usize>() + 4);

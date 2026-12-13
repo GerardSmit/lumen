@@ -38,13 +38,7 @@ mod embed_clone;
 #[cfg(feature = "embed")]
 mod embed_realms;
 mod eval;
-#[cfg(feature = "compiler")]
-pub mod feedback;
-#[cfg(feature = "compiler")]
-pub mod heap_snapshot;
 mod native_ops;
-#[cfg(all(feature = "compiler", feature = "jit"))]
-mod snapshot_cjs;
 /// The engine's size-class caching allocator — allocation-bound workloads (one refcounted box
 /// per JS object/scope) run 15-30% faster than on the system allocator. NOT registered here: a
 /// library must not preempt an embedder's `#[global_allocator]` (the test262 runner caps
@@ -62,7 +56,6 @@ mod host;
 mod interpreter;
 #[cfg(feature = "intl")]
 mod intl;
-mod jit_ir;
 mod jstr;
 #[cfg(feature = "compiler")]
 mod lexer;
@@ -78,8 +71,6 @@ pub use modules::load_stats;
 mod numbering;
 /// Opt-in memory accounting (`LUMEN_MEM_STATS=1`).
 pub mod memstats;
-#[cfg(feature = "aot-native")]
-pub mod native_aot;
 #[cfg(feature = "compiler")]
 mod parser;
 #[cfg(not(feature = "compiler"))]
@@ -156,27 +147,6 @@ pub fn set_tail_calls(on: bool) {
     TAIL_CALLS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Run JS on the shared register loop and JIT of `lumen_vm::bytecode` (`Some(true)`), on the JS
-/// interpreter (`Some(false)`), or as `LUMEN_JS_LOOP` says (`None`), for every function compiled
-/// from now on. For embedders without a process environment (wasm32).
-#[cfg(feature = "shared-loop")]
-pub fn set_js_shared_loop(on: Option<bool>) {
-    bytecode::shared::set_enabled(on);
-}
-
-/// Whether JS runs on the shared register loop in this process (`LUMEN_JS_LOOP=shared` or
-/// [`set_js_shared_loop`]); always false without the `shared-loop` feature.
-pub fn js_shared_loop() -> bool {
-    #[cfg(feature = "shared-loop")]
-    {
-        bytecode::shared::enabled()
-    }
-    #[cfg(not(feature = "shared-loop"))]
-    {
-        false
-    }
-}
-
 /// Set the process-wide local time zone (V8 keeps one per process too): the zone of `Date`'s
 /// local-time methods and `toString`, the default `Intl.DateTimeFormat` time zone and
 /// `Temporal.Now.timeZoneId`. `name` is an IANA zone (`"Europe/Paris"`; POSIX `TZ` spellings such
@@ -213,68 +183,7 @@ pub(crate) fn host_now_ms() -> Option<f64> {
 
 pub use lumen_os::jitmem::{install_native_backend as install_native_jit_backend, NativeBackend};
 
-/// Native code lifetime notification. The name is borrowed only during the callback.
-pub struct JitCodeEvent<'a> {
-    pub name: &'a str,
-    pub start: usize,
-    pub length: usize,
-    pub loaded: bool,
-}
-static JIT_CODE_HOOK: std::sync::OnceLock<fn(JitCodeEvent<'_>)> = std::sync::OnceLock::new();
-
-/// Install once before creating realms. Called on each realm's owner thread, outside IRQs.
-pub fn set_jit_code_hook(hook: fn(JitCodeEvent<'_>)) -> Result<(), fn(JitCodeEvent<'_>)> {
-    JIT_CODE_HOOK.set(hook)
-}
-
-pub(crate) fn jit_code_event(event: JitCodeEvent<'_>) {
-    if let Some(hook) = JIT_CODE_HOOK.get() {
-        hook(event);
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct JitStats {
-    pub compiled_units: u64,
-    pub code_bytes: usize,
-    /// Native entries that returned to the interpreter; generated direct calls
-    /// inside one such entry are not counted separately.
-    pub executed_entries: u64,
-    pub compile_nanoseconds: u64,
-    pub failed_compilations: u64,
-    pub allocation_failures: u64,
-    /// Compiled units released to make room for new code (memory pressure).
-    pub evictions: u64,
-    pub evicted_bytes: usize,
-    /// Call sites compiled with the callee's body inlined (see `jit::build::inline_general`).
-    pub inlined_calls: u64,
-}
-
-#[cfg(feature = "bench")]
-#[derive(Clone, Copy, Debug)]
-pub struct JitCompilation {
-    pub function_index: Option<usize>,
-    pub bytecode_bytes: Option<usize>,
-    pub kind: &'static str,
-    pub op_count: usize,
-    pub native_bytes: usize,
-}
-
-impl core::ops::AddAssign for JitStats {
-    fn add_assign(&mut self, other: Self) {
-        self.compiled_units += other.compiled_units;
-        self.code_bytes += other.code_bytes;
-        self.executed_entries += other.executed_entries;
-        self.compile_nanoseconds += other.compile_nanoseconds;
-        self.failed_compilations += other.failed_compilations;
-        self.allocation_failures += other.allocation_failures;
-        self.evictions += other.evictions;
-        self.evicted_bytes += other.evicted_bytes;
-        self.inlined_calls += other.inlined_calls;
-    }
-}
-
-/// Owner-local JIT policy, independent of process environment variables.
+/// Owner-local JIT policy of the shared loop (see [`Engine::set_jit_mode`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum JitMode {
     Disabled,
@@ -515,13 +424,6 @@ pub fn collect_disposed_realms() {
     collect_quiescent_realms();
 }
 
-/// Executable memory is short (an embedder's arena shared by several realms): ask every engine
-/// to release the JIT code it has not run recently at its next safe point. Callable from any
-/// thread; each engine frees only its own code, so no engine's running code is ever released.
-pub fn request_jit_trim() {
-    lumen_os::jitmem::request_exec_trim();
-}
-
 /// Release every lazily-parsed function body on this thread's heap now; a body is parsed again
 /// if its function runs on the tree-walker later. Returns the number released. Call at a
 /// quiescent point (no JS running), e.g. once a page has finished booting.
@@ -539,17 +441,6 @@ pub fn release_unused_heap() -> usize {
     #[cfg(not(target_arch = "wasm32"))]
     crate::fastalloc::trim();
     released.slack_bytes + released.slab_bytes
-}
-
-/// Evict native code while retaining bytecode and realm state.
-///
-/// # Safety
-/// All engines on the calling thread must be idle, with no executing or suspended
-/// native frames or retained raw entry pointers. See the code-cache hook.
-pub unsafe fn evict_quiescent_jit_code() -> usize {
-    let evicted = unsafe { bytecode::jit::evict_quiescent_code() };
-    collect_quiescent_realms();
-    evicted
 }
 
 /// Collect retired realm cycles while other engines remain alive on this driver.
@@ -609,7 +500,6 @@ fn release_thread_realm_roots() {
 /// After the final collection, free the allocations that dead `Weak` registry entries pin.
 fn release_thread_dead_weaks() {
     value::scope_registry_prune();
-    bytecode::jit::prune_dead_chunks();
 }
 
 thread_local! {
@@ -644,9 +534,9 @@ impl Drop for Engine {
 }
 
 impl Engine {
-    /// The debugger slot of JS on the shared loop (`LUMEN_JS_LOOP=shared`): `debugger;`
-    /// statements stop in the debugger attached here.
-    #[cfg(feature = "shared-loop")]
+    /// The debugger slot of JS on the shared loop: `debugger;` statements stop in the debugger
+    /// attached here.
+    #[cfg(feature = "compiler")]
     pub fn js_debug_slot(&mut self) -> &mut lumen_vm::bytecode::debug::DebugSlot<bytecode::JsLang> {
         &mut self.interp.vm_shared.debug
     }
@@ -663,35 +553,11 @@ impl Engine {
         self.interp.classic_script_context = previous;
         result
     }
-    /// Select before evaluating scripts; existing chunks may retain native code.
+    /// The JIT policy of the shared loop for this engine's JS: `Disabled` never compiles,
+    /// `Eager` compiles every function on first entry, `Hot` follows the process default
+    /// (`LUMEN_VM_JIT`). Select it before evaluating scripts.
     pub fn set_jit_mode(&mut self, mode: JitMode) {
         self.interp.jit_mode = mode;
-    }
-    /// Compile hot code on a background thread while the interpreter keeps running it (also
-    /// `LUMEN_JIT_BACKGROUND=1`). Off by default; `JitMode::Eager` always compiles in place.
-    pub fn set_jit_background(&mut self, on: bool) {
-        self.interp.jit_background = on;
-    }
-    /// Select compact (16) or measured hot (64) native code alignment for future compilations.
-    /// Existing code remains valid; extra padding stays subject to the host arena budget.
-    pub fn set_jit_alignment(&mut self, alignment: usize) -> bool {
-        if !matches!(alignment, 16 | 64) {
-            return false;
-        }
-        self.interp.jit_alignment = alignment;
-        true
-    }
-    pub fn jit_stats(&self) -> JitStats {
-        self.interp.jit_stats.get()
-    }
-    /// Experimental native loop prefetches for future compilations; disabled by default.
-    pub fn set_jit_prefetch(&mut self, enabled: bool) {
-        self.interp.jit_prefetch = enabled;
-    }
-
-    #[cfg(feature = "bench")]
-    pub fn jit_compilations(&self) -> Vec<JitCompilation> {
-        self.interp.jit_compilations.borrow().clone()
     }
 
     /// Collect unreachable object/scope cycles between evaluations. External
@@ -927,25 +793,6 @@ impl Engine {
         bytes: std::sync::Arc<[u8]>,
     ) -> Result<Completion, ParseError> {
         self.load_precompiled(&Precompiled::from_bytes(bytes))
-    }
-
-    /// Load an authenticated native image and retain its code with its functions.
-    #[cfg(feature = "aot-native")]
-    pub fn load_native_owned(
-        &mut self,
-        bytes: std::sync::Arc<[u8]>,
-        signature: Option<[u8; 64]>,
-        allowed_keys: &[[u8; 32]],
-        allow_unsigned: bool,
-    ) -> Result<Completion, String> {
-        let value = native_aot::load_engine(
-            &mut self.interp,
-            bytes,
-            signature,
-            allowed_keys,
-            allow_unsigned,
-        )?;
-        Ok(Completion::Value(self.render(&value)))
     }
 
     /// Register a precompiled blob's modules with the realm without running anything, so a
@@ -1407,69 +1254,6 @@ impl Engine {
         &mut self.interp
     }
 
-    /// Load compiled-in bootstrap glue with the baseline, import-free glue contract.
-    #[cfg(feature = "aot-native")]
-    pub fn load_native_glue_value(&mut self, bytes: &'static [u8]) -> Result<embed::Value, String> {
-        native_aot::load_static_glue_engine(&mut self.interp, bytes)
-    }
-
-    /// Run static AOT bootstrap glue in a registered host realm without draining shared jobs.
-    #[cfg(feature = "aot-native")]
-    pub fn load_native_glue_value_in_host_realm(
-        &mut self,
-        realm: &embed::RealmHandle,
-        bytes: &'static [u8],
-    ) -> Result<Result<embed::Value, String>, embed::HostRealmScopeError> {
-        self.interp
-            .load_native_glue_value_in_host_realm(realm, bytes)
-    }
-
-    #[cfg(feature = "aot-native")]
-    pub fn validate_native_install(
-        &self,
-        bytes: &[u8],
-        additional_modules: &[&str],
-    ) -> Result<(), String> {
-        native_aot::validate_install(&self.interp, bytes, additional_modules)
-    }
-
-    /// Native entry value without rendering, so an embedder can await its promise.
-    #[cfg(feature = "aot-native")]
-    pub fn load_native_value_owned(
-        &mut self,
-        bytes: std::sync::Arc<[u8]>,
-        signature: Option<[u8; 64]>,
-        allowed_keys: &[[u8; 32]],
-        allow_unsigned: bool,
-    ) -> Result<embed::Value, String> {
-        native_aot::load_engine(
-            &mut self.interp,
-            bytes,
-            signature,
-            allowed_keys,
-            allow_unsigned,
-        )
-    }
-
-    /// Load process-linked code and its writable GOT without copying executable pages.
-    ///
-    /// # Safety
-    /// Code and GOT must remain valid for every resulting callable. GOT publication
-    /// must be serialized with all other loads of this same linked image.
-    #[cfg(feature = "aot-native")]
-    pub unsafe fn load_native_linked_value_owned(
-        &mut self,
-        bytes: std::sync::Arc<[u8]>,
-        code: *const u8,
-        code_len: usize,
-        got: *mut usize,
-        got_len: usize,
-    ) -> Result<embed::Value, String> {
-        unsafe {
-            native_aot::load_linked_engine(&mut self.interp, bytes, code, code_len, got, got_len)
-        }
-    }
-
     /// The realm's published global-this value, which may be a host-managed WindowProxy.
     pub fn global_this(&self) -> embed::Value {
         self.interp.global_this()
@@ -1478,67 +1262,6 @@ impl Engine {
     /// The realm's backing global object used for host installation and global bindings.
     pub fn global_object(&self) -> embed::Value {
         Value::Obj(self.interp.global.clone())
-    }
-
-    /// Register an embedder-provided module namespace before loading a native image.
-    /// Its identity is covered by the target's built-in module table hash.
-    pub fn register_native_module(
-        &mut self,
-        specifier: impl Into<String>,
-        namespace: embed::Value,
-    ) -> Result<(), &'static str> {
-        let specifier = specifier.into();
-        if specifier.is_empty() || !matches!(&namespace, Value::Obj(_)) {
-            return Err("native module requires a name and namespace object");
-        }
-        let catalog = target::host().builtin_modules_hash;
-        if catalog == target::EMPTY_BUILTIN_MODULES_HASH
-            || (catalog == target::PARALLEL_BUILTIN_MODULES_HASH && specifier != "lumen:parallel")
-        {
-            return Err("module is absent from the built-in native catalog");
-        }
-        if self.interp.modules.contains_key(&specifier) {
-            return Err("native module already registered");
-        }
-        self.interp.native_module_names.insert(specifier.clone());
-        self.interp.modules.insert(specifier, namespace);
-        Ok(())
-    }
-
-    /// Register one entry from an embedder-defined native binding catalog.
-    ///
-    /// # Safety
-    /// `address` must be a live function with the ABI identified by
-    /// `signature_hash` for every image loaded by this realm.
-    pub unsafe fn register_native_binding(
-        &mut self,
-        module: impl Into<String>,
-        name: impl Into<String>,
-        signature_hash: u64,
-        address: usize,
-    ) -> Result<(), &'static str> {
-        let module = module.into();
-        let name = name.into();
-        if module.is_empty() || name.is_empty() || signature_hash == 0 || address == 0 {
-            return Err("invalid native binding registration");
-        }
-        let catalog = target::host().builtin_modules_hash;
-        if catalog == target::EMPTY_BUILTIN_MODULES_HASH
-            || catalog == target::PARALLEL_BUILTIN_MODULES_HASH
-        {
-            return Err("native binding is absent from the built-in catalog");
-        }
-        if self
-            .interp
-            .native_bindings
-            .contains_key(&(module.clone(), name.clone()))
-        {
-            return Err("native binding already registered");
-        }
-        self.interp
-            .native_bindings
-            .insert((module, name), (signature_hash, address));
-        Ok(())
     }
 
     /// [`eval`](Engine::eval), but the completion comes back as real values (`Err` = the

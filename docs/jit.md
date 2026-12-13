@@ -1,7 +1,8 @@
 > **Scope:** JavaScript only (`crates/lumen`). This describes the JS engine's own optimizing JIT
-> (`bytecode/jit/`, on `lumen-codegen`), which is the legacy JIT: the planned path is the shared JIT
-> of `lumen-vm` ([lumen-vm.md](lumen-vm.md), [roadmap.md](roadmap.md)). Luau already uses the shared
-> JIT. The status below is a roadmap written for the legacy JIT; read it as design background.
+> (formerly `bytecode/jit/`, on `lumen-codegen`), which is deleted: JS runs on the shared JIT of
+> `lumen-vm` ([lumen-vm.md](lumen-vm.md), [roadmap.md](roadmap.md)). File references below are to
+> that code in git history. The status below is a roadmap written for the deleted JIT; read it as
+> design background.
 > Where this page says "template JIT", that tier no longer exists: it was replaced by the
 > optimizing tier described here.
 

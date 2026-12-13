@@ -40,11 +40,6 @@ pub(crate) mod for_await;
 pub(crate) mod for_in;
 pub(crate) mod generator;
 pub(crate) mod inline_callback;
-#[cfg(feature = "jit")]
-pub(crate) mod jit;
-#[cfg(not(feature = "jit"))]
-#[path = "bytecode/jit_stub.rs"]
-pub(crate) mod jit;
 mod memsize;
 mod name_path;
 pub(crate) mod reflect;
@@ -55,12 +50,12 @@ mod object_literal;
 mod parameters;
 pub(crate) mod positions;
 mod prepared_call;
-pub(crate) use prepared_call::{call_once_direct, PreparedCall};
+pub(crate) use prepared_call::PreparedCall;
 pub(crate) mod serialize;
-#[cfg(feature = "shared-loop")]
+#[cfg(feature = "compiler")]
 pub(crate) mod shared;
 /// JS on the shared bytecode loop, as a `lumen_vm::bytecode::Lang` (for debuggers).
-#[cfg(feature = "shared-loop")]
+#[cfg(feature = "compiler")]
 pub use shared::JsLang;
 #[cfg(feature = "compiler")]
 mod switch;
@@ -82,37 +77,9 @@ use crate::value::Value;
 use lumen_common::limits::size;
 use vm_regs::{PcReg, VmStack};
 
-#[cfg(feature = "jit")]
-pub use jit::aot::{BuildMode, Built as NativeFunction, OP_NAMES as NATIVE_OP_NAMES};
-
-#[cfg(feature = "jit")]
-pub enum NativeCaptureInit {
-    Param(u16, Rc<str>),
-    Var(Rc<str>),
-    Function(u16, Rc<str>),
-    Lexical(Rc<str>, bool),
-}
-
-#[cfg(feature = "jit")]
-pub struct NativeFrameLayout<'a> {
-    pub arguments_slot: Option<u16>,
-    pub rest_slot: Option<u16>,
-    pub virt_base: Option<u16>,
-    pub var_force_resets: &'a [u16],
-    pub cap_inits: Vec<NativeCaptureInit>,
-    pub uses_this: bool,
-    pub env_this: bool,
-    pub derived: bool,
-    pub reflect_args: bool,
-    pub property_cache_count: usize,
-    pub name_cache_count: usize,
-    pub object_template_count: usize,
-}
-
 /// Execution tier. `Interp` must not touch any codegen path at all; `Bytecode` (the default)
-/// compiles eligible functions to this module's stack VM. The string `"jit"` (CLI `--tier`,
-/// `LUMEN_TIER`) is still accepted as an alias for `Bytecode`: native tier being rewritten; see
-/// docs/jit.md.
+/// compiles eligible functions to bytecode, run on the shared loop. The string `"jit"` (CLI
+/// `--tier`, `LUMEN_TIER`) is accepted as an alias for `Bytecode`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tier {
     Interp,
@@ -950,10 +917,6 @@ pub struct Chunk {
     /// `Chunk` is shared across calls via `Rc`, so these persist. `Cell` is fine: the VM runs one
     /// thread at a time (coroutine ping-pong), like the rest of the engine's shared-`Rc` state.
     caches: PropCaches,
-    /// Optimizing-tier state: loop hotness and native code (see [`jit`]).
-    jit: jit::ChunkJit,
-    #[cfg(feature = "bench")]
-    pub(crate) precompiled_origin: Option<(usize, usize)>,
     /// One pre-shaped `Props` template per plain object-literal site (`Op::MakeObject`'s third
     /// operand indexes this; `u32::MAX` = duplicate keys, take the insert path). Built on first
     /// execution, cloned per instance — key hashing and shape transitions paid once per SITE.
@@ -990,190 +953,12 @@ pub struct Chunk {
     /// Inlined array-callback regions, scanned from `ops` on first use by a stack trace (see
     /// [`inline_callback`]).
     inline_cbs: std::cell::OnceCell<Box<[inline_callback::InlineRegion]>>,
-    #[cfg(feature = "compiler")]
-    feedback_key: std::cell::OnceCell<u64>,
     /// The shared-loop function translated from this chunk (`None`: it stays on this VM).
-    #[cfg(feature = "shared-loop")]
+    #[cfg(feature = "compiler")]
     shared: std::cell::OnceCell<Option<Box<lumen_vm::bytecode::Closure<shared::JsLang>>>>,
 }
 
 impl Chunk {
-    #[cfg(feature = "compiler")]
-    pub(crate) fn native_equivalent(&self, other: &Self) -> bool {
-        let source_equal = |left: &crate::ast::FnSource, right: &crate::ast::FnSource| {
-            left.as_str()
-                .zip(right.as_str())
-                .is_some_and(|(left, right)| left == right)
-        };
-        self.debug_name == other.debug_name
-            && self.ops == other.ops
-            && self.names == other.names
-            && self.n_slots == other.n_slots
-            && self.slot_names == other.slot_names
-            && self.n_params == other.n_params
-            && self.arguments_slot == other.arguments_slot
-            && self.rest_slot == other.rest_slot
-            && self.virt_base == other.virt_base
-            && self.var_force_resets == other.var_force_resets
-            && self.cap_inits == other.cap_inits
-            && self.uses_this == other.uses_this
-            && self.env_this == other.env_this
-            && self.derived == other.derived
-            && self.reflect_args == other.reflect_args
-            && self.positions == other.positions
-            && self.caches.len() == other.caches.len()
-            && self.name_caches.len() == other.name_caches.len()
-            && self.obj_maps.len() == other.obj_maps.len()
-            && self.consts.len() == other.consts.len()
-            && self
-                .consts
-                .iter()
-                .zip(&other.consts)
-                .all(|(left, right)| match (left, right) {
-                    (Value::Undefined, Value::Undefined)
-                    | (Value::Empty, Value::Empty)
-                    | (Value::Null, Value::Null) => true,
-                    (Value::Bool(left), Value::Bool(right)) => left == right,
-                    (Value::Num(left), Value::Num(right)) => left.to_bits() == right.to_bits(),
-                    (Value::Str(left), Value::Str(right)) => left.as_str() == right.as_str(),
-                    (Value::BigInt(left), Value::BigInt(right)) => left == right,
-                    (Value::Sym(left), Value::Sym(right)) => Rc::ptr_eq(left, right),
-                    (Value::Obj(left), Value::Obj(right)) => Gc::ptr_eq(left, right),
-                    _ => false,
-                })
-            && self.funcs.len() == other.funcs.len()
-            && self.funcs.iter().zip(&other.funcs).all(|(left, right)| {
-                Rc::ptr_eq(left, right)
-                    || (source_equal(&left.source, &right.source)
-                        && left.name == right.name
-                        && left.is_arrow == right.is_arrow
-                        && left.is_method == right.is_method
-                        && left.is_strict == right.is_strict
-                        && left.is_generator == right.is_generator
-                        && left.is_async == right.is_async
-                        && left.is_fn_expr == right.is_fn_expr)
-            })
-            && self.classes.len() == other.classes.len()
-            && self
-                .classes
-                .iter()
-                .zip(&other.classes)
-                .all(|(left, right)| {
-                    Rc::ptr_eq(left, right) || source_equal(&left.source, &right.source)
-                })
-    }
-    /// Lower this host-side chunk to complete boxed native control flow.
-    #[cfg(feature = "jit")]
-    pub fn build_native(&self, pointer_width: u8) -> Result<NativeFunction, String> {
-        jit::aot::build(self, pointer_width)
-    }
-
-    #[cfg(all(feature = "jit", feature = "compiler"))]
-    pub fn build_native_with_profile(
-        &self,
-        pointer_width: u8,
-        profile: &crate::feedback::Profile,
-    ) -> Result<NativeFunction, String> {
-        jit::aot::build_with_profile(self, pointer_width, Some(profile))
-    }
-
-    #[cfg(feature = "compiler")]
-    pub(crate) fn feedback_key(&self) -> u64 {
-        *self.feedback_key.get_or_init(|| {
-            let mut key = crate::feedback::hash(self.debug_name.as_bytes(), lumen_common::fasthash::FNV1A64_OFFSET);
-            key = crate::feedback::hash(format!("{:?}", self.ops).as_bytes(), key);
-            for name in &self.names {
-                key = crate::feedback::hash(name.as_bytes(), key);
-            }
-            for value in &self.consts {
-                key =
-                    crate::feedback::hash(&crate::native_ops::value_kind(value).to_le_bytes(), key);
-                match value {
-                    Value::Num(n) => key = crate::feedback::hash(&n.to_bits().to_le_bytes(), key),
-                    Value::Bool(b) => key = crate::feedback::hash(&[u8::from(*b)], key),
-                    Value::Str(s) => key = crate::feedback::hash(s.to_string().as_bytes(), key),
-                    Value::BigInt(b) => {
-                        key = crate::feedback::hash(b.to_string_radix(10).as_bytes(), key)
-                    }
-                    _ => {}
-                }
-            }
-            key
-        })
-    }
-
-    /// Host compiler metadata. Never serialize the chunk itself in a native image.
-    #[cfg(feature = "jit")]
-    pub fn native_constants(&self) -> &[Value] {
-        &self.consts
-    }
-    #[cfg(feature = "jit")]
-    pub fn native_names(&self) -> &[Rc<str>] {
-        &self.names
-    }
-    #[cfg(feature = "jit")]
-    pub fn native_slot_names(&self) -> &[Rc<str>] {
-        &self.slot_names
-    }
-    #[cfg(feature = "jit")]
-    pub fn native_slot_count(&self) -> usize {
-        self.n_slots
-    }
-    #[cfg(feature = "jit")]
-    pub fn native_parameter_count(&self) -> usize {
-        self.n_params
-    }
-    #[cfg(feature = "jit")]
-    pub fn native_child_functions(&self) -> &[Rc<Function>] {
-        &self.funcs
-    }
-    #[cfg(feature = "jit")]
-    pub fn native_classes(&self) -> &[Rc<Class>] {
-        &self.classes
-    }
-    #[cfg(feature = "jit")]
-    pub fn native_positions(&self) -> Vec<(u32, u32)> {
-        self.ops
-            .iter()
-            .enumerate()
-            .filter_map(|(pc, op)| {
-                if !positions::is_site(op) {
-                    return None;
-                }
-                let position = self.call_site_pos(pc);
-                (position != crate::ast::NO_POS).then_some((pc as u32, position))
-            })
-            .collect()
-    }
-    #[cfg(feature = "jit")]
-    pub fn native_frame_layout(&self) -> NativeFrameLayout<'_> {
-        NativeFrameLayout {
-            arguments_slot: self.arguments_slot,
-            rest_slot: self.rest_slot,
-            virt_base: self.virt_base,
-            var_force_resets: &self.var_force_resets,
-            cap_inits: self
-                .cap_inits
-                .iter()
-                .map(|init| match init {
-                    CapInit::Param(slot, name) => NativeCaptureInit::Param(*slot, name.clone()),
-                    CapInit::Var(name) => NativeCaptureInit::Var(name.clone()),
-                    CapInit::Fn(index, name) => NativeCaptureInit::Function(*index, name.clone()),
-                    CapInit::Lexical(name, immutable) => {
-                        NativeCaptureInit::Lexical(name.clone(), *immutable)
-                    }
-                })
-                .collect(),
-            uses_this: self.uses_this,
-            env_this: self.env_this,
-            derived: self.derived,
-            reflect_args: self.reflect_args,
-            property_cache_count: self.caches.len(),
-            name_cache_count: self.name_caches.len(),
-            object_template_count: self.obj_maps.len(),
-        }
-    }
-
     /// The source position of the call op at `pc` (`ast::NO_POS` if none is known).
     pub(crate) fn call_site_pos(&self, pc: usize) -> u32 {
         positions::lookup(&self.ops, &self.positions, pc)
@@ -1221,12 +1006,6 @@ impl Chunk {
     /// Whether calls need a real activation environment (captured locals / lexical `this`).
     fn makes_env(&self) -> bool {
         !self.cap_inits.is_empty() || self.env_this
-    }
-
-    /// Whether the frame is observable beyond its slots: an activation environment, or an
-    /// `arguments` object (which observes the call frame without needing an activation scope).
-    fn needs_env(&self) -> bool {
-        self.makes_env() || self.arguments_slot.is_some()
     }
 
     /// Build the activation environment for one call: a fresh scope under `env` holding exactly
@@ -1321,7 +1100,6 @@ pub fn run(
     // Captured locals (and a lexically-read `this`) live in a per-call activation env; slots
     // hold everything else. No captures → the definition env is used directly.
     let env = chunk.make_run_env(i, env, &this_val, args);
-    #[cfg(feature = "shared-loop")]
     if let Some(c) = shared_closure(chunk) {
         let (mut slots, stack) = i.vm_pool.take();
         seed_slots(i, chunk, &env, args, &mut slots);
@@ -1371,12 +1149,12 @@ fn seed_slots(i: &mut Interp, chunk: &Chunk, env: &Env, args: &[Value], slots: &
     }
 }
 
-/// The shared-loop function of `chunk` when JS runs on the shared loop and the chunk
-/// translates. Frames the legacy `f.arguments` reflection reads by slot address stay here.
-#[cfg(feature = "shared-loop")]
+/// The shared-loop function of `chunk` when the chunk translates. Frames the legacy
+/// `f.arguments` reflection reads by slot address stay here.
+#[cfg(feature = "compiler")]
 #[inline]
 fn shared_closure(chunk: &Chunk) -> Option<&lumen_vm::bytecode::Closure<shared::JsLang>> {
-    if !shared::enabled() || (chunk.reflect_args && reflect::enabled()) {
+    if chunk.reflect_args && reflect::enabled() {
         return None;
     }
     shared::closure(chunk)
@@ -1397,26 +1175,8 @@ fn drive_vm(
     pc: &mut usize,
     this_val: &Value,
     handlers: &mut Vec<Handler>,
-    mut pending_throw: Option<Value>,
+    pending_throw: Option<Value>,
 ) -> Result<VmStep, Abrupt> {
-    // --- whole-function JIT tier: a frame starting at pc 0 may run native function code ---
-    if *pc == 0 && pending_throw.is_none() && stack.is_empty() && jit::entry_due(i, chunk) {
-        match jit::on_entry(i, chunk, env, slots, stack, pc, this_val) {
-            Ok(Some(step)) => return Ok(step),
-            Ok(None) => {}
-            Err(Abrupt::Throw(e)) => pending_throw = Some(e),
-            Err(other) => return Err(other),
-        }
-    } else if pending_throw.is_none() && handlers.is_empty() && jit::resume_due(i, chunk, *pc) {
-        // An async body resumed after an `await`: its function code continues there.
-        match jit::on_resume(i, chunk, env, slots, stack, pc, this_val) {
-            Ok(Some(step)) => return Ok(step),
-            Ok(None) => {}
-            Err(Abrupt::Throw(e)) => pending_throw = Some(e),
-            Err(other) => return Err(other),
-        }
-    }
-    // --- end whole-function JIT tier ---
     // Compiled callees the body calls run as inline frames on this same loop (see
     // [`InlineFrame`]); the record vector is only taken from the pool on the first such call.
     let mut frames = InlineFrames {
@@ -1892,7 +1652,6 @@ unsafe fn enter_frame(
         }
     };
     std::ptr::write(&mut f.callee, callee);
-    jit::sync_frames(i);
     i.fn_frames.push(crate::interpreter::FnFrame {
         fn_ptr,
         coro: i.cur_coro,
@@ -2039,7 +1798,6 @@ pub(crate) fn call_error(i: &mut Interp, chunk: &Chunk, pc: usize, callee: &Valu
     if callee.is_callable() {
         return e;
     }
-    jit::sync_frames(i);
     let desc = i.innermost_source().and_then(|src| {
         crate::interpreter::stack_trace::describe_callee_text(&src.text(), chunk.call_site_pos(pc))
     });
@@ -2047,18 +1805,6 @@ pub(crate) fn call_error(i: &mut Interp, chunk: &Chunk, pc: usize, callee: &Valu
         Some(d) => i.throw("TypeError", format!("{d} is not a function")),
         None => e,
     }
-}
-
-/// [`call_error`] for native code's generic call helper: the call op is the one
-/// `Interp::cur_site` names in `chunk`.
-#[cold]
-pub(crate) fn site_call_error(i: &mut Interp, chunk: &Chunk, callee: &Value, e: Abrupt) -> Abrupt {
-    use crate::interpreter::frames::{site_pos, NO_SITE, SITE_PC};
-    let site = site_pos(i.cur_site);
-    if site == NO_SITE || site & SITE_PC == 0 {
-        return e;
-    }
-    call_error(i, chunk, (site & !SITE_PC) as usize, callee, e)
 }
 
 /// Leave the innermost [`InlineFrame`] (returned or unwound) and give back its recursion depth.
@@ -2147,14 +1893,14 @@ pub(crate) fn call_compiled(
                 env.as_ref().unwrap_unchecked(),
             )
         };
-        #[cfg(feature = "shared-loop")]
+        #[cfg(feature = "compiler")]
         if let Some(c) = shared_closure(chunk) {
             let this = std::mem::take(this_val);
             shared::run_frame(i, chunk, c, env, slots, this).map(VmStep::Done)
         } else {
             drive_vm(i, chunk, env, slots, stack, pc, this_val, handlers, None)
         }
-        #[cfg(not(feature = "shared-loop"))]
+        #[cfg(not(feature = "compiler"))]
         drive_vm(i, chunk, env, slots, stack, pc, this_val, handlers, None)
     };
     leave_frame(i, &mut rec);
@@ -2215,8 +1961,8 @@ fn clear_values_fast(values: &mut Vec<Value>) {
 /// async [`VmCoro`] can save it at a suspension and restore it on resume.
 ///
 /// `ONE = true` executes exactly the op at `*pc` and returns `Ok(VmStep::Done(Value::Empty))`
-/// (the optimizing tier's generic fallback, `jit::helpers::generic`, which never feeds it an op
-/// that returns or awaits). The check sits at the loop head so arms that `continue` stop too, and
+/// (the shared loop's generic extension op, `shared::ext`, which never feeds it an op that
+/// returns or awaits). The check sits at the loop head so arms that `continue` stop too, and
 /// it compiles away in the interpreter's `ONE = false` instantiation.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
@@ -2336,22 +2082,6 @@ fn run_vm_frames<const ONE: bool>(
         };
     }
     load_frame!();
-    // --- whole-function JIT tier: a freshly pushed inline frame (pc 0) may run native function
-    // code. Its completion returns as the frame's `Done` (the driver hands it to the caller); a
-    // throw unwinds from the frame like any op's.
-    macro_rules! jit_entry {
-        () => {
-            if jit::entry_due(i, chunk) {
-                let r = jit::on_entry(i, chunk, env, slots, stack.vec(), &mut pc.v, this_val);
-                unsafe { stack.reload() };
-                unsafe { *pc.dst = pc.v };
-                if let Some(step) = r? {
-                    return Ok(step);
-                }
-            }
-        };
-    }
-    // --- end whole-function JIT tier ---
     // Push a prepared inline frame and switch the working state to it.
     // Call the function at `stack[at - 1]` as an inline frame if it qualifies (see
     // [`inline_callee`]) and switch the working state to it; otherwise fall through to the
@@ -2378,7 +2108,6 @@ fn run_vm_frames<const ONE: bool>(
                     // stale until `load_frame!` switches to the callee.
                     unsafe { enter_inline(i, frames, stack.vec(), $at, $has_this, false, c)? };
                     load_frame!();
-                    jit_entry!();
                     continue;
                 }
             }
@@ -2507,39 +2236,6 @@ fn run_vm_frames<const ONE: bool>(
             stepped = true;
         }
         let op = ops[*pc];
-        // One plain thread-local load per op when no host profile is being recorded (always,
-        // outside `feedback::record`).
-        if !crate::feedback::recording() {
-        } else if matches!(
-            op,
-            Op::Add
-                | Op::Sub
-                | Op::Mul
-                | Op::Div
-                | Op::Mod
-                | Op::Lt
-                | Op::Le
-                | Op::Gt
-                | Op::Ge
-                | Op::EqEq
-                | Op::NotEq
-                | Op::StrictEq
-                | Op::StrictNotEq
-        ) {
-            let length = stack.len();
-            if length >= 2 {
-                crate::feedback::observe(
-                    || chunk.feedback_key(),
-                    *pc,
-                    &stack[length - 2],
-                    &stack[length - 1],
-                );
-            }
-        } else if matches!(op, Op::GetProp(..) | Op::GetMethod(..)) {
-            if let Some(value) = stack.last() {
-                crate::feedback::observe(|| chunk.feedback_key(), *pc, value, &Value::Undefined);
-            }
-        }
         *pc += 1;
         #[cfg(lumen_op_stats)]
         vm_regs::op_stat(&op);
@@ -2692,15 +2388,13 @@ fn run_vm_frames<const ONE: bool>(
             Op::LoadName(n, c) => {
                 let v = chunk.load_name_ic(i, env, n, c)?;
                 // `name.method(...)`: run the following GetMethod in this dispatch when its
-                // cache hits (single-stepping and feedback recording see the ops apart).
+                // cache hits (single-stepping sees the ops apart).
                 if let (false, Some(&Op::GetMethod(_, mc))) = (ONE, ops.get(*pc)) {
-                    if !crate::feedback::recording() {
-                        if let Some(m) = Interp::ic_data_hit(&v, chunk.caches.at(mc as usize)) {
-                            *pc += 1;
-                            stack.push(v);
-                            stack.push(m);
-                            continue;
-                        }
+                    if let Some(m) = Interp::ic_data_hit(&v, chunk.caches.at(mc as usize)) {
+                        *pc += 1;
+                        stack.push(v);
+                        stack.push(m);
+                        continue;
                     }
                 }
                 stack.push(v);
@@ -3230,27 +2924,7 @@ fn run_vm_frames<const ONE: bool>(
                 // collector and the embedder's interrupt.
                 if (t as usize) < *pc {
                     i.gc_check_amortized()?;
-                    let backedge = *pc - 1;
                     *pc = t as usize;
-                    if jit::backedge_due(i, chunk) {
-                        // Through a temporary: taking `pc`'s address would pin it to memory.
-                        let mut p = *pc;
-                        let r = jit::on_backedge(
-                            i,
-                            chunk,
-                            env,
-                            slots,
-                            stack.vec(),
-                            &mut p,
-                            this_val,
-                            backedge,
-                        );
-                        unsafe { stack.reload() };
-                        *pc = p;
-                        if let Some(step) = r? {
-                            return Ok(step);
-                        }
-                    }
                     continue;
                 }
                 *pc = t as usize
@@ -3438,9 +3112,8 @@ fn run_vm_frames<const ONE: bool>(
                 // `f.call(thisArg, ...args)` with an inlinable user `f` (old-style inheritance,
                 // transpiled classes): rewrite the window `[f, call, thisArg, args..]` to the
                 // direct call `[thisArg, f, args..]` and run `f` as an inline frame, instead of
-                // entering `Function.prototype.call` natively and a nested VM for `f`. The
-                // JIT does the same (`jit::call`'s `Adaptor::Call`); without a JIT (32-bit
-                // ARM) this is the only path. `call` is transparent in stack traces either way.
+                // entering `Function.prototype.call` natively and a nested VM for `f`.
+                // `call` is transparent in stack traces either way.
                 if !ONE
                     && !frames.is_null()
                     && is_native_fn(&stack[at - 1], crate::builtins::nf_function_call)
@@ -3519,7 +3192,6 @@ fn run_vm_frames<const ONE: bool>(
                         }
                         unsafe { enter_inline(i, frames, stack.vec(), at, false, true, c)? };
                         load_frame!();
-                        jit_entry!();
                         continue;
                     }
                 }
@@ -3815,7 +3487,6 @@ fn run_vm_frames<const ONE: bool>(
                 stack.push(v);
             }
             Op::LoadCallee => {
-                jit::sync_frames(i);
                 let f = i
                     .fn_frames
                     .last()
@@ -4414,65 +4085,6 @@ impl Chunk {
         }
         None
     }
-    /// [`Chunk::name_ic_hit`] of an object value, as its `Gc::as_ptr` (no clone): the JIT's
-    /// call-site guards compare it with the callee they were compiled for. `None` = a miss or
-    /// any other value (the caller takes the full path).
-    pub(crate) fn name_ic_obj_ptr(
-        &self,
-        i: &Interp,
-        env: &Env,
-        c: u32,
-    ) -> Option<*const crate::value::ObjCell> {
-        if c as usize >= self.name_caches.len() {
-            return None;
-        }
-        if let Some(p) = self.name_path_obj_ptr(i, env, c) {
-            return Some(p);
-        }
-        let ic = self.name_caches[c as usize].get();
-        let raw = Rc::as_ptr(env) as usize;
-        let bind = |bd: &crate::interpreter::Binding| match &bd.value {
-            Value::Obj(o) if bd.initialized => Some(crate::value::Gc::as_ptr(o)),
-            _ => None,
-        };
-        if ic.env == raw {
-            let b = env.borrow();
-            if b.vars.generation() != ic.gen {
-                return None;
-            }
-            // SAFETY: as in `name_ic_hit` (the generation proves the pointer live).
-            return bind(unsafe { &*(ic.binding as usize as *const crate::interpreter::Binding) });
-        }
-        if ic.env == raw | 1 {
-            if env.borrow().vars.generation() != ic.gen {
-                return None;
-            }
-            let g = i.global.borrow();
-            if !matches!(g.exotic, crate::value::Exotic::None)
-                || g.props.shape() != (ic.binding >> 32) as u32
-            {
-                return None;
-            }
-            return g.props.entry_at(ic.binding as u32 as usize)?.obj_ptr();
-        }
-        if ic.env & 2 != 0 {
-            let b = env.borrow();
-            if b.vars.generation() != ic.act_gen {
-                return None;
-            }
-            let p = b.parent.as_ref()?;
-            if Rc::as_ptr(p) as usize | 2 != ic.env {
-                return None;
-            }
-            let pb = p.borrow();
-            if pb.vars.generation() != ic.gen {
-                return None;
-            }
-            // SAFETY: as in `name_ic_hit`.
-            return bind(unsafe { &*(ic.binding as usize as *const crate::interpreter::Binding) });
-        }
-        None
-    }
 
     /// Depth-0 cache fill: the name resolves directly in `env` as a plain initialized binding —
     /// no `with` object on the scope, no live import redirect. When `env` *is* the global scope
@@ -4782,22 +4394,6 @@ impl Chunk {
         }
         self.name_path_global(i, env, c)
     }
-    pub(crate) fn jit_frame(&self) -> (usize, usize) {
-        (self.n_params, self.n_slots)
-    }
-
-    /// Whether calls run without an activation environment (nothing captured, no lexical
-    /// `this`).
-    pub(crate) fn jit_no_activation(&self) -> bool {
-        !self.needs_env()
-    }
-    /// The f64 bits of a Num const.
-    pub(crate) fn jit_const_num(&self, k: u32) -> Option<u64> {
-        match &self.consts[k as usize] {
-            Value::Num(n) => Some(n.to_bits()),
-            _ => None,
-        }
-    }
     /// (pops, pushes) of the op at `pc`, for the static stack-depth analysis. `None` = an op the
     /// analysis can't account for.
     pub(crate) fn jit_stack_effect(&self, pc: usize) -> Option<(usize, usize)> {
@@ -5098,6 +4694,22 @@ fn arith_slow(
     i.binary(kind.name(), x, y)
 }
 
+/// The jump target of a branch op (`PushHandler`'s catch pad included).
+pub(crate) fn jump_target(op: &Op) -> Option<usize> {
+    match op {
+        Op::Jump(t)
+        | Op::JumpIfFalse(t)
+        | Op::JumpIfNotCmp(_, t)
+        | Op::JumpIfNotCmpLL(.., t)
+        | Op::JumpIfNotCmpLK(.., t)
+        | Op::JumpIfFalsePeek(t)
+        | Op::JumpIfTruePeek(t)
+        | Op::JumpIfNotNullishPeek(t)
+        | Op::PushHandler(t) => Some(*t as usize),
+        _ => None,
+    }
+}
+
 /// Fuse `LoadLocal LoadLocal|Const <arith> StoreLocal` into [`Op::ArithLL`]/[`Op::ArithLK`] where
 /// no jump lands inside the run, then renumber every jump target.
 #[cfg(feature = "compiler")]
@@ -5105,7 +4717,7 @@ fn peephole(ops: &mut Vec<Op>) {
     let n = ops.len();
     let mut target = vec![false; n + 1];
     for op in ops.iter() {
-        if let Some(t) = crate::jit_ir::jump_target(op) {
+        if let Some(t) = jump_target(op) {
             target[t.min(n)] = true;
         }
     }
@@ -5320,7 +4932,6 @@ fn virt_materialize(i: &mut Interp, rest: bool, vals: &[Value]) -> Value {
     if rest {
         i.make_array_iter(vals.iter().cloned())
     } else {
-        jit::sync_frames(i);
         Value::Obj(i.make_compiled_arguments_unaliased(vals))
     }
 }
@@ -5424,22 +5035,6 @@ fn template_chain<'a>(left: &'a Expr, right: &'a Expr) -> Option<Vec<&'a Expr>> 
     }
     rev.reverse();
     Some(rev)
-}
-
-/// `Op::Concat`: the Strings concatenated (a surrogate pair split across a seam is rejoined).
-pub(crate) fn concat_strs_fast(parts: &[Value]) -> Option<Value> {
-    let mut strs: Vec<&crate::lstr::LStr> = Vec::with_capacity(parts.len());
-    for p in parts {
-        match p {
-            Value::Str(s) => strs.push(s),
-            _ => return None,
-        }
-    }
-    let total: usize = strs.iter().map(|s| s.len()).sum();
-    if total > crate::interpreter::MAX_STR_LEN {
-        return None;
-    }
-    crate::lstr::LStr::concat_all(&strs).map(Value::Str)
 }
 
 pub(crate) fn concat_strs(i: &mut Interp, parts: &[Value]) -> Result<Value, Abrupt> {

@@ -40,12 +40,6 @@ pub struct AgentChannels {
 /// Process-global backing store for SharedArrayBuffer memory, keyed by a unique id so it can be
 /// shared across agent threads (each agent runs its own single-threaded `Interp`).
 pub type SharedMem = Arc<Mutex<Vec<u8>>>;
-/// Owner-thread lease for the short inlined atomic sequence. The guard drops before
-/// its Arc; this keeps both the mutex and its backing allocation at stable addresses.
-pub(crate) struct AtomicLease {
-    pub(crate) _guard: std::sync::MutexGuard<'static, Vec<u8>>,
-    pub(crate) _memory: SharedMem,
-}
 /// An opaque, thread-safe shared-memory capability. Only a context that already owns a
 /// genuine SharedArrayBuffer can export one; importing it aliases that exact backing store.
 #[derive(Clone)]
@@ -275,9 +269,8 @@ pub type Env = Rc<RefCell<Scope>>;
 /// V8's wording for a property read on `null`/`undefined`, which code in the wild matches on
 /// (`/Cannot read properties of null/`). The key is named when it is already a primitive; a key
 /// that would need coercion is left out, since ToObject(base) throws before ToPropertyKey runs.
-/// Bumped by every collection (on any thread): compiled code that caches an object's address
-/// across operations that may collect but run no JS (see `jit::build`'s DataView sites) checks
-/// it did not change, as a freed object's address can be reused.
+/// Bumped by every collection (on any thread): host-object tracers receive it to tell one
+/// collection from the next, as a freed object's address can be reused.
 pub(crate) static GC_EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 impl Interp {
@@ -381,31 +374,6 @@ pub(crate) const SCOPE_VAR_BOUNDARY: u8 = 2;
 pub(crate) const SCOPE_CATCH_PARAM: u8 = 4;
 
 impl Scope {
-    #[cfg(feature = "aot-native")]
-    pub(crate) fn restore_snapshot_state(
-        &mut self,
-        parent: Option<Env>,
-        flags: u8,
-        with_object: Option<Value>,
-        lexical_names: Vec<Rc<str>>,
-    ) {
-        self.parent = parent;
-        self.vars.clear();
-        self.vars.set_scope_flags(flags);
-        self.rare = None;
-        if let Some(object) = with_object {
-            self.rare_mut().with_obj = Some(object);
-        }
-        if !lexical_names.is_empty() {
-            self.rare_mut().lexical_names = lexical_names;
-        }
-    }
-    #[cfg(feature = "compiler")]
-    pub(crate) fn snapshot_lexical_names(&self) -> &[Rc<str>] {
-        self.rare
-            .as_ref()
-            .map_or(&[], |rare| rare.lexical_names.as_slice())
-    }
     fn new(vars: VarMap, parent: Option<Env>, flags: u8, rare: Option<Box<ScopeRare>>) -> Scope {
         let mut s = Scope {
             vars,
@@ -932,14 +900,6 @@ pub struct Interp {
     /// may use a registered WindowProxy while name resolution still targets `global`.
     pub(crate) global_this: Value,
     pub(crate) global_env: Env,
-    #[cfg(feature = "aot-native")]
-    pub(crate) native_units: HashMap<[u8; 32], Vec<crate::native_aot::UnitState>>,
-    #[cfg(all(feature = "compiler", feature = "jit"))]
-    pub(crate) snapshot_cjs: Option<crate::snapshot_cjs::Units>,
-    #[cfg(all(feature = "compiler", feature = "jit"))]
-    pub(crate) snapshot_cjs_require: Option<Value>,
-    #[cfg(feature = "aot-native")]
-    pub(crate) native_tail_call: bool,
     pub(crate) object_proto: Gc,
     pub(crate) function_proto: Gc,
     pub(crate) array_proto: Gc,
@@ -971,7 +931,7 @@ pub struct Interp {
     /// boxed so taking and returning one moves a pointer rather than the record.
     pub(crate) vm_frame_one: lumen_vm::exec::Pool<Box<crate::bytecode::InlineFrame>, 64>,
     /// JS on the shared loop (`bytecode::shared`).
-    #[cfg(feature = "shared-loop")]
+    #[cfg(feature = "compiler")]
     pub(crate) vm_shared: crate::bytecode::shared::State,
     /// Megamorphic stub cache: a global open-addressed table keyed by (receiver shape, site name
     /// pointer) holding the last derived [`crate::bytecode::IcState`] for that pair. Probed when
@@ -1028,8 +988,6 @@ pub struct Interp {
     /// constructor object's pointer (`Rc::as_ptr(..) as usize`). Lets `construct`/`super` run field
     /// initializers without attaching engine data to the `Object` itself.
     pub(crate) class_info: crate::fasthash::FastMap<usize, ClassInfo>,
-    #[cfg(feature = "aot-native")]
-    pub(crate) native_classes: HashMap<usize, Rc<crate::native_aot::classes::NativeClass>>,
     /// Constructor templates of plain constructor functions, keyed by the `Function`'s address
     /// (kept alive by the entry). See [`crate::bytecode::ctor_plan`].
     pub(crate) ctor_plans: crate::fasthash::FastMap<
@@ -1079,10 +1037,6 @@ pub struct Interp {
     pub(crate) script_caches: Vec<(String, Rc<crate::snapshot::BodyCache>)>,
     /// Loaded module namespace objects, keyed by canonical specifier (for `import()` + caching).
     pub(crate) modules: crate::modules::SettingsModuleMap<Value>,
-    /// Names explicitly supplied by the host's fingerprinted native module table.
-    pub(crate) native_module_names: std::collections::HashSet<String>,
-    /// Host native bindings, keyed by the manifest's module and exported name.
-    pub(crate) native_bindings: std::collections::HashMap<(String, String), (u64, usize)>,
     /// Full module records (parsed body, environment, resolved export tables, evaluation status),
     /// keyed by canonical specifier. Drives the two-phase Instantiate/Evaluate module linking.
     pub(crate) module_recs: crate::modules::SettingsModuleMap<crate::modules::ModuleRec>,
@@ -1302,26 +1256,8 @@ pub struct Interp {
     /// code tests it.
     #[cfg(feature = "profiler")]
     pub(crate) call_trace: Option<Box<crate::calltrace::CallTrace>>,
-    /// Newest pending JIT direct-call record (a `jit::JitFrame` on a shadow stack; 0 = none):
-    /// frames native code called directly keep their `fn_frames` entry lazily, linked from
-    /// here, logically above every `fn_frames` entry. Push to `fn_frames` only after
-    /// `bytecode::jit::sync_frames`; read the whole stack through `jit::pending_frames` (or sync
-    /// first). See `bytecode/jit/call.rs`.
-    pub(crate) jit_frames: usize,
-    /// Lazy bounded shadow stack owned by this engine, shared only by its exclusive
-    /// coroutine handoffs. Compiled code loads it from its current frame.
-    pub(crate) jit_shadow: Option<Box<crate::bytecode::jit::Shadow>>,
-    pub(crate) jit_stats: std::cell::Cell<crate::JitStats>,
-    pub(crate) jit_evict: crate::bytecode::jit::EngineJit,
-    #[cfg(feature = "bench")]
-    pub(crate) jit_compilations: std::cell::RefCell<Vec<crate::JitCompilation>>,
+    /// The JIT policy of this engine's JS on the shared loop (`Engine::set_jit_mode`).
     pub(crate) jit_mode: crate::JitMode,
-    pub(crate) jit_alignment: usize,
-    /// Compile on the background JIT thread (see `bytecode::jit`'s `background`).
-    pub(crate) jit_background: bool,
-    pub(crate) jit_prefetch: bool,
-    pub(crate) atomic_intrinsics: [usize; 2],
-    pub(crate) jit_atomic_lease: Option<AtomicLease>,
     /// The innermost running native function's [`frames::NativeCtx`] (its address on the
     /// dispatcher's Rust stack; 0 = none), for the builtin frames of a stack trace.
     pub(crate) native_top: usize,
@@ -1700,7 +1636,7 @@ impl Interp {
         if self.realms.is_empty() {
             let main = self.snapshot_realm();
             self.realms.insert(Gc::as_ptr(&main.global) as usize, main);
-            #[cfg(feature = "shared-loop")]
+            #[cfg(feature = "compiler")]
             crate::bytecode::shared::realms_changed(self.realms.len());
         }
         let saved = self.snapshot_realm();
@@ -1790,7 +1726,7 @@ impl Interp {
         let realm_state = self.snapshot_realm();
         let ptr = Gc::as_ptr(&global) as usize;
         self.realms.insert(ptr, realm_state);
-        #[cfg(feature = "shared-loop")]
+        #[cfg(feature = "compiler")]
         crate::bytecode::shared::realms_changed(self.realms.len());
         self.restore_realm(&saved);
         Value::Obj(global)
@@ -2085,14 +2021,6 @@ impl Interp {
             html_dda: Vec::new(),
             global_this: Value::Obj(global.clone()),
             global_env,
-            #[cfg(feature = "aot-native")]
-            native_units: HashMap::new(),
-            #[cfg(all(feature = "compiler", feature = "jit"))]
-            snapshot_cjs: None,
-            #[cfg(all(feature = "compiler", feature = "jit"))]
-            snapshot_cjs_require: None,
-            #[cfg(feature = "aot-native")]
-            native_tail_call: false,
             object_proto,
             function_proto,
             array_proto,
@@ -2110,8 +2038,6 @@ impl Interp {
             unit_strs: [const { None }; 256],
             max_depth: MAX_EVAL_DEPTH,
             class_info: Default::default(),
-            #[cfg(feature = "aot-native")]
-            native_classes: HashMap::new(),
             ctor_plans: Default::default(),
             plan_cache: None,
             eval_fn: None,
@@ -2125,8 +2051,6 @@ impl Interp {
             classic_script_context: None,
             script_caches: Vec::new(),
             modules: Default::default(),
-            native_module_names: Default::default(),
-            native_bindings: Default::default(),
             module_recs: Default::default(),
             module_loader: None,
             async_module_import_handlers: Default::default(),
@@ -2140,8 +2064,8 @@ impl Interp {
             jsx_options_loader: None,
             jsx_module_keys: Default::default(),
             module_ns: Default::default(),
-            // "jit" (and anything unrecognized) selects bytecode: native tier being rewritten;
-            // see docs/jit.md.
+            // `jit` (and anything unrecognized) selects bytecode; the shared loop's JIT policy is
+            // `Engine::set_jit_mode` / `LUMEN_VM_JIT`.
             tier: match std::env::var("LUMEN_TIER").as_deref() {
                 Ok("interp") => crate::bytecode::Tier::Interp,
                 _ => crate::bytecode::Tier::Bytecode,
@@ -2153,7 +2077,7 @@ impl Interp {
             vm_pool: lumen_vm::exec::FramePool::new(),
             vm_frame_pool: lumen_vm::exec::Pool::new(),
             vm_frame_one: lumen_vm::exec::Pool::new(),
-            #[cfg(feature = "shared-loop")]
+            #[cfg(feature = "compiler")]
             vm_shared: Default::default(),
             stub_cache: std::cell::RefCell::new(
                 vec![std::cell::Cell::new(StubEntry::default()); STUB_CACHE_MIN].into_boxed_slice(),
@@ -2230,18 +2154,7 @@ impl Interp {
             cpu_prof: None,
             #[cfg(feature = "profiler")]
             call_trace: None,
-            jit_frames: 0,
-            jit_shadow: None,
-            jit_stats: std::cell::Cell::new(crate::JitStats::default()),
-            jit_evict: crate::bytecode::jit::EngineJit::new(lumen_os::jitmem::exec_trim_generation()),
-            #[cfg(feature = "bench")]
-            jit_compilations: std::cell::RefCell::new(Vec::new()),
             jit_mode: crate::JitMode::Hot,
-            jit_alignment: 16,
-            jit_background: false,
-            jit_prefetch: false,
-            atomic_intrinsics: [0; 2],
-            jit_atomic_lease: None,
             native_top: 0,
             in_native_call: false,
             cur_site: frames::NO_SITE,
@@ -3794,75 +3707,6 @@ impl Interp {
             obj.borrow_mut().is_constructor = true;
         }
         (Value::Obj(obj), named_done || name.is_none())
-    }
-
-    #[cfg(feature = "aot-native")]
-    pub(crate) fn make_native_function(
-        &self,
-        program: Rc<crate::native_aot::NativeProgram>,
-        function_index: u32,
-        env: Env,
-    ) -> Value {
-        let function = &program.metadata.functions[function_index as usize];
-        let arrow = function.flags & 1 != 0;
-        let generator = function.flags & 4 != 0;
-        let asynchronous = function.flags & 8 != 0;
-        let method = function.flags & 16 != 0;
-        let prototype = match (arrow, asynchronous, generator) {
-            (false, false, true) => self.extra_protos.get("%GeneratorFunction.prototype%"),
-            (_, true, false) => self.extra_protos.get("%AsyncFunction.prototype%"),
-            (false, true, true) => self.extra_protos.get("%AsyncGeneratorFunction.prototype%"),
-            _ => None,
-        }
-        .cloned()
-        .unwrap_or_else(|| self.function_proto.clone());
-        let mut props = crate::value::Props::new();
-        props.insert(
-            crate::value::fn_key(0),
-            Property::data(Value::Num(function.length as f64), false, false, true),
-        );
-        props.insert(
-            crate::value::fn_key(1),
-            Property::data(Value::str(&function.name), false, false, true),
-        );
-        if function.flags & (1 | 2 | 4 | 8 | 16) == 0 {
-            for (key, property) in crate::bytecode::reflect::own_props(self)
-                .into_iter()
-                .flatten()
-            {
-                props.insert(key, property);
-            }
-        }
-        let has_prototype = !arrow && (generator || (!asynchronous && !method));
-        if has_prototype {
-            props.insert(
-                crate::value::fn_key(2),
-                Property::data(Value::Undefined, true, false, false),
-            );
-        }
-        let object = Object::new_with_parts(Some(prototype), props, Exotic::None);
-        if has_prototype {
-            let parent = match (generator, asynchronous) {
-                (true, false) => self.extra_protos.get("%GeneratorPrototype%"),
-                (true, true) => self.extra_protos.get("%AsyncGeneratorPrototype%"),
-                _ => None,
-            }
-            .cloned()
-            .unwrap_or_else(|| self.object_proto.clone());
-            let mut prototype_props = crate::value::Props::new();
-            if !generator {
-                prototype_props
-                    .insert(crate::value::fn_key(3), Property::builtin(Value::Undefined));
-            }
-            Self::attach_fn_prototype(&object, Some(&prototype_props), parent, !generator);
-        }
-        object.borrow_mut().is_constructor = !arrow && !method && !asynchronous && !generator;
-        object.borrow_mut().call = Callable::Aot(Box::new(crate::value::AotCallable {
-            program,
-            function_index,
-            env,
-        }));
-        Value::Obj(object)
     }
 
     /// Give function `f`, whose map holds the `prototype` placeholder, a fresh `.prototype` on
@@ -6716,7 +6560,6 @@ impl Interp {
             self.cpuprof_sample();
         }
         self.poll_interrupt()?;
-        crate::bytecode::jit::trim_check(self);
         self.check_heap(0)?;
         // Scope churn is tracked separately: call-heavy code can retire millions of scopes while
         // allocating few objects, and each dead weak registry entry pins its allocation.
@@ -7420,44 +7263,6 @@ impl Interp {
                     self.call_user(&user.func, user.env.clone(), this, args, false, &obj)
                 }
             }
-            #[cfg(feature = "aot-native")]
-            Callable::Aot(native) => {
-                if self
-                    .native_classes
-                    .contains_key(&(Gc::as_ptr(&obj) as usize))
-                {
-                    return Err(self.throw(
-                        "TypeError",
-                        "Class constructor cannot be invoked without 'new'",
-                    ));
-                }
-                let depth = self.fn_frames.len();
-                let pointer = Gc::as_ptr(&obj) as usize;
-                self.fn_frames.push(FnFrame {
-                    fn_ptr: pointer,
-                    coro: self.cur_coro,
-                    caller_site: std::mem::replace(&mut self.cur_site, frames::NO_SITE),
-                    strict: native.program.metadata.functions[native.function_index as usize].flags
-                        & 2
-                        != 0,
-                    construct: false,
-                    extra: None,
-                });
-                let saved_tail = std::mem::replace(&mut self.native_tail_call, true);
-                let result = self.with_script_entry(|i| {
-                    crate::native_aot::call(
-                        i,
-                        &native.program,
-                        native.function_index,
-                        &native.env,
-                        this,
-                        args,
-                    )
-                });
-                self.native_tail_call = saved_tail;
-                self.pop_pushed_frame(depth, pointer);
-                result
-            }
             Callable::Bound(bound) => {
                 let mut all = bound.args.clone();
                 all.extend_from_slice(args);
@@ -8049,7 +7854,6 @@ impl Interp {
                 "interpreted functions are unavailable in the Aot profile",
             ));
         }
-        crate::bytecode::jit::sync_frames(self);
         self.fn_frames.push(FnFrame {
             fn_ptr: Gc::as_ptr(fn_obj) as usize,
             coro: self.cur_coro,
@@ -9145,15 +8949,6 @@ impl Interp {
                 return Ok(result);
             }
         }
-        #[cfg(feature = "aot-native")]
-        if self
-            .native_classes
-            .contains_key(&(Gc::as_ptr(&obj) as usize))
-        {
-            return self.with_script_entry(|i| {
-                crate::native_aot::classes::construct(i, callee, args, new_target)
-            });
-        }
         let call = obj.borrow().call.clone();
         match call {
             Callable::Native(_) | Callable::NativeData(_) => {
@@ -9292,10 +9087,6 @@ impl Interp {
             | Callable::AccessorSet(_)
             | Callable::PropGet(_)
             | Callable::PropSet(_) => Err(self.throw("TypeError", "value is not a constructor")),
-            #[cfg(feature = "aot-native")]
-            Callable::Aot(_) => self.with_script_entry(|i| {
-                crate::native_aot::classes::construct(i, callee, args, new_target)
-            }),
         }
     }
 

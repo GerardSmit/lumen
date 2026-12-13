@@ -1,12 +1,16 @@
-//! JS on the shared register loop and JIT of `lumen_vm::bytecode` (feature `shared-loop`,
-//! selected with `LUMEN_JS_LOOP=shared`; the JS interpreter of this module's parent stays the
-//! default). See `docs/lumen-vm.md` ("JS on the shared loop").
+//! JS on the shared register loop and JIT of `lumen_vm::bytecode`. See `docs/lumen-vm.md`
+//! ("JS on the shared loop").
 //!
 //! A compiled [`Chunk`] is translated to a shared prototype on its first run ([`closure`]); a
-//! chunk that does not translate keeps running on the JS interpreter. Calls between JS
-//! functions go through the engine's call path (`Interp::call`), which enters the callee's
-//! prototype on a thread of its own ([`run_frame`]).
+//! chunk that does not translate (a generator or async body, a derived constructor, a frame
+//! too large for the register file) runs on the parent module's stack interpreter, which also
+//! carries out the ops the translation leaves to it (`ext::OP`). Calls between JS functions go
+//! through the engine's call path (`Interp::call`), which enters the callee's prototype on a
+//! thread of its own ([`run_frame`]), or enter it directly on the caller's thread
+//! ([`enter_direct`]).
 
+#[cfg(feature = "jit")]
+mod emit;
 mod ext;
 pub(crate) mod image;
 mod lang;
@@ -22,27 +26,6 @@ use lang::JsThread;
 use super::Chunk;
 use crate::interpreter::{Abrupt, Env, Interp};
 use crate::value::Value;
-
-/// Whether JS runs on the shared loop (`LUMEN_JS_LOOP=shared`; `legacy` or unset: the JS
-/// interpreter).
-pub(crate) fn enabled() -> bool {
-    match CHOSEN.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => return false,
-        2 => return true,
-        _ => {}
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LUMEN_JS_LOOP").is_ok_and(|v| v == "shared"))
-}
-
-/// [`set_enabled`]'s choice: 0 none (the variable decides), 1 off, 2 on.
-static CHOSEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-/// Choose the loop in place of `LUMEN_JS_LOOP` (`None`: the variable again), for embedders
-/// without a process environment. Affects functions compiled from now on.
-pub(crate) fn set_enabled(on: Option<bool>) {
-    CHOSEN.store(on.map_or(0, |b| 1 + b as u8), std::sync::atomic::Ordering::Relaxed);
-}
 
 fn log_bails() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -337,7 +320,6 @@ pub(crate) fn enter_direct(i: &mut Interp, th: &mut JsThread, at: FrameEntry) ->
     let traced = false;
     if flags & FN_PLAIN != 0
         && !i.vm_shared.construct_next
-        && i.jit_frames == 0
         && !traced
         && (i.class_info.is_empty() || !i.class_info.contains_key(&fn_ptr))
     {
@@ -376,7 +358,6 @@ pub(crate) fn enter_direct(i: &mut Interp, th: &mut JsThread, at: FrameEntry) ->
             saved_nt = Some(std::mem::replace(&mut i.new_target, Value::Undefined));
         }
     }
-    super::jit::sync_frames(i);
     i.fn_frames.push(crate::interpreter::FnFrame {
         fn_ptr,
         coro: i.cur_coro,
@@ -686,7 +667,6 @@ pub(super) unsafe extern "C" fn enter_fast(lang: *mut u8, words: *const u64, reg
             saved_nt = Some(std::mem::replace(&mut i.new_target, Value::Undefined));
         }
     }
-    super::jit::sync_frames(i);
     i.fn_frames.push(crate::interpreter::FnFrame {
         fn_ptr: fn_ptr as usize,
         coro: i.cur_coro,

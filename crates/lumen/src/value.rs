@@ -469,8 +469,6 @@ pub enum Callable {
     NativeData(Rc<NativeCallable>),
     /// An interpreted function: its AST plus the lexical environment it closed over.
     User(Box<UserCallable>),
-    #[cfg(feature = "aot-native")]
-    Aot(Box<AotCallable>),
     /// The result of `Function.prototype.bind`.
     Bound(Box<BoundCallable>),
     /// A ShadowRealm wrapped function: `target` is a callable inside the sub-realm identified by
@@ -519,16 +517,7 @@ pub struct UserCallable {
     pub(crate) env: Env,
     /// The shared-loop closure a call enters directly, once resolved (null: not yet, or not
     /// direct). See `bytecode::shared::direct_closure`.
-    #[cfg(feature = "shared-loop")]
     pub(crate) direct: std::cell::Cell<*const u8>,
-}
-
-#[cfg(feature = "aot-native")]
-#[derive(Clone)]
-pub struct AotCallable {
-    pub(crate) program: Rc<crate::native_aot::NativeProgram>,
-    pub(crate) function_index: u32,
-    pub(crate) env: Env,
 }
 
 #[derive(Clone)]
@@ -559,7 +548,6 @@ impl Callable {
         Callable::User(Box::new(UserCallable {
             func,
             env,
-            #[cfg(feature = "shared-loop")]
             direct: std::cell::Cell::new(std::ptr::null()),
         }))
     }
@@ -1282,7 +1270,6 @@ fn once_a_second(last: &'static std::thread::LocalKey<Cell<Option<std::time::Ins
     })
 }
 
-
 /// A disposed-realm boundary will not immediately refill its empty parcel chunks.
 pub(crate) fn gc_trim_quiescent_heap() {
     with_gc_state(|state| state.heap.trim(1));
@@ -1972,7 +1959,7 @@ pub fn set_builtin(obj: &Gc, key: &str, value: Value) {
     obj.borrow_mut().props.insert(key, Property::builtin(value));
 }
 
-// ----- layout facts for the optimizing tier's inline reads (`bytecode::jit::layout`) ---------
+// ----- layout facts for the JIT's inline reads (`bytecode::shared::emit::layout`) ------------
 
 /// Byte offset of a [`Property`]'s NaN-boxed value word.
 pub(crate) const PROPERTY_PACKED_OFFSET: usize = std::mem::offset_of!(Property, packed);

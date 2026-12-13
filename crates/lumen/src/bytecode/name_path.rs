@@ -131,47 +131,6 @@ impl NamePath {
         None
     }
 
-    /// [`NamePath::read`] of an object value, as its [`Gc::as_ptr`] (no clone); `None` for a
-    /// miss or any other value.
-    fn read_obj_ptr(&self, interp: &Interp, env: &Env) -> Option<*const crate::value::ObjCell> {
-        let mut pointer = Rc::as_ptr(env);
-        for (index, guard) in self.guards.iter().enumerate() {
-            let scope = unsafe { &*pointer }.borrow();
-            if !guard.matches(pointer, &scope) {
-                return None;
-            }
-            if index + 1 == self.guards.len() {
-                let binding = match &self.holder {
-                    Holder::Binding(p) => unsafe { &**p },
-                    Holder::Slot(slot) => scope.vars.template_binding(*slot)?,
-                    Holder::Global {
-                        object,
-                        shape,
-                        slot,
-                    } => {
-                        if pointer != Rc::as_ptr(&interp.global_env)
-                            || object.as_ptr() != Gc::as_ptr(&interp.global)
-                            || !interp.ordinary_get_ptr(Gc::as_ptr(&interp.global) as usize)
-                        {
-                            return None;
-                        }
-                        let g = interp.global.borrow();
-                        if !matches!(g.exotic, Exotic::None) || g.props.shape() != *shape {
-                            return None;
-                        }
-                        return g.props.entry_at(*slot)?.obj_ptr();
-                    }
-                };
-                return match &binding.value {
-                    Value::Obj(o) if binding.initialized && !binding.import => Some(Gc::as_ptr(o)),
-                    _ => None,
-                };
-            }
-            pointer = Rc::as_ptr(scope.parent.as_ref()?);
-        }
-        None
-    }
-
     fn read_holder(
         &self,
         interp: &Interp,
@@ -316,20 +275,6 @@ impl Chunk {
         }
     }
 
-    /// [`NamePath::binding_ptr`] of cache `cache`'s path.
-    pub(crate) fn name_path_binding(
-        &self,
-        env: &Env,
-        cache: u32,
-        write: bool,
-    ) -> Option<*mut Binding> {
-        self.name_paths
-            .get(cache as usize)?
-            .borrow()
-            .as_ref()?
-            .binding_ptr(env, write)
-    }
-
     /// [`NamePath::global_slot`] of cache `cache`'s path.
     pub(crate) fn name_path_global(&self, interp: &Interp, env: &Env, cache: u32) -> Option<usize> {
         self.name_paths
@@ -350,18 +295,6 @@ impl Chunk {
             .borrow()
             .as_ref()?
             .read(interp, env)
-    }
-
-    pub(super) fn name_path_obj_ptr(
-        &self,
-        interp: &Interp,
-        env: &Env,
-        cache: u32,
-    ) -> Option<*const crate::value::ObjCell> {
-        self.name_paths[cache as usize]
-            .borrow()
-            .as_ref()?
-            .read_obj_ptr(interp, env)
     }
 
     pub(super) fn name_path_fill(

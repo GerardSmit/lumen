@@ -27,14 +27,12 @@ lumen-html-text = { path = "../lumen-html-text" }
 # Build-only: build.rs precompiles the embedded JS (no runtime dep).
 [build-dependencies]
 lumen = { path = "../lumen" }
-lumen-aot = { path = "../lumen-aot", features = ["native"] }
 
 # lumen-node's optional builtins (see its Cargo.toml), all on by default.
 [features]
-default = ["compiler", "jit", "aot-native", "intl", "typed", "bun", "http2", "cluster", "dgram", "wasi", "crypto-openssl", "crypto-apple", "crypto-cng", "crypto-rustcrypto"]
+default = ["compiler", "jit", "intl", "typed", "bun", "http2", "cluster", "dgram", "wasi", "crypto-openssl", "crypto-apple", "crypto-cng", "crypto-rustcrypto"]
 compiler = ["lumen/compiler", "lumen-host/compiler", "lumen-node/compiler", "lumen-web/compiler", "lumen-webstreams/compiler"]
 jit = ["compiler", "lumen/jit", "lumen-host/jit", "lumen-node/jit", "lumen-web/jit", "lumen-webstreams/jit"]
-aot-native = ["lumen/aot-native", "lumen-host/aot-native", "lumen-node/aot-native", "lumen-web/aot-native", "lumen-webstreams/aot-native"]
 intl = ["lumen/intl", "lumen-host/intl", "lumen-node/intl", "lumen-web/intl"]
 typed = ["compiler", "lumen/typed", "lumen-host/typed", "lumen-node/typed", "lumen-web/typed", "lumen-webstreams/typed"]
 parallel = ["lumen/parallel", "lumen-host/parallel", "lumen-node/parallel", "lumen-web/parallel"]

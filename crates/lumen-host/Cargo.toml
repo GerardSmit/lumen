@@ -20,12 +20,11 @@ urlpattern = { path = "../../vendor/urlpattern" }
 web-time = "1"
 
 [features]
-default = ["compiler", "jit", "aot-native", "intl", "typed", "webcrypto"]
+default = ["compiler", "jit", "intl", "typed", "webcrypto"]
 # `webcrypto`: the Web Crypto globals (`lumen_host::webcrypto`), which need the digest crates.
 webcrypto = ["lumen-common/hash"]
 compiler = ["lumen/compiler"]
 jit = ["compiler", "lumen/jit"]
-aot-native = ["lumen/aot-native"]
 intl = ["lumen/intl"]
 typed = ["compiler", "lumen/typed"]
 parallel = ["lumen/parallel"]

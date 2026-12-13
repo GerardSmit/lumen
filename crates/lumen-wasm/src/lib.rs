@@ -84,7 +84,7 @@ fn init() {
     lumen::set_wasm_jit_host(jit_instantiate);
 }
 
-/// The shared VM's JIT mode (every language on lumen-vm: Luau, the JS shared loop):
+/// The shared VM's JIT mode (every language on lumen-vm: JS, Luau, Python, GDScript):
 /// "off", "on" (hot code), "eager", or "default".
 #[wasm_bindgen(js_name = setVmJit)]
 pub fn set_vm_jit(mode: &str) {
@@ -97,13 +97,6 @@ pub fn set_vm_jit(mode: &str) {
     });
 }
 
-/// Run JS functions compiled from now on on the shared register loop of lumen-vm (`true`) or
-/// the JS interpreter (`false`).
-#[cfg(feature = "shared-loop")]
-#[wasm_bindgen(js_name = setJsSharedLoop)]
-pub fn set_js_shared_loop(on: bool) {
-    lumen::set_js_shared_loop(Some(on));
-}
 
 /// GDScript on the shared VM. Each `run` loads `src` as a fresh script (`main.gd`) on a fresh
 /// runtime, instantiates it and calls its `main()` (or `test()`).

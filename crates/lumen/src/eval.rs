@@ -4070,10 +4070,7 @@ impl Interp {
         }
         if job.handler.is_callable() {
             let outer = std::mem::replace(&mut self.async_context, job.context.get().clone());
-            let outcome = match crate::bytecode::call_once_direct(self, &job.handler, job.value) {
-                Ok(r) => r,
-                Err(v) => self.call(job.handler.clone(), Value::Undefined, &[v]),
-            };
+            let outcome = self.call(job.handler.clone(), Value::Undefined, &[job.value]);
             self.async_context = outer;
             match outcome {
                 Ok(r) => self.resolve_promise(&job.result, r),
@@ -5466,29 +5463,6 @@ impl Interp {
             let nt = self.new_target.clone();
             return self.construct_nt(ctor.clone(), args, nt);
         }
-        #[cfg(feature = "aot-native")]
-        if self.native_classes.contains_key(&ptr) || matches!(obj.borrow().call, Callable::Aot(_)) {
-            let target = std::mem::replace(&mut self.pending_new_target, Value::Undefined);
-            let saved_target = std::mem::replace(
-                &mut self.new_target,
-                if matches!(target, Value::Undefined) {
-                    ctor.clone()
-                } else {
-                    target
-                },
-            );
-            let saved_constructing = std::mem::replace(&mut self.constructing, true);
-            let saved_super = self.super_call_ok;
-            self.super_call_ok = self
-                .native_classes
-                .get(&ptr)
-                .is_some_and(|class| class.derived);
-            let result = crate::native_aot::classes::constructor_on(self, ctor, this, args);
-            self.new_target = saved_target;
-            self.constructing = saved_constructing;
-            self.super_call_ok = saved_super;
-            return result;
-        }
         let is_class = self.class_info.contains_key(&ptr);
         let derived = self
             .class_info
@@ -5742,14 +5716,6 @@ impl Interp {
         ctor: &Value,
         this: &Value,
     ) -> Result<(), Abrupt> {
-        #[cfg(feature = "aot-native")]
-        if let Some(class) = ctor
-            .as_obj()
-            .and_then(|object| self.native_classes.get(&(Gc::as_ptr(object) as usize)))
-            .cloned()
-        {
-            return crate::native_aot::classes::init_instance_fields(self, &class, this);
-        }
         if let Some(r) = self.init_instance_fields_compiled(ctor, this) {
             return r;
         }
@@ -7733,8 +7699,6 @@ impl Interp {
                         .map(|p| !p.accessor())
                         .unwrap_or(false)
             }
-            #[cfg(feature = "aot-native")]
-            Callable::Aot(_) => b.is_constructor,
             // A bound function constructs exactly when its target does.
             Callable::Bound(_) => b.is_constructor,
             _ => false,
@@ -8370,11 +8334,6 @@ pub(crate) fn int_str(n: f64) -> Option<([u8; 20], usize)> {
         buf[at] = b'-';
     }
     Some((buf, at))
-}
-
-/// ToNumber of a String.
-pub(crate) fn str_to_number(s: &str) -> f64 {
-    parse_number(s)
 }
 
 fn parse_number(s: &str) -> f64 {

@@ -45,7 +45,7 @@ mod esm;
 mod stylesheet_loading;
 #[cfg(not(target_arch="wasm32"))]
 mod object_loading;
-#[cfg(all(feature = "parallel", not(target_os = "none")))]
+#[cfg(all(feature = "parallel", feature = "compiler", not(target_os = "none")))]
 mod parallel;
 mod process;
 mod process_env;
@@ -308,8 +308,6 @@ pub struct Runtime {
     fatal_exit: Option<i32>,
     /// The first error that made the process fatal, as `(name, message)`; `eval` returns it.
     fatal_error: Option<(String, String)>,
-    #[cfg(feature = "aot-native")]
-    native_builtins_installed: bool,
     /// When the loop last collected because it was about to block, and the heap-object count it
     /// saw then (see `idle_collect`).
     idle_gc: (Instant, i64),
@@ -391,28 +389,6 @@ impl Drop for Runtime {
 }
 
 impl Runtime {
-    /// Freeze the host namespace identity before a target query or realm creation.
-    pub fn freeze_native_catalog() {
-        #[cfg(feature = "aot-native")]
-        {
-            static CATALOG: std::sync::Once = std::sync::Once::new();
-            CATALOG.call_once(|| {
-                let hash = lumen_common::aot::builtin_catalog::hash(
-                    lumen_common::aot::builtin_catalog::Features {
-                        node: true,
-                        parallel: cfg!(feature = "parallel"),
-                        http2: cfg!(feature = "http2"),
-                        cluster: cfg!(feature = "cluster"),
-                        dgram: cfg!(feature = "dgram"),
-                        wasi: cfg!(feature = "wasi"),
-                        bitnest_process: false,
-                    },
-                );
-                lumen::target::set_builtin_modules_hash(hash)
-                    .unwrap_or_else(|error| panic!("native runtime catalog: {error}"));
-            });
-        }
-    }
     /// Install one standalone app's read-only filesystem assets at `/lumen-assets`.
     pub fn install_embedded_assets(&mut self, blob: &[u8]) -> Result<(), String> {
         lumen_os::vfs::install_assets(blob).map_err(String::from)
@@ -525,7 +501,6 @@ impl Runtime {
         tree: Option<Arc<child_realm::RealmTree>>,
         providers: RootProviders,
     ) -> Runtime {
-        Self::freeze_native_catalog();
         let boot = lumen_host::startup_timing().then(Instant::now);
         lumen_host::perf::start_clock();
         lumen_host::perf::mark(lumen_host::perf::Milestone::NodeStart);
@@ -701,7 +676,7 @@ impl Runtime {
         }
         lumen::memstats::phase("runtime built");
         lumen_host::perf::mark(lumen_host::perf::Milestone::BootstrapComplete);
-        #[cfg(all(feature = "parallel", not(target_os = "none")))]
+        #[cfg(all(feature = "parallel", feature = "compiler", not(target_os = "none")))]
         parallel::install(&mut engine);
         let interrupt_wake = interrupt
             .as_ref()
@@ -750,8 +725,6 @@ impl Runtime {
             parked_flag: None,
             fatal_exit: None,
             fatal_error: None,
-            #[cfg(feature = "aot-native")]
-            native_builtins_installed: false,
             idle_gc: (Instant::now(), 0),
             idle_gc_followup: false,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1228,7 +1201,7 @@ impl Runtime {
 
     #[cfg(not(feature = "compiler"))]
     pub fn run_precompiled(&mut self, _: &lumen::Precompiled) -> Result<(), String> {
-        Err("the Aot runtime requires a native payload".into())
+        Err("precompiled programs require the compiler feature".into())
     }
 
     #[cfg(feature = "compiler")]
@@ -1238,139 +1211,7 @@ impl Runtime {
 
     #[cfg(not(feature = "compiler"))]
     pub fn run_precompiled_owned(&mut self, _: std::sync::Arc<[u8]>) -> Result<(), String> {
-        Err("the Aot runtime requires a native payload".into())
-    }
-
-    #[cfg(feature = "aot-native")]
-    pub fn run_native_owned(&mut self, bytes: std::sync::Arc<[u8]>) -> Result<(), String> {
-        let _mem = lumen::memstats::enter(lumen::memstats::Cat::Runtime);
-        self.install_native_builtins()?;
-        let entry = self
-            .engine
-            .load_native_value_owned(bytes, None, &[], true)
-            .map_err(|error| {
-                self.fatal_exit = Some(1);
-                error
-            })?;
-        self.drive_native_entry(entry)
-    }
-
-    /// Execute a linker-produced payload whose code/GOT live for the process.
-    ///
-    /// # Safety
-    /// The ranges must be those exported by this payload's object and remain valid
-    /// while any native callable exists. External users must not mutate the GOT.
-    #[cfg(feature = "aot-native")]
-    pub unsafe fn run_native_linked(
-        &mut self,
-        bytes: std::sync::Arc<[u8]>,
-        code: *const u8,
-        code_len: usize,
-        got: *mut usize,
-        got_len: usize,
-    ) -> Result<(), String> {
-        static LINKED_ENTRY: Mutex<()> = Mutex::new(());
-        let _entry = LINKED_ENTRY
-            .lock()
-            .map_err(|_| "linked native entry lock poisoned".to_string())?;
-        self.install_native_builtins()?;
-        let value = unsafe {
-            self.engine
-                .load_native_linked_value_owned(bytes, code, code_len, got, got_len)
-        }
-        .map_err(|error| {
-            self.fatal_exit = Some(1);
-            error
-        })?;
-        self.drive_native_entry(value)
-    }
-
-    #[cfg(feature = "aot-native")]
-    pub fn install_native_builtins(&mut self) -> Result<(), String> {
-        if self.native_builtins_installed {
-            return Ok(());
-        }
-        let global = self.engine.global_this();
-        let getter = self
-            .engine
-            .ctx()
-            .get_member(&global, "__esmBuiltin")
-            .map_err(|_| "native Node builtin lookup is unavailable")?;
-        let modules = self.builtin_modules();
-        let mut modules: Vec<_> = modules.0.into_iter().collect();
-        modules.sort_by(|a, b| a.0.cmp(&b.0));
-        for (specifier, exports) in modules {
-            let name = specifier.strip_prefix("node:").unwrap();
-            if matches!(name, "http2") && !cfg!(feature = "http2")
-                || matches!(name, "cluster") && !cfg!(feature = "cluster")
-                || matches!(name, "dgram") && !cfg!(feature = "dgram")
-                || matches!(name, "wasi") && !cfg!(feature = "wasi")
-            {
-                continue;
-            }
-            let default = self
-                .engine
-                .call_function(&getter, global.clone(), &[Value::from_string(name.into())])
-                .map_err(|error| describe_error(self.engine.ctx(), &error))?;
-            let namespace = self.engine.ctx().new_object_with_proto(&Value::Null);
-            self.engine
-                .ctx()
-                .set_member(&namespace, "default", default.clone())
-                .map_err(|_| "cannot initialize native builtin namespace")?;
-            for key in exports.split_whitespace() {
-                let value =
-                    self.engine.ctx().get_member(&default, key).map_err(|_| {
-                        format!("cannot read native builtin export {specifier}:{key}")
-                    })?;
-                self.engine
-                    .ctx()
-                    .set_member(&namespace, key, value)
-                    .map_err(|_| "cannot initialize native builtin namespace")?;
-            }
-            let object = self
-                .engine
-                .ctx()
-                .get_member(&global, "Object")
-                .map_err(|_| "Object intrinsic is unavailable")?;
-            let freeze = self
-                .engine
-                .ctx()
-                .get_member(&object, "freeze")
-                .map_err(|_| "Object.freeze intrinsic is unavailable")?;
-            self.engine
-                .call_function(&freeze, object, &[namespace.clone()])
-                .map_err(|error| describe_error(self.engine.ctx(), &error))?;
-            self.engine
-                .register_native_module(name.to_owned(), namespace.clone())
-                .map_err(str::to_owned)?;
-            self.engine
-                .register_native_module(specifier, namespace)
-                .map_err(str::to_owned)?;
-        }
-        self.native_builtins_installed = true;
-        Ok(())
-    }
-
-    #[cfg(feature = "aot-native")]
-    fn drive_native_entry(&mut self, entry: Value) -> Result<(), String> {
-        self.engine.ctx().observe_promise_for_host(&entry);
-        self.run_entry_loop();
-        match self.engine.ctx().promise_state_for_host(&entry) {
-            Some((2, error)) => {
-                self.fatal_exit = Some(1);
-                Err(describe_error(self.engine.ctx(), &error))
-            }
-            Some((0, _)) => {
-                // A pending entry with no live timers/tasks cannot make further progress.
-                self.fatal_exit = Some(13);
-                Err("native top-level await did not settle".into())
-            }
-            _ if self.fatal_exit.is_some() => Err(format!(
-                "native entry exited with status {}",
-                self.fatal_exit.unwrap()
-            )),
-            _ => Ok(()),
-        }
+        Err("precompiled programs require the compiler feature".into())
     }
 
     /// Evaluate a Worker entry `source` (a module when `is_module`, else a classic script) WITHOUT

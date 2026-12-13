@@ -3,26 +3,15 @@ use std::{env, fs, path::PathBuf};
 /// The shared Performance facade lives in `lumen-host`, so the glue is read from the workspace.
 const GLUE_PATH: &str = "../lumen-host/src/performance_timeline.js";
 
-/// Bytecode when the `compiler` feature is on, otherwise a native AOT blob with `aot-native`.
-/// Without either (or when the target has no native AOT) the blob is empty and the extension
+/// Bytecode when the `compiler` feature is on; otherwise the blob is empty and the extension
 /// evaluates the glue source instead.
 fn precompile(glue: &str) -> Vec<u8> {
     #[cfg(feature = "compiler")]
     {
-        return lumen::precompiled::precompile_glue(glue, "html-performance-timeline")
-            .unwrap_or_else(|error| panic!("Performance facade failed to precompile: {error}"));
+        lumen::precompiled::precompile_glue(glue, "html-performance-timeline")
+            .unwrap_or_else(|error| panic!("Performance facade failed to precompile: {error}"))
     }
-    #[cfg(all(feature = "aot-native", not(feature = "compiler")))]
-    {
-        return match lumen_aot::native::precompile_glue_for_build(glue, "html-performance-timeline") {
-            Ok(blob) => blob,
-            Err(error) => {
-                println!("cargo:warning=Performance facade has no native AOT blob ({error}); it is evaluated from source");
-                Vec::new()
-            }
-        };
-    }
-    #[cfg(not(any(feature = "compiler", feature = "aot-native")))]
+    #[cfg(not(feature = "compiler"))]
     {
         let _ = glue;
         Vec::new()

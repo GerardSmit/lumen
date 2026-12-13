@@ -67,18 +67,13 @@ pub(crate) fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
-/// The flag's address (a `bool` byte), read by JIT direct call sites.
-pub(crate) fn enabled_addr() -> usize {
-    ENABLED.as_ptr() as usize
-}
-
 /// Raise [`enabled`] before `src` runs when it could read `f.arguments` / `f.caller` (it mentions
 /// `.arguments` / `.caller`, or those names as computed string keys): every parse runs this, so the
 /// activation a script's first read is made from already records what the read needs.
 pub(crate) fn note_source(src: &str) {
     if !enabled() && may_reflect(src) {
         ENABLED.store(true, Ordering::Relaxed);
-        #[cfg(feature = "shared-loop")]
+        #[cfg(feature = "compiler")]
         super::shared::invalidate_direct();
     }
 }
@@ -195,10 +190,9 @@ pub(crate) fn native_transparent(i: &mut Interp) {
     }
 }
 
-/// The call stack, oldest first: `fn_frames` then the JIT's pending direct-call records.
+/// The call stack, oldest first.
 fn with_frames<T>(i: &Interp, f: impl FnOnce(&[&FnFrame]) -> T) -> T {
-    let pending = super::jit::pending_frames(i);
-    let frames: Vec<&FnFrame> = i.fn_frames.iter().chain(pending.iter()).collect();
+    let frames: Vec<&FnFrame> = i.fn_frames.iter().collect();
     f(&frames)
 }
 
@@ -288,7 +282,7 @@ pub(crate) fn read_arguments(i: &mut Interp, this: &Value) -> Value {
     // From now on activations record what a read needs.
     if !enabled() {
         ENABLED.store(true, Ordering::Relaxed);
-        #[cfg(feature = "shared-loop")]
+        #[cfg(feature = "compiler")]
         super::shared::invalidate_direct();
     }
     let p = Gc::as_ptr(&f) as usize;

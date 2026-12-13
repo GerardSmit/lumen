@@ -7,8 +7,8 @@
 //! closure environment, argument clones. A [`PreparedCall`] does that work in [`PreparedCall::new`]
 //! and keeps its own slot / operand / handler buffers, so a call of a plain compiled function is
 //! just the per-call engine bookkeeping (recursion depth, GC poll, the reflection frame, the
-//! per-body flags), the arguments moved into the slots, and the body run on [`drive_vm`] — whose
-//! whole-function JIT entry then runs the callee's native code when it has some.
+//! per-body flags), the arguments moved into the slots, and the body run on the shared loop (or
+//! [`drive_vm`] for a chunk it does not translate).
 //!
 //! Only what can't change between calls is hoisted: the callee's identity and kind, its chunk,
 //! environment and flags. Everything the ordinary path checks that CAN change mid-iteration (the
@@ -131,77 +131,6 @@ impl PreparedCall {
     }
 }
 
-/// A single call `callee(arg)` with `this` undefined (a reaction job's handler) as a direct
-/// call of the callee's function code, when [`resolve`] would prepare it and it has some; `None`
-/// (nothing done, `arg` handed back) otherwise, and the caller takes [`Interp::call`].
-pub(crate) fn call_once_direct(
-    i: &mut Interp,
-    callee: &Value,
-    arg: Value,
-) -> Result<Result<Value, Abrupt>, Value> {
-    let Value::Obj(o) = callee else {
-        return Err(arg);
-    };
-    if matches!(i.tier, Tier::Interp) || i.depth >= i.depth_limit || i.multi_realm() {
-        return Err(arg);
-    }
-    let key = Gc::as_ptr(o) as usize;
-    if !i.proxies.is_empty() && i.proxies.contains_key(&key) {
-        return Err(arg);
-    }
-    let (chunk, env, strict, arrow) = {
-        let b = o.borrow();
-        let Callable::User(u) = &b.call else {
-            return Err(arg);
-        };
-        let f = &u.func;
-        let Some(Some(chunk)) = f.code.get() else {
-            return Err(arg);
-        };
-        if f.is_generator
-            || f.is_async
-            || (!i.class_info.is_empty() && i.class_info.contains_key(&key))
-            || u.env.borrow().under_with()
-            || chunk.activation_layout.is_some()
-            || chunk.arguments_slot.is_some()
-            || chunk.rest_slot.is_some()
-            || (chunk.reflect_args && reflect::enabled())
-            || !crate::bytecode::jit::direct_ready(i, chunk)
-        {
-            return Err(arg);
-        }
-        (chunk.clone(), u.env.clone(), f.is_strict, f.is_arrow)
-    };
-    i.depth += 1;
-    if let Err(e) = i.gc_check_amortized() {
-        i.depth -= 1;
-        return Ok(Err(e));
-    }
-    // The poll may have released the function's code.
-    if !crate::bytecode::jit::direct_ready(i, &chunk) {
-        i.depth -= 1;
-        return Err(arg);
-    }
-    // SAFETY: a live compiled function (the checks above are `resolve`'s).
-    let r = unsafe {
-        crate::bytecode::jit::call_direct(
-            i,
-            &chunk,
-            &env,
-            key,
-            strict,
-            arrow,
-            &Value::Undefined,
-            |s| {
-                if s.wants() {
-                    s.push(arg);
-                }
-            },
-        )
-    };
-    Ok(finish_call(i, r))
-}
-
 fn resolve(i: &mut Interp, callee: &Value) -> Kind {
     let Value::Obj(o) = callee else {
         return Kind::Generic;
@@ -254,15 +183,14 @@ fn resolve(i: &mut Interp, callee: &Value) -> Kind {
 }
 
 /// `Interp::call` → `call_compiled` → `enter_frame` / [`drive_vm`] / `leave_frame` for a
-/// [`Kind::Compiled`] callee, in the same order, on the prepared buffers — or, when the callee
-/// has function code, as a direct call of it (`jit::call_direct`). `seed` writes the parameter
-/// values (surplus ones are dropped).
+/// [`Kind::Compiled`] callee, in the same order, on the prepared buffers. `seed` writes the
+/// parameter values (surplus ones are dropped).
 #[inline]
 fn call_compiled_prepared(
     i: &mut Interp,
     c: &mut Compiled,
     this: &Value,
-    seed: impl FnOnce(&mut crate::bytecode::jit::Seed),
+    seed: impl FnOnce(&mut super::seed::Seed),
 ) -> Result<Value, Abrupt> {
     i.depth += 1;
     if let Err(e) = i.gc_check_amortized() {
@@ -270,15 +198,6 @@ fn call_compiled_prepared(
         return Err(e);
     }
     let chunk: &Chunk = &c.chunk;
-    if crate::bytecode::jit::direct_ready(i, chunk) {
-        // SAFETY: `c` is a live compiled function (see `resolve`).
-        let r = unsafe {
-            crate::bytecode::jit::call_direct(
-                i, chunk, &c.env, c.fn_ptr, c.strict, c.arrow, this, seed,
-            )
-        };
-        return finish_call(i, r);
-    }
     // call_dispatch: a plain call is never constructing, and clears new.target (an arrow
     // inherits it).
     let saved_ctor = std::mem::replace(&mut i.constructing, false);
@@ -287,7 +206,6 @@ fn call_compiled_prepared(
     } else {
         None
     };
-    crate::bytecode::jit::sync_frames(i);
     i.fn_frames.push(FnFrame {
         fn_ptr: c.fn_ptr,
         coro: i.cur_coro,
@@ -319,7 +237,7 @@ fn call_compiled_prepared(
     // SAFETY: the seed writes at most `min(n_params, n_slots)` values into the reserved
     // capacity, which then become the vector's first elements.
     unsafe {
-        let n = crate::bytecode::jit::seed_raw(slots.as_mut_ptr(), chunk, seed);
+        let n = super::seed::seed_raw(slots.as_mut_ptr(), chunk, seed);
         slots.set_len(n);
     }
     while slots.len() < chunk.n_slots {
@@ -328,31 +246,25 @@ fn call_compiled_prepared(
     for &s in &chunk.var_force_resets {
         slots[s as usize] = Value::Undefined;
     }
-    let mut pc = 0usize;
-    // Function code runs without the driver; the driver takes over when there is none or it
-    // exited part-way (at `pc`, which is then past 0: the entry is not counted twice).
-    #[cfg(feature = "shared-loop")]
+    // The shared loop runs the body; a chunk it cannot translate runs on the stack interpreter.
+    #[cfg(feature = "compiler")]
     let shared = super::shared_closure(chunk);
-    #[cfg(not(feature = "shared-loop"))]
+    #[cfg(not(feature = "compiler"))]
     let shared: Option<()> = None;
     let r = match shared {
-        #[cfg(feature = "shared-loop")]
+        #[cfg(feature = "compiler")]
         Some(sc) => super::shared::run_frame(i, chunk, sc, &c.env, slots, this_val.clone()).map(VmStep::Done),
-        _ => match super::jit::run_entered(i, chunk, &c.env, slots, &mut c.stack, &mut pc, &this_val)
-    {
-        Some(r) => r,
-        None => drive_vm(
+        _ => drive_vm(
             i,
             chunk,
             &c.env,
             slots,
             &mut c.stack,
-            &mut pc,
+            &mut 0usize,
             &this_val,
             &mut c.handlers,
             None,
         ),
-    },
     };
     // leave_frame
     clear_values_fast(&mut c.slots);

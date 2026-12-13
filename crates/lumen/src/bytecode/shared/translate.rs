@@ -388,7 +388,7 @@ fn depths(chunk: &Chunk) -> Result<(Vec<Option<u32>>, u32), Bail> {
         }
         let after = d - pops as u32 + pushes as u32;
         max = max.max(after).max(d);
-        if let Some(t) = crate::jit_ir::jump_target(op) {
+        if let Some(t) = crate::bytecode::jump_target(op) {
             let td = match op {
                 Op::PushHandler(_) => d + 1,
                 Op::JumpIfFalse(_) | Op::JumpIfNotCmp(..) => after,

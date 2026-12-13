@@ -48,7 +48,6 @@ fn main() {
                 false
             } else if let Some(t) = a.strip_prefix("--tier=") {
                 tier = Some(match t {
-                    // Native tier being rewritten; see docs/jit.md.
                     "bytecode" | "jit" => lumen::bytecode::Tier::Bytecode,
                     "interp" => lumen::bytecode::Tier::Interp,
                     other => {
