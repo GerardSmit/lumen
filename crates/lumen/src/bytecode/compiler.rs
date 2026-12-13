@@ -2276,6 +2276,10 @@ impl Compiler {
                             self.emit(Op::CallWithThis(args.len() as u16));
                         }
                     }
+                    Expr::OptionalChain(_) => return Err(Bail),
+                    Expr::Paren(inner) if matches!(**inner, Expr::OptionalChain(_)) => {
+                        return Err(Bail)
+                    }
                     other => {
                         self.opt_chain(other, shorts)?;
                         if *call_opt {
@@ -4028,6 +4032,11 @@ impl Compiler {
                         } else {
                             self.emit(Op::CallWithThis(args.len() as u16));
                         }
+                    }
+                    // `(a?.b)()` keeps `a` as the receiver of the call; the oracle resolves it.
+                    Expr::OptionalChain(_) => return Err(Bail),
+                    Expr::Paren(inner) if matches!(**inner, Expr::OptionalChain(_)) => {
+                        return Err(Bail)
                     }
                     other => {
                         self.expr(other)?;

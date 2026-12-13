@@ -1883,9 +1883,13 @@ impl<'a> Lexer<'a> {
                 self.push(Tok::BigInt(Packed::new(Box::new(n))));
                 return Ok(());
             }
-            let n = u64::from_str_radix(&digits, radix)
-                .map_err(|_| self.err("invalid numeric literal"))?;
-            self.push(Tok::Num(Num::new(n as f64)));
+            let n = match u64::from_str_radix(&digits, radix) {
+                Ok(n) => n as f64,
+                Err(_) => crate::bigint::JsBigInt::parse_radix(&digits, radix)
+                    .ok_or_else(|| self.err("invalid numeric literal"))?
+                    .to_f64(),
+            };
+            self.push(Tok::Num(Num::new(n)));
             return Ok(());
         }
         // Decimal: integer . fraction e exponent

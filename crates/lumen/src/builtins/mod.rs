@@ -5033,6 +5033,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
     });
     it.def_method(&ap, "toLocaleString", 0, |i, this, args| {
         let o = arr_to_object(i, &this)?;
+        array_fast::with_join_guard(&o.clone(), || {
         let ov = Value::Obj(o.clone());
         let len = ab(i.checked_array_len(&o))?;
         let mut out = String::new();
@@ -5052,6 +5053,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
             }
         }
         Ok(Value::from_string(out))
+        })
     });
     it.def_method(&ap, "at", 1, array_fast::array_at);
     it.def_method(&ap, "find", 1, |i, this, args| {
@@ -8464,8 +8466,8 @@ fn this_string(i: &mut Interp, this: &Value) -> Result<crate::lstr::LStr, Value>
 }
 
 /// JS WhiteSpace + LineTerminator (includes U+FEFF, which Rust's char::is_whitespace omits).
-fn is_js_ws(c: char) -> bool {
-    c.is_whitespace() || c == '\u{FEFF}'
+pub(crate) fn is_js_ws(c: char) -> bool {
+    (c.is_whitespace() && c != '\u{85}') || c == '\u{FEFF}'
 }
 
 /// TrimString: the receiver itself when nothing is trimmed (no copy).
@@ -9179,8 +9181,7 @@ fn install_string(it: &mut Interp) {
     it.def_method(&ctor, "raw", 1, |i, _this, args| {
         let template = arg(args, 0);
         let raw = ab(i.get_member(&template, "raw"))?;
-        let raw_obj =
-            this_obj(&raw).ok_or_else(|| i.make_error("TypeError", "raw is not an object"))?;
+        let raw_obj = to_object_arg(i, raw.clone(), "String.raw")?;
         let len = ab(i.to_length(&raw_obj))?;
         let mut out = String::new();
         for k in 0..len {

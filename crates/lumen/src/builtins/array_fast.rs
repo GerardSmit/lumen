@@ -784,8 +784,33 @@ fn push_join_part(i: &mut Interp, out: &mut String, v: &Value) -> Result<(), Val
     Ok(())
 }
 
+thread_local! {
+    /// Objects whose `join`/`toLocaleString` is in progress; a revisit yields "" (as V8/SpiderMonkey
+    /// do) instead of recursing forever on cyclic arrays.
+    static JOIN_STACK: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` unless `o` is already being joined, in which case the result is the empty string.
+pub(super) fn with_join_guard(
+    o: &Gc,
+    f: impl FnOnce() -> Result<Value, Value>,
+) -> Result<Value, Value> {
+    let id = Gc::as_ptr(o) as usize;
+    if JOIN_STACK.with(|s| s.borrow().contains(&id)) {
+        return Ok(Value::from_string(String::new()));
+    }
+    JOIN_STACK.with(|s| s.borrow_mut().push(id));
+    let r = f();
+    JOIN_STACK.with(|s| s.borrow_mut().pop());
+    r
+}
+
 pub(super) fn array_join(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
     let o = arr_to_object(i, &this)?;
+    with_join_guard(&o.clone(), || array_join_inner(i, o, args))
+}
+
+fn array_join_inner(i: &mut Interp, o: Gc, args: &[Value]) -> Result<Value, Value> {
     let ov = Value::Obj(o.clone());
     let len = checked_len_of(i, &o)?;
     let sep = match arg(args, 0) {

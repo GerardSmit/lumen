@@ -1373,7 +1373,15 @@ impl Interp {
         }
         if from_sync {
             let raw = self.get_member(&r, "value")?;
-            self.coro_await(raw)?;
+            let wrapper = match self.promise_resolve_checked(raw) {
+                Ok(p) => self.promise_then(&p, Value::Undefined, Value::Undefined),
+                Err(e) => {
+                    let p = self.new_promise();
+                    self.reject_promise(&p, e);
+                    p
+                }
+            };
+            self.coro_await(wrapper)?;
         }
         Ok(())
     }
@@ -8365,7 +8373,7 @@ fn parse_number(s: &str) -> f64 {
         return b.iter().fold(0u64, |acc, &d| acc * 10 + (d - b'0') as u64) as f64;
     }
     // StrWhiteSpace includes U+FEFF (which Rust's char::is_whitespace omits).
-    let t = s.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
+    let t = s.trim_matches(crate::builtins::is_js_ws);
     if t.is_empty() {
         return 0.0;
     }
@@ -8831,7 +8839,7 @@ fn string_to_bigint_checked(
     s: &str,
 ) -> Result<Option<crate::bigint::JsBigInt>, crate::bigint::BigIntError> {
     use crate::bigint::JsBigInt;
-    let t = s.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
+    let t = s.trim_matches(crate::builtins::is_js_ws);
     if t.is_empty() {
         return Ok(Some(JsBigInt::zero()));
     }
