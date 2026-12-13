@@ -418,18 +418,44 @@ impl Runtime {
 
     /// Compile `src` as a function in the current global environment.
     pub fn load(&mut self, src: &[u8], chunk: &str) -> LResult<Value> {
+        let p = self.compile_proto(src, chunk)?;
+        Ok(self.load_proto(p))
+    }
+
+    /// Compile `src` to its main prototype without loading it.
+    pub fn compile_proto(&mut self, src: &[u8], chunk: &str) -> LResult<Rc<Proto<Runtime>>> {
         let body = crate::parser::parse(src, chunk).map_err(|e| compile_error(chunk, e.line, &e.msg))?;
         let interned = InternScope::new();
-        let mut p = compile_with::<Runtime>(&body, chunk, &self.compile_opts)
+        let p = compile_with::<Runtime>(&body, chunk, &self.compile_opts)
             .map_err(|e| compile_error(chunk, e.line, &e.msg))?;
         drop(interned);
+        Ok(p)
+    }
+
+    /// Compile `src` to a bytecode image (AOT-BC).
+    pub fn compile_image(&mut self, src: &[u8], chunk: &str) -> LResult<Vec<u8>> {
+        let p = self.compile_proto(src, chunk)?;
+        crate::image::encode(&p, chunk).map_err(LuauError::rt)
+    }
+
+    /// Load a bytecode image as a function in the current global environment; also returns
+    /// the chunk name it was compiled under.
+    pub fn load_image(&mut self, bytes: &[u8]) -> LResult<(Value, String)> {
+        let interned = InternScope::new();
+        let (p, chunk) = crate::image::decode(bytes).map_err(LuauError::rt)?;
+        drop(interned);
+        Ok((self.load_proto(p), chunk))
+    }
+
+    /// A compiled or decoded main prototype as a function in the current global environment.
+    fn load_proto(&mut self, mut p: Rc<Proto<Runtime>>) -> Value {
         let env = self.globals.clone();
         if table(&env).safeenv {
             self.resolve_imports(&mut p, &env);
         }
         native_hints(self, &p, self.native_all);
         lumen_vm::bytecode::debug::loaded(self, &p);
-        Ok(new_function(p, Vec::new(), Some(env)))
+        new_function(p, Vec::new(), Some(env))
     }
 
     /// Resolve the chunk's imports into their cache constants, as `luau_load` does for a safe

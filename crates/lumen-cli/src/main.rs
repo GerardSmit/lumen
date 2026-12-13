@@ -25,6 +25,7 @@ mod aot;
 mod aot_config;
 mod aot_runtime_plan;
 mod aot_transport;
+mod aot_vm;
 mod dotenv;
 mod lang;
 mod options;
@@ -46,6 +47,11 @@ fn main() {
 
 fn real_main() -> i32 {
     let all_args: Vec<String> = std::env::args().collect();
+    if let Ok(Some(blob)) = lumen_os::embedded::blob() {
+        if let Some(code) = aot_vm::run_embedded(blob, &all_args) {
+            return code;
+        }
+    }
     if !matches!(lumen_os::embedded::blob(), Ok(None)) {
         js_main(all_args);
         return 0;

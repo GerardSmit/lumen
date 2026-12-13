@@ -119,7 +119,9 @@ pub fn load_script(rt: &mut Runtime, path: &str) -> Result<Value, LoadError> {
     rt.loading.retain(|p| *p != key);
     let loaded = r?;
     rt.scripts.insert(key, loaded.class.clone());
-    run_static_init(rt, &loaded.class);
+    if !rt.defer_static_init {
+        run_static_init(rt, &loaded.class);
+    }
     Ok(loaded.class)
 }
 

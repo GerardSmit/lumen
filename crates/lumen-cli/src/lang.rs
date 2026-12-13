@@ -42,7 +42,28 @@ impl Lang {
             "py" => Lang::Py,
             "luau" | "lua" => Lang::Luau,
             "gd" => Lang::Gd,
+            "lbc" | "lmc" => return Lang::of_image(path),
             _ => return None,
+        })
+    }
+
+    /// The language an AOT image was compiled from: a shared-VM bytecode image names it in its
+    /// manifest, a native image in its header; anything else is a JS blob.
+    fn of_image(path: &str) -> Option<Lang> {
+        use lumen_common::aot::{vm_image, Language};
+        let bytes = std::fs::read(path).ok()?;
+        let language = match vm_image::parse(&bytes) {
+            Ok(img) => img.language,
+            Err(_) if bytes.get(8..12) == Some(&7u32.to_le_bytes()[..]) => bytes
+                .get(48..52)
+                .and_then(|b| vm_image::language_from_tag(u32::from_le_bytes(b.try_into().ok()?)))?,
+            Err(_) => Language::JavaScript,
+        };
+        Some(match language {
+            Language::JavaScript => Lang::Js,
+            Language::Python => Lang::Py,
+            Language::Luau => Lang::Luau,
+            Language::GDScript => Lang::Gd,
         })
     }
 

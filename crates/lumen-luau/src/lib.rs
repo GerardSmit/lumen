@@ -5,6 +5,7 @@ pub mod ast;
 pub mod compile;
 pub mod debugger;
 pub mod extops;
+pub mod image;
 pub mod lexer;
 pub mod parser;
 pub mod shape;

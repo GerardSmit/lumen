@@ -44,6 +44,11 @@ impl<L: Lang> Proto<L> {
         let n = masks.len().min(self.nparams as usize);
         *self.jit.hint.params.borrow_mut() = masks[..n].into();
     }
+
+    /// The masks [`Proto::set_param_guards`] set.
+    pub fn param_guards(&self) -> Box<[u64]> {
+        self.jit.hint.params.borrow().clone()
+    }
 }
 
 /// Compile `p` now, synchronously, as a host compiling a module when it loads does: nothing is

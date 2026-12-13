@@ -26,6 +26,8 @@ pub mod native_lines;
 pub mod native_unwind;
 #[cfg(feature = "hash")]
 pub mod sidecar;
+pub mod vm_image;
+pub mod wire;
 
 /// A stable, host-independent name inside an app's source tree.
 pub fn normalized_source_path(name: &str) -> bool {
@@ -46,6 +48,8 @@ pub fn normalized_source_path(name: &str) -> bool {
 pub enum Language {
     JavaScript = 1,
     Python = 2,
+    Luau = 3,
+    GDScript = 4,
 }
 
 /// Read an unsigned LEB128 field, rejecting overflow before shifting.
@@ -150,11 +154,7 @@ impl<'a> NativeContainer<'a> {
         if u32_at(12) != 0 || u32_at(52) != 2 || bytes[56..64] != [0; 8] {
             return Err("unsupported native container flags or tier");
         }
-        let language = match u32_at(48) {
-            1 => Language::JavaScript,
-            2 => Language::Python,
-            _ => return Err("unknown native language"),
-        };
+        let language = vm_image::language_from_tag(u32_at(48)).ok_or("unknown native language")?;
         let native_fp = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
         if native_fp == 0 {
             return Err("missing native fingerprint");
@@ -631,7 +631,7 @@ mod tests {
                     "accepted prefix {len}"
                 );
             }
-            for (at, value) in [(12, 1), (48, 3), (52, 1), (56, 1)] {
+            for (at, value) in [(12, 1), (48, 9), (52, 1), (56, 1)] {
                 let mut bad = blob.clone();
                 bad[at] = value;
                 assert!(NativeContainer::parse(&bad).is_err(), "accepted byte {at}");
