@@ -43,6 +43,10 @@ impl Translator<'_> {
                 self.last_def = None;
             }
             let ins = self.body.insns[i].clone();
+            self.constrained = match ins.prefixes.constrained {
+                Some(tok) => Some(self.rt.ts.type_of_token(self.asm, tok)?),
+                None => None,
+            };
             self.b.line(ins.first_offset);
             if self.filter.is_none() {
                 self.emit_pushes(i)?;

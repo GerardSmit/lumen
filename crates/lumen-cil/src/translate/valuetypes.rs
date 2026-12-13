@@ -657,9 +657,36 @@ impl Translator<'_> {
                 let Operand::Method(t) = ins.operand else { return Err("bad newobj operand".into()) };
                 return self.newobj_struct(t);
             }
+
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    /// `constrained. T` before `callvirt m`: the receiver is a pointer to a `T`. For a value type
+    /// that implements `m` the call is direct and the pointer stays `this` (`Some(target)`);
+    /// otherwise the receiver becomes the object (the box, or the reference the pointer holds).
+    pub(super) fn constrained_this(&mut self, ct: TypeId, m: MethodId, this: &mut u8) -> Result<Option<MethodId>> {
+        let scratch = self.reg(self.w - 1)?;
+        if !self.rt.ts.is_value_type(ct) {
+            self.ext2(extops::LDIND, scratch, *this, 0, Store::Ref as u32);
+            *this = scratch;
+            return Ok(None);
+        }
+        self.rt.ts.ensure_dispatch(ct)?;
+        let target = self.rt.ts.virtual_target(ct, m)?;
+        if self.rt.ts.method(target).owner == ct {
+            return Ok(Some(target));
+        }
+        match self.class_of(ct)? {
+            Cls::Struct(t) => self.ext2(extops::BOXV, scratch, *this, 0, t.0),
+            Cls::Scalar(st) => {
+                self.ext2(extops::LDIND, scratch, *this, 0, st as u32);
+                self.ext2(crate::extops::BOX, scratch, scratch, 0, ct.0);
+            }
+        }
+        *this = scratch;
+        Ok(None)
     }
 
     fn static_struct(&mut self, f: FieldId) -> Result<Option<TypeId>> {

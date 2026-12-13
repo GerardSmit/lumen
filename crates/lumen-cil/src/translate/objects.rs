@@ -57,7 +57,7 @@ impl Translator<'_> {
 
     pub(super) fn call_site(&mut self, token: cildec::Token, mode: CallMode) -> Result<()> {
         let target = self.rt.ts.resolve_callee(self.asm, token)?;
-        let (sig, sig_asm, func, method): (Rc<MethodSignature>, AsmId, Option<(String, Value)>, Option<MethodId>) = match target {
+        let (sig, sig_asm, mut func, mut method): (Rc<MethodSignature>, AsmId, Option<(String, Value)>, Option<MethodId>) = match target {
             CallTarget::ArrayMethod { array, op, sig } => return self.array_method(array, op, &sig, mode),
             CallTarget::Method(m) => {
                 let md = self.rt.ts.method(m);
@@ -90,7 +90,17 @@ impl Translator<'_> {
             return self.newobj(w, &args, method, &func, &sig);
         }
 
-        let virt = mode == CallMode::Callvirt && sig.has_this && method.is_some_and(|m| self.rt.ts.method(m).is_virtual());
+        let mut direct = false;
+        if mode == CallMode::Callvirt && sig.has_this {
+            if let (Some(ct), Some(m)) = (self.constrained.take(), method) {
+                if let Some(target) = self.constrained_this(ct, m, &mut args[0])? {
+                    method = Some(target);
+                    func = Some((format!("fn:{}", target.0), self.rt.method_value(target)));
+                    direct = true;
+                }
+            }
+        }
+        let virt = !direct && mode == CallMode::Callvirt && sig.has_this && method.is_some_and(|m| self.rt.ts.method(m).is_virtual());
         if mode == CallMode::Callvirt && sig.has_this && !virt {
             self.b.ext(extops::NULLCHK, args[0], 0, 0);
             self.last_def = None;
