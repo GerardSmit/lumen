@@ -100,6 +100,7 @@ pub fn lookup(key: &str) -> Option<NativeEntry> {
             }
         },
         "System.String::FastAllocateString(i4)" => |rt, a| rt.new_string_zeroed(int_arg(&a[0]) as usize),
+        "System.String::FastAllocateString(System.Runtime.CompilerServices.MethodTable*,i)" => |rt, a| rt.new_string_zeroed(int_arg(&a[1]) as usize),
         "System.String::Concat(string,string)" => |rt, a| concat(rt, a),
         "System.String::Concat(string,string,string)" => |rt, a| concat(rt, a),
         "System.String::Concat(string,string,string,string)" => |rt, a| concat(rt, a),
