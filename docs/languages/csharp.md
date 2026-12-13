@@ -133,14 +133,18 @@ MethodTable), so the value model matches CoreCLR's managed view:
 
 ## Tests
 
-`tests/conformance.rs` builds each `tests/cs/<area>/<name>.cs` with the SDK (cached by source hash under
-`<target>/cil-cs/`), runs it on CoreCLR for the expected stdout (cached), runs it on Lumen, and compares.
-`tests/conformance_status.txt` records `pass|fail|skip reason` per program; a regression fails the test,
-`CIL_CONFORMANCE_UPDATE=1` rewrites the list, `CIL_CONFORMANCE_FILTER=x` runs a subset and prints output.
-Unit tests: `corelib::format` (.NET number formatting).
+`tests/conformance.rs` builds each `tests/cs/<area>/<name>.cs` with the SDK (`tests/corpus/Prog.csproj`, net11.0;
+`// features: runtime-async` programs get the compiler feature), cached by source hash under `<target>/cil-cs/`,
+runs the assembly on Lumen and compares stdout with the committed CoreCLR output `<name>.out` (exit code 0).
+Only building needs the SDK. `tests/conformance_status.txt` records `pass|fail|skip reason` per program; a
+regression fails the test; programs that are skipped or unlisted do not run (`CIL_CONFORMANCE_PROBE=1` runs the
+unlisted ones). `CIL_CONFORMANCE_UPDATE=1` rewrites the list (unlisted programs become `skip`),
+`CIL_CONFORMANCE_FILTER=x` runs a subset (skipped ones too) and prints output. Corpus: 208 programs in 19 areas
+plus the 15 P0 programs in `p0/`; see `tests/corpus/README.md`. `tests/il/` (vendored bring-up tests and the
+`IL_Conformance` manifest) is not wired into the harness yet. Unit tests: `corelib::format`.
 
 ## Status (P0)
 
-Done: the items above; 15 of 15 P0 programs pass (arith 8, calls 3, control 2, statics 2). Console output
+Done: the items above; 15 of 15 P0 programs pass (area p0), the 208 corpus programs are skipped until P1. Console output
 uses `\n` (CoreCLR on Windows prints `\r\n`; the harness normalises). An uncaught exception prints
 `Unhandled exception. <type>: <message>` to stderr and exits with 134.
