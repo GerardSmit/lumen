@@ -275,9 +275,16 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
     `LUMEN_VM_JIT=0|off|eager|background`).
   - *Translation* (`jit/analyze.rs`, `jit/translate.rs`): one IR function per `Proto`, entered
     at pc 0 or at any loop header (OSR; `JitFrame::resume` picks the entry). A forward analysis
-    over the native control flow assigns each register one kind for the whole function: `Num`
-    (unboxed `f64` in an SSA variable), `Int` (unboxed `i64`, `HAS_INT` languages), `Bool`
-    (unboxed `i32`) or `Boxed` (lives in its stack slot). Integer `+ - *` check overflow and exit
+    over the native control flow assigns kinds per web: every register write is a value (and so
+    is each register live at an entry), values that meet at a block start where the register is
+    live are joined (union-find), and each web gets one kind from a fixpoint: `Num` (unboxed
+    `f64` in an SSA variable), `Int` (unboxed `i64`, `HAS_INT` languages), `Bool` (unboxed
+    `i32`) or `Boxed` (lives in its stack slot). A register can so be a number in one loop and an
+    object elsewhere (stack-VM temporaries). Prototypes with handlers use one web per register.
+    A slot that may still own a value (a dirty-slot dataflow) is released at its first unboxed
+    write, and entries release the stale slots of registers unboxed later (`entry_drop`). Exits
+    write back the unboxed registers live at the exit pc through one shared tail per register
+    signature. Integer `+ - *` check overflow and exit
     at the op on overflow (the interpreter then takes the language's slow path, e.g. promotion);
     integer compares and numeric `for` loops stay in integers. Kinds are seeded from the registers' values when the compile starts, so a loop's
     accumulators and counters stay in machine registers. Each entry guards its live unboxed
@@ -320,7 +327,10 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
     emitter for `GetField` given the site's first cache cell at compile time, `None` when the
     state has nothing to inline) hand the fast path to the language; every guard branches to
     the op's helper. The read word is converted like an array element (numbers inline, the rest
-    through `PackFns::unpack`). `ExtJit::Equal` (equal tags compare by payload for an
+    through `PackFns::unpack`). `ExtJit::Leaf { writes, leaf }` runs an extension op through a
+    language leaf first (`ExtLeaf`: `leaf(lang, proto, pc, slots) -> u32`, registers synced to
+    their slots, no helper set-up; 0 = done, its writes stored as boxed values; nonzero = the full
+    `Call` path runs the op), for cache hits such as JS binding reads. `ExtJit::Equal` (equal tags compare by payload for an
     `identity` tag set, an `alike` set equals only itself, a boolean result) and `ExtJit::Pass`
     (a no-op for a tag set) inline common extension ops; `Lang::jit_ext_reads` names the
     registers an extension op reads (default: all) and `Lang::CALL_RECEIVER` adds the register
@@ -358,6 +368,17 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
     `EXIT_THROW` at the throwing pc and unwind through the interpreter's handlers (`Site::raised`
     says whether the instruction raised it or a callee did). Every exit writes the unboxed
     registers back to their slots, so the interpreter's state is exact at the exit pc.
+  - *Safepoints.* `exec::Poll` is a shared request word (`Arc<AtomicU32>`) of level-triggered
+    bits: `POLL_SAFEPOINT`, `POLL_DEBUG` (a debugger's pause / step request), `POLL_LANG` (the
+    language's own). `Poll::raise(bits)` / `lower(bits)` from any thread; `Thread::poll()` /
+    `set_poll(Poll)` share one word between threads (Luau: every coroutine thread uses the main
+    thread's). The interpreter's backedge and every native loop header test the word (one load
+    and compare; native loops of `Lang::SAFEPOINTS` languages also count `SAFEPOINT_BUDGET`
+    down in a machine register). While a bit is raised, or the budget runs out, native code
+    writes its live unboxed registers back, calls `h_poll` (the interpreter's slow entry, then
+    `Lang::safepoint`) and continues, or unwinds an error from it at the loop header. The word
+    stays raised until whoever raised it lowers it, so a handler that keeps it raised is called
+    at every backedge.
   - *Tier-up* (`run.rs`): `enter` reports whether to run the callee natively (`on_entry`:
     compiles after `FN_CALLS_PER_OP * code.len()` calls, at once when eager or when a loop asked
     for it); `JumpBack` / `ForNLoop` / `ForGenLoop` tick boundaries call `on_backedge`, which
@@ -457,16 +478,14 @@ the compiler and `Chunk` stay as the front end.
 
 - Generators, async functions and derived constructors (need `Yield` / resumable frames mapped
   to the shared coroutine support).
-- Register kinds: the JIT analysis gives each register one kind for the whole function, and
-  the operand-stack registers hold values of every type, so nearly all JS temporaries (and the
-  locals they are stored into) are boxed. Per-web kinds (split a register's live ranges into
-  def-use webs and type each) are the next generic step; Crypto and NavierStokes spend most of
-  their time in native code that tag-checks and stores boxed numbers.
+- Speculative kinds: values read from elements and properties are `Boxed` webs, so arithmetic
+  over them (Crypto's `am3`) tag-checks and stores boxed numbers. Typing such reads by feedback
+  (a guard and deopt at the read) is the next generic step.
 - Call cost: `enter_direct` / `leave_direct`, `h_enter` / `h_finish` and the closure resolve run
   for every call (the legacy JIT inlines small callees and keeps frameless calls).
-- Name reads (`LoadName` / `LoadCap`) and `SetField` still go through helpers; values read
-  inline that are not numbers are cloned through the encoding's `unpack` leaf.
-- JIT safepoints (native loops do not poll the collector).
+- `SetField` and the remaining extension ops go through helpers (binding reads hit their caches
+  in an `ExtJit::Leaf`); values read inline that are not numbers are cloned through the
+  encoding's `unpack` leaf.
 
 ## Phases
 
