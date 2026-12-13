@@ -63,7 +63,7 @@ pub fn proto_for(rt: &mut Runtime, m: MethodId) -> Result<(Rc<Proto<Runtime>>, V
         for &(k, idx) in &base.data.lookups {
             overrides.push((k, rt.folded_lookup(ctx, idx)?));
         }
-        Some((overrides, CilProto { method: base.data.method, lookups: Vec::new() }))
+        Some((overrides, CilProto { method: base.data.method, lookups: Vec::new(), eh: base.data.eh.clone() }))
     });
     Ok((variant, upvals))
 }

@@ -68,6 +68,8 @@ pub enum ObjData {
     Method(MethodFn),
     Native(NativeFn),
     Cell(Value),
+    /// The stack trace an exception carries in its `_stackTrace` field (`exceptions.rs`).
+    Trace(Vec<crate::exceptions::TraceFrame>),
     Op(Rc<OpFn>),
 }
 
@@ -347,7 +349,7 @@ unsafe impl GcPayload for Obj {
                         c.proto.consts.iter().for_each(|x| val(x, v));
                     }
                 }
-                ObjData::Native(_) | ObjData::Op(_) => {}
+                ObjData::Native(_) | ObjData::Op(_) | ObjData::Trace(_) => {}
                 ObjData::Cell(x) => val(x, v),
             }
             return None;
@@ -367,6 +369,7 @@ unsafe impl GcPayload for Obj {
                 ObjData::Native(_) => {}
                 ObjData::Op(f) => *f = Rc::new(|_, _| Ok(Value::Null)),
                 ObjData::Cell(x) => *x = Value::Null,
+                ObjData::Trace(t) => t.clear(),
             }
         } else {
             self.release_refs();

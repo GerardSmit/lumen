@@ -196,6 +196,11 @@ pub fn run_deferred(rt: &mut Runtime) {
 
 /// Run a script file: instantiate it and call `main()` (or `test()`).
 pub fn run_file(path: &Path) -> i32 {
+    if let Ok(bytes) = std::fs::read(path) {
+        if lumen_common::aot::vm_image::is_vm_image(&bytes) {
+            return run_image(&bytes, path.parent().unwrap_or(Path::new("")));
+        }
+    }
     let mut rt = Runtime::new();
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     setup_project(&mut rt, &dir);
@@ -210,8 +215,28 @@ pub fn run_file(path: &Path) -> i32 {
             return 1;
         }
     };
-    let Value::Class(g) = &class else { return 1 };
-    let obj = match crate::lang::instantiate(&mut rt, g, &[]) {
+    run_class(&mut rt, &class)
+}
+
+/// Run an image (from a file or embedded in a standalone executable) as [`run_file`] runs a
+/// script; `dir` is where scripts the image does not contain load from.
+pub fn run_image(image: &[u8], dir: &Path) -> i32 {
+    let mut rt = Runtime::new();
+    setup_project(&mut rt, dir);
+    crate::bind::enter(&mut rt);
+    match crate::image::load(&mut rt, image) {
+        Ok(class) => run_class(&mut rt, &class),
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+/// Instantiate a loaded script class, call `main()` (or `test()`), run deferred calls.
+fn run_class(rt: &mut Runtime, class: &Value) -> i32 {
+    let Value::Class(g) = class else { return 1 };
+    let obj = match crate::lang::instantiate(rt, g, &[]) {
         Ok(o) => o,
         Err(e) => {
             eprintln!("{}", e.as_text().unwrap_or("error"));
@@ -224,7 +249,7 @@ pub fn run_file(path: &Path) -> i32 {
     if let Some(n) = entry {
         let _ = rt.call_method(&obj, n, &[]);
     }
-    run_deferred(&mut rt);
+    run_deferred(rt);
     rt.flush_raw();
     let _ = std::io::stdout().flush();
     if rt.had_error {

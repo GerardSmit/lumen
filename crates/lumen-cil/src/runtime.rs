@@ -19,39 +19,45 @@ pub type VmThread = lumen_vm::bytecode::Thread<Runtime>;
 /// The most nested calls before a stack overflow is raised.
 pub const MAX_DEPTH: u32 = DEFAULT_MAX_DEPTH;
 
-/// Exceptions the runtime itself raises. P1-3 turns each into an instance of the matching
-/// `System.*Exception` class; until then they travel as a string value naming the type.
+/// Exceptions the runtime itself raises; `Runtime::exc` (`exceptions.rs`) turns each into an
+/// instance of the matching `System.*Exception` class.
 #[derive(Clone, Debug)]
 pub enum RtExc {
     DivideByZero,
     Overflow,
     NullReference,
+    IndexOutOfRange,
+    /// `InvalidCastException` with CoreCLR's message (`Unable to cast object of type 'A' to type 'B'.`).
+    InvalidCast(String),
+    ArrayTypeMismatch,
+    OutOfMemory,
     InvalidProgram(String),
     StackOverflow,
     Internal(String),
-    /// `castclass` / `unbox.any` on an object of another type; the message names both types.
-    InvalidCast(String),
-    IndexOutOfRange,
-    /// `stelem.ref` of an object the array's element type does not accept.
-    ArrayTypeMismatch,
-    OutOfMemory,
+    /// Any other exception of CoreLib by full type name.
+    Other { type_name: String, message: String },
     /// The `.cctor` of the named type threw (or threw earlier).
     TypeInitialization(String),
 }
 
 impl RtExc {
-    pub fn type_name(&self) -> &'static str {
+    pub fn invalid_cast(from: &str, to: &str) -> RtExc {
+        RtExc::InvalidCast(format!("Unable to cast object of type '{from}' to type '{to}'."))
+    }
+
+    pub fn type_name(&self) -> &str {
         match self {
             RtExc::DivideByZero => "System.DivideByZeroException",
             RtExc::Overflow => "System.OverflowException",
             RtExc::NullReference => "System.NullReferenceException",
+            RtExc::IndexOutOfRange => "System.IndexOutOfRangeException",
+            RtExc::InvalidCast(_) => "System.InvalidCastException",
+            RtExc::ArrayTypeMismatch => "System.ArrayTypeMismatchException",
+            RtExc::OutOfMemory => "System.OutOfMemoryException",
             RtExc::InvalidProgram(_) => "System.InvalidProgramException",
             RtExc::StackOverflow => "System.StackOverflowException",
             RtExc::Internal(_) => "System.ExecutionEngineException",
-            RtExc::InvalidCast(_) => "System.InvalidCastException",
-            RtExc::IndexOutOfRange => "System.IndexOutOfRangeException",
-            RtExc::ArrayTypeMismatch => "System.ArrayTypeMismatchException",
-            RtExc::OutOfMemory => "System.OutOfMemoryException",
+            RtExc::Other { type_name, .. } => type_name,
             RtExc::TypeInitialization(_) => "System.TypeInitializationException",
         }
     }
@@ -62,6 +68,7 @@ impl RtExc {
             RtExc::Overflow => "Arithmetic operation resulted in an overflow.".into(),
             RtExc::NullReference => "Object reference not set to an instance of an object.".into(),
             RtExc::InvalidProgram(m) | RtExc::Internal(m) | RtExc::InvalidCast(m) => m.clone(),
+            RtExc::Other { message, .. } => message.clone(),
             RtExc::StackOverflow => "Stack overflow.".into(),
             RtExc::IndexOutOfRange => "Index was outside the bounds of the array.".into(),
             RtExc::ArrayTypeMismatch => "Attempted to access an element as a type incompatible with the array.".into(),
@@ -88,6 +95,7 @@ pub struct Runtime {
     pub(crate) th: *mut VmThread,
     main_th: *mut VmThread,
     pub debug: lumen_vm::bytecode::debug::DebugSlot<Runtime>,
+    pub(crate) eh: crate::exceptions::EhState,
     /// The native being called (its name outlives the call: the function value is on the stack).
     pub(crate) native_name: *const str,
     pub dl: crate::delegates::State,
@@ -110,6 +118,7 @@ impl Runtime {
             th: main,
             main_th: main,
             debug: Default::default(),
+            eh: Default::default(),
             native_name: "" as *const str,
             dl: Default::default(),
             asy: Default::default(),
@@ -148,11 +157,6 @@ impl Runtime {
     pub fn thread(&mut self) -> &mut VmThread {
         // SAFETY: `th` points at the main thread or a coroutine thread being run.
         unsafe { &mut *self.th }
-    }
-
-    /// The runtime error as a thrown value.
-    pub fn exc(&mut self, e: RtExc) -> Value {
-        Value::string(format!("{}: {}", e.type_name(), e.message()))
     }
 
     // ---- method values ------------------------------------------------------------------------
@@ -282,6 +286,9 @@ impl Runtime {
         match ty.init.get() {
             InitState::Pending => {}
             InitState::Failed => {
+                if let Some(e) = self.eh.failed_init.get(&t) {
+                    return Err(e.clone());
+                }
                 let name = ty.name.to_string();
                 return Err(self.exc(RtExc::TypeInitialization(name)));
             }
@@ -293,16 +300,14 @@ impl Runtime {
         };
         ty.init.set(InitState::Running);
         let f = self.method_value(cctor);
-        let r = lumen_vm::bytecode::call1(self, th, f, &[]);
-        self.ts.ty(t).init.set(if r.is_ok() { InitState::Done } else { InitState::Failed });
-        match r {
-            Ok(_) => Ok(()),
-            Err(inner) => {
-                let name = self.ts.ty(t).name.to_string();
-                if std::env::var_os("LUMEN_CIL_DEBUG").is_some() {
-                    eprintln!("[cctor of {name} failed: {inner:?}]");
-                }
-                Err(self.exc(RtExc::TypeInitialization(name)))
+        match lumen_vm::bytecode::call1(self, th, f, &[]) {
+            Ok(_) => {
+                self.ts.ty(t).init.set(InitState::Done);
+                Ok(())
+            }
+            Err(e) => {
+                self.ts.ty(t).init.set(InitState::Failed);
+                Err(self.type_init_failure(t, e))
             }
         }
     }
@@ -330,7 +335,7 @@ impl Runtime {
             Ok(code) => code,
             Err(msg) => {
                 self.flush();
-                self.err(&format!("Unhandled exception. {msg}\n"));
+                self.err(&format!("{msg}\n"));
                 134
             }
         }
@@ -348,9 +353,9 @@ impl Runtime {
 
     pub fn run_entry(&mut self, asm: AsmId) -> Result<i32, String> {
         let a = self.ts.universe.get(asm).clone();
-        let token = a.entry_point().ok_or("the assembly has no entry point")?;
+        let token = a.entry_point().ok_or("lumen-cil: the assembly has no entry point")?;
         if token.table() != Some(cildec::TableId::MethodDef) {
-            return Err("unsupported entry point".into());
+            return Err("lumen-cil: unsupported entry point".into());
         }
         let m = self.ts.method_from_def(asm, token.rid())?;
         let f = self.method_value(m);
@@ -363,10 +368,11 @@ impl Runtime {
         self.flush();
         match r {
             Ok(v) => Ok(if returns { v.as_i4().unwrap_or(0) } else { crate::corelib::exit_code() }),
-            Err(e) => Err(match &e {
-                Value::Str(s) => s.as_str().to_string(),
-                other => format!("{other:?}"),
-            }),
+            Err(e) => {
+                let text = self.unhandled_text(&e);
+                self.flush();
+                Err(text)
+            }
         }
     }
 }

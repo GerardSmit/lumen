@@ -682,6 +682,47 @@ fn verify<L: Lang>(
     Ok((max.max(1) as u16, starts.into()))
 }
 
+/// Everything a [`Builder`] collects, as a bytecode image stores it ([`Proto::from_parts`]).
+pub struct Parts<L: Lang> {
+    pub code: Vec<u32>,
+    pub consts: Vec<L::Value>,
+    pub protos: Vec<Rc<Proto<L>>>,
+    pub lines: Vec<(u32, u32)>,
+    pub ics: u32,
+    pub nparams: u8,
+    pub vararg: bool,
+    pub bind: bool,
+    pub nupvals: u8,
+    pub reserve: u16,
+    pub name: Rc<str>,
+    pub locals: Vec<LocalVar>,
+    pub upval_names: Vec<UpvalName>,
+    pub data: L::ProtoData,
+}
+
+impl<L: Lang> Proto<L> {
+    /// A prototype from its parts (a decoded image), verified as [`Builder::finish`] verifies.
+    pub fn from_parts(p: Parts<L>) -> Result<Proto<L>, VerifyError> {
+        let b = Builder {
+            code: p.code,
+            consts: p.consts,
+            protos: p.protos,
+            lines: p.lines,
+            line: 0,
+            ics: p.ics,
+            nparams: p.nparams,
+            vararg: p.vararg,
+            bind: p.bind,
+            nupvals: p.nupvals,
+            reserve: p.reserve,
+            name: p.name,
+            locals: p.locals,
+            upval_names: p.upval_names,
+        };
+        b.finish(p.data)
+    }
+}
+
 impl<L: Lang> Proto<L> {
     /// A prototype like this one with other code, line table and data (constants, child
     /// prototypes and IC slots shared or copied; fresh tier and JIT state), verified.

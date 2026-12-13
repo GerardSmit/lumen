@@ -247,7 +247,10 @@ pub fn run_main(args: &[String]) -> i32 {
     let code = match target {
         Target::Script(path) => {
             it.set_argv(&opts.script_args);
-            it.run_file(path)
+            match std::fs::read(path) {
+                Ok(bytes) if lumen_common::aot::vm_image::is_vm_image(&bytes) => it.run_image(&bytes),
+                _ => it.run_file(path),
+            }
         }
         Target::Module(name) => {
             // runpy replaces argv[0] with the module's path once it finds it.

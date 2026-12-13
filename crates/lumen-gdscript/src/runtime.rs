@@ -67,6 +67,8 @@ pub struct Runtime {
     pub(crate) loading_classes: HashMap<Rc<str>, Gc<Obj>>,
     /// `printraw` output not yet ended by a newline.
     pub(crate) raw: String,
+    /// Compiling an image: loaded scripts' static initializers wait for the image's load.
+    pub defer_static_init: bool,
 }
 
 impl Default for Runtime {
@@ -106,6 +108,7 @@ impl Runtime {
             deferred: Vec::new(),
             loading_classes: HashMap::new(),
             raw: String::new(),
+            defer_static_init: false,
         };
         crate::builtins::install(&mut rt);
         rt

@@ -237,16 +237,14 @@ impl TypeSystem {
             let Some((_, v)) = found.map(|k| &td.interface_map[k]) else {
                 return Err(format!("{} does not implement {}", td.name, self.ty(owner).name));
             };
-            let m = v[slot];
+            let mut m = v[slot];
+            if self.ty(self.method(m).owner).kind != TypeKind::Interface {
+                if let Some(&o) = self.method(m).vslot.get().and_then(|s| self.ty(obj).vtable.get(s as usize)) {
+                    m = o;
+                }
+            }
             if self.method(m).is_abstract() {
                 return Err(format!("no implementation of {} in {}", self.method_name(decl), self.ty(obj).name));
-            }
-            if self.ty(self.method(m).owner).kind != TypeKind::Interface {
-                if let Some(s) = self.method(m).vslot.get() {
-                    if let Some(&o) = self.ty(obj).vtable.get(s as usize) {
-                        return Ok(o);
-                    }
-                }
             }
             return Ok(m);
         }

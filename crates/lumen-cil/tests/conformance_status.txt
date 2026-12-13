@@ -64,6 +64,11 @@ delegates/local_functions.cs skip not implemented yet (P1)
 delegates/method_groups_and_instance.cs skip not implemented yet (P1)
 delegates/multicast.cs skip not implemented yet (P1)
 delegates/static_method_groups.cs pass
+ehcore/catch_basic.cs pass
+ehcore/filter_locals.cs pass
+ehcore/finally_order.cs pass
+ehcore/rethrow_filter.cs pass
+ehcore/type_init.cs pass
 enums/attributes_names.cs skip not implemented yet (P1)
 enums/basic.cs skip not implemented yet (P1)
 enums/dictionary_keys.cs skip not implemented yet (P1)
@@ -78,8 +83,8 @@ exceptions/exception_in_ctor_and_property.cs skip not implemented yet (P1)
 exceptions/exception_properties.cs skip not implemented yet (P1)
 exceptions/filters.cs skip not implemented yet (P1)
 exceptions/finally_control_flow.cs skip not implemented yet (P1)
-exceptions/finally_order.cs skip not implemented yet (P1)
-exceptions/nested_try.cs skip not implemented yet (P1)
+exceptions/finally_order.cs pass
+exceptions/nested_try.cs pass
 exceptions/stack_unwinding_deep.cs skip not implemented yet (P1)
 exceptions/throw_expressions.cs skip not implemented yet (P1)
 game/behaviour_components.cs skip not implemented yet (P1)

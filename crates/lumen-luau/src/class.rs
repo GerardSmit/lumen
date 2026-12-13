@@ -159,6 +159,21 @@ pub fn from_shape(shape: &ClassShape<'_>) -> Value {
     Value::Class(g)
 }
 
+/// The shape a class constant was made from ([`from_shape`]): name, public properties, private
+/// property count, public methods, private method count. Only meaningful for a class nothing
+/// has extended or changed yet (a compiled constant).
+pub fn shape_of(v: &Value) -> Option<(Vec<u8>, Vec<Vec<u8>>, usize, Vec<Vec<u8>>, usize)> {
+    let Value::Class(g) = v else { return None };
+    let o = g.borrow();
+    let ObjKind::Class(c) = &o.kind else { return None };
+    let n_props = c.n_inst as usize;
+    let public = n_props.checked_sub(c.n_private_fields as usize)?;
+    let name = |i: usize| c.names.get(i).and_then(|n| n.as_ref()).map(|s| s.as_bytes().to_vec());
+    let props = (0..public).map(name).collect::<Option<Vec<_>>>()?;
+    let methods = (n_props..c.names.len()).map(name).collect::<Option<Vec<_>>>()?;
+    Some((c.name.as_bytes().to_vec(), props, c.n_private_fields as usize, methods, c.n_private_statics))
+}
+
 /// `luaR_setupconstructor`: the class metatable's `__call` and the default `__init`.
 fn setup_constructor(g: &Gc<Obj>) {
     let mut mt = Table::new();

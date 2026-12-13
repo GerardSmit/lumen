@@ -97,6 +97,22 @@ pub const INITARR: u8 = 175;
 pub const ELEM_CHECKED: u32 = 1 << 8;
 /// `MDELEM` aux flag: a store rather than a load.
 pub const MD_SET: u32 = 1 << 16;
+/// P1-3 exceptions (`192..=207`).
+/// `throw`: `R(A)` is the exception (null: `NullReferenceException`). Starts a new stack trace.
+pub const THROW: u8 = 192;
+/// `rethrow`: `R(A)` is the exception of the enclosing catch; its stack trace is kept.
+pub const RETHROW: u8 = 193;
+/// The first instruction of a try region's catch entry (the `PushHandler` target): `R(A)` holds
+/// the exception, aux is the region index. Searches for a catching clause when the exception is
+/// new (first pass, running filters), then continues at the clause the second pass selects, or
+/// keeps unwinding.
+pub const EH_ENTER: u8 = 194;
+/// `endfinally` / `endfault`: `R(A)` is the finally's continuation (a `leave` target index, or
+/// -1 to keep unwinding `R(B)`), aux the finally index.
+pub const ENDFINALLY: u8 = 195;
+/// `endfilter` of a filter proto, before its `Return`: copies the filter's registers `0..aux`
+/// (the arguments and locals of the method it belongs to) back into the frame that owns them.
+pub const ENDFILTER: u8 = 196;
 /// P1-5 delegates and async (`224..=239`), documented in `delegates` and `async_rt`.
 pub const LDFTN: u8 = 224;
 pub const LDVIRTFTN: u8 = 225;
@@ -126,7 +142,7 @@ pub mod range {
 /// defines yet.
 pub const fn len(op: u8) -> usize {
     match op {
-        ARITH | CONV | CMP | LDSFLD | STSFLD => 2,
+        ARITH | CONV | CMP | LDSFLD | STSFLD | EH_ENTER | ENDFINALLY | ENDFILTER => 2,
         NEWOBJ | LDFLD | STFLD | LDVIRT | CASTCLASS | ISINST | NEWARR | LDELEM | STELEM | BOX | UNBOX | NEWMDARR | MDELEM | INITARR => 2,
         LDFTN | LDVIRTFTN | NEWDELEGATE | AWAIT | ASYNC_START | ASYNC_RET | ASYNC_CALL => 2,
         crate::generics::GLOOKUP | crate::generics::GLDSFLD | crate::generics::GSTSFLD | crate::generics::GVMTARGET => 2,
@@ -172,6 +188,11 @@ pub const fn name(op: u8) -> Option<&'static str> {
         crate::generics::GLDSFLD => "GLdSFld",
         crate::generics::GSTSFLD => "GStSFld",
         crate::generics::GVMTARGET => "GvmTarget",
+        THROW => "Throw",
+        RETHROW => "Rethrow",
+        EH_ENTER => "EhEnter",
+        ENDFINALLY => "EndFinally",
+        ENDFILTER => "EndFilter",
         TRAP => "Trap",
         _ => return None,
     })

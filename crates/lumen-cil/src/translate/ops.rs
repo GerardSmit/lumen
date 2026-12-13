@@ -4,11 +4,19 @@ use super::*;
 
 impl Translator<'_> {
     pub(super) fn run(&mut self) -> Result<()> {
-        self.prologue()?;
         let n = self.body.insns.len();
-        for i in 0..n {
+        let (first, end) = self.filter.unwrap_or((0, n));
+        if self.filter.is_none() {
+            self.prologue()?;
+        }
+        for i in first..end {
             if self.skip > 0 {
                 self.skip -= 1;
+                self.pc_of[i] = self.b.pc();
+                self.emitted[i] = true;
+                continue;
+            }
+            if self.filter.is_none() && self.eh.in_filter(i) {
                 self.pc_of[i] = self.b.pc();
                 self.emitted[i] = true;
                 continue;
@@ -41,10 +49,13 @@ impl Translator<'_> {
             }
             let ins = self.body.insns[i].clone();
             self.b.line(ins.first_offset);
+            if self.filter.is_none() {
+                self.emit_pushes(i)?;
+            }
             self.insn(i, &ins.instruction).map_err(|e| format!("{e} (IL_{:04x} {})", ins.instruction.offset, ins.instruction.opcode.name()))?;
         }
-        self.pc_of[n] = self.b.pc();
-        self.emitted[n] = true;
+        self.pc_of[end] = self.b.pc();
+        self.emitted[end] = true;
         if self.reachable {
             return Err("method falls off the end of its body".into());
         }
@@ -53,7 +64,30 @@ impl Translator<'_> {
             let pc = self.pc_of[target];
             self.b.patch(l, pc).map_err(|e| e.to_string())?;
         }
+        if self.filter.is_none() {
+            self.emit_stubs()?;
+        }
         Ok(())
+    }
+
+    pub(super) fn build_filters(&mut self, name: &str) -> Result<Vec<Value>> {
+        let mut out = Vec::new();
+        for (k, range) in self.eh.filter_ranges().into_iter().enumerate() {
+            let md = self.rt.ts.method(self.mid);
+            let (asm_id, rid) = (md.asm, md.rid);
+            let asm = self.rt.ts.universe.get(asm_id).clone();
+            let body = IlBody::decode(&asm, rid)?.ok_or("filter of a method without a body")?;
+            let fname = format!("{name}#filter{k}");
+            let mut t = Translator::new(&mut *self.rt, self.mid, asm_id, body, &fname, self.g.args.clone(), Some(range))?;
+            t.run()?;
+            if t.g.uses_ctx {
+                return Err(format!("filter of a shared instantiation: {NEEDS_EXACT}"));
+            }
+            let p = t.finish(&fname, Vec::new())?;
+            let v = self.rt.new_closure(Closure { proto: std::rc::Rc::new(p), upvals: Box::new([]) });
+            out.push(v);
+        }
+        Ok(out)
     }
 
     fn prologue(&mut self) -> Result<()> {
@@ -75,7 +109,8 @@ impl Translator<'_> {
         Ok(())
     }
 
-    pub(super) fn finish(mut self, name: &str) -> Result<lumen_vm::bytecode::Proto<Runtime>> {
+    pub(super) fn finish(mut self, name: &str, filters: Vec<Value>) -> Result<lumen_vm::bytecode::Proto<Runtime>> {
+        let eh = self.eh_tables(filters);
         let end = self.b.pc();
         for i in 0..self.nargs {
             let r = self.arg_reg(i)?;
@@ -90,7 +125,7 @@ impl Translator<'_> {
             self.b.upvals(1);
         }
         let mid = self.mid;
-        self.b.finish(CilProto { method: mid, lookups: std::mem::take(&mut self.g.lookup_consts) }).map_err(|e| format!("{name}: {e}"))
+        self.b.finish(CilProto { method: mid, lookups: std::mem::take(&mut self.g.lookup_consts), eh }).map_err(|e| format!("{name}: {e}"))
     }
 
     fn load_arg(&mut self, i: usize) -> Result<()> {
@@ -522,6 +557,14 @@ impl Translator<'_> {
                 self.ext2(if dynamic { crate::generics::GSTSFLD } else { extops::STSFLD }, r, 0, 0, f);
                 self.last_def = None;
             }
+            Leave | LeaveS => {
+                let t = self.branch_target(ins)?;
+                self.leave(i, t)?
+            }
+            Endfinally => self.endfinally(i)?,
+            Endfilter => self.endfilter()?,
+            Throw => self.throw()?,
+            Rethrow => self.rethrow(i)?,
             Ldftn | Ldvirtftn | Newobj | Callvirt if self.p15(ins)? => {}
             other => {
                 if !self.object_insn(i, ins)? {

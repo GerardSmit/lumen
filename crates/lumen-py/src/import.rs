@@ -290,6 +290,37 @@ impl Interp {
     /// Runs `src` as the `__main__` module and returns its exit status (`SystemExit` codes
     /// included; uncaught exceptions are reported on stderr and give 1).
     pub fn run_source(&mut self, src: &str, filename: &str) -> i32 {
+        self.run_main_code(filename, |it| it.compile_source(src, filename))
+    }
+
+    /// Runs a bytecode image (AOT-BC) as the `__main__` module, under the filename it was
+    /// compiled from.
+    pub fn run_image(&mut self, image: &[u8]) -> i32 {
+        let filename = match lumen_common::aot::vm_image::parse(image) {
+            Ok(img) => img.entry.to_owned(),
+            Err(e) => {
+                self.write_stderr(&format!("lumen-py: {e}\n"));
+                return 2;
+            }
+        };
+        if !self.path_set {
+            let dir = parent_dir(&filename);
+            self.set_path(&[dir]);
+        }
+        self.run_main_code(&filename, |it| crate::image::decode(it, image).map(|(c, _)| c).map_err(|e| it.value_error(&e)))
+    }
+
+    /// Compiles the file at `path` to a bytecode image (AOT-BC); the module runs under the
+    /// path's absolute form, as [`Interp::run_file`] runs it.
+    pub fn compile_image(&mut self, path: &str) -> Result<Vec<u8>, String> {
+        let bytes = self.platform.borrow_mut().read_file(path).map_err(|e| format!("{path}: {e}"))?;
+        let src = self.decode_source(&bytes, path).map_err(|e| self.exc_message(&e))?;
+        let filename = self.platform.borrow_mut().canonicalize(path);
+        let code = self.compile_source(&src, &filename).map_err(|e| self.format_exception(&e))?;
+        crate::image::encode(self, &code, &filename)
+    }
+
+    fn run_main_code(&mut self, filename: &str, code: impl FnOnce(&mut Self) -> R<Rc<crate::bytecode::Code>>) -> i32 {
         if self.argv.is_empty() {
             self.set_argv(&[filename.to_string()]);
         }
@@ -302,7 +333,7 @@ impl Interp {
         self.interrupted = false;
         let stop = StopFlags::from_handle(&self.interrupt);
         let outcome = lumen_common::bigint::interruptible(&stop, || {
-            match self.compile_source(src, filename) {
+            match code(self) {
                 Ok(code) => self.run_code(code, globals.clone(), globals),
                 Err(e) => Err(e),
             }
