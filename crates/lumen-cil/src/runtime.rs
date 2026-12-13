@@ -201,11 +201,18 @@ impl Runtime {
             ty.init.set(InitState::Done);
             return Ok(());
         };
+        if let Some(e) = self.eh.failed_init.get(&t) {
+            return Err(e.clone());
+        }
         ty.init.set(InitState::Running);
         let f = self.method_value(cctor);
-        let r = lumen_vm::bytecode::call1(self, th, f, &[]);
-        self.ts.ty(t).init.set(InitState::Done);
-        r.map(|_| ())
+        match lumen_vm::bytecode::call1(self, th, f, &[]) {
+            Ok(_) => {
+                self.ts.ty(t).init.set(InitState::Done);
+                Ok(())
+            }
+            Err(e) => Err(self.type_init_failure(t, e)),
+        }
     }
 
     // ---- entry point --------------------------------------------------------------------------

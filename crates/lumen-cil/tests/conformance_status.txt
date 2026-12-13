@@ -64,6 +64,7 @@ delegates/multicast.cs skip not implemented yet (P1)
 ehcore/catch_basic.cs pass
 ehcore/finally_order.cs pass
 ehcore/rethrow_filter.cs pass
+ehcore/type_init.cs pass
 enums/attributes_names.cs skip not implemented yet (P1)
 enums/basic.cs skip not implemented yet (P1)
 enums/dictionary_keys.cs skip not implemented yet (P1)

@@ -103,6 +103,7 @@ pub struct EhState {
     target: Target,
     layout: Option<ExcLayout>,
     types: HashMap<String, Option<TypeId>>,
+    pub(crate) failed_init: HashMap<TypeId, Value>,
 }
 
 thread_local! {
@@ -141,6 +142,7 @@ fn hresult(type_name: &str) -> i32 {
         "System.ArgumentOutOfRangeException" => 0x80131502,
         "System.InvalidOperationException" => 0x80131509,
         "System.TypeLoadException" => 0x80131522,
+        "System.TypeInitializationException" => 0x80131534,
         "System.MissingMethodException" => 0x80131513,
         "System.MissingFieldException" => 0x80131511,
         _ => 0x80131500,
@@ -344,6 +346,29 @@ impl Runtime {
             }
             None => Value::string(format!("{name}: {msg}")),
         }
+    }
+
+    /// The `.cctor` of `t` threw `inner`: later uses of the type rethrow the
+    /// `TypeInitializationException` wrapping it, and the initialiser does not run again.
+    pub(crate) fn type_init_failure(&mut self, t: TypeId, inner: Value) -> Value {
+        if !catchable(&inner) {
+            return inner;
+        }
+        let full = self.ts.ty(t).name.to_string();
+        let wrapped = (|| {
+            let tie_ty = self.corelib_type("System.TypeInitializationException")?;
+            let v = self.new_exception("System.TypeInitializationException", &format!("The type initializer for '{full}' threw an exception."))?;
+            let exc_ty = self.exc_layout()?.ty;
+            let inner_slot = self.field_slot(exc_ty, "_innerException")?;
+            let name_slot = self.field_slot(tie_ty, "_typeName")?;
+            Self::set_slot(&v, inner_slot, inner.clone());
+            Self::set_slot(&v, name_slot, Value::string(full));
+            Some(v)
+        })()
+        .unwrap_or(inner);
+        self.eh.failed_init.insert(t, wrapped.clone());
+        self.ts.ty(t).init.set(crate::types::InitState::Pending);
+        wrapped
     }
 
     // ---- stack traces -------------------------------------------------------------------------

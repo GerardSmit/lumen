@@ -107,6 +107,41 @@ fn stack_overflow_cannot_be_caught() {
     assert!(r.stderr.starts_with("Stack overflow."), "{}", r.stderr);
 }
 
+const FAULT: &str = r#"
+using System;
+class T {
+  static int Zero() { return 0; }
+  static void Boom() { try { Console.WriteLine(1 / Zero()); } finally { Console.WriteLine(20); } }
+  static void Fine() { try { Console.WriteLine(2); } finally { Console.WriteLine(30); } }
+  static void Main() {
+    Fine();
+    try { Boom(); } catch (DivideByZeroException) { Console.WriteLine(3); }
+  }
+}
+"#;
+
+#[test]
+fn fault_clause_runs_only_when_an_exception_unwinds() {
+    let Some(dll) = build(FAULT) else { return };
+    // Roslyn emits no `fault` blocks: turn the two `finally` clauses of the image (small-format
+    // clause tables, flags 2) into `fault` clauses (flags 4).
+    let mut bytes = std::fs::read(&dll).expect("read app.dll");
+    let mut patched = 0;
+    for i in 0..bytes.len().saturating_sub(6) {
+        if bytes[i..i + 6] == [0x01, 0x10, 0, 0, 0x02, 0] {
+            bytes[i + 4] = 0x04;
+            patched += 1;
+        }
+    }
+    assert_eq!(patched, 2);
+    let dir = dll.parent().expect("out dir");
+    let faulty = dir.join("fault.dll");
+    std::fs::write(&faulty, bytes).expect("write fault.dll");
+    std::fs::copy(dir.join("app.runtimeconfig.json"), dir.join("fault.runtimeconfig.json")).expect("runtimeconfig");
+    let r = run(&faulty);
+    assert_eq!((r.code, r.stdout.as_str()), (0, "2\n20\n3\n"), "{}", r.stderr);
+}
+
 const EVENTS: &str = r#"
 using System;
 class T {
