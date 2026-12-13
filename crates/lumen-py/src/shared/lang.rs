@@ -118,9 +118,9 @@ impl Lang for Interp {
         int_tag: Some(5),
     });
 
-    /// Off unless `LUMEN_VM_JIT` asks for it: native loops do not poll safepoints yet (GIL
-    /// hand-off, signals, interrupts), and extension ops called from native code cost more
-    /// than interpreted ones, which makes most Python loops slower.
+    /// Off unless `LUMEN_VM_JIT` asks for it: native loops poll safepoints, but attribute,
+    /// call and allocation-heavy code goes through extension-op helpers that cost more from
+    /// native code than interpreted, so most Python code still runs slower compiled.
     fn jit_mode(&self) -> JitMode {
         static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *SET.get_or_init(|| std::env::var_os("LUMEN_VM_JIT").is_some()) {
@@ -143,10 +143,16 @@ impl Lang for Interp {
             }
             DISCARD | DEL_FAST | UNARY_POS | UNARY_INVERT | IS | IS_NOT | IN | NOT_IN | GET_ITER | LOAD_DEREF
             | LOAD_ASSERTION_ERROR => one(a),
+            _ if ((BIN_BASE..BIN_BASE + 13).contains(&op) && super::leaf::is_bits(op - BIN_BASE))
+                || ((INPLACE_BASE..INPLACE_BASE + 13).contains(&op) && super::leaf::is_bits(op - INPLACE_BASE)) =>
+            {
+                ExtJit::Leaf { writes: Some((a, 1)), leaf: super::leaf::int_bits_leaf }
+            }
             _ if (BIN_BASE..INPLACE_BASE + 16).contains(&op) => one(a),
-            FOR_ITER => ExtJit::Call {
+            FOR_ITER => ExtJit::LeafBranch {
                 writes: Some((a.min(b), a.abs_diff(b) + 1)),
-                branch: Some(insn.aux as usize),
+                leaf: super::leaf::for_iter_leaf,
+                branch: insn.aux as usize,
             },
             BUILD_TUPLE | BUILD_LIST | BUILD_SET | BUILD_STRING | BUILD_SLICE => ExtJit::Call {
                 writes: Some((a, b.max(1))),

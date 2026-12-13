@@ -1460,7 +1460,14 @@ impl Tr<'_> {
             ns_at: 1 + code.freevars.len(),
             twin: false,
         };
-        self.b.finish(data).map_err(|e| e.to_string())
+        let gen = data.gen;
+        let p = self.b.finish(data).map_err(|e| e.to_string())?;
+        // A generator body parks at every `yield`, which native code exits for: it would enter
+        // and leave native code on every resume.
+        if gen {
+            p.tier.fstate.set(lumen_vm::exec::tier::FS_DEAD);
+        }
+        Ok(p)
     }
 }
 

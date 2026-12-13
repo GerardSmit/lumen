@@ -400,6 +400,10 @@ pub enum ExtJit {
     /// Try `leaf` first, a cheap fast path without the helper's set-up; when it returns
     /// nonzero the op runs like `Call { writes, branch: None }`. See [`ExtLeaf`].
     Leaf { writes: Option<(u8, u8)>, leaf: ExtLeaf },
+    /// [`ExtJit::Leaf`] for an op that may branch: when `leaf` declines, the op runs like
+    /// `Call { writes, branch: Some(branch) }` (a loop step whose fast path continues and whose
+    /// exit takes the helper).
+    LeafBranch { writes: Option<(u8, u8)>, leaf: ExtLeaf, branch: usize },
 }
 
 /// `leaf(lang, proto, pc, regs) -> u32`: the fast path of the extension op at `pc` of `proto`

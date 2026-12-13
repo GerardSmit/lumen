@@ -293,6 +293,7 @@ fn flow<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> (Vec<usize>, bool) {
                 s.extend(branch);
                 (s, false)
             }
+            ExtJit::LeafBranch { branch, .. } => (vec![next, branch], false),
             ExtJit::Int32 { .. } | ExtJit::Equal { .. } | ExtJit::Pass { .. } | ExtJit::Leaf { .. } => (vec![next], false),
         };
     };
@@ -470,6 +471,10 @@ fn writes<L: Lang>(
                 ..
             }
             | ExtJit::Leaf {
+                writes: Some((first, count)),
+                ..
+            }
+            | ExtJit::LeafBranch {
                 writes: Some((first, count)),
                 ..
             } => {

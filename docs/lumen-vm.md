@@ -648,10 +648,17 @@ prints each translation (legacy ops, then shared code).
   at due backedges. VM errors map to `RecursionError` etc.
 - **JIT.** `JitSpec`: nil tag 0 (`Unbound`), int tag 5, float tag 6, tags 0..=6 trivial,
   objects (`Gc<Object>`) refcounted inline (`u32` strong count, sticky), IEEE `+ - *`;
-  `jit_ext` gives the register writes of the common ext ops. Off unless `LUMEN_VM_JIT` is
-  set: native loops do not poll safepoints yet (GIL hand-off, signals and interrupts would
-  stall), and extension ops called from native code cost more than interpreted ones, so most
-  loops (every `for` loop goes through `FOR_ITER`) ran slower with it.
+  `jit_ext` gives the register writes of the common ext ops. Leaves (`shared/leaf.rs`):
+  `FOR_ITER` over built-in list, tuple and range iterators steps inline
+  (`ExtJit::LeafBranch`, new: a leaf for an op that may branch, the helper taking the exit),
+  and the bitwise operators on two `int`s run inline (`ExtJit::Leaf`). Generator bodies never
+  compile (they park at every `yield`, which native code exits for). Native loops poll
+  safepoints (the generic loop-header poll), but the JIT stays off unless `LUMEN_VM_JIT` is
+  set: attribute, call and allocation-heavy code goes through helpers that cost more from
+  native code than interpreted (shared, JIT on / off: attr 1.17, call 1.04, gc 1.11, gen 1.14,
+  loop 0.90, str 1.06). Automatic collection runs from the safepoint, so a native loop runs it
+  only every `SAFEPOINT_BUDGET` turns. Direct calls (`CallSpec`) do not fit Python functions:
+  the closure is made lazily and `callee` picks the plain or twin closure at run time.
 - **Tracing and debugging** (`shared/trace.rs`). Python's trap op is `Lang::DEBUG_TRAP`, and its
   twins are the generic debugging twins (`debug::twin`, `Lang::twin_data` remaps the pc map,
   in-place marks and dead-register table): one trap op and one twin per prototype whether
@@ -685,13 +692,13 @@ string building and methods):
 
 | bench | legacy | shared | shared / legacy | shared, JIT on / off |
 | --- | --- | --- | --- | --- |
-| attr | 0.819 | 0.718 | 0.88 | 1.19 |
-| call | 0.761 | 0.372 | 0.49 | 1.24 |
-| dict | 0.434 | 0.381 | 0.88 | 1.19 |
-| gc | 1.436 | 1.230 | 0.86 | 1.09 |
-| gen | 0.277 | 0.250 | 0.90 | 0.96 |
-| loop | 0.949 | 0.406 | 0.43 | 1.37 |
-| str | 0.315 | 0.323 | 1.03 (noise) | 1.11 |
+| attr | 0.837 | 0.821 | 0.98 | 1.17 |
+| call | 0.597 | 0.292 | 0.49 | 1.04 |
+| dict | 0.347 | 0.322 | 0.93 | 0.99 |
+| gc | 1.514 | 1.099 | 0.73 | 1.11 |
+| gen | 0.334 | 0.331 | 0.99 | 1.14 |
+| loop | 1.033 | 0.527 | 0.51 | 0.90 |
+| str | 0.440 | 0.507 | 1.15 (noise) | 1.06 |
 
 A `while` loop of int arithmetic that the JIT compiles without ext ops runs about 60x faster
 than legacy (0.24 s → 0.004 s for 3M iterations), which is the headroom once `for` loops and
@@ -723,8 +730,8 @@ attribute runtime and the compiler stay.
 - `f_lineno` jumps into or out of blocks (`for`, `with`, `try`) and across stack depths are
   refused on shared frames; legacy rewrites the operand stack. Needs a translator map from
   legacy stack slots to registers at each op.
-- JIT: safepoints in native loops, cheaper ext calls (or core ops for `FOR_ITER` over range
-  and list iterators), direct calls (`CallSpec`) for Python functions.
+- JIT: cheaper helper calls for attribute / call / allocation ext ops (or leaves for their
+  cache hits) so it can default on; a direct-call path that tolerates lazily made closures.
 - ICs for `GetField` / `SetField` on instance dicts and type attributes (the `PyIc` slot is
   allocated but unused), and a `Method` op so `obj.m(...)` does not build a bound method.
 - The 3.14 standard library parts that need t-strings (`annotationlib`, so `asyncio`,

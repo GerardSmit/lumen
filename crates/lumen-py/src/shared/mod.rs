@@ -13,6 +13,7 @@
 pub mod ext;
 mod gen;
 pub mod trace;
+mod leaf;
 pub use trace::set_debugged;
 mod lang;
 pub mod translate;
