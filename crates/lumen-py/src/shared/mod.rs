@@ -1,7 +1,7 @@
 //! Python on the shared register bytecode, dispatch loop and JIT (`lumen_vm::bytecode`).
 //!
-//! Behind cargo feature `shared-loop`, selected at run time with `LUMEN_PY_LOOP=shared` (unset
-//! or `legacy`: the legacy interpreter, unchanged). A function's code is translated on its first
+//! Behind cargo feature `shared-loop` (on by default); `LUMEN_PY_LOOP=legacy` selects the legacy
+//! interpreter, unchanged, at run time. A function's code is translated on its first
 //! call ([`translate`]); code that does not translate keeps running on the legacy interpreter,
 //! and `LUMEN_PY_LOOP_LOG=1` prints why. See docs/lumen-vm.md, "Python on the shared loop".
 //!
@@ -16,6 +16,7 @@ pub mod trace;
 mod leaf;
 pub use trace::set_debugged;
 mod attr_ic;
+mod jit_field;
 mod lang;
 pub mod translate;
 
@@ -41,7 +42,10 @@ pub struct PyProto {
     pub pcmap: Box<[u32]>,
     /// Arithmetic instructions (their pcs, sorted) with in-place semantics (`x += y`).
     pub inplace: Box<[u32]>,
-    pub nlocals: u8,
+    pub nlocals: u16,
+    /// Locals `0..low` are registers `0..low`; local `i >= low` is register `hi_base + i - low`.
+    pub low: u16,
+    pub hi_base: u16,
     pub cell_base: u8,
     pub ncells: u8,
     /// Constants up to here are the code's own (`co_consts`); names follow.
@@ -59,6 +63,15 @@ pub struct PyProto {
 }
 
 impl PyProto {
+    /// The register of local `i`.
+    pub fn local_reg(&self, i: usize) -> usize {
+        if i < self.low as usize {
+            i
+        } else {
+            self.hi_base as usize + i - self.low as usize
+        }
+    }
+
     pub fn legacy_pc(&self, pc: usize) -> usize {
         self.pcmap.get(pc).copied().unwrap_or(0) as usize
     }
@@ -74,10 +87,10 @@ impl PyProto {
     }
 }
 
-/// Whether `LUMEN_PY_LOOP=shared` selects the shared loop.
+/// Whether Python runs on the shared loop: unless `LUMEN_PY_LOOP=legacy`.
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LUMEN_PY_LOOP").as_deref() == Ok("shared"))
+    *ON.get_or_init(|| std::env::var("LUMEN_PY_LOOP").as_deref() != Ok("legacy"))
 }
 
 fn log_on() -> bool {
@@ -468,7 +481,7 @@ impl Interp {
         };
         let mut fr = self.new_frame(code.clone(), globals_of(f.closure), ns, None, &[]);
         for (i, l) in fr.locals.iter_mut().enumerate() {
-            *l = match th.slot(f.base + i) {
+            *l = match th.slot(f.base + f.proto.data.local_reg(i)) {
                 Value::Unbound => None,
                 v => Some(v.clone()),
             };

@@ -13,7 +13,7 @@
 
 use std::cell::Cell;
 
-use super::jit::{ElemSpec, EntryReg, ExtJit, FrameLeaves, IcFieldSpec, JitMode, JitSpec, TableSpec, CALL_WORDS};
+use super::jit::{ElemSpec, EntryReg, ExtJit, FrameLeaves, IcFieldSpec, JitMode, JitSpec, SlotFieldSpec, TableSpec, CALL_WORDS};
 use super::op::{ArithOp, CmpOp, Op};
 use super::{Closure, Insn, Proto, Thread};
 use crate::exec::{IcSlot, Suspend};
@@ -661,8 +661,16 @@ pub trait Lang: Sized + 'static {
     /// `sys._getframe().f_locals`): native code writes every unboxed register back before it,
     /// not only the operands.
     const JIT_FRAME_VISIBLE: bool = false;
+    /// Native code runs the fast hook of a `GetField`, `SetField`, `Method`, `GetIndex`,
+    /// `SetIndex` or `GetGlobal` it does not inline in a leaf first, with only the op's operands
+    /// written back (fast hooks run no code), and its helper only when the hook declines: for
+    /// languages whose helpers need every register written back ([`Lang::JIT_FRAME_VISIBLE`]).
+    const JIT_FAST_HOOKS: bool = false;
     /// Field reads the language emits as IR from the site cache (see [`IcFieldSpec`]).
     const JIT_FIELD: Option<IcFieldSpec<Self::Ic>> = None;
+    /// Field reads and stores the language emits as IR from the site cache over fields that
+    /// hold `Self::Value`s (see [`SlotFieldSpec`]); tried after `JIT_TABLE` and `JIT_FIELD`.
+    const JIT_SLOT_FIELD: Option<SlotFieldSpec<Self::Ic>> = None;
     /// The closure native code calls directly for the value at the address (a function value
     /// of `JitSpec::call`'s tag), or null for "make the call through the interpreter's
     /// semantics": for languages whose closures sit at no fixed offset from the handle. It

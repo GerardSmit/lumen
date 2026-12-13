@@ -1,8 +1,10 @@
 //! Attribute inline caches of `GetField` and `Method` sites. Way 0 holds the receiver's type
 //! (its address), way 1 the cache kind and, for a heap type, the version tag the type had when
 //! the site was filled (`tp_version_tag`: changed by any change to the type or its bases), way 2
-//! a `Method` site's function. A hit needs the same type with the same tag, so everything read
-//! from the type when the site was filled still holds.
+//! a `Method` site's function or a `GetField` / `SetField` site's position of the attribute in
+//! the instance dict (a hint: the entry there must hold the attribute's name). A hit needs the
+//! same type with the same tag, so everything read from the type when the site was filled
+//! still holds.
 
 use std::cell::Cell;
 
@@ -19,6 +21,9 @@ use crate::watch;
 pub const DICT: u64 = 1;
 /// A function or method descriptor on the type, called with the receiver.
 pub const METHOD: u64 = 2;
+/// A store into the instance dict: the type has nothing by that name (no descriptor, no
+/// `__setattr__`).
+pub const SET_DICT: u64 = 3;
 
 #[inline(always)]
 fn way(ic: &Cell<PyIc>, k: usize) -> &Cell<PyIc> {
@@ -60,6 +65,44 @@ pub fn descr(ic: &Cell<PyIc>) -> Obj {
     }
 }
 
+/// The version tag the site was filled with.
+#[inline(always)]
+pub fn tag(ic: &Cell<PyIc>) -> u64 {
+    way(ic, 1).get().0 & 0xffff_ffff
+}
+
+/// A `GetField` / `SetField` site's dict position hint.
+#[inline(always)]
+pub fn hint(ic: &Cell<PyIc>) -> usize {
+    way(ic, 2).get().0 as usize
+}
+
+/// Whether dict key `k` is the attribute name `n` (the same object, or an equal exact `str`).
+#[inline(always)]
+pub fn key_is(k: &Value, n: &Obj) -> bool {
+    match k {
+        Value::Obj(ko) => {
+            Obj::ptr_eq(ko, n)
+                || matches!((&ko.kind, &n.kind), (Kind::Str(a), Kind::Str(b)) if ko.cls.is_none() && a.s == b.s)
+        }
+        _ => false,
+    }
+}
+
+/// The position of attribute `n` in dict `d`, by the site's hint or a lookup (which refreshes
+/// the hint).
+#[inline(always)]
+pub fn dict_pos(d: &crate::dict::PyDict, n: &Obj, ic: &Cell<PyIc>) -> Option<usize> {
+    let h = hint(ic);
+    if d.get(h).is_some_and(|e| key_is(&e.key, n)) {
+        return Some(h);
+    }
+    let Kind::Str(s) = &n.kind else { return None };
+    let i = d.find_str(s.hash(), &s.s)?;
+    way(ic, 2).set(PyIc(i as u64));
+    Some(i)
+}
+
 /// The site's type key and tag for receiver `o`, if `o`'s type can be cached.
 fn key(it: &Interp, o: &Obj) -> Option<(u64, u64)> {
     match &*o.cls {
@@ -77,8 +120,9 @@ fn fill(ic: &Cell<PyIc>, ty: u64, kind: u64, tag: u64, descr: u64) {
     way(ic, 2).set(PyIc(descr));
 }
 
-/// After `obj.name` was read: cache it when it came from a plain instance's dict.
-pub fn fill_dict(it: &mut Interp, obj: &Value, name: &Obj, ic: &Cell<PyIc>) {
+/// After `obj.name` was read (`kind` [`DICT`]) or stored ([`SET_DICT`]): cache it when it
+/// lives in a plain instance's dict and the type has nothing by that name.
+pub fn fill_dict(it: &mut Interp, obj: &Value, name: &Obj, ic: &Cell<PyIc>, kind: u64) {
     let Value::Obj(o) = obj else { return };
     if !matches!(o.kind, Kind::Instance) || name.as_str_kind().is_none_or(|n| n.starts_with("__")) {
         return;
@@ -87,8 +131,23 @@ pub fn fill_dict(it: &mut Interp, obj: &Value, name: &Obj, ic: &Cell<PyIc>) {
     if it.hooks_of(&cls) != 0 || it.lookup_mro_name(&cls, name).is_some() {
         return;
     }
+    let pos = {
+        let d = o.dict.borrow();
+        let Some(Value::Obj(d)) = d.as_ref().map(|d| Value::Obj(d.clone())) else { return };
+        let Kind::Dict(dd) = &d.kind else { return };
+        if d.cls.is_some() {
+            return;
+        }
+        super::jit_field::note_layout(o, &cls, &d);
+        let Kind::Str(s) = &name.kind else { return };
+        let dd = dd.borrow();
+        match dd.find_str(s.hash(), &s.s) {
+            Some(i) => i,
+            None => return,
+        }
+    };
     if let Some((ty, tag)) = key(it, o) {
-        fill(ic, ty, DICT, tag, 0);
+        fill(ic, ty, kind, tag, pos as u64);
     }
 }
 

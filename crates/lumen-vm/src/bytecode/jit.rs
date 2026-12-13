@@ -54,7 +54,7 @@ use std::sync::{Arc, OnceLock};
 
 pub use hint::{compile_now, supported};
 use super::insn::{a_of, b_of};
-use super::op::ArithOp;
+use super::op::{ArithOp, Op};
 use super::thread::Thread;
 use super::{Insn, Lang, Proto};
 use crate::exec::native;
@@ -330,6 +330,33 @@ pub struct IcFieldSpec<I: 'static> {
     /// `SetField` stores, see [`FieldSet`].
     pub set: Option<FieldSet<I>>,
 }
+
+/// Field access a language emits as IR from the site's inline cache (`Lang::JIT_SLOT_FIELD`)
+/// for objects whose fields hold values in the VM's own layout (`Lang::Value`: a tag byte, the
+/// payload at 8): the emitter finds the field's value, native code copies or replaces it.
+/// Emitters get `cells` (the site's [`IC_WAYS`](crate::bytecode::IC_WAYS) cells), `name` (the
+/// address of the key constant) and `obj` (the address of the receiver value, any tag); every
+/// guard branches to `miss` (the op's helper runs). They return `None`, emitting nothing,
+/// when the cells resolve nothing to inline.
+#[derive(Clone, Copy)]
+pub struct SlotFieldSpec<I: 'static> {
+    /// `get(fb, cells, name, obj, miss)`: the address of the field's value (borrowed).
+    pub get: SlotFieldFn<I>,
+    /// `set(fb, cells, name, obj, miss)`: the address of the existing value a `SetField`
+    /// overwrites. Native code releases the old value inline, taking the helper instead when
+    /// that would drop it (its last reference). An emitter may write only what stays correct
+    /// when the helper then runs the op (a version tag reset).
+    pub set: Option<SlotFieldFn<I>>,
+}
+
+/// An emitter of [`SlotFieldSpec`].
+pub type SlotFieldFn<I> = for<'f> fn(
+    &mut lumen_codegen::FunctionBuilder<'f>,
+    *const std::cell::Cell<I>,
+    *const u8,
+    lumen_codegen::Value,
+    lumen_codegen::Block,
+) -> Option<lumen_codegen::Value>;
 
 /// `SetField` stores a language emits from the site's cache cells (`cells`: the site's
 /// [`IC_WAYS`](crate::bytecode::IC_WAYS) consecutive cells), into `obj` (the address of the
@@ -745,6 +772,9 @@ pub struct ProtoJit {
     deopts: RefCell<Vec<(u32, u32)>>,
     /// Pcs whose speculation failed too often: they take the generic path.
     widen_pcs: RefCell<Vec<u32>>,
+    /// Arithmetic pcs (and the reads feeding them) whose number guards failed on integers:
+    /// they speculate on integers instead (languages with `JitSpec::int_tag`).
+    int_pcs: RefCell<Vec<u32>>,
     /// Registers that stay boxed (their entry guards failed).
     widen_regs: Cell<[u64; 4]>,
     starved: Cell<Starvation>,
@@ -991,8 +1021,14 @@ pub(super) fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32) -> Outc
             // A typed read that saw a non-number also widens its reader, whose guards would fail next.
             if let Some((at, reader)) = at {
                 if note_deopt(&mut ip.jit.deopts.borrow_mut(), at) {
-                    ip.jit.widen_pcs.borrow_mut().extend([at as u32, reader as u32]);
-                    retire(ip, "deopts");
+                    let base = inner.base as usize;
+                    if saw_ints(ip, th, base, at, reader) {
+                        ip.jit.int_pcs.borrow_mut().extend([at as u32, reader as u32]);
+                        retire(ip, "integer operands");
+                    } else {
+                        ip.jit.widen_pcs.borrow_mut().extend([at as u32, reader as u32]);
+                        retire(ip, "deopts");
+                    }
                 }
             }
             Outcome::Resume
@@ -1019,6 +1055,41 @@ pub(super) fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32) -> Outc
             Outcome::Resume
         }
     }
+}
+
+/// Whether a number guard at `at` (feeding arithmetic `reader`) failed on integers that integer
+/// speculation would take, and has not tried that yet: the read's result or the arithmetic's
+/// register operands are integers or numbers, at least one an integer.
+fn saw_ints<L: Lang>(p: &Proto<L>, th: &Thread<L>, base: usize, at: usize, reader: usize) -> bool {
+    let Some(spec) = L::JIT else { return false };
+    if !L::HAS_INT || spec.int_tag.is_none() || p.jit.int_pcs.borrow().contains(&(reader as u32)) {
+        return false;
+    }
+    let Some(i) = p.insn(reader) else { return false };
+    if !matches!(i.op(), Some(Op::Add | Op::Sub | Op::Mul | Op::AddK | Op::SubK | Op::MulK)) {
+        return false;
+    }
+    let reg = |r: usize| th.stack.get(base + r);
+    let mut regs = vec![i.b()];
+    if !analyze::is_k(i.op().unwrap_or(Op::Nop)) {
+        regs.push(i.c());
+    }
+    if at != reader {
+        if let Some(r) = p.insn(at) {
+            regs.push(r.a());
+        }
+    }
+    let mut any = false;
+    for r in regs {
+        match reg(r) {
+            Some(v) if L::int(v).is_some() => any = true,
+            Some(v) if L::num(v).is_some() => {}
+            // Not read yet (the typed read's reader): its other operand decides.
+            Some(v) if at != reader && L::is_nil(v) => {}
+            _ => return false,
+        }
+    }
+    any
 }
 
 /// An entry guard failed: widen the registers whose values did not match, and recompile once
@@ -1103,6 +1174,7 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: 
         regs,
         header,
         widen_pcs: j.widen_pcs.borrow().clone(),
+        int_pcs: j.int_pcs.borrow().clone(),
         widen_regs: j.widen_regs.get(),
         speculate: !j.hint.eager.get(),
         call_epoch: lang.jit_call_epoch() as usize,

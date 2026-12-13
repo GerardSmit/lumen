@@ -217,21 +217,60 @@ pub(super) unsafe extern "C" fn h_op<L: Lang>(f: *mut Frame<L>, pc: u32) -> u32 
 /// [`h_op`] for one op, `OP` (the hot ones get their own small helper).
 pub(super) unsafe extern "C" fn h_one<L: Lang, const OP: u8>(f: *mut Frame<L>, pc: u32) -> u32 {
     let op = Op::from_u8(OP).expect("core op");
-    let p = proto(f);
-    let pc = pc as usize;
+    let i = insn_of(proto(f), pc as usize, op);
+    run_op(f, pc as usize, op, i)
+}
+
+#[inline(always)]
+unsafe fn insn_of<L: Lang>(p: &Proto<L>, pc: usize, op: Op) -> Insn {
     let len = match op.info().aux {
         Aux::None => 1,
         Aux::One => 2,
         Aux::KeyIc => 2 + (c_of(p.code[pc]) != 0) as usize,
     };
     let code = p.code.as_ptr().add(pc);
-    let i = Insn {
+    Insn {
         word: *code,
         aux: if len > 1 { *code.add(1) } else { 0 },
         aux2: if len > 2 { *code.add(2) } else { 0 },
         len: len as u8,
+    }
+}
+
+/// The fast hook of op `OP` at `pc` alone ([`Lang::JIT_FAST_HOOKS`]): 0 when it did the op,
+/// 1 when the op needs its helper (nothing changed). Only the op's operands are in their slots.
+pub(super) unsafe extern "C" fn h_fast<L: Lang, const OP: u8>(f: *mut Frame<L>, pc: u32) -> u32 {
+    let (lang, th) = parts(f);
+    let p = proto(f);
+    let op = Op::from_u8(OP).expect("core op");
+    let i = insn_of(p, pc as usize, op);
+    let regs = step::regs_of(th);
+    let (a, b, c) = (i.a(), i.b(), i.c());
+    let r = |x: usize| &*regs.add(x);
+    let v = match op {
+        Op::GetField => lang.get_field_fast(r(b), &p.consts[i.k()], p.ic(i.ic())),
+        Op::GetIndex => lang.get_index_fast(r(b), r(c)),
+        Op::GetGlobal => {
+            let cl: &Closure<L> = &*th.frames.last().unwrap_unchecked().closure;
+            lang.get_global_fast_in(cl, &p.consts[i.k()], p.ic(i.ic()))
+        }
+        Op::SetField => return !lang.set_field_fast(r(b), &p.consts[i.k()], r(a), p.ic(i.ic())) as u32,
+        Op::SetIndex => return !lang.set_index_fast(r(b), r(c), r(a)) as u32,
+        Op::Method => {
+            let Some((m, recv)) = lang.method_pair_fast(r(b), &p.consts[i.k()], p.ic(i.ic())) else { return 1 };
+            step::put::<L>(regs.add(a + 1), recv);
+            step::put::<L>(regs.add(a), m);
+            return 0;
+        }
+        _ => None,
     };
-    run_op(f, pc, op, i)
+    match v {
+        Some(v) => {
+            step::put::<L>(regs.add(a), v);
+            0
+        }
+        None => 1,
+    }
 }
 
 #[inline(always)]

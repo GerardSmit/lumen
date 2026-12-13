@@ -1658,6 +1658,7 @@ version = "0.1.3"
 dependencies = [
  "lumen",
  "lumen-bind",
+ "lumen-codegen",
  "lumen-common",
  "lumen-os",
  "lumen-tls",

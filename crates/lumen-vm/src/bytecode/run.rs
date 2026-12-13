@@ -802,6 +802,16 @@ fn dispatch_loop<L: Lang>(
                         ip = ip.add(1);
                         set!(a_of(w), dup!(&k!(x)));
                     }
+                    Op::MoveFrom => {
+                        let x = *ip as usize;
+                        ip = ip.add(1);
+                        set!(a_of(w), dup!(&r!(x)));
+                    }
+                    Op::MoveTo => {
+                        let x = *ip as usize;
+                        ip = ip.add(1);
+                        set!(x, dup!(&r!(a_of(w))));
+                    }
                     Op::GetUpval => set!(a_of(w), dup!(ups!().get_unchecked(b_of(w)))),
                     Op::GetUpvalCell => set!(a_of(w), L::cell_get(ups!().get_unchecked(b_of(w)))),
                     Op::SetUpvalCell => {

@@ -277,10 +277,18 @@ pub fn translate(code: &Rc<Code>) -> Result<Proto<Interp>, String> {
         + code.has(CO_VARARGS) as usize
         + code.has(CO_VARKEYWORDS) as usize;
     let fl = flow(code)?;
-    let sbase = nlocals + ncells;
+    // Locals that do not fit below the cells and the stack live past them (`hi_base..`),
+    // reached through `MoveFrom` / `MoveTo`.
+    let rest = ncells + fl.max_depth as usize + 1;
+    let low = nlocals.min(MAX_REGS.saturating_sub(rest));
+    if low + rest > MAX_REGS || low < nparams.min(nlocals) {
+        return Err(format!("{} registers", nlocals + rest));
+    }
+    let sbase = low + ncells;
     let total = sbase + fl.max_depth as usize + 1;
-    if total > MAX_REGS {
-        return Err(format!("{total} registers"));
+    let hi_base = total;
+    if hi_base + (nlocals - low) > lumen_vm::bytecode::MAX_REGS {
+        return Err(format!("{} registers", nlocals + rest));
     }
     let bound = bound(code, &fl, nparams);
     let mut t = Tr {
@@ -289,7 +297,9 @@ pub fn translate(code: &Rc<Code>) -> Result<Proto<Interp>, String> {
         vs: Vec::new(),
         sbase: sbase as u8,
         scratch: (total - 1) as u8,
-        cell_base: nlocals as u8,
+        cell_base: low as u8,
+        low,
+        hi_base,
         op_pc: vec![usize::MAX; code.ops.len() + 1],
         fwd: Vec::new(),
         ext_fwd: Vec::new(),
@@ -303,11 +313,11 @@ pub fn translate(code: &Rc<Code>) -> Result<Proto<Interp>, String> {
     for v in code.consts.iter() {
         t.b.konst(v.clone());
     }
-    t.b.reserve(total as u8);
+    t.b.reserve_wide(hi_base + (nlocals - low));
     t.b.bind(code.kwonly != 0 || code.has(CO_VARARGS) || code.has(CO_VARKEYWORDS));
     t.b.line(code.first_line);
     if ncells != 0 {
-        t.b.ext(ENTER, nlocals as u8, code.cellvars.len() as u8, code.freevars.len() as u8);
+        t.b.ext(ENTER, low as u8, code.cellvars.len() as u8, code.freevars.len() as u8);
     } else if fl.target[0] {
         // Nothing branches to pc 0, so a trap there is only reached at frame entry.
         t.b.word(Op::Nop as u32);
@@ -335,6 +345,16 @@ pub fn translate(code: &Rc<Code>) -> Result<Proto<Interp>, String> {
     t.finish(code, nlocals, ncells)
 }
 
+/// `CHECK_BOUND` / `DEL_FAST` operands for local `x` whose value is in register `r`: the local's
+/// index is `r` itself, or `b | (c - 1) << 8` when `c != 0`.
+fn bound_operands(x: usize, r: u8) -> (u8, u8, u8) {
+    if x == r as usize {
+        (r, 0, 0)
+    } else {
+        (r, x as u8, (x >> 8) as u8 + 1)
+    }
+}
+
 struct Tr<'a> {
     code: &'a Code,
     b: Builder<Interp>,
@@ -342,6 +362,9 @@ struct Tr<'a> {
     sbase: u8,
     scratch: u8,
     cell_base: u8,
+    /// Locals `0..low` are registers `0..low`; local `x >= low` is register `hi_base + x - low`.
+    low: usize,
+    hi_base: usize,
     /// Shared pc of each legacy op.
     op_pc: Vec<usize>,
     /// Forward core branches: (label, legacy target).
@@ -361,6 +384,11 @@ struct Tr<'a> {
 impl Tr<'_> {
     fn reg(&self, i: usize) -> u8 {
         self.sbase + i as u8
+    }
+
+    /// The register of local `x >= low`.
+    fn wide(&self, x: u32) -> u32 {
+        (self.hi_base + x as usize - self.low) as u32
     }
 
     fn note_pcs(&mut self, start: usize, legacy: usize) {
@@ -635,17 +663,51 @@ impl Tr<'_> {
                 self.vs.push(Ent::Const(k));
                 self.last_def = None;
             }
-            P::LoadFast(x) => {
+            P::LoadFast(x) if (x as usize) < self.low => {
                 if !has(bound, x as usize) {
                     self.ext(CHECK_BOUND, x as u8, 0, 0);
                 }
                 self.push_reg(x as u8);
                 self.last_def = None;
             }
-            P::StoreFast(x) => self.store_local(x as u8),
-            P::DelFast(x) => {
+            P::LoadFast(x) => {
+                let r = self.reg(self.vs.len());
+                let pc = self.b.pc();
+                self.b.abc(Op::MoveFrom, r, 0, 0);
+                self.b.word(self.wide(x));
+                if has(bound, x as usize) {
+                    self.push_def(pc);
+                } else {
+                    let (a, b, c) = bound_operands(x as usize, r);
+                    self.ext(CHECK_BOUND, a, b, c);
+                    self.push_reg(r);
+                    self.last_def = None;
+                }
+            }
+            P::StoreFast(x) if (x as usize) < self.low => self.store_local(x as u8),
+            P::StoreFast(x) => {
+                let t = self.top(0);
+                let r = self.operand(t);
+                self.b.abc(Op::MoveTo, r, 0, 0);
+                self.b.word(self.wide(x));
+                if r >= self.sbase && !self.vs[..t].contains(&Ent::Reg(r)) {
+                    self.b.abc(Op::LoadNil, r, 0, 0);
+                }
+                self.pop();
+                self.last_def = None;
+            }
+            P::DelFast(x) if (x as usize) < self.low => {
                 self.protect_local(x as u8);
                 self.ext(DEL_FAST, x as u8, 0, 0);
+            }
+            P::DelFast(x) => {
+                let s = self.scratch;
+                self.b.abc(Op::MoveFrom, s, 0, 0);
+                self.b.word(self.wide(x));
+                let (a, b, c) = bound_operands(x as usize, s);
+                self.ext(DEL_FAST, a, b, c);
+                self.b.abc(Op::MoveTo, s, 0, 0);
+                self.b.word(self.wide(x));
             }
             P::LoadGlobal(n) => {
                 let k = self.name_const(n);
@@ -1448,11 +1510,12 @@ impl Tr<'_> {
         // cell), for the whole function.
         for (i, name) in code.varnames.iter().enumerate() {
             if !code.cellvars.contains(name) {
-                self.b.local(name, i as u8, 0, words, false);
+                let r = if i < self.low { i } else { self.hi_base + i - self.low };
+                self.b.local_wide(name, r as u16, 0, words, false);
             }
         }
         for (j, name) in code.cellvars.iter().chain(code.freevars.iter()).enumerate() {
-            self.b.local(name, (nlocals + j) as u8, 0, words, true);
+            self.b.local(name, self.cell_base + j as u8, 0, words, true);
         }
         let mut upvals = vec![lumen_vm::bytecode::debug::UpvalName { name: "__globals__".into(), cell: false }];
         upvals.extend(code.freevars.iter().map(|n| lumen_vm::bytecode::debug::UpvalName { name: n.as_ref().into(), cell: true }));
@@ -1476,8 +1539,10 @@ impl Tr<'_> {
                 d.sort_unstable_by_key(|e| e.0);
                 d.into()
             },
-            nlocals: nlocals as u8,
-            cell_base: nlocals as u8,
+            nlocals: nlocals as u16,
+            low: self.low as u16,
+            hi_base: self.hi_base as u16,
+            cell_base: self.cell_base,
             ncells: ncells as u8,
             nconsts: self.nconsts,
             gen: code.flags & (CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR) != 0,

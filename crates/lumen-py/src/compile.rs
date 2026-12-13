@@ -8,7 +8,7 @@ use crate::symtable::{
     self, body_annotate_key, deferred_annotations, fn_annotate_key, mangle, type_params_key,
     AnnKind, Sc, SymTable, ANNOTATE_FORMAT,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 #[derive(Debug, Clone)]
@@ -102,6 +102,9 @@ struct Compiler<'a> {
     filename: Rc<str>,
     /// `compile(..., 'single')`: module-level expression statements go to `sys.displayhook`.
     interactive: bool,
+    /// One `str` object per name across the module's code objects (CPython interns
+    /// identifiers), so attribute caches can match dict keys by identity.
+    names: HashMap<Rc<str>, Obj>,
 }
 
 type CResult<T> = Result<T, CompileError>;
@@ -124,6 +127,7 @@ pub fn compile_module(
         units: Vec::new(),
         filename: filename.into(),
         interactive,
+        names: HashMap::new(),
     };
     c.push_unit(0, UnitKind::Module, "<module>".into(), "<module>".into());
     if let Some(d) = docstring(&m.body) {
@@ -149,6 +153,7 @@ pub fn compile_eval(e: &Expr, filename: &str) -> CResult<Rc<Code>> {
         units: Vec::new(),
         filename: filename.into(),
         interactive: false,
+        names: HashMap::new(),
     };
     c.push_unit(0, UnitKind::Module, "<module>".into(), "<module>".into());
     c.expr(e)?;
@@ -461,10 +466,18 @@ impl<'a> Compiler<'a> {
         if let Some(&i) = u.name_idx.get(name) {
             return i;
         }
-        let v = match Value::str(name) {
-            Value::Obj(o) => o,
-            _ => unreachable!(),
+        let v = match self.names.get(name) {
+            Some(o) => o.clone(),
+            None => {
+                let o = match Value::str(name) {
+                    Value::Obj(o) => o,
+                    _ => unreachable!(),
+                };
+                self.names.insert(name.into(), o.clone());
+                o
+            }
         };
+        let u = self.u();
         u.names.push(v);
         let i = (u.names.len() - 1) as u32;
         u.name_idx.insert(name.into(), i);
