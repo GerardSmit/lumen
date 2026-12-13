@@ -9,7 +9,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use super::{FieldDesc, FieldId, InitState, MethodDesc, MethodId, MethodTable, Prim, TypeDesc, TypeId, TypeKind, TypeSystem};
+use super::{FieldDesc, FieldId, InitState, MethodDesc, MethodId, Prim, Store, TypeDesc, TypeId, TypeKind, TypeSystem};
 use crate::generics::{subst, subst_method_sig, GenericArgs, MethodInst};
 use crate::metadata::assembly::Result;
 use crate::types::method_table::flags as mtf;
@@ -41,30 +41,17 @@ impl TypeSystem {
         }
         let arg_names: Vec<String> = args.iter().map(|&a| self.ty(a).name.to_string()).collect();
         let name: Rc<str> = format!("{}<{}>", d.name, arg_names.join(",")).into();
-        let (kind, defref, extends, params) = (d.kind, d.def, d.extends, d.generic_params);
+        let (kind, defref, extends, params, before_init) = (d.kind, d.def, d.extends, d.generic_params, d.obj.before_field_init);
         let mt_flags = (d.mt.flags & mtf::CATEGORY_MASK) | mtf::GENERIC_INST;
-        let base_size = d.mt.base_size;
-        let id = self.push_type(|id| TypeDesc {
-            mt: MethodTable::new(id.0, mt_flags, base_size),
-            id,
-            kind,
-            name,
-            def: defref,
-            extends,
-            base: Cell::new(None),
-            interfaces: Vec::new(),
-            element: None,
-            generic_def: Some(def),
-            generic_args: args.to_vec(),
-            generic_params: params,
-            methods: Vec::new(),
-            fields: Vec::new(),
-            instance_slots: 0,
-            vtable: Vec::new(),
-            interface_map: Vec::new(),
-            statics: RefCell::new(Vec::new()),
-            cctor: None,
-            init: Cell::new(InitState::Done),
+        let id = self.push_type(|id| {
+            let mut td = TypeDesc::blank(id, kind, name, mt_flags);
+            td.def = defref;
+            td.extends = extends;
+            td.generic_def = Some(def);
+            td.generic_args = args.to_vec();
+            td.generic_params = params;
+            td.obj.before_field_init = before_init;
+            td
         });
         self.generics.types.insert((def, args.to_vec()), id);
 
@@ -143,71 +130,46 @@ impl TypeSystem {
         let (asm, rid, name, flags, slot) = (d.asm, d.rid, d.name.clone(), d.flags, d.slot);
         let ty = subst(&d.ty, args);
         let id = FieldId(self.fields.len() as u32);
-        self.fields.push(FieldDesc { id, owner, asm, rid, name, flags, ty, slot });
+        self.fields.push(FieldDesc { id, owner, asm, rid, name, flags, ty, slot, offset: 0, store: Store::Ref });
         self.generics.field_def.insert(id, def);
         id
     }
 
     /// The array, byref or pointer type over `elem` (`kind` is `SzArray`, `Array { rank }`, `ByRef`
-    /// or `Pointer`).
-    pub fn derived_type(&mut self, kind: TypeKind, elem: TypeId) -> TypeId {
-        if let Some(&t) = self.generics.derived.get(&(kind_key(kind), elem)) {
-            return t;
+    /// or `Pointer`). Arrays are the object model's (`array_type`); byrefs and pointers are
+    /// descriptors without a layout.
+    pub fn derived_type(&mut self, kind: TypeKind, elem: TypeId) -> Result<TypeId> {
+        match kind {
+            TypeKind::SzArray => return self.array_type(elem, 0),
+            TypeKind::Array { rank } => return self.array_type(elem, rank),
+            _ => {}
+        }
+        let key = if kind == TypeKind::ByRef { 1 } else { 2 };
+        if let Some(&t) = self.generics.derived.get(&(key, elem)) {
+            return Ok(t);
         }
         let en = self.ty(elem).name.clone();
-        let name: Rc<str> = match kind {
-            TypeKind::SzArray => format!("{en}[]"),
-            TypeKind::Array { rank } => format!("{en}[{}]", ",".repeat(rank.saturating_sub(1) as usize)),
-            TypeKind::ByRef => format!("{en}&"),
-            _ => format!("{en}*"),
-        }
-        .into();
-        let flags = match kind {
-            TypeKind::SzArray | TypeKind::Array { .. } => mtf::CATEGORY_ARRAY,
-            _ => 0,
-        };
-        let id = self.push_type(|id| TypeDesc {
-            mt: MethodTable::new(id.0, flags, crate::types::method_table::MIN_OBJECT_SIZE),
-            id,
-            kind,
-            name,
-            def: None,
-            extends: None,
-            base: Cell::new(None),
-            interfaces: Vec::new(),
-            element: Some(elem),
-            generic_def: None,
-            generic_args: Vec::new(),
-            generic_params: 0,
-            methods: Vec::new(),
-            fields: Vec::new(),
-            instance_slots: 0,
-            vtable: Vec::new(),
-            interface_map: Vec::new(),
-            statics: RefCell::new(Vec::new()),
-            cctor: None,
-            init: Cell::new(InitState::Done),
+        let name: Rc<str> = if kind == TypeKind::ByRef { format!("{en}&") } else { format!("{en}*") }.into();
+        let id = self.push_type(|id| {
+            let mut td = TypeDesc::blank(id, kind, name, 0);
+            td.element = Some(elem);
+            td
         });
-        self.generics.derived.insert((kind_key(kind), elem), id);
-        if matches!(kind, TypeKind::SzArray | TypeKind::Array { .. }) {
-            if let Ok(array) = self.well_known("System", "Array") {
-                self.ty(id).base.set(Some(array));
-            }
-        }
-        id
+        self.generics.derived.insert((key, elem), id);
+        Ok(id)
     }
-
     /// The zero value of the runtime type `t`: what a fresh local, field or array element holds.
     pub fn default_of_type(&mut self, t: TypeId) -> Value {
-        match self.ty(t).kind {
-            TypeKind::Primitive(p) => match p {
+        if let Some(p) = self.prim_of_type(t).filter(|_| self.ty(t).kind != TypeKind::Enum) {
+            return match p {
                 Prim::I8 | Prim::U8 => Value::I8(0),
                 Prim::R4 => Value::r4(0.0),
                 Prim::R8 => Value::R8(0.0),
                 Prim::IntPtr | Prim::UIntPtr => Value::NInt(0),
                 _ => Value::i4(0),
-            },
-            TypeKind::Enum => {
+            };
+        }
+        match self.ty(t).kind {            TypeKind::Enum => {
                 let under = self.ty(t).fields.iter().copied().find(|&f| !self.field(f).is_static()).map(|f| self.field(f).ty.clone());
                 match under {
                     Some(u) => self.default_value(self.ty(t).def.map_or(crate::metadata::AsmId(0), |d| d.asm), &u),
@@ -217,15 +179,5 @@ impl TypeSystem {
             TypeKind::Pointer | TypeKind::ByRef => Value::Ptr(0),
             _ => Value::Null,
         }
-    }
-}
-
-fn kind_key(kind: TypeKind) -> u32 {
-    match kind {
-        TypeKind::SzArray => 0,
-        TypeKind::ByRef => 1,
-        TypeKind::Pointer => 2,
-        TypeKind::Array { rank } => 16 + rank,
-        _ => u32::MAX,
     }
 }

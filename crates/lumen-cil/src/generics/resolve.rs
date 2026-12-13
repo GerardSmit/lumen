@@ -35,7 +35,7 @@ impl TypeSystem {
         match token.table() {
             Some(TableId::TypeSpec) => {
                 let sig = self.universe.get(asm).clone().type_spec_sig(token.rid())?;
-                self.type_of_sig(asm, &sig, args)
+                self.type_of_sig_in(asm, &sig, args)
             }
             Some(TableId::TypeDef | TableId::TypeRef) => {
                 let d = self
@@ -52,10 +52,11 @@ impl TypeSystem {
     pub fn resolve_method_spec(&mut self, asm: AsmId, rid: u32, args: &GenericArgs) -> Result<MethodId> {
         let a = self.universe.get(asm).clone();
         let (inner, sig_args) = a.method_spec(rid)?;
-        let margs: Vec<TypeId> = sig_args.iter().map(|s| self.type_of_sig(asm, s, args)).collect::<Result<_>>()?;
+        let margs: Vec<TypeId> = sig_args.iter().map(|s| self.type_of_sig_in(asm, s, args)).collect::<Result<_>>()?;
         let m = match self.resolve_callee_in(asm, inner, args)? {
             super::super::types::CallTarget::Method(m) => m,
             super::super::types::CallTarget::Icall { key, .. } => return Err(format!("generic internal call {key} is not supported")),
+            super::super::types::CallTarget::ArrayMethod { .. } => return Err("generic array method".into()),
         };
         self.instantiate_method(m, &margs)
     }
@@ -95,19 +96,14 @@ impl TypeSystem {
                     Some(TableId::TypeSpec | TableId::TypeRef | TableId::TypeDef) => self.resolve_type_token(asm, info.parent, args)?,
                     _ => return Err(format!("unsupported field reference parent for {}", info.name)),
                 };
-                let def = self.ty(owner).generic_def.unwrap_or(owner);
-                let f = self
-                    .ty(def)
-                    .fields
-                    .iter()
-                    .copied()
-                    .find(|&f| *self.field(f).name == *info.name)
-                    .ok_or_else(|| format!("field not found: {}::{}", self.ty(def).name, info.name))?;
-                if def == owner {
-                    Ok(f)
-                } else {
-                    self.field_of_instance(owner, f)
+                let mut cur = Some(owner);
+                while let Some(c) = cur {
+                    if let Some(&f) = self.ty(c).fields.iter().find(|&&f| *self.field(f).name == *info.name) {
+                        return Ok(f);
+                    }
+                    cur = self.base_of(c);
                 }
+                Err(format!("field not found: {}::{}", self.ty(owner).name, info.name))
             }
             _ => Err(format!("bad field token {:#x}", token.value())),
         }

@@ -114,7 +114,7 @@ fn kind_of(rt: &mut Runtime, asm: AsmId, t: &SigType) -> Result<Kind> {
         },
         SigType::Type(t) => generic::kind_of_type(rt, *t)?,
         SigType::GenericInst { .. } => {
-            let t = rt.ts.type_of_sig(asm, t, &GenericArgs::default())?;
+            let t = rt.ts.type_of_sig_in(asm, t, &GenericArgs::default())?;
             generic::kind_of_type(rt, t)?
         }
         SigType::Var(_) | SigType::MVar(_) => return Err("unbound generic parameter".into()),
@@ -348,5 +348,6 @@ impl<'a> Translator<'a> {
     }
 }
 
+mod objects;
 mod ops;
 mod p15;

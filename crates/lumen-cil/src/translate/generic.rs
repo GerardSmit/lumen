@@ -33,42 +33,24 @@ impl GState {
 
 /// The stack kind of values of runtime type `t`.
 pub(super) fn kind_of_type(rt: &mut Runtime, t: TypeId) -> Result<Kind> {
-    let (kind, def, under) = {
-        let ty = rt.ts.ty(t);
-        let under = (ty.kind == TypeKind::Enum)
-            .then(|| ty.fields.iter().copied().find(|&f| !rt.ts.field(f).is_static()).map(|f| rt.ts.field(f).ty.clone()))
-            .flatten();
-        (ty.kind, ty.def, under)
-    };
-    Ok(match kind {
-        TypeKind::Primitive(p) => match p {
+    if let Some(p) = rt.ts.prim_of_type(t) {
+        return Ok(match p {
             crate::types::Prim::I8 | crate::types::Prim::U8 => Kind::I8,
             crate::types::Prim::R4 => Kind::R4,
             crate::types::Prim::R8 => Kind::R8,
             crate::types::Prim::IntPtr | crate::types::Prim::UIntPtr => Kind::NI,
             _ => Kind::I4,
-        },
-        TypeKind::Enum => {
-            let u = under.ok_or("enum without a value field")?;
-            kind_of(rt, def.map_or(AsmId(0), |d| d.asm), &u)?
-        }
-        TypeKind::Struct => return Err("value types are not supported yet (P1-2)".into()),
+        });
+    }
+    Ok(match rt.ts.ty(t).kind {
+        TypeKind::Struct | TypeKind::Enum | TypeKind::Primitive(_) => return Err("value types are not supported yet (P1-2)".into()),
         TypeKind::Class | TypeKind::Interface | TypeKind::Delegate | TypeKind::SzArray | TypeKind::Array { .. } => Kind::Ref,
         TypeKind::ByRef | TypeKind::Pointer => Kind::Ptr,
         TypeKind::GenericParam { .. } => return Err("unbound generic parameter".into()),
     })
 }
-
-#[allow(dead_code)]
-/// A type operand: known now, or resolved per context at run time.
-#[derive(Clone, Copy, Debug)]
-pub(super) enum TypeOperand {
-    Static(TypeId),
-    Dynamic(u32),
-}
-
 impl Translator<'_> {
-    fn depends_on_shared(&self, t: TypeId) -> bool {
+    pub(super) fn depends_on_shared(&self, t: TypeId) -> bool {
         self.g.shared && self.rt.ts.contains_canon(t)
     }
 
@@ -89,29 +71,30 @@ impl Translator<'_> {
         dep.then(|| self.lookup(LookupKind::Method, token))
     }
 
+    /// Fail the shared translation when method `m` (named by `token`) is an instantiation that
+    /// only the exact context can name: its function value cannot be a constant of shared code.
+    pub(super) fn require_exact(&mut self, m: MethodId, token: Token) -> Result<()> {
+        match self.dynamic_callee(m, token) {
+            Some(_) => Err(format!("method of a shared instantiation: {NEEDS_EXACT}")),
+            None => Ok(()),
+        }
+    }
+
     pub(super) fn dynamic_field(&mut self, f: FieldId, token: Token) -> Option<u32> {
         let owner = self.rt.ts.field(f).owner;
         self.depends_on_shared(owner).then(|| self.lookup(LookupKind::Field, token))
     }
 
-    /// A type token of an operand (`newobj`, `castclass`, `box`, `ldtoken`, ...): the exact type,
-    /// or a lookup when it depends on a shared parameter.
-    pub(super) fn type_operand(&mut self, token: Token) -> Result<TypeOperand> {
+    /// The runtime type a type operand (``newobj``, ``castclass``, ``box``, ``ldtoken``, ...) names in
+    /// this context. The ops take the type id as an immediate, so an operand that depends on a
+    /// shared parameter makes the translation exact.
+    pub(super) fn type_operand(&mut self, token: Token) -> Result<TypeId> {
         let t = self.rt.ts.resolve_type_token(self.asm, token, &self.g.args)?;
-        Ok(if self.depends_on_shared(t) { TypeOperand::Dynamic(self.lookup(LookupKind::Type, token)) } else { TypeOperand::Static(t) })
-    }
-
-    /// Put the runtime type handle of `op` into register `dst`.
-    pub(super) fn emit_type_handle(&mut self, dst: u8, op: TypeOperand) {
-        match op {
-            TypeOperand::Static(t) => {
-                let v = self.rt.type_handle(t);
-                self.load_const(dst, format!("th:{}", t.0), v);
-            }
-            TypeOperand::Dynamic(idx) => self.emit_lookup(dst, idx),
+        if self.depends_on_shared(t) {
+            return Err(format!("type operand of a shared instantiation: {NEEDS_EXACT}"));
         }
+        Ok(t)
     }
-
     /// The constant that stands for lookup `idx` in this prototype (a code variant replaces it
     /// with the resolved value).
     pub(super) fn lookup_const(&mut self, idx: u32) -> u32 {
@@ -154,7 +137,7 @@ impl Translator<'_> {
     pub(super) fn constrained_call(&mut self, token: Token, constrained: Token) -> Result<()> {
         let ct = self.rt.ts.resolve_type_token(self.asm, constrained, &self.g.args)?;
         let target = self.rt.ts.resolve_callee_in(self.asm, token, &self.g.args)?;
-        let CallTarget::Method(decl) = target else { return self.call_resolved(target, None) };
+        let CallTarget::Method(decl) = target else { return self.call_target(target, None, super::objects::CallMode::Call) };
         let is_static = self.rt.ts.method(decl).is_static();
         if self.depends_on_shared(ct) && is_static {
             return Err(format!("static abstract call on a shared type argument: {NEEDS_EXACT}"));
@@ -171,6 +154,6 @@ impl Translator<'_> {
         if !is_static && (owner_kind == TypeKind::Interface || self.rt.ts.method(m).owner != ct && self.rt.ts.is_value_type(ct)) {
             return Err(format!("constrained call to {name} needs boxing (P1-1, P1-2)"));
         }
-        self.call_resolved(CallTarget::Method(m), None)
+        self.call_target(CallTarget::Method(m), None, super::objects::CallMode::Call)
     }
 }

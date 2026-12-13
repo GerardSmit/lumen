@@ -21,8 +21,8 @@ impl TypeSystem {
         let md = self.method(m);
         let (asm, sig) = (md.asm, md.sig.clone());
         let ctx = GenericArgs { class: Vec::new(), method: margs.to_vec() };
-        let params = sig.params.iter().map(|p| self.type_of_sig(asm, p, &ctx)).collect::<Result<Vec<_>, _>>().ok()?;
-        let ret = self.type_of_sig(asm, &sig.ret, &ctx).ok()?;
+        let params = sig.params.iter().map(|p| self.type_of_sig_in(asm, p, &ctx)).collect::<Result<Vec<_>, _>>().ok()?;
+        let ret = self.type_of_sig_in(asm, &sig.ret, &ctx).ok()?;
         Some((params, ret))
     }
 
@@ -100,7 +100,7 @@ impl TypeSystem {
         let d = self.ty(x).def?;
         let asm = self.universe.get(d.asm).clone();
         let ctx = GenericArgs { class: self.ty(x).generic_args.clone(), method: margs.to_vec() };
-        for (body, declaration) in asm.method_impls(d.rid) {
+        for &(body, declaration) in asm.method_impls(d.rid) {
             let Ok(CallTarget::Method(m)) = self.resolve_callee_in(d.asm, declaration, &ctx) else { continue };
             if m != decl {
                 continue;

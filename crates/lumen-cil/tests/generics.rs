@@ -16,7 +16,7 @@ fn system() -> Option<TypeSystem> {
 }
 
 fn generic(ts: &mut TypeSystem, ns: &str, name: &str) -> TypeId {
-    ts.well_known(ns, name).unwrap_or_else(|e| panic!("{e}"))
+    ts.type_named(ns, name).unwrap_or_else(|| panic!("{ns}.{name} not found"))
 }
 
 #[test]
@@ -154,4 +154,22 @@ fn static_abstract_members_resolve_to_the_implementing_type() {
     assert_eq!(ts.method(imp).owner, int);
     assert_ne!(imp, decl);
     assert!(ts.method(imp).is_static());
+}
+
+#[test]
+fn instantiations_get_vtables_and_interface_maps() {
+    let Some(mut ts) = system() else { return };
+    let list = generic(&mut ts, "System.Collections.Generic", "List`1");
+    let ilist = generic(&mut ts, "System.Collections.Generic", "IList`1");
+    let int = ts.prim_type(Prim::I4).unwrap();
+    let li = ts.instantiate_type(list, &[int]).unwrap();
+    let ili = ts.instantiate_type(ilist, &[int]).unwrap();
+    ts.ensure_dispatch(li).unwrap();
+    assert!(ts.ty(li).obj.all_interfaces.borrow().contains(&ili));
+    assert!(ts.ty(li).interface_map.iter().any(|(i, m)| *i == ili && !m.is_empty()));
+    let add = ts.ty(ili).methods.iter().copied().find(|&m| &*ts.method(m).name == "Insert").unwrap();
+    ts.ensure_dispatch(ili).unwrap();
+    let target = ts.virtual_target(li, add).unwrap();
+    assert_eq!(ts.ty(ts.method(target).owner).id, li);
+    assert_eq!(&*ts.method(target).name, "Insert");
 }

@@ -37,18 +37,6 @@ impl Runtime {
         Some(TypeId(unsafe { (*(*p as *const MethodTable)).type_id }))
     }
 
-    /// The runtime type of an object reference (`None` for null and non-objects).
-    pub fn runtime_type_of(&mut self, v: &Value) -> Option<TypeId> {
-        match v {
-            Value::Obj(g) => {
-                // SAFETY: the reference keeps the object alive; the type handle never changes.
-                Some(unsafe { crate::heap::payload(g).ty })
-            }
-            Value::Str(_) => self.ts.well_known("System", "String").ok(),
-            _ => None,
-        }
-    }
-
     /// The value a code variant folds lookup `idx` of context `ctx` into.
     pub(crate) fn folded_lookup(&mut self, ctx: u32, idx: u32) -> Option<Value> {
         Some(match self.lookup_in(ctx, idx).ok()? {
@@ -69,6 +57,7 @@ impl Runtime {
             LookupKind::Method => match self.ts.resolve_callee_in(l.asm, l.token, &args)? {
                 CallTarget::Method(m) => Resolved::Method(m),
                 CallTarget::Icall { key, .. } => return Err(format!("internal call {key} is not a generic target")),
+                CallTarget::ArrayMethod { .. } => return Err("array methods are not generic targets".into()),
             },
             LookupKind::Field => Resolved::Field(self.ts.resolve_field_token(l.asm, l.token, &args)?),
         };
@@ -132,7 +121,7 @@ pub fn ext(rt: &mut Runtime, th: &mut VmThread, cx: ExtCtx<'_, Runtime>) -> Resu
                 }
             };
             let recv = th.slot(cx.base + i.b()).clone();
-            let Some(ty) = rt.runtime_type_of(&recv) else { return Err(rt.exc(RtExc::NullReference)) };
+            let Some(ty) = rt.type_of_value(&recv) else { return Err(rt.exc(RtExc::NullReference)) };
             let Some(target) = rt.ts.resolve_implementation(ty, decl) else {
                 let name = rt.ts.method_name(decl);
                 return Err(rt.exc(RtExc::InvalidProgram(format!("no implementation of {name}"))));

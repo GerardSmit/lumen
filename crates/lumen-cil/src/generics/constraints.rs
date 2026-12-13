@@ -43,66 +43,6 @@ impl TypeSystem {
             .collect()
     }
 
-    /// Every interface `t` implements, directly, through its base types and through other
-    /// interfaces, with the type arguments of `t` applied.
-    pub fn all_interfaces(&mut self, t: TypeId) -> Vec<TypeId> {
-        let mut out = Vec::new();
-        let mut work = vec![t];
-        while let Some(c) = work.pop() {
-            let ty = self.ty(c);
-            if let Some(d) = ty.def {
-                let args = GenericArgs { class: ty.generic_args.clone(), method: Vec::new() };
-                let toks = self.universe.get(d.asm).interface_impl_tokens(d.rid);
-                for tok in toks {
-                    if let Ok(i) = self.resolve_type_token(d.asm, tok, &args) {
-                        if !out.contains(&i) {
-                            out.push(i);
-                            work.push(i);
-                        }
-                    }
-                }
-            }
-            if let Some(b) = self.base_of(c) {
-                work.push(b);
-            }
-        }
-        out
-    }
-
-    /// Whether a value of type `from` can be used where `to` is expected (identity, base
-    /// classes, interfaces, array covariance and generic variance; no user conversions).
-    pub fn is_assignable(&mut self, from: TypeId, to: TypeId) -> bool {
-        if from == to {
-            return true;
-        }
-        if self.is_value_type(from) || self.is_value_type(to) {
-            return false;
-        }
-        if &*self.ty(to).name == "System.Object" {
-            return true;
-        }
-        let (fk, tk) = (self.ty(from).kind, self.ty(to).kind);
-        if matches!(fk, TypeKind::SzArray) && matches!(tk, TypeKind::SzArray) {
-            let (fe, te) = (self.ty(from).element, self.ty(to).element);
-            if let (Some(fe), Some(te)) = (fe, te) {
-                return !self.is_value_type(fe) && self.is_assignable(fe, te);
-            }
-        }
-        let mut c = Some(from);
-        while let Some(x) = c {
-            if x == to || self.variant_compatible(x, to) {
-                return true;
-            }
-            c = self.base_of(x);
-        }
-        for i in self.all_interfaces(from) {
-            if i == to || self.variant_compatible(i, to) {
-                return true;
-            }
-        }
-        false
-    }
-
     /// Whether two instantiations of one generic definition are related by the variance of its
     /// parameters: `IEnumerable<string>` to `IEnumerable<object>` (`out`), `Action<object>` to
     /// `Action<string>` (`in`). Arguments that are value types must match exactly.
@@ -159,7 +99,7 @@ impl TypeSystem {
         if v == to || matches!(&*self.ty(to).name, "System.ValueType" | "System.Object") {
             return true;
         }
-        self.all_interfaces(v).into_iter().any(|i| i == to || self.variant_compatible(i, to))
+        self.is_assignable(v, to)
     }
 
     pub fn is_nullable(&self, t: TypeId) -> bool {

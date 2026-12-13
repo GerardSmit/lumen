@@ -72,7 +72,6 @@ pub struct Generics {
     pub(crate) method_inst: HashMap<MethodId, MethodInst>,
     pub(crate) field_def: HashMap<FieldId, FieldId>,
     pub(crate) derived: HashMap<(u32, TypeId), TypeId>,
-    named: HashMap<(String, String), TypeId>,
     ctxs: Vec<Rc<GenericArgs>>,
     ctx_ids: HashMap<GenericArgs, u32>,
     pub(crate) lookups: Vec<Lookup>,
@@ -92,7 +91,6 @@ impl Default for Generics {
             method_inst: HashMap::new(),
             field_def: HashMap::new(),
             derived: HashMap::new(),
-            named: HashMap::new(),
             ctxs: Vec::new(),
             ctx_ids: HashMap::new(),
             lookups: Vec::new(),
@@ -164,6 +162,26 @@ pub fn subst(sig: &SigType, args: &GenericArgs) -> SigType {
     }
 }
 
+/// The signature type of primitive `p`.
+pub fn sig_of_prim(p: Prim) -> SigType {
+    match p {
+        Prim::Bool => SigType::Bool,
+        Prim::Char => SigType::Char,
+        Prim::I1 => SigType::I1,
+        Prim::U1 => SigType::U1,
+        Prim::I2 => SigType::I2,
+        Prim::U2 => SigType::U2,
+        Prim::I4 => SigType::I4,
+        Prim::U4 => SigType::U4,
+        Prim::I8 => SigType::I8,
+        Prim::U8 => SigType::U8,
+        Prim::R4 => SigType::R4,
+        Prim::R8 => SigType::R8,
+        Prim::IntPtr => SigType::IntPtr,
+        Prim::UIntPtr => SigType::UIntPtr,
+    }
+}
+
 pub fn subst_method_sig(sig: &MethodSignature, args: &GenericArgs) -> MethodSignature {
     MethodSignature {
         has_this: sig.has_this,
@@ -173,70 +191,10 @@ pub fn subst_method_sig(sig: &MethodSignature, args: &GenericArgs) -> MethodSign
     }
 }
 
-/// The primitive a `System.*` type name denotes.
-pub fn prim_of_name(name: &str) -> Option<Prim> {
-    Some(match name {
-        "System.Boolean" => Prim::Bool,
-        "System.Char" => Prim::Char,
-        "System.SByte" => Prim::I1,
-        "System.Byte" => Prim::U1,
-        "System.Int16" => Prim::I2,
-        "System.UInt16" => Prim::U2,
-        "System.Int32" => Prim::I4,
-        "System.UInt32" => Prim::U4,
-        "System.Int64" => Prim::I8,
-        "System.UInt64" => Prim::U8,
-        "System.Single" => Prim::R4,
-        "System.Double" => Prim::R8,
-        "System.IntPtr" => Prim::IntPtr,
-        "System.UIntPtr" => Prim::UIntPtr,
-        _ => return None,
-    })
-}
-
-fn prim_type_name(p: Prim) -> &'static str {
-    match p {
-        Prim::Bool => "Boolean",
-        Prim::Char => "Char",
-        Prim::I1 => "SByte",
-        Prim::U1 => "Byte",
-        Prim::I2 => "Int16",
-        Prim::U2 => "UInt16",
-        Prim::I4 => "Int32",
-        Prim::U4 => "UInt32",
-        Prim::I8 => "Int64",
-        Prim::U8 => "UInt64",
-        Prim::R4 => "Single",
-        Prim::R8 => "Double",
-        Prim::IntPtr => "IntPtr",
-        Prim::UIntPtr => "UIntPtr",
-    }
-}
-
 impl crate::types::TypeSystem {
-    /// A type of the core library by name (`System`, `Int32`), loaded on first use.
-    pub fn well_known(&mut self, ns: &str, name: &str) -> Result<TypeId, String> {
-        let key = (ns.to_string(), name.to_string());
-        if let Some(&t) = self.generics.named.get(&key) {
-            return Ok(t);
-        }
-        let found = ["System.Private.CoreLib", "System.Runtime"].iter().find_map(|lib| {
-            let asm = self.universe.assembly_named(lib)?;
-            self.universe.find_in(asm, ns, name)
-        });
-        let d = found.ok_or_else(|| format!("core library type {ns}.{name} not found"))?;
-        let t = self.type_from_def(d)?;
-        self.generics.named.insert(key, t);
-        Ok(t)
-    }
-
-    pub fn prim_type(&mut self, p: Prim) -> Result<TypeId, String> {
-        self.well_known("System", prim_type_name(p))
-    }
-
     /// `System.__Canon`, the stand-in for every reference-type argument of shared code.
     pub fn canon_type(&mut self) -> Result<TypeId, String> {
-        self.well_known("System", "__Canon")
+        self.known_type("System.__Canon")
     }
 
     pub fn is_canon(&self, t: TypeId) -> bool {
@@ -253,10 +211,6 @@ impl crate::types::TypeSystem {
     /// Whether values of `t` are references (object, interface, delegate, array, string).
     pub fn is_ref_type(&self, t: TypeId) -> bool {
         matches!(self.ty(t).kind, TypeKind::Class | TypeKind::Interface | TypeKind::Delegate | TypeKind::SzArray | TypeKind::Array { .. })
-    }
-
-    pub fn is_value_type(&self, t: TypeId) -> bool {
-        matches!(self.ty(t).kind, TypeKind::Struct | TypeKind::Enum | TypeKind::Primitive(_))
     }
 
     /// The canonical form of `t`: reference types become `System.__Canon`, instantiated value
@@ -288,9 +242,9 @@ impl crate::types::TypeSystem {
     }
 
     /// The runtime type a signature type denotes in the context `args`.
-    pub fn type_of_sig(&mut self, asm: AsmId, sig: &SigType, args: &GenericArgs) -> Result<TypeId, String> {
+    pub fn type_of_sig_in(&mut self, asm: AsmId, sig: &SigType, args: &GenericArgs) -> Result<TypeId, String> {
         Ok(match sig {
-            SigType::Void => self.well_known("System", "Void")?,
+            SigType::Void => self.known_type("System.Void")?,
             SigType::Bool => self.prim_type(Prim::Bool)?,
             SigType::Char => self.prim_type(Prim::Char)?,
             SigType::I1 => self.prim_type(Prim::I1)?,
@@ -305,31 +259,31 @@ impl crate::types::TypeSystem {
             SigType::R8 => self.prim_type(Prim::R8)?,
             SigType::IntPtr => self.prim_type(Prim::IntPtr)?,
             SigType::UIntPtr => self.prim_type(Prim::UIntPtr)?,
-            SigType::String => self.well_known("System", "String")?,
-            SigType::Object => self.well_known("System", "Object")?,
-            SigType::TypedRef => self.well_known("System", "TypedReference")?,
+            SigType::String => self.known_type("System.String")?,
+            SigType::Object => self.known_type("System.Object")?,
+            SigType::TypedRef => self.known_type("System.TypedReference")?,
             SigType::Ptr(e) => {
-                let e = self.type_of_sig(asm, e, args)?;
-                self.derived_type(TypeKind::Pointer, e)
+                let e = self.type_of_sig_in(asm, e, args)?;
+                self.derived_type(TypeKind::Pointer, e)?
             }
             SigType::ByRef(e) => {
-                let e = self.type_of_sig(asm, e, args)?;
-                self.derived_type(TypeKind::ByRef, e)
+                let e = self.type_of_sig_in(asm, e, args)?;
+                self.derived_type(TypeKind::ByRef, e)?
             }
             SigType::SzArray(e) => {
-                let e = self.type_of_sig(asm, e, args)?;
-                self.derived_type(TypeKind::SzArray, e)
+                let e = self.type_of_sig_in(asm, e, args)?;
+                self.derived_type(TypeKind::SzArray, e)?
             }
             SigType::Array(e, rank) => {
-                let e = self.type_of_sig(asm, e, args)?;
-                self.derived_type(TypeKind::Array { rank: *rank }, e)
+                let e = self.type_of_sig_in(asm, e, args)?;
+                self.derived_type(TypeKind::Array { rank: *rank }, e)?
             }
             SigType::ValueType(tok) | SigType::Class(tok) => self.resolve_type_token(asm, *tok, args)?,
             SigType::Var(n) => *args.class.get(*n as usize).ok_or_else(|| format!("type parameter !{n} is not bound"))?,
             SigType::MVar(n) => *args.method.get(*n as usize).ok_or_else(|| format!("method type parameter !!{n} is not bound"))?,
             SigType::GenericInst { def, args: a, .. } => {
                 let d = self.resolve_type_token(asm, *def, args)?;
-                let targs: Vec<TypeId> = a.iter().map(|x| self.type_of_sig(asm, x, args)).collect::<Result<_, _>>()?;
+                let targs: Vec<TypeId> = a.iter().map(|x| self.type_of_sig_in(asm, x, args)).collect::<Result<_, _>>()?;
                 self.instantiate_type(d, &targs)?
             }
             SigType::FnPtr(_) => self.prim_type(Prim::IntPtr)?,
