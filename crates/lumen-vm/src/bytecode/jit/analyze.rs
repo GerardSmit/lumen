@@ -464,7 +464,8 @@ fn flow<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> (Vec<usize>, bool) {
             | ExtJit::Int64 { .. }
             | ExtJit::ToNum { .. }
             | ExtJit::Move { .. }
-            | ExtJit::Store { .. } => (vec![next], false),
+            | ExtJit::Store { .. }
+            | ExtJit::I32 { .. } => (vec![next], false),
         };
     };
     let target = insn.target(pc);
@@ -557,7 +558,10 @@ fn op_use_kill<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> (RegSet, RegSet)
                 k.insert(dst as usize);
                 return (u, k);
             }
-            ExtJit::Int32 { dst, x, y, .. } | ExtJit::Equal { dst, x, y, .. } | ExtJit::Int64 { dst, x, y, .. } => {
+            ExtJit::Int32 { dst, x, y, .. }
+            | ExtJit::Equal { dst, x, y, .. }
+            | ExtJit::Int64 { dst, x, y, .. }
+            | ExtJit::I32 { dst, x, y, .. } => {
                 u.insert(x as usize);
                 u.insert(y as usize);
                 // The op writes its result or throws.
@@ -789,6 +793,7 @@ fn writes<L: Lang>(
                 }
             }
             ExtJit::Store { reg, .. } if (reg as usize) < n => out.push((reg as usize, Kind::Boxed)),
+            ExtJit::I32 { dst, .. } if (dst as usize) < n => out.push((dst as usize, Kind::Boxed)),
             ExtJit::Int32 { dst, x, y, .. } if (dst as usize) < n => {
                 let (kx, ky) = (kinds[x as usize], kinds[y as usize]);
                 let k = if matches!(kx, Kind::Num | Kind::Int) || matches!(ky, Kind::Num | Kind::Int) {

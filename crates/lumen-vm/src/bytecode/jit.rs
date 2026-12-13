@@ -699,6 +699,45 @@ pub enum ExtJit {
     /// inline (see [`ExtStore`]), leaving its nil in the register: the inline store first, then
     /// the helper.
     Store { reg: u8, store: ExtStore },
+    /// `R(dst) = op(R(x), R(y))` on the language's 32-bit integers (`Lang::JIT_I32`) when both
+    /// registers hold one; the result is one as well. Otherwise `leaf` first when given (see
+    /// [`ExtLeaf`]), then the op runs like `Call { writes: Some((dst, 1)), branch: None }`.
+    I32 { op: I32Op, dst: u8, x: u8, y: u8, leaf: Option<ExtLeaf> },
+}
+
+/// The operation of an [`ExtJit::I32`] on two 32-bit integers. Arithmetic wraps, shift counts
+/// are taken modulo 32, and a compare gives 1 or 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum I32Op {
+    Add,
+    Sub,
+    Mul,
+    /// Signed quotient, truncated; a zero divisor or `MIN / -1` takes the slow path.
+    Div,
+    /// Signed remainder (the dividend's sign); a zero divisor or `MIN % -1` takes the slow path.
+    Rem,
+    /// Unsigned quotient; a zero divisor takes the slow path.
+    DivUn,
+    /// Unsigned remainder; a zero divisor takes the slow path.
+    RemUn,
+    And,
+    Or,
+    Xor,
+    Shl,
+    /// Arithmetic.
+    Shr,
+    /// Logical.
+    ShrUn,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    LtUn,
+    LeUn,
+    GtUn,
+    GeUn,
 }
 
 /// The operation of an [`ExtJit::Int64`].
