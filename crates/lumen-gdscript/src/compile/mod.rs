@@ -1537,6 +1537,20 @@ impl<'r> Compiler<'r> {
     }
 
     fn build_proto(&mut self, st: FnState, f: Option<&Rc<Func>>) -> Option<lumen_vm::bytecode::Proto<Runtime>> {
+        // Native-code hints from the static types: scalar parameters are guarded to their tag,
+        // and fully typed functions compile at their first entry.
+        let nuser_params = f.map_or(0, |f| f.params.len());
+        let param_ty = |i: usize| st.locals.iter().find(|l| l.reg as usize == i + 1).map(|l| l.ty.clone()).unwrap_or(TypeSpec::Variant);
+        let masks: Vec<u64> = std::iter::once(0)
+            .chain((0..nuser_params).map(|i| match crate::lang::coerce_hint(&param_ty(i)) {
+                0 => 0,
+                c => 1u64 << (c - 1),
+            }))
+            .collect();
+        let typed = f.is_some_and(|f| f.rest.is_none())
+            && masks[1..].iter().all(|&m| m != 0)
+            && (st.ret_void || crate::lang::coerce_hint(&st.ret) != 0)
+            && !st.coroutine;
         let FnState { mut b, upvals, name, types, coroutine, is_static, ret, debug_locals, catch, .. } = st;
         b.upvals(upvals.len() as u8);
         b.upval_names(upvals.iter().map(|u| lumen_vm::bytecode::debug::UpvalName { name: u.0.clone(), cell: false }).collect());
@@ -1561,6 +1575,12 @@ impl<'r> Compiler<'r> {
             Ok(p) => {
                 if std::env::var_os("LUMEN_GD_DISASM").is_some() {
                     eprintln!("{}", p.disassemble());
+                }
+                if masks.iter().any(|&m| m != 0) {
+                    p.set_param_guards(masks);
+                }
+                if typed {
+                    p.request_native();
                 }
                 Some(p)
             }

@@ -1408,6 +1408,7 @@ impl Lang for Runtime {
     }
 
     const EXT_FAST: bool = true;
+    const JIT_FAST_HOOKS: bool = true;
 
     #[inline(always)]
     unsafe fn ext_fast(i: &Insn, regs: *mut Value, _consts: *const Value) -> bool {
