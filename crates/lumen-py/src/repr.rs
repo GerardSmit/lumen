@@ -101,10 +101,16 @@ pub fn complex_repr(re: f64, im: f64) -> String {
     format!("({}{}{}j)", fmt(re), sign, fmt(im))
 }
 
+/// The base of the addresses `id()` reports for objects.
+#[cfg(target_pointer_width = "64")]
+pub(crate) const OBJ_ID_BASE: usize = 0x7f3a_1c00_0000;
+#[cfg(not(target_pointer_width = "64"))]
+pub(crate) const OBJ_ID_BASE: usize = 0x1c00_0000;
+
 impl Interp {
     pub fn id_of(&self, v: &Value) -> usize {
         match v {
-            Value::Obj(o) => 0x7f3a_1c00_0000usize + o.identity() as usize * 48,
+            Value::Obj(o) => OBJ_ID_BASE.wrapping_add((o.identity() as usize).wrapping_mul(48)),
             Value::None | Value::Unbound => 0x1000,
             Value::NotImplemented => 0x1010,
             Value::Ellipsis => 0x1020,

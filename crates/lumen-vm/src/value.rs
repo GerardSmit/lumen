@@ -89,6 +89,9 @@ pub struct PackLayoutInfo {
 pub unsafe trait VmValue: Sized {
     /// The tag of the `bool` variant.
     const BOOL_TAG: u8;
+    /// The offset of a `bool`'s byte: [`VALUE_BOOL_OFFSET`], or 1 for a `repr(u8)` type on a
+    /// 32-bit host (its handles then need 8-byte alignment, see `heap::GcPayload::HandleAlign`).
+    const BOOL_OFFSET: usize = VALUE_BOOL_OFFSET;
 }
 
 /// Compile-time checks of the layout contract for a `Value` type: its size and alignment, a
@@ -108,7 +111,7 @@ macro_rules! assert_value_layout {
             let n = unsafe { ::std::mem::transmute::<$V, [::std::mem::MaybeUninit<u8>; 16]>(num) };
             let b = unsafe { ::std::mem::transmute::<$V, [::std::mem::MaybeUninit<u8>; 16]>(bool) };
             assert!($crate::value::probe_num(&n) == (-1.5f64).to_bits());
-            let (tag, set) = $crate::value::probe_bool(&b);
+            let (tag, set) = $crate::value::probe_bool(&b, <$V as $crate::value::VmValue>::BOOL_OFFSET);
             assert!(tag == <$V as $crate::value::VmValue>::BOOL_TAG && set);
         };
     };
@@ -129,12 +132,12 @@ pub const fn probe_num(bytes: &[MaybeUninit<u8>; 16]) -> u64 {
 
 /// The tag and `bool` of a `Value` probe holding `true` (see [`assert_value_layout!`]).
 #[doc(hidden)]
-pub const fn probe_bool(bytes: &[MaybeUninit<u8>; 16]) -> (u8, bool) {
+pub const fn probe_bool(bytes: &[MaybeUninit<u8>; 16], offset: usize) -> (u8, bool) {
     // SAFETY: the tag byte and a bool's byte are initialised.
     unsafe {
         (
             bytes[VALUE_TAG_OFFSET].assume_init(),
-            bytes[VALUE_BOOL_OFFSET].assume_init() == 1,
+            bytes[offset].assume_init() == 1,
         )
     }
 }
@@ -265,15 +268,15 @@ pub fn num_word(v: f64) -> u64 {
     }
 }
 
-/// The payload word of a one-pointer handle, taking ownership of it. Every handle is exactly
-/// one pointer wide and its address fits the 48-bit payload (user-space pointers on every
-/// supported target).
+/// The payload word of a one-pointer handle, taking ownership of it. Every handle is one pointer
+/// (on 32-bit hosts it may be 8 bytes with the pointer first, see heap::GcPayload::HandleAlign)
+/// and its address fits the 48-bit payload (user-space pointers on every supported target).
 ///
 /// # Safety
 /// `T` is a one-pointer handle.
 #[inline(always)]
 pub unsafe fn into_word<T>(value: T) -> u64 {
-    const { assert!(std::mem::size_of::<T>() == std::mem::size_of::<usize>()) };
+    const { assert!(handle_sized::<T>()) };
     let word = std::mem::transmute_copy::<T, usize>(&ManuallyDrop::new(value)) as u64;
     debug_assert_eq!(
         word & !PAYLOAD_MASK,
@@ -289,9 +292,19 @@ pub unsafe fn into_word<T>(value: T) -> u64 {
 /// `bits` holds a `T` handle.
 #[inline(always)]
 pub unsafe fn read_word<T>(bits: u64) -> T {
-    const { assert!(std::mem::size_of::<T>() == std::mem::size_of::<usize>()) };
+    const { assert!(handle_sized::<T>()) };
     let word = (bits & PAYLOAD_MASK) as usize;
-    std::mem::transmute_copy::<usize, T>(&word)
+    if std::mem::size_of::<T>() == std::mem::size_of::<usize>() {
+        return std::mem::transmute_copy::<usize, T>(&word);
+    }
+    let mut out = std::mem::MaybeUninit::<T>::zeroed();
+    out.as_mut_ptr().cast::<usize>().write(word);
+    out.assume_init()
+}
+
+const fn handle_sized<T>() -> bool {
+    let n = std::mem::size_of::<T>();
+    n == std::mem::size_of::<usize>() || (cfg!(not(target_pointer_width = "64")) && n == 8)
 }
 
 /// A clone of the `T` handle in `bits`.

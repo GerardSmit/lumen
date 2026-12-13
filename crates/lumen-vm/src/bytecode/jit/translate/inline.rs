@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use lumen_codegen::{BinaryOp, Block, ConvOp, FloatCC, IntCC, MemKind, Type, Value as V};
 
-use super::{fcc, Fallback, Src, Tr, BOOL, PAYLOAD};
+use super::{fcc, Fallback, Src, Tr, PAYLOAD};
 use crate::bytecode::jit::analyze::Kind;
 use crate::bytecode::jit::{off, EntryReg, ExtJit, PackFns};
 use crate::bytecode::op::{CmpOp, Op, CMP_NEGATE};
@@ -415,7 +415,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             Iv::Bool(b) => {
                 self.drop_reg(a);
                 let s = self.slots();
-                self.fb.store(MemKind::I32U8, s, b, Self::roff(a) + BOOL);
+                self.fb.store(MemKind::I32U8, s, b, Self::roff(a) + Self::BOOL);
                 self.store_tag(a, <L::Value as VmValue>::BOOL_TAG);
             }
             Iv::Reg(r) => self.move_boxed(a, Src::Reg(r), pc, Fallback::Move(a, r)),

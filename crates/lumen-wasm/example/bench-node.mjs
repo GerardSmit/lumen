@@ -49,6 +49,19 @@ func test():
 `,
 };
 
+const luau = {
+  fib: `local function fib(n) if n < 2 then return n end return fib(n - 1) + fib(n - 2) end print(fib(27))`,
+  loop: `local s = 0 for i = 0, 20000000 - 1 do s = (s + i * i) % 1000003 end print(s)`,
+  array: `local a = {} for i = 0, 100000 - 1 do a[#a + 1] = i * 0.5 end
+local s = 0 for k = 1, 100 do for i = 1, #a do s += a[i] end end print(s)`,
+};
+
+const py = {
+  fib: `def fib(n):\n    return n if n < 2 else fib(n - 1) + fib(n - 2)\nprint(fib(27))\n`,
+  loop: `def f():\n    s = 0\n    for i in range(20000000):\n        s = (s + i * i) % 1000003\n    return s\nprint(f())\n`,
+  array: `def f():\n    a = []\n    for i in range(100000):\n        a.append(i * 0.5)\n    s = 0.0\n    for k in range(100):\n        for i in range(len(a)):\n            s += a[i]\n    return s\nprint(f())\n`,
+};
+
 function time(f) {
   const t = performance.now();
   const r = f();
@@ -101,6 +114,22 @@ if (w.GdSession) {
     const off = gdRun(src);
     w.setVmJit('on');
     row('gdscript', name, off, gdRun(src));
+  }
+}
+
+for (const [engine, Session, benches] of [['luau', w.LuauSession, luau], ['python', w.PySession, py]]) {
+  if (!Session) continue;
+  const run = (src) => {
+    const before = w.jitStats().modules;
+    const [ms, r] = time(() => new Session().run(src));
+    if (!r.ok) throw new Error(r.error + '\n' + r.output);
+    return [ms, r.output.trim(), w.jitStats().modules - before];
+  };
+  for (const [name, src] of Object.entries(benches)) {
+    w.setVmJit('off');
+    const off = run(src);
+    w.setVmJit('on');
+    row(engine, name, off, run(src));
   }
 }
 w.setVmJit('default');

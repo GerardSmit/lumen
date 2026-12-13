@@ -40,6 +40,9 @@ lumen-os = { path = "../lumen-os" }
 lumen-bind = { path = "../lumen-bind" }
 lumen-vm = { path = "../lumen-vm" }
 lumen-codegen = { path = "../lumen-codegen" }
+
+# `_ssl` (desktop Unix only).
+[target.'cfg(all(unix, not(target_os = "android")))'.dependencies]
 lumen-tls = { path = "../lumen-tls" }
 
 [build-dependencies]

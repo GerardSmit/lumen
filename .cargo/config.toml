@@ -18,4 +18,4 @@ rustflags = ["-C", "link-arg=--growable-table", "-C", "target-feature=+simd128"]
 # as a `usize`) only fire when code is generated. `scripts/wasm-check.sh` also builds it without
 # simd128.
 [alias]
-check-wasm = "build --target wasm32-unknown-unknown -p lumen-wasm --features runtime,shared-loop,gdscript"
+check-wasm = "build --target wasm32-unknown-unknown -p lumen-wasm --features runtime,shared-loop,gdscript,luau,python"

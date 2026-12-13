@@ -139,8 +139,36 @@ pub struct JitSpec {
     /// `Lang::from_int` makes it; `Lang::arith_int` of `Add`, `Sub` and `Mul` is the integer result
     /// whenever it does not overflow; `Truth::Nonzero` for the tag tests the integer.
     pub int_tag: Option<u8>,
+    /// Integer division native code does inline (with [`JitSpec::int_tag`]).
+    pub int_div: Option<IntDivSpec>,
     /// Float vectors held inline in the value, whose arithmetic native code does as SIMD.
     pub vector: Option<VecSpec>,
+}
+
+/// How a quotient of integers is rounded ([`IntDivSpec`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntRound {
+    /// Toward zero: the remainder takes the dividend's sign (C, GDScript).
+    Trunc,
+    /// Toward negative infinity: the remainder takes the divisor's sign (Python).
+    Floor,
+}
+
+/// Integer division ([`JitSpec::int_div`]): for integer operands and a nonzero divisor,
+/// `Lang::arith_int` of `Mod` is the remainder and of `div` the quotient, both rounded per
+/// `round`, whenever the quotient does not overflow (`MIN / -1`; the remainder is then 0).
+#[derive(Clone, Copy, Debug)]
+pub struct IntDivSpec {
+    /// The operator that divides integers to an integer (`Div` or `IDiv`).
+    pub div: ArithOp,
+    pub round: IntRound,
+}
+
+impl IntDivSpec {
+    /// Whether `op` (`Mod`, `ModK`, ...) is integer division or remainder under this spec.
+    pub fn covers(&self, op: Op) -> bool {
+        ArithOp::of(op).is_some_and(|a| a == ArithOp::Mod || a == self.div)
+    }
 }
 
 /// Inline float vectors ([`JitSpec::vector`]): a value with tag `tag` is four `f32` lanes over its
@@ -524,6 +552,14 @@ impl JitSpec {
     fn is_ieee(&self, op: ArithOp) -> bool {
         self.ieee.contains(&op)
     }
+
+    /// Whether integer operands of arithmetic `op` give an integer native code computes inline
+    /// (overflow and a zero divisor deopt).
+    pub(crate) fn int_op(&self, op: Op) -> bool {
+        self.int_tag.is_some()
+            && (matches!(op, Op::Add | Op::Sub | Op::Mul | Op::AddK | Op::SubK | Op::MulK)
+                || self.int_div.is_some_and(|d| d.covers(op)))
+    }
 }
 
 /// Whether and when prototypes compile (`Lang::jit_mode`). `LUMEN_VM_JIT` selects it for
@@ -625,6 +661,9 @@ pub enum ExtJit {
     /// the op runs like `Call { writes: Some((dst, 1)), branch: None }`. When both operands are
     /// integers the result is an integer (or the op throws).
     Int64 { op: Int64Op, dst: u8, x: u8, y: u8 },
+    /// `R(dst) = R(src)` (a copy, as `Op::Move`) unless the tag of `R(src)` is in `deny` (a hole
+    /// the op rejects); then the op runs like `Call { writes: Some((dst, 1)), branch: None }`.
+    Move { dst: u8, src: u8, deny: u64 },
     /// `R(dst) = R(src)` as a number, an integer converted, when it is one of them; otherwise
     /// the op runs like `Call { writes: Some((dst, 1)), branch: None }`. The result is always a
     /// number (or the op throws).
@@ -834,6 +873,8 @@ pub(super) struct Native {
     entry: usize,
     /// Loop header pcs: entry `k` (`frame.resume`) is `osr[k - 1]`.
     osr: Vec<u32>,
+    /// `(header, last backedge)` of the loops with an entry.
+    loops: Vec<(u32, u32)>,
     /// Pcs of speculation guards (their resume exits count toward widening), sorted.
     guarded: Vec<u32>,
     /// `(exit pc, read pc)`: exits after typed reads, counted toward widening the read.
@@ -850,6 +891,11 @@ impl Native {
             .iter()
             .position(|&h| h as usize == pc)
             .map_or(0, |k| k as u32 + 1)
+    }
+
+    /// Whether `pc` is in a loop native code enters.
+    fn osr_covers(&self, pc: usize) -> bool {
+        self.loops.iter().any(|&(h, b)| (h as usize..=b as usize).contains(&pc))
     }
 }
 
@@ -874,6 +920,10 @@ pub struct ProtoJit {
     int_pcs: RefCell<Vec<u32>>,
     /// Registers that stay boxed (their entry guards failed).
     widen_regs: Cell<[u64; 4]>,
+    /// Pcs that left native code `DEOPT_LIMIT` times without a speculation to widen there (a
+    /// helper that deopts, an op native code does not run): their loops stay interpreted, so a
+    /// loop does not pay a native entry and exit per iteration.
+    exit_pcs: RefCell<Vec<u32>>,
     starved: Cell<Starvation>,
     pending: RefCell<Option<Pending>>,
     /// The entry native code calls directly (0: none; vararg prototypes are never called
@@ -1134,8 +1184,12 @@ pub(super) fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32) -> Outc
             if let Some((at, reader)) = at {
                 if note_deopt(&mut ip.jit.deopts.borrow_mut(), at) {
                     let base = inner.base as usize;
+                    if log_enabled() {
+                        let op = ip.insn(at).and_then(|i| i.op());
+                        log(format_args!("{}: guard at pc {at} ({op:?}, read by pc {reader}) keeps failing", ip.name));
+                    }
                     if saw_ints(ip, th, base, at, reader) {
-                        ip.jit.int_pcs.borrow_mut().extend([at as u32, reader as u32]);
+                        ip.jit.int_pcs.borrow_mut().extend(int_pcs_of(ip, at, reader));
                         retire(ip, "integer operands");
                     } else {
                         let mut widen = ip.jit.widen_pcs.borrow_mut();
@@ -1147,6 +1201,13 @@ pub(super) fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32) -> Outc
                         retire(ip, "deopts");
                     }
                 }
+            } else if code.as_ref().is_some_and(|n| n.osr_covers(pc)) && note_deopt(&mut ip.jit.deopts.borrow_mut(), pc) {
+                if log_enabled() {
+                    let op = ip.insn(pc).and_then(|i| i.op());
+                    log(format_args!("{}: native code keeps leaving its loop at pc {pc} ({op:?})", ip.name));
+                }
+                ip.jit.exit_pcs.borrow_mut().push(pc as u32);
+                retire(ip, "exits in a loop");
             }
             Outcome::Resume
         }
@@ -1203,16 +1264,31 @@ fn vector_readers<L: Lang>(p: &Proto<L>, th: &Thread<L>, base: usize, guarded: &
         .collect()
 }
 
+/// The pcs that speculate on integers once the guard at `at` (feeding `reader`) saw them: both,
+/// and every numeric `for` instruction of the same loop.
+fn int_pcs_of<L: Lang>(p: &Proto<L>, at: usize, reader: usize) -> Vec<u32> {
+    let mut v = vec![at as u32, reader as u32];
+    let is_for = |i: &Insn| matches!(i.op(), Some(Op::ForNPrep | Op::ForNLoop));
+    if let Some(i) = p.insn(reader).filter(is_for) {
+        v.extend(p.insns().filter(|(_, j)| is_for(j) && j.a() == i.a()).map(|(pc, _)| pc as u32));
+    }
+    v
+}
+
 fn saw_ints<L: Lang>(p: &Proto<L>, th: &Thread<L>, base: usize, at: usize, reader: usize) -> bool {
     let Some(spec) = L::JIT else { return false };
     if !L::HAS_INT || spec.int_tag.is_none() || p.jit.int_pcs.borrow().contains(&(reader as u32)) {
         return false;
     }
     let Some(i) = p.insn(reader) else { return false };
-    if !matches!(i.op(), Some(Op::Add | Op::Sub | Op::Mul | Op::AddK | Op::SubK | Op::MulK)) {
+    let reg = |r: usize| th.stack.get(base + r);
+    if matches!(i.op(), Some(Op::ForNPrep | Op::ForNLoop)) {
+        let int = |r: usize| reg(r).is_some_and(|v| L::int(v).is_some());
+        return int(i.a()) && int(i.a() + 1);
+    }
+    if !i.op().is_some_and(|op| spec.int_op(op)) {
         return false;
     }
-    let reg = |r: usize| th.stack.get(base + r);
     let mut regs = vec![i.b()];
     if !analyze::is_k(i.op().unwrap_or(Op::Nop)) {
         regs.push(i.c());
@@ -1319,6 +1395,7 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: 
         widen_pcs: j.widen_pcs.borrow().clone(),
         int_pcs: j.int_pcs.borrow().clone(),
         widen_regs: j.widen_regs.get(),
+        exit_pcs: j.exit_pcs.borrow().clone(),
         speculate: !j.hint.eager.get(),
         call_epoch: lang.jit_call_epoch() as usize,
         aot: false,
@@ -1445,6 +1522,7 @@ fn install<L: Lang>(
                     _keep: l.keep,
                     entry: l.entry,
                     osr: rest.osr,
+                    loops: rest.loops,
                     guarded: rest.guarded,
                     read_guards: rest.read_guards,
                     entries: rest.entries,

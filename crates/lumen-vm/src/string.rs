@@ -27,7 +27,8 @@ pub use utf8::{concat, needs_join_fixup, plain_utf8, Utf8Str};
 const _: () = {
     assert!(std::mem::size_of::<StrCore>() == std::mem::size_of::<usize>());
     assert!(std::mem::size_of::<Option<Utf8Str>>() == std::mem::size_of::<usize>());
-    assert!(std::mem::size_of::<ByteStr>() == std::mem::size_of::<usize>());
+    // Luau's Value finds its handles at the 8-byte payload offset on 32-bit hosts too.
+    assert!(std::mem::size_of::<ByteStr>() == 8 && std::mem::align_of::<ByteStr>() == 8);
     assert!(STRONG_OFFSET == 0 && LEN_OFFSET == 4 && CAP_OFFSET == 8 && DATA_OFFSET == 16);
     assert!(VIEW_ROOT_OFFSET == 16);
     assert!(VIEW_OFF_OFFSET == 16 + std::mem::size_of::<usize>());

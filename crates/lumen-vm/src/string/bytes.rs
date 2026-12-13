@@ -3,8 +3,10 @@
 
 use super::strcore::StrCore;
 
-/// See the module docs. One pointer.
-#[repr(transparent)]
+/// See the module docs. One pointer, 8-byte aligned (8 bytes, the pointer first, on 32-bit hosts:
+/// see `heap::GcPayload::HandleAlign`).
+#[cfg_attr(target_pointer_width = "64", repr(transparent))]
+#[cfg_attr(not(target_pointer_width = "64"), repr(C, align(8)))]
 #[derive(Clone)]
 pub struct ByteStr {
     core: StrCore,
@@ -12,7 +14,7 @@ pub struct ByteStr {
 
 #[inline]
 fn as_cores<'a>(parts: &'a [&'a ByteStr]) -> &'a [&'a StrCore] {
-    // `ByteStr` is a transparent `StrCore`.
+    // `ByteStr` starts with its `StrCore`; only references are reinterpreted.
     unsafe { &*(parts as *const [&ByteStr] as *const [&StrCore]) }
 }
 

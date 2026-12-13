@@ -16,7 +16,6 @@ use crate::heap::BORROW_MUT;
 use crate::table::packed_vec::{PACKED_FLAT, PACKED_LEN, PACKED_PLAIN, PACKED_PTR};
 use crate::value::{PackLayoutInfo, VmValue};
 
-const BOOL: i32 = crate::value::VALUE_LAYOUT.bool_offset as i32;
 
 fn array_spec<L: Lang>() -> Option<(TableSpec, ArraySpec)> {
     let t = L::JIT_TABLE?;
@@ -255,7 +254,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.fb.brif(is_b, bb, &[], next, &[]);
             self.fb.switch_to_block(bb);
             let s = self.slots();
-            let byte = self.fb.load(MemKind::I64U8, s, Self::roff(r) + BOOL);
+            let byte = self.fb.load(MemKind::I64U8, s, Self::roff(r) + Self::BOOL);
             let tagw = self.i64c(bw as i64);
             let w = self.fb.binary(BinaryOp::Bor, tagw, byte);
             self.fb.jump(join, &[w]);
@@ -343,7 +342,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 self.fb.store(MemKind::I64, s, pay, Self::roff(a) + PAYLOAD);
             } else if t as u8 == bt {
                 let byte = self.fb.convert(ConvOp::Wrap, Type::I32, pay);
-                self.fb.store(MemKind::I32U8, s, byte, Self::roff(a) + BOOL);
+                self.fb.store(MemKind::I32U8, s, byte, Self::roff(a) + Self::BOOL);
             }
             self.store_tag(a, t as u8);
             self.fb.jump(join, &[]);
@@ -606,7 +605,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             (Some(var), Kind::Bool) => {
                 let v = self.fb.use_var(var);
-                self.fb.store(MemKind::I32U8, ent, v, fs.val + BOOL);
+                self.fb.store(MemKind::I32U8, ent, v, fs.val + Self::BOOL);
                 let t = self.i32c(<L::Value as VmValue>::BOOL_TAG as i64);
                 self.fb.store(MemKind::I32U8, ent, t, fs.val);
             }
@@ -1112,7 +1111,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.fb.brif(is_b, bb, &[], next, &[]);
             self.fb.switch_to_block(bb);
             let s = self.slots();
-            let byte = self.fb.load(MemKind::I64U8, s, Self::roff(r) + BOOL);
+            let byte = self.fb.load(MemKind::I64U8, s, Self::roff(r) + Self::BOOL);
             let tagw = self.i64c(bw as i64);
             let w = self.fb.binary(BinaryOp::Bor, tagw, byte);
             self.fb.jump(join, &[w]);
@@ -1361,7 +1360,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             (Some(var), Kind::Bool) => {
                 let v = self.fb.use_var(var);
-                self.fb.store(MemKind::I32U8, at, v, BOOL);
+                self.fb.store(MemKind::I32U8, at, v, Self::BOOL);
                 let t = self.i32c(<L::Value as VmValue>::BOOL_TAG as i64);
                 self.fb.store(MemKind::I32U8, at, t, 0);
             }

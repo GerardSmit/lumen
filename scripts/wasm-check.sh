@@ -5,7 +5,7 @@
 #   scripts/wasm-check.sh
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-features=runtime,shared-loop,gdscript
+features=runtime,shared-loop,gdscript,luau,python
 echo "== wasm32 + simd128"
 cargo build --target wasm32-unknown-unknown -p lumen-wasm --features "$features"
 echo "== wasm32 without simd128"

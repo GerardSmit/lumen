@@ -756,7 +756,7 @@ fn root_store() -> &'static Arc<RootCertStore> {
     static ROOTS: OnceLock<Arc<RootCertStore>> = OnceLock::new();
     ROOTS.get_or_init(|| {
         let mut roots = RootCertStore::empty();
-        #[cfg(all(any(not(unix), target_os = "android"), not(target_os = "none")))]
+        #[cfg(all(any(not(unix), target_os = "android"), not(target_os = "none"), not(target_family = "wasm")))]
         roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
         if roots.is_empty() {
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());

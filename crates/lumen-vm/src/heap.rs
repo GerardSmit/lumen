@@ -88,6 +88,10 @@ pub trait Visitor<T: GcPayload> {
 /// [`GcPayload::SLOT_SIZES`] / [`GcPayload::SLOT_ALIGN`] must describe slots that hold a
 /// `GcBox<Self>` (the heap checks sizes and alignment at compile time).
 pub unsafe trait GcPayload: Sized + 'static {
+    /// The alignment of a `Gc<Self>` beyond its pointer's: `()`, or [`Align8`] for a language
+    /// whose `Value` (`repr(u8)`) must find its handles at the 8-byte payload offset on 32-bit
+    /// hosts too (the handle is then 8 bytes, the pointer first).
+    type HandleAlign: Copy + 'static;
     /// Byte offset of the payload's [`GcScratch`] field.
     const SCRATCH_OFFSET: usize;
     /// Bytes per slot of each slot class, by class index (at most [`MAX_CLASSES`]). A class
@@ -403,10 +407,26 @@ impl<T> Drop for RefMut<'_, T> {
 /// A counted handle to a heap object (one pointer). Semantics match `Rc`: the strong owners
 /// collectively hold one implicit weak count, the payload drops when `strong` reaches zero and
 /// the slot is freed when `weak` does.
-#[repr(transparent)]
-pub struct Gc<T: GcPayload>(NonNull<GcBox<T>>);
+#[cfg_attr(target_pointer_width = "64", repr(transparent))]
+#[cfg_attr(not(target_pointer_width = "64"), repr(C))]
+pub struct Gc<T: GcPayload>(
+    NonNull<GcBox<T>>,
+    #[cfg(not(target_pointer_width = "64"))] [T::HandleAlign; 0],
+);
+
+/// See [`GcPayload::HandleAlign`].
+#[derive(Clone, Copy)]
+#[repr(align(8))]
+pub struct Align8;
 
 impl<T: GcPayload> Gc<T> {
+    #[inline(always)]
+    const fn of(p: NonNull<GcBox<T>>) -> Gc<T> {
+        #[cfg(target_pointer_width = "64")]
+        return Gc(p);
+        #[cfg(not(target_pointer_width = "64"))]
+        Gc(p, [])
+    }
     #[inline(always)]
     fn inner(&self) -> &GcBox<T> {
         unsafe { self.0.as_ref() }
@@ -446,7 +466,7 @@ impl<T: GcPayload> Gc<T> {
     /// or be a freshly written box from [`Heap::alloc`] (whose one strong count it takes).
     #[inline]
     pub unsafe fn from_raw(ptr: *const GcBox<T>) -> Gc<T> {
-        Gc(NonNull::new_unchecked(ptr as *mut GcBox<T>))
+        Gc::of(NonNull::new_unchecked(ptr as *mut GcBox<T>))
     }
     /// # Safety
     /// `ptr` must point at a live box obtained from [`Gc::as_ptr`] / [`Gc::into_raw`].
@@ -475,7 +495,7 @@ impl<T: GcPayload> Clone for Gc<T> {
     #[inline]
     fn clone(&self) -> Gc<T> {
         strong_bump(self.inner());
-        Gc(self.0)
+        Gc::of(self.0)
     }
 }
 
@@ -623,7 +643,7 @@ impl<T: GcPayload> WeakGc<T> {
             return None;
         }
         strong_bump(b);
-        Some(Gc(self.0))
+        Some(Gc::of(self.0))
     }
     #[inline]
     pub fn as_ptr(&self) -> *const GcBox<T> {
