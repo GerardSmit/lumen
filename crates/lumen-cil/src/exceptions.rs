@@ -272,7 +272,6 @@ impl Runtime {
     pub fn exc(&mut self, e: RtExc) -> Value {
         self.eh.continuing = None;
         let (name, msg) = (e.type_name(), e.message());
-        eprintln!("DBGEXC {name}: {msg}");
         match self.new_exception(name, &msg) {
             Some(v) => {
                 if matches!(e, RtExc::StackOverflow) {

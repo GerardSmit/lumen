@@ -63,7 +63,6 @@ pub fn translate(rt: &mut Runtime, method: MethodId) -> Result<lumen_vm::bytecod
 pub fn translate_in(rt: &mut Runtime, method: MethodId, args: GenericArgs) -> Result<lumen_vm::bytecode::Proto<Runtime>> {
     let (asm_id, rid, name) = method_source(rt, method);
     let asm = rt.ts.universe.get(asm_id).clone();
-    eprintln!("DBGTL {name}");
     IlBody::decode(&asm, rid)?.ok_or_else(|| format!("{name} has no IL body"))?;
     let mut force_frame = false;
     loop {
