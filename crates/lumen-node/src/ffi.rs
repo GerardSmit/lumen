@@ -1,117 +1,47 @@
-//! `bun:ffi` backing — a real foreign-function bridge with no libffi and no third-party crate.
+//! `bun:ffi` backing: a foreign-function bridge on `lumen_codegen::ffi`, with no libffi.
 //!
-//! Native calls are made through monomorphized `extern "C"` function-pointer trampolines selected
-//! at runtime by the argument register classes; see `generate_ffi_trampolines` in `build.rs` for
-//! how the (int-count, float-width) dispatch table is generated and why reordering integer args
-//! ahead of float args is ABI-correct on x86-64 SysV and arm64 AAPCS. Win64 assigns registers by
-//! argument position instead, so there the table is keyed on (arity, float-position mask) and
-//! [`win64_slots`] restores the original argument order.
+//! A call compiles (once per lowered signature, then cached) a forward thunk with
+//! [`lumen_codegen::ffi::call_thunk`]; the arguments go to it as one 8-byte slot each, so the C
+//! calling convention (register classes, Win64 positions, stack slots) is the code generator's
+//! business. A `JSCallback` is a C function made by [`lumen_codegen::ffi::callback_thunk`] that
+//! forwards its arguments to one dispatcher with the callback's registry id baked in.
 //!
 //! # What is real
 //! - `dlopen`/`dlsym` via [`crate::dylib::DynLib`] (the same loader N-API uses).
-//! - Calling arbitrary symbols with 0..=8 register-class arguments (i8..u64, f32/f64, bool,
-//!   pointer, cstring, function-pointer), including mixed int/float orders.
+//! - Calling arbitrary symbols with any number of register-class arguments (i8..u64, f32/f64,
+//!   bool, pointer, cstring, function-pointer), including mixed int/float orders.
 //! - `ptr`, `read.*`, `CString`, `toArrayBuffer`, `toBuffer`, `CFunction`.
-//! - `JSCallback` for integer/pointer-class signatures (the qsort-comparator family), re-entering
-//!   JS on the loop thread.
+//! - `JSCallback` with up to 16 integer, pointer or floating-point arguments, re-entering JS on the
+//!   loop thread.
 //!
 //! # What honestly throws
-//! - `>8` arguments, struct-by-value, and varargs (no register-class lowering exists here).
-//! - `JSCallback` with floating-point arguments/return, or invoked from a foreign thread.
+//! - Struct-by-value and varargs (no register-class lowering exists here).
+//! - `JSCallback` invoked from a foreign thread, or on a target without native thunks.
 //! - `cc` (runtime C compilation) and `viewSource`.
 //!
 //! # Safety
-//! Every call speaks a raw C ABI over a `transmute`d pointer, so this module is unavoidably
-//! `unsafe`. Like N-API (`napi.rs`), JSCallback re-entry recovers `&mut Ctx` from a thread-local
-//! raw pointer set for the duration of an outgoing native call; the engine is single-threaded, so
-//! the nested borrow is sound as long as callbacks stay on the loop thread (enforced: a null
-//! thread-local means "no live call context" and the callback returns 0 rather than fault).
+//! Every call speaks a raw C ABI over generated code, so this module is unavoidably `unsafe`. Like
+//! N-API (`napi.rs`), JSCallback re-entry recovers `&mut Ctx` from a thread-local raw pointer set
+//! for the duration of an outgoing native call; the engine is single-threaded, so the nested
+//! borrow is sound as long as callbacks stay on the loop thread (enforced: a null thread-local
+//! means "no live call context" and the callback returns 0 rather than fault).
 
-#![allow(clippy::missing_transmute_annotations)]
 #![allow(clippy::too_many_arguments)]
 
 use std::cell::Cell;
-use std::os::raw::c_void;
+use std::collections::HashMap;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lumen::embed::OpError;
 use lumen_bind::NativeError;
+use lumen_codegen::ffi::{self, CallThunk, Thunk};
+use lumen_codegen::ir::{Signature, Type};
 use lumen_host::{Ctx, Value};
 
 use crate::dylib::DynLib;
 
 pub(crate) use bindings::Module;
-
-/// One floating-point argument, carrying its declared width so the trampoline can place the right
-/// bit pattern in the SIMD register.
-#[derive(Clone, Copy)]
-pub enum FArg {
-    F32(f32),
-    F64(f64),
-}
-
-#[cfg_attr(all(windows, target_arch = "x86_64"), allow(dead_code))]
-impl FArg {
-    #[inline]
-    fn f32v(self) -> f32 {
-        match self {
-            FArg::F32(x) => x,
-            FArg::F64(x) => x as f32,
-        }
-    }
-    #[inline]
-    fn f64v(self) -> f64 {
-        match self {
-            FArg::F64(x) => x,
-            FArg::F32(x) => x as f64,
-        }
-    }
-}
-
-/// Bitmask of which float arguments are `f64` (bit *i* set ⇒ argument *i* is `f64`).
-#[cfg_attr(all(windows, target_arch = "x86_64"), allow(dead_code))]
-#[inline]
-fn fmask(floats: &[FArg]) -> u32 {
-    let mut m = 0u32;
-    for (i, f) in floats.iter().enumerate() {
-        if matches!(f, FArg::F64(_)) {
-            m |= 1 << i;
-        }
-    }
-    m
-}
-
-/// Win64: rebuild the positional argument slots from the int/float streams. `fpos` bit *p* set
-/// means argument *p* is a float; a float slot holds its own bits (`f32` zero-extended), which is
-/// what both the XMM register and the 8-byte stack slot of that position must carry.
-#[cfg(all(windows, target_arch = "x86_64"))]
-#[inline]
-fn win64_slots(ints: &[u64], floats: &[FArg], fpos: u32) -> (usize, [u64; MAX_ARGS]) {
-    let n = ints.len() + floats.len();
-    let mut a = [0u64; MAX_ARGS];
-    let (mut i, mut f) = (ints.iter(), floats.iter());
-    for (p, slot) in a.iter_mut().enumerate().take(n) {
-        *slot = if fpos & (1 << p) != 0 {
-            match f.next() {
-                Some(FArg::F32(x)) => x.to_bits() as u64,
-                Some(FArg::F64(x)) => x.to_bits(),
-                None => 0,
-            }
-        } else {
-            i.next().copied().unwrap_or(0)
-        };
-    }
-    (n, a)
-}
-
-// The generated `call_int`/`call_f32`/`call_f64` dispatchers and the `JSCB_THUNKS` pool. Each takes
-// `fpos`, the bitmask of argument positions that are floats (used by the Win64 table only).
-include!(concat!(env!("OUT_DIR"), "/ffi_trampolines.rs"));
-
-/// Must match `build.rs`.
-const MAX_ARGS: usize = 8;
-const JSCB_POOL: usize = 16;
 
 // ---- FFIType numeric codes (verbatim from bun_ffi.js / Bun v1.2.21) ---------------------------
 
@@ -150,29 +80,76 @@ fn is_pointer(code: u8) -> bool {
     )
 }
 
+/// The lowered parameter type of an FFI type: 64-bit integers and pointers are `I64`, narrower
+/// integers and `bool` are `I32`.
+fn lowered(code: u8) -> Type {
+    match code {
+        T_F32 => Type::F32,
+        T_F64 => Type::F64,
+        T_I64 | T_U64 | T_I64_FAST | T_U64_FAST => Type::I64,
+        _ if is_pointer(code) => Type::I64,
+        _ => Type::I32,
+    }
+}
+
+/// The lowered result type of an FFI type, or none for `void`. Integer results are read as full
+/// registers; `marshal_return` keeps the declared width.
+fn lowered_result(code: u8) -> Option<Type> {
+    match code {
+        T_VOID => None,
+        T_F32 => Some(Type::F32),
+        T_F64 => Some(Type::F64),
+        _ => Some(Type::I64),
+    }
+}
+
+fn type_tag(ty: Type) -> u8 {
+    match ty {
+        Type::I32 => 0,
+        Type::I64 => 1,
+        Type::F32 => 2,
+        Type::F64 => 3,
+        Type::V128 => 4,
+    }
+}
+
+/// The forward thunk for functions taking `arg_codes` and returning `ret_code`, compiled on first
+/// use and cached on its lowered signature.
+fn forward_thunk(st: &mut FfiState, arg_codes: &[u8], ret_code: u8) -> Result<CallThunk, String> {
+    let params: Vec<Type> = arg_codes.iter().map(|&c| lowered(c)).collect();
+    let result = lowered_result(ret_code);
+    let mut key: Vec<u8> = params.iter().map(|&t| type_tag(t)).collect();
+    key.push(result.map_or(u8::MAX, type_tag));
+    if let Some(thunk) = st.forward.get(&key) {
+        return Ok(thunk.as_call());
+    }
+    let thunk = ffi::call_thunk(&Signature::new(params, result.into_iter().collect()))?;
+    let call = thunk.as_call();
+    st.forward.insert(key, thunk);
+    Ok(call)
+}
+
 // ---- host state -------------------------------------------------------------------------------
 
 struct CbEntry {
     func: Value,
     arg_codes: Vec<u8>,
     ret_code: u8,
+    _thunk: Thunk,
 }
 
 /// Per-engine FFI state: opened libraries (kept mapped for the process lifetime, like N-API
-/// addons) and the JSCallback registry (a `[arity][slot]` matrix mirroring `JSCB_THUNKS`).
+/// addons), the compiled forward thunks and the JSCallback registry (indexed by callback id).
 #[derive(Default)]
 struct FfiState {
     libs: Vec<Option<DynLib>>,
-    callbacks: Vec<Vec<Option<CbEntry>>>,
+    forward: HashMap<Vec<u8>, Thunk>,
+    callbacks: Vec<Option<CbEntry>>,
 }
 
 fn ffi_state(ctx: &mut Ctx) -> &mut FfiState {
     if ctx.host_mut::<FfiState>().is_none() {
-        let mut st = FfiState::default();
-        st.callbacks = (0..=MAX_ARGS)
-            .map(|_| (0..JSCB_POOL).map(|_| None).collect())
-            .collect();
-        ctx.op_state().put(st);
+        ctx.op_state().put(FfiState::default());
     }
     ctx.host_mut::<FfiState>().unwrap()
 }
@@ -213,29 +190,18 @@ fn value_to_pointer(ctx: &mut Ctx, v: &Value) -> Result<u64, NativeError> {
     }
 }
 
-/// Marshal one JS argument into either the integer or float register stream, per its declared type.
-fn marshal_arg(
-    ctx: &mut Ctx,
-    code: u8,
-    v: &Value,
-    ints: &mut Vec<u64>,
-    floats: &mut Vec<FArg>,
-) -> Result<(), OpError> {
+/// Marshal one JS argument into its 8-byte slot, per its declared type: the raw bits of a float
+/// (an `f32` in the low four bytes), or the integer value (only the low bits of the declared width
+/// reach the callee, so wrapping matches Bun's `| 0`-style coercion).
+fn marshal_arg(ctx: &mut Ctx, code: u8, v: &Value) -> Result<u64, OpError> {
     if is_float(code) {
         let n = ctx.coerce_number(v)?;
-        floats.push(if code == T_F32 {
-            FArg::F32(n as f32)
-        } else {
-            FArg::F64(n)
-        });
-        return Ok(());
+        return Ok(if code == T_F32 { (n as f32).to_bits() as u64 } else { n.to_bits() });
     }
     if is_pointer(code) {
-        ints.push(value_to_pointer(ctx, v)?);
-        return Ok(());
+        return Ok(value_to_pointer(ctx, v)?);
     }
-    // Integer register class.
-    let bits = match code {
+    Ok(match code {
         T_I64 | T_U64 | T_I64_FAST | T_U64_FAST => match v {
             Value::BigInt(b) => b.to_i128_wrapping() as u64,
             _ => {
@@ -246,80 +212,38 @@ fn marshal_arg(
                 n as i64 as u64
             }
         },
-        _ => {
-            // char/i8/u8/i16/u16/i32/u32/bool: ToNumber then truncate; only the low bits of the
-            // declared width reach the callee, so wrapping matches Bun's `| 0`-style coercion.
-            let n = ctx.coerce_number(v)?;
-            n as i64 as u64
-        }
-    };
-    ints.push(bits);
-    Ok(())
+        _ => ctx.coerce_number(v)? as i64 as u64,
+    })
 }
 
-/// Decode a native return value (raw register bits) into the JS value the declared type implies.
-fn marshal_return(raw: RawRet, code: u8) -> Value {
+/// Decode a native return value (the raw result slot) into the JS value the declared type implies.
+fn marshal_return(raw: u64, code: u8) -> Value {
     match code {
         T_VOID => Value::Undefined,
-        T_CHAR | T_I8 => Value::Num((raw.int as u8 as i8) as f64),
-        T_U8 => Value::Num((raw.int as u8) as f64),
-        T_I16 => Value::Num((raw.int as u16 as i16) as f64),
-        T_U16 => Value::Num((raw.int as u16) as f64),
-        T_I32 => Value::Num((raw.int as u32 as i32) as f64),
-        T_U32 => Value::Num((raw.int as u32) as f64),
-        T_BOOL => Value::Bool(raw.int & 1 != 0),
-        T_I64 => Value::bigint_from_i128((raw.int as i64) as i128),
-        T_U64 => Value::bigint_from_u64(raw.int),
-        T_I64_FAST => Value::Num((raw.int as i64) as f64),
-        T_U64_FAST => Value::Num(raw.int as f64),
-        T_F32 => Value::Num(raw.f32 as f64),
-        T_F64 => Value::Num(raw.f64),
+        T_CHAR | T_I8 => Value::Num((raw as u8 as i8) as f64),
+        T_U8 => Value::Num((raw as u8) as f64),
+        T_I16 => Value::Num((raw as u16 as i16) as f64),
+        T_U16 => Value::Num((raw as u16) as f64),
+        T_I32 => Value::Num((raw as u32 as i32) as f64),
+        T_U32 => Value::Num((raw as u32) as f64),
+        T_BOOL => Value::Bool(raw & 1 != 0),
+        T_I64 => Value::bigint_from_i128((raw as i64) as i128),
+        T_U64 => Value::bigint_from_u64(raw),
+        T_I64_FAST => Value::Num((raw as i64) as f64),
+        T_U64_FAST => Value::Num(raw as f64),
+        T_F32 => Value::Num(f32::from_bits(raw as u32) as f64),
+        T_F64 => Value::Num(f64::from_bits(raw)),
         // A cstring return hands the raw address back so the JS wrapper can build a `CString`.
-        T_CSTRING => Value::Num(raw.int as f64),
+        T_CSTRING => Value::Num(raw as f64),
         // Other pointer returns are numbers, except a null pointer, which Bun surfaces as `null`.
         _ if is_pointer(code) => {
-            if raw.int == 0 {
+            if raw == 0 {
                 Value::Null
             } else {
-                Value::Num(raw.int as f64)
+                Value::Num(raw as f64)
             }
         }
-        _ => Value::Num(raw.int as f64),
-    }
-}
-
-/// The three return register classes a trampoline can produce.
-struct RawRet {
-    int: u64,
-    f32: f32,
-    f64: f64,
-}
-
-/// Run the trampoline for `(fnptr, ints, floats)` selecting the dispatcher by the return class.
-/// `fpos` has bit *p* set when argument *p* is a float.
-unsafe fn invoke_native(
-    fnptr: *const c_void,
-    ints: &[u64],
-    floats: &[FArg],
-    fpos: u32,
-    ret_code: u8,
-) -> RawRet {
-    match ret_code {
-        T_F32 => RawRet {
-            int: 0,
-            f32: call_f32(fnptr, ints, floats, fpos),
-            f64: 0.0,
-        },
-        T_F64 => RawRet {
-            int: 0,
-            f32: 0.0,
-            f64: call_f64(fnptr, ints, floats, fpos),
-        },
-        _ => RawRet {
-            int: call_int(fnptr, ints, floats, fpos),
-            f32: 0.0,
-            f64: 0.0,
-        },
+        _ => Value::Num(raw as f64),
     }
 }
 
@@ -427,31 +351,26 @@ mod bindings {
     /// `__ffi.call(fnPtr, retCode, [argCodes], [args])` - marshal, trampoline, and marshal back.
     #[op(coerce, name = "call")]
     fn op_call(ctx: &mut Ctx, fnptr: Value, ret_code: f64, codes: Value, vals: Value) -> Result<Value, OpError> {
-        let fnptr = value_to_pointer(ctx, &fnptr)? as *const c_void;
+        let fnptr = value_to_pointer(ctx, &fnptr)?;
         let ret_code = ret_code as u8;
         let n = arr_len(ctx, &codes);
-        if n > MAX_ARGS {
-            return Err(plain_error(format!(
-                "bun:ffi call with {n} arguments is not supported in lumen (max {MAX_ARGS}; struct-by-value and varargs are unsupported)"
-            ))
-            .into());
-        }
 
-        let mut ints: Vec<u64> = Vec::with_capacity(n);
-        let mut floats: Vec<FArg> = Vec::with_capacity(n);
-        let mut fpos = 0u32;
+        let mut arg_codes: Vec<u8> = Vec::with_capacity(n);
+        let mut slots: Vec<u64> = Vec::with_capacity(n);
         for i in 0..n {
             let code = ctx.member_get(&codes, &i.to_string())?.as_num_opt().unwrap_or(0.0) as u8;
-            if is_float(code) {
-                fpos |= 1 << i;
-            }
             let v = ctx.member_get(&vals, &i.to_string())?;
-            marshal_arg(ctx, code, &v, &mut ints, &mut floats)?;
+            slots.push(marshal_arg(ctx, code, &v)?);
+            arg_codes.push(code);
         }
+        let thunk = forward_thunk(ffi_state(ctx), &arg_codes, ret_code).map_err(plain_error)?;
 
         // Publish the engine pointer so a JSCallback fired *during* this call can re-enter JS.
         let prev = CURRENT_CTX.with(|c| c.replace(ctx as *mut Ctx));
-        let raw = unsafe { invoke_native(fnptr, &ints, &floats, fpos, ret_code) };
+        let mut raw = 0u64;
+        // SAFETY: the thunk was compiled for exactly these argument and result types, `slots`
+        // holds one slot per argument, and `fnptr` is the address the script says has that signature.
+        unsafe { thunk(fnptr, slots.as_ptr(), &mut raw) };
         CURRENT_CTX.with(|c| c.set(prev));
 
         Ok(marshal_return(raw, ret_code))
@@ -539,8 +458,7 @@ mod bindings {
         copy_native(ctx, base, off, len)
     }
 
-    /// `__ffi.registerCallback(fn, [argCodes], retCode)` -> `[thunkPtr, id]`, or an honest throw
-    /// for signatures the pooled integer-only thunks can't serve.
+    /// `__ffi.registerCallback(fn, [argCodes], retCode)` -> `[thunkPtr, id]`.
     #[op(coerce, name = "registerCallback")]
     fn op_register_callback(ctx: &mut Ctx, func: Value, codes: Value, ret_code: Option<f64>) -> Result<Vec<f64>, OpError> {
         if !func.is_callable() {
@@ -549,42 +467,61 @@ mod bindings {
         let ret_code = ret_code.unwrap_or(f64::from(T_VOID)) as u8;
 
         let n = arr_len(ctx, &codes);
-        if n > MAX_ARGS {
-            return Err(plain_error(format!("bun:ffi JSCallback with {n} arguments is not supported in lumen (max {MAX_ARGS})")).into());
-        }
         let mut arg_codes = Vec::with_capacity(n);
         for i in 0..n {
-            let code = ctx.member_get(&codes, &i.to_string())?.as_num_opt().unwrap_or(0.0) as u8;
-            if is_float(code) {
-                return Err(plain_error("bun:ffi JSCallback with floating-point arguments is not supported in lumen").into());
-            }
-            arg_codes.push(code);
-        }
-        if is_float(ret_code) {
-            return Err(plain_error("bun:ffi JSCallback with a floating-point return is not supported in lumen").into());
+            arg_codes.push(ctx.member_get(&codes, &i.to_string())?.as_num_opt().unwrap_or(0.0) as u8);
         }
 
         let st = ffi_state(ctx);
-        let Some(k) = st.callbacks[n].iter().position(|c| c.is_none()) else {
-            return Err(plain_error(format!("bun:ffi JSCallback pool exhausted ({JSCB_POOL} live callbacks of arity {n})")).into());
-        };
-        st.callbacks[n][k] = Some(CbEntry { func, arg_codes, ret_code });
-        Ok(vec![jscb_thunk_ptr(n, k) as usize as f64, (n * JSCB_POOL + k) as f64])
+        let id = st.callbacks.iter().position(|c| c.is_none()).unwrap_or(st.callbacks.len());
+        let sig = Signature::new(arg_codes.iter().map(|&c| lowered(c)).collect(), if ret_code == T_VOID { Vec::new() } else { vec![lowered(ret_code)] });
+        let thunk = ffi::callback_thunk(&sig, id as u64, jscb_entry).map_err(plain_error)?;
+        let entry = CbEntry { func, arg_codes, ret_code, _thunk: thunk };
+        let ptr = entry._thunk.entry() as f64;
+        if id == st.callbacks.len() {
+            st.callbacks.push(Some(entry));
+        } else {
+            st.callbacks[id] = Some(entry);
+        }
+        Ok(vec![ptr, id as f64])
     }
 
-    /// `__ffi.unregisterCallback(id)` - free a JSCallback slot.
+    /// `__ffi.unregisterCallback(id)` - free a JSCallback and its thunk.
     #[op(coerce, name = "unregisterCallback")]
     fn op_unregister_callback(ctx: &mut Ctx, id: f64) {
-        let (n, k) = (id as usize / JSCB_POOL, id as usize % JSCB_POOL);
-        if let Some(slot) = ffi_state(ctx).callbacks.get_mut(n).and_then(|row| row.get_mut(k)) {
+        if let Some(slot) = ffi_state(ctx).callbacks.get_mut(id as usize) {
             *slot = None;
         }
     }
 }
 
-/// Forward a native invocation of thunk `(n, k)` into its registered JS function. Called from the
-/// generated `extern "C"` thunks; re-enters the engine via the thread-local call context.
-fn jscb_dispatch(n: usize, k: usize, raw_args: &[u64]) -> u64 {
+
+/// What every callback thunk calls: the callback's registry id, then its raw argument words.
+unsafe extern "C" fn jscb_entry(
+    id: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    a7: u64,
+    a8: u64,
+    a9: u64,
+    a10: u64,
+    a11: u64,
+    a12: u64,
+    a13: u64,
+    a14: u64,
+    a15: u64,
+) -> u64 {
+    jscb_dispatch(id as usize, &[a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15])
+}
+
+/// Forward a native invocation of callback `id` into its registered JS function. Re-enters the
+/// engine via the thread-local call context.
+fn jscb_dispatch(id: usize, raw_args: &[u64]) -> u64 {
     let ptr = CURRENT_CTX.with(|c| c.get());
     if ptr.is_null() {
         // No live call context: a foreign thread invoked us. We cannot safely touch the
@@ -595,17 +532,9 @@ fn jscb_dispatch(n: usize, k: usize, raw_args: &[u64]) -> u64 {
     // and is not using `&mut Ctx` while the callee runs (mirrors the N-API re-entry contract).
     let ctx = unsafe { &mut *ptr };
 
-    let (func, arg_codes, ret_code) = {
-        let st = ffi_state(ctx);
-        match st
-            .callbacks
-            .get(n)
-            .and_then(|r| r.get(k))
-            .and_then(|c| c.as_ref())
-        {
-            Some(e) => (e.func.clone(), e.arg_codes.clone(), e.ret_code),
-            None => return 0,
-        }
+    let (func, arg_codes, ret_code) = match ffi_state(ctx).callbacks.get(id).and_then(|c| c.as_ref()) {
+        Some(e) => (e.func.clone(), e.arg_codes.clone(), e.ret_code),
+        None => return 0,
     };
 
     let mut js_args = Vec::with_capacity(arg_codes.len());
@@ -627,8 +556,8 @@ fn jscb_dispatch(n: usize, k: usize, raw_args: &[u64]) -> u64 {
     }
 }
 
-/// Present a raw integer-register argument to the JS callback as Bun would: pointers as numbers
-/// (0 ⇒ null), 64-bit ints as BigInt, narrower ints as numbers, bool as boolean.
+/// Present a raw argument word to the JS callback as Bun would: pointers as numbers (0 => null),
+/// 64-bit ints as BigInt, narrower ints and floats as numbers, bool as boolean.
 fn cb_arg_to_value(raw: u64, code: u8) -> Value {
     if is_pointer(code) {
         return if raw == 0 {
@@ -647,14 +576,20 @@ fn cb_arg_to_value(raw: u64, code: u8) -> Value {
         T_BOOL => Value::Bool(raw & 1 != 0),
         T_I64 | T_I64_FAST => Value::bigint_from_i128((raw as i64) as i128),
         T_U64 | T_U64_FAST => Value::bigint_from_u64(raw),
+        T_F32 => Value::Num(f32::from_bits(raw as u32) as f64),
+        T_F64 => Value::Num(f64::from_bits(raw)),
         _ => Value::Num(raw as f64),
     }
 }
 
-/// Reduce a JS callback's return value to the raw register bits the native caller expects.
+/// Reduce a JS callback's return value to the raw word the thunk narrows to the declared result.
 fn cb_return_to_raw(ctx: &mut Ctx, v: &Value, ret_code: u8) -> u64 {
     if ret_code == T_VOID {
         return 0;
+    }
+    if is_float(ret_code) {
+        let n = ctx.coerce_number(v).unwrap_or(0.0);
+        return if ret_code == T_F32 { (n as f32).to_bits() as u64 } else { n.to_bits() };
     }
     if is_pointer(ret_code) {
         return value_to_pointer(ctx, v).unwrap_or(0);
@@ -668,11 +603,11 @@ fn cb_return_to_raw(ctx: &mut Ctx, v: &Value, ret_code: u8) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    //! Exercise the generated trampolines directly against real libc symbols — no engine needed.
-    //! This validates the ABI-class dispatch (including the integers-first reordering) on the host
-    //! architecture, which is the whole point of the monomorphization.
+    //! Exercise the forward thunks directly against real libc symbols, no engine needed. This
+    //! validates the lowering and the slot encoding on the host architecture.
     use super::*;
     use crate::dylib::DynLib;
+    use std::os::raw::c_void;
 
     /// The system C (and math) library that carries `strlen`/`pow`/`ldexp`/`getpid`.
     fn libc() -> DynLib {
@@ -689,13 +624,32 @@ mod tests {
         lib.symbol(name).unwrap_or_else(|| panic!("resolve {name}")) as *const c_void
     }
 
+    /// Calls `f` as `op_call` does: one `(code, slot)` pair per argument; the raw result slot.
+    fn call(f: *const c_void, args: &[(u8, u64)], ret_code: u8) -> u64 {
+        let codes: Vec<u8> = args.iter().map(|a| a.0).collect();
+        let slots: Vec<u64> = args.iter().map(|a| a.1).collect();
+        let mut st = FfiState::default();
+        let thunk = forward_thunk(&mut st, &codes, ret_code).expect("thunk");
+        let mut ret = 0u64;
+        // SAFETY: `f` has the signature the codes describe and `slots` holds one slot per argument.
+        unsafe { thunk(f as u64, slots.as_ptr(), &mut ret) };
+        ret
+    }
+
+    fn f64_slot(x: f64) -> (u8, u64) {
+        (T_F64, x.to_bits())
+    }
+
+    fn f32_slot(x: f32) -> (u8, u64) {
+        (T_F32, x.to_bits() as u64)
+    }
+
     #[test]
     fn call_int_strlen() {
         let lib = libc();
         let f = sym(&lib, "strlen");
         let s = std::ffi::CString::new("hello, ffi").unwrap();
-        let n = unsafe { call_int(f, &[s.as_ptr() as u64], &[], 0) };
-        assert_eq!(n, 10);
+        assert_eq!(call(f, &[(T_PTR, s.as_ptr() as u64)], T_U64), 10);
     }
 
     #[test]
@@ -706,35 +660,33 @@ mod tests {
             Some(p) => p as *const c_void,
             None => return, // platform without a directly-resolvable getpid: skip
         };
-        let pid = unsafe { call_int(f, &[], &[], 0) } as i32;
-        assert_eq!(pid, std::process::id() as i32);
+        assert_eq!(call(f, &[], T_I32) as u32 as i32, std::process::id() as i32);
     }
 
     #[test]
     fn call_f64_pow_all_float() {
         let lib = libc();
         let f = sym(&lib, "pow");
-        let r = unsafe { call_f64(f, &[], &[FArg::F64(2.0), FArg::F64(10.0)], 0b11) };
-        assert_eq!(r, 1024.0);
+        let r = call(f, &[f64_slot(2.0), f64_slot(10.0)], T_F64);
+        assert_eq!(f64::from_bits(r), 1024.0);
     }
 
     #[test]
-    fn call_f64_ldexp_reorders_int_ahead_of_float() {
+    fn call_f64_ldexp_mixes_classes() {
         // ldexp(double x, int exp) mixes classes: `exp` must reach an integer register and `x` a
         // float register (SysV/AAPCS by class count, Win64 by position). ldexp(3.0, 4) = 48.
         let lib = libc();
         let f = sym(&lib, "ldexp");
-        let r = unsafe { call_f64(f, &[4u64], &[FArg::F64(3.0)], 0b01) };
-        assert_eq!(r, 48.0);
+        let r = call(f, &[f64_slot(3.0), (T_I32, 4)], T_F64);
+        assert_eq!(f64::from_bits(r), 48.0);
     }
 
     #[test]
     fn call_int_masks_narrow_return() {
-        // labs(-5) -> 5 (i64). Verifies a signed integer return round-trips through the u64 path.
+        // labs(-5) -> 5 (i64). Verifies a signed integer return round-trips through the raw slot.
         let lib = libc();
         let f = sym(&lib, "labs");
-        let r = unsafe { call_int(f, &[(-5i64) as u64], &[], 0) } as i64;
-        assert_eq!(r, 5);
+        assert_eq!(call(f, &[(T_I64, (-5i64) as u64)], T_I64) as i64, 5);
     }
 
     extern "C" fn mixed7(a: f64, b: i32, c: f32, d: u64, e: f64, g: f32, h: i8) -> f64 {
@@ -748,44 +700,42 @@ mod tests {
     extern "C" fn mixed_f32(a: i32, b: f32, c: f32, d: i64, e: f32) -> f32 {
         a as f32 + b * 2.0 + c * 4.0 + d as f32 * 8.0 + e * 16.0
     }
-
-    #[test]
-    fn call_mixed_positions_widths_and_stack_slots() {
-        // Interleaved classes and widths across register and stack positions, called through the
-        // trampolines exactly as `op_call` does (int/float streams + float-position mask).
-        let r = unsafe {
-            call_f64(
-                mixed7 as *const c_void,
-                &[2, 4, (-1i64) as u64],
-                &[
-                    FArg::F64(1.0),
-                    FArg::F32(3.0),
-                    FArg::F64(5.0),
-                    FArg::F32(6.0),
-                ],
-                0b0110101,
-            )
-        };
-        assert_eq!(r, 1.0 + 20.0 + 300.0 + 4e3 + 5e4 + 6e5 - 1e6);
-        let r = unsafe {
-            call_f32(
-                mixed_f32 as *const c_void,
-                &[1, 3],
-                &[FArg::F32(0.5), FArg::F32(0.25), FArg::F32(2.0)],
-                0b10110,
-            )
-        };
-        assert_eq!(r, 1.0 + 1.0 + 1.0 + 24.0 + 32.0);
+    extern "C" fn sum10(a: i64, b: f64, c: i32, d: f64, e: i64, f: f64, g: i32, h: f64, i: i64, j: f64) -> f64 {
+        a as f64 + b + c as f64 + d + e as f64 + f + g as f64 + h + i as f64 + j
     }
 
     #[test]
-    fn fmask_encodes_widths() {
-        assert_eq!(fmask(&[]), 0);
-        assert_eq!(fmask(&[FArg::F32(0.0)]), 0);
-        assert_eq!(fmask(&[FArg::F64(0.0)]), 1);
-        assert_eq!(
-            fmask(&[FArg::F32(0.0), FArg::F64(0.0), FArg::F32(0.0)]),
-            0b010
+    fn call_mixed_positions_widths_and_stack_slots() {
+        // Interleaved classes and widths across register and stack positions.
+        let r = call(
+            mixed7 as *const c_void,
+            &[f64_slot(1.0), (T_I32, 2), f32_slot(3.0), (T_U64, 4), f64_slot(5.0), f32_slot(6.0), (T_I8, (-1i64) as u64)],
+            T_F64,
         );
+        assert_eq!(f64::from_bits(r), 1.0 + 20.0 + 300.0 + 4e3 + 5e4 + 6e5 - 1e6);
+        let r = call(
+            mixed_f32 as *const c_void,
+            &[(T_I32, 1), f32_slot(0.5), f32_slot(0.25), (T_I64, 3), f32_slot(2.0)],
+            T_F32,
+        );
+        assert_eq!(f32::from_bits(r as u32), 1.0 + 1.0 + 1.0 + 24.0 + 32.0);
+    }
+
+    #[test]
+    fn call_more_than_eight_arguments() {
+        let args: Vec<(u8, u64)> = (1..=10)
+            .map(|i| if i % 2 == 0 { f64_slot(i as f64) } else { (T_I64, i as u64) })
+            .collect();
+        let r = call(sum10 as *const c_void, &args, T_F64);
+        assert_eq!(f64::from_bits(r), 55.0);
+    }
+
+    #[test]
+    fn forward_thunks_are_cached_per_signature() {
+        let mut st = FfiState::default();
+        forward_thunk(&mut st, &[T_I32, T_U32], T_I64).unwrap();
+        forward_thunk(&mut st, &[T_CHAR, T_BOOL], T_U64).unwrap();
+        forward_thunk(&mut st, &[T_F32], T_VOID).unwrap();
+        assert_eq!(st.forward.len(), 2);
     }
 }

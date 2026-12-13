@@ -16,6 +16,7 @@ pub mod jit;
 pub mod lang;
 pub mod metadata;
 pub mod objects;
+pub mod pinvoke;
 pub mod runtime;
 pub mod translate;
 pub mod types;

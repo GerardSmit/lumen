@@ -433,9 +433,58 @@ pub fn set_errno(value: i32) {
     let _ = value;
 }
 
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetLastError() -> u32;
+    fn SetLastError(code: u32);
+}
+
+/// The calling thread's last system error as native code left it: `GetLastError()` on Windows,
+/// `errno` on Unix, 0 elsewhere.
+pub fn last_system_error() -> i32 {
+    #[cfg(windows)]
+    {
+        // SAFETY: reads the calling thread's last-error value.
+        unsafe { GetLastError() as i32 }
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: `errno_location` is the address of the calling thread's errno.
+        unsafe { *errno_location() }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        0
+    }
+}
+
+/// Sets the calling thread's last system error (`SetLastError` on Windows, `errno` on Unix).
+pub fn set_last_system_error(value: i32) {
+    #[cfg(windows)]
+    {
+        // SAFETY: writes the calling thread's last-error value.
+        unsafe { SetLastError(value as u32) }
+    }
+    #[cfg(not(windows))]
+    {
+        set_errno(value)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_system_error_round_trips() {
+        set_last_system_error(1234);
+        let got = last_system_error();
+        set_last_system_error(0);
+        if cfg!(any(unix, windows)) {
+            assert_eq!(got, 1234);
+        }
+    }
 
     #[test]
     fn maps_both_ways() {

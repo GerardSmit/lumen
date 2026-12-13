@@ -1,0 +1,15 @@
+clock positive: True
+pid matches: True
+length: 5
+ansi length: 3
+empty length: 0
+alpha: True False
+upper: Q
+double: 2.75
+long: 1234567890123
+short: -32767
+last error set: True
+win32 error same: True
+EntryPointNotFoundException
+DllNotFoundException
+still missing

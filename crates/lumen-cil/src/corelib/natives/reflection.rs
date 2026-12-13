@@ -91,7 +91,7 @@ pub(super) fn type_of_mt(rt: &mut CilCtx, p: usize) -> R<TypeId> {
 }
 
 /// The type of a `QCallTypeHandle` (the struct's `_handle` word).
-fn qcall_type(rt: &mut CilCtx, q: Addr) -> R<TypeId> {
+pub(super) fn qcall_type(rt: &mut CilCtx, q: Addr) -> R<TypeId> {
     if q.0 == 0 {
         return rt.null_ref();
     }
@@ -113,7 +113,7 @@ pub(super) fn set_out(out: Addr, v: &Value) {
 }
 
 /// The object an `ObjectHandleOnStack` / `StringHandleOnStack` refers to.
-fn slot_value(h: Addr) -> Value {
+pub(super) fn slot_value(h: Addr) -> Value {
     if h.0 == 0 {
         return Value::Null;
     }

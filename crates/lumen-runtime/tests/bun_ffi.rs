@@ -260,8 +260,8 @@ fn ffi_honest_throws() {
         const check = (label, fn) => { try { fn(); console.log(label, "NO-THROW"); } catch (e) { console.log(label, e.message); } };
         // string passed where a pointer is required (Bun parity)
         check("strArg", () => lib.symbols.strlen("hello"));
-        // float-typed JSCallback is unsupported
-        check("floatCb", () => new JSCallback(() => 0, { args: [F.f64], returns: F.i32 }));
+        // more native arguments than a callback thunk forwards
+        check("floatCb", () => new JSCallback(() => 0, { args: Array(17).fill(F.f64), returns: F.i32 }));
         check("viewSource", () => viewSource());
         "#);
     assert!(
@@ -269,7 +269,7 @@ fn ffi_honest_throws() {
         "got: {out}"
     );
     assert!(
-        out.contains("floatCb") && out.contains("floating-point"),
+        out.contains("floatCb") && out.contains("at most 16 native arguments"),
         "got: {out}"
     );
 }

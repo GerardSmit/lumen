@@ -347,6 +347,14 @@ collections, `StringBuilder`, `Convert`/`BitConverter`/`BinaryPrimitives`, `Rand
   `Vector*.IsHardwareAccelerated` and `IsKnownConstant` fold to false; `RuntimeHelpers.GetMethodTable`) and the
   `override <key>` entries. The P0 `Console` table (`corelib::legacy`) stays an override until CoreLib's
   `Console` runs; `LUMEN_CIL_REAL_CONSOLE=1` turns it off and runs the managed start-up.
+- **Application P/Invokes.** Imports of non-framework assemblies call the real native library
+  (`pinvoke/`, see *P/Invoke and native interop* in `csharp.md`); the framework's imports above never do. The
+  `Marshal` services that need the runtime's marshallers are natives in `natives/interop.rs`:
+  `QCall!MarshalNative_SizeOfHelper`, `GetFunctionPointerForDelegateInternal`,
+  `GetDelegateForFunctionPointerInternal`, and `override` entries for `Marshal.StructureToPtr`,
+  `PtrToStructureHelper` and `DestroyStructure` (CoreCLR's `LayoutTypeMarshalerMethods` stubs). `AllocHGlobal`
+  is the existing `kernel32!LocalAlloc` native (Lumen's allocator), and native code must not free that memory with
+  the system allocator.
 - **Natives** are `lumen_bind` ops with `rename(cil = "<key>")` in `corelib/natives/` (`math`, `sys`, `win`,
   `runtime`, `intrinsics`) through the CIL host in `bind.rs`. `lumen-cil --icalls` lists every internal call of
   the loaded CoreLib as `ok` or `MISSING` (849 in the Windows 11.0.1 image).

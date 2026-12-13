@@ -12,6 +12,7 @@ pub mod builder;
 pub mod cfg;
 pub mod divmagic;
 pub mod eval;
+pub mod ffi;
 pub mod guard;
 pub mod interp;
 pub mod ir;

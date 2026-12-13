@@ -16,6 +16,7 @@ use crate::bind::Table;
 use crate::heap::NativeEntry;
 
 mod exception;
+mod interop;
 mod intrinsics;
 mod math;
 mod methodinfo;
@@ -31,6 +32,7 @@ fn table() -> &'static Table {
     TABLE.get_or_init(|| {
         let mut t = Table::new();
         exception::install(&mut t);
+        interop::install(&mut t);
         intrinsics::install(&mut t);
         math::install(&mut t);
         methodinfo::install(&mut t);
@@ -85,7 +87,8 @@ pub fn find_for(native: Option<&str>, signature_key: &str, bare_key: &str) -> Op
 }
 
 pub use runtime::exit_code;
-pub(crate) use runtime::sleep_running;
+pub(crate) use runtime::{sleep_running, store_last_pinvoke_error};
+pub(crate) use sys::{last_error as emulated_system_error, set_last_error as set_emulated_system_error};
 
 #[cfg(test)]
 mod tests {

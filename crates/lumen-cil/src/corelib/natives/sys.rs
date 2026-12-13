@@ -18,11 +18,11 @@ thread_local! {
     static NEXT_ALIAS: Cell<isize> = const { Cell::new(0x100) };
 }
 
-pub(super) fn set_last_error(e: i32) {
+pub(crate) fn set_last_error(e: i32) {
     ERRNO.with(|c| c.set(e));
 }
 
-pub(super) fn last_error() -> i32 {
+pub(crate) fn last_error() -> i32 {
     ERRNO.with(Cell::get)
 }
 
