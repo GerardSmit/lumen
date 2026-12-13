@@ -92,7 +92,9 @@ pub struct JitFrame<V, H, C, T> {
 // ---- tier thresholds and states --------------------------------------------------------------
 
 /// Backward jumps a code unit takes between looks at its loops (a power of two, minus one).
-pub const TICK_MASK: u32 = (1 << 10) - 1;
+/// Higher in the browser, where a compile is a WebAssembly module round trip through the
+/// embedder (about 0.15 ms against tens of microseconds natively).
+pub const TICK_MASK: u32 = if cfg!(target_family = "wasm") { (1 << 12) - 1 } else { (1 << 10) - 1 };
 /// Entry-guard failures (a local changed kind) before a unit is recompiled for the new kinds.
 pub const MAX_ENTRY_FAILS: u32 = 16;
 /// Compilations a unit gets before it stays interpreted.
@@ -104,7 +106,8 @@ pub const CALL_MASK: u32 = (1 << 10) - 1;
 /// Calls per bytecode op a function makes before its first compile: compiling costs tens of
 /// microseconds per op while interpreting one costs tens of nanoseconds, so a large function,
 /// which runs only part of its ops per call, needs proportionally more calls.
-pub const FN_CALLS_PER_OP: u32 = 16;
+/// Four times as many in the browser (see [`TICK_MASK`]).
+pub const FN_CALLS_PER_OP: u32 = if cfg!(target_family = "wasm") { 64 } else { 16 };
 /// Resume exits at one pc before its speculation there is widened.
 pub const DEOPT_LIMIT: u32 = 32;
 /// Eviction rounds after a failed executable allocation (each frees twice the bytes asked).

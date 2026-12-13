@@ -17,7 +17,8 @@ lumen-common = { path = "../lumen-common" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
 
-[target.'cfg(all(any(not(unix), target_os = "android"), not(target_os = "none")))'.dependencies]
+# No native trust store in the browser (wasm32): the bundled Mozilla roots serve there.
+[target.'cfg(all(any(not(unix), target_os = "android"), not(target_os = "none"), not(target_family = "wasm")))'.dependencies]
 rustls-native-certs = "0.8"
 
 [dev-dependencies]

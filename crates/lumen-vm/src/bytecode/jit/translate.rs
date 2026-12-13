@@ -8,7 +8,7 @@ use lumen_codegen::{
 use super::analyze::{self, Analysis, Assume, Kind, RegSet};
 use super::helpers::{self, arith_index};
 use super::layout::{layout, Layout};
-use super::{off, ExtJit, Int32Op, JitSpec, Truth, EXIT_DONE, EXIT_SUSPEND, STATUS_SUSPEND};
+use super::{off, ExtJit, Int32Op, IntDivSpec, IntRound, JitSpec, Truth, EXIT_DONE, EXIT_SUSPEND, STATUS_SUSPEND};
 use crate::bytecode::insn::Insn;
 use crate::bytecode::op::{ArithOp, CmpOp, Op, CMP_NEGATE};
 use crate::bytecode::{Lang, Proto};
@@ -23,7 +23,6 @@ mod table;
 
 const VS: i32 = VALUE_LAYOUT.size as i32;
 const PAYLOAD: i32 = VALUE_LAYOUT.payload_offset as i32;
-const BOOL: i32 = VALUE_LAYOUT.bool_offset as i32;
 
 /// Returns of at most this many values with a frame of at most `MAX_FAST_CLEAR` registers
 /// finish inline when the caller wants exactly those values.
@@ -41,6 +40,9 @@ pub(crate) struct Hints<'a, V> {
     pub num_pcs: Vec<u32>,
     pub num_regs: [u64; 4],
     pub widen_regs: [u64; 4],
+    /// Pcs that kept leaving native code where nothing can be widened (see
+    /// `ProtoJit::exit_pcs`): loops containing one get no entry.
+    pub exit_pcs: Vec<u32>,
     /// Guard operands of unknown kinds as numbers (off for prototypes asked to run natively,
     /// which take the generic path instead and stay native).
     pub speculate: bool,
@@ -76,6 +78,8 @@ pub(crate) struct Rest {
     /// Call sites (`Sym::Site`).
     pub sites: u32,
     pub osr: Vec<u32>,
+    /// `(header, last backedge)` of the loops with an entry.
+    pub loops: Vec<(u32, u32)>,
     /// `(exit pc, read pc)` of the exits after typed reads that got no number, sorted.
     pub read_guards: Vec<(u32, u32, u32)>,
     pub guarded: Vec<u32>,
@@ -147,6 +151,7 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
     }
     let mut widen = h.widen_pcs.clone();
     widen.sort_unstable();
+    let h_exit_pcs = h.exit_pcs.clone();
     let mut ints = h.int_pcs.clone();
     ints.extend(analyze::int_seeds::<L>(p, &spec, h.regs));
     ints.sort_unstable();
@@ -256,10 +261,20 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
     read_guards.dedup();
     // A loop that leaves native code on every iteration (a generator's `yield`) would pay an
     // entry and an exit per iteration: it gets no entry and stays interpreted when resumed.
+    // So does a loop whose code kept leaving it at a pc that nothing can widen.
+    let mut loops = Vec::new();
     let osr = an
         .headers
         .iter()
-        .map(|&h| if analyze::exits_each_iteration(p, &an, h) { u32::MAX } else { h as u32 })
+        .map(|&h| {
+            let back = analyze::loop_back(&an, h).unwrap_or(h);
+            let exits = h_exit_pcs.iter().any(|&x| (h..=back).contains(&(x as usize)));
+            if exits || analyze::exits_each_iteration(p, &an, h) {
+                return u32::MAX;
+            }
+            loops.push((h as u32, back as u32));
+            h as u32
+        })
         .collect();
     Ok((
         func,
@@ -268,6 +283,7 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
             syms,
             sites: cells.len() as u32,
             osr,
+            loops,
             guarded,
             read_guards,
             entries,
@@ -305,6 +321,9 @@ fn classify(func: &mut Function, lay: &Layout) {
 }
 
 impl<L: Lang> Tr<'_, '_, L> {
+    /// The offset of a `bool`'s byte in the language's values.
+    const BOOL: i32 = <L::Value as VmValue>::BOOL_OFFSET as i32;
+
     // ---- constants, memory --------------------------------------------------------------
 
     fn i32c(&mut self, v: i64) -> V {
@@ -376,7 +395,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
     fn raw_bool(&mut self, r: usize, v: V) {
         let s = self.slots();
-        self.fb.store(MemKind::I32U8, s, v, Self::roff(r) + BOOL);
+        self.fb.store(MemKind::I32U8, s, v, Self::roff(r) + Self::BOOL);
         self.store_tag(r, <L::Value as VmValue>::BOOL_TAG);
     }
     fn is_tag(&mut self, tag: V, want: u8) -> V {
@@ -564,6 +583,15 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
     fn widened(&self, pc: usize) -> bool {
         self.widen.binary_search(&(pc as u32)).is_ok()
+    }
+    /// Whether the index register `r` of the numeric `for` at `pc` holds an integer: unboxed,
+    /// or boxed and guarded (integer feedback).
+    fn int_index(&self, r: usize, pc: usize) -> bool {
+        self.kind(r) == Kind::Int || (self.kind(r) == Kind::Boxed && self.int_fb(pc))
+    }
+    /// Whether `pc` speculates on integers (`Hints::int_pcs`).
+    fn int_fb(&self, pc: usize) -> bool {
+        self.ints.binary_search(&(pc as u32)).is_ok()
     }
     /// Write an unboxed register to its slot (which holds a trivially droppable value).
     fn sync(&mut self, r: usize) {
@@ -877,7 +905,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.fb.brif(is_b, bb, &[], next, &[]);
             self.fb.switch_to_block(bb);
             let s = self.slots();
-            let byte = self.fb.load(MemKind::I32U8, s, Self::roff(r) + BOOL);
+            let byte = self.fb.load(MemKind::I32U8, s, Self::roff(r) + Self::BOOL);
             self.fb.jump(join, &[byte]);
             self.fb.switch_to_block(next);
         }
@@ -1019,7 +1047,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                         Kind::Int => self.payload_i64(r),
                         _ => {
                             let s = self.slots();
-                            self.fb.load(MemKind::I32U8, s, Self::roff(r) + BOOL)
+                            self.fb.load(MemKind::I32U8, s, Self::roff(r) + Self::BOOL)
                         }
                     };
                     self.fb.def_var(var, v);
@@ -1521,14 +1549,14 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             Op::TailCall | Op::Varargs | Op::Yield => self.exit(pc, EXIT_RESUME),
             Op::MoveFrom | Op::MoveTo => return Err("wide register".into()),
-            Op::ForNPrep if analyze::int_loop(&self.kv, a, !self.widened(pc)) && self.kind(a + 2) == Kind::Int => {
+            Op::ForNPrep if analyze::int_loop(&self.kv, a, !self.widened(pc), self.int_fb(pc)) && self.int_index(a + 2, pc) => {
                 let lim = self.int_in(a, pc);
                 let step = self.int_in(a + 1, pc);
                 let i = self.int_in(a + 2, pc);
                 let go = self.int_in_range(step, i, lim);
                 self.branch(go, next, insn.target(pc).ok_or("for target")?);
             }
-            Op::ForNLoop if analyze::int_loop(&self.kv, a, !self.widened(pc)) && self.kind(a + 2) == Kind::Int => {
+            Op::ForNLoop if analyze::int_loop(&self.kv, a, !self.widened(pc), self.int_fb(pc)) && self.int_index(a + 2, pc) => {
                 let lim = self.int_in(a, pc);
                 let step = self.int_in(a + 1, pc);
                 let i = self.int_in(a + 2, pc);
@@ -1647,6 +1675,9 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// `R(a) = R(b) op R(c) / K(c)` (`Add`, `Sub`, `Mul`, their constant forms, `Neg`) on
     /// integers; an overflow resumes the interpreter at the op, which takes the slow path.
     fn int_arith(&mut self, pc: usize, op: Op, a: usize, b: usize, c: usize) -> Result<(), String> {
+        if let Some(d) = self.spec.int_div.filter(|d| d.covers(op)) {
+            return self.int_divide(pc, op, d, a, b, c);
+        }
         if self.spec.num_ints {
             return self.num_int_arith(pc, op, a, b, c);
         }
@@ -1737,6 +1768,52 @@ impl<L: Lang> Tr<'_, '_, L> {
         if let Some(ok) = ok {
             self.deopt_unless(ok, pc);
         }
+        self.store_int(a, z)
+    }
+
+    /// Integer `Mod` or quotient (`JitSpec::int_div`); a zero divisor or `MIN / -1` deopts.
+    fn int_divide(&mut self, pc: usize, op: Op, d: IntDivSpec, a: usize, b: usize, c: usize) -> Result<(), String> {
+        let x = self.int_in(b, pc);
+        let y = if analyze::is_k(op) {
+            let k = analyze::int_const::<L>(&self.spec, &self.p.consts[c]).ok_or("constant operand")?;
+            self.i64c(k)
+        } else {
+            self.int_in(c, pc)
+        };
+        let zero = self.i64c(0);
+        let nonzero = self.fb.icmp(IntCC::Ne, y, zero);
+        self.deopt_unless(nonzero, pc);
+        let rem = ArithOp::of(op) == Some(ArithOp::Mod);
+        if !rem {
+            let min = self.i64c(i64::MIN);
+            let minus1 = self.i64c(-1);
+            let xm = self.fb.icmp(IntCC::Eq, x, min);
+            let ym = self.fb.icmp(IntCC::Eq, y, minus1);
+            let ov = self.fb.binary(BinaryOp::Band, xm, ym);
+            let one = self.i32c(1);
+            let ok = self.fb.binary(BinaryOp::Bxor, ov, one);
+            self.deopt_unless(ok, pc);
+        }
+        let r = self.fb.binary(BinaryOp::Srem, x, y);
+        let q = (!rem).then(|| self.fb.binary(BinaryOp::Sdiv, x, y));
+        let z = match d.round {
+            IntRound::Trunc => q.unwrap_or(r),
+            IntRound::Floor => {
+                // The remainder is nonzero with the divisor's opposite sign: round down.
+                let rz = self.fb.icmp(IntCC::Ne, r, zero);
+                let sx = self.fb.binary(BinaryOp::Bxor, r, y);
+                let neg = self.fb.icmp(IntCC::Slt, sx, zero);
+                let adj = self.fb.binary(BinaryOp::Band, rz, neg);
+                let adj = self.fb.convert(ConvOp::Uext, Type::I64, adj);
+                match q {
+                    Some(q) => self.fb.binary(BinaryOp::Isub, q, adj),
+                    None => {
+                        let m = self.fb.binary(BinaryOp::Imul, adj, y);
+                        self.fb.binary(BinaryOp::Iadd, r, m)
+                    }
+                }
+            }
+        };
         self.store_int(a, z)
     }
 
@@ -2085,6 +2162,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             ExtJit::LeafRead { writes, leaf, read } => self.ext_leaf_read(pc, insn, writes, leaf, read)?,
             ExtJit::Int64 { op, dst, x, y } => self.int64(pc, insn, op, dst as usize, x as usize, y as usize)?,
             ExtJit::ToNum { dst, src } => self.to_num(pc, insn, dst as usize, src as usize)?,
+            ExtJit::Move { dst, src, deny } => self.ext_move(pc, insn, dst as usize, src as usize, deny)?,
         }
         Ok(())
     }
@@ -2117,6 +2195,44 @@ impl<L: Lang> Tr<'_, '_, L> {
         let z = self.fb.binary(bop, xv, yv);
         self.store_int(dst, z)?;
         self.fb.jump(join, &[]);
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        self.ext_call_into(pc, insn, dst)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
+        Ok(())
+    }
+
+    /// An [`ExtJit::Move`]: a move unless the source's tag is denied, else the extension op's helper.
+    fn ext_move(&mut self, pc: usize, insn: &Insn, dst: usize, src: usize, deny: u64) -> Result<(), String> {
+        if let Some(var) = self.var(src) {
+            let k = self.kind(src);
+            let t = match k {
+                Kind::Num => self.spec.num_tag,
+                Kind::Int => self.int_tag(),
+                _ => <L::Value as VmValue>::BOOL_TAG,
+            };
+            if deny >> t & 1 != 0 {
+                self.sync(src);
+                return self.ext_call_into(pc, insn, dst);
+            }
+            let v = self.fb.use_var(var);
+            return self.store_kind(dst, k, v);
+        }
+        self.boxed(dst)?;
+        let fast = self.fb.create_block();
+        let slow = self.fb.create_block();
+        let join = self.fb.create_block();
+        let t = self.tag(src);
+        let bad = self.in_mask(deny, t);
+        self.fb.brif(bad, slow, &[], fast, &[]);
+        self.fb.switch_to_block(fast);
+        self.move_boxed(dst, Src::Reg(src), pc, Fallback::Move(dst, src));
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
         self.ext_call_into(pc, insn, dst)?;
@@ -2214,7 +2330,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                     self.fb.fcmp(FloatCC::Eq, a, b)
                 } else {
                     let s = self.slots();
-                    let b = self.fb.load(MemKind::I32U8, s, Self::roff(o) + BOOL);
+                    let b = self.fb.load(MemKind::I32U8, s, Self::roff(o) + Self::BOOL);
                     self.fb.icmp(IntCC::Eq, a, b)
                 };
                 self.fb.jump(done, &[r]);
@@ -2328,8 +2444,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.brif(isb, bool_b, &[], word_b, &[]);
         self.fb.switch_to_block(bool_b);
         let s = self.slots();
-        let bx = self.fb.load(MemKind::I32U8, s, Self::roff(x) + BOOL);
-        let by = self.fb.load(MemKind::I32U8, s, Self::roff(y) + BOOL);
+        let bx = self.fb.load(MemKind::I32U8, s, Self::roff(x) + Self::BOOL);
+        let by = self.fb.load(MemKind::I32U8, s, Self::roff(y) + Self::BOOL);
         let r = self.fb.icmp(IntCC::Eq, bx, by);
         self.fb.jump(done, &[r]);
         self.fb.switch_to_block(word_b);
@@ -2569,7 +2685,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             Kind::Int => self.payload_i64(dst),
             Kind::Bool => {
                 let s = self.slots();
-                self.fb.load(MemKind::I32U8, s, Self::roff(dst) + BOOL)
+                self.fb.load(MemKind::I32U8, s, Self::roff(dst) + Self::BOOL)
             }
             k => return Err(format!("register {dst}: an extension result into {k:?}")),
         };
@@ -3389,7 +3505,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                         let t = self.i32c(tag as i64);
                         self.fb.store(MemKind::I32U8, s, t, dst * VS);
                     } else {
-                        self.fb.store(MemKind::I32U8, s, v, dst * VS + BOOL);
+                        self.fb.store(MemKind::I32U8, s, v, dst * VS + Self::BOOL);
                         let t = self.i32c(<L::Value as VmValue>::BOOL_TAG as i64);
                         self.fb.store(MemKind::I32U8, s, t, dst * VS);
                     }

@@ -127,6 +127,7 @@ pub fn live_objects() -> i64 {
 
 // SAFETY: `gc.scratch` is a `GcScratch` field; the default single slot class is used.
 unsafe impl GcPayload for Object {
+    type HandleAlign = ();
     const SCRATCH_OFFSET: usize = std::mem::offset_of!(Object, gc) + std::mem::offset_of!(GcCell, scratch);
 
     fn trace<V: Visitor<Self>>(&self, from: usize, _limit: usize, v: &mut V) -> Option<usize> {

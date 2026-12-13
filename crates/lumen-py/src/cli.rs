@@ -3,6 +3,7 @@
 use crate::limits::DEFAULT_INT_MAX_STR_DIGITS;
 use crate::object::Value;
 use crate::vm::{dict_get_str, dict_set_str, Interp};
+#[cfg(not(target_arch = "wasm32"))]
 use lumen_common::limits::Deadline;
 use std::io::{IsTerminal, Read};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -307,6 +308,7 @@ pub fn run_main(args: &[String]) -> i32 {
 }
 
 /// A watchdog thread raises the interpreter's interrupt when the budget runs out.
+#[cfg(not(target_arch = "wasm32"))]
 fn start_watchdog(it: &Interp, ms: u64) {
     let handle = it.interrupt_handle();
     Deadline::start(
@@ -319,3 +321,7 @@ fn start_watchdog(it: &Interp, ms: u64) {
     )
     .detach();
 }
+
+/// No threads on wasm32: `--timeout` is not enforced there.
+#[cfg(target_arch = "wasm32")]
+fn start_watchdog(_: &Interp, _: u64) {}

@@ -142,6 +142,7 @@ impl Lang for JsLang {
         }),
         int_tag: None,
         num_ints: true,
+        int_div: None,
         vector: None,
     });
 
@@ -219,7 +220,8 @@ impl Lang for JsLang {
             }
             ext::TO_KEY => return ExtJit::Pass { reg: a, tags: 1 << 4 | 1 << 6, // Num, Str
                 writes: range(a, 1) },
-            ext::LOAD_LOCAL => range(a, 1),
+            // A TDZ read: a plain move unless the slot holds `Empty` (tag 1).
+            ext::LOAD_LOCAL => return ExtJit::Move { dst: a, src: b, deny: 1 << 1 },
             ext::LOAD_NAME => return name_jit(range(a, 1), a),
             ext::LOAD_NAME_CALL => return name_jit(range(a, 2), a + 1),
             ext::STORE_NAME => return store_jit(a),

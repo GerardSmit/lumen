@@ -54,6 +54,7 @@ thread_local! {
 }
 
 unsafe impl GcPayload for Node {
+    type HandleAlign = ();
     const SCRATCH_OFFSET: usize = std::mem::offset_of!(Node, scratch);
     const SLOT_SIZES: &'static [usize] = &[
         std::mem::size_of::<GcBox<Node>>(),

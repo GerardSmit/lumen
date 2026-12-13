@@ -97,8 +97,8 @@ pub fn set_vm_jit(mode: &str) {
     });
 }
 
-/// Run JS functions compiled from now on on the shared register loop of lumen-vm (	rue) or
-/// the JS interpreter (alse).
+/// Run JS functions compiled from now on on the shared register loop of lumen-vm (`true`) or
+/// the JS interpreter (`false`).
 #[cfg(feature = "shared-loop")]
 #[wasm_bindgen(js_name = setJsSharedLoop)]
 pub fn set_js_shared_loop(on: bool) {
@@ -159,21 +159,114 @@ impl GdSession {
         rt.flush_raw();
         let failed = error.is_some() || rt.had_error;
         drop(rt);
-        let out = js_sys::Object::new();
-        let set = |k: &str, v: &JsValue| {
-            let _ = js_sys::Reflect::set(&out, &JsValue::from_str(k), v);
-        };
-        set("ok", &JsValue::from_bool(!failed));
-        if let Some(e) = error {
-            set("error", &JsValue::from_str(&e));
-        }
-        set("output", &JsValue::from_str(&lines.borrow()));
-        out.into()
+        let text = lines.borrow().clone();
+        run_result(!failed, error, &text)
     }
 }
 
 #[cfg(feature = "gdscript")]
 impl Default for GdSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// `{ ok, error?, output }`, the result of a script session's `run`.
+#[cfg(any(feature = "gdscript", feature = "luau", feature = "python"))]
+fn run_result(ok: bool, error: Option<String>, output: &str) -> JsValue {
+    let out = js_sys::Object::new();
+    let set = |k: &str, v: &JsValue| {
+        let _ = js_sys::Reflect::set(&out, &JsValue::from_str(k), v);
+    };
+    set("ok", &JsValue::from_bool(ok));
+    if let Some(e) = error {
+        set("error", &JsValue::from_str(&e));
+    }
+    set("output", &JsValue::from_str(output));
+    out.into()
+}
+
+/// Luau on the shared VM. Each `run` executes `src` as a fresh chunk on a fresh runtime.
+#[cfg(feature = "luau")]
+#[wasm_bindgen]
+pub struct LuauSession;
+
+#[cfg(feature = "luau")]
+#[wasm_bindgen]
+impl LuauSession {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> LuauSession {
+        init();
+        LuauSession
+    }
+
+    /// Returns `{ ok, error?, output }`: `output` is what the script printed.
+    pub fn run(&mut self, src: &str) -> JsValue {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let mut rt = lumen_luau::runtime::Runtime::new();
+        let bytes = Rc::new(RefCell::new(Vec::<u8>::new()));
+        let o = bytes.clone();
+        rt.output = Box::new(move |b| o.borrow_mut().extend_from_slice(b));
+        let r = rt.load(src.as_bytes(), "=main").and_then(|f| rt.run_main(f, &[]));
+        let error = r.err().map(|e| lumen_luau::cli::error_report(&rt, &e));
+        drop(rt);
+        let text = String::from_utf8_lossy(&bytes.borrow()).into_owned();
+        run_result(error.is_none(), error, &text)
+    }
+}
+
+#[cfg(feature = "luau")]
+impl Default for LuauSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Python on the shared VM. Each `run` executes `src` as `__main__` of a fresh interpreter.
+#[cfg(feature = "python")]
+#[wasm_bindgen]
+pub struct PySession;
+
+#[cfg(feature = "python")]
+struct PyCapture(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+
+#[cfg(feature = "python")]
+impl lumen_py::vm::Output for PyCapture {
+    fn write_stdout(&mut self, bytes: &[u8]) {
+        self.0.borrow_mut().extend_from_slice(bytes);
+    }
+    fn write_stderr(&mut self, bytes: &[u8]) {
+        self.0.borrow_mut().extend_from_slice(bytes);
+    }
+}
+
+#[cfg(feature = "python")]
+#[wasm_bindgen]
+impl PySession {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> PySession {
+        init();
+        PySession
+    }
+
+    /// Returns `{ ok, error?, output }`: `output` is what the script wrote to stdout and stderr.
+    pub fn run(&mut self, src: &str) -> JsValue {
+        let bytes = std::rc::Rc::new(std::cell::RefCell::new(Vec::<u8>::new()));
+        let mut it = lumen_py::vm::Interp::new();
+        it.set_output(Box::new(PyCapture(bytes.clone())));
+        it.set_argv(&[String::new()]);
+        let code = it.run_source(src, "<string>");
+        it.finalize_modules();
+        it.flush_out();
+        drop(it);
+        let text = String::from_utf8_lossy(&bytes.borrow()).into_owned();
+        run_result(code == 0, (code != 0).then(|| format!("exit status {code}")), &text)
+    }
+}
+
+#[cfg(feature = "python")]
+impl Default for PySession {
     fn default() -> Self {
         Self::new()
     }
@@ -197,7 +290,7 @@ impl Session {
         Session { engine }
     }
 
-    /// Turn this realm's JS JIT tiers off (alse) or back to the default (	rue).
+    /// Turn this realm's JS JIT tiers off (alse) or back to the default (`true`).
     #[wasm_bindgen(js_name = setJit)]
     pub fn set_jit(&mut self, on: bool) {
         self.engine.set_jit_mode(if on { lumen::JitMode::Hot } else { lumen::JitMode::Disabled });

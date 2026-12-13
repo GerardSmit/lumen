@@ -356,6 +356,7 @@ impl Drop for Obj {
 // SAFETY: `scratch` is a `GcScratch` field; the slot classes are multiples of the box alignment
 // and at least the size of the box.
 unsafe impl GcPayload for Obj {
+    type HandleAlign = ();
     const SCRATCH_OFFSET: usize = std::mem::offset_of!(Obj, scratch);
     const SLOT_SIZES: &'static [usize] = &SLOT_CLASSES;
 

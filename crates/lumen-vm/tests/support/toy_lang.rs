@@ -256,6 +256,7 @@ impl Lang for Toy {
         }),
         int_tag: if TOY_INT { Some(9) } else { None },
         num_ints: !TOY_INT,
+        int_div: None,
         vector: None,
     });
 
