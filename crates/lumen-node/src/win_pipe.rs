@@ -104,6 +104,53 @@ extern "system" {
     fn GetFileType(file: Handle) -> u32;
 }
 
+// The C runtime's descriptor table: `NODE_CHANNEL_FD` names a CRT descriptor, as in libuv, which
+// the child's CRT fills in from the parent's `STARTUPINFOW.lpReserved2` (see `win_spawn`).
+extern "C" {
+    fn _open_osfhandle(handle: Handle, flags: i32) -> i32;
+    fn _get_osfhandle(fd: i32) -> Handle;
+    fn _close(fd: i32) -> i32;
+}
+
+#[allow(clashing_extern_declarations)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCurrentProcess() -> Handle;
+    fn DuplicateHandle(
+        src_process: Handle,
+        src: Handle,
+        dst_process: Handle,
+        dst: *mut Handle,
+        access: u32,
+        inherit: Bool,
+        options: u32,
+    ) -> Bool;
+}
+
+const DUPLICATE_SAME_ACCESS: u32 = 2;
+const O_BINARY: i32 = 0x8000;
+const O_NOINHERIT: i32 = 0x80;
+
+/// Give `handle` a C runtime descriptor; the descriptor owns it from here on.
+pub fn crt_fd(handle: Handle) -> io::Result<i32> {
+    // SAFETY: `handle` is a valid handle the caller hands over.
+    let fd = unsafe { _open_osfhandle(handle, O_BINARY | O_NOINHERIT) };
+    if fd < 0 {
+        // SAFETY: the CRT did not take it, so it is still the caller's to close.
+        unsafe { CloseHandle(handle) };
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    Ok(fd)
+}
+
+/// Close a C runtime descriptor (and the handle it owns).
+pub fn close_crt_fd(fd: i32) {
+    if fd >= 0 {
+        // SAFETY: closing a descriptor number; a stale one fails harmlessly with EBADF.
+        unsafe { _close(fd) };
+    }
+}
+
 fn wide(path: &str) -> Vec<u16> {
     path.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -226,6 +273,38 @@ impl PipeStream {
         if st.closed && st.in_use == 0 {
             close_state(&mut st);
         }
+    }
+
+    /// Take over the overlapped pipe behind C runtime descriptor `fd` (an IPC channel end): the
+    /// pipe moves to a private, non-inheritable handle and `fd` is closed.
+    pub fn adopt_crt_fd(fd: i32) -> io::Result<PipeStream> {
+        // SAFETY: looks up a descriptor number; -1 (or -2) when it names nothing.
+        let handle = unsafe { _get_osfhandle(fd) };
+        if handle == INVALID_HANDLE_VALUE || handle == -2 {
+            return Err(io::Error::from_raw_os_error(6));
+        }
+        // SAFETY: `handle` is open (the CRT owns it); this only reports its type.
+        if unsafe { GetFileType(handle) } != FILE_TYPE_PIPE {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        let mut own: Handle = 0;
+        // SAFETY: duplicating an open handle within this process.
+        let ok = unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                handle,
+                GetCurrentProcess(),
+                &mut own,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        close_crt_fd(fd);
+        Ok(PipeStream::from_handle(own))
     }
 
     /// End the writable side. Pipes have no half-close, so (like libuv's eof timer) the pipe

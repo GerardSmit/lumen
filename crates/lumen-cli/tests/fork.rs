@@ -1,5 +1,8 @@
+mod common;
+
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
 
@@ -39,11 +42,9 @@ fn child_process_fork_exchanges_messages() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
-        .arg(&parent)
-        .arg(&child)
-        .output()
-        .expect("run fork parent");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lumen-cli"));
+    command.arg(&parent).arg(&child);
+    let output = common::output_within(command, Duration::from_secs(60));
     let _ = std::fs::remove_dir_all(&dir);
 
     assert!(

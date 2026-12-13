@@ -1387,7 +1387,7 @@ __lazyGlue(__glueIndex, "stream/consumers", "", "", () => {
     enumerable: false,
     value() {
       const env = proc.env;
-      if (env.NODE_CHANNEL_FD !== undefined && proc.platform !== "win32") {
+      if (env.NODE_CHANNEL_FD !== undefined) {
         const fd = Number.parseInt(env.NODE_CHANNEL_FD, 10);
         delete env.NODE_CHANNEL_FD;
         const serializationMode = env.NODE_CHANNEL_SERIALIZATION_MODE || "json";
@@ -1400,129 +1400,6 @@ __lazyGlue(__glueIndex, "stream/consumers", "", "", () => {
       }
     },
   });
-
-  // child_process.fork IPC on Windows: the channel rides the child's stdin, with messages framed
-  // as control-prefixed JSON lines; ordinary stdout lines remain ordinary stdout.
-  const IPC_PREFIX = "\x1eLUMEN_IPC ";
-  let forkIpcStarted = false;
-  let forkConnected = false;
-  let forkDisconnected = false;
-  let forkPending = "";
-  const isForkChild = () => proc.env && proc.env.LUMEN_FORK_IPC === "1";
-  // Node's channel ref counting: the IPC channel keeps the child alive only while it is
-  // connected and 'message' / 'disconnect' listeners exist, so a child that only sends exits.
-  const updateForkRef = () => {
-    if (!forkIpcStarted) return;
-    const keep = forkConnected && (proc.listenerCount("message") > 0 || proc.listenerCount("disconnect") > 0);
-    if (keep) getStdin().ref(); else getStdin().unref();
-  };
-  const startForkIpc = () => {
-    if (forkIpcStarted || forkDisconnected || !isForkChild()) return;
-    forkIpcStarted = true;
-    forkConnected = true;
-    getStdin().on("data", (chunk) => {
-      forkPending += Buffer.from(chunk).toString("utf8");
-      for (;;) {
-        const newline = forkPending.indexOf("\n");
-        if (newline < 0) break;
-        const line = forkPending.slice(0, newline);
-        forkPending = forkPending.slice(newline + 1);
-        if (!line.startsWith(IPC_PREFIX)) continue;
-        try {
-          const message = JSON.parse(line.slice(IPC_PREFIX.length));
-          // cluster's own control messages never reach user 'message' listeners.
-          if (message !== null && typeof message === "object" && message.__lumenCluster !== undefined) proc.emit("internalMessage", message);
-          else proc.emit("message", message, null);
-        } catch (error) {
-          proc.emit("error", error);
-        }
-      }
-    });
-    getStdin().on("end", () => {
-      if (!forkConnected) return;
-      forkConnected = false;
-      updateForkRef();
-      proc.emit("disconnect");
-      // A cluster worker whose primary went away exits (Node's cluster child does the same), so
-      // a primary that dies never leaves orphaned workers running. A disconnect the primary asked
-      // for (worker.disconnect()) is different: the worker then exits under normal loop rules.
-      if ((proc._lumenClusterWorker || (proc.env && proc.env.LUMEN_CLUSTER_WORKER === "1")) && !proc._clusterExitedAfterDisconnect) proc.exit(0);
-    });
-    updateForkRef();
-  };
-  const forkSend = (message, sendHandle, options, callback) => {
-    if (typeof sendHandle === "function") { callback = sendHandle; sendHandle = undefined; options = undefined; }
-    else if (typeof options === "function") { callback = options; options = undefined; }
-    else if (options !== undefined) __validators.validateObject(options, "options");
-    startForkIpc();
-    if (!forkConnected) {
-      const ex = new __errors.ERR_IPC_CHANNEL_CLOSED();
-      if (typeof callback === "function") process.nextTick(callback, ex);
-      else process.nextTick(() => proc.emit("error", ex));
-      return false;
-    }
-    __builtins.get("child_process")._ipcWire.validate(message);
-    if (sendHandle != null) {
-      const error = new Error("child_process.fork handle transfer is not supported in lumen");
-      if (typeof callback === "function") process.nextTick(callback, error);
-      else process.nextTick(() => proc.emit("error", error));
-      return false;
-    }
-    try {
-      proc.stdout.write(IPC_PREFIX + JSON.stringify(message === undefined ? null : message) + "\n");
-      if (callback) queueMicrotask(() => callback(null));
-      return true;
-    } catch (error) {
-      if (callback) queueMicrotask(() => callback(error)); else throw error;
-      return false;
-    }
-  };
-  Object.defineProperty(proc, "send", {
-    enumerable: true,
-    configurable: true,
-    get() {
-      if (!isForkChild()) return undefined;
-      startForkIpc();
-      return forkSend;
-    },
-  });
-  Object.defineProperty(proc, "connected", {
-    enumerable: true,
-    configurable: true,
-    get() { return isForkChild() ? forkConnected : undefined; },
-  });
-  proc.disconnect = function () {
-    if (!isForkChild()) return;
-    if (forkDisconnected || !forkConnected) {
-      proc.emit("error", new __errors.ERR_IPC_DISCONNECTED());
-      return;
-    }
-    forkDisconnected = true;
-    forkConnected = false;
-    updateForkRef();
-    try { proc.stdout.write("\x1eLUMEN_IPC_DISCONNECT\n"); } catch {}
-    queueMicrotask(() => proc.emit("disconnect"));
-  };
-  const processOn = proc.on;
-  proc.on = proc.addListener = function (event, listener) {
-    if (event === "message" || event === "disconnect") startForkIpc();
-    const result = processOn.call(this, event, listener);
-    if (event === "message" || event === "disconnect") updateForkRef();
-    return result;
-  };
-  const processOnce = proc.once;
-  proc.once = function (event, listener) {
-    if (event === "message" || event === "disconnect") startForkIpc();
-    const result = processOnce.call(this, event, listener);
-    if (event === "message" || event === "disconnect") updateForkRef();
-    return result;
-  };
-  const processOff = proc.removeListener;
-  proc.removeListener = proc.off = function (event, listener) {
-    const result = processOff.call(this, event, listener);
-    if (event === "message" || event === "disconnect") updateForkRef();
-    return result;
-  };
 
   // Signals reach an embedded realm only from its launcher (a parent realm's `child.kill()` or
   // `process.kill(childPid)`): the realm records which signals have listeners, and `deliver`
