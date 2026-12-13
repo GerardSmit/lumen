@@ -113,7 +113,7 @@ fn free_pointer_array(p: usize, n: usize) {
 }
 
 /// The method `ty::name` of CoreLib with `arity` parameters.
-fn corelib_method(rt: &mut Runtime, namespace: &str, ty: &str, name: &str, arity: usize) -> Result<MethodId, String> {
+pub(crate) fn corelib_method(rt: &mut Runtime, namespace: &str, ty: &str, name: &str, arity: usize) -> Result<MethodId, String> {
     let asm = rt.ts.universe.assembly_named(CORELIB).ok_or_else(|| format!("{CORELIB} was not found in the framework search path"))?;
     let def = rt.ts.universe.find_in(asm, namespace, ty).ok_or_else(|| format!("{namespace}.{ty} is not in {CORELIB}"))?;
     let t = rt.ts.type_from_def(def)?;
