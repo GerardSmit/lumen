@@ -28,76 +28,166 @@ type R<T> = Result<T, Value>;
 
 const CHUNK: usize = 1 << 18;
 const MAX_CHUNKS: usize = 256;
-const FRAME_HEADER: usize = 16;
+const FRAME_HEADER: usize = 32;
 
 /// Run-time state of the value-type support.
+///
+/// Every VM thread (a managed thread, a coroutine) has its own stack of frame blocks, so threads
+/// that interleave and end out of order never see each other's blocks. A stack that empties gives
+/// its chunks back to a small pool.
 #[derive(Default)]
 pub struct State {
+    stacks: Vec<Stack>,
+    pool: Vec<Box<[u128]>>,
+    retbuf: Vec<u64>,
+}
+
+struct Stack {
+    key: usize,
     chunks: Vec<Box<[u128]>>,
     cur: usize,
     off: usize,
-    retbuf: Vec<u64>,
+    top: usize,
 }
 
 fn zeroed_chunk(bytes: usize) -> Box<[u128]> {
     vec![0u128; bytes.div_ceil(16)].into_boxed_slice()
 }
 
+const POOLED_CHUNKS: usize = 4;
+
+/// Header of a frame block, before its body: the stack position before the block (`cur`, `off`),
+/// the position after it, the body of the block below it, and its type.
+mod header {
+    pub const SAVED_CUR: usize = 32;
+    pub const SAVED_OFF: usize = 28;
+    pub const END_CUR: usize = 24;
+    pub const END_OFF: usize = 20;
+    pub const PREV: usize = 16;
+    pub const TYPE: usize = 8;
+}
+
 impl State {
-    /// `size` zeroed bytes after a `header` of bytes; the address of the first body byte.
-    fn alloc(&mut self, size: usize, header: usize) -> Option<usize> {
-        let need = header + size;
-        if self.chunks.is_empty() {
-            self.chunks.push(zeroed_chunk(CHUNK));
+    fn index(&mut self, key: usize) -> usize {
+        if let Some(i) = self.stacks.iter().position(|s| s.key == key) {
+            return i;
         }
-        let (saved_cur, saved_off) = (self.cur, self.off);
-        let mut start = (self.off + 15) & !15;
-        if start + need > self.chunks[self.cur].len() * 16 {
-            if self.cur + 1 >= MAX_CHUNKS {
+        let chunk = self.pool.pop().unwrap_or_else(|| zeroed_chunk(CHUNK));
+        self.stacks.push(Stack { key, chunks: vec![chunk], cur: 0, off: 0, top: 0 });
+        self.stacks.len() - 1
+    }
+
+    /// `size` zeroed bytes after a `header` of bytes on the stack of `key`; the address of the first
+    /// body byte. A frame header records `ty` and the block below.
+    fn alloc(&mut self, key: usize, size: usize, header: usize, ty: u32) -> Option<usize> {
+        let at = self.index(key);
+        let s = &mut self.stacks[at];
+        let need = header + size;
+        let (saved_cur, saved_off) = (s.cur, s.off);
+        let mut start = (s.off + 15) & !15;
+        if start + need > s.chunks[s.cur].len() * 16 {
+            if s.cur + 1 >= MAX_CHUNKS {
                 return None;
             }
-            self.cur += 1;
+            s.cur += 1;
             start = 0;
-            match self.chunks.get(self.cur) {
+            match s.chunks.get(s.cur) {
                 Some(c) if c.len() * 16 >= need => {}
-                Some(_) => self.chunks[self.cur] = zeroed_chunk(need.max(CHUNK)),
-                None => self.chunks.push(zeroed_chunk(need.max(CHUNK))),
+                Some(_) => s.chunks[s.cur] = zeroed_chunk(need.max(CHUNK)),
+                None => s.chunks.push(zeroed_chunk(need.max(CHUNK))),
             }
         }
-        let base = self.chunks[self.cur].as_ptr() as usize + start;
-        self.off = start + need;
-        let (end_cur, end_off) = (self.cur, self.off);
+        let base = s.chunks[s.cur].as_ptr() as usize + start;
+        s.off = start + need;
+        let (end_cur, end_off) = (s.cur, s.off);
+        let body = base + header;
         // SAFETY: the chunk holds `start + need` bytes and is not moved while a frame uses it.
         unsafe {
-            std::ptr::write_bytes((base + header) as *mut u8, 0, size);
-            if header >= 8 {
-                (base as *mut u32).write(saved_cur as u32);
-                ((base + 4) as *mut u32).write(saved_off as u32);
-                ((base + 8) as *mut u32).write(end_cur as u32);
-                ((base + 12) as *mut u32).write(end_off as u32);
+            std::ptr::write_bytes(body as *mut u8, 0, size);
+            if header >= FRAME_HEADER {
+                ((body - header::SAVED_CUR) as *mut u32).write(saved_cur as u32);
+                ((body - header::SAVED_OFF) as *mut u32).write(saved_off as u32);
+                ((body - header::END_CUR) as *mut u32).write(end_cur as u32);
+                ((body - header::END_OFF) as *mut u32).write(end_off as u32);
+                ((body - header::PREV) as *mut usize).write(s.top);
+                ((body - header::TYPE) as *mut u32).write(ty);
+                s.top = body;
             }
         }
-        Some(base + header)
+        Some(body)
     }
 
-    /// Give back everything allocated after the frame block whose body is at `body`.
-    ///
-    /// # Safety
-    /// `body` came from `alloc` with a frame header.
-    unsafe fn trim(&mut self, body: usize) {
-        let base = body - FRAME_HEADER;
-        self.cur = ((base + 8) as *const u32).read() as usize;
-        self.off = ((base + 12) as *const u32).read() as usize;
+    /// Drop the (emptied) stack of `key`, keeping its chunks in the pool.
+    fn retire(&mut self, key: usize) {
+        if let Some(at) = self.stacks.iter().position(|s| s.key == key) {
+            let s = self.stacks.swap_remove(at);
+            for c in s.chunks {
+                if c.len() * 16 == CHUNK && self.pool.len() < POOLED_CHUNKS {
+                    self.pool.push(c);
+                }
+            }
+        }
     }
 
-    /// Give back the frame block whose body is at `body`, and everything allocated after it.
+    /// The body of the innermost live frame block of `key`, 0 when there is none.
+    fn top(&self, key: usize) -> usize {
+        self.stacks.iter().find(|s| s.key == key).map_or(0, |s| s.top)
+    }
+
+    /// The type and the block below of the block whose body is `body`.
     ///
     /// # Safety
-    /// `body` came from `alloc` with a frame header.
-    unsafe fn release(&mut self, body: usize) {
-        let base = body - FRAME_HEADER;
-        self.cur = (base as *const u32).read() as usize;
-        self.off = ((base + 4) as *const u32).read() as usize;
+    /// `body` is a live frame block.
+    unsafe fn link(body: usize) -> (u32, usize) {
+        (((body - header::TYPE) as *const u32).read(), ((body - header::PREV) as *const usize).read())
+    }
+
+    fn set_top(&mut self, key: usize, body: usize) {
+        if let Some(s) = self.stacks.iter_mut().find(|s| s.key == key) {
+            s.top = body;
+        }
+    }
+
+    /// Give back everything allocated after the frame block whose body is `body` (its own block
+    /// stays), once the blocks above it have been unlinked.
+    ///
+    /// # Safety
+    /// `body` is a live frame block of `key`.
+    unsafe fn trim(&mut self, key: usize, body: usize) {
+        if let Some(s) = self.stacks.iter_mut().find(|s| s.key == key) {
+            s.cur = ((body - header::END_CUR) as *const u32).read() as usize;
+            s.off = ((body - header::END_OFF) as *const u32).read() as usize;
+            s.top = body;
+        }
+    }
+
+    /// Give back the frame block whose body is `body`, and everything allocated after it. A stack
+    /// left without blocks returns its chunks to the pool.
+    ///
+    /// # Safety
+    /// `body` is a live frame block of `key` with no live block above it.
+    unsafe fn release(&mut self, key: usize, body: usize) {
+        let Some(at) = self.stacks.iter().position(|s| s.key == key) else { return };
+        let s = &mut self.stacks[at];
+        s.cur = ((body - header::SAVED_CUR) as *const u32).read() as usize;
+        s.off = ((body - header::SAVED_OFF) as *const u32).read() as usize;
+        s.top = ((body - header::PREV) as *const usize).read();
+        if s.top == 0 {
+            self.retire(key);
+        }
+    }
+}
+/// Zero the reference words at `refs` of the block at `body`, releasing what they hold.
+///
+/// # Safety
+/// `body` addresses a block with those reference offsets.
+unsafe fn release_refs(body: usize, refs: &[u32]) {
+    for &o in refs {
+        let w = crate::corelib::mem::read::<usize>(body + o as usize);
+        if w != 0 {
+            crate::corelib::mem::write::<usize>(body + o as usize, 0);
+            release_word(w);
+        }
     }
 }
 
@@ -169,7 +259,7 @@ impl Runtime {
         }
     }
 
-    /// Whether static field  holds an object reference (its address cell then keeps a counted
+    /// Whether static field `f` holds an object reference (its address cell then keeps a counted
     /// reference word).
     pub(crate) fn is_ref_static(&mut self, f: FieldId) -> bool {
         let (asm, ty) = {
@@ -191,12 +281,48 @@ impl Runtime {
         }
     }
 
+    /// Release the blocks above `body` on the stack of `key`: the frames an exception unwound
+    /// through without running their epilogue.
+    fn unwind_frames(&mut self, key: usize, body: usize) {
+        loop {
+            let top = self.vt.top(key);
+            if top == body || top == 0 {
+                break;
+            }
+            // SAFETY: 	op is a live frame block of this stack.
+            let (ty, prev) = unsafe { State::link(top) };
+            let (_, refs) = self.struct_facts(TypeId(ty));
+            // SAFETY: as above; the references of the block are released once.
+            unsafe { release_refs(top, &refs) };
+            self.vt.set_top(key, prev);
+        }
+    }
+
+    /// The position of the frame stack of the running thread, to give back with
+    /// [Runtime::frame_stack_restore] after managed code a native called failed.
+    pub(crate) fn frame_stack_mark(&mut self) -> (usize, usize) {
+        let key = self.th as usize;
+        (key, self.vt.top(key))
+    }
+
+    pub(crate) fn frame_stack_restore(&mut self, mark: (usize, usize)) {
+        let (key, body) = mark;
+        self.unwind_frames(key, body);
+        if body != 0 {
+            // SAFETY: body was the top block when the mark was taken and is still live.
+            unsafe { self.vt.trim(key, body) };
+        } else {
+            self.vt.retire(key);
+        }
+    }
+
     fn struct_facts(&self, t: TypeId) -> (usize, Vec<u32>) {
         let td = self.ts.ty(t);
         (td.obj.size.get() as usize, td.mt.ref_offsets().to_vec())
     }
 
     pub(crate) fn exec_value_op(&mut self, th: &mut VmThread, i: Insn, base: usize) -> R<()> {
+        let key = th as *mut VmThread as usize;
         let (a, b, c) = (base + i.a(), base + i.b(), base + i.c());
         match i.opcode() {
             extops::FRAME => {
@@ -205,7 +331,7 @@ impl Runtime {
                 let anchor = if i.aux & FRAME_HEAP != 0 {
                     Value::Obj(alloc_object(&self.ts.ty(t).mt))
                 } else {
-                    match self.vt.alloc(size, FRAME_HEADER) {
+                    match self.vt.alloc(key, size, FRAME_HEADER, t.0) {
                         Some(p) => Value::Ptr(p),
                         None => return Err(self.exc(RtExc::StackOverflow)),
                     }
@@ -214,27 +340,20 @@ impl Runtime {
             }
             extops::FRAME_END => {
                 if let Value::Ptr(body) = *th.slot(a) {
+                    self.unwind_frames(key, body);
                     if i.aux & extops::FRAME_TRIM != 0 {
                         // SAFETY: the block of this frame is still allocated.
-                        unsafe { self.vt.trim(body) };
+                        unsafe { self.vt.trim(key, body) };
                         return Ok(());
                     }
-                    let (size, refs) = self.struct_facts(TypeId(i.aux & !FRAME_HEAP & !extops::FRAME_TRIM));
+                    let (_, refs) = self.struct_facts(TypeId(i.aux & !FRAME_HEAP & !extops::FRAME_TRIM));
                     // SAFETY: the block of this frame is still allocated; its references are released once.
                     unsafe {
-                        for &o in &refs {
-                            let w = crate::corelib::mem::read::<usize>(body + o as usize);
-                            if w != 0 {
-                                crate::corelib::mem::write::<usize>(body + o as usize, 0);
-                                release_word(w);
-                            }
-                        }
-                        let _ = size;
-                        self.vt.release(body);
+                        release_refs(body, &refs);
+                        self.vt.release(key, body);
                     }
                 }
-            }
-            extops::LEA => {
+            }            extops::LEA => {
                 let p = match th.slot(b) {
                     Value::Ptr(p) => *p,
                     // SAFETY: the anchor object is alive in its register.
@@ -458,7 +577,7 @@ impl Runtime {
                 if !(0..=i32::MAX as i64).contains(&n) {
                     return Err(self.exc(RtExc::Overflow));
                 }
-                match self.vt.alloc(n as usize, 0) {
+                match self.vt.alloc(key, n as usize, 0, 0) {
                     Some(p) => th.set_slot(a, Value::NInt(p as i64)),
                     None => return Err(self.exc(RtExc::StackOverflow)),
                 }
@@ -482,28 +601,59 @@ mod tests {
     #[test]
     fn frames_nest_and_release() {
         let mut s = State::default();
-        let a = s.alloc(40, FRAME_HEADER).unwrap();
-        let b = s.alloc(24, FRAME_HEADER).unwrap();
+        let a = s.alloc(1, 40, FRAME_HEADER, 0).unwrap();
+        let b = s.alloc(1, 24, FRAME_HEADER, 0).unwrap();
         assert!(b > a);
-        let l = s.alloc(100, 0).unwrap();
+        let l = s.alloc(1, 100, 0, 0).unwrap();
         assert!(l > b);
         // SAFETY: `b` and `a` came from `alloc` with frame headers, released innermost first.
         unsafe {
-            s.release(b);
-            let b2 = s.alloc(24, FRAME_HEADER).unwrap();
+            s.release(1, b);
+            let b2 = s.alloc(1, 24, FRAME_HEADER, 0).unwrap();
             assert_eq!(b2, b);
-            s.release(a);
+            s.release(1, b2);
+            s.release(1, a);
         }
-        assert_eq!(s.alloc(40, FRAME_HEADER).unwrap(), a);
+        assert_eq!(s.alloc(1, 40, FRAME_HEADER, 0).unwrap(), a);
     }
 
     #[test]
     fn large_blocks_get_their_own_chunk() {
         let mut s = State::default();
-        let big = s.alloc(CHUNK * 2, FRAME_HEADER).unwrap();
+        let big = s.alloc(1, CHUNK * 2, FRAME_HEADER, 0).unwrap();
         // SAFETY: the block is `CHUNK * 2` zeroed bytes.
         unsafe { assert_eq!(*((big + CHUNK * 2 - 1) as *const u8), 0) };
-        unsafe { s.release(big) };
-        assert_eq!(s.cur, 0);
+        unsafe { s.release(1, big) };
+        assert!(s.stacks.is_empty());
+    }
+
+    #[test]
+    fn threads_end_out_of_order() {
+        let mut s = State::default();
+        let a1 = s.alloc(1, 32, FRAME_HEADER, 0).unwrap();
+        let b1 = s.alloc(2, 32, FRAME_HEADER, 0).unwrap();
+        let b2 = s.alloc(2, 32, FRAME_HEADER, 0).unwrap();
+        // SAFETY: each release names the innermost live block of its stack.
+        unsafe {
+            s.release(1, a1);
+            assert_eq!(s.top(2), b2);
+            s.release(2, b2);
+            assert_eq!(s.top(2), b1);
+            s.release(2, b1);
+        }
+        assert!(s.stacks.is_empty());
+    }
+
+    #[test]
+    fn trim_forgets_the_blocks_above() {
+        let mut s = State::default();
+        let a = s.alloc(1, 32, FRAME_HEADER, 0).unwrap();
+        let b = s.alloc(1, 32, FRAME_HEADER, 0).unwrap();
+        let c = s.alloc(1, 32, FRAME_HEADER, 0).unwrap();
+        assert_eq!(s.top(1), c);
+        s.set_top(1, a);
+        // SAFETY: `a` is live and the blocks above it were unlinked.
+        unsafe { s.trim(1, a) };
+        assert_eq!(s.alloc(1, 32, FRAME_HEADER, 0).unwrap(), b);
     }
 }

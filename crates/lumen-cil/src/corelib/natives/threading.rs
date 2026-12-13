@@ -107,8 +107,13 @@ fn request_dispatch(rt: &mut CilCtx) -> R<()> {
     rt.enqueue(Box::new(move |rt| {
         WORKER_REQUESTED.with(|r| r.set(false));
         let th = rt.th;
+        let mark = rt.frame_stack_mark();
         // SAFETY: the main thread outlives every queued item.
-        lumen_vm::bytecode::call1(rt, unsafe { &mut *th }, f, &[]).map(|_| ())
+        let r = lumen_vm::bytecode::call1(rt, unsafe { &mut *th }, f, &[]).map(|_| ());
+        if r.is_err() {
+            rt.frame_stack_restore(mark);
+        }
+        r
     }));
     Ok(())
 }
