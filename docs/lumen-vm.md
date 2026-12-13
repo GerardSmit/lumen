@@ -337,7 +337,8 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
     (`analyze::num_reader`) gets the `Num` kind; native code exits after the read on anything
     else and the read and its reader are widened. With `Lang::KIND_FEEDBACK` the interpreter
     records per read what it produced (`ProtoJit::fb`, one byte per code word) and a read that
-    produced a non-number is not speculated on.
+    produced a non-number is not speculated on; one that only produced numbers is typed as a
+    number whatever consumes it.
   - *Callees run in place.* With `Lang::CALL_FEEDBACK` the interpreter records the prototype
     each call instruction entered (`ProtoJit::note_callee`; one prototype per site, held
     weakly). A direct call whose bound way names that prototype, at a site the language
@@ -614,7 +615,7 @@ moved code is the only copy once legacy is deleted. Ordered roughly by v8-v7 pay
 | 13 | Shape-guarded property loads from the IC, prototype chains (`prop_read`, `chain_read`) | yes (`JIT_FIELD`, first cache cell) |
 | 14 | Property stores inline, including appends along a transition (`prop_write`, `append_prop`) | yes: numbers and any other value over own fields, creations along a transition (`FieldSet::num` / `slot` / `create`, legacy `prop_set_num` / `prop_ref` / `prop_create`) |
 | 15 | Property and local update ops (`x.p++`, `update_prop`, `update_local`) | yes: `UpdateProp` is `GetField` + marked `AddK` / `SubK` + `SetField`; `UpdateElem` / `UpdateNameCached` are generic ops |
-| 16 | Binding reads (name / capture caches, name paths, region caches) | partial: global-object names inline (`ExtJit::LeafRead`, `build::glob_entry_ir`); scope bindings and captures through the leaf |
+| 16 | Binding reads (name / capture caches, name paths, region caches) | yes for reads: global-object names (`ExtRead::get`, `build::glob_entry_ir`), captures and scope bindings of the environment or its parent (`ExtRead::slot`, `build::cap_value_ir` / `name_value_ir`); name paths and stores through the leaf |
 | 17 | Binding writes (`store_name_inline`, `store_cap`) | no: helper |
 | 18 | `===` / `==` inline, string equality inline (`strict_cmp`, `str_eq_inline`) | partial: `ExtJit::Equal` by tag/payload, unboxed operands included; strings in the helper |
 | 19 | `typeof x === "..."` and nullish tests inline (`typeof_is`, `nullish_inline`) | partial: `TypeofIs` is an `OP_LEAF` leaf call |
@@ -629,7 +630,7 @@ moved code is the only copy once legacy is deleted. Ordered roughly by v8-v7 pay
 | 28 | Destructuring, switch tables, template-literal caches inline | no (generic op) |
 | 29 | `try` handlers inside native code | yes (one web per register) |
 | 30 | `for…of` iterator steps inline (`iter_step`) | no (generic op) |
-| 31 | Alias classes for loads and stores (`mem.rs`), loop versioning / guard hoisting, the `i < a.length` bounds fact | partial: classes by address origin (`exec::mem_class`), loop versioning of the language emitters' guards; no bounds fact |
+| 31 | Alias classes for loads and stores (`mem.rs`), loop versioning / guard hoisting, the `i < a.length` bounds fact | yes but the bounds fact: classes by address origin (`exec::mem_class`), registers as cells, loop versioning hoisting the emitters' `stable` loads (the array view: kind, storage pointers) and binding reads out of loops |
 | 32 | Safepoint budget at backedges; background compiles; executable-memory eviction | yes |
 | 33 | Cheap clones of non-number words read inline | yes (`store_word`): trivial tags, booleans and counted handles inline |
 | 34 | Generators / async bodies | no (legacy interpreter) |
@@ -650,13 +651,13 @@ the compiler and `Chunk` stay as the front end.
 - Generators, async functions and derived constructors (need `Yield` / resumable frames mapped
   to the shared coroutine support).
 - Performance: the rows marked "no" or "partial" in the table above. In payoff order on
-  v8-v7: array access (every element access re-checks the array; legacy hoists the view and
-  keeps int32 kinds: Crypto, NavierStokes), the cost of a call that is not run in place (a
+  v8-v7: the cost of a call that is not run in place (a
   thread frame, a slab frame, two leaf calls, an `FnFrame` and a `shared::Frame`: about 40 ns
   against legacy's 8; legacy links a lazy `CallRec` instead), callees with calls, loops or
   allocations run in place with a kept frame (`inline_general.rs`), borrowed operands (the
   translator's `Move` of a boxed local into the call window costs a count up and a release
-  check of the stale destination), scope-binding reads inline.
+  check of the stale destination), int32 register and element kinds (numbers are doubles:
+  every bit operation converts, every element index is checked integral).
 
 ## Python on the shared loop
 
