@@ -18,7 +18,7 @@ use lumen_vm::bytecode::{
     IterStep, Lang, NativeCall, NativeRet, Op, Proto, Site, VmError,
 };
 use lumen_vm::bytecode::jit::{
-    vec_layout, ArraySpec, CallSpec, CellSpec, ExtJit, FieldSpec, JitMode, JitSpec, LenSpec, PackFns, RcSpec, TableSpec, Truth, Width, Zero,
+    vec_layout, ArraySpec, VecSpec, CallSpec, CellSpec, ExtJit, FieldSpec, JitMode, JitSpec, LenSpec, PackFns, RcSpec, TableSpec, Truth, Width, Zero,
 };
 use lumen_vm::exec::{IcSlot, Suspend};
 use lumen_vm::heap::{Gc, GcBox};
@@ -945,6 +945,14 @@ impl Lang for Runtime {
             closure: closure_offset,
         }),
         int_tag: None,
+        // `vector`: tag 3, `z x y` in bytes 4..16 after the tag word (see `value::Vec3`).
+        vector: Some(VecSpec {
+            tag: 3,
+            lanes: 0b1110,
+            lanewise: &[ArithOp::Add, ArithOp::Sub, ArithOp::Mul, ArithOp::Div],
+            scaled: &[ArithOp::Mul, ArithOp::Div],
+            neg: true,
+        }),
     });
 
     const JIT_TABLE: Option<TableSpec> = Some(TableSpec {

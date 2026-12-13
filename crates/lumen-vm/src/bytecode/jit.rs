@@ -138,6 +138,24 @@ pub struct JitSpec {
     /// `Lang::from_int` makes it; `Lang::arith_int` of `Add`, `Sub` and `Mul` is the integer result
     /// whenever it does not overflow; `Truth::Nonzero` for the tag tests the integer.
     pub int_tag: Option<u8>,
+    /// Float vectors held inline in the value, whose arithmetic native code does as SIMD.
+    pub vector: Option<VecSpec>,
+}
+
+/// Inline float vectors ([`JitSpec::vector`]): a value with tag `tag` is four `f32` lanes over its
+/// 16 bytes, the lanes in `lanes` (bit `k` for bytes `4k..4k+4`) holding its components and the
+/// others the tag word (rewritten as `tag` followed by zero bytes). For the operators in `lanewise`,
+/// `Lang::arith` of two such vectors is the vector of the component-wise `f32` results; for those
+/// in `scaled`, a vector and a number (either order) give the vector of each component combined
+/// with the number rounded to `f32`; `Neg` (when `neg`) negates each component. No metamethod
+/// is consulted for these. The language's values are 16 bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct VecSpec {
+    pub tag: u8,
+    pub lanes: u8,
+    pub lanewise: &'static [ArithOp],
+    pub scaled: &'static [ArithOp],
+    pub neg: bool,
 }
 
 /// Function values whose compiled callees native code calls directly ([`JitSpec::call`]): values
@@ -1071,7 +1089,12 @@ pub(super) fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32) -> Outc
                         ip.jit.int_pcs.borrow_mut().extend([at as u32, reader as u32]);
                         retire(ip, "integer operands");
                     } else {
-                        ip.jit.widen_pcs.borrow_mut().extend([at as u32, reader as u32]);
+                        let mut widen = ip.jit.widen_pcs.borrow_mut();
+                        widen.extend([at as u32, reader as u32]);
+                        if let Some(n) = &code {
+                            widen.extend(vector_readers(ip, th, inner.base as usize, &n.guarded));
+                        }
+                        drop(widen);
                         retire(ip, "deopts");
                     }
                 }
@@ -1105,6 +1128,32 @@ pub(super) fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32) -> Outc
 /// Whether a number guard at `at` (feeding arithmetic `reader`) failed on integers that integer
 /// speculation would take, and has not tried that yet: the read's result or the arithmetic's
 /// register operands are integers or numbers, at least one an integer.
+/// Speculating arithmetic guards (among `guarded`) with an operand that holds an inline vector
+/// ([`JitSpec::vector`]) now. Vectors flow through a loop's registers, so every such guard would
+/// fail next; widening them together keeps the prototype from running out of recompiles one
+/// guard at a time.
+fn vector_readers<L: Lang>(p: &Proto<L>, th: &Thread<L>, base: usize, guarded: &[u32]) -> Vec<u32> {
+    let Some(vs) = L::JIT.and_then(|s| s.vector) else { return Vec::new() };
+    let is_vec = |r: usize| {
+        th.stack.get(base + r).is_some_and(|v| {
+            // SAFETY: values keep their tag byte at VALUE_TAG_OFFSET (the layout contract).
+            unsafe { *(v as *const L::Value as *const u8).add(crate::value::VALUE_TAG_OFFSET) == vs.tag }
+        })
+    };
+    guarded
+        .iter()
+        .copied()
+        .filter(|&pc| {
+            let Some(i) = p.insn(pc as usize) else { return false };
+            let Some(op) = i.op() else { return false };
+            if ArithOp::of(op).is_none() && op != Op::Neg {
+                return false;
+            }
+            is_vec(i.b()) || (!analyze::is_k(op) && op != Op::Neg && is_vec(i.c()))
+        })
+        .collect()
+}
+
 fn saw_ints<L: Lang>(p: &Proto<L>, th: &Thread<L>, base: usize, at: usize, reader: usize) -> bool {
     let Some(spec) = L::JIT else { return false };
     if !L::HAS_INT || spec.int_tag.is_none() || p.jit.int_pcs.borrow().contains(&(reader as u32)) {

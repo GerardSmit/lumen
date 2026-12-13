@@ -95,9 +95,44 @@ Lessons for Lumen:
 
 ## Lumen status (December 2026)
 
-- `lumen-common::scan` had SSE2 and NEON paths for every routine but no wasm path; the wasm
-  build did not enable `simd128`, so `memchr` also ran its scalar (SWAR) code on wasm.
-- `lumen-codegen` had a `V128` type with i32x4/f64x2/bitwise ops, lowered on x64 only.
-- The shared JIT emitted no vector code.
+Before this work: `lumen-common::scan` had SSE2 and NEON paths but no wasm path, and the wasm
+build did not enable `simd128` (so `memchr` also ran scalar there); `lumen-codegen` had a `V128`
+type with i32x4/f64x2/bitwise ops; the shared JIT emitted no vector code.
 
-See the commits that add this file for what changed.
+Now:
+
+- **Natives.** The wasm build enables `simd128`. Every `scan` routine has a simd128 path;
+  `utf::from_utf8` validates with `simdutf8`; JSON parse/stringify skip plain runs with the scan
+  kernels; `clr_text` and `clr_span` (C#) go through the same kernels. Mixed blocks in the
+  transcoders take their ASCII prefix and then a scalar window that doubles while the vectors keep
+  failing (otherwise Latin-1-heavy text was slower than scalar on wasm).
+- **IR.** One `V128` value type; lane-typed ops (`VectorOp`, `Lane`), `Vconst`, `Vsplat`,
+  `Vextract`; `MemKind::V128` loads/stores (unaligned everywhere). x64 lowers to SSE2 (SSE4.1
+  when present), aarch64 to NEON, wasm to simd128; arm32 rejects vectors (the function stays
+  interpreted).
+- **Shared JIT.** `JitSpec::vector` describes a language's inline float vector (tag, which
+  `f32` lanes of the 16-byte value hold components, which operators are lane-wise or scaled by a
+  number). Arithmetic on such values compiles to SIMD with an inline tag check; anything else
+  falls back to the generic helper. Luau's `vector` uses it.
+
+### Mapping .NET's `Vector128<T>` (and `Vector2/3/4`) onto the IR
+
+C# (and any language with a portable vector API) maps onto the same IR:
+
+| `Vector128` API | IR |
+|---|---|
+| `Add/Subtract/Multiply/Divide/Min/Max` | `VectorOp::{I32x4,F32x4,F64x2}*` by `T` |
+| `Equals/LessThan` (per-lane masks) | `*Eq`, `*Lt` (`GreaterThan` swaps operands) |
+| `BitwiseAnd/Or/Xor/AndNot` | `And`, `Or`, `Xor`, `AndNot` (lane-agnostic) |
+| `ConditionalSelect` | `FunctionBuilder::vector_select` |
+| `Create(x)` / `GetElement(i)` | `Vsplat` / `Vextract` |
+| `Zero` / `AllBitsSet` / constants | `Vzero` / `Vconst` |
+| `Load/Store(Unsafe)` | `MemKind::V128` |
+| `Vector3` (12 bytes) | a `V128` whose lane 3 is ignored; load/store as 8+4 bytes where a 16-byte access could cross into unmapped memory (RyuJIT's `SIMD12`) |
+
+Not there yet, in the order C# maths and CoreLib need them: `I8x16`/`I16x8`/`I64x2` lanes,
+`Neg/Abs/Sqrt` (today `Xor`/`And` with sign masks), `Vreplace` (WithElement), shuffles
+(`Shuffle`, and the fixed ones `Dot`/`Sum` lower to), `bitmask`/`any_true`
+(`ExtractMostSignificantBits`, `== Zero`), narrowing/widening. Each new op needs an x64, aarch64
+and wasm row plus an `eval` definition; the tests in `lumen-codegen/src/tests.rs` run every op
+through the IR interpreter, on the x64 host, and as wasm in Node.
