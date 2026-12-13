@@ -6,6 +6,7 @@ pub mod async_rt;
 pub mod bind;
 pub mod cli;
 pub mod corelib;
+pub mod crash;
 pub mod delegates;
 pub mod exceptions;
 pub mod extops;
