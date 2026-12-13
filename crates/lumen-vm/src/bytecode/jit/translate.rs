@@ -33,6 +33,8 @@ pub(crate) struct Hints<'a, V> {
     pub regs: &'a [V],
     pub header: Option<usize>,
     pub widen_pcs: Vec<u32>,
+    /// Pcs that speculate on integers (see `ProtoJit::int_pcs`).
+    pub int_pcs: Vec<u32>,
     pub widen_regs: [u64; 4],
     /// Guard operands of unknown kinds as numbers (off for prototypes asked to run natively,
     /// which take the generic path instead and stay native).
@@ -65,6 +67,7 @@ struct Tr<'a, 'f, L: Lang> {
     spec: JitSpec,
     an: Analysis,
     widen: Vec<u32>,
+    ints: Vec<u32>,
     fb: FunctionBuilder<'f>,
     frame: V,
     consts: V,
@@ -105,10 +108,15 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
     }
     let mut widen = h.widen_pcs.clone();
     widen.sort_unstable();
+    let mut ints = h.int_pcs.clone();
+    ints.extend(analyze::int_seeds::<L>(p, &spec, h.regs));
+    ints.sort_unstable();
+    ints.dedup();
     let assume = Assume {
         regs: h.regs,
         header: h.header,
         widen_pcs: &widen,
+        int_pcs: &ints,
         widen_regs: RegSet::from_bits(h.widen_regs),
         speculate: h.speculate,
     };
@@ -149,6 +157,7 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
         spec,
         an,
         widen,
+        ints: ints.clone(),
         fb,
         frame,
         consts,
@@ -699,10 +708,28 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
         }
         let n = self.n();
+        let join = match fast_hook::<L>(op) {
+            Some(h) => {
+                let operands = analyze::op_uses(self.p, insn, n);
+                self.sync_set(&operands);
+                let miss = self.call_pc(h, pc, None);
+                let join = self.fb.create_block();
+                let slow = self.fb.create_block();
+                self.fb.brif(miss, slow, &[], join, &[]);
+                self.fb.switch_to_block(slow);
+                self.fb.mark_cold();
+                Some(join)
+            }
+            None => None,
+        };
         let used = uses_of::<L>(self.p, insn, n);
         self.sync_set(&used);
         let st = self.call_pc(op_helper::<L>(op), pc, None);
         self.status(st, pc);
+        if let Some(join) = join {
+            self.fb.jump(join, &[]);
+            self.fb.switch_to_block(join);
+        }
         Ok(())
     }
 
@@ -1063,6 +1090,8 @@ impl<L: Lang> Tr<'_, '_, L> {
             Op::GetField if self.ic_field_inlines(insn) => self.ic_field_get(pc, insn)?,
             Op::SetField if self.set_field_inlines(insn) => self.set_field_inline(pc, insn)?,
             Op::SetField if self.ic_field_set_inlines(insn) => self.ic_field_set(pc, insn)?,
+            Op::GetField if self.slot_field_inlines(insn) => self.slot_field_get(pc, insn)?,
+            Op::SetField if self.slot_field_set_inlines(insn) => self.slot_field_set(pc, insn)?,
             Op::GetUpvalCell | Op::SetUpvalCell | Op::NewCell | Op::GetCell | Op::SetCell | Op::NewClosure
             | Op::GetGlobal | Op::SetGlobal | Op::GetIndex | Op::SetIndex | Op::GetField | Op::SetField
             | Op::Method | Op::Len | Op::Concat | Op::PushHandler | Op::PopHandler => {
@@ -1077,10 +1106,11 @@ impl<L: Lang> Tr<'_, '_, L> {
             Op::Add | Op::Sub | Op::Mul | Op::Div | Op::IDiv | Op::Mod | Op::Pow | Op::AddK | Op::SubK
             | Op::MulK | Op::DivK | Op::IDivK | Op::ModK | Op::PowK | Op::Neg => {
                 let widened = self.widened(pc);
-                if analyze::arith_int(self.p, &self.spec, insn, &self.kv, widened) {
+                let ints = self.ints.binary_search(&(pc as u32)).is_ok();
+                if analyze::arith_int(self.p, &self.spec, insn, &self.kv, widened, ints) {
                     return self.int_arith(pc, op, a, b, c);
                 }
-                if !analyze::arith_numeric(self.p, insn, &self.kv, widened, self.speculate) {
+                if !analyze::arith_numeric(self.p, insn, &self.kv, widened, self.speculate, ints) {
                     return self.generic(pc, insn);
                 }
                 let x = self.num_in(b, pc);
@@ -1175,6 +1205,28 @@ impl<L: Lang> Tr<'_, '_, L> {
                 } else if self.kind(a) == Kind::Int && self.kind(y) == Kind::Int {
                     let (xv, yv) = (self.int_in(a, pc), self.int_in(y, pc));
                     self.fb.icmp(icc(CmpOp::of(op).ok_or("cmp")?), xv, yv)
+                } else if self.int_mix(a, y) {
+                    let icc = icc(CmpOp::of(op).ok_or("cmp")?);
+                    let join = self.fb.create_block();
+                    let res = self.fb.append_block_param(join, Type::I32);
+                    let (fast, other) = self.int_pair_split(a, y);
+                    self.fb.switch_to_block(fast);
+                    let (xv, yv) = (self.int_unguarded(a), self.int_unguarded(y));
+                    let z = self.fb.icmp(icc, xv, yv);
+                    self.fb.jump(join, &[z]);
+                    self.fb.switch_to_block(other);
+                    if self.kind(a) == Kind::Boxed && self.kind(y) == Kind::Boxed {
+                        let (fast, slow) = self.num_pair_split(a, y);
+                        self.fb.switch_to_block(fast);
+                        let (xv, yv) = (self.num_unguarded(a), self.num_unguarded(y));
+                        let z = self.fb.fcmp(cc, xv, yv);
+                        self.fb.jump(join, &[z]);
+                        self.fb.switch_to_block(slow);
+                    }
+                    let st = self.cmp_helper(pc, a, y);
+                    self.fb.jump(join, &[st]);
+                    self.fb.switch_to_block(join);
+                    res
                 } else if !self.unboxed_other(a) && !self.unboxed_other(y) {
                     let (fast, slow) = self.num_pair_split(a, y);
                     let join = self.fb.create_block();
@@ -1419,6 +1471,42 @@ impl<L: Lang> Tr<'_, '_, L> {
             None => self.fb.jump(fast, &[]),
         }
         (fast, slow)
+    }
+
+    /// Registers compared as integers when the boxed ones hold integers (a language with an
+    /// integer tag; integers or boxed values, not both unboxed).
+    fn int_mix(&self, x: usize, y: usize) -> bool {
+        let ok = |k: Kind| matches!(k, Kind::Int | Kind::Boxed);
+        self.spec.int_tag.is_some() && ok(self.kind(x)) && ok(self.kind(y)) && !(self.kind(x) == Kind::Int && self.kind(y) == Kind::Int)
+    }
+
+    /// Blocks for "every boxed one of `x`, `y` holds an integer" and the rest.
+    fn int_pair_split(&mut self, x: usize, y: usize) -> (Block, Block) {
+        let mut ok = None;
+        for r in [x, y] {
+            if self.var(r).is_none() {
+                let t = self.tag(r);
+                let is = self.is_tag(t, self.int_tag());
+                ok = Some(match ok {
+                    None => is,
+                    Some(o) => self.fb.binary(BinaryOp::Band, o, is),
+                });
+            }
+        }
+        let fast = self.fb.create_block();
+        let slow = self.fb.create_block();
+        match ok {
+            Some(ok) => self.fb.brif(ok, fast, &[], slow, &[]),
+            None => self.fb.jump(fast, &[]),
+        }
+        (fast, slow)
+    }
+
+    fn int_unguarded(&mut self, r: usize) -> V {
+        match self.var(r) {
+            Some(v) => self.fb.use_var(v),
+            None => self.payload_i64(r),
+        }
     }
 
     /// A register known (on this path) to hold a number.
@@ -1734,6 +1822,22 @@ fn op_helper<L: Lang>(op: Op) -> usize {
         };
     }
     one!(GetIndex, SetIndex, GetField, SetField, Method, GetGlobal, SetGlobal, Len, Concat, GetUpvalCell, SetUpvalCell)
+}
+
+/// The fast-hook leaf of `op` ([`Lang::JIT_FAST_HOOKS`]).
+fn fast_hook<L: Lang>(op: Op) -> Option<usize> {
+    if !L::JIT_FAST_HOOKS {
+        return None;
+    }
+    macro_rules! one {
+        ($($o:ident),*) => {
+            match op {
+                $(Op::$o => Some(helpers::h_fast::<L, { Op::$o as u8 }> as helpers::H1<L> as usize),)*
+                _ => None,
+            }
+        };
+    }
+    one!(GetIndex, SetIndex, GetField, SetField, Method, GetGlobal)
 }
 
 /// How [`Tr::move_boxed`] copies a value it does not handle inline.

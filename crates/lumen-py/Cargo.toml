@@ -38,6 +38,7 @@ lumen-common = { path = "../lumen-common", features = ["hash", "compress", "lzma
 lumen-os = { path = "../lumen-os" }
 lumen-bind = { path = "../lumen-bind" }
 lumen-vm = { path = "../lumen-vm" }
+lumen-codegen = { path = "../lumen-codegen" }
 lumen-tls = { path = "../lumen-tls" }
 
 [build-dependencies]

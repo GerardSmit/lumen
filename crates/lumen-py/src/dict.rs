@@ -330,6 +330,24 @@ impl SetTable {
     }
 }
 
+/// Byte offsets inside a [`PyDict`] for native code: the map's entry vector, the set table
+/// (null for a dict), the version tag and the watcher bits.
+pub struct DictLayout {
+    pub entries: usize,
+    pub set: usize,
+    pub version: usize,
+    pub watch: usize,
+}
+
+pub const DICT_LAYOUT: DictLayout = DictLayout {
+    entries: std::mem::offset_of!(PyDict, map) + OrderedMap::<Value, Value>::ENTRIES_OFFSET,
+    set: std::mem::offset_of!(PyDict, set),
+    version: std::mem::offset_of!(PyDict, version),
+    watch: std::mem::offset_of!(PyDict, watch),
+};
+
+const _: () = assert!(std::mem::size_of::<Option<Box<SetTable>>>() == 8);
+
 impl PyDict {
     pub fn new() -> PyDict {
         PyDict::default()

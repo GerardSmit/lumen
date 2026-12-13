@@ -1,0 +1,177 @@
+//! `Lang::JIT_SLOT_FIELD`: attribute reads and stores of plain instances emitted as IR from the
+//! site's attribute cache (`attr_ic`). The guards repeat what the cache's fast hook checks: the
+//! receiver's type and its version tag (with the type-cache epoch), the instance dict not
+//! mutably borrowed, and the dict entry at the cached position live and keyed by the site's
+//! name (by identity). Stores also need a dict nobody watches; they reset its version tag.
+
+use std::cell::{Cell, RefCell};
+use std::sync::OnceLock;
+
+use lumen_codegen::{BinaryOp, Block, FunctionBuilder, IntCC, MemKind, Type, Value as V};
+use lumen_vm::bytecode::jit::{vec_layout, SlotFieldSpec};
+use lumen_vm::heap::GcBox;
+use lumen_vm::table::{Entry, OrderedMap};
+
+use super::attr_ic;
+use super::lang::PyIc;
+use crate::dict::{PyDict, DICT_LAYOUT};
+use crate::object::*;
+
+/// Layout facts measured from live objects (enum payload and `RefCell` field offsets are not
+/// fixed by the language).
+struct Layout {
+    /// `Kind::Dict` / `Kind::Type` payloads within an `Object`.
+    kind_dict: usize,
+    kind_type: usize,
+    /// `Object::dict` (`RefCell<Option<Obj>>`): borrow flag and value.
+    od_flag: usize,
+    od_val: usize,
+    /// `RefCell<PyDict>`: borrow flag and value.
+    pd_flag: usize,
+    pd_val: usize,
+}
+
+static LAYOUT: OnceLock<Option<Layout>> = OnceLock::new();
+
+/// `(flag, value)` offsets of a `RefCell<T>` (a flag word and the value).
+fn refcell<T>(c: &RefCell<T>) -> Option<(usize, usize)> {
+    let base = c as *const RefCell<T> as usize;
+    let val = c.as_ptr() as usize - base;
+
+    if std::mem::size_of::<RefCell<T>>() != std::mem::size_of::<T>().next_multiple_of(8) + 8 {
+        return None;
+    }
+    let flag = if val == 0 { std::mem::size_of::<T>().next_multiple_of(8) } else { 0 };
+    if val != 0 && val != 8 {
+        return None;
+    }
+    // A shared borrow adds one to the flag word.
+    // SAFETY: inside the cell, which is live.
+    let read = || unsafe { *((base + flag) as *const isize) };
+    let before = read();
+    let b = c.try_borrow().ok()?;
+    let seen = read();
+    drop(b);
+    (seen == before + 1).then_some((flag, val))
+}
+
+/// Record the layout from an instance `o` of heap type `cls` whose dict is `d` (attribute
+/// cache fills, before any site can be compiled with a filled cache).
+pub(super) fn note_layout(o: &Object, cls: &Object, d: &Object) {
+    LAYOUT.get_or_init(|| {
+        let (Kind::Type(td), Kind::Dict(dd)) = (&cls.kind, &d.kind) else { return None };
+        let kind_type = td as *const TypeData as usize - cls as *const Object as usize;
+        let kind_dict = dd as *const RefCell<PyDict> as usize - d as *const Object as usize;
+        let (od_flag, od_val) = refcell(&o.dict)?;
+        let (pd_flag, pd_val) = refcell(dd)?;
+        Some(Layout { kind_dict, kind_type, od_flag, od_val, pd_flag, pd_val })
+    });
+}
+
+const OBJ: i32 = GcBox::<Object>::VALUE_OFFSET as i32;
+const CLS: i32 = std::mem::offset_of!(Object, cls) as i32;
+const DICT: i32 = std::mem::offset_of!(Object, dict) as i32;
+const VERSION: i32 = std::mem::offset_of!(TypeData, version) as i32;
+const ENTRY: i64 = std::mem::size_of::<Entry<Value, Value>>() as i64;
+const KEY: i32 = std::mem::offset_of!(Entry<Value, Value>, key) as i32;
+const VAL: i32 = std::mem::offset_of!(Entry<Value, Value>, val) as i32;
+const OBJ_TAG: i64 = 7;
+
+fn guard(fb: &mut FunctionBuilder<'_>, ok: V, miss: Block) {
+    let cont = fb.create_block();
+    fb.brif(ok, cont, &[], miss, &[]);
+    fb.switch_to_block(cont);
+}
+
+fn eq_const(fb: &mut FunctionBuilder<'_>, v: V, c: i64, miss: Block) {
+    let k = fb.iconst(Type::I64, c);
+    let ok = fb.icmp(IntCC::Eq, v, k);
+    guard(fb, ok, miss);
+}
+
+fn add(fb: &mut FunctionBuilder<'_>, v: V, c: i64) -> V {
+    let k = fb.iconst(Type::I64, c);
+    fb.binary(BinaryOp::Iadd, v, k)
+}
+
+/// The address of the entry value the site's cache names, after every guard.
+fn entry(fb: &mut FunctionBuilder<'_>, cells: *const Cell<PyIc>, name: *const u8, obj: V, miss: Block, store: bool) -> Option<V> {
+    // SAFETY: the JIT passes the site's first cell and the address of its name constant.
+    let (ic, name) = unsafe { (&*cells, &*(name as *const Value)) };
+    let want = if store { attr_ic::SET_DICT } else { attr_ic::DICT };
+
+    if attr_ic::kind(ic) != want {
+        return None;
+    }
+
+    let lay = LAYOUT.get()?.as_ref()?;
+    let Value::Obj(n) = name else { return None };
+    // The cache keys the type by its payload address; `cls` holds the handle (box) word.
+    let ty = ic.get().0 as i64 - OBJ as i64;
+    let epoch = crate::watch::current_epoch();
+    let version = ((epoch as u64) << 32 | attr_ic::tag(ic)) as i64;
+    let pos = attr_ic::hint(ic) as i64;
+    let (vec_ptr, vec_len) = vec_layout();
+
+    let t = fb.load(MemKind::I64U8, obj, 0);
+    eq_const(fb, t, OBJ_TAG, miss);
+    let h = fb.load(MemKind::I64, obj, 8);
+    let cls = fb.load(MemKind::I64, h, OBJ + CLS);
+    eq_const(fb, cls, ty, miss);
+    let v = fb.load(MemKind::I64, cls, OBJ + lay.kind_type as i32 + VERSION);
+    eq_const(fb, v, version, miss);
+    let ea = fb.iconst(Type::I64, &crate::watch::JIT_EPOCH as *const _ as i64);
+    let e = fb.load(MemKind::I64U32, ea, 0);
+    eq_const(fb, e, epoch as i64, miss);
+
+    let flag = fb.load(MemKind::I64, h, OBJ + DICT + lay.od_flag as i32);
+    let zero = fb.iconst(Type::I64, 0);
+    let ok = fb.icmp(IntCC::Sge, flag, zero);
+    guard(fb, ok, miss);
+    let d = fb.load(MemKind::I64, h, OBJ + DICT + lay.od_val as i32);
+    let ok = fb.icmp(IntCC::Ne, d, zero);
+    guard(fb, ok, miss);
+    let dcls = fb.load(MemKind::I64, d, OBJ + CLS);
+    eq_const(fb, dcls, 0, miss);
+    let dd = add(fb, d, OBJ as i64 + lay.kind_dict as i64);
+    let dflag = fb.load(MemKind::I64, dd, lay.pd_flag as i32);
+    let ok = if store { fb.icmp(IntCC::Eq, dflag, zero) } else { fb.icmp(IntCC::Sge, dflag, zero) };
+    guard(fb, ok, miss);
+    let pd = add(fb, dd, lay.pd_val as i64);
+    let set = fb.load(MemKind::I64, pd, DICT_LAYOUT.set as i32);
+    eq_const(fb, set, 0, miss);
+    if store {
+        let w = fb.load(MemKind::I64U8, pd, DICT_LAYOUT.watch as i32);
+        eq_const(fb, w, 0, miss);
+    }
+    let ents = fb.load(MemKind::I64, pd, DICT_LAYOUT.entries as i32 + vec_ptr);
+    let len = fb.load(MemKind::I64, pd, DICT_LAYOUT.entries as i32 + vec_len);
+    let p = fb.iconst(Type::I64, pos);
+    let ok = fb.icmp(IntCC::Ult, p, len);
+    guard(fb, ok, miss);
+    let at = add(fb, ents, pos * ENTRY);
+    let meta = fb.load(MemKind::I64, at, 0);
+    let bits = fb.iconst(Type::I64, OrderedMap::<Value, Value>::STATE_BITS as i64);
+    let state = fb.binary(BinaryOp::Band, meta, bits);
+    eq_const(fb, state, 0, miss);
+    let kt = fb.load(MemKind::I64U8, at, KEY);
+    eq_const(fb, kt, OBJ_TAG, miss);
+    let kp = fb.load(MemKind::I64, at, KEY + 8);
+    eq_const(fb, kp, n.gc_box() as *const GcBox<Object> as i64, miss);
+    if store {
+        fb.store(MemKind::I64, pd, zero, DICT_LAYOUT.version as i32);
+    }
+    Some(add(fb, at, VAL as i64))
+}
+
+fn get(fb: &mut FunctionBuilder<'_>, cells: *const Cell<PyIc>, name: *const u8, obj: V, miss: Block) -> Option<V> {
+    entry(fb, cells, name, obj, miss, false)
+}
+
+fn set(fb: &mut FunctionBuilder<'_>, cells: *const Cell<PyIc>, name: *const u8, obj: V, miss: Block) -> Option<V> {
+    entry(fb, cells, name, obj, miss, true)
+}
+
+pub(super) const SPEC: SlotFieldSpec<PyIc> = SlotFieldSpec { get, set: Some(set) };
+
+const _: () = assert!(std::mem::size_of::<Value>() == 16);

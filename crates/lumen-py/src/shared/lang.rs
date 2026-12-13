@@ -122,6 +122,8 @@ impl Lang for Interp {
 
     const JIT_RESOLVE: Option<unsafe extern "C" fn(*const u8) -> *const u8> = Some(resolve_direct);
     const JIT_FRAME_VISIBLE: bool = true;
+    const JIT_FAST_HOOKS: bool = true;
+    const JIT_SLOT_FIELD: Option<lumen_vm::bytecode::jit::SlotFieldSpec<PyIc>> = Some(super::jit_field::SPEC);
 
     /// Off unless `LUMEN_VM_JIT` asks for it: attribute, method and native-call sites run
     /// through helpers that write every register back first (`JIT_FRAME_VISIBLE`), which costs
