@@ -25,6 +25,8 @@ pub(super) struct Parser {
     name_refs: Vec<String>,
     /// Current group / class nesting (bounded by [`MAX_PATTERN_NEST`]).
     nest: u32,
+    /// Whether `i` is in effect at the current position (flag or inline modifier).
+    icase: bool,
 }
 
 /// Group and class nesting ceiling. Every pass over the pattern tree recurses once per level, so
@@ -49,6 +51,7 @@ impl Parser {
             named_mode,
             name_refs: Vec::new(),
             nest: 0,
+            icase: flags.ignore_case,
         }
     }
 
@@ -343,7 +346,11 @@ impl Parser {
         if (add.0 && remove.0) || (add.1 && remove.1) || (add.2 && remove.2) {
             return Err("inline modifier flag added and removed".into());
         }
-        let inner = self.parse_alt()?;
+        let outer_icase = self.icase;
+        self.icase = (self.icase || add.0) && !remove.0;
+        let inner = self.parse_alt();
+        self.icase = outer_icase;
+        let inner = inner?;
         self.expect(')')?;
         Ok(Node::Modifier {
             add,
@@ -369,6 +376,14 @@ impl Parser {
         Ok(class_set_to_node(set))
     }
 
+    fn fold_set(&self, set: ClassSet) -> ClassSet {
+        if self.icase {
+            set.fold_closed()
+        } else {
+            set
+        }
+    }
+
     fn parse_class_set_expression(&mut self) -> Result<ClassSet, String> {
         self.enter()?;
         let r = self.parse_class_set_expression_inner();
@@ -384,7 +399,7 @@ impl Parser {
         let first = self.parse_class_set_operand()?;
         // Decide the expression kind from the following operator.
         if self.peek() == Some('&') && self.chars.get(self.pos + 1) == Some(&'&') {
-            let mut acc = first;
+            let mut acc = self.fold_set(first);
             while self.peek() == Some('&') && self.chars.get(self.pos + 1) == Some(&'&') {
                 self.bump();
                 self.bump();
@@ -392,22 +407,25 @@ impl Parser {
                     return Err("unexpected '&&&' in class set".into());
                 }
                 let rhs = self.parse_class_set_operand()?;
+                let rhs = self.fold_set(rhs);
                 acc = acc.intersect(rhs);
             }
             return Ok(acc);
         }
         if self.peek() == Some('-') && self.chars.get(self.pos + 1) == Some(&'-') {
-            let mut acc = first;
+            let mut acc = self.fold_set(first);
             while self.peek() == Some('-') && self.chars.get(self.pos + 1) == Some(&'-') {
                 self.bump();
                 self.bump();
                 let rhs = self.parse_class_set_operand()?;
+                let rhs = self.fold_set(rhs);
                 acc = acc.subtract(rhs);
             }
             return Ok(acc);
         }
         // Union (with a-z ranges).
-        let mut acc = self.maybe_class_set_range(first)?;
+        let first = self.maybe_class_set_range(first)?;
+        let mut acc = self.fold_set(first);
         while self.peek() != Some(']') && self.peek().is_some() {
             if self.peek() == Some('&') && self.chars.get(self.pos + 1) == Some(&'&') {
                 return Err("cannot mix '&&' with a union in a class set".into());
@@ -417,7 +435,7 @@ impl Parser {
             }
             let next = self.parse_class_set_operand()?;
             let next = self.maybe_class_set_range(next)?;
-            acc = acc.union(next);
+            acc = acc.union(self.fold_set(next));
         }
         Ok(acc)
     }
@@ -589,7 +607,7 @@ impl Parser {
                     strings: Vec::new(),
                 };
                 if negate != complement {
-                    set.complement()
+                    self.fold_set(set).complement()
                 } else {
                     Ok(set)
                 }

@@ -263,22 +263,14 @@ pub(super) fn push_q_alternative(set: &mut ClassSet, alt: Vec<char>) {
 }
 
 /// Compile a computed class set: an alternation of its strings (longest first, so the greedy
-/// match prefers the longest sequence) plus a plain range class. Lone-surrogate ranges are
-/// dropped (input is scalar values).
+/// match prefers the longest sequence) plus a plain range class.
 pub(super) fn class_set_to_node(mut set: ClassSet) -> Node {
     set.normalize();
     let mut ranges: Vec<(u32, u32)> = Vec::new();
     for &(lo, hi) in &set.ranges {
-        let mut push = |a: u32, b: u32| {
-            if a <= b {
-                ranges.push((a, b));
-            }
-        };
-        if lo <= 0xD7FF && hi >= 0xE000 {
-            push(lo, 0xD7FF);
-            push(0xE000, hi);
-        } else if !(0xD800..=0xDFFF).contains(&lo) || !(0xD800..=0xDFFF).contains(&hi) {
-            push(lo.clamp(0, 0x10FFFF), hi.min(0x10FFFF));
+        let hi = hi.min(0x10FFFF);
+        if lo <= hi {
+            ranges.push((lo, hi));
         }
     }
     let mut class = CharClass::new();
@@ -301,4 +293,44 @@ pub(super) fn class_set_to_node(mut set: ClassSet) -> Node {
         .collect();
     alts.push(class);
     Node::Group(None, Box::new(Node::Alt(alts)))
+}
+
+impl ClassSet {
+    pub(super) fn contains(&self, c: u32) -> bool {
+        self.ranges
+            .binary_search_by(|&(lo, hi)| {
+                if c < lo {
+                    std::cmp::Ordering::Greater
+                } else if c > hi {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .is_ok()
+    }
+
+    /// Close the ranges under simple case folding (the `v`-flag `MaybeSimpleCaseFolding`), so a
+    /// complement or a set operation sees every case variant of a member as a member.
+    pub(super) fn fold_closed(mut self) -> ClassSet {
+        use crate::regex::fold_table::FOLD_ORBITS;
+        self.normalize();
+        let mut extra: Vec<(u32, u32)> = Vec::new();
+        let mut i = 0;
+        while i < FOLD_ORBITS.len() {
+            let canon = FOLD_ORBITS[i].0;
+            let mut j = i;
+            while j < FOLD_ORBITS.len() && FOLD_ORBITS[j].0 == canon {
+                j += 1;
+            }
+            let orbit = &FOLD_ORBITS[i..j];
+            if orbit.iter().any(|&(_, m)| self.contains(m)) {
+                extra.extend(orbit.iter().filter(|&&(_, m)| !self.contains(m)).map(|&(_, m)| (m, m)));
+            }
+            i = j;
+        }
+        self.ranges.extend(extra);
+        self.normalize();
+        self
+    }
 }

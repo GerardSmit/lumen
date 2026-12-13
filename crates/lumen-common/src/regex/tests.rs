@@ -603,3 +603,36 @@ fn lazy_repeat_bounds_and_reverse_backreferences() {
         assert_eq!(found, span, "{pattern}");
     }
 }
+
+fn js_find(pattern: &str, flags: &str, text: &str) -> Option<(usize, usize)> {
+    let flags = js::Flags::parse(flags).unwrap();
+    let re = js::compile(pattern.chars().collect(), &flags).unwrap();
+    find(&re, text)
+}
+
+fn js_find_cps(pattern: &str, flags: &str, text: &[u32]) -> Option<(usize, usize)> {
+    let flags = js::Flags::parse(flags).unwrap();
+    let re = js::compile(pattern.chars().collect(), &flags).unwrap();
+    re.exec(text, ExecOptions::search(0)).unwrap().and_then(|c| c[0])
+}
+
+#[test]
+fn unicode_sets_negated_class_matches_lone_surrogate() {
+    assert_eq!(js_find_cps("[^a]", "v", &[0xD83D]), Some((0, 1)));
+    assert_eq!(js_find_cps("[^a]", "u", &[0xD83D]), Some((0, 1)));
+    assert_eq!(js_find_cps("[\\ud83d-\\ud83e]", "v", &[0x61, 0xD83D]), Some((1, 2)));
+    assert_eq!(js_find_cps("\\P{L}", "v", &[0xD83D]), Some((0, 1)));
+}
+
+#[test]
+fn unicode_sets_ignore_case_complements_the_folded_set() {
+    assert_eq!(js_find("[^a]", "iv", "aA"), None);
+    assert_eq!(js_find("[^a]", "iv", "aAb"), Some((2, 3)));
+    assert_eq!(js_find("[^a]+", "iv", "aΣKb"), Some((1, 4)));
+    assert_eq!(js_find("\\P{L}+?", "iv", "i\u{345}"), None);
+    assert_eq!(js_find("[\\w--[a-z]]", "iv", "abc1"), Some((3, 4)));
+    assert_eq!(js_find("[^k]", "iv", "\u{212a}K"), None);
+    assert_eq!(js_find("(?i:[^a])", "v", "A"), None);
+    assert_eq!(js_find("(?-i:[^a])", "iv", "A"), Some((0, 1)));
+    assert_eq!(js_find("[^a]", "v", "A"), Some((0, 1)));
+}
