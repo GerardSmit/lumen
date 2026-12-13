@@ -169,6 +169,28 @@ impl Runtime {
         }
     }
 
+    /// Whether static field  holds an object reference (its address cell then keeps a counted
+    /// reference word).
+    pub(crate) fn is_ref_static(&mut self, f: FieldId) -> bool {
+        let (asm, ty) = {
+            let fd = self.ts.field(f);
+            (fd.asm, fd.ty.clone())
+        };
+        match self.ts.type_of_sig_in(asm, &ty, &crate::generics::GenericArgs::default()) {
+            Ok(t) => !self.ts.is_value_type(t) && !matches!(self.ts.ty(t).kind, crate::types::TypeKind::Pointer | crate::types::TypeKind::ByRef),
+            Err(_) => false,
+        }
+    }
+
+    pub(crate) fn cell_word_addr(cell: &Value) -> Option<usize> {
+        let Value::Cell(g) = cell else { return None };
+        // SAFETY: cells are only borrowed mutably by the setters.
+        match unsafe { payload(g) }.data() {
+            ObjData::Cell(v) => Some(v as *const Value as usize + 8),
+            _ => None,
+        }
+    }
+
     fn struct_facts(&self, t: TypeId) -> (usize, Vec<u32>) {
         let td = self.ts.ty(t);
         (td.obj.size.get() as usize, td.mt.ref_offsets().to_vec())
@@ -248,9 +270,38 @@ impl Runtime {
             }
             extops::LDIND => {
                 let p = self.target(&th.slot(b).clone())?;
+                let st = Store::from_u8(i.aux as u8);
                 // SAFETY: the pointer addresses a value of the storage kind.
-                let v = unsafe { load(p as *const u8, Store::from_u8(i.aux as u8)) };
-                th.set_slot(a, v);
+                let old = unsafe { load(p as *const u8, st) };
+                let operand = th.slot(c).clone();
+                let result = if i.aux & extops::ATOMIC_XCHG != 0 {
+                    unsafe { store(p as *mut u8, st, &operand) };
+                    old
+                } else if i.aux & extops::ATOMIC_ADD != 0 {
+                    let new = match crate::arith::binary(crate::extops::AOp::Add, &old, &operand) {
+                        Ok(v) => v,
+                        Err(e) => return Err(self.arith_err(e)),
+                    };
+                    let new = match st {
+                        Store::I4 => Value::i4(new.as_integer().unwrap_or(0) as i32),
+                        _ => new,
+                    };
+                    unsafe { store(p as *mut u8, st, &new) };
+                    new
+                } else if i.aux & extops::ATOMIC_CAS != 0 {
+                    let comparand = th.slot(c + 1).clone();
+                    let same = match (old.as_integer(), comparand.as_integer()) {
+                        (Some(x), Some(y)) => x == y,
+                        _ => old.identity() == comparand.identity(),
+                    };
+                    if same {
+                        unsafe { store(p as *mut u8, st, &operand) };
+                    }
+                    old
+                } else {
+                    old
+                };
+                th.set_slot(a, result);
             }
             extops::STIND => {
                 let p = self.target(&th.slot(a).clone())?;
@@ -363,10 +414,20 @@ impl Runtime {
                 };
                 if !is_struct {
                     let scalar = matches!(existing, Value::I4(_) | Value::I8(_) | Value::R4(_) | Value::R8(_) | Value::NInt(_) | Value::Ptr(_));
-                    if !scalar {
+                    let reference = !scalar && self.is_ref_static(f);
+                    if !scalar && !reference {
                         return self.bad_program("the address of a static field that is not a number");
                     }
-                    let cell = Value::Cell(crate::heap::alloc(crate::heap::NO_TYPE, ObjData::Cell(existing)));
+                    let cell = Value::Cell(crate::heap::alloc(crate::heap::NO_TYPE, ObjData::Cell(if reference { Value::NInt(0) } else { existing.clone() })));
+                    if reference {
+                        let Value::Cell(g) = &cell else { unreachable!() };
+                        // SAFETY: the cell payload is an 8-byte word that holds the counted reference.
+                        unsafe {
+                            if let ObjData::Cell(v) = payload(g).data() {
+                                store((v as *const Value as usize + 8) as *mut u8, Store::Ref, &existing);
+                            }
+                        }
+                    }
                     self.ts.statics_of(owner).borrow_mut()[slot] = cell.clone();
                     let Value::Cell(g) = &cell else { unreachable!() };
                     // SAFETY: the cell was just stored in the statics table.

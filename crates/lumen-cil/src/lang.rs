@@ -40,7 +40,7 @@ impl Runtime {
         self.th = th as *mut VmThread;
     }
 
-    fn arith_err(&mut self, e: ArithError) -> Value {
+    pub(crate) fn arith_err(&mut self, e: ArithError) -> Value {
         self.exc(match e {
             ArithError::DivideByZero => RtExc::DivideByZero,
             ArithError::Overflow => RtExc::Overflow,
@@ -438,7 +438,15 @@ impl Lang for Runtime {
                 };
                 self.ensure_class_init(th, owner)?;
                 let v = self.ts.statics_of(owner).borrow()[slot].clone();
-                let v = if matches!(v, Value::Cell(_)) { Self::cell_get(&v) } else { v };
+                let v = match &v {
+                    Value::Cell(_) if self.is_ref_static(f) => {
+                        let p = Self::cell_word_addr(&v).unwrap_or(0);
+                        // SAFETY: the cell holds a counted reference word.
+                        unsafe { crate::corelib::mem::load(p, crate::types::Store::Ref) }
+                    }
+                    Value::Cell(_) => Self::cell_get(&v),
+                    _ => v,
+                };
                 th.set_slot(a, v);
             }
             extops::STSFLD => {
@@ -449,10 +457,15 @@ impl Lang for Runtime {
                 };
                 self.ensure_class_init(th, owner)?;
                 let v = th.slot(a).clone();
-                let mut statics = self.ts.statics_of(owner).borrow_mut();
-                match &statics[slot] {
-                    cell @ Value::Cell(_) => Self::cell_set(cell, v),
-                    _ => statics[slot] = v,
+                let cell = self.ts.statics_of(owner).borrow()[slot].clone();
+                match &cell {
+                    Value::Cell(_) if self.is_ref_static(f) => {
+                        let p = Self::cell_word_addr(&cell).unwrap_or(0);
+                        // SAFETY: the cell holds a counted reference word.
+                        unsafe { crate::corelib::mem::store(p, crate::types::Store::Ref, &v) };
+                    }
+                    Value::Cell(_) => Self::cell_set(&cell, v),
+                    _ => self.ts.statics_of(owner).borrow_mut()[slot] = v,
                 }
             }
             192..=207 => return self.eh_ext(th, cx),

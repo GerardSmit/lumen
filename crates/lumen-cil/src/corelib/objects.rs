@@ -23,6 +23,13 @@ fn str_arg(rt: &mut Runtime, v: &Value) -> Result<Vec<u16>, Value> {
     }
 }
 
+fn addr_arg(v: &Value) -> usize {
+    match v {
+        Value::Ptr(p) => *p,
+        other => other.as_integer().unwrap_or(0) as usize,
+    }
+}
+
 fn int_arg(v: &Value) -> i64 {
     v.as_integer().unwrap_or(0)
 }
@@ -101,6 +108,50 @@ pub fn lookup(key: &str) -> Option<NativeEntry> {
         },
         "System.String::FastAllocateString(i4)" => |rt, a| rt.new_string_zeroed(int_arg(&a[0]) as usize),
         "System.String::FastAllocateString(System.Runtime.CompilerServices.MethodTable*,i)" => |rt, a| rt.new_string_zeroed(int_arg(&a[1]) as usize),
+        "System.String::.ctor(char*)" => |rt, a| {
+            let mut p = addr_arg(&a[0]);
+            if p == 0 {
+                return rt.new_string_u16(&[]);
+            }
+            let mut out = Vec::new();
+            // SAFETY: the program passes a pointer to a zero-terminated char sequence.
+            unsafe {
+                loop {
+                    let c = super::mem::read::<u16>(p);
+                    if c == 0 {
+                        break;
+                    }
+                    out.push(c);
+                    p += 2;
+                }
+            }
+            rt.new_string_u16(&out)
+        },
+        "System.String::.ctor(System.ReadOnlySpan`1<char>)" => |rt, a| {
+            let s = addr_arg(&a[0]);
+            // SAFETY: a span is a pointer then a length.
+            let (p, n) = unsafe { (super::mem::read::<usize>(s), super::mem::read::<i32>(s + 8).max(0) as usize) };
+            let chars: Vec<u16> = (0..n).map(|i| unsafe { super::mem::read::<u16>(p + i * 2) }).collect();
+            rt.new_string_u16(&chars)
+        },
+        "System.String::.ctor(char[])" | "System.String::.ctor(char[],i4,i4)" => |rt, a| {
+            if a[0].is_null() {
+                return rt.new_string_u16(&[]);
+            }
+            let o = array_obj(rt, &a[0])?;
+            let (base, total) = (o.ref_addr() + 16, o.len() as usize);
+            let (start, n) = if a.len() == 3 { (int_arg(&a[1]) as usize, int_arg(&a[2]) as usize) } else { (0, total) };
+            if start + n > total {
+                return Err(rt.exc(RtExc::IndexOutOfRange));
+            }
+            // SAFETY: the range was checked against the array.
+            let chars: Vec<u16> = (start..start + n).map(|i| unsafe { super::mem::read::<u16>(base + i * 2) }).collect();
+            rt.new_string_u16(&chars)
+        },
+        "System.String::.ctor(char,i4)" => |rt, a| {
+            let (c, n) = (int_arg(&a[0]) as u16, int_arg(&a[1]).max(0) as usize);
+            rt.new_string_u16(&vec![c; n])
+        },
         "System.String::Concat(string,string)" => |rt, a| concat(rt, a),
         "System.String::Concat(string,string,string)" => |rt, a| concat(rt, a),
         "System.String::Concat(string,string,string,string)" => |rt, a| concat(rt, a),

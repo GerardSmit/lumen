@@ -159,6 +159,11 @@ pub const FNPTR: u8 = 191;
 pub const FRAME_HEAP: u32 = 1 << 31;
 /// `FRAME_END` aux flag: see [`FRAME_END`].
 pub const FRAME_TRIM: u32 = 1 << 30;
+/// LDIND aux flags: an atomic read-modify-write of the location R(B), operand R(C) (R(C+1) is
+/// the comparand of a compare-exchange). The result is the old value, or the new one for ATOMIC_ADD.
+pub const ATOMIC_XCHG: u32 = 1 << 24;
+pub const ATOMIC_ADD: u32 = 1 << 25;
+pub const ATOMIC_CAS: u32 = 1 << 26;
 /// COPY / ZERO aux: a block operation, memmove(R(A), R(B), R(C)) / memset(R(A), R(B), R(C)).
 pub const BLOCK: u32 = 1 << 31;
 

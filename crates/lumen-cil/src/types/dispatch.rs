@@ -52,6 +52,14 @@ impl TypeSystem {
                 }
             }
         }
+        if self.ty(t).kind == TypeKind::SzArray {
+            for i in self.array_interfaces(t) {
+                self.ensure_dispatch(i)?;
+                if !declared.contains(&i) {
+                    declared.push(i);
+                }
+            }
+        }
         let mut all: Vec<TypeId> = base.map(|b| self.ty(b).obj.all_interfaces.borrow().clone()).unwrap_or_default();
         for &d in &declared {
             for i in self.ty(d).obj.all_interfaces.borrow().clone().into_iter().chain([d]) {
@@ -175,12 +183,47 @@ impl TypeSystem {
                 .iter()
                 .find(|(d, _)| *d == im)
                 .map(|(_, b)| *b)
+                .or_else(|| if self.ty(t).kind == TypeKind::SzArray && self.ty(i).generic_args.len() == 1 { self.array_helper_impl(t, im) } else { None })
                 .or_else(|| self.find_class_impl(t, im))
                 .or_else(|| self.find_default_impl(i, im, all))
                 .unwrap_or(im);
             out.push(target);
         }
         Ok(out)
+    }
+
+    /// The generic collection interfaces a single-dimensional array of `T` implements.
+    fn array_interfaces(&mut self, t: TypeId) -> Vec<TypeId> {
+        let Some(elem) = self.ty(t).element else { return Vec::new() };
+        let mut out = Vec::new();
+        for name in ["IList`1", "ICollection`1", "IEnumerable`1", "IReadOnlyList`1", "IReadOnlyCollection`1"] {
+            let inst = self.type_named("System.Collections.Generic", name).and_then(|def| self.instantiate_type(def, &[elem]).ok());
+            out.extend(inst);
+        }
+        out
+    }
+
+    /// The `System.Array.SZArrayHelper` method, instantiated over the element type, that runs the
+    /// interface method `im` on a single-dimensional array of `t`.
+    fn array_helper_impl(&mut self, t: TypeId, im: MethodId) -> Option<MethodId> {
+        let elem = self.ty(t).element?;
+        let helper = match self.type_named("System", "SZArrayHelper") {
+            Some(h) => h,
+            None => {
+                let array = self.type_named("System", "Array")?;
+                let def = self.ty(array).def?;
+                let rid = self.universe.get(def.asm).nested_type(def.rid, "SZArrayHelper")?;
+                self.type_from_def(crate::metadata::DefRef { asm: def.asm, rid }).ok()?
+            }
+        };
+        let name = self.method(im).name.clone();
+        let argc = self.method(im).sig.params.len();
+        let m = self.ty(helper).methods.iter().copied().find(|&m| *self.method(m).name == *name && self.method(m).sig.params.len() == argc)?;
+        if self.method(m).sig.generic_arity > 0 {
+            self.instantiate_method(m, &[elem]).ok()
+        } else {
+            Some(m)
+        }
     }
 
     /// A public virtual method of `t` or a base class that implements interface method `im`.

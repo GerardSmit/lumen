@@ -103,7 +103,7 @@ impl Translator<'_> {
         Ok((td.obj.size.get(), td.mt.ref_offsets().to_vec()))
     }
 
-    fn sig_type(&mut self, asm: AsmId, sig: &SigType) -> Result<TypeId> {
+    pub(super) fn sig_type(&mut self, asm: AsmId, sig: &SigType) -> Result<TypeId> {
         self.rt.ts.type_of_sig_in(asm, sig, &self.g.args)
     }
 

@@ -216,7 +216,7 @@ impl Translator<'_> {
         } else {
             let k = promote(ea.kind, eb.kind).ok_or_else(|| format!("{op:?} on {:?} and {:?}", ea.kind, eb.kind))?;
             let int_only = !matches!(op, AOp::Add | AOp::Sub | AOp::Mul | AOp::Div | AOp::Rem | AOp::Neg);
-            if int_only && !k.is_int() {
+            if int_only && !k.is_int() && !(k == Kind::Ptr && matches!(op, AOp::And | AOp::Or | AOp::Xor)) {
                 return Err(format!("{op:?} on {k:?}"));
             }
             k
@@ -424,7 +424,8 @@ impl Translator<'_> {
             Ret => {
                 if self.returns {
                     let (e, r) = self.pop()?;
-                    if Some(e.kind) != self.ret_kind && !(e.kind == Kind::Ref && self.ret_kind == Some(Kind::Ref)) {
+                    let addr = |k: Option<Kind>| matches!(k, Some(Kind::Ptr | Kind::NI));
+                    if Some(e.kind) != self.ret_kind && !(addr(Some(e.kind)) && addr(self.ret_kind)) {
                         return Err(format!("return of {:?} from a method returning {:?}", e.kind, self.ret_kind));
                     }
                     let r = if e.kind == Kind::Val { self.return_struct(r)? } else { r };

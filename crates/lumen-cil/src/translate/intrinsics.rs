@@ -7,8 +7,11 @@ use super::valuetypes::Cls;
 use super::*;
 use crate::extops::{AOp, Cond};
 use crate::types::{MethodId, Store, TypeId};
+use crate::objects::field_aux;
 
 const UNSAFE: &str = "System.Runtime.CompilerServices.Unsafe";
+const MARSHAL: &str = "System.Runtime.InteropServices.MemoryMarshal";
+const INTERLOCKED: &str = "System.Threading.Interlocked";
 const HELPERS: &str = "System.Runtime.CompilerServices.RuntimeHelpers";
 
 impl Translator<'_> {
@@ -73,9 +76,61 @@ impl Translator<'_> {
                 };
                 self.push_const_i4(bitwise as i32)?;
             }
+            (MARSHAL, "GetArrayDataReference") if targs.len() == 1 => {
+                let (_e, arr) = self.pop()?;
+                let dst = self.push_slot(Kind::Ptr)?;
+                self.ext2(extops::ADDR, dst, arr, 0, field_aux(16, Store::NInt, false).ok_or("array data offset")?);
+            }
+            (INTERLOCKED, "CompareExchange" | "Exchange" | "Increment" | "Decrement" | "Add") => return self.interlocked(m, &name, &targs),
             (UNSAFE, _) => return self.unsafe_intrinsic(&name, &targs),
             _ => return Ok(false),
         }
+        Ok(true)
+    }
+
+    /// `Interlocked` over a location: nothing runs in parallel, so each is one read-modify-write op.
+    fn interlocked(&mut self, m: MethodId, name: &str, targs: &[TypeId]) -> Result<bool> {
+        let (sig, asm) = {
+            let md = self.rt.ts.method(m);
+            (md.sig.clone(), md.asm)
+        };
+        let elem = match (targs.first(), sig.params.first()) {
+            (Some(&t), _) => t,
+            (None, Some(crate::metadata::SigType::ByRef(inner) | crate::metadata::SigType::Ptr(inner))) => self.sig_type(asm, inner)?,
+            _ => return Ok(false),
+        };
+        let Cls::Scalar(st) = self.class_of_type(elem)? else { return Ok(false) };
+        let kind = kind_of_store(st).ok_or("interlocked kind")?;
+        let flag = match name {
+            "CompareExchange" => extops::ATOMIC_CAS,
+            "Exchange" => extops::ATOMIC_XCHG,
+            _ => extops::ATOMIC_ADD,
+        };
+        let operands = match name {
+            "CompareExchange" => 2,
+            "Exchange" | "Add" => 1,
+            _ => 0,
+        };
+        let mut regs = Vec::new();
+        for _ in 0..operands {
+            regs.push(self.pop()?.1);
+        }
+        regs.reverse();
+        let (_el, loc) = self.pop()?;
+        let (w, w1) = (self.reg(self.w)?, self.reg(self.w + 1)?);
+        self.max_window = self.max_window.max(3);
+        for (j, r) in regs.iter().enumerate() {
+            let dst = self.reg(self.w + 1 + j)?;
+            self.b.abc(Op::Move, dst, *r, 0);
+        }
+        if operands == 0 {
+            let delta = if name == "Increment" { 1 } else { -1 };
+            self.load_const(w1, format!("i{}:{delta}", if kind == Kind::I8 { 8 } else { 4 }), if kind == Kind::I8 { Value::I8(delta) } else { Value::i4(delta as i32) });
+        }
+        let dst = self.push_slot(kind)?;
+        self.ext2(extops::LDIND, dst, loc, w1, st as u32 | flag);
+        self.last_def = None;
+        let _ = w;
         Ok(true)
     }
 

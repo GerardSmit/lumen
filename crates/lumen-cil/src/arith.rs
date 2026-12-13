@@ -51,6 +51,11 @@ pub fn binary(op: AOp, a: &Value, b: &Value) -> R {
     if let Some(r) = pointer_op(op, a, b) {
         return r;
     }
+    let as_native = |v: &Value| match v {
+        Value::Ptr(p) => Value::NInt(*p as i64),
+        other => other.clone(),
+    };
+    let (a, b) = (&as_native(a), &as_native(b));
     let dom = domain(a, b).ok_or(ArithError::Invalid)?;
     match dom {
         Dom::I4 => int_op::<32>(op, bits(a), bits(b)).map(|v| Value::i4(v as i32)),
@@ -212,6 +217,7 @@ fn shift(op: AOp, a: &Value, count: &Value) -> R {
             };
             Ok(if matches!(a, Value::I8(_)) { Value::I8(r) } else { Value::NInt(r) })
         }
+        Value::Ptr(p) => shift(op, &Value::NInt(*p as i64), count),
         _ => Err(ArithError::Invalid),
     }
 }
@@ -223,6 +229,7 @@ pub fn unary(op: AOp, a: &Value) -> R {
         Value::NInt(x) => int_op::<64>(op, *x, 0).map(Value::NInt),
         Value::R4(W(x)) if op == AOp::Neg => Ok(Value::r4(-*x)),
         Value::R8(x) if op == AOp::Neg => Ok(Value::R8(-*x)),
+        Value::Ptr(p) => unary(op, &Value::NInt(*p as i64)),
         _ => Err(ArithError::Invalid),
     }
 }
