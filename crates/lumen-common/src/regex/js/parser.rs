@@ -528,7 +528,11 @@ impl Parser {
                     }
                     Some(b @ ('d' | 'D' | 'w' | 'W' | 's' | 'S')) => {
                         self.bump();
-                        Ok(builtin_class_set(b))
+                        if b == 'W' && self.icase {
+                            self.fold_set(builtin_class_set('w')).complement()
+                        } else {
+                            Ok(builtin_class_set(b))
+                        }
                     }
                     Some(pc @ ('p' | 'P')) => {
                         self.bump();

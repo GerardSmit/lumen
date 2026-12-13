@@ -290,17 +290,16 @@ pub(super) fn class_set_to_node(mut set: ClassSet) -> Node {
     }
     let mut strings = set.strings;
     strings.sort_by_key(|b| std::cmp::Reverse(b.len()));
+    let has_empty = strings.last().is_some_and(|s| s.is_empty());
     let mut alts: Vec<Node> = strings
         .into_iter()
-        .map(|cs| {
-            if cs.is_empty() {
-                Node::Empty
-            } else {
-                Node::Concat(cs.into_iter().map(|c| Node::Char(c as u32)).collect())
-            }
-        })
+        .filter(|cs| !cs.is_empty())
+        .map(|cs| Node::Concat(cs.into_iter().map(|c| Node::Char(c as u32)).collect()))
         .collect();
     alts.push(class);
+    if has_empty {
+        alts.push(Node::Empty);
+    }
     Node::Group(None, Box::new(Node::Alt(alts)))
 }
 
@@ -339,6 +338,11 @@ impl ClassSet {
             i = j;
         }
         self.ranges.extend(extra);
+        for s in &mut self.strings {
+            for c in s.iter_mut() {
+                *c = char::from_u32(crate::regex::fold_canon(*c as u32)).unwrap_or(*c);
+            }
+        }
         self.normalize();
         self
     }

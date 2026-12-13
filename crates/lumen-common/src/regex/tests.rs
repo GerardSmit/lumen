@@ -661,3 +661,25 @@ fn basic_emoji_excludes_regional_indicators_and_keycap_bases() {
     assert_eq!(js_find("^\\p{Basic_Emoji}$", "v", "\u{A9}\u{FE0F}"), Some((0, 2)));
     assert_eq!(js_find("^\\p{Basic_Emoji}$", "v", "\u{1F600}"), Some((0, 1)));
 }
+
+#[test]
+fn unicode_sets_empty_string_alternative_is_tried_last() {
+    assert_eq!(js_find("[\\q{ab|c|}\\d]", "v", "1"), Some((0, 1)));
+    assert_eq!(js_find("[\\q{ab|c|}\\d]", "v", "abc"), Some((0, 2)));
+    assert_eq!(js_find("^[\\q{ab|c|}\\d]$", "v", ""), Some((0, 0)));
+}
+
+#[test]
+fn unicode_sets_ignore_case_negated_word_escape_excludes_folded_members() {
+    assert_eq!(js_find("[\\W]", "iv", "K"), None);
+    assert_eq!(js_find("[\\W]", "iv", "\u{17f}"), None);
+    assert_eq!(js_find("(?i:[_\\W])", "v", "K\u{ff}"), Some((1, 2)));
+    assert_eq!(js_find("[\\W]", "v", "K\u{ff}"), Some((1, 2)));
+}
+
+#[test]
+fn unicode_sets_ignore_case_folds_class_strings() {
+    assert_eq!(js_find("^[\\q{sk}--\\q{\u{17f}K}]$", "iv", "sk"), None);
+    assert_eq!(js_find("^[\\q{SK}&&\\q{\u{17f}K}]$", "iv", "sk"), Some((0, 2)));
+    assert_eq!(js_find("^[\\q{sk}--\\q{\u{17f}K}]$", "v", "sk"), Some((0, 2)));
+}
