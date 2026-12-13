@@ -90,6 +90,8 @@ fn new_empty_code(filename: &str, name: &str, first_line: i64) -> Rc<Code> {
         doc: None,
         pyobj: Default::default(),
         info: Default::default(),
+        #[cfg(feature = "shared-loop")]
+        shared: Default::default(),
     })
 }
 
@@ -318,6 +320,8 @@ pub mod evalm {
             closure,
             annotations: RefCell::new(None),
             type_params: RefCell::new(None),
+            #[cfg(feature = "shared-loop")]
+            shared: Default::default(),
         };
         let func = Value::Obj(Object::new(Kind::Function(Box::new(f))));
         it.call(&func, args, kwargs)

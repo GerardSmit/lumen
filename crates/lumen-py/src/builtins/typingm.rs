@@ -322,8 +322,8 @@ pub(crate) fn type_check(it: &mut Interp, arg: &Value, msg: &str) -> R<Value> {
 
 /// The `__name__` of the module whose code is running (CPython's `caller()`).
 fn caller_module(it: &mut Interp) -> Value {
-    match it.frames.last() {
-        Some(f) => dict_get_str(&f.globals, "__name__").unwrap_or(Value::None),
+    match it.cur_globals() {
+        Some(g) => dict_get_str(&g, "__name__").unwrap_or(Value::None),
         None => Value::None,
     }
 }

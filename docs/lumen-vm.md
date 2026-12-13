@@ -376,6 +376,16 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
     mismatch); `Thread::native_caller()` (the innermost frame's native code is making the call
     or running the extension op in progress, set by `h_call` and `h_ext`: a host's
     `is_native()`); `jit::supported(lang)`.
+- **Instrumentation** (`instrument`): the one mechanism for tracing and debugging. A prototype
+  is never patched in place; `instrument(proto, trap, at, data)` builds a *twin* with the
+  language's one-word trap extension op inserted before every selected instruction (line starts
+  for a line tracer or stepper, chosen pcs for breakpoints), relocating branch and handler
+  offsets, absolute extension-op targets (`Lang::ext_target_aux`) and the line table, and hands
+  the old→new pc map to the language to rebuild its `ProtoData`. The language swaps the twin's
+  closure in for the frames it wants observed (its `callee` hook); the trap runs through
+  `Lang::ext` with the frame (`ExtCtx`) and the thread (`Thread::frames` for the stack), so it
+  can report events, inspect or change registers, raise or suspend. Plain prototypes carry no
+  check at all, so tracing and debugging cost nothing while off.
 - **`exec::native`**: `lumen-codegen` IR to runnable code for every front end (moved from JS's
   JIT): `PTR` / `PTR_MEM` / `HANDLE_AS_I64`, the per-target backend (`config`, `generate` (pure,
   may run on the worker), `load` with eviction retries on `EXEC_EXHAUSTED`; machine code on
@@ -468,12 +478,137 @@ the compiler and `Chunk` stay as the front end.
   inline that are not numbers are cloned through the encoding's `unpack` leaf.
 - JIT safepoints (native loops do not poll the collector).
 
+## Python on the shared loop
+
+Behind cargo feature `shared-loop` on `lumen-py`, with `LUMEN_PY_LOOP=shared` at run time
+(unset or `legacy`: the Python interpreter, unchanged and the default). Code:
+`crates/lumen-py/src/shared/{mod.rs,translate.rs,lang.rs,ext.rs}`. `LUMEN_PY_LOOP_LOG=1`
+prints every function that stays on the legacy interpreter and why; `LUMEN_PY_LOOP_DIS=1`
+prints each translation (legacy ops, then shared code).
+
+- **Front end.** The Python compiler is unchanged. Each `Code` is translated to a
+  `Proto<Interp>` on the first call of a function using it (`CodeSlot` on `Code`, the closure
+  in `FnSlot` on `Function`, dropped when `__code__` is reassigned). Rejected: generators,
+  coroutines and async generators, class bodies and module code (name ops), more than 250
+  registers, inconsistent stack depths. Those run on the legacy interpreter.
+- **Translation without copies.** The translator simulates the operand stack: an entry is a
+  register (a local's own register, or its stack register) or a constant. `LoadFast` and
+  `LoadConst` emit nothing; an op reads its operands where they are and writes its result into
+  the next stack register, and a following `StoreFast` retargets that instruction's `A` onto
+  the local instead of moving (`total += i * 2` is `MulK s, i, 2; Add total, total, s`).
+  Entries are materialized only at block boundaries, before branches and handler setup, and
+  for call windows; `Swap` / `Rot*` become a parallel move through one scratch register.
+  Compare + `JumpIf*` fuse into compare-and-jumps. A definite-assignment pass emits
+  `CHECK_BOUND` only for locals that may be unbound.
+- **Registers.** Locals (`varnames`, in binding order), then cells (cellvars, then freevars),
+  then the operand stack, then one scratch register. An unbound local is `Value::Unbound`
+  (tag 0, the VM's empty value). Constants: the code's constants, then names on demand.
+  Closure upvalues: `[globals dict, free cells...]`.
+- **Calls.** A Rust-side call of a Python function (`Interp::call`, the legacy loop's inline
+  calls) tries `try_call_shared` first: arguments are bound with the legacy binder
+  (`bind_into`, defaults / `*args` / `**kw` / keyword errors identical), then the closure runs
+  on a pooled `Thread<Interp>`. Calls inside shared code stay in the loop (`Callee::Closure`,
+  frames pushed by the loop); prototypes with keyword-only, `*args` or `**kw` parameters, or
+  any call whose argument count differs, run `Lang::bind_args` (new, `Proto::bind`) first.
+  Bound methods of shared functions are unwrapped in `call_other` (`CallOther::Retry`).
+- **Frames.** Every entry into the shared loop pushes a `Seg { py_depth, thread }`; the frame
+  walker (`py_frames`) interleaves legacy frames and shared frames in call order. `globals()`,
+  `locals()`, zero-argument `super()`, `sys._getframe`, `f_back`, `_current_frames`, relative
+  imports, `__module__` of new classes and the recursion limit all go through it. Frame objects
+  of shared frames are snapshots (`shared_snapshot`): writing their `f_locals` or `f_lineno`
+  does not affect the running frame.
+- **Opcode mapping** (Python op → shared code):
+
+  | Python ops | shared |
+  | --- | --- |
+  | `LoadFast LoadConst`, `StoreFast`, `Pop Dup DupTwo Swap Rot3 Rot4` | nothing / retargeted result / `Move`; `Pop` of a stack value: ext `DISCARD` (drops it and runs weakref callbacks, as CPython) |
+  | `LoadDeref`, `StoreDeref`, `LoadClosure` | ext `LOAD_DEREF`, `SetCell`, the cell register |
+  | `LoadGlobal`, `StoreGlobal` | `GetGlobal` / `SetGlobal` (globals dict, then builtins) |
+  | `LoadAttr`, `StoreAttr` | `GetField` / `SetField` |
+  | `Subscr`, `StoreSubscr` | `GetIndex` / `SetIndex` (exact list / tuple with int index inline) |
+  | `Binary` / `Inplace` `+ - * / // % **` | core arithmetic (`…K` for small int / float constants); in-place pcs are marked in `PyProto::inplace`, so the slow path runs `inplace_op` and grows a uniquely held `str` in place |
+  | other binary / in-place operators | ext `BIN_BASE + k` / `INPLACE_BASE + k` |
+  | `Compare` `== != < <= > >=` (+ `JumpIf*`) | core compares or compare-and-jumps; `is`, `in`: ext `IS` / `IN` (`…_NOT`) |
+  | `Unary` `not`, `-`; `+`, `~` | `Not`, `Neg`; ext `UNARY_POS` / `UNARY_INVERT` |
+  | `Jump JumpIfFalse JumpIfTrue` | `Jump` / `JumpBack` / `JumpIfNot` / `JumpIf` |
+  | `Call` | `Call` (window materialized); `CallKw`, `CallEx`: ext `CALL_KW` / `CALL_EX` |
+  | `ReturnValue` | `Return` |
+  | `SetupBlock`, `PopBlock` | `PushHandler` (exception in the handler's stack register), `PopHandler`; `PushExcInfo PopExcInfo CheckExc Reraise EndFinally WithExceptStart ...`: ext ops calling the legacy runtime |
+  | `GetIter`, `ForIter` | ext `GET_ITER`, `FOR_ITER` (absolute exit target in its aux word) |
+  | `Build*`, `ListAppend SetAdd MapAdd ...`, `Unpack*`, `Format`, `MakeFunction`, `Import*`, `Raise`, pattern-matching ops, intrinsics | one ext op each, running the same runtime routine as the legacy arm |
+  | cells at entry | ext `ENTER` (makes cellvar cells, moves captured parameters in) |
+
+- **`impl Lang for Interp`.** `HAS_INT` (exact `i64` add / sub / mul / floor-div / mod with
+  overflow exits to big ints, true division exact up to 2^53), float arithmetic, int / float /
+  exact-`str` (code-point order) / `None` compares, truthiness by tag, list / tuple indexing,
+  globals lookups. Slow hooks call `binary_op`, `inplace_op`, `compare_op`, `get_attr`,
+  `getitem`, ... `throw_at` adds traceback entries (legacy line and `lasti` via the pc map),
+  links `__context__`, and honours re-raise. `SAFEPOINTS` runs GIL hand-off and signal checks
+  at due backedges. VM errors map to `RecursionError` etc.
+- **JIT.** `JitSpec`: nil tag 0 (`Unbound`), int tag 5, float tag 6, tags 0..=6 trivial,
+  objects (`Gc<Object>`) refcounted inline (`u32` strong count, sticky), IEEE `+ - *`;
+  `jit_ext` gives the register writes of the common ext ops. Off unless `LUMEN_VM_JIT` is
+  set: native loops do not poll safepoints yet (GIL hand-off, signals and interrupts would
+  stall), and extension ops called from native code cost more than interpreted ones, so most
+  loops (every `for` loop goes through `FOR_ITER`) ran slower with it.
+- **Tracing.** While `sys.settrace` / `sys.setprofile` / `sys.monitoring` has ever been active,
+  `callee` routes every call to the legacy interpreter (one relaxed atomic load per call; zero
+  instructions in the loop), which implements the full event model. The shared-loop
+  replacement is the instrumentation twin above: a Python `TRACE` ext op inserted at line
+  starts, calls and returns, swapped in by `FnSlot` while a tracer is set.
+
+Indicative timings (`fast` profile, paired runs on two pinned cores, median of 5, seconds;
+scripts kept outside the repository: attribute loads / stores, calls and
+recursion, dict stores / loads, allocation of object trees, generators, int / float loops,
+string building and methods):
+
+| bench | legacy | shared | shared / legacy | shared, JIT on / off |
+| --- | --- | --- | --- | --- |
+| attr | 0.819 | 0.718 | 0.88 | 1.19 |
+| call | 0.761 | 0.372 | 0.49 | 1.24 |
+| dict | 0.434 | 0.381 | 0.88 | 1.19 |
+| gc | 1.436 | 1.230 | 0.86 | 1.09 |
+| gen | 0.277 | 0.250 | 0.90 | 0.96 |
+| loop | 0.949 | 0.406 | 0.43 | 1.37 |
+| str | 0.315 | 0.323 | 1.03 (noise) | 1.11 |
+
+A `while` loop of int arithmetic that the JIT compiles without ext ops runs about 60x faster
+than legacy (0.24 s → 0.004 s for 3M iterations), which is the headroom once `for` loops and
+safepoints are native.
+
+Correctness gate so far: `cargo test -p lumen-py --test corpus` with `LUMEN_PY_LOOP=shared`
+fails the same 18 platform-only scripts as legacy on Windows (no new failures).
+
+### Dead once the shared loop is the default
+
+`Interp::exec` (the stack-VM dispatch in `vm.rs`) and its per-op arms, the `Frame` operand
+stack and block stack (`HandlerStack`) for function frames, `call_inline_plain` /
+`start_frame` and the inline-frame return path, the frame-object live view of legacy frames
+(`FrameObj::peek` / `poke` on `self.frames`), the legacy tracer hooks in `trace.rs` that fire
+from `exec`, and `jump.rs` (`f_lineno` assignment) once the twin supports it. `bind_into`,
+`make_function_in`, the iteration / binary-op / attribute runtime and the compiler stay.
+
+### Remaining before the legacy loop can go
+
+- Generators, coroutines and async generators on shared coroutines (`exec::Coroutine` over a
+  parked `Thread<Interp>`, `ExtFlow::Suspend` for `yield` / `await`, `yield from` delegation),
+  plus class bodies and module code (name ops as ext ops over the namespace dict).
+- Tracing and `sys.monitoring` through the instrumentation twin, live frame objects for shared
+  frames (`f_locals` writes, `f_lineno` jumps), `f_trace` on a running shared frame.
+- JIT: safepoints in native loops, cheaper ext calls (or core ops for `FOR_ITER` over range
+  and list iterators), direct calls (`CallSpec`) for Python functions.
+- ICs for `GetField` / `SetField` on instance dicts and type attributes (the `PyIc` slot is
+  allocated but unused), and a `Method` op so `obj.m(...)` does not build a bound method.
+- `__del__` timing is exact for discarded values, deleted locals and returns; a temporary
+  left in a stack register by an expression (an operand of an operator, a call result used
+  as an argument) can live until that register is reused or the frame returns.
+
 ## Phases
 
 1. **Base (done).** Each module above is extracted from `crates/lumen` into `lumen-vm`, made generic,
    and JS switched to it through aliases.
 2. **Shared bytecode.** `bytecode` module and loop; Luau compiles to it first (no legacy loop to
-   match; done), then JS behind the performance gate (opt-in, in progress), then Python.
+   match; done), then JS behind the performance gate (opt-in, in progress), then Python (opt-in, in progress).
 3. **Ports.** Python heap, collector and `OrderedMap` for dict are on `lumen-vm` (done); its bytecode and
    JIT are not. JS drops whatever duplicates remain. Luau's runtime is built on `lumen-vm` from the start.
 4. **Conformance.** Luau's own conformance scripts (`tests/conformance/*.luau` of the upstream

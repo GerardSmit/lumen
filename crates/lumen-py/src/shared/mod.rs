@@ -1,0 +1,420 @@
+//! Python on the shared register bytecode, dispatch loop and JIT (`lumen_vm::bytecode`).
+//!
+//! Behind cargo feature `shared-loop`, selected at run time with `LUMEN_PY_LOOP=shared` (unset
+//! or `legacy`: the legacy interpreter, unchanged). A function's code is translated on its first
+//! call ([`translate`]); code that does not translate keeps running on the legacy interpreter,
+//! and `LUMEN_PY_LOOP_LOG=1` prints why. See docs/lumen-vm.md, "Python on the shared loop".
+//!
+//! Frames: the legacy interpreter keeps `Interp::frames`; each entry into the shared loop from
+//! Rust runs on its own [`PyThread`] and records a [`Seg`] (the legacy depth at entry and the
+//! thread), so the interleaved stack of legacy and shared frames can be walked
+//! ([`Interp::py_frames`]).
+
+pub mod ext;
+mod lang;
+pub mod translate;
+
+use std::cell::{Cell, OnceCell};
+use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+
+use lumen_vm::bytecode::{call_closure, Closure, FrameInfo, Proto, Thread};
+
+use crate::bytecode::Code;
+use crate::object::*;
+use crate::vm::Interp;
+
+pub type PyThread = Thread<Interp>;
+pub type PyClosure = Closure<Interp>;
+pub type PyProtoRef = Rc<Proto<Interp>>;
+
+/// Language data of a translated prototype.
+pub struct PyProto {
+    pub code: Weak<Code>,
+    /// The legacy op each word of the shared code came from (positions, `f_lasti`).
+    pub pcmap: Box<[u32]>,
+    /// Arithmetic instructions (their pcs, sorted) with in-place semantics (`x += y`).
+    pub inplace: Box<[u32]>,
+    pub nlocals: u8,
+    pub cell_base: u8,
+    pub ncells: u8,
+    /// Constants up to here are the code's own (`co_consts`); names follow.
+    pub nconsts: u32,
+}
+
+impl PyProto {
+    pub fn legacy_pc(&self, pc: usize) -> usize {
+        self.pcmap.get(pc).copied().unwrap_or(0) as usize
+    }
+
+    pub fn is_inplace(&self, pc: usize) -> bool {
+        self.inplace.binary_search(&(pc as u32)).is_ok()
+    }
+}
+
+/// Whether `LUMEN_PY_LOOP=shared` selects the shared loop.
+pub fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LUMEN_PY_LOOP").as_deref() == Ok("shared"))
+}
+
+fn log_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LUMEN_PY_LOOP_LOG").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
+/// Report a function that stays on the legacy interpreter (`LUMEN_PY_LOOP_LOG=1`).
+pub fn log_fallback(code: &Code, why: &str) {
+    if log_on() {
+        eprintln!("lumen-py shared loop: {} ({}:{}) runs legacy: {}", code.qualname, code.filename, code.first_line, why);
+    }
+}
+
+/// Set once monitoring (`sys.settrace`, `sys.setprofile`, `sys.monitoring`) was ever turned on:
+/// shared functions then run on the legacy interpreter, which reports the events.
+static MONITORED: AtomicBool = AtomicBool::new(false);
+
+pub fn note_monitoring(active: bool) {
+    if active {
+        MONITORED.store(true, Ordering::Relaxed);
+    }
+}
+
+#[inline(always)]
+pub fn monitored() -> bool {
+    MONITORED.load(Ordering::Relaxed)
+}
+
+/// The translated prototype of a code object, made on first use (`None`: it stays legacy).
+#[derive(Default)]
+pub struct CodeSlot(OnceCell<Option<PyProtoRef>>);
+
+impl CodeSlot {
+    pub fn proto(code: &Rc<Code>) -> Option<&PyProtoRef> {
+        code.shared
+            .0
+            .get_or_init(|| match translate::translate(code) {
+                Ok(p) => {
+                    if std::env::var_os("LUMEN_PY_LOOP_DIS").is_some() {
+                        eprintln!("== {} ({}:{})\n{:?}\n{}", code.qualname, code.filename, code.first_line, code.ops, p.disassemble());
+                    }
+                    Some(Rc::new(p))
+                }
+                Err(why) => {
+                    log_fallback(code, &why);
+                    None
+                }
+            })
+            .as_ref()
+    }
+}
+
+/// A function's closure on the shared loop: its prototype, then `upvals` = `[globals, free
+/// cells...]`. Made on the first call; `off` once `__code__` was replaced.
+#[derive(Default)]
+pub struct FnSlot {
+    cl: OnceCell<Option<PyClosure>>,
+    off: Cell<bool>,
+}
+
+impl FnSlot {
+    #[inline(always)]
+    pub fn ready(&self) -> Option<&PyClosure> {
+        match self.cl.get() {
+            Some(Some(c)) if !self.off.get() => Some(c),
+            _ => None,
+        }
+    }
+
+    /// The closure, translating the code on the first call.
+    pub fn closure<'a>(&'a self, f: &Function) -> Option<&'a PyClosure> {
+        if self.off.get() {
+            return None;
+        }
+        self.cl
+            .get_or_init(|| {
+                let code = f.code.borrow().clone();
+                let proto = CodeSlot::proto(&code)?.clone();
+                let mut upvals = Vec::with_capacity(1 + f.closure.len());
+                upvals.push(Value::Obj(f.globals.clone()));
+                upvals.extend(f.closure.iter().map(|c| Value::Obj(c.clone())));
+                Some(Closure { proto, upvals: upvals.into_boxed_slice() })
+            })
+            .as_ref()
+    }
+
+    /// `__code__` was replaced: the function runs on the legacy interpreter from now on.
+    pub fn invalidate(&self) {
+        self.off.set(true);
+    }
+
+    /// The objects the closure references (the collector's edges).
+    pub fn upvals(&self) -> &[Value] {
+        match self.cl.get() {
+            Some(Some(c)) => &c.upvals,
+            _ => &[],
+        }
+    }
+}
+
+/// The globals of a shared function.
+pub fn globals_of(cl: &PyClosure) -> Obj {
+    match cl.upvals.first() {
+        Some(Value::Obj(g)) => g.clone(),
+        _ => unreachable!("a shared closure starts with its globals"),
+    }
+}
+
+/// An entry into the shared loop from Rust: the legacy frame depth then, and the thread.
+#[derive(Clone, Copy)]
+pub struct Seg {
+    pub py_depth: usize,
+    pub th: *const PyThread,
+}
+
+#[derive(Default)]
+pub struct State {
+    pub segs: Vec<Seg>,
+    threads: Vec<Box<PyThread>>,
+    /// Scratch for argument binding.
+    bind_buf: Vec<Option<Value>>,
+}
+
+/// A frame of the interleaved stack ([`Interp::py_frames`]).
+pub enum PyFrame<'a> {
+    Legacy(usize),
+    /// A shared frame (its `pc` the instruction it runs) and its thread.
+    Shared(FrameInfo<'a, Interp>, &'a PyThread),
+}
+
+impl PyFrame<'_> {
+    pub fn code(&self, it: &Interp) -> Option<Rc<Code>> {
+        match self {
+            PyFrame::Legacy(i) => Some(it.frames[*i].code.clone()),
+            PyFrame::Shared(f, _) => f.proto.data.code.upgrade(),
+        }
+    }
+
+    pub fn globals(&self, it: &Interp) -> Obj {
+        match self {
+            PyFrame::Legacy(i) => it.frames[*i].globals.clone(),
+            PyFrame::Shared(f, _) => globals_of(f.closure),
+        }
+    }
+
+    /// The current legacy op index.
+    pub fn lasti(&self, it: &Interp) -> usize {
+        match self {
+            PyFrame::Legacy(i) => it.frames[*i].pc.saturating_sub(1),
+            PyFrame::Shared(f, _) => f.proto.data.legacy_pc(f.pc),
+        }
+    }
+}
+
+fn exc_obj(it: &mut Interp, e: Value) -> Obj {
+    match e {
+        Value::Obj(o) => o,
+        _ => it.new_exc_str("SystemError", "a non-exception was raised"),
+    }
+}
+
+impl Interp {
+    /// Run a call of `func` on the shared loop when it qualifies; `None` leaves it to the legacy
+    /// interpreter.
+    pub(crate) fn try_call_shared(&mut self, func: &Function, args: Vec<Value>, kw: Vec<(Obj, Value)>) -> Result<R<Value>, (Vec<Value>, Vec<(Obj, Value)>)> {
+        if !enabled() || self.mon.active || monitored() {
+            return Err((args, kw));
+        }
+        let Some(cl) = func.shared.closure(func) else {
+            return Err((args, kw));
+        };
+        let cl = cl as *const PyClosure;
+        Ok(self.run_shared(func, cl, args, kw))
+    }
+
+    fn run_shared(&mut self, func: &Function, cl: *const PyClosure, args: Vec<Value>, kw: Vec<(Obj, Value)>) -> R<Value> {
+        // SAFETY: the function object, which the caller holds, owns the closure.
+        let proto = unsafe { &(*cl).proto };
+        let np = proto.nparams as usize;
+        let code = func.code.borrow().clone();
+        let mut locals = std::mem::take(&mut self.sh.bind_buf);
+        locals.clear();
+        locals.resize(code.varnames.len().max(np), None);
+        if let Err(e) = self.bind_into(func, &code, args, kw, &mut locals) {
+            self.sh.bind_buf = locals;
+            return Err(e);
+        }
+        let params: Vec<Value> = locals.drain(..np).map(Option::unwrap_or_default).collect();
+        self.sh.bind_buf = locals;
+        self.run_closure(cl, params)
+    }
+
+    /// Run closure `cl` with exactly its parameters on a fresh shared thread.
+    pub(crate) fn run_closure(&mut self, cl: *const PyClosure, params: Vec<Value>) -> R<Value> {
+        let mut boxed = self.sh.threads.pop().unwrap_or_default();
+        let depth = self.py_depth();
+        boxed.set_max_depth(self.recursion_limit.saturating_sub(depth) as u32);
+        let tp: *mut PyThread = &mut *boxed;
+        self.sh.segs.push(Seg { py_depth: self.frames.len(), th: tp });
+        // SAFETY: the caller keeps the closure alive for the call; `tp` points into `boxed`,
+        // which is not touched otherwise until the call returns.
+        let r = unsafe { call_closure(self, &mut *tp, cl, params.into_iter()) };
+        let th = &mut *boxed;
+        self.sh.segs.pop();
+        let out = match r {
+            Ok(rets) => {
+                let v = th.rets(rets).first().cloned().unwrap_or(Value::None);
+                th.pop_rets(rets);
+                Ok(v)
+            }
+            Err(e) => Err(exc_obj(self, e)),
+        };
+        th.reset();
+        if self.sh.threads.len() < 16 {
+            self.sh.threads.push(boxed);
+        }
+        self.drain_pending();
+        out
+    }
+
+    /// Python frames on the stack (legacy and shared).
+    pub fn py_depth(&self) -> usize {
+        let shared: usize = self
+            .sh
+            .segs
+            .iter()
+            // SAFETY: a segment's thread lives on the Rust stack below the current call.
+            .map(|s| unsafe { (*s.th).depth() })
+            .sum();
+        self.frames.len() + shared
+    }
+
+    /// The Python frames, innermost first (legacy and shared, interleaved as they were called).
+    pub fn py_frames(&self) -> Vec<PyFrame<'_>> {
+        let mut out = Vec::new();
+        let mut legacy_hi = self.frames.len();
+        for s in self.sh.segs.iter().rev() {
+            for i in (s.py_depth..legacy_hi).rev() {
+                out.push(PyFrame::Legacy(i));
+            }
+            legacy_hi = s.py_depth.min(legacy_hi);
+            // SAFETY: as in `py_depth`.
+            let th = unsafe { &*s.th };
+            for (k, mut f) in th.frames().enumerate() {
+                if k == 0 {
+                    // The running frame saved the pc past its instruction.
+                    f.pc = f.proto.insn_start(f.pc.saturating_sub(1));
+                }
+                out.push(PyFrame::Shared(f, th));
+            }
+        }
+        for i in (0..legacy_hi).rev() {
+            out.push(PyFrame::Legacy(i));
+        }
+        out
+    }
+
+    /// The innermost shared frame, when it is the innermost Python frame.
+    pub fn top_shared(&self) -> Option<FrameInfo<'_, Interp>> {
+        let s = self.sh.segs.last()?;
+        if s.py_depth != self.frames.len() {
+            return None;
+        }
+        // SAFETY: as in `py_depth`.
+        let th = unsafe { &*s.th };
+        th.frames().next()
+    }
+
+    /// A legacy-style copy of shared frame `f` (locals, cells, position) for introspection:
+    /// frame objects and `locals()` of shared frames are snapshots.
+    pub fn shared_snapshot(&self, f: &FrameInfo<'_, Interp>, th: &PyThread) -> Option<crate::vm::Frame> {
+        let code = f.proto.data.code.upgrade()?;
+        let mut fr = self.new_frame(code.clone(), globals_of(f.closure), None, None, &[]);
+        for (i, l) in fr.locals.iter_mut().enumerate() {
+            *l = match th.slot(f.base + i) {
+                Value::Unbound => None,
+                v => Some(v.clone()),
+            };
+        }
+        let cb = f.proto.data.cell_base as usize;
+        fr.cells = (0..f.proto.data.ncells as usize)
+            .map(|k| match th.slot(f.base + cb + k) {
+                Value::Obj(o) => o.clone(),
+                _ => Object::new(Kind::Cell(std::cell::RefCell::new(None))),
+            })
+            .collect();
+        fr.pc = f.proto.data.legacy_pc(f.pc) + 1;
+        Some(fr)
+    }
+
+    /// The innermost frame as a snapshot when it is a shared one.
+    pub fn shared_top_snapshot(&self) -> Option<crate::vm::Frame> {
+        self.seg_top_snapshot(&self.sh.segs, self.frames.len())
+    }
+
+    /// [`Interp::shared_top_snapshot`] of a frame stack given by its segments and legacy depth
+    /// (a parked thread's).
+    pub fn seg_top_snapshot(&self, segs: &[Seg], legacy: usize) -> Option<crate::vm::Frame> {
+        let s = segs.last()?;
+        if s.py_depth != legacy {
+            return None;
+        }
+        // SAFETY: a segment's thread lives on the Rust stack of the thread that owns it, which
+        // is parked (or running this call) while the segment is listed.
+        let th = unsafe { &*s.th };
+        let mut f = th.frames().next()?;
+        f.pc = f.proto.insn_start(f.pc.saturating_sub(1));
+        self.shared_snapshot(&f, th)
+    }
+
+    /// The frame object of the `k`-th Python frame from the top (legacy frames: the live
+    /// object; shared frames: a snapshot whose `f_back` chain is built at once).
+    pub fn py_frame_object(&mut self, k: usize) -> Value {
+        enum F {
+            Legacy(usize),
+            Shared(Option<crate::vm::Frame>),
+        }
+        let plan: Vec<F> = self
+            .py_frames()
+            .into_iter()
+            .skip(k)
+            .map(|f| match f {
+                PyFrame::Legacy(i) => F::Legacy(i),
+                PyFrame::Shared(f, th) => F::Shared(self.shared_snapshot(&f, th)),
+            })
+            .collect();
+        // Build from the outermost frame needed: a snapshot links to the object below it, and
+        // the chain stops at the first legacy frame (whose `f_back` is live).
+        let stop = plan.iter().position(|f| matches!(f, F::Legacy(_))).unwrap_or(plan.len());
+        let mut back = match plan.get(stop) {
+            Some(F::Legacy(i)) => Some(self.frame_object(*i)),
+            _ => None,
+        };
+        let mut plan = plan;
+        plan.truncate(stop);
+        for f in plan.into_iter().rev() {
+            if let F::Shared(Some(fr)) = f {
+                back = Some(self.snapshot_frame_object(fr, back.take()));
+            }
+        }
+        back.unwrap_or(Value::None)
+    }
+
+    /// `f_back` of the running legacy frame at depth `d`.
+    pub fn legacy_back(&mut self, d: usize) -> Value {
+        let k = self.py_frames().iter().position(|f| matches!(f, PyFrame::Legacy(i) if *i == d));
+        match k {
+            Some(k) => self.py_frame_object(k + 1),
+            None => Value::None,
+        }
+    }
+
+    /// The globals of the innermost Python frame.
+    pub fn cur_globals(&self) -> Option<Obj> {
+        if let Some(f) = self.top_shared() {
+            return Some(globals_of(f.closure));
+        }
+        self.frames.last().map(|f| f.globals.clone())
+    }
+}

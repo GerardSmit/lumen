@@ -82,7 +82,7 @@ impl Interp {
             Value::Int(i) => hash_int(*i),
             Value::Bool(b) => *b as i64,
             Value::Float(f) => hash_float(*f),
-            Value::None => 0x5f3a_b1c2,
+            Value::None | Value::Unbound => 0x5f3a_b1c2,
             Value::NotImplemented => 0x4e49,
             Value::Ellipsis => 0x454c,
             Value::Obj(o) => match &o.kind {

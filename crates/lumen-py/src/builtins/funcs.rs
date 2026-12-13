@@ -104,15 +104,14 @@ fn async_call(it: &mut Interp, v: &Value, special: &str, what: &str) -> R<Value>
 }
 
 pub(crate) fn frame_globals(it: &Interp) -> Obj {
-    it.frames
-        .last()
-        .map(|f| f.globals.clone())
+    it.cur_globals()
         .unwrap_or_else(|| it.builtins.clone())
 }
 
 /// `locals()`: the frame's namespace, or a snapshot of its fast locals and cells.
 pub(crate) fn locals_value(it: &mut Interp) -> Value {
-    let fr = match it.frames.last() {
+    let snap = it.shared_top_snapshot();
+    let fr = match snap.as_ref().or(it.frames.last()) {
         Some(f) => f,
         None => return Value::Obj(it.builtins.clone()),
     };
@@ -374,7 +373,7 @@ fn eval_exec(
     };
     let locals_d = match locals {
         None if globals.is_some() => globals_d.clone(),
-        None => match it.frames.last().and_then(|f| f.names.clone()) {
+        None => match it.shared_top_snapshot().as_ref().or(it.frames.last()).and_then(|f| f.names.clone()) {
             Some(n) => n,
             None => match locals_value(it) {
                 Value::Obj(o) => o,

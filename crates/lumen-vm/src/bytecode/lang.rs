@@ -135,6 +135,8 @@ pub enum VmError<'a, V> {
 /// Where a thrown value passes ([`Lang::throw_at`]).
 pub struct Site<'a, L: Lang> {
     pub proto: &'a Proto<L>,
+    /// The function the frame runs.
+    pub closure: &'a Closure<L>,
     /// The instruction (for a caller: its call instruction).
     pub pc: usize,
     /// The frame's own instruction raised it (as opposed to a callee frame it passed up from).
@@ -464,6 +466,17 @@ pub trait Lang: Sized + 'static {
     fn frame_leave(&mut self, th: &mut Thread<Self>, ret: Option<(usize, usize)>) {
         let _ = (th, ret);
     }
+    /// Calls of bytecode functions may need their arguments bound ([`Lang::bind_args`]).
+    const BIND_ARGS: bool = false;
+    /// Bind the `call.nargs` arguments of a call of closure `c` (at slots `call.first()..`, the
+    /// top just past them) to exactly `c.proto.nparams` parameter values in the same slots:
+    /// defaults, packed rest arguments, arity errors (Python). Only called with
+    /// [`Lang::BIND_ARGS`], when the prototype asks for it ([`Proto::bind`]) or the argument
+    /// count is not `nparams`; the frame is not pushed yet.
+    fn bind_args(&mut self, th: &mut Thread<Self>, c: &Closure<Self>, call: NativeCall) -> Result<(), Self::Value> {
+        let _ = (th, c, call);
+        Ok(())
+    }
 
     // ---- generic for --------------------------------------------------------------------
 
@@ -486,6 +499,12 @@ pub trait Lang: Sized + 'static {
     fn ext_len(op: u8, word: u32) -> usize {
         let _ = (op, word);
         1
+    }
+    /// The auxiliary word (1 or 2) of extension instruction `insn` that holds an absolute pc it
+    /// may continue at (`ExtFlow::Jump`), for [`instrument`](super::instrument) to relocate.
+    fn ext_target_aux(insn: &Insn) -> Option<usize> {
+        let _ = insn;
+        None
     }
     /// Run an extension instruction.
     fn ext(&mut self, th: &mut Thread<Self>, cx: ExtCtx<'_, Self>) -> Result<ExtFlow<Self::Value>, Self::Value> {

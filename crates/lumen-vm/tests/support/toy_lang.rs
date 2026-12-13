@@ -582,6 +582,10 @@ impl Lang for Toy {
         }
     }
 
+    fn ext_target_aux(insn: &Insn) -> Option<usize> {
+        (insn.opcode() == EXT_JNIL).then_some(1)
+    }
+
     fn ext(&mut self, th: &mut Thread<Toy>, cx: ExtCtx<'_, Toy>) -> Result<ExtFlow<Value>, Value> {
         let i = cx.insn;
         match i.opcode() {

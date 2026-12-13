@@ -84,7 +84,7 @@ impl Interp {
     pub fn truthy(&mut self, v: &Value) -> R<bool> {
         Ok(match v {
             Value::Bool(b) => *b,
-            Value::None => false,
+            Value::None | Value::Unbound => false,
             Value::Int(i) => *i != 0,
             Value::Float(f) => *f != 0.0,
             Value::Ellipsis => true,

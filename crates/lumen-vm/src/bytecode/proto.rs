@@ -32,6 +32,9 @@ pub struct Proto<L: Lang> {
     pub jit: ProtoJit,
     pub nparams: u8,
     pub vararg: bool,
+    /// Every call runs `Lang::bind_args` first (`Builder::bind`), not only one whose argument
+    /// count differs from `nparams`.
+    pub bind: bool,
     /// Registers the frame needs.
     pub max_stack: u8,
     pub nupvals: u8,
@@ -131,6 +134,7 @@ pub struct Builder<L: Lang> {
     ics: u32,
     nparams: u8,
     vararg: bool,
+    bind: bool,
     nupvals: u8,
     reserve: u8,
     name: Rc<str>,
@@ -147,10 +151,28 @@ impl<L: Lang> Builder<L> {
             ics: 0,
             nparams,
             vararg,
+            bind: false,
             nupvals: 0,
             reserve: nparams,
             name: name.into(),
         }
+    }
+
+    /// Run `Lang::bind_args` on every call of this prototype (see [`Proto::bind`]).
+    pub fn bind(&mut self, on: bool) -> &mut Self {
+        self.bind = on;
+        self
+    }
+
+    /// Word `pc` as emitted so far.
+    pub fn word_at(&self, pc: usize) -> u32 {
+        self.code[pc]
+    }
+
+    /// Overwrite word `pc` (an auxiliary word whose value is known only later, such as an
+    /// extension op's branch target).
+    pub fn set_word(&mut self, pc: usize, w: u32) {
+        self.code[pc] = w;
     }
 
     /// The upvalue count closures of this prototype capture.
@@ -345,6 +367,7 @@ impl<L: Lang> Builder<L> {
             ics,
             nparams,
             vararg,
+            bind,
             nupvals,
             reserve,
             name,
@@ -362,6 +385,7 @@ impl<L: Lang> Builder<L> {
             jit: ProtoJit::default(),
             nparams,
             vararg,
+            bind,
             max_stack,
             nupvals,
             name,
@@ -594,4 +618,43 @@ fn verify<L: Lang>(
         });
     }
     Ok((max.max(1) as u8, starts.into()))
+}
+
+impl<L: Lang> Proto<L> {
+    /// A prototype like this one with other code, line table and data (constants, child
+    /// prototypes and IC slots shared or copied; fresh tier and JIT state), verified.
+    pub(super) fn with_code(
+        &self,
+        code: Vec<u32>,
+        lines: Vec<(u32, u32)>,
+        data: L::ProtoData,
+    ) -> Result<Proto<L>, VerifyError> {
+        let (max_stack, starts) = verify::<L>(
+            &code,
+            self.consts.len(),
+            &self.protos,
+            self.nupvals,
+            self.ic_count,
+            self.vararg,
+            self.max_stack,
+        )?;
+        Ok(Proto {
+            code: code.into(),
+            consts: self.consts.clone(),
+            protos: self.protos.clone(),
+            lines: lines.into(),
+            ics: IcPages::new(self.ic_count as usize * IC_WAYS),
+            ic_count: self.ic_count,
+            tier: TierCounters::default(),
+            jit: ProtoJit::default(),
+            nparams: self.nparams,
+            vararg: self.vararg,
+            bind: self.bind,
+            max_stack,
+            nupvals: self.nupvals,
+            name: self.name.clone(),
+            data,
+            starts,
+        })
+    }
 }

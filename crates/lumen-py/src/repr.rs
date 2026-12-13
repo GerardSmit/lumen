@@ -105,7 +105,7 @@ impl Interp {
     pub fn id_of(&self, v: &Value) -> usize {
         match v {
             Value::Obj(o) => 0x7f3a_1c00_0000usize + o.identity() as usize * 48,
-            Value::None => 0x1000,
+            Value::None | Value::Unbound => 0x1000,
             Value::NotImplemented => 0x1010,
             Value::Ellipsis => 0x1020,
             Value::Bool(b) => 0x1030 + *b as usize * 16,
@@ -146,7 +146,7 @@ impl Interp {
 
     pub fn repr_of(&mut self, v: &Value) -> R<String> {
         match v {
-            Value::None => return Ok("None".into()),
+            Value::None | Value::Unbound => return Ok("None".into()),
             Value::Bool(b) => return Ok(if *b { "True".into() } else { "False".into() }),
             Value::Int(i) => return Ok(i.to_string()),
             Value::Float(f) => return Ok(float_repr(*f)),

@@ -336,7 +336,7 @@ impl Interp {
 
     pub fn type_of(&self, v: &Value) -> Obj {
         match v {
-            Value::None => self.types.none_type.clone(),
+            Value::None | Value::Unbound => self.types.none_type.clone(),
             Value::Bool(_) => self.types.bool_.clone(),
             Value::Int(_) => self.types.int.clone(),
             Value::Float(_) => self.types.float.clone(),
@@ -1452,6 +1452,8 @@ impl Interp {
             return Err(self.value_error(&msg));
         }
         *f.code.borrow_mut() = code.clone();
+        #[cfg(feature = "shared-loop")]
+        f.shared.invalidate();
         self.func_event(crate::watch::FuncEvent::ModifyCode, o, Some(v));
         Ok(())
     }
@@ -2053,9 +2055,8 @@ impl Interp {
         };
         if dict_get_str(&dict, "__module__").is_none() {
             let m = self
-                .frames
-                .last()
-                .and_then(|f| dict_get_str(&f.globals, "__name__"))
+                .cur_globals()
+                .and_then(|g| dict_get_str(&g, "__name__"))
                 .unwrap_or_else(|| Value::str("__main__"));
             dict_set_str(&dict, "__module__", m);
         }
@@ -2427,9 +2428,7 @@ impl Interp {
     }
 
     pub fn module_globals(&self) -> Obj {
-        self.frames
-            .last()
-            .map(|f| f.globals.clone())
+        self.cur_globals()
             .unwrap_or_else(|| self.builtins.clone())
     }
 }

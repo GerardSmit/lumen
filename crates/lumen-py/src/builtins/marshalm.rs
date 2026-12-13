@@ -173,7 +173,7 @@ pub mod marshal {
                     Err(_) => self.big(&BigInt::from_i64(*i)),
                 },
                 Value::Float(f) => self.float(*f),
-                Value::NotImplemented => return Err(unmarshallable(it)),
+                Value::NotImplemented | Value::Unbound => return Err(unmarshallable(it)),
                 Value::Obj(o) => {
                     let stop = it.exc_type("StopIteration");
                     if Obj::ptr_eq(o, &stop) {

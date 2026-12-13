@@ -102,16 +102,31 @@ impl WeakObj {
 pub type R<T> = Result<T, Obj>;
 pub type NativeFn = fn(&mut Interp, &[Value], &[(Obj, Value)]) -> R<Value>;
 
-#[derive(Clone)]
+/// A Python value. The layout follows `lumen_vm::value`'s contract (16 bytes, tag at 0, payload
+/// at 8) so the shared loop and its JIT can read it. `Unbound` is the empty value: a local or
+/// register that holds nothing yet (never a Python-visible object).
+#[derive(Clone, Default)]
+#[cfg_attr(target_pointer_width = "64", repr(u8))]
+#[cfg_attr(not(target_pointer_width = "64"), repr(C, u8))]
 pub enum Value {
-    None,
-    NotImplemented,
-    Ellipsis,
-    Bool(bool),
-    Int(i64),
-    Float(f64),
-    Obj(Obj),
+    #[default]
+    Unbound = 0,
+    None = 1,
+    NotImplemented = 2,
+    Ellipsis = 3,
+    Bool(bool) = 4,
+    Int(i64) = 5,
+    Float(f64) = 6,
+    Obj(Obj) = 7,
 }
+
+// SAFETY: 16 bytes, tag at 0, `i64` / `f64` / handle payloads at 8, `bool` at
+// `VALUE_BOOL_OFFSET` (checked below); `Obj` is a one-pointer refcounted `Gc`; tag 0 is `Unbound`.
+unsafe impl lumen_vm::value::VmValue for Value {
+    const BOOL_TAG: u8 = 4;
+}
+
+lumen_vm::assert_value_layout!(Value, num: Value::Float(-1.5), bool: Value::Bool(true));
 
 pub struct Object {
     /// `None` means the exact builtin type implied by `kind`.
@@ -408,6 +423,9 @@ pub struct Function {
     pub annotations: RefCell<Option<Obj>>,
     /// `__type_params__`; `None` means the empty tuple.
     pub type_params: RefCell<Option<Value>>,
+    /// The function on the shared loop (made on its first call).
+    #[cfg(feature = "shared-loop")]
+    pub shared: crate::shared::FnSlot,
 }
 
 pub struct NativeData {

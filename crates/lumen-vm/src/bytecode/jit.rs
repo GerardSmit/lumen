@@ -907,7 +907,7 @@ fn install<L: Lang>(
             if let Some(old) = old {
                 p.jit.old.borrow_mut().push(old);
             }
-            if !p.vararg {
+            if !p.vararg && !p.bind {
                 p.jit.dconsts.set(p.consts.as_ptr() as usize);
                 p.jit.dentry.set(l.entry);
             }
