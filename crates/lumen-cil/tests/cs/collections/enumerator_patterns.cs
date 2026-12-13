@@ -1,0 +1,15 @@
+var d = new Dictionary<int, int> { [1] = 10, [2] = 20 };
+foreach (var (k, v) in d) Console.Write(k + ":" + v + " ");
+Console.WriteLine();
+foreach (var kv in d) Console.Write(kv.Key + kv.Value + " ");
+Console.WriteLine();
+using var e = new[] { 1, 2, 3 }.AsEnumerable().GetEnumerator();
+int s = 0; while (e.MoveNext()) s += e.Current;
+Console.WriteLine(s);
+var l = new List<int> { 1, 2, 3, 4, 5, 6 };
+foreach (var x in l.Where(x => x % 2 == 0)) Console.Write(x);
+Console.WriteLine();
+foreach (ref var x in System.Runtime.InteropServices.CollectionsMarshal.AsSpan(l)) x *= 2;
+Console.WriteLine(string.Join(",", l));
+foreach (var c in "abc") Console.Write((char)(c + 1));
+Console.WriteLine();

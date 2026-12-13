@@ -1,0 +1,9 @@
+4 10 False True
+True 2 False 0
+True False 3
+dup
+knf
+False True -1
+a=10,c=3,d=4,e=5
+a,c,d,e 22
+i4,m1,p2,s4

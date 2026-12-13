@@ -567,7 +567,7 @@ pub mod marshal {
         }
     }
 
-    fn dump_bytes(it: &mut Interp, value: &Value, version: i64) -> R<Vec<u8>> {
+    pub(crate) fn dump_bytes(it: &mut Interp, value: &Value, version: i64) -> R<Vec<u8>> {
         let mut w = Writer {
             out: Vec::new(),
             version,
@@ -578,7 +578,7 @@ pub mod marshal {
         Ok(w.out)
     }
 
-    fn load_bytes(it: &mut Interp, data: &[u8], allow_code: bool, file: bool) -> R<(Value, usize)> {
+    pub(crate) fn load_bytes(it: &mut Interp, data: &[u8], allow_code: bool, file: bool) -> R<(Value, usize)> {
         let mut r = Reader {
             data,
             pos: 0,

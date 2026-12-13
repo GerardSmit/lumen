@@ -26,7 +26,7 @@ pub fn plain_utf8(bytes: &[u8]) -> Option<&str> {
     if bytes.contains(&0xF4) {
         return None;
     }
-    std::str::from_utf8(bytes).ok()
+    lumen_common::utf::from_utf8(bytes).ok()
 }
 
 /// String concatenation with the canonical-form fix-up: a smuggled high surrogate at the end of

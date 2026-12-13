@@ -135,6 +135,7 @@ impl Lang for JsLang {
         }),
         int_tag: None,
         num_ints: true,
+        vector: None,
     });
 
     fn jit_mode(&self) -> JitMode {

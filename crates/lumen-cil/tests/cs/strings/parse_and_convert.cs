@@ -1,0 +1,11 @@
+Console.WriteLine(int.Parse("123") + int.Parse("-7") + int.Parse(" 5 "));
+Console.WriteLine(int.TryParse("12x", out var a) + " " + a);
+Console.WriteLine(double.Parse("3.5") + " " + double.Parse("1e3") + " " + double.Parse("-0") + " " + double.Parse("NaN") + " " + double.Parse("Infinity"));
+Console.WriteLine(long.Parse("9223372036854775807") + " " + ulong.Parse("18446744073709551615"));
+Console.WriteLine(int.Parse("ff", System.Globalization.NumberStyles.HexNumber));
+Console.WriteLine(bool.Parse("True") + " " + bool.TryParse("maybe", out var b) + " " + b);
+Console.WriteLine(Convert.ToInt32("42") + " " + Convert.ToString(255, 2) + " " + Convert.ToString(255, 16) + " " + Convert.ToInt32("101", 2));
+Console.WriteLine(decimal.Parse("1.50") + " " + decimal.Parse("0.10") * 3);
+Console.WriteLine(char.Parse("z") + " " + byte.Parse("255") + " " + sbyte.Parse("-128"));
+Console.WriteLine(Convert.ToDouble("2.5") + Convert.ToInt32(2.5) + Convert.ToInt32(3.5) + Convert.ToInt32(-2.5));
+Console.WriteLine(int.TryParse("2147483648", out var o) + " " + o);

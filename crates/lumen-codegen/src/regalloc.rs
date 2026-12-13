@@ -31,6 +31,12 @@ pub struct Allocation {
     pub num_slots: u32,
     /// Callee-saved registers the function must preserve.
     pub used_callee_saved: RegSet,
+    /// Calls in cold blocks (instruction index, sorted) and the registers holding values live
+    /// across each that the call overwrites: the emitter stores register k of the list to
+    /// spill slot save_slots + k before the call and reloads it after.
+    pub call_saves: Vec<(u32, Vec<PReg>)>,
+    /// The first spill slot of the call save area.
+    pub save_slots: u32,
 }
 
 impl Allocation {
@@ -215,6 +221,8 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
     let mut related_pairs: Vec<(u32, VReg)> = Vec::new();
     // Clobber positions per physical register (sorted, since instructions are visited in order).
     let mut clobbers: Vec<Vec<u32>> = vec![Vec::new(); 64];
+    // Cold calls whose clobbers are saved around them instead: (instruction, clobbers).
+    let mut cold_calls: Vec<(u32, RegSet)> = Vec::new();
     // Per block: the (lo, hi) of each value touched in it, then flushed into the segments.
     let mut lo = vec![u32::MAX; nv];
     let mut hi = vec![0u32; nv];
@@ -242,6 +250,10 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
         for i in b.start..b.end {
             let inst = &code.insts[i];
             let mut clob = inst.clobbers();
+            if b.cold && inst.is_call() {
+                cold_calls.push((i as u32, clob));
+                clob = RegSet::EMPTY;
+            }
             for o in &ops[op_start[i] as usize..op_start[i + 1] as usize] {
                 let v = o.vreg;
                 weight[v.index()] += w;
@@ -505,11 +517,35 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
         busy.push(std::cmp::Reverse((slot_end[si], slot)));
         locs[v] = Loc::Stack(slot);
     }
-    let num_slots = slot_segs.len() as u32;
+    let mut num_slots = slot_segs.len() as u32;
+
+    // A value is saved around a cold call when it is live both before and after it in a
+    // register the call overwrites (fixed operands still blocked such registers above).
+    let mut call_saves = Vec::new();
+    let mut save_area = 0;
+    for (i, clob) in cold_calls {
+        let at = def_pos(i as usize);
+        let mut regs: Vec<PReg> = Vec::new();
+        for r in clob.iter() {
+            let list = &assigned[r.bit() as usize];
+            let k = list.partition_point(|x| x.1 <= at);
+            if k < list.len() && list[k].0 < at && matches!(locs[list[k].2 as usize], Loc::Reg(_)) {
+                regs.push(r);
+            }
+        }
+        if !regs.is_empty() {
+            save_area = save_area.max(regs.len() as u32);
+            call_saves.push((i, regs));
+        }
+    }
+    let save_slots = num_slots;
+    num_slots += save_area;
 
     Allocation {
         locs,
         num_slots,
         used_callee_saved,
+        call_saves,
+        save_slots,
     }
 }

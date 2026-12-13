@@ -9,6 +9,7 @@ members = [
     "crates/lumen-codegen",
     "crates/lumen-bind",
     "crates/lumen-bind/macros",
+    "crates/lumen-cil",
     "crates/lumen-common",
     "crates/lumen-crypto",
     "crates/lumen-difftest",

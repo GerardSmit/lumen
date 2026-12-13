@@ -230,12 +230,12 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
   `iter_prep` / `iter_next` (generic `for` fast paths; `IterStep::Call` falls back to calling
   the generator), `ext` (`ExtCtx` → `ExtFlow::{Next, Jump, Suspend}`), `vm_error(VmError)`,
   `throw_at(exc, Site)` (once where raised, once per caller frame passed: positions,
-  tracebacks), `catchable`, `hot_entry` / `hot_backedge` (tier hooks of languages without `JIT`),
+  tracebacks), `catchable`, `throw_event` (the debugger's exception event of a raised throw: `Some(uncaught)` or `None`\n  to stay silent), `hot_entry` / `hot_backedge` (tier hooks of languages without `JIT`),
   `frame_pool`; JIT description: `JIT`, `JIT_TABLE`, `jit_mode`, `jit_ext`, `jit_helper` (see `jit` below). Defaulted
   hooks a language may override: `get/set_global_fast_in` / `_slow_in` and `new_closure_in`
   (per-closure environments, `getfenv`/`setfenv`), `for_coerce` (numeric `for` operands that
   convert to numbers), `gc_step` (a collection point after allocating stores: `Concat`,
-  `NewClosure`). `Thread` exposes `FrameInfo { closure, func, base, .. }`, `yieldable`, `nest`,
+  `NewClosure`). `Thread` exposes `FrameInfo { closure, func, base, handlers, .. }` (`handlers`: where the frame's handlers start in `handler_stack()`), `yieldable`, `nest`,
   `deliver_resume`, `catcher` (the handler a throw would land in) and `clear_above_top`.
 - **Execution**: `Thread<L>` is one register stack (a callee's registers start right after its
   arguments, so calls copy nothing), the frame stack, `exec::HandlerStack`, and the coroutine
@@ -279,7 +279,9 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
     running `Lang::ext` (`Call { writes, branch }`) or exits to the interpreter (`Deopt`, the
     default); `Lang::jit_helper(op)` may keep a core op's slow path out of native code;
     `Lang::jit_mode()` picks `JitMode::{Off, On, Eager, Background}` (default:
-    `LUMEN_VM_JIT=0|off|eager|background`).
+    `LUMEN_VM_JIT=0|off|eager|background`). `LUMEN_VM_JIT_DUMP=1` prints each optimized IR
+    function; `LUMEN_VM_JIT_DUMP=<dir>` writes its IR, host machine code and wasm module for
+    `cargo run -p lumen-codegen --example jitdis` (see `docs/jit-notes/asm-audit.md`).
   - *Translation* (`jit/analyze.rs`, `jit/translate.rs`): one IR function per `Proto`, entered
     at pc 0 or at any loop header (OSR; `JitFrame::resume` picks the entry). A forward analysis
     over the native control flow assigns kinds per web: every register write is a value (and so

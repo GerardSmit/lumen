@@ -1,0 +1,10 @@
+a start
+a resumed
+a done
+a
+g start
+after call, completed=False
+g resumed
+g done
+g
+end

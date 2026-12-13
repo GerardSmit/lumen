@@ -18,7 +18,7 @@ use lumen_vm::bytecode::{
     IterStep, Lang, NativeCall, NativeRet, Op, Proto, Site, VmError,
 };
 use lumen_vm::bytecode::jit::{
-    vec_layout, ArraySpec, CallSpec, CellSpec, ExtJit, FieldSpec, JitMode, JitSpec, LenSpec, PackFns, RcSpec, TableSpec, Truth, Width, Zero,
+    vec_layout, ArraySpec, VecSpec, CallSpec, CellSpec, ExtJit, FieldSpec, JitMode, JitSpec, LenSpec, PackFns, RcSpec, TableSpec, Truth, Width, Zero,
 };
 use lumen_vm::exec::{IcSlot, Suspend};
 use lumen_vm::heap::{Gc, GcBox};
@@ -418,18 +418,75 @@ impl Runtime {
 
     /// Compile `src` as a function in the current global environment.
     pub fn load(&mut self, src: &[u8], chunk: &str) -> LResult<Value> {
+        let p = self.compile_proto(src, chunk)?;
+        Ok(self.load_proto(p))
+    }
+
+    /// Compile `src` to its main prototype without loading it.
+    pub fn compile_proto(&mut self, src: &[u8], chunk: &str) -> LResult<Rc<Proto<Runtime>>> {
         let body = crate::parser::parse(src, chunk).map_err(|e| compile_error(chunk, e.line, &e.msg))?;
         let interned = InternScope::new();
-        let mut p = compile_with::<Runtime>(&body, chunk, &self.compile_opts)
+        let p = compile_with::<Runtime>(&body, chunk, &self.compile_opts)
             .map_err(|e| compile_error(chunk, e.line, &e.msg))?;
         drop(interned);
+        Ok(p)
+    }
+
+    /// Compile `src` to a bytecode image (AOT-BC).
+    pub fn compile_image(&mut self, src: &[u8], chunk: &str) -> LResult<Vec<u8>> {
+        let p = self.compile_proto(src, chunk)?;
+        crate::image::encode(&p, chunk).map_err(LuauError::rt)
+    }
+
+    /// Load a bytecode image as a function in the current global environment; also returns
+    /// the chunk name it was compiled under.
+    pub fn load_image(&mut self, bytes: &[u8]) -> LResult<(Value, String)> {
+        let (bc, native) = match lumen_vm::bytecode::jit::aot::parts(bytes) {
+            Ok((lumen_common::aot::Language::Luau, bc, meta)) => (bc, Some((bytes, meta))),
+            Ok(_) => return Err(LuauError::rt("not a Luau image")),
+            Err(_) => (bytes, None),
+        };
+        let interned = InternScope::new();
+        let (p, chunk) = crate::image::decode(bc).map_err(LuauError::rt)?;
+        drop(interned);
+        Ok((self.load_proto_native(p, native), chunk))
+    }
+
+    /// Compile `src` to a native image (AOT-MC); also the functions left to the interpreter
+    /// and the JIT. No image when no function compiled.
+    pub fn compile_native_image(&mut self, src: &[u8], chunk: &str) -> LResult<(Option<Vec<u8>>, Vec<(String, String)>)> {
+        use lumen_vm::bytecode::jit::aot;
+        let bc = self.compile_image(src, chunk)?;
+        let interned = InternScope::new();
+        let a = crate::image::decode(&bc).map_err(LuauError::rt)?.0;
+        let b = crate::image::decode(&bc).map_err(LuauError::rt)?.0;
+        drop(interned);
+        native_hints(self, &a, self.native_all);
+        native_hints(self, &b, self.native_all);
+        let (fp, version) = (crate::image::fingerprint(), crate::image::lumen_version());
+        aot::encode(self, lumen_common::aot::Language::Luau, version, fp, &bc, &aot::tree(&a), &aot::tree(&b)).map_err(LuauError::rt)
+    }
+
+    /// A compiled or decoded main prototype as a function in the current global environment.
+    fn load_proto(&mut self, p: Rc<Proto<Runtime>>) -> Value {
+        self.load_proto_native(p, None)
+    }
+
+    /// [`Runtime::load_proto`], installing the code of native image `native` (the image and its
+    /// metadata) the prototypes were decoded from.
+    fn load_proto_native(&mut self, mut p: Rc<Proto<Runtime>>, native: Option<(&[u8], &[u8])>) -> Value {
         let env = self.globals.clone();
         if table(&env).safeenv {
             self.resolve_imports(&mut p, &env);
         }
         native_hints(self, &p, self.native_all);
+        if let Some((image, meta)) = native {
+            let protos = lumen_vm::bytecode::jit::aot::tree(&p);
+            let (fp, version) = (crate::image::fingerprint(), crate::image::lumen_version());
+            lumen_vm::bytecode::jit::aot::install(self, &protos, image, meta, version, fp);
+        }
         lumen_vm::bytecode::debug::loaded(self, &p);
-        Ok(new_function(p, Vec::new(), Some(env)))
+        new_function(p, Vec::new(), Some(env))
     }
 
     /// Resolve the chunk's imports into their cache constants, as `luau_load` does for a safe
@@ -946,6 +1003,14 @@ impl Lang for Runtime {
         }),
         int_tag: None,
         num_ints: false,
+        // `vector`: tag 3, `z x y` in bytes 4..16 after the tag word (see `value::Vec3`).
+        vector: Some(VecSpec {
+            tag: 3,
+            lanes: 0b1110,
+            lanewise: &[ArithOp::Add, ArithOp::Sub, ArithOp::Mul, ArithOp::Div],
+            scaled: &[ArithOp::Mul, ArithOp::Div],
+            neg: true,
+        }),
     });
 
     const JIT_TABLE: Option<TableSpec> = Some(TableSpec {

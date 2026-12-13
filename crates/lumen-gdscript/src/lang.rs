@@ -791,6 +791,7 @@ impl Lang for Runtime {
         call: Some(CallSpec { tag: T_FUNC, kind: Some((kind_offset, 1)), closure: closure_offset }),
         int_tag: Some(2),
         num_ints: false,
+        vector: None,
     });
 
     #[inline(always)]

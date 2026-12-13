@@ -1,8 +1,8 @@
 //! Bytecode → `lumen-codegen` IR for one prototype (see the contract in the module above).
 
 use lumen_codegen::{
-    AliasClass, BinaryOp, Block, CheckedOp, ConvOp, FloatCC, FuncRef, Function, FunctionBuilder, IntCC, MemFlags,
-    MemKind, Signature, Type, UnaryOp, Value as V, Variable,
+    AliasClass, BinaryOp, Block, CheckedOp, ConvOp, FloatCC, FuncRef, Function, FunctionBuilder, IntCC, Lane,
+    MemFlags, MemKind, Signature, Type, UnaryOp, Value as V, Variable, VectorOp,
 };
 
 use super::analyze::{self, Analysis, Assume, Kind, RegSet};
@@ -46,12 +46,35 @@ pub(crate) struct Hints<'a, V> {
     pub speculate: bool,
     /// `Lang::jit_call_epoch` (0: none).
     pub call_epoch: usize,
+    /// Code for an AOT image: no address of the prototype, its caches or this process is
+    /// embedded; each is a symbol (`symbol_addr` of an import id [`Rest::syms`] names), and
+    /// nothing is inlined from feedback.
+    pub aot: bool,
+}
+
+/// What an import id of an AOT compile ([`Hints::aot`]) names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sym {
+    /// A helper function or static data of this binary, at this address in the compiling process.
+    Code(usize),
+    /// The prototype.
+    Proto,
+    /// `Lang::jit_call_epoch`.
+    Epoch,
+    /// The inline cache cells of slot `n`.
+    Ic(u32),
+    /// The ways of call site `n` (`CallCell`s the loader allocates).
+    Site(u32),
 }
 
 /// Everything of a compile but the IR.
 pub(crate) struct Rest {
     /// Helper addresses by import id.
     pub externs: Vec<u64>,
+    /// With [`Hints::aot`]: what each import id names.
+    pub syms: Vec<Sym>,
+    /// Call sites (`Sym::Site`).
+    pub sites: u32,
     pub osr: Vec<u32>,
     /// `(exit pc, read pc)` of the exits after typed reads that got no number, sorted.
     pub read_guards: Vec<(u32, u32, u32)>,
@@ -110,6 +133,8 @@ struct Tr<'a, 'f, L: Lang> {
     /// Prototypes run in place of a call: held weakly so the address the code compares stays theirs.
     inlined: Vec<std::rc::Weak<Proto<L>>>,
     call_epoch: usize,
+    aot: bool,
+    syms: Vec<Sym>,
 }
 
 pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(Function, Rest), String> {
@@ -143,7 +168,8 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
     let mut fb = FunctionBuilder::new(&mut func);
     let entry = fb.create_entry_block();
     let frame = fb.block_params(entry)[0];
-    let ro = MemFlags::new(AliasClass::FRAME).readonly();
+    // The JIT frame and its interpreter context are always valid while the code runs.
+    let ro = MemFlags::new(AliasClass::FRAME).readonly().notrap();
     let consts = fb.load_with(PTR_MEM, frame, off::CONSTS, ro);
     let upvals = fb.load_with(PTR_MEM, frame, off::UPVALS, ro);
     let lay = layout::<L>();
@@ -203,6 +229,8 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
         cells: Vec::new(),
         inlined: Vec::new(),
         call_epoch: h.call_epoch,
+        aot: h.aot,
+        syms: Vec::new(),
     };
     tr.reload();
     let entries = tr.entries();
@@ -217,6 +245,7 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
         fb,
         cells,
         inlined,
+        syms,
         ..
     } = tr;
     fb.finish();
@@ -230,6 +259,8 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
         func,
         Rest {
             externs,
+            syms,
+            sites: cells.len() as u32,
             osr,
             guarded,
             read_guards,
@@ -374,6 +405,9 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         let id = self.externs.len() as u32;
         self.externs.push(addr as u64);
+        if self.aot {
+            self.syms.push(Sym::Code(addr));
+        }
         let sig = Signature::new(params.to_vec(), ret.into_iter().collect());
         let f = self.fb.func.import_function(sig, id);
         self.funcs.push((addr, f));
@@ -1273,6 +1307,9 @@ impl<L: Lang> Tr<'_, '_, L> {
                     if (widened || !self.speculate) && self.int_dispatch_ok(op, a, b, c) {
                         return self.int_arith_dispatch(pc, insn, op, a, b, c);
                     }
+                    if self.vec_arith_ok(op, b, c) {
+                        return self.vec_arith(pc, insn, op, a, b, c);
+                    }
                     return self.generic(pc, insn);
                 }
                 let x = self.num_in(b, pc);
@@ -1552,20 +1589,8 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// `l op r` on I64, wrapping, and whether it overflowed (I32 0 / 1). A product counts as
     /// overflowing unless both operands fit in 32 bits.
     fn checked_i64(&mut self, op: CheckedOp, l: V, r: V) -> (V, V) {
-        let zero = self.i64c(0);
-        let (z, neg) = match op {
-            CheckedOp::IaddOv => {
-                let z = self.fb.binary(BinaryOp::Iadd, l, r);
-                let a = self.fb.binary(BinaryOp::Bxor, l, z);
-                let b = self.fb.binary(BinaryOp::Bxor, r, z);
-                (z, self.fb.binary(BinaryOp::Band, a, b))
-            }
-            CheckedOp::IsubOv => {
-                let z = self.fb.binary(BinaryOp::Isub, l, r);
-                let a = self.fb.binary(BinaryOp::Bxor, l, r);
-                let b = self.fb.binary(BinaryOp::Bxor, l, z);
-                (z, self.fb.binary(BinaryOp::Band, a, b))
-            }
+        match op {
+            CheckedOp::IaddOv | CheckedOp::IsubOv => self.fb.checked_binary(op, l, r),
             CheckedOp::ImulOv => {
                 let z = self.fb.binary(BinaryOp::Imul, l, r);
                 let bias = self.i64c(1 << 31);
@@ -1579,10 +1604,9 @@ impl<L: Lang> Tr<'_, '_, L> {
                         Some(w) => self.fb.binary(BinaryOp::Bor, w, ne),
                     });
                 }
-                return (z, wide.expect("operands"));
+                (z, wide.expect("operands"))
             }
-        };
-        (z, self.fb.icmp(IntCC::Slt, neg, zero))
+        }
     }
 
     /// [`Tr::in_range`] on integers.
@@ -1818,6 +1842,194 @@ impl<L: Lang> Tr<'_, '_, L> {
             Some(v) => self.fb.use_var(v),
             None => self.payload_i64(r),
         }
+    }
+
+    // ---- inline vectors ([`JitSpec::vector`]) -------------------------------------------------
+
+    /// Whether arithmetic `op` on `b`, `c` may take the inline vector path: the language has
+    /// vectors doing `op`, and some operand may hold one.
+    fn vec_arith_ok(&self, op: Op, b: usize, c: usize) -> bool {
+        let Some(vs) = self.spec.vector else { return false };
+        let maybe_num = |k: Kind| matches!(k, Kind::Boxed | Kind::Num);
+        if op == Op::Neg {
+            return vs.neg && self.kind(b) == Kind::Boxed;
+        }
+        let Some(aop) = ArithOp::of(op) else { return false };
+        if !vs.lanewise.contains(&aop) && !vs.scaled.contains(&aop) {
+            return false;
+        }
+        if analyze::is_k(op) {
+            return self.kind(b) == Kind::Boxed
+                && vs.scaled.contains(&aop)
+                && L::num(&self.p.consts[c]).is_some();
+        }
+        maybe_num(self.kind(b))
+            && maybe_num(self.kind(c))
+            && (self.kind(b) == Kind::Boxed || self.kind(c) == Kind::Boxed)
+    }
+
+    /// A vector constant with `bits` in every component lane (zero elsewhere).
+    fn vec_lanes(&mut self, bits: u32) -> V {
+        let lanes = self.spec.vector.expect("vector spec").lanes;
+        let v = (0..4).filter(|k| lanes >> k & 1 != 0).fold(0u128, |v, k| v | (bits as u128) << (32 * k));
+        self.fb.vconst(v)
+    }
+
+    /// Vector register `r`'s components (the tag word zeroed, so it cannot slow the float unit).
+    fn vec_in(&mut self, r: usize) -> V {
+        let s = self.slots();
+        let v = self.fb.load(MemKind::V128, s, Self::roff(r));
+        let mask = self.vec_lanes(u32::MAX);
+        self.fb.vector_binary(VectorOp::And, v, mask)
+    }
+
+    /// A number operand rounded to `f32` in every lane.
+    fn vec_splat(&mut self, x: V) -> V {
+        let x = self.fb.convert(ConvOp::Demote, Type::F32, x);
+        self.fb.vsplat(Lane::F32, x)
+    }
+
+    /// Store vector components `v` (other lanes ignored) into boxed register `a`.
+    fn vec_out(&mut self, a: usize, v: V) {
+        let vs = self.spec.vector.expect("vector spec");
+        let mask = self.vec_lanes(u32::MAX);
+        let v = self.fb.vector_binary(VectorOp::And, v, mask);
+        let tag = self.fb.vconst(vs.tag as u128);
+        let v = self.fb.vector_binary(VectorOp::Or, v, tag);
+        self.drop_reg(a);
+        let s = self.slots();
+        self.fb.store(MemKind::V128, s, v, Self::roff(a));
+    }
+
+    fn vec_op(&mut self, aop: ArithOp, x: V, y: V) -> V {
+        let op = match aop {
+            ArithOp::Add => VectorOp::F32x4Add,
+            ArithOp::Sub => VectorOp::F32x4Sub,
+            ArithOp::Mul => VectorOp::F32x4Mul,
+            _ => VectorOp::F32x4Div,
+        };
+        self.fb.vector_binary(op, x, y)
+    }
+
+    /// Branch on register `r`'s tag being `tag`.
+    fn split_tag(&mut self, r: usize, tag: u8, yes: Block, no: Block) {
+        let t = self.tag(r);
+        let ok = self.is_tag(t, tag);
+        self.fb.brif(ok, yes, &[], no, &[]);
+    }
+
+    /// Arithmetic `op` on inline vectors as SIMD, everything else through [`Tr::generic`].
+    fn vec_arith(&mut self, pc: usize, insn: &Insn, op: Op, a: usize, b: usize, c: usize) -> Result<(), String> {
+        let vs = self.spec.vector.expect("vector spec");
+        let num = self.spec.num_tag;
+        self.boxed(a)?;
+        let join = self.fb.create_block();
+        let slow = self.fb.create_block();
+        if op == Op::Neg {
+            let neg = self.fb.create_block();
+            self.split_tag(b, vs.tag, neg, slow);
+            self.fb.switch_to_block(neg);
+            let x = self.vec_in(b);
+            let sign = self.vec_lanes(0x8000_0000);
+            let z = self.fb.vector_binary(VectorOp::Xor, x, sign);
+            self.vec_out(a, z);
+            self.fb.jump(join, &[]);
+        } else {
+            let aop = ArithOp::of(op).ok_or("arith")?;
+            let lanewise = vs.lanewise.contains(&aop);
+            let scaled = vs.scaled.contains(&aop);
+            if analyze::is_k(op) {
+                let k = L::num(&self.p.consts[c]).ok_or("constant operand")?;
+                let vn = self.fb.create_block();
+                self.split_tag(b, vs.tag, vn, slow);
+                self.fb.switch_to_block(vn);
+                let x = self.vec_in(b);
+                let kv = self.fb.f64const(k);
+                let y = self.vec_splat(kv);
+                let z = self.vec_op(aop, x, y);
+                self.vec_out(a, z);
+                self.fb.jump(join, &[]);
+            } else {
+                // `b` a vector: `c` a vector or a number.
+                let b_vec = self.fb.create_block();
+                let b_other = self.fb.create_block();
+                if self.kind(b) == Kind::Boxed {
+                    self.split_tag(b, vs.tag, b_vec, b_other);
+                } else {
+                    self.fb.jump(b_other, &[]);
+                }
+                self.fb.switch_to_block(b_vec);
+                let vn = self.fb.create_block();
+                if self.kind(c) == Kind::Boxed {
+                    let vv = self.fb.create_block();
+                    let c_other = self.fb.create_block();
+                    if lanewise {
+                        self.split_tag(c, vs.tag, vv, c_other);
+                    } else {
+                        self.fb.jump(c_other, &[]);
+                    }
+                    self.fb.switch_to_block(vv);
+                    if lanewise {
+                        let (x, y) = (self.vec_in(b), self.vec_in(c));
+                        let z = self.vec_op(aop, x, y);
+                        self.vec_out(a, z);
+                        self.fb.jump(join, &[]);
+                    } else {
+                        self.fb.jump(slow, &[]);
+                    }
+                    self.fb.switch_to_block(c_other);
+                    if scaled {
+                        self.split_tag(c, num, vn, slow);
+                    } else {
+                        self.fb.jump(slow, &[]);
+                    }
+                } else if scaled {
+                    self.fb.jump(vn, &[]);
+                } else {
+                    self.fb.jump(slow, &[]);
+                }
+                self.fb.switch_to_block(vn);
+                if scaled {
+                    let x = self.vec_in(b);
+                    let n = self.num_unguarded(c);
+                    let y = self.vec_splat(n);
+                    let z = self.vec_op(aop, x, y);
+                    self.vec_out(a, z);
+                    self.fb.jump(join, &[]);
+                } else {
+                    self.fb.jump(slow, &[]);
+                }
+                // `b` a number, `c` a vector.
+                self.fb.switch_to_block(b_other);
+                if scaled && self.kind(c) == Kind::Boxed {
+                    let b_num = self.fb.create_block();
+                    let nv = self.fb.create_block();
+                    if self.kind(b) == Kind::Boxed {
+                        self.split_tag(b, num, b_num, slow);
+                    } else {
+                        self.fb.jump(b_num, &[]);
+                    }
+                    self.fb.switch_to_block(b_num);
+                    self.split_tag(c, vs.tag, nv, slow);
+                    self.fb.switch_to_block(nv);
+                    let n = self.num_unguarded(b);
+                    let x = self.vec_splat(n);
+                    let y = self.vec_in(c);
+                    let z = self.vec_op(aop, x, y);
+                    self.vec_out(a, z);
+                    self.fb.jump(join, &[]);
+                } else {
+                    self.fb.jump(slow, &[]);
+                }
+            }
+        }
+        self.fb.switch_to_block(slow);
+        self.generic(pc, insn)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
+        Ok(())
     }
 
     /// A register known (on this path) to hold a number.
@@ -2212,6 +2424,9 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// An [`ExtJit::LeafRead`]: the inline read, else the leaf, else the helper.
     fn ext_leaf_read(&mut self, pc: usize, insn: &Insn, writes: Option<(u8, u8)>, leaf: super::ExtLeaf, read: super::ExtRead) -> Result<(), String> {
+        if self.aot {
+            return self.ext_leaf_branch(pc, insn, writes, leaf, None);
+        }
         let slow = self.fb.create_block();
         let proto = self.p as *const Proto<L> as *const u8;
         let at = read.slot.and_then(|f| f(&mut self.fb, self.lang, proto, pc, slow));
@@ -2251,7 +2466,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// ([`Tr::value_store`], then the register released); else the helper.
     fn ext_store(&mut self, pc: usize, insn: &Insn, a: usize, store: super::ExtStore) -> Result<(), String> {
         let writes = Some((a as u8, 1));
-        if a >= self.n() {
+        if a >= self.n() || self.aot {
             return self.ext_call(pc, insn, writes, None);
         }
         self.boxed(a)?;
@@ -2317,7 +2532,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let used = uses_of::<L>(self.p, insn, self.n());
         self.sync_set(&used);
         let f = self.helper(leaf as usize, &[PTR, PTR, Type::I32, PTR], Some(Type::I32));
-        let proto = self.ptrc(self.p as *const Proto<L> as i64);
+        let proto = self.sym(Sym::Proto, self.p as *const Proto<L> as i64);
         let pcv = self.i32c(pc as i64);
         let s = self.slots();
         let r = self.fb.call_fn(f, &[self.lang, proto, pcv, s])[0];
@@ -2460,6 +2675,31 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.iconst(PTR, v)
     }
 
+    /// The address `live` that `s` names: a constant, or in an AOT compile its symbol.
+    fn sym(&mut self, s: Sym, live: i64) -> V {
+        if !self.aot {
+            return self.ptrc(live);
+        }
+        let id = match self.syms.iter().position(|&x| x == s) {
+            Some(i) => i as u32,
+            None => {
+                self.externs.push(live as u64);
+                self.syms.push(s);
+                self.externs.len() as u32 - 1
+            }
+        };
+        self.fb.symbol_addr(id)
+    }
+
+    /// The address of static data of this binary, as an `I64`.
+    fn static_addr(&mut self, addr: usize) -> V {
+        if self.aot {
+            self.sym(Sym::Code(addr), addr as i64)
+        } else {
+            self.i64c(addr as i64)
+        }
+    }
+
     /// Continue in a fresh block when `ok`, else jump to `bad`.
     fn guard_or(&mut self, ok: V, bad: Block) {
         let cont = self.fb.create_block();
@@ -2533,22 +2773,24 @@ impl<L: Lang> Tr<'_, '_, L> {
             let c = super::CallCell::<L>::site();
             let addr = c.as_ptr() as i64;
             self.cells.push(c);
-            addr
+            (self.cells.len() as u32 - 1, addr)
         });
         let (cl, cell) = match (site, L::JIT_RESOLVE) {
-            (Some(site), _) => {
+            (Some((site_n, site)), _) => {
                 let (c_key, c_closure, c_epoch) = (self.lay.c_key, self.lay.c_closure, self.lay.c_epoch);
                 let s = self.slots();
                 let word = self.fb.load(MemKind::I64, s, Self::roff(a) + PAYLOAD);
                 let now = (self.call_epoch != 0).then(|| {
-                    let ea = self.ptrc(self.call_epoch as i64);
+                    let ea = self.sym(Sym::Epoch, self.call_epoch as i64);
                     self.fb.load(MemKind::I32, ea, 0)
                 });
                 let have = self.fb.create_block();
                 let cl = self.fb.append_block_param(have, PTR);
                 let cell = self.fb.append_block_param(have, PTR);
                 for way in 0..super::CALL_WAYS {
-                    let cellp = self.ptrc(site + (way * std::mem::size_of::<super::CallCell<L>>()) as i64);
+                    let sitep = self.sym(Sym::Site(site_n), site);
+                    let wo = self.ptrc((way * std::mem::size_of::<super::CallCell<L>>()) as i64);
+                    let cellp = self.fb.binary(BinaryOp::Iadd, sitep, wo);
                     let key = self.fb.load(MemKind::I64, cellp, c_key);
                     let mut hit = self.fb.icmp(IntCC::Eq, word, key);
                     if let Some(now) = now {
@@ -2571,7 +2813,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                     Some(PTR),
                 );
                 let (rv, pcv) = (self.i32c(a as i64), self.i32c(pc as i64));
-                let sitep = self.ptrc(site);
+                let sitep = self.sym(Sym::Site(site_n), site);
                 let c = self.fb.call_fn(f, &[self.frame, sitep, rv, pcv])[0];
                 let z = self.ptrc(0);
                 let some = self.fb.icmp(IntCC::Ne, c, z);

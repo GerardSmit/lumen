@@ -42,6 +42,7 @@
 //! returns what its caller wants pops its own frame (`EXIT_DONE`). A callee that exits any other
 //! way stays innermost: its callers exit after it and the interpreter continues them in order.
 
+pub mod aot;
 mod analyze;
 mod helpers;
 mod hint;
@@ -145,12 +146,30 @@ pub struct JitSpec {
     /// magnitude at most 2^53 (never negative zero) and is written back as a number; arithmetic
     /// leaving that range resumes the interpreter, and its pc computes in numbers afterwards.
     pub num_ints: bool,
+    /// Float vectors held inline in the value, whose arithmetic native code does as SIMD.
+    pub vector: Option<VecSpec>,
 }
 
 /// The integer a number is, if native code keeps it as one ([`JitSpec::num_ints`]).
 pub(crate) fn num_int(x: f64) -> Option<i64> {
     const MAX: f64 = (1u64 << 53) as f64;
     (x.trunc() == x && x.abs() <= MAX && x.to_bits() != (-0.0f64).to_bits()).then_some(x as i64)
+}
+
+/// Inline float vectors ([`JitSpec::vector`]): a value with tag `tag` is four `f32` lanes over its
+/// 16 bytes, the lanes in `lanes` (bit `k` for bytes `4k..4k+4`) holding its components and the
+/// others the tag word (rewritten as `tag` followed by zero bytes). For the operators in `lanewise`,
+/// `Lang::arith` of two such vectors is the vector of the component-wise `f32` results; for those
+/// in `scaled`, a vector and a number (either order) give the vector of each component combined
+/// with the number rounded to `f32`; `Neg` (when `neg`) negates each component. No metamethod
+/// is consulted for these. The language's values are 16 bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct VecSpec {
+    pub tag: u8,
+    pub lanes: u8,
+    pub lanewise: &'static [ArithOp],
+    pub scaled: &'static [ArithOp],
+    pub neg: bool,
 }
 
 /// Function values whose compiled callees native code calls directly ([`JitSpec::call`]): values
@@ -1093,7 +1112,12 @@ pub(super) fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32) -> Outc
                         ip.jit.int_pcs.borrow_mut().extend([at as u32, reader as u32]);
                         retire(ip, "integer operands");
                     } else {
-                        ip.jit.widen_pcs.borrow_mut().extend([at as u32, reader as u32]);
+                        let mut widen = ip.jit.widen_pcs.borrow_mut();
+                        widen.extend([at as u32, reader as u32]);
+                        if let Some(n) = &code {
+                            widen.extend(vector_readers(ip, th, inner.base as usize, &n.guarded));
+                        }
+                        drop(widen);
                         retire(ip, "deopts");
                     }
                 }
@@ -1127,6 +1151,32 @@ pub(super) fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32) -> Outc
 /// Whether a number guard at `at` (feeding arithmetic `reader`) failed on integers that integer
 /// speculation would take, and has not tried that yet: the read's result or the arithmetic's
 /// register operands are integers or numbers, at least one an integer.
+/// Speculating arithmetic guards (among `guarded`) with an operand that holds an inline vector
+/// ([`JitSpec::vector`]) now. Vectors flow through a loop's registers, so every such guard would
+/// fail next; widening them together keeps the prototype from running out of recompiles one
+/// guard at a time.
+fn vector_readers<L: Lang>(p: &Proto<L>, th: &Thread<L>, base: usize, guarded: &[u32]) -> Vec<u32> {
+    let Some(vs) = L::JIT.and_then(|s| s.vector) else { return Vec::new() };
+    let is_vec = |r: usize| {
+        th.stack.get(base + r).is_some_and(|v| {
+            // SAFETY: values keep their tag byte at VALUE_TAG_OFFSET (the layout contract).
+            unsafe { *(v as *const L::Value as *const u8).add(crate::value::VALUE_TAG_OFFSET) == vs.tag }
+        })
+    };
+    guarded
+        .iter()
+        .copied()
+        .filter(|&pc| {
+            let Some(i) = p.insn(pc as usize) else { return false };
+            let Some(op) = i.op() else { return false };
+            if ArithOp::of(op).is_none() && op != Op::Neg {
+                return false;
+            }
+            is_vec(i.b()) || (!analyze::is_k(op) && op != Op::Neg && is_vec(i.c()))
+        })
+        .collect()
+}
+
 fn saw_ints<L: Lang>(p: &Proto<L>, th: &Thread<L>, base: usize, at: usize, reader: usize) -> bool {
     let Some(spec) = L::JIT else { return false };
     if !L::HAS_INT || spec.int_tag.is_none() || p.jit.int_pcs.borrow().contains(&(reader as u32)) {
@@ -1276,6 +1326,7 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: 
         widen_regs: j.widen_regs.get(),
         speculate: !j.hint.eager.get(),
         call_epoch: lang.jit_call_epoch() as usize,
+        aot: false,
     };
     let built = match translate::build(p, &hints) {
         Ok(b) => b,
@@ -1292,8 +1343,9 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: 
     if lang.jit_mode() == JitMode::Background && !j.hint.eager.get() && native::worker::available() {
         let slot = Arc::new(CompileSlot::default());
         let s2 = slot.clone();
+        let name = if dump_target().is_some() { p.name.to_string() } else { String::new() };
         let job: native::worker::Job = Box::new(move || {
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| generate(func, &cfg)))
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| generate(func, &cfg, &name)))
                 .unwrap_or_else(|_| Err("background compile panicked".into()));
             s2.publish(r);
         });
@@ -1309,21 +1361,47 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: 
         return;
     }
     let slot = CompileSlot::default();
-    slot.publish(generate(func, &cfg));
+    let name = if dump_target().is_some() { p.name.to_string() } else { String::new() };
+    slot.publish(generate(func, &cfg, &name));
     let generated = slot.take().unwrap_or_else(|| Err("compile lost its result".into()));
     install(p, generated, rest, &cfg);
 }
 
+/// `LUMEN_VM_JIT_DUMP`: `1` prints each optimized function's IR to stderr; a directory path
+/// writes `<n>.ir`, `<n>.bin` (host machine code, before linking) and `<n>.wasm` (the same IR
+/// through the wasm backend) there, for `cargo run -p lumen-codegen --example jitdis`.
+fn dump_target() -> Option<&'static std::path::Path> {
+    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| std::env::var_os("LUMEN_VM_JIT_DUMP").map(std::path::PathBuf::from))
+        .as_deref()
+}
+
 /// The pure half of a compile.
-fn generate(mut func: lumen_codegen::Function, cfg: &native::Config) -> Result<native::Payload, String> {
+fn generate(
+    mut func: lumen_codegen::Function,
+    cfg: &native::Config,
+    name: &str,
+) -> Result<native::Payload, String> {
     lumen_codegen::verify::verify(&func).map_err(|e| format!("verify: {e}\n{func}"))?;
     lumen_codegen::opt::optimize(&mut func);
-    if std::env::var_os("LUMEN_VM_JIT_DUMP").is_some() {
-        eprintln!("{func}");
-    }
     lumen_codegen::verify::verify(&func).map_err(|e| format!("verify after optimize: {e}"))?;
-    native::generate(func, cfg)
-
+    let Some(dir) = dump_target().filter(|d| d.as_os_str() != "1") else {
+        if dump_target().is_some() {
+            eprintln!("; {name}\n{func}");
+        }
+        return native::generate(func, cfg);
+    };
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(dir.join(format!("{n}.ir")), format!("; {name}\n{func}"));
+    let wcfg = lumen_codegen::wasm::Config { ptr32: cfg!(target_pointer_width = "32") };
+    if let Ok(w) = lumen_codegen::wasm::compile_module(std::slice::from_ref(&func), &wcfg, Some) {
+        let _ = std::fs::write(dir.join(format!("{n}.wasm")), w);
+    }
+    let payload = native::generate(func, cfg)?;
+    let _ = std::fs::write(dir.join(format!("{n}.bin")), native::code_bytes(&payload));
+    Ok(payload)
 }
 
 /// A background compile finished: install it (when `p` was not reset meanwhile).
@@ -1366,25 +1444,18 @@ fn install<L: Lang>(
             let mut s = p.jit.starved.get();
             s.clear();
             p.jit.starved.set(s);
-            let old = p.jit.native.replace(Some(Rc::new(Native {
-                _keep: l.keep,
-                entry: l.entry,
-                osr: rest.osr,
-                guarded: rest.guarded,
-                read_guards: rest.read_guards,
-                entries: rest.entries,
-                _cells: rest.cells,
-            })));
-            if let Some(old) = old {
-                p.jit.old.borrow_mut().push(old);
-            }
-            if !p.vararg && !p.bind {
-                p.jit.dconsts.set(p.consts.as_ptr() as usize);
-                p.jit.dentry.set(l.entry);
-            }
-            p.jit.entry_fails.set(0);
-            p.tier.fstate.set(FS_CODE);
-            p.tier.has_code.set(true);
+            place(
+                p,
+                Native {
+                    _keep: l.keep,
+                    entry: l.entry,
+                    osr: rest.osr,
+                    guarded: rest.guarded,
+                    read_guards: rest.read_guards,
+                    entries: rest.entries,
+                    _cells: rest.cells,
+                },
+            );
         }
         Err(e) if e == lumen_os::jitmem::EXEC_EXHAUSTED => {
             let mut s = p.jit.starved.get();
@@ -1401,6 +1472,22 @@ fn install<L: Lang>(
             p.tier.fstate.set(FS_DEAD);
         }
     }
+}
+
+/// Make `code` the native code of `p`.
+fn place<L: Lang>(p: &Proto<L>, code: Native) {
+    let entry = code.entry;
+    let old = p.jit.native.replace(Some(Rc::new(code)));
+    if let Some(old) = old {
+        p.jit.old.borrow_mut().push(old);
+    }
+    if !p.vararg && !p.bind {
+        p.jit.dconsts.set(p.consts.as_ptr() as usize);
+        p.jit.dentry.set(entry);
+    }
+    p.jit.entry_fails.set(0);
+    p.tier.fstate.set(FS_CODE);
+    p.tier.has_code.set(true);
 }
 
 /// The instruction at `pc` of `p` (verified code).

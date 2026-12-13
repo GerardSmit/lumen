@@ -583,6 +583,13 @@ pub trait Lang: Sized + 'static {
     fn throw_at(&mut self, exc: &mut Self::Value, at: Site<'_, Self>) {
         let _ = (exc, at);
     }
+    /// The debugger's exception event for a throw raised by an instruction: `Some(uncaught)`
+    /// reports it (the default asks whether any handler is active), `None` stays silent (a
+    /// language that continues an unwind it already reported).
+    fn throw_event(&mut self, th: &Thread<Self>, exc: &Self::Value) -> Option<bool> {
+        let _ = exc;
+        Some(th.catcher().is_none())
+    }
     /// Whether handlers may catch `exc` (an engine termination may not).
     #[inline]
     fn catchable(exc: &Self::Value) -> bool {

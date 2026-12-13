@@ -119,6 +119,7 @@ impl Lang for Interp {
         call: Some(CallSpec { tag: 7, kind: None, closure: || 0 }),
         int_tag: Some(5),
         num_ints: false,
+        vector: None,
     });
 
     const JIT_RESOLVE: Option<unsafe extern "C" fn(*const u8) -> *const u8> = Some(resolve_direct);

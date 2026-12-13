@@ -375,6 +375,23 @@ impl<'a> FunctionBuilder<'a> {
     pub fn vector_binary(&mut self, op: VectorOp, a: Value, b: Value) -> Value {
         self.push1(InstData::VectorBinary { op, args: [a, b] })
     }
+    /// A 128-bit constant from its little-endian bytes.
+    pub fn vconst(&mut self, bits: u128) -> Value {
+        if bits == 0 {
+            return self.push1(InstData::Vzero);
+        }
+        self.push1(InstData::Vconst {
+            lo: bits as u64,
+            hi: (bits >> 64) as u64,
+        })
+    }
+    pub fn vsplat(&mut self, lane: Lane, arg: Value) -> Value {
+        debug_assert_eq!(self.func.value_type(arg), lane.ty());
+        self.push1(InstData::Vsplat { lane, arg })
+    }
+    pub fn vextract(&mut self, lane: Lane, idx: u8, arg: Value) -> Value {
+        self.push1(InstData::Vextract { lane, idx, arg })
+    }
     pub fn prefetch(&mut self, addr: Value, offset: i32) {
         self.push(InstData::Prefetch { addr, offset });
     }
@@ -383,7 +400,7 @@ impl<'a> FunctionBuilder<'a> {
         let no = self.vector_binary(VectorOp::AndNot, b, mask);
         self.vector_binary(VectorOp::Or, yes, no)
     }
-    /// Signed I32 arithmetic returning `(wrapped_result, overflow)`.
+    /// Signed I32 (or I64 add / sub) arithmetic returning `(wrapped_result, overflow)`.
     pub fn checked_binary(&mut self, op: CheckedOp, a: Value, b: Value) -> (Value, Value) {
         let inst = self.push(InstData::CheckedBinary { op, args: [a, b] });
         let results = self.func.results(inst);

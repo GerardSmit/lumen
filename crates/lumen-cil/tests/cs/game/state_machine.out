@@ -1,0 +1,8 @@
+go -> Walk
+go -> Run
+stop -> Idle
+hit -> Hurt
+go -> Walk
+die -> Dead
+go -> Dead
+Idle>Walk>Run>Idle>Hurt>Walk>Dead

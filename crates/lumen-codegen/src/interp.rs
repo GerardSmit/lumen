@@ -66,6 +66,16 @@ pub fn run(func: &Function, env: &mut dyn Env, args: &[u64]) -> Result<Vec<u64>,
             match d {
                 InstData::Prefetch { .. } => {}
                 InstData::Vzero => vals[results[0].index()] = 0,
+                InstData::Vconst { lo, hi } => {
+                    vals[results[0].index()] = *lo as u128 | (*hi as u128) << 64
+                }
+                InstData::Vsplat { lane, arg } => {
+                    vals[results[0].index()] = eval::vsplat(*lane, get(&vals, *arg) as u64)
+                }
+                InstData::Vextract { lane, idx, arg } => {
+                    let bits = eval::vextract(*lane, *idx, get(&vals, *arg));
+                    vals[results[0].index()] = eval::norm(lane.ty(), bits) as u128;
+                }
                 InstData::VectorBinary { op, args } => {
                     vals[results[0].index()] =
                         eval::vector(*op, get(&vals, args[0]), get(&vals, args[1]));
@@ -142,6 +152,17 @@ pub fn run(func: &Function, env: &mut dyn Env, args: &[u64]) -> Result<Vec<u64>,
                 }
                 InstData::Return { args } => {
                     return Ok(args.iter().map(|&v| get(&vals, v) as u64).collect());
+                }
+                InstData::CheckedBinary { op, args } if func.value_type(args[0]) == Type::I64 => {
+                    let a = get(&vals, args[0]) as i64;
+                    let b = get(&vals, args[1]) as i64;
+                    let (value, overflow) = match op {
+                        CheckedOp::IaddOv => a.overflowing_add(b),
+                        CheckedOp::IsubOv => a.overflowing_sub(b),
+                        CheckedOp::ImulOv => a.overflowing_mul(b),
+                    };
+                    vals[results[0].index()] = value as u64 as u128;
+                    vals[results[1].index()] = overflow as u128;
                 }
                 InstData::CheckedBinary { op, args } => {
                     let a = get(&vals, args[0]) as i32;

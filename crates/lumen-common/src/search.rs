@@ -40,6 +40,30 @@ pub fn rfind_upto(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     rfind(&hay[..end], needle)
 }
 
+/// Index of the first `a` or `b` in `hay`.
+#[inline]
+pub fn memchr2(a: u8, b: u8, hay: &[u8]) -> Option<usize> {
+    memchr::memchr2(a, b, hay)
+}
+
+/// Index of the first `a`, `b` or `c` in `hay`.
+#[inline]
+pub fn memchr3(a: u8, b: u8, c: u8, hay: &[u8]) -> Option<usize> {
+    memchr::memchr3(a, b, c, hay)
+}
+
+/// Index of the last `a` or `b` in `hay`.
+#[inline]
+pub fn memrchr2(a: u8, b: u8, hay: &[u8]) -> Option<usize> {
+    memchr::memrchr2(a, b, hay)
+}
+
+/// Index of the last `a`, `b` or `c` in `hay`.
+#[inline]
+pub fn memrchr3(a: u8, b: u8, c: u8, hay: &[u8]) -> Option<usize> {
+    memchr::memrchr3(a, b, c, hay)
+}
+
 /// The number of non-overlapping occurrences of `needle` in `hay`, up to `max`.
 pub fn count(hay: &[u8], needle: &[u8], max: usize) -> usize {
     if needle.is_empty() {
