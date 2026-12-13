@@ -194,3 +194,35 @@ fn generic(l: &mut JsLang, th: &mut JsThread, cx: &ExtCtx<'_, JsLang>) -> Result
     l.0.vm_shared.scratch = stack;
     flow
 }
+
+/// `ExtJit::Leaf` of `ext::LOAD_NAME` / `LOAD_NAME_CALL`: a binding read that hits the chunk's
+/// name or capture cache, written to its registers; anything else declines.
+pub(super) unsafe extern "C" fn name_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
+    let l = &*(lang as *const JsLang);
+    let p = &*(proto as *const lumen_vm::bytecode::Proto<JsLang>);
+    let (w, jpc) = (p.code[pc as usize], p.code[pc as usize + 1] as usize);
+    let a = lumen_vm::bytecode::insn::a_of(w);
+    let chunk = p.data.chunk();
+    let Some(f) = l.0.vm_shared.frames.last() else { return 1 };
+    let env = &f.env;
+    let regs = regs as *mut Value;
+    match chunk.ops[jpc] {
+        Op::LoadName(_, c) => match chunk.name_ic_hit(&l.0, env, c) {
+            Some(v) => *regs.add(a) = v,
+            None => return 1,
+        },
+        Op::LoadCap(n) => match chunk.cap_ic_hit(env, n) {
+            Some(v) => *regs.add(a) = v,
+            None => return 1,
+        },
+        Op::LoadNameForCall(_, c) => match chunk.name_ic_hit(&l.0, env, c) {
+            Some(v) => {
+                *regs.add(a) = Value::Undefined;
+                *regs.add(a + 1) = v;
+            }
+            None => return 1,
+        },
+        _ => return 1,
+    }
+    0
+}

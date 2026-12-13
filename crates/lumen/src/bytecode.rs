@@ -4602,6 +4602,22 @@ impl Chunk {
         binding
     }
 
+    /// [`Chunk::load_cap_ic`]'s cache hit, without filling the cache or throwing: the value of
+    /// the cached binding when it is initialized.
+    pub(crate) fn cap_ic_hit(&self, env: &Env, n: u32) -> Option<Value> {
+        let ic = self.cap_caches.get(n as usize)?.get();
+        if ic.env != Rc::as_ptr(env) as usize {
+            return None;
+        }
+        let b = env.try_borrow().ok()?;
+        if b.vars.generation() != ic.gen {
+            return None;
+        }
+        // SAFETY: the unchanged generation proves the cached entry live and unmoved.
+        let bd = unsafe { &*(ic.binding as usize as *const crate::interpreter::Binding) };
+        bd.initialized.then(|| bd.value.clone())
+    }
+
     pub(crate) fn load_cap_ic(&self, i: &mut Interp, env: &Env, n: u32) -> Result<Value, Abrupt> {
         let binding = unsafe { &*self.cap_binding_ptr(env, n) };
         if !binding.initialized {

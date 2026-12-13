@@ -1133,21 +1133,21 @@ impl Lang for Runtime {
 
     const SAFEPOINTS: bool = true;
 
-    fn safepoint(&mut self, th: &mut VmThread) -> Result<(), Value> {
-        self.th = th;
-        let r = self.poll_limits();
-        self.lr(r)
-    }
-
-    // Native code does not reach the safepoints, so a runtime with limits stays interpreted.
+    // A breakpoint set while the function runs (from a metamethod or a native it calls) patches
+    // its bytecode in place, which a native activation already past its entry does not see:
+    // with a debugger attached everything runs in the interpreter.
     fn jit_mode(&self) -> JitMode {
-        // Native code is not debugged (as upstream): with a debugger attached everything runs
-        // in the interpreter.
-        if self.has_limits() || self.debug.attached() {
+        if self.debug.attached() {
             JitMode::Off
         } else {
             JitMode::from_env()
         }
+    }
+
+    fn safepoint(&mut self, th: &mut VmThread) -> Result<(), Value> {
+        self.th = th;
+        let r = self.poll_limits();
+        self.lr(r)
     }
 
     fn concat(&mut self, th: &mut VmThread, first: usize, n: usize) -> Result<Value, Value> {

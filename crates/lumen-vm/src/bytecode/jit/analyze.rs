@@ -40,10 +40,18 @@ impl RegSet {
     pub(crate) fn from_bits(bits: [u64; 4]) -> RegSet {
         RegSet(bits)
     }
-    fn all(n: usize) -> RegSet {
+    pub(crate) fn all(n: usize) -> RegSet {
         let mut s = RegSet::default();
         s.range(0, n);
         s
+    }
+    fn from_one(r: usize) -> RegSet {
+        let mut s = RegSet::default();
+        s.insert(r);
+        s
+    }
+    fn count(&self) -> u32 {
+        self.0.iter().map(|w| w.count_ones()).sum()
     }
     pub(crate) fn insert(&mut self, r: usize) {
         if r < 256 {
@@ -59,7 +67,7 @@ impl RegSet {
     pub(crate) fn contains(&self, r: usize) -> bool {
         r < 256 && self.0[r / 64] >> (r % 64) & 1 != 0
     }
-    fn minus(&self, o: &RegSet) -> RegSet {
+    pub(crate) fn minus(&self, o: &RegSet) -> RegSet {
         RegSet([
             self.0[0] & !o.0[0],
             self.0[1] & !o.0[1],
@@ -67,7 +75,7 @@ impl RegSet {
             self.0[3] & !o.0[3],
         ])
     }
-    fn union(&self, o: &RegSet) -> RegSet {
+    pub(crate) fn union(&self, o: &RegSet) -> RegSet {
         RegSet([
             self.0[0] | o.0[0],
             self.0[1] | o.0[1],
@@ -161,14 +169,116 @@ pub(crate) struct Analysis {
     pub headers: Vec<usize>,
     /// Registers live before each instruction (interpreter semantics).
     pub live_in: Vec<RegSet>,
-    /// Register kinds.
-    pub kinds: Vec<Kind>,
+    /// Unboxed kinds before each instruction (`[Num, Int, Bool]`): of its live registers, or of
+    /// every register when `global`.
+    pub kin: Vec<[RegSet; 3]>,
+    /// Registers each instruction writes, and the unboxed kinds of those writes.
+    pub defs: Vec<RegSet>,
+    pub kdef: Vec<[RegSet; 3]>,
+    /// Slots that may hold a value with drop glue before each instruction (an unboxed write
+    /// then releases it first, so the slot of a live unboxed register is always trivial).
+    pub dirty: Vec<RegSet>,
+    /// Per entry (pc 0, then `headers`): registers released and set to nil before jumping in.
+    pub entry_drop: Vec<RegSet>,
+    /// The unboxed kinds each register takes anywhere (`[Num, Int, Bool]`).
+    pub var_kinds: [RegSet; 3],
+    /// One kind per register for the whole function (a prototype with handlers: a throw may
+    /// land where liveness does not say which value is needed).
+    pub global: bool,
+}
+
+const KINDS: [Kind; 3] = [Kind::Num, Kind::Int, Kind::Bool];
+
+fn kind_index(k: Kind) -> Option<usize> {
+    match k {
+        Kind::Num => Some(0),
+        Kind::Int => Some(1),
+        Kind::Bool => Some(2),
+        _ => None,
+    }
+}
+
+fn kind_in_sets(s: &[RegSet; 3], r: usize) -> Kind {
+    for (i, set) in s.iter().enumerate() {
+        if set.contains(r) {
+            return KINDS[i];
+        }
+    }
+    Kind::Boxed
 }
 
 impl Analysis {
     pub(crate) fn index(&self, pc: usize) -> usize {
         self.at[pc] as usize
     }
+    /// The kind of register `r` before instruction `k` (`Boxed` when dead there).
+    pub(crate) fn kind_in(&self, k: usize, r: usize) -> Kind {
+        kind_in_sets(&self.kin[k], r)
+    }
+    /// The kind instruction `k` writes register `r` as.
+    pub(crate) fn kind_def(&self, k: usize, r: usize) -> Kind {
+        kind_in_sets(&self.kdef[k], r)
+    }
+    /// The unboxed registers (and kinds) an exit before instruction `k` writes back.
+    pub(crate) fn sig_in(&self, k: usize) -> Vec<(u8, Kind)> {
+        let mut v = Vec::new();
+        for (i, set) in self.kin[k].iter().enumerate() {
+            v.extend(set.iter().map(|r| (r as u8, KINDS[i])));
+        }
+        v.sort_unstable_by_key(|e| e.0);
+        v
+    }
+    /// The same for an exit after instruction `k` completed, at `next`.
+    pub(crate) fn sig_after(&self, k: usize, next: usize) -> Vec<(u8, Kind)> {
+        let live = if self.global {
+            RegSet::all(256)
+        } else {
+            match self.at.get(next) {
+                Some(&nk) if nk != u32::MAX => self.live_in[nk as usize],
+                _ => RegSet::default(),
+            }
+        };
+        let mut v = Vec::new();
+        for r in live.iter() {
+            let kd = if self.defs[k].contains(r) { self.kind_def(k, r) } else { self.kind_in(k, r) };
+            if kd != Kind::Boxed {
+                v.push((r as u8, kd));
+            }
+        }
+        v
+    }
+}
+
+/// Union-find over value ids.
+struct Webs(Vec<u32>);
+
+impl Webs {
+    fn find(&mut self, mut x: u32) -> u32 {
+        while self.0[x as usize] != x {
+            let p = self.0[x as usize];
+            self.0[x as usize] = self.0[p as usize];
+            x = p;
+        }
+        x
+    }
+    fn union(&mut self, a: u32, b: u32) {
+        let (a, b) = (self.find(a), self.find(b));
+        if a != b {
+            self.0[a.max(b) as usize] = a.min(b);
+        }
+    }
+}
+
+const NONE: u32 = u32::MAX;
+
+/// Rank of `r` among the members of `s` (its index in iteration order).
+fn rank(s: &RegSet, r: usize) -> u32 {
+    let w = r / 64;
+    let mut n = 0;
+    for i in 0..w {
+        n += s.0[i].count_ones();
+    }
+    n + (s.0[w] & ((1u64 << (r % 64)) - 1)).count_ones()
 }
 
 /// Successors of the instruction at `pc` as the interpreter runs it (handlers aside), and
@@ -183,7 +293,7 @@ fn flow<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> (Vec<usize>, bool) {
                 s.extend(branch);
                 (s, false)
             }
-            ExtJit::Int32 { .. } | ExtJit::Equal { .. } | ExtJit::Pass { .. } => (vec![next], false),
+            ExtJit::Int32 { .. } | ExtJit::Equal { .. } | ExtJit::Pass { .. } | ExtJit::Leaf { .. } => (vec![next], false),
         };
     };
     let target = insn.target(pc);
@@ -358,6 +468,10 @@ fn writes<L: Lang>(
             ExtJit::Call {
                 writes: Some((first, count)),
                 ..
+            }
+            | ExtJit::Leaf {
+                writes: Some((first, count)),
+                ..
             } => {
                 for r in first as usize..(first as usize + count as usize).min(n) {
                     out.push((r, Kind::Boxed));
@@ -375,9 +489,20 @@ fn writes<L: Lang>(
                 out.push((dst as usize, k));
             }
             ExtJit::Equal { dst, .. } if (dst as usize) < n => out.push((dst as usize, Kind::Bool)),
-            ExtJit::Pass { writes: Some((first, count)), .. } => {
+            ExtJit::Pass { reg, tags, writes: Some((first, count)) } => {
+                let kr = kinds.get(reg as usize).copied().unwrap_or(Kind::Boxed);
+                if kr == Kind::Undef {
+                    return;
+                }
+                // An unboxed register whose tag passes keeps its value (and kind).
+                let keep = kind_tag::<L>(spec, kr).is_some_and(|t| tags >> t & 1 != 0);
                 for r in first as usize..(first as usize + count as usize).min(n) {
-                    out.push((r, Kind::Boxed));
+                    let k = match kinds[r] {
+                        Kind::Undef => Kind::Boxed,
+                        k if keep => k,
+                        _ => Kind::Boxed,
+                    };
+                    out.push((r, k));
                 }
             }
             _ => {}
@@ -584,59 +709,336 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: &Assume<'_,
     }
     let live_out: Vec<RegSet> = (0..count).map(|k| live_out_of(k, &live_in)).collect();
 
-    // Kinds: a fixpoint over every write, plus the entry assumptions.
-    let mut base = vec![Kind::Undef; n];
-    if count > 0 {
-        for r in live_in[0].iter().filter(|&r| r < n) {
-            let k = if r < p.nparams as usize {
-                assume.regs.get(r).map_or(Kind::Boxed, |v| kind_of::<L>(spec, v))
-            } else {
-                Kind::Boxed
-            };
-            base[r] = base[r].join(k);
+    // Values: each register write, and each register live at an entry. Values that meet where
+    // their register is live form a web; each web gets one kind.
+    let all_boxed = vec![Kind::Boxed; n];
+    let mut defs = vec![RegSet::default(); count];
+    let mut w = Vec::new();
+    for k in 0..count {
+        if !reachable[k] {
+            continue;
         }
-    }
-    if let Some(h) = assume.header {
-        if at.get(h).is_some_and(|&k| k != u32::MAX) {
-            for r in live_in[at[h] as usize].iter().filter(|&r| r < n) {
-                let k = assume.regs.get(r).map_or(Kind::Boxed, |v| kind_of::<L>(spec, v));
-                base[r] = base[r].join(k);
+        let (pc, i) = &insns[k];
+        w.clear();
+        writes(p, *pc, i, spec, &all_boxed, assume.widen_pcs, assume.speculate, &live_out[k], &mut w);
+        for &(r, _) in &w {
+            if r < n {
+                defs[k].insert(r);
             }
         }
     }
-    for r in assume.widen_regs.iter().filter(|&r| r < n) {
-        base[r] = Kind::Boxed;
+    let mut def_base = vec![0u32; count + 1];
+    for k in 0..count {
+        def_base[k + 1] = def_base[k] + defs[k].count();
     }
-    let mut kinds = base.clone();
-    let mut w = Vec::new();
-    loop {
-        let mut next = base.clone();
-        for (k, (pc, i)) in insns.iter().enumerate() {
-            w.clear();
-            writes(p, *pc, i, spec, &kinds, assume.widen_pcs, assume.speculate, &live_out[k], &mut w);
-            for &(r, kind) in &w {
-                if r < n {
-                    next[r] = next[r].join(kind);
+    let entry_ks: Vec<usize> = std::iter::once(0).chain(headers.iter().map(|&h| at[h] as usize)).collect();
+    let mut entry_base = Vec::with_capacity(entry_ks.len());
+    let mut next_id = def_base[count];
+    for &ek in &entry_ks {
+        entry_base.push(next_id);
+        if ek < count {
+            next_id += live_in[ek].count();
+        }
+    }
+    let def_id = |k: usize, r: usize| def_base[k] + rank(&defs[k], r);
+    let entry_id = |e: usize, r: usize| entry_base[e] + rank(&live_in[entry_ks[e]], r);
+    let mut webs = Webs((0..next_id).collect());
+    let global = !catches.is_empty();
+    if global {
+        let mut first = vec![NONE; n];
+        let mut tie = |webs: &mut Webs, r: usize, id: u32| {
+            if first[r] == NONE {
+                first[r] = id;
+            } else {
+                webs.union(first[r], id);
+            }
+        };
+        for k in 0..count {
+            for r in defs[k].iter() {
+                tie(&mut webs, r, def_id(k, r));
+            }
+        }
+        for (e, &ek) in entry_ks.iter().enumerate() {
+            if ek < count {
+                for r in live_in[ek].iter().filter(|&r| r < n) {
+                    tie(&mut webs, r, entry_id(e, r));
                 }
             }
         }
-        if next == kinds {
-            break;
-        }
-        // Monotone: never step back down.
-        for r in 0..n {
-            next[r] = next[r].join(kinds[r]);
-        }
-        if next == kinds {
-            break;
-        }
-        kinds = next;
     }
-    for k in &mut kinds {
+
+    // The value of each live register at each block start; values meeting there are unioned.
+    let mut st_in: Vec<Option<Vec<u32>>> = vec![None; count];
+    let mut work: Vec<usize> = Vec::new();
+    let merge = |st_in: &mut Vec<Option<Vec<u32>>>, webs: &mut Webs, work: &mut Vec<usize>, ks: usize, cur: &[u32]| {
+        let fresh = st_in[ks].is_none();
+        let slot = st_in[ks].get_or_insert_with(|| vec![NONE; n]);
+        let mut changed = fresh;
+        for r in live_in[ks].iter().filter(|&r| r < n) {
+            let c = cur[r];
+            if c == NONE {
+                continue;
+            }
+            if slot[r] == NONE {
+                slot[r] = c;
+                changed = true;
+            } else {
+                webs.union(slot[r], c);
+            }
+        }
+        if changed {
+            work.push(ks);
+        }
+    };
+    for (e, &ek) in entry_ks.iter().enumerate() {
+        if ek >= count {
+            continue;
+        }
+        let mut cur = vec![NONE; n];
+        for r in live_in[ek].iter().filter(|&r| r < n) {
+            cur[r] = entry_id(e, r);
+        }
+        merge(&mut st_in, &mut webs, &mut work, ek, &cur);
+    }
+    // The instruction after `k` within its block, if any; else `k`'s native successors.
+    let step = |k: usize| -> Result<usize, &[usize]> {
+        let (succ, exits) = &flows[k];
+        if *exits {
+            return Err(&[]);
+        }
+        let next = insns[k].0 + insns[k].1.len as usize;
+        if succ.len() == 1 && succ[0] == next && !leader[at[next] as usize] {
+            Ok(at[next] as usize)
+        } else {
+            Err(succ)
+        }
+    };
+    while let Some(lk) = work.pop() {
+        let mut cur = st_in[lk].clone().expect("block state");
+        let mut k = lk;
+        loop {
+            for r in defs[k].iter() {
+                cur[r] = def_id(k, r);
+            }
+            match step(k) {
+                Ok(nk) => k = nk,
+                Err(succ) => {
+                    for &s in succ {
+                        merge(&mut st_in, &mut webs, &mut work, at[s] as usize, &cur);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    // The web of each live register before each instruction.
+    let mut win: Vec<Vec<(u8, u32)>> = vec![Vec::new(); count];
+    for lk in 0..count {
+        let Some(st) = &st_in[lk] else { continue };
+        let mut cur = st.clone();
+        let mut k = lk;
+        loop {
+            for r in live_in[k].iter().filter(|&r| r < n) {
+                if cur[r] != NONE {
+                    win[k].push((r as u8, webs.find(cur[r])));
+                }
+            }
+            for r in defs[k].iter() {
+                cur[r] = def_id(k, r);
+            }
+            match step(k) {
+                Ok(nk) => k = nk,
+                Err(_) => break,
+            }
+        }
+    }
+
+    // Kinds: a fixpoint over every write, from the entry assumptions.
+    let mut kw = vec![Kind::Undef; next_id as usize];
+    for (e, &ek) in entry_ks.iter().enumerate() {
+        if ek >= count {
+            continue;
+        }
+        let assumed = e > 0 && assume.header == Some(insns[ek].0);
+        for r in live_in[ek].iter().filter(|&r| r < n) {
+            let k = if assumed || (e == 0 && r < p.nparams as usize) {
+                assume.regs.get(r).map_or(Kind::Boxed, |v| kind_of::<L>(spec, v))
+            } else if e == 0 {
+                Kind::Boxed
+            } else {
+                continue;
+            };
+            let id = webs.find(entry_id(e, r)) as usize;
+            kw[id] = kw[id].join(k);
+        }
+    }
+    let widen = assume.widen_regs;
+    for k in 0..count {
+        for r in defs[k].iter().filter(|&r| widen.contains(r)) {
+            let id = webs.find(def_id(k, r)) as usize;
+            kw[id] = Kind::Boxed;
+        }
+    }
+    for (e, &ek) in entry_ks.iter().enumerate() {
+        if ek < count {
+            for r in live_in[ek].iter().filter(|&r| r < n && widen.contains(r)) {
+                let id = webs.find(entry_id(e, r)) as usize;
+                kw[id] = Kind::Boxed;
+            }
+        }
+    }
+    let droot: Vec<Vec<u32>> = (0..count).map(|k| defs[k].iter().map(|r| webs.find(def_id(k, r))).collect()).collect();
+    let mut kv = vec![Kind::Undef; n];
+    loop {
+        let mut changed = false;
+        for (k, (pc, i)) in insns.iter().enumerate() {
+            if !reachable[k] {
+                continue;
+            }
+            for &(r, id) in &win[k] {
+                kv[r as usize] = kw[id as usize];
+            }
+            w.clear();
+            writes(p, *pc, i, spec, &kv, assume.widen_pcs, assume.speculate, &live_out[k], &mut w);
+            for &(r, kind) in &w {
+                if r < n && defs[k].contains(r) {
+                    let id = droot[k][rank(&defs[k], r) as usize] as usize;
+                    let j = kw[id].join(kind);
+                    if j != kw[id] {
+                        kw[id] = j;
+                        changed = true;
+                    }
+                }
+            }
+            for &(r, _) in &win[k] {
+                kv[r as usize] = Kind::Undef;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for k in &mut kw {
         if *k == Kind::Undef {
             *k = Kind::Boxed;
         }
     }
+    let mut kin = vec![[RegSet::default(); 3]; count];
+    let mut kdef = vec![[RegSet::default(); 3]; count];
+    if global {
+        let mut reg_kind = vec![Kind::Boxed; n];
+        for k in 0..count {
+            for (j, r) in defs[k].iter().enumerate() {
+                reg_kind[r] = kw[droot[k][j] as usize];
+            }
+        }
+        for (e, &ek) in entry_ks.iter().enumerate() {
+            if ek < count {
+                for r in live_in[ek].iter().filter(|&r| r < n) {
+                    reg_kind[r] = kw[webs.find(entry_id(e, r)) as usize];
+                }
+            }
+        }
+        for k in 0..count {
+            if reachable[k] {
+                for (r, &kd) in reg_kind.iter().enumerate() {
+                    if let Some(i) = kind_index(kd) {
+                        kin[k][i].insert(r);
+                    }
+                }
+            }
+        }
+    } else {
+        for k in 0..count {
+            for &(r, id) in &win[k] {
+                if let Some(i) = kind_index(kw[id as usize]) {
+                    kin[k][i].insert(r as usize);
+                }
+            }
+        }
+    }
+    let mut var_kinds = [RegSet::default(); 3];
+    for k in 0..count {
+        for (j, r) in defs[k].iter().enumerate() {
+            if let Some(i) = kind_index(kw[droot[k][j] as usize]) {
+                kdef[k][i].insert(r);
+            }
+        }
+        for i in 0..3 {
+            var_kinds[i] = var_kinds[i].union(&kin[k][i]).union(&kdef[k][i]);
+        }
+    }
+
+    // Slots that may hold a value with drop glue. Entries release the slots of the registers
+    // unboxed later (at pc 0, only those written unboxed inside a loop; others release at the
+    // write).
+    let unboxed_any = var_kinds[0].union(&var_kinds[1]).union(&var_kinds[2]);
+    let mut loops: Vec<(usize, usize)> = Vec::new();
+    for (pc, i) in &insns {
+        if i.op().is_some_and(|op| op.has(flags::BACK)) {
+            if let Some(t) = i.target(*pc) {
+                loops.push((t, *pc));
+            }
+        }
+    }
+    let mut loop_unboxed = RegSet::default();
+    for (k, (pc, _)) in insns.iter().enumerate() {
+        if loops.iter().any(|&(h, e)| h <= *pc && *pc <= e) {
+            let u = kdef[k][0].union(&kdef[k][1]).union(&kdef[k][2]);
+            loop_unboxed = loop_unboxed.union(&u);
+        }
+    }
+    let mut entry_drop = Vec::with_capacity(entry_ks.len());
+    let mut dirty = vec![RegSet::default(); count];
+    let mut seen = vec![false; count];
+    let mut work: Vec<usize> = Vec::new();
+    for (e, &ek) in entry_ks.iter().enumerate() {
+        if ek >= count {
+            entry_drop.push(RegSet::default());
+            continue;
+        }
+        let live = live_in[ek];
+        let want = if e == 0 { loop_unboxed } else { unboxed_any };
+        let drop = want.minus(&live);
+        let guarded = kin[ek][0].union(&kin[ek][1]).union(&kin[ek][2]);
+        let guarded = RegSet([
+            guarded.0[0] & live.0[0],
+            guarded.0[1] & live.0[1],
+            guarded.0[2] & live.0[2],
+            guarded.0[3] & live.0[3],
+        ]);
+        let d = RegSet::all(n).minus(&drop).minus(&guarded);
+        dirty[ek] = dirty[ek].union(&d);
+        entry_drop.push(drop);
+        if !seen[ek] {
+            seen[ek] = true;
+        }
+        work.push(ek);
+    }
+    while let Some(k) = work.pop() {
+        let mut out = dirty[k];
+        for r in defs[k].iter() {
+            if kdef[k].iter().any(|s| s.contains(r)) {
+                out = out.minus(&RegSet::from_one(r));
+            } else {
+                out.insert(r);
+            }
+        }
+        let (succ, exits) = &flows[k];
+        if *exits {
+            continue;
+        }
+        for &s in succ {
+            let sk = at[s] as usize;
+            let nd = dirty[sk].union(&out);
+            if nd != dirty[sk] || !seen[sk] {
+                dirty[sk] = nd;
+                seen[sk] = true;
+                work.push(sk);
+            }
+        }
+    }
+
     Ok(Analysis {
         insns,
         at,
@@ -644,8 +1046,24 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: &Assume<'_,
         leader,
         headers,
         live_in,
-        kinds,
+        kin,
+        defs,
+        kdef,
+        dirty,
+        entry_drop,
+        var_kinds,
+        global,
     })
+}
+
+/// The tag of unboxed kind `k`.
+pub(crate) fn kind_tag<L: Lang>(spec: &JitSpec, k: Kind) -> Option<u8> {
+    match k {
+        Kind::Num => Some(spec.num_tag),
+        Kind::Int => spec.int_tag,
+        Kind::Bool => Some(<L::Value as VmValue>::BOOL_TAG),
+        _ => None,
+    }
 }
 
 /// The kind a constant loads as.

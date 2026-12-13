@@ -728,6 +728,14 @@ pub(super) fn on_break<L: Lang>(lang: &mut L, th: &mut Thread<L>, pc: usize) -> 
     Ok(BreakFlow::Run(orig))
 }
 
+/// Whether a loop poll would move frames onto their twins (a debugger is installed and a pause
+/// or [`ATTN_DEBUG`] is pending): native code polling at a loop header exits to the
+/// interpreter, whose next backedge serves it.
+pub(super) fn wanted<L: Lang>(lang: &mut L, th: &Thread<L>) -> bool {
+    lang.debug_slot()
+        .is_some_and(|slot| slot.hook.is_some() && (slot.pause.pending() || th.attention & ATTN_DEBUG != 0))
+}
+
 /// A due backedge (the frame's pc saved): honour a pause request or [`ATTN_DEBUG`]. True when
 /// the innermost frame moved onto its twin (the loop reloads it).
 #[cold]
