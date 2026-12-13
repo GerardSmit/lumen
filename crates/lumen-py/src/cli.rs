@@ -1,18 +1,107 @@
 //! The `lumen-py` command line: option parsing, the `--timeout` watchdog and Ctrl-C.
 
 use crate::limits::DEFAULT_INT_MAX_STR_DIGITS;
-use crate::vm::Interp;
+use crate::object::Value;
+use crate::vm::{dict_get_str, dict_set_str, Interp};
 use lumen_common::limits::Deadline;
+use std::io::{IsTerminal, Read};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const USAGE: &str =
-    "usage: lumen-py [--timeout=MS] [--max-memory=MB] [-X int_max_str_digits=N] (<script.py> | -m module | -c command) [args]\n";
+    "usage: lumen-py [--timeout=MS] [--max-memory=MB] [-X int_max_str_digits=N] [-i] [<script.py> | -m module | -c command | -] [args]\n";
+
+/// Syntax errors that mean the input stops mid-statement, so the prompt reads another line.
+const INCOMPLETE: &[&str] = &["was never closed", "unterminated triple-quoted", "unexpected EOF"];
+
+/// The interactive interpreter, as CPython's basic REPL (`PyRun_InteractiveLoop`): lines are read
+/// with the builtin `input` (so `sys.stdin` keeps one buffer) under `sys.ps1` / `sys.ps2`,
+/// compiled in interactive mode (expression statements print through `sys.displayhook`) and run
+/// in `__main__`. A compound statement reads up to a blank line, other input until it compiles.
+fn repl(it: &mut Interp) -> i32 {
+    let main = it.new_module("__main__");
+    let globals = it.module_dict(&main);
+    dict_set_str(&globals, "__builtins__", Value::Obj(it.builtins.clone()));
+    it.register_module("__main__", &main);
+    it.main_globals = Some(globals.clone());
+    if let Some(sys) = it.sys_module.clone() {
+        let d = it.module_dict(&sys);
+        dict_set_str(&d, "ps1", Value::str(">>> "));
+        dict_set_str(&d, "ps2", Value::str("... "));
+    }
+    let version = sys_str(it, "version");
+    let platform = sys_str(it, "platform");
+    it.write_stderr(&format!(
+        "Python {version} on {platform} (lumen)\nType \"help\", \"copyright\", \"credits\" or \"license\" for more information.\n",
+    ));
+    let Some(input) = dict_get_str(&it.builtins, "input") else { return 1 };
+    let mut lines: Vec<String> = Vec::new();
+    let code = loop {
+        let ps = if lines.is_empty() { "ps1" } else { "ps2" };
+        let prompt = Value::str(&sys_str(it, ps));
+        let line = match it.call(&input, vec![prompt], Vec::new()) {
+            Ok(v) => it.str_of(&v).unwrap_or_default(),
+            Err(e) if it.exc_is(&e, "EOFError") => {
+                it.write_stderr("\n");
+                break 0;
+            }
+            Err(e) if it.exc_is(&e, "KeyboardInterrupt") => {
+                it.interrupt.clear();
+                it.write_stderr("\nKeyboardInterrupt\n");
+                lines.clear();
+                continue;
+            }
+            Err(e) => break it.report_uncaught(&e),
+        };
+        let blank = line.trim().is_empty();
+        lines.push(line);
+        let opens_block = lines[0].trim_end().ends_with(':') || lines.last().is_some_and(|l| l.ends_with('\\'));
+        if !blank && opens_block {
+            continue;
+        }
+        let src = lines.join("\n") + "\n";
+        let compiled = match it.compile_source_mode(&src, "<stdin>", true) {
+            Ok(c) => c,
+            Err(e) => {
+                let msg = it.get_attr_str(&Value::Obj(e.clone()), "msg").ok().and_then(|m| it.str_of(&m).ok());
+                if !blank && msg.is_some_and(|m| INCOMPLETE.iter().any(|p| m.contains(p))) {
+                    continue;
+                }
+                lines.clear();
+                it.report_uncaught(&e);
+                continue;
+            }
+        };
+        lines.clear();
+        if let Err(e) = it.run_code(compiled, globals.clone(), globals.clone()) {
+            if it.exc_is(&e, "SystemExit") {
+                break it.report_uncaught(&e);
+            }
+            if it.exc_is(&e, "KeyboardInterrupt") {
+                it.interrupt.clear();
+            }
+            it.flush_out();
+            it.report_uncaught(&e);
+        }
+    };
+    it.run_exit_hooks();
+    code
+}
+
+/// `str(sys.<name>)`, or empty.
+fn sys_str(it: &mut Interp, name: &str) -> String {
+    let v = it.sys_module.clone().and_then(|m| dict_get_str(&it.module_dict(&m), name));
+    v.and_then(|v| it.str_of(&v).ok()).unwrap_or_default()
+}
 
 /// What runs as `__main__`.
 enum Target<'a> {
     Script(&'a str),
     Module(&'a str),
     Command(&'a str),
+    /// The program on standard input: `-`, or no script while stdin is not a terminal.
+    Stdin,
+    /// The interactive interpreter: no script, with `-i` or while stdin is a terminal.
+    Repl,
 }
 
 /// The `--timeout` budget in ms once it ran out (0 while it has not).
@@ -23,6 +112,8 @@ struct Options {
     max_memory_mb: Option<u64>,
     int_max_str_digits: usize,
     script_args: Vec<String>,
+    /// `-i`: the interactive prompt even when stdin is not a terminal (with no script).
+    interactive: bool,
 }
 
 fn invalid_digits_limit(origin: &str) -> String {
@@ -45,6 +136,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         max_memory_mb: None,
         int_max_str_digits: DEFAULT_INT_MAX_STR_DIGITS,
         script_args: Vec::new(),
+        interactive: false,
     };
     let mut digits_from_x = false;
     let mut i = 0;
@@ -75,6 +167,8 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             } else if spec == "int_max_str_digits" {
                 return Err(invalid_digits_limit("-X int_max_str_digits"));
             }
+        } else if a == "-i" {
+            opts.interactive = true;
         } else if matches!(a, "-I" | "-E" | "-s" | "-B" | "-u" | "-q") {
         } else if a == "--" {
             i += 1;
@@ -120,11 +214,10 @@ pub fn run_main(args: &[String]) -> i32 {
                 return 2;
             }
         },
+        Some("-") => Target::Stdin,
         Some(path) => Target::Script(path),
-        None => {
-            it.write_stderr(USAGE);
-            return 2;
-        }
+        None if opts.interactive || std::io::stdin().is_terminal() => Target::Repl,
+        None => Target::Stdin,
     };
     it.set_int_max_str_digits(opts.int_max_str_digits);
     if let Some(mb) = opts.max_memory_mb.filter(|&mb| mb > 0) {
@@ -172,6 +265,30 @@ pub fn run_main(args: &[String]) -> i32 {
             argv.extend(opts.script_args[2..].iter().cloned());
             it.set_argv(&argv);
             it.run_source(&lumen_common::dedent::dedent(src), "<string>")
+        }
+        Target::Stdin => {
+            // CPython: `sys.argv[0]` is `-` for an explicit `-`, else the empty string.
+            let mut argv = opts.script_args.clone();
+            if argv.is_empty() {
+                argv.push(String::new());
+            }
+            it.set_argv(&argv);
+            let mut data = Vec::new();
+            if let Err(e) = std::io::stdin().read_to_end(&mut data) {
+                it.write_stderr(&format!("lumen-py: can't read <stdin>: {e}\n"));
+                return 2;
+            }
+            match it.decode_source(&data, "<stdin>") {
+                Ok(src) => it.run_source(&src, "<stdin>"),
+                Err(e) => {
+                    it.flush_out();
+                    it.report_uncaught(&e)
+                }
+            }
+        }
+        Target::Repl => {
+            it.set_argv(&[String::new()]);
+            repl(&mut it)
         }
     };
     if !it.interrupt.is_interrupted() {

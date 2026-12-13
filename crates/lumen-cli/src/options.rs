@@ -218,6 +218,19 @@ fn lookup(name: &str) -> Option<(&'static str, &'static Spec)> {
     None
 }
 
+/// Whether option `arg` consumes the next argument as its value (`--require mod`, `-e code`,
+/// `-p code` when the next argument is not an option).
+pub fn takes_value(arg: &str, next: Option<&str>) -> bool {
+    let (name, inline) = split_name(arg);
+    if inline.is_some() {
+        return false;
+    }
+    if matches!(canonical_alias(&name), "--print") || arg == "-pe" || arg == "-ep" {
+        return next.is_some_and(|n| !n.starts_with('-'));
+    }
+    lookup(&name).is_some_and(|(_, spec)| spec.kind == Kind::Value)
+}
+
 fn set(parsed: &mut Parsed, name: &str, value: Value) {
     if is_list_option(name) {
         if let Value::Str(s) = value {

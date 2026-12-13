@@ -1,6 +1,7 @@
-# The node/deno-style entrypoint: dispatches repl / run-file / -e eval over the assembled
-# runtime. The binary is `lumen-cli` for now — the engine's own `lumen` bin (the test262 host
-# that test262.fyi runs) keeps its name until renaming is coordinated.
+# The command line for every language Lumen hosts (JS/TS, Python, Luau): dispatches repl /
+# run-file / -e eval / stdin to the language the script or `--lang` names.
+# The binary is `lumen-cli` for now: the engine's own `lumen` bin (the test262 host that
+# test262.fyi runs) keeps its name until renaming is coordinated.
 [package]
 name = "lumen-cli"
 version.workspace = true
@@ -22,13 +23,19 @@ lumen-html = { path = "../lumen-html" }
 lumen-html-js = { path = "../lumen-html-js" }
 lumen-html-text = { path = "../lumen-html-text" }
 lumen-repl = { path = "../lumen-repl", default-features = false }
+lumen-py = { path = "../lumen-py", optional = true }
+lumen-luau = { path = "../lumen-luau", optional = true }
 lumen-runtime = { path = "../lumen-runtime", default-features = false, features = ["compiler", "jit", "aot-native", "intl", "typed", "bun", "http2", "cluster", "dgram", "wasi"] }
 serialport = { version = "4.10", default-features = false }
 serde_json = "1"
 toml = "0.8"
 
 [features]
-default = ["typed", "crypto-openssl", "crypto-apple", "crypto-cng", "crypto-rustcrypto"]
+# The languages the CLI runs. JavaScript is always built; `js` only names it.
+js = []
+py = ["dep:lumen-py"]
+luau = ["dep:lumen-luau"]
+default = ["js", "py", "luau", "typed", "crypto-openssl", "crypto-apple", "crypto-cng", "crypto-rustcrypto"]
 # `lumen typed` analysis modes (the engine's typed-tier checker); `--strip` works without it.
 typed = ["lumen/typed"]
 bundled-sqlite = ["lumen-runtime/bundled-sqlite"]

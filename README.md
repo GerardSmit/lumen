@@ -30,7 +30,7 @@ engine as its JS backend (`backend-lumen`), with full git history.
 | Executes on | its own stack-bytecode interpreter and JIT (default); the shared loop behind a feature | its own bytecode VM on the shared heap and collector | the shared register bytecode loop and JIT |
 | Semantics target | ECMAScript (latest), TypeScript syntax parsed | CPython 3.14 | Luau release 750 |
 | Reference check | test262: 53,577/53,577, on the bytecode tier and `LUMEN_TIER=interp` | corpus compared with CPython output; CPython's own `Lib/test` | 53 of 55 runnable upstream conformance scripts |
-| CLI | `lumen-cli`, `lumen` | `lumen-py` | `lumen-luau` |
+| CLI | `lumen-cli` (all languages); `lumen` (test262 host) | `lumen-cli`, `lumen-py` | `lumen-cli`, `lumen-luau` |
 | Page | [docs/languages/js.md](docs/languages/js.md) | [docs/languages/python.md](docs/languages/python.md) | [docs/languages/luau.md](docs/languages/luau.md) |
 
 - **JavaScript.** Passes 100% of [tc39/test262](https://github.com/tc39/test262) (53,577/53,577,
@@ -104,16 +104,39 @@ source — see below.
 
 ## Build and run
 
-### JavaScript
+### One CLI for every language
 
-Run scripts / open a REPL through the runtime:
+`lumen-cli` runs JavaScript/TypeScript, Python and Luau. The script's extension picks the
+language (`.js .mjs .cjs .ts .mts .cts .jsx .tsx`: JS, `.py`: Python, `.luau .lua`: Luau), else
+its `#!` line (`python3`, `lua`, `node`, ...), else JS. `--lang js|py|luau` (aliases `javascript`,
+`ts`, `python`, `lua`) overrides that, and also picks the language of `-e`, stdin and the REPL,
+which default to JS.
 
 ```sh
 cargo build --release -p lumen-cli
-./target/release/lumen-cli                 # REPL (or: lumen-cli repl)
-./target/release/lumen-cli file.js [args]  # run a script to loop quiescence
-./target/release/lumen-cli -e 'code'       # evaluate a string
+./target/release/lumen-cli file.js [args]          # run a script (JS: to loop quiescence)
+./target/release/lumen-cli script.py [args]        # Python: sys.argv
+./target/release/lumen-cli script.luau [args]      # Luau: `...` and `arg`
+./target/release/lumen-cli -e 'code'               # evaluate a string (JS)
+./target/release/lumen-cli --lang py -c 'print(1)' # -e or -c for Python
+./target/release/lumen-cli --lang luau - < x.luau  # run standard input
+./target/release/lumen-cli                         # JS REPL (or: lumen-cli repl)
+./target/release/lumen-cli --lang py               # Python REPL; --lang luau for Luau
+./target/release/lumen-cli --version               # version and the languages built in
 ```
+
+Exit codes and uncaught-error output follow each language (`Uncaught ...` for JS, a traceback
+for Python, the message and `stacktrace:` for Luau). Language-specific flags work when that
+language is selected (`-m module` for Python, `--disasm` for Luau); the AOT and packaging commands
+(`compile`, `target`, `upload`, ...) and `typed` are JS-only. Cargo features `py` and `luau` (on
+by default) build those languages in; selecting one that is left out fails with "built without
+Python support". `lumen-py` and `lumen-luau` remain as standalone binaries over the same library
+entry points (`lumen_py::run_main`, `lumen_luau::cli::run`). The binary becomes `lumen` once
+`crates/lumen` is renamed to `crates/lumen-js` and the test262 host gets its own name.
+
+### JavaScript
+
+See above for running scripts and the REPL.
 
 For memory-sanitizer diagnostics, building `lumen-cli` with `--features system-allocator`
 uses Rust's system allocator instead of the size-class cache. This lets AddressSanitizer
@@ -177,10 +200,10 @@ LUMEN_JS_LOOP=shared ./target/release/lumen-cli file.js
 ### Python
 
 ```sh
-cargo build --release -p lumen-py
-./target/release/lumen-py script.py [args]
-./target/release/lumen-py -c 'print(1 + 1)'
-./target/release/lumen-py -m module [args]
+cargo build --release -p lumen-cli         # or -p lumen-py for the standalone `lumen-py`
+./target/release/lumen-cli script.py [args]
+./target/release/lumen-cli --lang py -c 'print(1 + 1)'
+./target/release/lumen-cli -m module [args]
 ```
 
 Options: `--timeout=MS`, `--max-memory=MB`, `-X int_max_str_digits=N`. The CPython standard
@@ -191,9 +214,9 @@ from a directory (`LUMEN_PY_STDLIB`) instead, `py-stdlib-full` embeds every vend
 ### Luau
 
 ```sh
-cargo build --release -p lumen-luau
-./target/release/lumen-luau script.luau [args]      # script's `...` are the arguments
-./target/release/lumen-luau --disasm script.luau    # print the compiled bytecode
+cargo build --release -p lumen-cli                   # or -p lumen-luau for `lumen-luau`
+./target/release/lumen-cli script.luau [args]       # script's `...` are the arguments
+./target/release/lumen-cli --disasm script.luau     # print the compiled bytecode
 ./target/release/lumen-luau --conformance script.luau
 ```
 

@@ -174,12 +174,22 @@ implement (the shared JIT is Lumen's native tier).
 ## CLI
 
 ```sh
-cargo build --release -p lumen-luau
-lumen-luau script.luau [args...]              # script `...` are the arguments (strings)
-lumen-luau --disasm script.luau
+cargo build --release -p lumen-cli
+lumen-cli script.luau [args...]               # .luau/.lua or a lua shebang picks Luau
+lumen-cli --lang luau (-e code | -) [args...]
+lumen-cli --lang luau                         # REPL (stdin a terminal; else runs stdin)
+lumen-cli --disasm script.luau
+
+cargo build --release -p lumen-luau           # the standalone binary
+lumen-luau [--disasm] (script.luau | -e code | - | --repl) [args...]
 lumen-luau --conformance script.luau          # host functions of upstream's runner; prints OK
 ```
 
-An error prints the message and the stack trace to stderr and exits with status 1. The CLI runs
-the script on a thread with `lumen_common::stack::MAIN_THREAD_STACK_SIZE`, because deep recursion
-nests native frames. `LUMEN_VM_JIT=0|off|eager|background` controls the shared JIT.
+Both go through `lumen_luau::cli::run`; `--conformance` stays in `lumen-luau`, whose `src/host/`
+holds the runner's host functions. The script's `...` are the arguments (strings), also in the
+global `arg` (`arg[0]` is the script). `os.exit([code])` is a CLI extension (Luau's `os` has no
+`exit`). An error prints the message and the stack trace to stderr and exits with status 1. The
+REPL runs `return <input>` when that compiles and prints the results, else the input as a chunk,
+and keeps reading on `>>` while the input ends mid-statement. The CLI runs on a thread with
+`lumen_common::stack::MAIN_THREAD_STACK_SIZE` (`lumen_os::thread::run_on_main_stack`), because
+deep recursion nests native frames. `LUMEN_VM_JIT=0|off|eager|background` controls the shared JIT.
