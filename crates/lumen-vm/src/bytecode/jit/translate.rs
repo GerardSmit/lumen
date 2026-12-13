@@ -2525,21 +2525,18 @@ impl<L: Lang> Tr<'_, '_, L> {
                 self.fb.convert(ConvOp::Wrap, Type::I32, i)
             }
             _ => {
-                // The low bits of the truncated number, unless the truncation saturated (a
-                // magnitude of 2^63 or more, an infinity): only those take the modular
-                // reduction, off the hot path. NaN truncates to zero.
+                // The low bits of the truncated number when its magnitude is below 2^63 (one
+                // compare, then the plain truncation, which is exact there); anything else,
+                // NaN included, takes the modular reduction off the hot path.
                 let f = self.num_unguarded(r);
-                let i = self.fb.convert(ConvOp::ToSintSat, Type::I64, f);
-                let one = self.i64c(1);
-                let up = self.fb.binary(BinaryOp::Iadd, i, one);
-                // `i + 1` wraps to the minimum for the maximum, and is one above it for the
-                // minimum.
-                let edge = self.i64c(i64::MIN + 1);
-                let ok = self.fb.icmp(IntCC::Sgt, up, edge);
+                let mag = self.fb.unary(UnaryOp::Fabs, f);
+                let lim = self.fb.f64const(9223372036854775808.0);
+                let ok = self.fb.fcmp(FloatCC::Lt, mag, lim);
                 let (fast, slow, join) = (self.fb.create_block(), self.fb.create_block(), self.fb.create_block());
                 let res = self.fb.append_block_param(join, Type::I32);
                 self.fb.brif(ok, fast, &[], slow, &[]);
                 self.fb.switch_to_block(fast);
+                let i = self.fb.convert(ConvOp::ToSint, Type::I64, f);
                 let low = self.fb.convert(ConvOp::Wrap, Type::I32, i);
                 self.fb.jump(join, &[low]);
                 self.fb.switch_to_block(slow);
