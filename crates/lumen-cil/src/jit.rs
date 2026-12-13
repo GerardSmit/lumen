@@ -72,6 +72,7 @@ pub const SPEC: JitSpec = JitSpec {
     int_tag: Some(T_I8),
     num_ints: false,
     int_div: Some(IntDivSpec { div: ArithOp::Div, round: IntRound::Trunc }),
+    float_mod: None,
     vector: None,
 };
 
