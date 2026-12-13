@@ -654,3 +654,149 @@ fn poll_bits_reach_native_loops() {
         }
     }
 }
+
+// ---- checked moves: reads of a register that may hold a hole ---------------------------------
+
+fn hole_fn(_: &mut Toy, _: &mut Thread<Toy>, _: NativeCall) -> Result<NativeRet, Value> {
+    Ok(NativeRet::Return(0))
+}
+
+fn uninitialized() -> Result<Vec<Value>, Value> {
+    Err(s("uninitialized"))
+}
+
+/// The result of `f(args)` interpreted and compiled (eagerly), which must agree.
+fn both(f: &Value, args: &[Value]) -> Result<Vec<Value>, Value> {
+    let want = run_fn(&mut toy(JitMode::Off), f.clone(), args);
+    assert_eq!(run_fn(&mut toy(JitMode::Eager), f.clone(), args), want, "{args:?}");
+    want
+}
+
+/// `f(c)`: `x = <hole>; if c then x = "a" else x = "b" end; return checked(x)`.
+#[test]
+fn checked_read_after_a_store_on_every_path() {
+    let mut b = Builder::<Toy>::new("both_paths", 1, false);
+    let (h, a, bb) = (b.konst(Value::Native(hole_fn)), b.konst(s("a")), b.konst(s("b")));
+    b.load_k(1, h);
+    let els = b.jump(Op::JumpIfNot, 0);
+    b.load_k(1, a);
+    let join = b.jump(Op::Jump, 0);
+    b.here(els).unwrap();
+    b.load_k(1, bb);
+    b.here(join).unwrap();
+    b.ext(EXT_CHECKED, 2, 1, 0);
+    b.abc(Op::Return, 2, 2, 0);
+    let f = func(build(b));
+    assert_eq!(both(&f, &[Value::Bool(true)]), Ok(vec![s("a")]));
+    assert_eq!(both(&f, &[Value::Bool(false)]), Ok(vec![s("b")]));
+}
+
+/// `f(c)`: `x = <hole>; if c then x = "a" end; return checked(x)`: the check stays.
+#[test]
+fn checked_read_after_a_store_on_one_path_keeps_its_check() {
+    let mut b = Builder::<Toy>::new("one_path", 1, false);
+    let (h, a) = (b.konst(Value::Native(hole_fn)), b.konst(s("a")));
+    b.load_k(1, h);
+    let skip = b.jump(Op::JumpIfNot, 0);
+    b.load_k(1, a);
+    b.here(skip).unwrap();
+    b.ext(EXT_CHECKED, 2, 1, 0);
+    b.abc(Op::Return, 2, 2, 0);
+    let f = func(build(b));
+    assert_eq!(both(&f, &[Value::Bool(true)]), Ok(vec![s("a")]));
+    assert_eq!(both(&f, &[Value::Bool(false)]), uninitialized());
+}
+
+/// A hole copied to another register is still a hole there.
+#[test]
+fn a_copied_hole_stays_a_hole() {
+    let mut b = Builder::<Toy>::new("copied", 1, false);
+    let h = b.konst(Value::Native(hole_fn));
+    b.load_k(1, h);
+    b.abc(Op::Move, 2, 1, 0);
+    b.ext(EXT_CHECKED, 3, 2, 0);
+    b.abc(Op::Return, 3, 2, 0);
+    let f = func(build(b));
+    assert_eq!(both(&f, &[Value::Nil]), uninitialized());
+}
+
+/// A store through a copy of an initialized register clears the hole.
+#[test]
+fn a_copied_value_initializes_the_target() {
+    let mut b = Builder::<Toy>::new("copied_init", 1, false);
+    let (h, a) = (b.konst(Value::Native(hole_fn)), b.konst(s("a")));
+    b.load_k(1, h);
+    b.load_k(2, a);
+    b.abc(Op::Move, 1, 2, 0);
+    b.ext(EXT_CHECKED, 3, 1, 0);
+    b.abc(Op::Return, 3, 2, 0);
+    let f = func(build(b));
+    assert_eq!(both(&f, &[Value::Nil]), Ok(vec![s("a")]));
+}
+
+/// `f(n)`: `x = <hole>; x = "s"; i = 0; while i < n do x = checked(x); i = i + 1 end; return x`:
+/// the store before the loop reaches every read, through the backedge and the loop entry.
+#[test]
+fn checked_read_in_a_loop_after_a_store_before_it() {
+    let mut b = Builder::<Toy>::new("loop_init", 1, false);
+    let (h, sv, one) = (b.konst(Value::Native(hole_fn)), b.konst(s("s")), b.konst(num(1.0)));
+    b.load_k(1, h);
+    b.load_k(1, sv);
+    b.load_int(2, 0).unwrap();
+    let head = b.pc();
+    let exit = b.cmp_jump(Op::JumpIfGe, 2, 0, false);
+    b.ext(EXT_CHECKED, 1, 1, 0);
+    b.abc(Op::AddK, 2, 2, one as u8);
+    b.jump_to(Op::JumpBack, 0, None, head).unwrap();
+    b.here(exit).unwrap();
+    b.abc(Op::Return, 1, 2, 0);
+    let f = func(build(b));
+    assert_eq!(both(&f, &[num(0.0)]), Ok(vec![s("s")]));
+    assert_eq!(both(&f, &[num(5000.0)]), Ok(vec![s("s")]));
+}
+
+/// `f(n)`: `x = <hole>; i = 0; while i < n do if i > 0 then y = checked(x) end; x = "s"; i = i + 1 end`:
+/// the first turn skips the read and every later one follows a store, which the analysis cannot
+/// know; the read keeps its check and the loop runs.
+#[test]
+fn checked_read_in_a_loop_that_the_analysis_cannot_prove() {
+    let mut b = Builder::<Toy>::new("loop_late_init", 1, false);
+    let (h, sv, one) = (b.konst(Value::Native(hole_fn)), b.konst(s("s")), b.konst(num(1.0)));
+    b.load_k(1, h);
+    b.load_int(2, 0).unwrap();
+    b.load_int(4, 0).unwrap();
+    let head = b.pc();
+    let exit = b.cmp_jump(Op::JumpIfGe, 2, 0, false);
+    let first = b.cmp_jump(Op::JumpIfLe, 2, 4, false);
+    b.ext(EXT_CHECKED, 3, 1, 0);
+    b.here(first).unwrap();
+    b.load_k(1, sv);
+    b.abc(Op::AddK, 2, 2, one as u8);
+    b.jump_to(Op::JumpBack, 0, None, head).unwrap();
+    b.here(exit).unwrap();
+    b.abc(Op::Return, 1, 2, 0);
+    let f = func(build(b));
+    assert_eq!(both(&f, &[num(0.0)]), Ok(vec![Value::Native(hole_fn)]));
+    assert_eq!(both(&f, &[num(5000.0)]), Ok(vec![s("s")]));
+}
+
+/// `f(n)`: `x = <hole>; i = 0; while i < n do y = checked(x); x = "s"; i = i + 1 end`: read before
+/// the store on the first turn.
+#[test]
+fn checked_read_in_a_loop_before_its_store_throws() {
+    let mut b = Builder::<Toy>::new("loop_read_first", 1, false);
+    let (h, sv, one) = (b.konst(Value::Native(hole_fn)), b.konst(s("s")), b.konst(num(1.0)));
+    b.load_k(1, h);
+    b.load_int(2, 0).unwrap();
+    let head = b.pc();
+    let exit = b.cmp_jump(Op::JumpIfGe, 2, 0, false);
+    b.ext(EXT_CHECKED, 3, 1, 0);
+    b.load_k(1, sv);
+    b.abc(Op::AddK, 2, 2, one as u8);
+    b.jump_to(Op::JumpBack, 0, None, head).unwrap();
+    b.here(exit).unwrap();
+    b.abc(Op::Return, 1, 2, 0);
+    let f = func(build(b));
+    assert_eq!(both(&f, &[num(0.0)]), Ok(vec![Value::Native(hole_fn)]));
+    assert_eq!(both(&f, &[num(3.0)]), uninitialized());
+}

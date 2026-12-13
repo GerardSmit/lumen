@@ -69,6 +69,9 @@ impl RegSet {
     pub(crate) fn contains(&self, r: usize) -> bool {
         r < 256 && self.0[r / 64] >> (r % 64) & 1 != 0
     }
+    fn intersect(&self, o: &RegSet) -> RegSet {
+        RegSet([self.0[0] & o.0[0], self.0[1] & o.0[1], self.0[2] & o.0[2], self.0[3] & o.0[3]])
+    }
     pub(crate) fn minus(&self, o: &RegSet) -> RegSet {
         RegSet([
             self.0[0] & !o.0[0],
@@ -284,6 +287,13 @@ pub(crate) struct Analysis {
     pub entry_ints: Vec<Vec<(u8, (i64, i64))>>,
     /// Per instruction, the integer registers it reads that hold one known value.
     pub int_consts: Vec<Vec<(u8, i64)>>,
+    /// Per instruction: an [`ExtJit::Move`] whose source no path reaches holding a denied tag
+    /// (see [`checked_moves_proven`]), so it needs no check.
+    pub move_init: Vec<bool>,
+    /// Per entry (pc 0, then `headers`): the boxed registers live there that a checked move
+    /// reads, as `(register, denied tags)`; a loop entry fails when one holds a denied tag,
+    /// which lets [`checked_moves_proven`] take them as initialized.
+    pub entry_holes: Vec<Vec<(u8, u64)>>,
 }
 
 /// The result stays an integer a number holds exactly, whatever the operands.
@@ -1538,7 +1548,11 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: &Assume<'_,
         }
     }
 
+    let (move_init, entry_holes) = checked_moves_proven::<L>(p, &insns, &flows, &at, &reachable, &entry_ks, &defs, &live_in, &kin, n);
+
     Ok(Analysis {
+        move_init,
+        entry_holes,
         insns,
         at,
         reachable,
@@ -1556,6 +1570,148 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: &Assume<'_,
         entry_ints,
         int_consts,
     })
+}
+
+/// Forward dataflow over the native-reachable code finding the [`ExtJit::Move`]s (a language's
+/// checked reads, such as a read of a `let` that may still be in its temporal dead zone) whose
+/// source cannot hold a denied tag.
+///
+/// A register is tracked when some `Move` with a nonzero `deny` reads it. The state is the set of
+/// registers that may hold a denied tag (a hole): the tracked registers live at an entry (the
+/// interpreter's frame is unknown at pc 0; a loop entry checks them, see [`Analysis::entry_holes`]),
+/// a register after a `LoadK` of a constant with a denied tag, a tracked register after an
+/// extension op that writes it, and any register a plain move copies from one of those. Any other
+/// write clears it, so a store that always runs before a read proves the read. The contract with
+/// the language: only constants and extension ops produce a denied tag, and an extension op writes
+/// one only into the registers its checked moves read.
+#[allow(clippy::too_many_arguments)]
+fn checked_moves_proven<L: Lang>(
+    p: &Proto<L>,
+    insns: &[(usize, Insn)],
+    flows: &[(Vec<usize>, bool)],
+    at: &[u32],
+    reachable: &[bool],
+    entry_ks: &[usize],
+    defs: &[RegSet],
+    live_in: &[RegSet],
+    kin: &[[RegSet; 3]],
+    n: usize,
+) -> (Vec<bool>, Vec<Vec<(u8, u64)>>) {
+    let count = insns.len();
+    let mut deny = vec![0u64; n];
+    let mut tracked = RegSet::default();
+    for (_, i) in insns {
+        if i.op().is_none() {
+            if let ExtJit::Move { src, deny: d, .. } = L::jit_ext(i) {
+                if d != 0 && (src as usize) < n {
+                    deny[src as usize] |= d;
+                    tracked.insert(src as usize);
+                }
+            }
+        }
+    }
+    let mut proven = vec![false; count];
+    let mut entry_holes: Vec<Vec<(u8, u64)>> = vec![Vec::new(); entry_ks.len()];
+    if tracked == RegSet::default() {
+        return (proven, entry_holes);
+    }
+    let deny_all = deny.iter().fold(0u64, |m, d| m | d);
+    let const_denied = |k: usize| -> bool {
+        let Some(v) = p.consts.get(k) else { return true };
+        // SAFETY: every value starts with its tag byte (the layout contract).
+        let tag = unsafe { *(v as *const L::Value as *const u8) };
+        tag >= 64 || deny_all >> tag & 1 != 0
+    };
+    let step = |k: usize, m: &RegSet| -> RegSet {
+        let i = &insns[k].1;
+        let mut out = m.minus(&defs[k]);
+        match i.op() {
+            Some(Op::Move) => {
+                out = out.minus(&RegSet::from_one(i.a()));
+                if m.contains(i.b()) {
+                    out.insert(i.a());
+                }
+            }
+            Some(Op::MoveFrom) => {
+                out = out.minus(&RegSet::from_one(i.a()));
+                if m.contains(i.aux as usize) {
+                    out.insert(i.a());
+                }
+            }
+            Some(Op::MoveTo) => {
+                let dst = i.aux as usize;
+                out = out.minus(&RegSet::from_one(dst));
+                if m.contains(i.a()) {
+                    out.insert(dst);
+                }
+            }
+            Some(op @ (Op::LoadK | Op::LoadKX)) => {
+                let k = if op == Op::LoadK { i.du() } else { i.aux as usize };
+                if const_denied(k) {
+                    out.insert(i.a());
+                }
+            }
+            Some(_) => {}
+            None => match L::jit_ext(i) {
+                ExtJit::Move { .. }
+                | ExtJit::Int32 { .. }
+                | ExtJit::Int64 { .. }
+                | ExtJit::ToNum { .. }
+                | ExtJit::Equal { .. }
+                | ExtJit::Clear { .. } => {}
+                _ => {
+                    for r in defs[k].iter() {
+                        if tracked.contains(r) {
+                            out.insert(r);
+                        }
+                    }
+                }
+            },
+        }
+        out
+    };
+    let mut state: Vec<Option<RegSet>> = vec![None; count];
+    let mut work: Vec<usize> = Vec::new();
+    for (e, &ek) in entry_ks.iter().enumerate() {
+        if ek >= count {
+            continue;
+        }
+        let mut m = RegSet::default();
+        for r in tracked.intersect(&live_in[ek]).iter() {
+            if e == 0 {
+                m.insert(r);
+            } else if !kin[ek].iter().any(|s| s.contains(r)) {
+                entry_holes[e].push((r as u8, deny[r]));
+            }
+        }
+        state[ek] = Some(state[ek].map_or(m, |o| o.union(&m)));
+        work.push(ek);
+    }
+    while let Some(k) = work.pop() {
+        let Some(m) = state[k] else { continue };
+        let (succ, exits) = &flows[k];
+        if *exits {
+            continue;
+        }
+        let out = step(k, &m);
+        for &s in succ {
+            let sk = at[s] as usize;
+            let joined = state[sk].map_or(out, |old| old.union(&out));
+            if state[sk] != Some(joined) {
+                state[sk] = Some(joined);
+                work.push(sk);
+            }
+        }
+    }
+    for k in 0..count {
+        if !reachable[k] || insns[k].1.op().is_some() {
+            continue;
+        }
+        if let (ExtJit::Move { src, deny: d, .. }, Some(m)) = (L::jit_ext(&insns[k].1), state[k]) {
+            proven[k] = d != 0 && !m.contains(src as usize);
+        }
+    }
+    (proven, entry_holes)
 }
 
 /// The tag of unboxed kind `k`.

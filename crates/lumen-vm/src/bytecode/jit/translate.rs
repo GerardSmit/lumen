@@ -1057,6 +1057,13 @@ impl<L: Lang> Tr<'_, '_, L> {
                     self.store_tag(r, nil);
                 }
             }
+            for (r, deny) in self.an.entry_holes[e].clone() {
+                let t = self.tag(r as usize);
+                let bad = self.in_mask(deny, t);
+                let cont = self.fb.create_block();
+                self.fb.brif(bad, fail, &[], cont, &[]);
+                self.fb.switch_to_block(cont);
+            }
             self.goto(pc);
             self.fb.switch_to_block(fail);
             self.fb.mark_cold();
@@ -2222,6 +2229,10 @@ impl<L: Lang> Tr<'_, '_, L> {
             return self.store_kind(dst, k, v);
         }
         self.boxed(dst)?;
+        if self.an.move_init[self.cur] {
+            self.move_boxed(dst, Src::Reg(src), pc, Fallback::Move(dst, src));
+            return Ok(());
+        }
         let fast = self.fb.create_block();
         let slow = self.fb.create_block();
         let join = self.fb.create_block();

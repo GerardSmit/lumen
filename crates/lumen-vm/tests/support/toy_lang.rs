@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
 
-use lumen_vm::bytecode::jit::{CallSpec, CellSpec, JitMode, JitSpec, RcSpec, Truth};
+use lumen_vm::bytecode::jit::{CallSpec, CellSpec, ExtJit, JitMode, JitSpec, RcSpec, Truth};
 use lumen_vm::bytecode::*;
 use lumen_vm::exec::{Coroutine, FramePool, IcSlot, Suspend};
 use lumen_vm::value::VmValue;
@@ -105,6 +105,9 @@ pub const EXT_AWAIT: u8 = EXT_BASE + 2;
 pub const EXT_TOP: u8 = EXT_BASE + 3;
 /// The debugger's trap (twins only).
 pub const EXT_TRAP: u8 = EXT_BASE + 4;
+/// `R(A) = R(B)`, throwing when `R(B)` holds a native function (the toy's stand-in for a hole: a
+/// value only constants produce).
+pub const EXT_CHECKED: u8 = EXT_BASE + 5;
 
 /// When prototypes compile: eager in the `*_jit` test binaries (the suite again with every
 /// prototype compiled at its first entry), else as `LUMEN_VM_JIT` says.
@@ -259,6 +262,17 @@ impl Lang for Toy {
         int_div: None,
         vector: None,
     });
+
+    fn jit_ext(insn: &Insn) -> ExtJit {
+        match insn.opcode() {
+            EXT_CHECKED => ExtJit::Move {
+                dst: insn.a() as u8,
+                src: insn.b() as u8,
+                deny: 1 << 5,
+            },
+            _ => ExtJit::Deopt,
+        }
+    }
 
     #[inline(always)]
     fn jit_mode(&self) -> JitMode {
@@ -627,6 +641,14 @@ impl Lang for Toy {
                 dst: i.a() as u8,
                 want: 1,
             }),
+            EXT_CHECKED => {
+                let v = th.slot(cx.base + i.b()).clone();
+                if matches!(v, Value::Native(_)) {
+                    return Err(err("uninitialized"));
+                }
+                th.set_slot(cx.base + i.a(), v);
+                Ok(ExtFlow::Next)
+            }
             EXT_TRAP => lumen_vm::bytecode::debug::trap_op(self, th, &cx),
             EXT_TOP => {
                 th.set_slot(cx.base + i.a(), Value::Num(th.top() as f64));
