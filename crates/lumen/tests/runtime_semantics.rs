@@ -1,5 +1,5 @@
 //! Differential-probe regressions: each case agrees with V8/spec output on every tier.
-use lumen::{bytecode::Tier, Completion, Engine};
+use lumen::{bytecode::Tier, Completion, Engine, JitMode};
 
 fn run(engine: &mut Engine, source: &str) -> String {
     match engine.eval(source, false).expect("evaluate") {
@@ -9,14 +9,19 @@ fn run(engine: &mut Engine, source: &str) -> String {
 }
 
 fn check(source: &str, expected: &str) {
-    for tier in [Tier::Interp, Tier::Bytecode] {
-        for threshold in [0, 3] {
-            let mut engine = Engine::new();
-            engine.set_tier(tier);
-            engine.set_tier_threshold(threshold);
-            let got = run(&mut engine, source);
-            assert_eq!(got, expected, "{tier:?} threshold {threshold}");
-        }
+    let configs = [
+        (Tier::Interp, 0, JitMode::Disabled),
+        (Tier::Bytecode, 0, JitMode::Disabled),
+        (Tier::Bytecode, 3, JitMode::Disabled),
+        (Tier::Bytecode, 0, JitMode::Eager),
+    ];
+    for (tier, threshold, jit) in configs {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(threshold);
+        engine.set_jit_mode(jit);
+        let got = run(&mut engine, source);
+        assert_eq!(got, expected, "{tier:?} threshold {threshold} {jit:?}");
     }
 }
 
