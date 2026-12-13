@@ -61,6 +61,7 @@ pub fn compile_module(
                 srem_min_neg1: true,
                 fcopysign: true,
                 checked_i32: false,
+                checked_i64: false,
                 js_to_i32: false,
             },
         );

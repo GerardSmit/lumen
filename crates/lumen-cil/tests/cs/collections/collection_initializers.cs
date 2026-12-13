@@ -1,0 +1,13 @@
+var l = new List<(string, int)> { ("a", 1), ("b", 2) };
+var d = new Dictionary<string, List<int>> { ["x"] = new() { 1, 2 }, ["y"] = new() { 3 } };
+var arr = new int[][] { new[] { 1 }, new[] { 2, 3 }, Array.Empty<int>() };
+Console.WriteLine(l.Count + " " + d["x"].Count + " " + arr.Sum(a => a.Length));
+int[] spread = [1, 2, 3];
+List<int> more = [0, ..spread, 4];
+Console.WriteLine(string.Join(",", more));
+var matrix = new[,] { { 1, 2 }, { 3, 4 } };
+Console.WriteLine(matrix.GetLength(0) + " " + matrix[1, 0] + " " + matrix.Length);
+var anon = new[] { new { A = 1 }, new { A = 2 } };
+Console.WriteLine(anon.Sum(a => a.A));
+HashSet<string> hs = ["a", "b", "a"];
+Console.WriteLine(hs.Count);

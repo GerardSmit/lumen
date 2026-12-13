@@ -1,0 +1,11 @@
+int c = 0;
+var l = new object();
+var ts = Enumerable.Range(0, 4).Select(_ => new Thread(() => { for (int i = 0; i < 1000; i++) lock (l) c++; })).ToList();
+ts.ForEach(t => t.Start()); ts.ForEach(t => t.Join());
+Console.WriteLine(c);
+int ic = 0;
+Parallel.For(0, 100, _ => Interlocked.Increment(ref ic));
+Console.WriteLine(ic);
+var e = new ManualResetEventSlim();
+var th = new Thread(() => { e.Wait(); Console.WriteLine("released"); });
+th.Start(); e.Set(); th.Join();

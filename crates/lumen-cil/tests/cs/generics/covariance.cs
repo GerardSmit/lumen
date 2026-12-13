@@ -1,0 +1,12 @@
+IEnumerable<string> strs = new List<string> { "a", "b" };
+IEnumerable<object> objs = strs;
+Console.WriteLine(objs.Count());
+Func<string> fs = () => "x";
+Func<object> fo = fs;
+Console.WriteLine(fo());
+Action<object> ao = o => Console.WriteLine("obj " + o);
+Action<string> as_ = ao;
+as_("s");
+IComparer<object> co = Comparer<object>.Create((a, b) => a.ToString()!.CompareTo(b.ToString()));
+IComparer<string> cs = co;
+Console.WriteLine(cs.Compare("a", "b"));

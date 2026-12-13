@@ -1,0 +1,7 @@
+main start
+A.X
+A cctor
+1
+B.Y init, A.X=1
+2
+3
