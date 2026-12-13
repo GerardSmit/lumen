@@ -13,7 +13,7 @@ use crate::bytecode::insn::Insn;
 use crate::bytecode::op::{ArithOp, CmpOp, Op, CMP_NEGATE};
 use crate::bytecode::{Lang, Proto};
 use crate::exec::native::{PTR, PTR_MEM};
-use crate::exec::tier::{exit, EXIT_ENTRY_FAIL, EXIT_RESUME, EXIT_RETURN, EXIT_THROW};
+use crate::exec::tier::{exit, SAFEPOINT_BUDGET, EXIT_ENTRY_FAIL, EXIT_RESUME, EXIT_RETURN, EXIT_THROW};
 use crate::value::{VmValue, VALUE_LAYOUT};
 
 mod params;
@@ -70,11 +70,20 @@ struct Tr<'a, 'f, L: Lang> {
     /// The frame's `Ctx` and its thread.
     interp: V,
     th: V,
+    /// The thread's safepoint request word (`exec::Poll`).
+    poll: V,
+    /// Loop turns left before the next periodic safepoint (`Lang::SAFEPOINTS`).
+    budget: Option<Variable>,
     lay: Layout,
     slots: Variable,
-    vars: Vec<Option<Variable>>,
+    /// Per register, a variable for each unboxed kind it takes (`[Num, Int, Bool]`).
+    vars: Vec<[Option<Variable>; 3]>,
+    /// The instruction being translated and its registers' kinds before it.
+    cur: usize,
+    kv: Vec<Kind>,
     blocks: Vec<Option<Block>>,
-    tail: Option<Block>,
+    /// Exit blocks by the unboxed registers they write back.
+    tails: Vec<(Vec<(u8, Kind)>, Block)>,
     externs: Vec<u64>,
     funcs: Vec<(usize, FuncRef)>,
     guarded: Vec<u32>,
@@ -106,15 +115,24 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
     let lay = layout::<L>();
     let interp = fb.load_with(PTR_MEM, frame, lay.jf_interp, ro);
     let th = fb.load_with(PTR_MEM, interp, lay.ctx_th, ro);
+    let poll = fb.load_with(PTR_MEM, th, lay.t_poll, ro);
     let slots = fb.declare_var(PTR);
-    let vars = an
-        .kinds
-        .iter()
-        .map(|k| match k {
-            Kind::Num => Some(fb.declare_var(Type::F64)),
-            Kind::Int => Some(fb.declare_var(Type::I64)),
-            Kind::Bool => Some(fb.declare_var(Type::I32)),
-            _ => None,
+    let budget = L::SAFEPOINTS.then(|| {
+        let v = fb.declare_var(Type::I64);
+        let full = fb.iconst(Type::I64, SAFEPOINT_BUDGET);
+        fb.def_var(v, full);
+        v
+    });
+    let n = p.max_stack as usize;
+    let vars = (0..n)
+        .map(|r| {
+            let mut v = [None; 3];
+            for (i, ty) in [Type::F64, Type::I64, Type::I32].into_iter().enumerate() {
+                if an.var_kinds[i].contains(r) {
+                    v[i] = Some(fb.declare_var(ty));
+                }
+            }
+            v
         })
         .collect();
     let nblocks = an.insns.len();
@@ -129,11 +147,15 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
         upvals,
         interp,
         th,
+        poll,
+        budget,
         lay,
         slots,
         vars,
+        cur: 0,
+        kv: vec![Kind::Boxed; n],
         blocks: vec![None; nblocks],
-        tail: None,
+        tails: Vec::new(),
         externs: Vec::new(),
         funcs: Vec::new(),
         guarded: Vec::new(),
@@ -278,33 +300,41 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     // ---- exits --------------------------------------------------------------------------
 
-    fn exit_tail(&mut self) -> Block {
-        if let Some(b) = self.tail {
-            return b;
+    /// The exit block writing back the unboxed registers `sig`.
+    fn exit_tail(&mut self, sig: Vec<(u8, Kind)>) -> Block {
+        if let Some((_, b)) = self.tails.iter().find(|(s, _)| *s == sig) {
+            return *b;
         }
         let b = self.fb.create_block();
         self.fb.append_block_param(b, Type::I64);
-        self.tail = Some(b);
+        self.tails.push((sig, b));
         b
     }
+    /// Exit before the current instruction with word `w`.
     fn exit_word(&mut self, w: V) {
-        let t = self.exit_tail();
+        let sig = self.an.sig_in(self.cur);
+        let t = self.exit_tail(sig);
         self.fb.jump(t, &[w]);
     }
+    /// Exit at `pc`: the current instruction's, or the next one's after it completed.
     fn exit(&mut self, pc: usize, kind: u64) {
         let w = self.i64c(exit(pc, kind) as i64);
-        self.exit_word(w);
+        let here = self.an.insns[self.cur].0;
+        let sig = if pc == here { self.an.sig_in(self.cur) } else { self.an.sig_after(self.cur, pc) };
+        let t = self.exit_tail(sig);
+        self.fb.jump(t, &[w]);
     }
-    /// The shared exit block: write every unboxed register back, return the word.
+    /// The exit blocks: write their registers back, return the word.
     fn finish_tail(&mut self) {
-        let Some(t) = self.tail else { return };
-        self.fb.switch_to_block(t);
-        self.fb.mark_cold();
-        let w = self.fb.block_params(t)[0];
-        for r in 0..self.vars.len() {
-            self.sync(r);
+        for (sig, t) in std::mem::take(&mut self.tails) {
+            self.fb.switch_to_block(t);
+            self.fb.mark_cold();
+            let w = self.fb.block_params(t)[0];
+            for (r, k) in sig {
+                self.sync_as(r as usize, k);
+            }
+            self.fb.ret(&[w]);
         }
-        self.fb.ret(&[w]);
     }
     /// Continue only when `ok`; else exit to the interpreter at `pc` (a speculation guard).
     fn deopt_unless(&mut self, ok: V, pc: usize) {
@@ -353,24 +383,67 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     // ---- registers ----------------------------------------------------------------------
 
+    /// The kind of register `r` before the current instruction.
     fn kind(&self, r: usize) -> Kind {
-        self.an.kinds[r]
+        self.kv[r]
+    }
+    fn n(&self) -> usize {
+        self.vars.len()
+    }
+    fn var_of(&self, r: usize, k: Kind) -> Option<Variable> {
+        let i = match k {
+            Kind::Num => 0,
+            Kind::Int => 1,
+            Kind::Bool => 2,
+            _ => return None,
+        };
+        self.vars[r][i]
+    }
+    /// The variable holding register `r` before the current instruction, if unboxed.
+    fn var(&self, r: usize) -> Option<Variable> {
+        self.var_of(r, self.kv[r])
+    }
+    /// The kind the current instruction writes register `r` as.
+    fn def_kind(&self, r: usize) -> Kind {
+        self.an.kind_def(self.cur, r)
+    }
+    /// Define unboxed register `r` of kind `k`: a slot that may still own a value releases it
+    /// first (the slot of a live unboxed register stays trivial).
+    fn def_unboxed(&mut self, r: usize, k: Kind, v: V) -> Result<(), String> {
+        let var = self.var_of(r, k).ok_or_else(|| format!("register {r}: no {k:?} variable"))?;
+        if self.an.dirty[self.cur].contains(r) {
+            self.drop_reg(r);
+            let nil = self.spec.nil_tag;
+            self.store_tag(r, nil);
+        }
+        self.fb.def_var(var, v);
+        Ok(())
+    }
+    fn begin(&mut self, k: usize) {
+        self.cur = k;
+        for r in 0..self.kv.len() {
+            self.kv[r] = self.an.kind_in(k, r);
+        }
     }
     fn widened(&self, pc: usize) -> bool {
         self.widen.binary_search(&(pc as u32)).is_ok()
     }
     /// Write an unboxed register to its slot (which holds a trivially droppable value).
     fn sync(&mut self, r: usize) {
-        let Some(var) = self.vars[r] else { return };
+        let k = self.kind(r);
+        self.sync_as(r, k);
+    }
+    fn sync_as(&mut self, r: usize, k: Kind) {
+        let Some(var) = self.var_of(r, k) else { return };
         let v = self.fb.use_var(var);
-        match self.kind(r) {
+        match k {
             Kind::Num => self.raw_num(r, v),
             Kind::Int => self.raw_int(r, v),
             _ => self.raw_bool(r, v),
         }
     }
     fn sync_set(&mut self, s: &RegSet) {
-        for r in 0..self.vars.len() {
+        for r in 0..self.n() {
             if s.contains(r) {
                 self.sync(r);
             }
@@ -379,7 +452,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// A numeric operand: the unboxed value (an integer converted), or a boxed slot guarded to
     /// hold a number.
     fn num_in(&mut self, r: usize, pc: usize) -> V {
-        match self.vars[r] {
+        match self.var(r) {
             Some(var) if self.kind(r) == Kind::Int => {
                 let i = self.fb.use_var(var);
                 self.fb.convert(ConvOp::FromSint, Type::F64, i)
@@ -395,7 +468,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
     /// An integer operand: the unboxed value, or a boxed slot guarded to hold an integer.
     fn int_in(&mut self, r: usize, pc: usize) -> V {
-        match self.vars[r] {
+        match self.var(r) {
             Some(var) => self.fb.use_var(var),
             None => {
                 let t = self.tag(r);
@@ -406,50 +479,37 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
     }
     fn store_int(&mut self, r: usize, v: V) -> Result<(), String> {
-        match (self.vars[r], self.kind(r)) {
-            (Some(var), Kind::Int) => self.fb.def_var(var, v),
-            (None, _) => {
-                self.drop_reg(r);
-                self.raw_int(r, v);
-            }
-            _ => return Err(format!("register {r}: an integer into another kind")),
-        }
-        Ok(())
+        self.store_as(r, Kind::Int, v)
     }
     /// Store unboxed value `v` of kind `k` into register `r`.
     fn store_kind(&mut self, r: usize, k: Kind, v: V) -> Result<(), String> {
-        match k {
-            Kind::Num => self.store_num(r, v),
-            Kind::Int => self.store_int(r, v),
-            _ => self.store_bool(r, v),
-        }
+        self.store_as(r, k, v)
     }
     fn store_num(&mut self, r: usize, v: V) -> Result<(), String> {
-        match (self.vars[r], self.kind(r)) {
-            (Some(var), Kind::Num) => self.fb.def_var(var, v),
-            (None, _) => {
-                self.drop_reg(r);
-                self.raw_num(r, v);
-            }
-            _ => return Err(format!("register {r}: a number into a boolean")),
-        }
-        Ok(())
+        self.store_as(r, Kind::Num, v)
     }
     fn store_bool(&mut self, r: usize, v: V) -> Result<(), String> {
-        match (self.vars[r], self.kind(r)) {
-            (Some(var), Kind::Bool) => self.fb.def_var(var, v),
-            (None, _) => {
+        self.store_as(r, Kind::Bool, v)
+    }
+    fn store_as(&mut self, r: usize, k: Kind, v: V) -> Result<(), String> {
+        match self.def_kind(r) {
+            Kind::Boxed => {
                 self.drop_reg(r);
-                self.raw_bool(r, v);
+                match k {
+                    Kind::Num => self.raw_num(r, v),
+                    Kind::Int => self.raw_int(r, v),
+                    _ => self.raw_bool(r, v),
+                }
+                Ok(())
             }
-            _ => return Err(format!("register {r}: a boolean into a number")),
+            d if d == k => self.def_unboxed(r, k, v),
+            d => Err(format!("register {r}: a {k:?} into {d:?}")),
         }
-        Ok(())
     }
     fn boxed(&self, r: usize) -> Result<(), String> {
-        match self.vars[r] {
-            None => Ok(()),
-            Some(_) => Err(format!("register {r}: a boxed value into an unboxed register")),
+        match self.def_kind(r) {
+            Kind::Boxed => Ok(()),
+            _ => Err(format!("register {r}: a boxed value into an unboxed register")),
         }
     }
 
@@ -588,7 +648,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 self.boxed(d + 1)?;
             }
         }
-        let n = self.vars.len();
+        let n = self.n();
         let used = uses_of::<L>(self.p, insn, n);
         self.sync_set(&used);
         let st = self.call_pc(op_helper::<L>(op), pc, None);
@@ -598,7 +658,7 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// Truthiness of register `r` as I32 0 / 1.
     fn truth(&mut self, r: usize, pc: usize) -> V {
-        match (self.vars[r], self.kind(r)) {
+        match (self.var(r), self.kind(r)) {
             (Some(v), Kind::Bool) => return self.fb.use_var(v),
             (Some(v), Kind::Int) => {
                 let x = self.fb.use_var(v);
@@ -745,13 +805,13 @@ impl<L: Lang> Tr<'_, '_, L> {
             if e == 0 {
                 self.param_guards();
             }
-            let live = self.an.live_in[self.an.index(pc)];
+            let k = self.an.index(pc);
+            let live = self.an.live_in[k];
             let mut regs = Vec::new();
             let fail = self.fb.create_block();
-            for r in 0..self.vars.len() {
-                let Some(var) = self.vars[r] else { continue };
-                let kind = self.kind(r);
-                if live.contains(r) {
+            for r in 0..self.n() {
+                let kind = self.an.kind_in(k, r);
+                if let (Some(var), true) = (self.var_of(r, kind), live.contains(r)) {
                     regs.push((r as u8, kind));
                     let t = self.tag(r);
                     let want = match kind {
@@ -772,14 +832,10 @@ impl<L: Lang> Tr<'_, '_, L> {
                         }
                     };
                     self.fb.def_var(var, v);
-                } else {
+                } else if self.an.entry_drop[e].contains(r) {
                     self.drop_reg(r);
-                    let z = match kind {
-                        Kind::Num => self.fb.f64const(0.0),
-                        Kind::Int => self.i64c(0),
-                        _ => self.i32c(0),
-                    };
-                    self.fb.def_var(var, z);
+                    let nil = self.spec.nil_tag;
+                    self.store_tag(r, nil);
                 }
             }
             self.goto(pc);
@@ -790,6 +846,40 @@ impl<L: Lang> Tr<'_, '_, L> {
             info.push(regs);
         }
         info
+    }
+
+    /// The safepoint of loop header `pc`, while a poll bit is raised or (`Lang::SAFEPOINTS`)
+    /// every `SAFEPOINT_BUDGET` turns: write the live unboxed registers back and run
+    /// `Lang::safepoint` with the frame at the header.
+    fn poll_check(&mut self, pc: usize) {
+        let bits = self.fb.load(MemKind::I32, self.poll, 0);
+        let zero = self.i32c(0);
+        let mut due = self.fb.icmp(IntCC::Ne, bits, zero);
+        if let Some(bv) = self.budget {
+            let b = self.fb.use_var(bv);
+            let one = self.i64c(1);
+            let b1 = self.fb.binary(BinaryOp::Isub, b, one);
+            self.fb.def_var(bv, b1);
+            let z = self.i64c(0);
+            let out = self.fb.icmp(IntCC::Sle, b1, z);
+            due = self.fb.binary(BinaryOp::Bor, due, out);
+        }
+        let slow = self.fb.create_block();
+        let cont = self.fb.create_block();
+        self.fb.brif(due, slow, &[], cont, &[]);
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        if let Some(bv) = self.budget {
+            let full = self.i64c(SAFEPOINT_BUDGET);
+            self.fb.def_var(bv, full);
+        }
+        for (r, k) in self.an.sig_in(self.cur) {
+            self.sync_as(r as usize, k);
+        }
+        let st = self.call_pc(helpers::h_poll::<L> as helpers::H1<L> as usize, pc, None);
+        self.status(st, pc);
+        self.fb.jump(cont, &[]);
+        self.fb.switch_to_block(cont);
     }
 
     fn body(&mut self) -> Result<(), String> {
@@ -806,6 +896,10 @@ impl<L: Lang> Tr<'_, '_, L> {
                 self.fb.switch_to_block(b);
             } else if self.fb.is_filled() {
                 continue;
+            }
+            self.begin(k);
+            if self.an.leader[k] && self.an.headers.binary_search(&pc).is_ok() {
+                self.poll_check(pc);
             }
             self.op(pc, &insn)?;
             let next = pc + insn.len as usize;
@@ -828,13 +922,13 @@ impl<L: Lang> Tr<'_, '_, L> {
         let next = pc + insn.len as usize;
         match op {
             Op::Nop | Op::Capture => {}
-            Op::Move => match (self.vars[a], self.vars[b]) {
-                (Some(_), Some(vb)) | (None, Some(vb)) => {
+            Op::Move => match (self.def_kind(a), self.var(b)) {
+                (_, Some(vb)) => {
                     let v = self.fb.use_var(vb);
                     self.store_kind(a, self.kind(b), v)?;
                 }
-                (None, None) => self.move_boxed(a, Src::Reg(b), pc, Fallback::Move(a, b)),
-                (Some(_), None) => return Err(format!("move of boxed {b} into unboxed {a}")),
+                (Kind::Boxed, None) => self.move_boxed(a, Src::Reg(b), pc, Fallback::Move(a, b)),
+                (_, None) => return Err(format!("move of boxed {b} into unboxed {a}")),
             },
             Op::LoadNil => {
                 for r in a..=a + b {
@@ -930,10 +1024,10 @@ impl<L: Lang> Tr<'_, '_, L> {
             Op::Add | Op::Sub | Op::Mul | Op::Div | Op::IDiv | Op::Mod | Op::Pow | Op::AddK | Op::SubK
             | Op::MulK | Op::DivK | Op::IDivK | Op::ModK | Op::PowK | Op::Neg => {
                 let widened = self.widened(pc);
-                if analyze::arith_int(self.p, &self.spec, insn, &self.an.kinds, widened) {
+                if analyze::arith_int(self.p, &self.spec, insn, &self.kv, widened) {
                     return self.int_arith(pc, op, a, b, c);
                 }
-                if !analyze::arith_numeric(self.p, insn, &self.an.kinds, widened, self.speculate) {
+                if !analyze::arith_numeric(self.p, insn, &self.kv, widened, self.speculate) {
                     return self.generic(pc, insn);
                 }
                 let x = self.num_in(b, pc);
@@ -978,12 +1072,12 @@ impl<L: Lang> Tr<'_, '_, L> {
             Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge => {
                 let cc = fcc(CmpOp::of(op).ok_or("cmp")?);
                 let widened = self.widened(pc);
-                if !widened && analyze::cmp_unboxed(insn, &self.an.kinds) && self.kind(b) == Kind::Int {
+                if !widened && analyze::cmp_unboxed(insn, &self.kv) && self.kind(b) == Kind::Int {
                     let (x, y) = (self.int_in(b, pc), self.int_in(c, pc));
                     let z = self.fb.icmp(icc(CmpOp::of(op).ok_or("cmp")?), x, y);
                     return self.store_bool(a, z);
                 }
-                if !widened && analyze::cmp_unboxed(insn, &self.an.kinds) {
+                if !widened && analyze::cmp_unboxed(insn, &self.kv) {
                     let x = self.num_in(b, pc);
                     let y = self.num_in(c, pc);
                     let z = self.fb.fcmp(cc, x, y);
@@ -1051,7 +1145,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 }
             }
             Op::Call => {
-                let n = self.vars.len();
+                let n = self.n();
                 let mut s = RegSet::default();
                 let hi = if b == 0 { n } else { a + b };
                 for r in a - usize::from(L::CALL_RECEIVER && a > 0)..hi.min(n) {
@@ -1077,14 +1171,14 @@ impl<L: Lang> Tr<'_, '_, L> {
                 }
             }
             Op::TailCall | Op::Varargs | Op::Yield => self.exit(pc, EXIT_RESUME),
-            Op::ForNPrep if analyze::int_loop(&self.an.kinds, a) && self.kind(a + 2) == Kind::Int => {
+            Op::ForNPrep if analyze::int_loop(&self.kv, a) && self.kind(a + 2) == Kind::Int => {
                 let lim = self.int_in(a, pc);
                 let step = self.int_in(a + 1, pc);
                 let i = self.int_in(a + 2, pc);
                 let go = self.int_in_range(step, i, lim);
                 self.branch(go, next, insn.target(pc).ok_or("for target")?);
             }
-            Op::ForNLoop if analyze::int_loop(&self.an.kinds, a) && self.kind(a + 2) == Kind::Int => {
+            Op::ForNLoop if analyze::int_loop(&self.kv, a) && self.kind(a + 2) == Kind::Int => {
                 let lim = self.int_in(a, pc);
                 let step = self.int_in(a + 1, pc);
                 let i = self.int_in(a + 2, pc);
@@ -1124,7 +1218,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 for r in a..a + 3 {
                     self.boxed(r)?;
                 }
-                let n = self.vars.len();
+                let n = self.n();
                 let used = uses_of::<L>(self.p, insn, n);
                 self.sync_set(&used);
                 let st = self.call_pc(helpers::h_op::<L> as helpers::H1<L> as usize, pc, None);
@@ -1132,7 +1226,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 self.goto(insn.target(pc).ok_or("for target")?);
             }
             Op::ForGenCall => {
-                let n = self.vars.len();
+                let n = self.n();
                 let mut s = RegSet::default();
                 for r in a..n {
                     s.insert(r);
@@ -1254,7 +1348,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     fn num_pair_split(&mut self, x: usize, y: usize) -> (Block, Block) {
         let mut ok = None;
         for r in [x, y] {
-            if self.vars[r].is_none() {
+            if self.var(r).is_none() {
                 let t = self.tag(r);
                 let is = self.is_tag(t, self.spec.num_tag);
                 ok = Some(match ok {
@@ -1274,7 +1368,7 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// A register known (on this path) to hold a number.
     fn num_unguarded(&mut self, r: usize) -> V {
-        match self.vars[r] {
+        match self.var(r) {
             Some(v) => self.fb.use_var(v),
             None => self.payload_f64(r),
         }
@@ -1304,7 +1398,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// An [`ExtJit::Equal`] of two boxed registers inline (see there), else the helper.
     #[allow(clippy::too_many_arguments)]
     fn equal(&mut self, pc: usize, insn: &Insn, dst: u8, x: usize, y: usize, negate: bool, identity: u64, alike: u64) -> Result<(), String> {
-        if self.vars[x].is_some() || self.vars[y].is_some() {
+        if self.var(x).is_some() || self.var(y).is_some() {
             return self.ext_call_into(pc, insn, dst as usize);
         }
         let alike_b = self.fb.create_block();
@@ -1381,7 +1475,8 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// An [`ExtJit::Pass`]: nothing when `R(reg)`'s tag is in `tags`, else the helper.
     fn pass(&mut self, pc: usize, insn: &Insn, reg: usize, tags: u64, writes: Option<(u8, u8)>) -> Result<(), String> {
-        match self.vars[reg] {
+        let written = writes.map_or(0..0, |(f, c)| f as usize..(f as usize + c as usize).min(self.n()));
+        match self.var(reg) {
             Some(_) => {
                 let t = match self.kind(reg) {
                     Kind::Num => self.spec.num_tag,
@@ -1389,11 +1484,22 @@ impl<L: Lang> Tr<'_, '_, L> {
                     _ => <L::Value as VmValue>::BOOL_TAG,
                 };
                 if tags >> t & 1 != 0 {
+                    // Nothing happens: the written registers keep their values.
+                    for r in written {
+                        if let Some(var) = self.var(r) {
+                            let v = self.fb.use_var(var);
+                            let k = self.kind(r);
+                            self.store_as(r, k, v)?;
+                        }
+                    }
                     return Ok(());
                 }
                 self.ext_call(pc, insn, writes, None)
             }
             None => {
+                for r in written {
+                    self.sync(r);
+                }
                 let slow = self.fb.create_block();
                 let join = self.fb.create_block();
                 let t = self.tag(reg);
@@ -1448,11 +1554,12 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// [`Tr::ext_call`] of an op writing only `R(dst)`, which may be unboxed: the op's contract
     /// makes its result a value of the register's kind, read back into its variable.
     fn ext_call_into(&mut self, pc: usize, insn: &Insn, dst: usize) -> Result<(), String> {
-        let Some(var) = self.vars[dst] else {
+        let kind = self.def_kind(dst);
+        let Some(var) = self.var_of(dst, kind) else {
             return self.ext_call(pc, insn, Some((dst as u8, 1)), None);
         };
         self.ext_call(pc, insn, None, None)?;
-        let v = match self.kind(dst) {
+        let v = match kind {
             Kind::Num => self.payload_f64(dst),
             Kind::Bool => {
                 let s = self.slots();
@@ -1467,12 +1574,12 @@ impl<L: Lang> Tr<'_, '_, L> {
     fn ext_call(&mut self, pc: usize, insn: &Insn, writes: Option<(u8, u8)>, branch: Option<usize>) -> Result<(), String> {
         if let Some((first, count)) = writes {
             for r in first as usize..first as usize + count as usize {
-                if r < self.vars.len() {
+                if r < self.n() {
                     self.boxed(r)?;
                 }
             }
         }
-        for r in 0..self.vars.len() {
+        for r in 0..self.n() {
             self.sync(r);
         }
         let st = self.call_pc(helpers::h_ext::<L> as helpers::H1<L> as usize, pc, None);
@@ -1570,7 +1677,7 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// Write the unboxed registers below `a` back to their slots.
     fn sync_below(&mut self, a: usize) {
-        for r in 0..a.min(self.vars.len()) {
+        for r in 0..a.min(self.n()) {
             self.sync(r);
         }
     }
@@ -1871,7 +1978,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             let dst = i as i32 - 1;
             self.drop_slot(dst);
             let s = self.slots();
-            match self.vars[src] {
+            match self.var(src) {
                 Some(var) => {
                     let v = self.fb.use_var(var);
                     if matches!(self.kind(src), Kind::Num | Kind::Int) {
@@ -1908,7 +2015,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             if moved.contains(r) {
                 continue;
             }
-            if self.vars[r].is_none() {
+            if self.an.dirty[self.cur].contains(r) {
                 self.drop_reg(r);
             }
             self.store_tag(r, nil);

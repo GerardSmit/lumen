@@ -154,6 +154,8 @@ pub struct Toy {
     pub hot_entries: u32,
     pub hot_backedges: u32,
     pub global_misses: u32,
+    /// `Lang::safepoint` calls (a raised `POLL_DEBUG` bit is lowered by the first).
+    pub safepoints: u32,
     pub jit: ToyJit,
 }
 
@@ -635,6 +637,12 @@ impl Lang for Toy {
 
     fn frame_pool(&mut self) -> Option<&mut FramePool<Value>> {
         Some(&mut self.pool)
+    }
+
+    fn safepoint(&mut self, th: &mut Thread<Self>) -> Result<(), Value> {
+        self.safepoints += 1;
+        th.poll().lower(lumen_vm::exec::POLL_DEBUG);
+        Ok(())
     }
 }
 

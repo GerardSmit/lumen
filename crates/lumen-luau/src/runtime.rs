@@ -460,6 +460,12 @@ impl Runtime {
         self.slab_base = crate::obj::slab_bytes();
     }
 
+    /// The safepoint request word (`lumen_vm::exec::Poll`) every thread of the runtime shares.
+    pub(crate) fn poll(&self) -> lumen_vm::exec::Poll {
+        // SAFETY: as above.
+        unsafe { (*self.main_th).poll().clone() }
+    }
+
     /// Bytes counted against the heap limit: the larger of the object slabs mapped since the
     /// limit was set (every GC object lives in them; exact without any allocator support) and
     /// what this thread allocated through `ClassAlloc` when that is the global allocator (which

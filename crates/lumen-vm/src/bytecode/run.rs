@@ -508,6 +508,13 @@ pub(super) fn dispatch<L: Lang>(
                         } else {
                             reload!();
                         }
+                    } else if th.polled() {
+                        save!(pc!());
+                        if let Err(e) = safepoint(lang, th, pc!()) {
+                            pending = Some((e, (*proto!()).insn_start(pc!()), true));
+                            continue 'outer;
+                        }
+                        reload!();
                     }
                 };
             }

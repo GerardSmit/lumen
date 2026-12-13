@@ -635,3 +635,22 @@ fn jumps_to_the_next_instruction() {
     assert_eq!(run_fn(&mut t, f.clone(), &[num(4.0)]), Ok(vec![num(5.0)]));
     assert!(proto_of(&f).jit.has_code());
 }
+
+/// A raised poll bit stops a running loop at its next backedge, natively and in the
+/// interpreter: `Lang::safepoint` runs there once (the toy lowers the bit).
+#[test]
+fn poll_bits_reach_native_loops() {
+    for mode in [JitMode::Eager, JitMode::Off] {
+        let mut toy = toy(mode);
+        let f = sum_loop();
+        let mut th = Thread::new();
+        th.poll().raise(lumen_vm::exec::POLL_DEBUG);
+        let r = call(&mut toy, &mut th, f.clone(), &[num(100.0)]).unwrap();
+        assert_eq!(th.rets(r), &[num(5050.0)]);
+        assert_eq!(toy.safepoints, 1, "{mode:?}");
+        assert_eq!(th.poll().bits(), 0);
+        if mode == JitMode::Eager {
+            assert!(proto_of(&f).jit.has_code());
+        }
+    }
+}

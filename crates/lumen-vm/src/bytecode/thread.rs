@@ -99,6 +99,9 @@ pub struct Thread<L: Lang> {
     /// `frames.len()` while the innermost frame's native code makes a call (0: none; see
     /// `Thread::native_caller`).
     pub(super) native_caller: u32,
+    /// Safepoint requests (`exec::Poll`) and the word native code loads.
+    pub(super) poll: crate::exec::Poll,
+    pub(super) poll_word: *const std::sync::atomic::AtomicU32,
 }
 
 impl<L: Lang> Default for Thread<L> {
@@ -119,6 +122,7 @@ impl<L: Lang> Thread<L> {
     }
 
     fn from_buffers(stack: Vec<L::Value>, out: Vec<L::Value>) -> Self {
+        let poll = crate::exec::Poll::new();
         Thread {
             stack: Stack::from_vec(stack),
             top: 0,
@@ -134,6 +138,8 @@ impl<L: Lang> Thread<L> {
             yieldable: false,
             jit: jit::Slab::default(),
             native_caller: 0,
+            poll_word: poll.word(),
+            poll,
         }
     }
 
@@ -141,6 +147,24 @@ impl<L: Lang> Thread<L> {
     pub fn release(self, pool: &mut FramePool<L::Value>) {
         let Thread { stack, out, .. } = self;
         pool.give(stack.into_vec(), out);
+    }
+
+    /// The thread's safepoint request word (see `exec::Poll`).
+    pub fn poll(&self) -> &crate::exec::Poll {
+        &self.poll
+    }
+
+    /// Share `poll` (one program's threads poll one word).
+    pub fn set_poll(&mut self, poll: crate::exec::Poll) {
+        self.poll_word = poll.word();
+        self.poll = poll;
+    }
+
+    /// Whether any safepoint request bit is raised.
+    #[inline(always)]
+    pub(super) fn polled(&self) -> bool {
+        // SAFETY: `poll_word` points into `poll`, which lives as long as the thread.
+        unsafe { (*self.poll_word).load(std::sync::atomic::Ordering::Relaxed) != 0 }
     }
 
     pub fn set_max_depth(&mut self, max: u32) {

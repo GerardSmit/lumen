@@ -135,6 +135,20 @@ pub(super) unsafe extern "C" fn h_enter<L: Lang>(f: *mut Frame<L>, jf: *mut Fram
     }
 }
 
+/// A loop header's safepoint while a poll bit is raised (`exec::Poll`): `Lang::safepoint` with
+/// the frame's pc at the header.
+pub(super) unsafe extern "C" fn h_poll<L: Lang>(f: *mut Frame<L>, pc: u32) -> u32 {
+    let (lang, th) = parts(f);
+    step::slow_entry(th, pc as usize);
+    match lang.safepoint(th) {
+        Ok(()) => {
+            refresh(f, th);
+            STATUS_OK
+        }
+        Err(e) => fail(f, th, e),
+    }
+}
+
 /// `R(dst) = R(src)` for values native code does not copy inline.
 pub(super) unsafe extern "C" fn h_move<L: Lang>(f: *mut Frame<L>, dst: u32, src: u32) -> u32 {
     let s = (*f).slots;

@@ -520,11 +520,15 @@ pub trait Lang: Sized + 'static {
         let _ = (proto, pc);
     }
 
-    /// The language polls at loop backedges ([`Lang::safepoint`]).
+    /// The language polls at loop backedges ([`Lang::safepoint`]): periodically, in the
+    /// interpreter and in native code.
     const SAFEPOINTS: bool = false;
     /// A loop backedge whose tier counter is due (about every thousand turns of a loop the
-    /// interpreter runs): collect, poll interrupts. Only called with [`Lang::SAFEPOINTS`]; the
-    /// frame's pc is saved and everything above the frame is free.
+    /// interpreter runs, every `SAFEPOINT_BUDGET` turns of a native loop) with
+    /// [`Lang::SAFEPOINTS`], or any backedge while a bit of the thread's poll word is raised
+    /// ([`Thread::poll`], `exec::Poll`): collect, poll interrupts, debugger requests. The frame's
+    /// pc is the loop header, native code has written its registers back, and everything above
+    /// the frame is free.
     fn safepoint(&mut self, th: &mut Thread<Self>) -> Result<(), Self::Value> {
         let _ = th;
         Ok(())
