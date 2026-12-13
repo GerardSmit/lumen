@@ -347,7 +347,16 @@ pub struct FieldSet<I: 'static> {
         lumen_codegen::Value,
         lumen_codegen::Block,
     ) -> bool,
-    /// `create(fb, cells, obj, word, miss)`: add the field as the cells' creation states
+    /// `slot(fb, cells, obj, miss)`: the address of the word of an existing field a store may
+    /// overwrite with any value (the caller stores the new word, then releases the old one).
+    pub slot: Option<
+        for<'f> fn(
+            &mut lumen_codegen::FunctionBuilder<'f>,
+            *const std::cell::Cell<I>,
+            lumen_codegen::Value,
+            lumen_codegen::Block,
+        ) -> Option<lumen_codegen::Value>,
+    >,    /// `create(fb, cells, obj, word, miss)`: add the field as the cells' creation states
     /// record, holding `word` (encoding [`IcFieldSpec::words`]; its reference moves in).
     pub create: for<'f> fn(
         &mut lumen_codegen::FunctionBuilder<'f>,

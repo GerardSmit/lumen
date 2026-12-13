@@ -508,7 +508,7 @@ impl Lang for JsLang {
         get: field_get,
         words: PackFns::of::<crate::value::JsPack>(),
         num: Some(lumen_vm::bytecode::jit::FieldNum { key: length_key, get: length_get }),
-        set: Some(lumen_vm::bytecode::jit::FieldSet { num: field_set_num, create: field_create }),
+        set: Some(lumen_vm::bytecode::jit::FieldSet { num: field_set_num, slot: Some(field_slot), create: field_create }),
     });
 
     fn call_native(&mut self, _: &mut JsThread, _: NativeCall) -> Result<NativeRet, Value> {
@@ -601,6 +601,17 @@ fn field_set_num(
     true
 }
 
+/// `FieldSet::slot`: the value word of the own writable property the site's ways resolve.
+#[cfg(feature = "jit")]
+fn field_slot(
+    fb: &mut lumen_codegen::FunctionBuilder<'_>,
+    cells: *const Cell<crate::bytecode::IcState>,
+    obj: lumen_codegen::Value,
+    miss: lumen_codegen::Block,
+) -> Option<lumen_codegen::Value> {
+    let ic = crate::bytecode::jit::layout::prop_ic_cells(site_cells(cells)).filter(|ic| ic.has_own())?;
+    Some(crate::bytecode::jit::layout::prop_word_ref(fb, obj, &ic, miss))
+}
 /// `FieldSet::create`: the engine's property creation over the site's creation ways.
 #[cfg(feature = "jit")]
 fn field_create(
