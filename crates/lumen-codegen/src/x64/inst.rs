@@ -206,9 +206,14 @@ pub struct CallInfo {
     pub clobbers: RegSet,
 }
 
+/// [`MInst::Packed`] opcode flag: the `0F xx` form without the `66` prefix (single-precision
+/// `...ps` instructions).
+pub const PACKED_PS: u16 = 0x4000;
+
 #[derive(Clone, Debug)]
 pub enum MInst {
-    /// Packed SSE2/SSE4.1 operation. `dst` is the first input and result.
+    /// Packed SSE2/SSE4.1 operation. `dst` is the first input and result. Opcodes above 0xff
+    /// are `66 0F 38 xx`, except with [`PACKED_PS`] set: `0F xx`.
     Packed {
         opcode: u16,
         imm: Option<u8>,
@@ -264,6 +269,12 @@ pub enum MInst {
         size: Size,
         a: VReg,
         b: VReg,
+    },
+    /// CF = bit it mod width of ase (t).
+    Bt {
+        size: Size,
+        base: VReg,
+        bit: VReg,
     },
     /// `dst = dst * src`
     Imul {
@@ -364,12 +375,25 @@ pub enum MInst {
         dst: VReg,
         bits: u64,
     },
+    /// A 128-bit constant (`lo` = bytes 0..8).
+    VConst {
+        dst: VReg,
+        lo: u64,
+        hi: u64,
+    },
     /// `dst = dst op src`
     XmmAlu {
         op: XmmOp,
         double: bool,
         dst: VReg,
         src: VReg,
+    },
+    /// dst = dst op constant, the constant read from the constant pool as the memory operand.
+    XmmAluConst {
+        op: XmmOp,
+        double: bool,
+        dst: VReg,
+        bits: u64,
     },
     XmmSqrt {
         double: bool,
@@ -447,6 +471,12 @@ pub enum MInst {
         cc: CC,
         taken: usize,
         not_taken: usize,
+    },
+    /// A conditional branch inside a block to one of the targets of the block's final Jcc
+    /// (the first test of a branch on  || b or  && b); falls through otherwise.
+    JccTo {
+        cc: CC,
+        target: usize,
     },
     BrTable {
         index: VReg,
@@ -530,7 +560,10 @@ impl MachInst for MInst {
                     out.push(Operand::use_any(*s));
                 }
             }
-            Test { a, b, .. } => {
+            Test { a, b, .. }
+            | Bt {
+                base: a, bit: b, ..
+            } => {
                 out.push(Operand::use_reg(*a));
                 if a != b {
                     out.push(Operand::use_reg(*b));
@@ -591,7 +624,7 @@ impl MachInst for MInst {
                 amode_uses(addr, out);
                 out.push(Operand::def_reg(*dst));
             }
-            Setcc { dst, .. } | XmmConst { dst, .. } | SymbolAddr { dst, .. } => {
+            Setcc { dst, .. } | XmmConst { dst, .. } | VConst { dst, .. } | SymbolAddr { dst, .. } => {
                 out.push(Operand::def_reg(*dst))
             }
             Cmov { dst, src, .. } => {
@@ -602,6 +635,7 @@ impl MachInst for MInst {
                 out.push(Operand::use_any(*src));
                 out.push(Operand::mod_reg(*dst));
             }
+            XmmAluConst { dst, .. } => out.push(Operand::mod_reg(*dst)),
             XmmMinMax { dst, src, .. } | XmmCmov { dst, src, .. } => {
                 out.push(Operand::use_reg(*src));
                 out.push(Operand::mod_reg(*dst));
@@ -663,7 +697,7 @@ impl MachInst for MInst {
                     out.push(Operand::use_fixed(v, r));
                 }
             }
-            Jcc { .. } | TrapIf { .. } | Trap { .. } => {}
+            Jcc { .. } | JccTo { .. } | TrapIf { .. } | Trap { .. } => {}
         }
     }
 

@@ -328,69 +328,62 @@ pub fn pure_inst(func: &Function, data: &InstData, arg: impl Fn(Value) -> u64) -
 
 pub fn vector(op: VectorOp, a: u128, b: u128) -> u128 {
     use VectorOp::*;
-    match op {
-        And => return a & b,
-        AndNot => return a & !b,
-        Or => return a | b,
-        _ => {}
-    }
-    let floating = matches!(
-        op,
-        F64x2Add | F64x2Mul | F64x2Min | F64x2Max | F64x2Eq | F64x2Lt
-    );
-    let width = if floating { 64 } else { 32 };
+    let Some(lane) = op.lane() else {
+        return match op {
+            And => a & b,
+            AndNot => a & !b,
+            Or => a | b,
+            _ => a ^ b,
+        };
+    };
+    let width = 128 / lane.count() as u32;
+    let mask = |cond: bool| if cond { u64::MAX } else { 0 };
+    let float = |bop: BinaryOp, x: u64, y: u64| binary(bop, lane.ty(), x, y).unwrap();
+    let less = |x: u64, y: u64| match lane {
+        Lane::F32 => f32of(x) < f32of(y),
+        _ => f64of(x) < f64of(y),
+    };
+    let equal = |x: u64, y: u64| match lane {
+        Lane::F32 => f32of(x) == f32of(y),
+        _ => f64of(x) == f64of(y),
+    };
     let mut result = 0u128;
-    for lane in 0..128 / width {
-        let x = (a >> (lane * width)) as u64;
-        let y = (b >> (lane * width)) as u64;
+    for k in 0..lane.count() as u32 {
+        let x = (a >> (k * width)) as u64 & (u64::MAX >> (64 - width));
+        let y = (b >> (k * width)) as u64 & (u64::MAX >> (64 - width));
         let bits = match op {
             I32x4Add => (x as u32).wrapping_add(y as u32) as u64,
+            I32x4Sub => (x as u32).wrapping_sub(y as u32) as u64,
             I32x4Mul => (x as u32).wrapping_mul(y as u32) as u64,
             I32x4Min => (x as i32).min(y as i32) as u32 as u64,
             I32x4Max => (x as i32).max(y as i32) as u32 as u64,
-            I32x4Eq => {
-                if x as u32 == y as u32 {
-                    u32::MAX as u64
-                } else {
-                    0
-                }
-            }
-            I32x4Lt => {
-                if (x as i32) < y as i32 {
-                    u32::MAX as u64
-                } else {
-                    0
-                }
-            }
-            F64x2Eq => {
-                if f64of(x) == f64of(y) {
-                    u64::MAX
-                } else {
-                    0
-                }
-            }
-            F64x2Lt => {
-                if f64of(x) < f64of(y) {
-                    u64::MAX
-                } else {
-                    0
-                }
-            }
-            F64x2Add | F64x2Mul | F64x2Min | F64x2Max => binary(
-                match op {
-                    F64x2Add => BinaryOp::Fadd,
-                    F64x2Mul => BinaryOp::Fmul,
-                    F64x2Min => BinaryOp::Fmin,
-                    _ => BinaryOp::Fmax,
-                },
-                Type::F64,
-                x,
-                y,
-            )
-            .unwrap(),
-            _ => unreachable!(),
+            I32x4Eq => mask(x as u32 == y as u32),
+            I32x4Lt => mask((x as i32) < y as i32),
+            F64x2Eq | F32x4Eq => mask(equal(x, y)),
+            F64x2Lt | F32x4Lt => mask(less(x, y)),
+            F64x2Add | F32x4Add => float(BinaryOp::Fadd, x, y),
+            F64x2Sub | F32x4Sub => float(BinaryOp::Fsub, x, y),
+            F64x2Mul | F32x4Mul => float(BinaryOp::Fmul, x, y),
+            F64x2Div | F32x4Div => float(BinaryOp::Fdiv, x, y),
+            F64x2Min | F32x4Min => float(BinaryOp::Fmin, x, y),
+            F64x2Max | F32x4Max => float(BinaryOp::Fmax, x, y),
+            And | AndNot | Or | Xor => unreachable!(),
         };
-        result |= (bits as u128) << (lane * width);
+        let bits = bits & (u64::MAX >> (64 - width));
+        result |= (bits as u128) << (k * width);
     }
     result
+}
+
+/// [`InstData::Vsplat`]: `x` (a scalar's bits) in every lane.
+pub fn vsplat(lane: Lane, x: u64) -> u128 {
+    let width = 128 / lane.count() as u32;
+    let x = x & (u64::MAX >> (64 - width));
+    (0..lane.count() as u32).fold(0, |v, k| v | (x as u128) << (k * width))
+}
+
+/// [`InstData::Vextract`]: lane `idx` as a scalar's bits.
+pub fn vextract(lane: Lane, idx: u8, v: u128) -> u64 {
+    let width = 128 / lane.count() as u32;
+    (v >> (idx as u32 * width)) as u64 & (u64::MAX >> (64 - width))
 }

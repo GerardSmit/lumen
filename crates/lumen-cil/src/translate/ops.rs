@@ -7,6 +7,12 @@ impl Translator<'_> {
         self.prologue()?;
         let n = self.body.insns.len();
         for i in 0..n {
+            if self.skip > 0 {
+                self.skip -= 1;
+                self.pc_of[i] = self.b.pc();
+                self.emitted[i] = true;
+                continue;
+            }
             let leader = self.leaders[i];
             if self.g.plan.dead[i] {
                 self.pc_of[i] = self.b.pc();
@@ -231,7 +237,7 @@ impl Translator<'_> {
         self.cond_jump_truth(target, scratch, true)
     }
 
-    fn call(&mut self, token: cildec::Token) -> Result<()> {
+    pub(super) fn call(&mut self, token: cildec::Token) -> Result<()> {
         let target = self.rt.ts.resolve_callee_in(self.asm, token, &self.g.args)?;
         let dynamic = match &target {
             CallTarget::Method(m) => self.dynamic_callee(*m, token),
@@ -251,8 +257,12 @@ impl Translator<'_> {
                 (sig, self.asm, (format!("icall:{key}"), v))
             }
         };
-        let n = sig.arg_count();
         let ret = if sig.returns_value() { Some(kind_of(self.rt, sig_asm, &sig.ret)?) } else { None };
+        self.emit_call(sig.arg_count(), func, ret, dynamic)
+    }
+
+    /// The call window of a call of `func` with the top `n` stack entries as arguments.
+    pub(super) fn emit_call(&mut self, n: usize, func: (String, Value), ret: Option<Kind>, dynamic: Option<u32>) -> Result<()> {
         let mut args = Vec::with_capacity(n);
         for _ in 0..n {
             args.push(self.pop()?.1);
@@ -405,12 +415,15 @@ impl Translator<'_> {
             Pop => {
                 self.pop()?;
             }
-            Call | Callvirt => {
+            Call | Callvirt if self.body.insns[i].prefixes.constrained.is_some() => {
                 let Operand::Method(t) = ins.operand else { return Err("bad call operand".into()) };
-                match self.body.insns[i].prefixes.constrained {
-                    Some(c) => self.constrained_call(t, c)?,
-                    None if ins.opcode == Callvirt => return Err("callvirt is not supported yet (P1-1)".into()),
-                    None => self.call(t)?,
+                let c = self.body.insns[i].prefixes.constrained.unwrap_or(t);
+                self.constrained_call(t, c)?
+            }
+            Call => {
+                let Operand::Method(t) = ins.operand else { return Err("bad call operand".into()) };
+                if !self.p15_call(i, t)? {
+                    self.call(t)?
                 }
             }
             Ret => {
@@ -532,6 +545,7 @@ impl Translator<'_> {
                 self.ext2(if dynamic { crate::generics::GSTSFLD } else { extops::STSFLD }, r, 0, 0, f);
                 self.last_def = None;
             }
+            Ldftn | Ldvirtftn | Newobj | Callvirt => self.p15(ins)?,
             other => return Err(format!("IL opcode {} is not supported yet", other.name())),
         }
         Ok(())

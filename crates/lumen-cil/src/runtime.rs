@@ -69,6 +69,8 @@ pub struct Runtime {
     pub(crate) th: *mut VmThread,
     main_th: *mut VmThread,
     pub debug: lumen_vm::bytecode::debug::DebugSlot<Runtime>,
+    pub dl: crate::delegates::State,
+    pub asy: crate::async_rt::State,
 }
 
 impl Runtime {
@@ -85,6 +87,8 @@ impl Runtime {
             th: main,
             main_th: main,
             debug: Default::default(),
+            dl: Default::default(),
+            asy: Default::default(),
         }
     }
 
@@ -131,10 +135,25 @@ impl Runtime {
                     None => self.missing_native(&name),
                 }
             }
-            _ => Value::Func(alloc(NO_TYPE, ObjData::Method(MethodFn { method: m, closure: OnceCell::new() }))),
+            _ => match self.replaced_value(m) {
+                Some(v) => v,
+                None => Value::Func(alloc(NO_TYPE, ObjData::Method(MethodFn { method: m, closure: OnceCell::new(), body: false }))),
+            },
         };
         self.funcs.insert(m, v.clone());
         v
+    }
+
+    /// The native that stands in for a method the runtime implements or replaces: delegate
+    /// members.
+    fn replaced_value(&mut self, m: MethodId) -> Option<Value> {
+        if let Some(v) = crate::delegates::runtime_method(self, m) {
+            return Some(v);
+        }
+        let md = self.ts.method(m);
+        let key = format!("{}::{}{}", self.ts.ty(md.owner).name, md.name, md.sig.short_params());
+        let f = crate::delegates::replacement(&key)?;
+        Some(Value::Func(alloc(NO_TYPE, ObjData::Native(NativeFn { f, name: key.into() }))))
     }
 
     fn missing_native(&mut self, name: &str) -> Value {
@@ -155,10 +174,15 @@ impl Runtime {
         Some(v)
     }
 
-    pub(crate) fn build_closure(&mut self, th: &mut VmThread, m: MethodId) -> Result<Closure<Runtime>, Value> {
+    pub(crate) fn build_closure(&mut self, th: &mut VmThread, m: MethodId, body: bool) -> Result<Closure<Runtime>, Value> {
         let owner = self.ts.method(m).owner;
         self.ensure_class_init(th, owner)?;
-        match crate::generics::proto_for(self, m) {
+        let built = if !body && crate::async_rt::is_async(self, m) {
+            crate::async_rt::thunk(self, m).map(|p| (std::rc::Rc::new(p), Vec::new()))
+        } else {
+            crate::generics::proto_for(self, m)
+        };
+        match built {
             Ok((p, upvals)) => {
                 if std::env::var_os("LUMEN_CIL_DISASM").is_some() {
                     eprintln!("== {}\n{}", self.ts.method_name(m), p.disassemble());

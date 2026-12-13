@@ -279,7 +279,9 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
     running `Lang::ext` (`Call { writes, branch }`) or exits to the interpreter (`Deopt`, the
     default); `Lang::jit_helper(op)` may keep a core op's slow path out of native code;
     `Lang::jit_mode()` picks `JitMode::{Off, On, Eager, Background}` (default:
-    `LUMEN_VM_JIT=0|off|eager|background`).
+    `LUMEN_VM_JIT=0|off|eager|background`). `LUMEN_VM_JIT_DUMP=1` prints each optimized IR
+    function; `LUMEN_VM_JIT_DUMP=<dir>` writes its IR, host machine code and wasm module for
+    `cargo run -p lumen-codegen --example jitdis` (see `docs/jit-notes/asm-audit.md`).
   - *Translation* (`jit/analyze.rs`, `jit/translate.rs`): one IR function per `Proto`, entered
     at pc 0 or at any loop header (OSR; `JitFrame::resume` picks the entry). A forward analysis
     over the native control flow assigns kinds per web: every register write is a value (and so
