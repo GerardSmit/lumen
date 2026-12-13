@@ -12,3 +12,10 @@ rustflags = ["-C", "link-arg=/STACK:16777216"]
 # `crates/lumen-wasm/build.sh` with `LUMEN_WASM_SIMD=0` (see docs/browser-runtime.md).
 [target.wasm32-unknown-unknown]
 rustflags = ["-C", "link-arg=--growable-table", "-C", "target-feature=+simd128"]
+
+# `cargo check-wasm`: the browser build (wasm32, simd128 on), with every feature that can build
+# there. A build, not `cargo check`: deny-by-default lints such as `arithmetic_overflow` (`1 << 32`
+# as a `usize`) only fire when code is generated. `scripts/wasm-check.sh` also builds it without
+# simd128.
+[alias]
+check-wasm = "build --target wasm32-unknown-unknown -p lumen-wasm --features runtime,shared-loop,gdscript"

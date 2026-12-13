@@ -24,6 +24,8 @@ mem-stats = ["lumen-common/mem-stats"]
 lumen-common = { path = "../lumen-common" }
 # Page size and page release for the object slab.
 lumen-os = { path = "../lumen-os" }
+# `Instant` that works on wasm32-unknown-unknown (std's panics there); std's own elsewhere.
+web-time = "1"
 # The JIT: IR, optimizer and backends the shared front end (`bytecode::jit`) compiles to.
 lumen-codegen = { path = "../lumen-codegen" }
 

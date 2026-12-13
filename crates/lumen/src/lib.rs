@@ -156,6 +156,14 @@ pub fn set_tail_calls(on: bool) {
     TAIL_CALLS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Run JS on the shared register loop and JIT of `lumen_vm::bytecode` (`Some(true)`), on the JS
+/// interpreter (`Some(false)`), or as `LUMEN_JS_LOOP` says (`None`), for every function compiled
+/// from now on. For embedders without a process environment (wasm32).
+#[cfg(feature = "shared-loop")]
+pub fn set_js_shared_loop(on: Option<bool>) {
+    bytecode::shared::set_enabled(on);
+}
+
 /// Set the process-wide local time zone (V8 keeps one per process too): the zone of `Date`'s
 /// local-time methods and `toString`, the default `Intl.DateTimeFormat` time zone and
 /// `Temporal.Now.timeZoneId`. `name` is an IANA zone (`"Europe/Paris"`; POSIX `TZ` spellings such
@@ -174,18 +182,16 @@ pub(crate) fn tail_calls_enabled() -> bool {
     TAIL_CALLS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Install the WebAssembly JIT host (first call wins; meaningful on wasm32 only). On wasm32 the
+/// Install the WebAssembly JIT host (first call wins; meaningful on wasm32 only; the same host
+/// serves the shared VM's JIT, see `lumen_vm::exec::native::set_wasm_host`). On wasm32 the
 /// optimizing tier compiles hot loops to small WebAssembly modules that import the engine's own
 /// `env.memory` and `env.table` (the indirect-function table, which must be growable — link with
 /// `--growable-table`). `f` receives a module's bytes, instantiates it with those imports, appends
 /// its export `f0` to the table and returns that table index — or `None` (the loop then stays
 /// interpreted). Without a host the tier is off on wasm32.
 pub fn set_wasm_jit_host(f: fn(&[u8]) -> Option<u32>) {
-    let _ = WASM_JIT_HOST.set(f);
+    lumen_vm::exec::native::set_wasm_host(f);
 }
-
-pub(crate) static WASM_JIT_HOST: std::sync::OnceLock<fn(&[u8]) -> Option<u32>> =
-    std::sync::OnceLock::new();
 
 /// The installed host clock's current time, if one was set.
 pub(crate) fn host_now_ms() -> Option<f64> {

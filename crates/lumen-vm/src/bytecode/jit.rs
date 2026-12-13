@@ -229,7 +229,7 @@ pub fn vec_layout() -> (i32, i32) {
     let p = v.as_ptr() as usize;
     // SAFETY: a `Vec` is three words.
     let words: [usize; 3] = unsafe { std::mem::transmute_copy(&v) };
-    let at = |x: usize| words.iter().position(|&w| w == x).expect("vec layout") as i32 * 8;
+    let at = |x: usize| (words.iter().position(|&w| w == x).expect("vec layout") * std::mem::size_of::<usize>()) as i32;
     (at(p), at(3))
 }
 
@@ -540,9 +540,34 @@ pub enum JitMode {
     Background,
 }
 
+/// [`JitMode::set_process_default`]'s choice: 0 none, else 1 + the mode's index.
+static PROCESS_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 impl JitMode {
-    /// The mode `LUMEN_VM_JIT` asks for (read once).
+    /// What [`JitMode::from_env`] returns from now on, in place of `LUMEN_VM_JIT`; `None` goes
+    /// back to the variable. For embedders without a process environment (wasm32) and
+    /// benchmarks that compare the tiers.
+    pub fn set_process_default(mode: Option<JitMode>) {
+        let v = match mode {
+            None => 0,
+            Some(JitMode::Off) => 1,
+            Some(JitMode::On) => 2,
+            Some(JitMode::Eager) => 3,
+            Some(JitMode::Background) => 4,
+        };
+        PROCESS_MODE.store(v, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The mode `LUMEN_VM_JIT` asks for (read once), unless an embedder chose one with
+    /// [`JitMode::set_process_default`].
     pub fn from_env() -> JitMode {
+        match PROCESS_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => return JitMode::Off,
+            2 => return JitMode::On,
+            3 => return JitMode::Eager,
+            4 => return JitMode::Background,
+            _ => {}
+        }
         static MODE: OnceLock<JitMode> = OnceLock::new();
         *MODE.get_or_init(|| match std::env::var("LUMEN_VM_JIT").as_deref() {
             Ok("0" | "off") => JitMode::Off,
@@ -949,12 +974,27 @@ impl ProtoJit {
 
 fn log_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LUMEN_VM_JIT_LOG").is_some())
+    LOG_SINK.get().is_some() || *ON.get_or_init(|| std::env::var_os("LUMEN_VM_JIT_LOG").is_some())
+}
+
+static LOG_SINK: OnceLock<fn(&str)> = OnceLock::new();
+
+/// Send the JIT's log (what `LUMEN_VM_JIT_LOG` prints to stderr) to `f` instead, and turn it on
+/// (first call wins). For embedders without a process environment or stderr (wasm32).
+pub fn set_log_sink(f: fn(&str)) {
+    let _ = LOG_SINK.set(f);
+}
+
+fn log(msg: std::fmt::Arguments<'_>) {
+    match LOG_SINK.get() {
+        Some(f) => f(&format!("[vm-jit] {msg}")),
+        None => eprintln!("[vm-jit] {msg}"),
+    }
 }
 
 #[inline(always)]
 fn enabled<L: Lang>(lang: &L) -> bool {
-    L::JIT.is_some_and(|s| !L::HAS_INT || s.int_tag.is_some()) && native::HAS_BACKEND && lang.jit_mode() != JitMode::Off
+    L::JIT.is_some_and(|s| !L::HAS_INT || s.int_tag.is_some()) && native::has_backend() && lang.jit_mode() != JitMode::Off
 }
 
 /// The frame entry counter of `p` fired (the frame is pushed, at pc 0): whether to run its
@@ -1206,7 +1246,7 @@ fn entry_failed<L: Lang>(th: &Thread<L>, p: &Proto<L>, native: &Native, entry: u
         let ok = analyze::kind_of::<L>(&spec, v) == kind;
         if !ok {
             if log_enabled() {
-                eprintln!("[vm-jit] {}: entry {entry}: R{r} is not {kind:?}", p.name);
+                log(format_args!("{}: entry {entry}: R{r} is not {kind:?}", p.name));
             }
             wide[r as usize / 64] |= 1 << (r % 64);
         }
@@ -1223,7 +1263,7 @@ fn entry_failed<L: Lang>(th: &Thread<L>, p: &Proto<L>, native: &Native, entry: u
 /// whether it compiles again.
 fn retire<L: Lang>(p: &Proto<L>, why: &str) {
     if log_enabled() {
-        eprintln!("[vm-jit] retire {} ({why})", p.name);
+        log(format_args!("retire {} ({why})", p.name));
     }
     p.jit.dentry.set(0);
     if let Some(old) = p.jit.native.replace(None) {
@@ -1287,14 +1327,14 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: 
         Ok(b) => b,
         Err(e) => {
             if log_enabled() {
-                eprintln!("[vm-jit] {}: not compiled: {e}", p.name);
+                log(format_args!("{}: not compiled: {e}", p.name));
             }
             p.tier.fstate.set(FS_DEAD);
             return;
         }
     };
     let (func, rest) = built;
-    let cfg = native::config(16, None, None);
+    let cfg = native::config(16, None, native::wasm_host());
     if lang.jit_mode() == JitMode::Background && !j.hint.eager.get() && native::worker::available() {
         let slot = Arc::new(CompileSlot::default());
         let s2 = slot.clone();
@@ -1373,7 +1413,7 @@ fn poll<L: Lang>(p: &Proto<L>) {
         return;
     }
     let generated = q.slot.take().unwrap_or_else(|| Err("compile lost its result".into()));
-    install(p, generated, q.rest, &native::config(16, None, None));
+    install(p, generated, q.rest, &native::config(16, None, native::wasm_host()));
 }
 
 fn install<L: Lang>(
@@ -1394,7 +1434,7 @@ fn install<L: Lang>(
     match loaded {
         Ok(l) => {
             if log_enabled() {
-                eprintln!("[vm-jit] {}: {} bytes, {} loop entries", p.name, l.len, rest.osr.len());
+                log(format_args!("{}: {} bytes, {} loop entries", p.name, l.len, rest.osr.len()));
             }
             let mut s = p.jit.starved.get();
             s.clear();
@@ -1422,7 +1462,7 @@ fn install<L: Lang>(
         }
         Err(e) => {
             if log_enabled() {
-                eprintln!("[vm-jit] {}: compile failed: {e}", p.name);
+                log(format_args!("{}: compile failed: {e}", p.name));
             }
             p.tier.fstate.set(FS_DEAD);
         }
