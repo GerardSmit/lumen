@@ -566,7 +566,7 @@ moved code is the only copy once legacy is deleted. Ordered roughly by v8-v7 pay
 | 13 | Shape-guarded property loads from the IC, prototype chains (`prop_read`, `chain_read`) | yes (`JIT_FIELD`, first cache cell) |
 | 14 | Property stores inline, including appends along a transition (`prop_write`, `append_prop`) | no |
 | 15 | Property and local update ops (`x.p++`, `update_prop`, `update_local`) | partial: locals only (`AddK` marks) |
-| 16 | Binding reads (name / capture caches, name paths, region caches) | partial: `ExtJit::Leaf` call per read |
+| 16 | Binding reads (name / capture caches, name paths, region caches) | partial: global-object names inline (`ExtJit::LeafRead`, `build::glob_entry_ir`); scope bindings and captures through the leaf |
 | 17 | Binding writes (`store_name_inline`, `store_cap`) | no: helper |
 | 18 | `===` / `==` inline, string equality inline (`strict_cmp`, `str_eq_inline`) | partial: `ExtJit::Equal` by tag/payload, strings in the helper |
 | 19 | `typeof x === "..."` and nullish tests inline (`typeof_is`, `nullish_inline`) | no |

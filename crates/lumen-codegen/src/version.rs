@@ -339,18 +339,35 @@ fn plan(func: &Function, cfg: &Cfg, lp: &Loop) -> Option<Plan> {
     }
     // The fast copy leaves rarely executed blocks to the original loop.
     let cut = &cold;
-    let protected = |i: Inst| {
+    // Bases are compared through `rep`: block parameters that hold one value on the hot path
+    // (a pointer merged with its reload on a cold path) stand for that value.
+    let protected = |i: Inst, rep: &FastMap<Value, Value>| {
         let c = func.mem_flags(i).class;
         let InstData::Load { kind, addr, offset } = *func.inst(i) else {
             return false;
         };
-        let (a, lo) = (func.resolve(addr), offset as i64);
+        let canon = |v: Value| {
+            let (mut b, mut d) = base_offset(func, v);
+            for _ in 0..4 {
+                let Some(&r) = rep.get(&b) else { break };
+                let (b2, d2) = base_offset(func, r);
+                b = b2;
+                d += d2;
+            }
+            (b, d)
+        };
+        let (a, d) = canon(addr);
+        let lo = offset as i64 + d;
         let hi = lo + kind.bytes() as i64;
         c.is_known()
             && !hot_writes.may_touch(c)
-            && hot_stores
-                .iter()
-                .all(|&(sc, sa, slo, shi)| !sc.may_alias(c) || (sa == a && (shi <= lo || hi <= slo)))
+            && hot_stores.iter().all(|&(sc, sa, slo, shi)| {
+                if !sc.may_alias(c) {
+                    return true;
+                }
+                let (sb, sd) = canon(sa);
+                sb == a && (shi + sd <= lo || hi <= slo + sd)
+            })
     };
     let good = |b: Block| in_loop[b.index()] && !cut[b.index()];
 
@@ -438,7 +455,7 @@ fn plan(func: &Function, cfg: &Cfg, lp: &Loop) -> Option<Plan> {
                     && match data {
                         InstData::Load { .. } => {
                             let f = func.mem_flags(i);
-                            !blocked[i.index()] && (f.readonly || protected(i))
+                            !blocked[i.index()] && (f.readonly || protected(i, &rep))
                         }
                         d => d.is_pure(),
                     };
@@ -1100,4 +1117,30 @@ fn zero_of(func: &mut Function, ty: Type) -> Value {
     };
     let i = func.make_inst(data);
     func.results(i)[0]
+}
+
+/// `addr` as a base value plus a constant: `Iadd` chains with a constant operand folded.
+fn base_offset(func: &Function, addr: Value) -> (Value, i64) {
+    let mut v = func.resolve(addr);
+    let mut off = 0i64;
+    for _ in 0..8 {
+        let ValueDef::Result(inst, 0) = func.values[v.index()].def else { break };
+        let InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } = *func.inst(inst) else { break };
+        let konst = |w: Value| match func.values[func.resolve(w).index()].def {
+            ValueDef::Result(i, 0) => match *func.inst(i) {
+                InstData::Iconst { imm, .. } => Some(imm),
+                _ => None,
+            },
+            _ => None,
+        };
+        let (base, k) = match (konst(x), konst(y)) {
+            (_, Some(k)) => (x, k),
+            (Some(k), None) => (y, k),
+            (None, None) => break,
+        };
+        let Some(o) = off.checked_add(k) else { break };
+        off = o;
+        v = func.resolve(base);
+    }
+    (v, off)
 }
