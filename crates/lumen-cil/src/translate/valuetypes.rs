@@ -834,6 +834,7 @@ impl Translator<'_> {
         }
         self.b.abc(Op::Call, w, (n + 1) as u8, ret.is_some() as u8 + 1);
         self.last_def = None;
+        self.adopt_pins(self.asm, sig, None);
         match ret {
             Some(Kind::Val) => {
                 let rt = self.struct_of_sig(&sig.ret.clone())?;

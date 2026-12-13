@@ -456,6 +456,12 @@ fn array_copy(rt: &mut Runtime, src: &Value, src_index: i64, dst: &Value, dst_in
     }
     let (es, ed) = (rt.ts.ty(st).element, rt.ts.ty(dt).element);
     let (Some(es), Some(ed)) = (es, ed) else { return rt.bad_program("Array.Copy of arrays without element types") };
+    let bitwise = rt.ts.is_value_type(es) && rt.ts.is_value_type(ed) && ssz == dsz && smt.ref_offsets().is_empty() && dmt.ref_offsets().is_empty();
+    if bitwise {
+        // SAFETY: both ranges were checked and hold plain bytes of the same width (an enum and its underlying type).
+        unsafe { crate::corelib::mem::copy(dp, sp, n * ssz) };
+        return Ok(Value::Null);
+    }
     if rt.ts.is_value_type(es) || rt.ts.is_value_type(ed) {
         return rt.bad_program(format!("Array.Copy between {} and {} is not supported", rt.ts.ty(st).name, rt.ts.ty(dt).name));
     }
