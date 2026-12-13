@@ -712,7 +712,7 @@ fn writes<L: Lang>(
             if spec.int_tag.is_none() {
                 out.push((a + 2, Kind::Num));
             } else if kinds[a] != Kind::Undef && kinds[a + 1] != Kind::Undef {
-                out.push((a + 2, if int_loop(kinds, a) { Kind::Int } else { Kind::Num }));
+                out.push((a + 2, if int_loop(kinds, a, !widened) { Kind::Int } else { Kind::Num }));
             }
         }
         Op::ForGenPrep => boxed_range(out, a, a + 3),
@@ -1214,6 +1214,10 @@ fn const_kind<L: Lang>(spec: &JitSpec, v: &L::Value) -> Kind {
 
 /// A numeric `for` at `a` counts in integers: limit and step are integers, and so is the counter
 /// (unless not yet known, during the fixpoint).
-pub(crate) fn int_loop(kinds: &[Kind], a: usize) -> bool {
-    kinds[a] == Kind::Int && kinds[a + 1] == Kind::Int && matches!(kinds[a + 2], Kind::Int | Kind::Undef)
+pub(crate) fn int_loop(kinds: &[Kind], a: usize, loose: bool) -> bool {
+    // `loose` (the loop's guards have not failed): a boxed limit or step next to an integer one
+    // is guarded to be an integer too.
+    let ok = |k: Kind| k == Kind::Int || (loose && k == Kind::Boxed);
+    let (l, s) = (kinds[a], kinds[a + 1]);
+    ok(l) && ok(s) && (l == Kind::Int || s == Kind::Int) && matches!(kinds[a + 2], Kind::Int | Kind::Undef)
 }

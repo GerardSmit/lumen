@@ -1306,14 +1306,14 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             Op::TailCall | Op::Varargs | Op::Yield => self.exit(pc, EXIT_RESUME),
             Op::MoveFrom | Op::MoveTo => return Err("wide register".into()),
-            Op::ForNPrep if analyze::int_loop(&self.kv, a) && self.kind(a + 2) == Kind::Int => {
+            Op::ForNPrep if analyze::int_loop(&self.kv, a, !self.widened(pc)) && self.kind(a + 2) == Kind::Int => {
                 let lim = self.int_in(a, pc);
                 let step = self.int_in(a + 1, pc);
                 let i = self.int_in(a + 2, pc);
                 let go = self.int_in_range(step, i, lim);
                 self.branch(go, next, insn.target(pc).ok_or("for target")?);
             }
-            Op::ForNLoop if analyze::int_loop(&self.kv, a) && self.kind(a + 2) == Kind::Int => {
+            Op::ForNLoop if analyze::int_loop(&self.kv, a, !self.widened(pc)) && self.kind(a + 2) == Kind::Int => {
                 let lim = self.int_in(a, pc);
                 let step = self.int_in(a + 1, pc);
                 let i = self.int_in(a + 2, pc);
@@ -1337,6 +1337,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 self.branch(go, next, insn.target(pc).ok_or("for target")?);
             }
             Op::ForNLoop => {
+
                 let lim = self.num_in(a, pc);
                 let step = self.num_in(a + 1, pc);
                 let i = self.num_in(a + 2, pc);
