@@ -325,6 +325,52 @@ fn negated_boolean_branches_are_inverted() {
     }
 }
 
+/// Legalized I64 overflow checks against a constant operand (one compare) stay exact.
+#[test]
+fn checked_i64_with_a_constant_legalizes_exactly() {
+    for op in [CheckedOp::IaddOv, CheckedOp::IsubOv] {
+        for k in [1i64, -1, 7, -7, i64::MAX, i64::MIN] {
+            for const_first in [false, true] {
+                let mut f = Function::new("k64", Signature::new(vec![Type::I64], vec![Type::I64]));
+                let mut b = FunctionBuilder::new(&mut f);
+                let entry = b.create_entry_block();
+                let x = b.block_params(entry)[0];
+                let c = b.iconst(Type::I64, k);
+                let (l, r) = if const_first { (c, x) } else { (x, c) };
+                let (value, overflow) = b.checked_binary(op, l, r);
+                let flag = b.convert(ConvOp::Uext, Type::I64, overflow);
+                let result = b.binary(BinaryOp::Bxor, value, flag);
+                b.ret(&[result]);
+                b.finish();
+                let mut portable = f.clone();
+                legalize::legalize(
+                    &mut portable,
+                    legalize::Legal {
+                        from_u64: true,
+                        to_uint: true,
+                        to_int_sat: true,
+                        srem_min_neg1: true,
+                        fcopysign: true,
+                        js_to_i32: true,
+                        checked_i32: false,
+                        checked_i64: false,
+                    },
+                );
+                verify::verify(&portable).unwrap();
+                for v in [i64::MIN, i64::MIN + 3, -8, -1, 0, 1, 8, i64::MAX - 3, i64::MAX] {
+                    let (a, c) = if const_first { (k, v) } else { (v, k) };
+                    let (value, o) = match op {
+                        CheckedOp::IaddOv => a.overflowing_add(c),
+                        _ => a.overflowing_sub(c),
+                    };
+                    let want = vec![value as u64 ^ o as u64];
+                    assert_eq!(run(&portable, &mut env(), &[v as u64]).unwrap(), want, "{op:?} {a} {c}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn checked_i64_multiply_is_rejected() {
     let mut f = Function::new("mul64", Signature::new(vec![Type::I64; 2], vec![Type::I64]));

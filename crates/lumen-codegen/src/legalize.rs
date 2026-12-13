@@ -61,6 +61,34 @@ pub fn legalize(func: &mut Function, legal: Legal) {
                     value
                 };
                 let bin = |op, x, y| InstData::Binary { op, args: [x, y] };
+                let konst = |func: &Function, v: Value| match func.values[v.index()].def {
+                    ValueDef::Result(i, 0) => match func.inst(i) {
+                        InstData::Iconst { imm, .. } => Some(*imm),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                // A constant operand fixes the direction: x + c (c > 0) overflowed exactly
+                // when the result is below x, and so on: one compare.
+                let (x, k) = match (konst(func, a), konst(func, b)) {
+                    (_, Some(k)) => (a, Some(k)),
+                    (Some(k), _) if op == CheckedOp::IaddOv => (b, Some(k)),
+                    _ => (a, None),
+                };
+                if let Some(k) = k.filter(|&k| k != 0) {
+                    let z = if op == CheckedOp::IaddOv {
+                        ins(func, bin(BinaryOp::Iadd, a, b))
+                    } else {
+                        ins(func, bin(BinaryOp::Isub, a, b))
+                    };
+                    let grows = (k > 0) == (op == CheckedOp::IaddOv);
+                    let cc = if grows { IntCC::Slt } else { IntCC::Sgt };
+                    let overflow = ins(func, InstData::IntCmp { cc, args: [z, x] });
+                    func.replace_uses(results[0], z);
+                    func.replace_uses(results[1], overflow);
+                    func.blocks[block.index()].insts.retain(|&i| i != inst);
+                    continue;
+                }
                 let (z, x, y) = if op == CheckedOp::IaddOv {
                     let z = ins(func, bin(BinaryOp::Iadd, a, b));
                     let x = ins(func, bin(BinaryOp::Bxor, a, z));
