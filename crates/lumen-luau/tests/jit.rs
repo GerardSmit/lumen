@@ -251,3 +251,44 @@ fn field_writes_clear_known_absent_metamethods() {
 }
 
 
+
+/// The prototypes of a loaded chunk's nested functions that have native code, by name.
+fn compiled(src: &str) -> Option<Vec<String>> {
+    std::env::set_var("LUMEN_VM_JIT", "eager");
+    let mut rt = rt();
+    let f = rt.load(src.as_bytes(), "=jit").unwrap_or_else(|e| panic!("{}", e.message()));
+    if !rt.codegen_supported() {
+        return None;
+    }
+    let Value::Function(g) = &f else { panic!("not a function") };
+    let lumen_luau::obj::ObjKind::Closure(c) = &g.borrow().kind else { panic!("not a closure") };
+    let p = c.cl.proto.clone();
+    Some(p.protos.iter().filter(|q| q.jit.has_code()).map(|q| q.name.to_string()).collect())
+}
+
+#[test]
+fn native_attribute_compiles_at_load() {
+    let Some(got) = compiled("@native local function a() return 1 end\nlocal function b() return 2 end\nreturn a() + b()") else { return };
+    assert_eq!(got, ["a"]);
+}
+
+#[test]
+fn native_hotcomment_compiles_the_module_at_load() {
+    let Some(got) = compiled("-- header\n--!native\nlocal function a() return 1 end\nlocal function b() return 2 end\nreturn a() + b()") else { return };
+    assert_eq!(got, ["a", "b"]);
+    let Some(got) = compiled("local x = 1\n--!native\nlocal function a() return 1 end\nreturn a()") else { return };
+    assert!(got.is_empty(), "{got:?}");
+}
+
+#[test]
+fn typed_parameters_mismatched_run_interpreted() {
+    let got = run(r#"
+        --!native
+        local function add(a: number, b: number) return a + b end
+        local function cat(s: string?, t: {x: number}) return (s or "nil") .. t.x end
+        local mt = setmetatable({}, {__add = function(x, y) return "meta" end})
+        local ok, err = pcall(add, nil, 2)
+        return add(1, 2), add(mt, 1), cat(nil, {x = 1}), cat("a", {x = 2}), ok, (string.find(err, "arithmetic") ~= nil)
+    "#);
+    check(&got, &[n(3.0), s("meta"), s("nil1"), s("a2"), Value::Bool(false), Value::Bool(true)]);
+}

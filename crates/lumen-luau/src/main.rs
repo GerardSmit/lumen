@@ -6,7 +6,8 @@
 //! `lumen-luau --disasm script.luau` prints the compiled bytecode.
 //!
 //! `lumen-luau --conformance script.luau` runs a conformance script with the host functions of
-//! upstream's runner and prints `OK` when it returns `"OK"` (`tests/conformance.rs`).
+//! upstream's runner and prints `OK` when it returns `"OK"` (`tests/conformance.rs`), or `SKIP` for a
+//! script upstream's runner skips in this configuration (native-only scripts with the JIT off).
 
 mod host;
 
@@ -52,7 +53,10 @@ fn real_main() {
     rt.script_dir = file.parent().map(|p| p.to_path_buf());
     let chunk = if conformance {
         let name = file.file_name().map_or(path.clone(), |n| n.to_string_lossy().into_owned());
-        host::setup(&mut rt, &name);
+        if !host::setup(&mut rt, &name) {
+            println!("SKIP");
+            return;
+        }
         rt.sandbox();
         format!("={name}")
     } else {

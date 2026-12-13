@@ -301,7 +301,10 @@ pub(super) unsafe extern "C" fn h_call<L: Lang>(f: *mut Frame<L>, pc: u32) -> u3
             return STATUS_DEOPT;
         }
         th.frames.last_mut().unwrap_unchecked().pc = pc + 1;
-        return match native(lang, th, func, nargs) {
+        let mark = super::hint::mark(th);
+        let r = native(lang, th, func, nargs);
+        super::hint::unmark(th, mark);
+        return match r {
             Ok(NativeRet::Return(n)) => {
                 finish_native(th, func, n, want);
                 refresh(f, th);
@@ -320,7 +323,9 @@ pub(super) unsafe extern "C" fn h_call<L: Lang>(f: *mut Frame<L>, pc: u32) -> u3
         };
     }
     th.frames.last_mut().unwrap_unchecked().pc = pc + 1;
+    let mark = super::hint::mark(th);
     let r = call_at(lang, th, func, nargs, want);
+    super::hint::unmark(th, mark);
     match r {
         Ok(()) => {
             refresh(f, th);
@@ -383,7 +388,10 @@ pub(super) unsafe extern "C" fn h_ext<L: Lang>(f: *mut Frame<L>, pc: u32) -> u32
         super::ExtJit::Call { branch, .. } => branch,
         super::ExtJit::Deopt | super::ExtJit::Int32 { .. } => None,
     };
-    let r = match lang.ext(th, cx) {
+    let mark = super::hint::mark(th);
+    let flow = lang.ext(th, cx);
+    super::hint::unmark(th, mark);
+    let r = match flow {
         Ok(ExtFlow::Next) => 0,
         Ok(ExtFlow::Jump(t)) if Some(t) == branch => 3,
         Ok(_) => {

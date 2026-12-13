@@ -96,6 +96,9 @@ pub struct Thread<L: Lang> {
     pub(super) yieldable: bool,
     /// Frames of native code called directly from native code.
     pub(super) jit: jit::Slab<L>,
+    /// `frames.len()` while the innermost frame's native code makes a call (0: none; see
+    /// `Thread::native_caller`).
+    pub(super) native_caller: u32,
 }
 
 impl<L: Lang> Default for Thread<L> {
@@ -130,6 +133,7 @@ impl<L: Lang> Thread<L> {
             max_depth: DEFAULT_MAX_DEPTH,
             yieldable: false,
             jit: jit::Slab::default(),
+            native_caller: 0,
         }
     }
 

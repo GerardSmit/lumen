@@ -31,6 +31,12 @@ struct Parser {
     classes: Vec<ClassCtx>,
     /// Inside a class method body (nested functions included): `e._name` is a private access.
     in_method: bool,
+    /// A `--!native` module: every function gets the `native` attribute.
+    native_module: bool,
+    /// Type aliases by name: the token position after the name.
+    aliases: std::collections::HashMap<Rc<str>, usize>,
+    /// Generic type names in scope while a parameter annotation is classified.
+    generics: Vec<Rc<str>>,
 }
 
 /// A class declaration being parsed: its hidden class local and the private accesses waiting for
@@ -77,7 +83,11 @@ pub fn parse(src: &[u8], chunk_name: &str) -> P<Rc<FuncBody>> {
         exports: Vec::new(),
         classes: Vec::new(),
         in_method: false,
+        native_module: header_hotcomment(src, "native"),
+        aliases: Default::default(),
+        generics: Vec::new(),
     };
+    p.aliases = type_aliases(&p.toks);
     p.open_func(true);
     let body = p.block()?;
     if p.peek() != &Tok::Eof {
@@ -87,16 +97,67 @@ pub fn parse(src: &[u8], chunk_name: &str) -> P<Rc<FuncBody>> {
     Ok(Rc::new(FuncBody {
         name: chunk_name.into(),
         params: Vec::new(),
+        param_types: Vec::new(),
         vararg: true,
         body,
         line: 0,
         locals: fs.locals,
         upvals: fs.upvals,
-        attrs: Vec::new(),
+        attrs: if p.native_module { vec!["native".into()] } else { Vec::new() },
         exports: std::mem::take(&mut p.exports),
     }))
 }
 
+
+/// Whether the comments before the first token hold the hot comment `--!name` (upstream only
+/// honours header hot comments for `native` and `optimize`).
+fn header_hotcomment(src: &[u8], name: &str) -> bool {
+    let mut i = 0;
+    loop {
+        while i < src.len() && src[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if !src[i..].starts_with(b"--") {
+            return false;
+        }
+        i += 2;
+        if src.get(i) == Some(&b'[') {
+            let level = src[i + 1..].iter().take_while(|&&c| c == b'=').count();
+            if src.get(i + 1 + level) == Some(&b'[') {
+                let close: Vec<u8> = [b"]".as_slice(), &vec![b'='; level], b"]"].concat();
+                match src[i..].windows(close.len()).position(|w| w == close.as_slice()) {
+                    Some(p) => {
+                        i += p + close.len();
+                        continue;
+                    }
+                    None => return false,
+                }
+            }
+        }
+        let end = src[i..].iter().position(|&c| c == b'\n').map_or(src.len(), |p| i + p);
+        if let Some(body) = src[i..end].strip_prefix(b"!") {
+            if body.trim_ascii() == name.as_bytes() {
+                return true;
+            }
+        }
+        i = end;
+    }
+}
+
+/// The type aliases a chunk declares (`type Name = T`, `export type Name<A> = T`), each with the
+/// token position after its name; parameter annotations resolve through them wherever they are
+/// declared, as upstream's type map does.
+fn type_aliases(toks: &[Token]) -> std::collections::HashMap<Rc<str>, usize> {
+    let mut m = std::collections::HashMap::new();
+    for i in 0..toks.len().saturating_sub(2) {
+        if let (Tok::Name(kw), Tok::Name(n)) = (&toks[i].tok, &toks[i + 1].tok) {
+            if &**kw == "type" && matches!(toks[i + 2].tok, Tok::Assign | Tok::Lt) {
+                m.entry(n.clone()).or_insert(i + 2);
+            }
+        }
+    }
+    m
+}
 fn compound_op(t: &Tok) -> Option<BinOp> {
     Some(match t {
         Tok::PlusEq => BinOp::Add,
@@ -928,17 +989,20 @@ impl Parser {
 
     // ---- functions ---------------------------------------------------------------------------
 
-    fn func_body(&mut self, name: Rc<str>, method: bool, line: u32, attrs: Vec<Rc<str>>) -> P<Rc<FuncBody>> {
-        if self.peek() == &Tok::Lt {
-            self.skip_generic_decl()?;
+    fn func_body(&mut self, name: Rc<str>, method: bool, line: u32, mut attrs: Vec<Rc<str>>) -> P<Rc<FuncBody>> {
+        let generics = if self.peek() == &Tok::Lt { self.skip_generic_decl()? } else { Vec::new() };
+        if self.native_module && !attrs.iter().any(|a| &**a == "native") {
+            attrs.push("native".into());
         }
         self.expect(Tok::LParen, "when parsing function")?;
         self.open_func(false);
         let mut params = Vec::new();
+        let mut param_types = Vec::new();
         if method {
             let id = self.new_local("self".into());
             self.activate(id);
             params.push(id);
+            param_types.push(TypeAnn::Table);
         }
         let mut vararg = false;
         if self.peek() != &Tok::RParen {
@@ -950,7 +1014,8 @@ impl Parser {
                     }
                     break;
                 }
-                let n = self.binding()?;
+                let n = self.name()?;
+                param_types.push(if self.check(&Tok::Colon) { self.param_type(&generics)? } else { TypeAnn::Any });
                 let id = self.new_local(n);
                 self.activate(id);
                 params.push(id);
@@ -968,7 +1033,18 @@ impl Parser {
         self.expect_match(Tok::End, "function", line)?;
         self.loops.pop();
         let fs = self.funcs.pop().unwrap_or_else(|| unreachable!());
-        Ok(Rc::new(FuncBody { name, params, vararg, body, line, locals: fs.locals, upvals: fs.upvals, attrs, exports: Vec::new() }))
+        Ok(Rc::new(FuncBody {
+            name,
+            params,
+            param_types,
+            vararg,
+            body,
+            line,
+            locals: fs.locals,
+            upvals: fs.upvals,
+            attrs,
+            exports: Vec::new(),
+        }))
     }
 
     // ---- expressions -------------------------------------------------------------------------
@@ -1251,6 +1327,144 @@ impl Parser {
         Ok(Expr { kind: ExprKind::Table(fields), line })
     }
 
+    // ---- parameter types (upstream `getType`) ------------------------------------------------
+
+    /// A parameter's annotation (after the `:`), classified; `generics` are the function's.
+    fn param_type(&mut self, generics: &[Rc<str>]) -> P<TypeAnn> {
+        let saved = std::mem::replace(&mut self.generics, generics.to_vec());
+        let mut seen = Vec::new();
+        let r = self.type_ann(&mut seen);
+        self.generics = saved;
+        r
+    }
+
+    fn type_ann(&mut self, seen: &mut Vec<Rc<str>>) -> P<TypeAnn> {
+        if matches!(self.peek(), Tok::Pipe | Tok::Amp) {
+            self.advance();
+        }
+        let mut members = Vec::new();
+        let mut intersection = false;
+        loop {
+            members.push(self.simple_type_ann(seen)?);
+            while self.check(&Tok::Question) {
+                members.push(TypeAnn::Nil);
+            }
+            match self.peek() {
+                Tok::Pipe => {}
+                Tok::Amp => intersection = true,
+                _ => break,
+            }
+            self.advance();
+        }
+        Ok(if intersection {
+            TypeAnn::Any
+        } else if members.len() == 1 {
+            members.pop().unwrap_or(TypeAnn::Any)
+        } else {
+            TypeAnn::Union(members)
+        })
+    }
+
+    fn simple_type_ann(&mut self, seen: &mut Vec<Rc<str>>) -> P<TypeAnn> {
+        match self.peek().clone() {
+            Tok::Nil => {
+                self.advance();
+                Ok(TypeAnn::Nil)
+            }
+            Tok::True | Tok::False => {
+                self.advance();
+                Ok(TypeAnn::Boolean)
+            }
+            Tok::Str(_) | Tok::InterpSimple(_) => {
+                self.advance();
+                Ok(TypeAnn::String)
+            }
+            Tok::Name(n) if !(&*n == "typeof" && self.peek_at(1) == &Tok::LParen) && self.peek_at(1) != &Tok::Dot => {
+                self.advance();
+                if self.peek() == &Tok::Lt {
+                    self.skip_type_args()?;
+                }
+                Ok(self.named_type(n, seen))
+            }
+            Tok::LBrace => {
+                self.skip_table_type()?;
+                Ok(TypeAnn::Table)
+            }
+            Tok::LParen if !self.paren_is_function() => {
+                self.advance();
+                let t = self.type_ann(seen)?;
+                self.expect(Tok::RParen, "when parsing function type")?;
+                Ok(t)
+            }
+            Tok::Lt | Tok::LParen => {
+                self.skip_simple_type()?;
+                Ok(TypeAnn::Function)
+            }
+            _ => {
+                self.skip_simple_type()?;
+                Ok(TypeAnn::Any)
+            }
+        }
+    }
+
+    /// At `(`: whether it starts a function type (`(...) -> R`) rather than a parenthesized type.
+    fn paren_is_function(&self) -> bool {
+        let mut depth = 0usize;
+        let mut i = self.pos;
+        while i < self.toks.len() {
+            match self.toks[i].tok {
+                Tok::LParen => depth += 1,
+                Tok::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return self.toks.get(i + 1).is_some_and(|t| t.tok == Tok::Arrow)
+                            || i == self.pos + 1
+                            || self.toks[self.pos + 1..i].iter().any(|t| t.tok == Tok::Comma);
+                    }
+                }
+                Tok::Eof => return true,
+                _ => {}
+            }
+            i += 1;
+        }
+        true
+    }
+
+    fn named_type(&mut self, n: Rc<str>, seen: &mut Vec<Rc<str>>) -> TypeAnn {
+        if let Some(&at) = self.aliases.get(&n) {
+            if seen.contains(&n) {
+                return TypeAnn::Any;
+            }
+            seen.push(n);
+            let pos = std::mem::replace(&mut self.pos, at);
+            let r = (|| {
+                let generics = if self.peek() == &Tok::Lt { self.skip_generic_decl()? } else { Vec::new() };
+                self.expect(Tok::Assign, "when parsing type alias")?;
+                let saved = std::mem::replace(&mut self.generics, generics);
+                let t = self.type_ann(seen);
+                self.generics = saved;
+                t
+            })();
+            self.pos = pos;
+            seen.pop();
+            return r.unwrap_or(TypeAnn::Any);
+        }
+        if self.generics.contains(&n) {
+            return TypeAnn::Any;
+        }
+        match &*n {
+            "nil" => TypeAnn::Nil,
+            "boolean" => TypeAnn::Boolean,
+            "number" => TypeAnn::Number,
+            "string" => TypeAnn::String,
+            "thread" => TypeAnn::Thread,
+            "buffer" => TypeAnn::Buffer,
+            "vector" => TypeAnn::Vector,
+            "any" | "unknown" => TypeAnn::Any,
+            _ => TypeAnn::Host(n),
+        }
+    }
+
     // ---- types (parsed and dropped) ----------------------------------------------------------
 
     fn type_alias(&mut self) -> P<()> {
@@ -1273,13 +1487,14 @@ impl Parser {
     }
 
     /// `<T, U = number, V...>` on a function or alias.
-    fn skip_generic_decl(&mut self) -> P<()> {
+    fn skip_generic_decl(&mut self) -> P<Vec<Rc<str>>> {
         self.expect(Tok::Lt, "")?;
+        let mut names = Vec::new();
         loop {
             if self.peek() == &Tok::Gt {
                 break;
             }
-            self.name()?;
+            names.push(self.name()?);
             self.check(&Tok::Dots);
             if self.check(&Tok::Assign) {
                 self.skip_type_or_pack()?;
@@ -1288,7 +1503,8 @@ impl Parser {
                 break;
             }
         }
-        self.expect(Tok::Gt, "when parsing generic list")
+        self.expect(Tok::Gt, "when parsing generic list")?;
+        Ok(names)
     }
 
     fn skip_return_type(&mut self) -> P<()> {

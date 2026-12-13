@@ -1,6 +1,7 @@
 //! The syntax tree. Names are resolved by the parser: a local is a [`LocalId`] into its
 //! function's [`FuncBody::locals`], an upvalue an index into its [`FuncBody::upvals`], anything
-//! else a global. Type annotations are parsed and dropped.
+//! else a global. Type annotations are parsed and dropped, except a parameter's, which is kept as the
+//! [`TypeAnn`] the bytecode's type information derives from.
 
 use std::rc::Rc;
 
@@ -157,12 +158,14 @@ pub struct FuncBody {
     pub name: Rc<str>,
     /// Parameter locals; for a method the first is `self`.
     pub params: Vec<LocalId>,
+    /// The annotation of each parameter (`Any` when it has none; a method's `self` is `Table`).
+    pub param_types: Vec<TypeAnn>,
     pub vararg: bool,
     pub body: Block,
     pub line: Line,
     pub locals: Vec<LocalInfo>,
     pub upvals: Vec<(Rc<str>, UpvalSource)>,
-    /// `@native`, `@checked`, ...: accepted, no effect on behaviour.
+    /// `@native`, `@checked`, ...; every function of a `--!native` module has `native`.
     pub attrs: Vec<Rc<str>>,
     /// The main chunk's `export` bindings, in declaration order (the module's exports).
     pub exports: Vec<LocalId>,
@@ -228,4 +231,23 @@ pub struct ClassDecl {
     /// The hidden local holding the class object, for private member access from methods.
     pub hidden: LocalId,
     pub line: Line,
+}
+
+/// A parameter's type annotation as far as the bytecode's type information goes (upstream's
+/// `getType`): aliases and generics resolved, `T?` a union with `nil`, intersections and
+/// anything else `Any`. A name that is no primitive, alias or generic is a host type.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TypeAnn {
+    Any,
+    Nil,
+    Boolean,
+    Number,
+    String,
+    Thread,
+    Buffer,
+    Vector,
+    Table,
+    Function,
+    Host(Rc<str>),
+    Union(Vec<TypeAnn>),
 }

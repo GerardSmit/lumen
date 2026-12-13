@@ -16,6 +16,7 @@ use crate::exec::native::{PTR, PTR_MEM};
 use crate::exec::tier::{exit, EXIT_ENTRY_FAIL, EXIT_RESUME, EXIT_RETURN, EXIT_THROW};
 use crate::value::{VmValue, VALUE_LAYOUT};
 
+mod params;
 mod table;
 
 const VS: i32 = VALUE_LAYOUT.size as i32;
@@ -33,6 +34,9 @@ pub(crate) struct Hints<'a, V> {
     pub header: Option<usize>,
     pub widen_pcs: Vec<u32>,
     pub widen_regs: [u64; 4],
+    /// Guard operands of unknown kinds as numbers (off for prototypes asked to run natively,
+    /// which take the generic path instead and stay native).
+    pub speculate: bool,
 }
 
 /// Everything of a compile but the IR.
@@ -74,6 +78,7 @@ struct Tr<'a, 'f, L: Lang> {
     externs: Vec<u64>,
     funcs: Vec<(usize, FuncRef)>,
     guarded: Vec<u32>,
+    speculate: bool,
 }
 
 pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(Function, Rest), String> {
@@ -88,6 +93,7 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
         header: h.header,
         widen_pcs: &widen,
         widen_regs: RegSet::from_bits(h.widen_regs),
+        speculate: h.speculate,
     };
     let an = analyze::analyze(p, &spec, &assume)?;
     let mut func = Function::new(format!("vm:{}", p.name), Signature::new(vec![PTR], vec![Type::I64]));
@@ -131,6 +137,7 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
         externs: Vec::new(),
         funcs: Vec::new(),
         guarded: Vec::new(),
+        speculate: h.speculate,
     };
     tr.reload();
     let entries = tr.entries();
@@ -735,6 +742,9 @@ impl<L: Lang> Tr<'_, '_, L> {
         let mut info = Vec::new();
         for (e, (&pc, &b)) in pcs.iter().zip(&blocks).enumerate() {
             self.fb.switch_to_block(b);
+            if e == 0 {
+                self.param_guards();
+            }
             let live = self.an.live_in[self.an.index(pc)];
             let mut regs = Vec::new();
             let fail = self.fb.create_block();
@@ -777,7 +787,6 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.fb.mark_cold();
             let w = self.i64c(exit(pc, EXIT_ENTRY_FAIL) as i64);
             self.fb.ret(&[w]);
-            let _ = e;
             info.push(regs);
         }
         info
@@ -921,7 +930,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 if analyze::arith_int(self.p, &self.spec, insn, &self.an.kinds, widened) {
                     return self.int_arith(pc, op, a, b, c);
                 }
-                if !analyze::arith_numeric(self.p, insn, &self.an.kinds, widened) {
+                if !analyze::arith_numeric(self.p, insn, &self.an.kinds, widened, self.speculate) {
                     return self.generic(pc, insn);
                 }
                 let x = self.num_in(b, pc);
@@ -1050,8 +1059,8 @@ impl<L: Lang> Tr<'_, '_, L> {
                     self.exit(pc, EXIT_RESUME);
                     return Ok(());
                 }
-                if self.spec.call.is_some() && b != 0 {
-                    self.direct_call(pc, a, b - 1, c);
+                if self.spec.call.is_some() {
+                    self.direct_call(pc, a, b.checked_sub(1), c);
                 } else {
                     let st = self.call_pc(helpers::h_call::<L> as helpers::H1<L> as usize, pc, None);
                     self.status(st, pc);
@@ -1438,8 +1447,9 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// return is finished by `h_finish`. Any other exit leaves the callee innermost: this frame
     /// exits too (its pc already past the call), the interpreter continues the callee and then
     /// this frame. Everything unusual (another callee, no code, too few arguments, the depth
-    /// limit, a full frame or slab buffer, too short a register stack) takes `h_call`.
-    fn direct_call(&mut self, pc: usize, a: usize, nargs: usize, c: usize) {
+    /// limit, a full frame or slab buffer, too short a register stack) takes `h_call`. `nargs` is
+    /// `None` for `B == 0` (the arguments up to the top).
+    fn direct_call(&mut self, pc: usize, a: usize, nargs: Option<usize>, c: usize) {
         let cs = self.spec.call.expect("call spec");
         let lay = &self.lay;
         let (fs, f_closure, f_func, f_base, f_extent, f_pc, f_nvarargs, f_handlers, f_want) = (
@@ -1500,10 +1510,6 @@ impl<L: Lang> Tr<'_, '_, L> {
         let z = self.ptrc(0);
         let has = self.fb.icmp(IntCC::Ne, entry, z);
         self.guard_or(has, slow);
-        let np = self.fb.load(MemKind::I32U8, p, p_nparams);
-        let na = self.i32c(nargs as i64);
-        let enough = self.fb.icmp(IntCC::Ule, np, na);
-        self.guard_or(enough, slow);
 
         // Room: depth, frame buffer, slab, register stack.
         let flen = self.fb.load(MemKind::I64, th, t_flen);
@@ -1527,6 +1533,21 @@ impl<L: Lang> Tr<'_, '_, L> {
         let cbase = self.fb.load(MemKind::I32, caller, f_base);
         let delta = self.i32c(a as i64 + 1);
         let nb = self.fb.binary(BinaryOp::Iadd, cbase, delta);
+        let np = self.fb.load(MemKind::I32U8, p, p_nparams);
+        let enough = match nargs {
+            Some(n) => {
+                let na = self.i32c(n as i64);
+                self.fb.icmp(IntCC::Ule, np, na)
+            }
+            None => {
+                // `B == 0`: the arguments run up to the top a multi-result op left.
+                let top = self.fb.load(MemKind::I64, th, self.lay.t_top);
+                let top32 = self.fb.convert(ConvOp::Wrap, Type::I32, top);
+                let na = self.fb.binary(BinaryOp::Isub, top32, nb);
+                self.fb.icmp(IntCC::Sge, na, np)
+            }
+        };
+        self.guard_or(enough, slow);
         let ms = self.fb.load(MemKind::I32U8, p, p_max_stack);
         let ext = self.fb.binary(BinaryOp::Iadd, nb, ms);
         let ext64 = self.fb.convert(ConvOp::Uext, Type::I64, ext);

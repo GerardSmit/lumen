@@ -314,7 +314,8 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
     replaced (the old one released inline, its last reference by `h_drop_words`), and a write
     zeroes `write_clear` (Luau: the known-absent metamethod bits). Luau interns the string
     constants of each chunk it loads, so the caches hit across its functions.
-  - *Calls.* A `Call` with a known argument count whose callee is a closure with native code
+  - *Calls.* A `Call` (with a fixed argument count, or `B == 0` with the arguments up to
+    `Thread::top`) whose callee is a closure with native code
     (`ProtoJit::dentry`, non-vararg prototypes) is a direct call: the call site checks the
     callee's tag (and kind byte), argument count, the depth limit, frame capacity and register
     stack length, pushes the `thread::Frame` inline, takes a `jit::Frame` from the thread's
@@ -345,6 +346,18 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
     compiles and returns the OSR entry of that header. Compiles go through a `CompileSlot`
     (synchronous by default, on `exec::native::worker` with `JitMode::Background`); executable
     memory starvation backs off through `exec::tier::Starvation`.
+  - *Hints* (`jit/hint.rs`), what a language asks of one prototype beyond the tiering:
+    `Proto::request_native()` (native code at the next entry, compiled synchronously even in
+    `Background` mode, and without speculation: arithmetic on operands of unknown kinds takes the
+    generic path instead of a guard that could exit, so the code stays native as upstream
+    Luau's `@native` code does); `jit::compile_now(lang, p)` (compile before the first call, as a
+    host compiling a module at load: no argument values are known, parameters guarded to numbers
+    or booleans are assumed so); `Proto::set_param_guards(masks)` (at the pc-0 entry, parameter
+    `i` needs a tag in `masks[i]`, else the call runs in the interpreter from pc 0 before
+    anything ran: typed-parameter specialisation with the interpreter's semantics on a
+    mismatch); `Thread::native_caller()` (the innermost frame's native code is making the call
+    or running the extension op in progress, set by `h_call` and `h_ext`: a host's
+    `is_native()`); `jit::supported(lang)`.
 - **`exec::native`**: `lumen-codegen` IR to runnable code for every front end (moved from JS's
   JIT): `PTR` / `PTR_MEM` / `HANDLE_AS_I64`, the per-target backend (`config`, `generate` (pure,
   may run on the worker), `load` with eviction retries on `EXEC_EXHAUSTED`; machine code on

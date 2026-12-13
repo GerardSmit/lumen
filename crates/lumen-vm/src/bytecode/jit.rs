@@ -44,6 +44,7 @@
 
 mod analyze;
 mod helpers;
+mod hint;
 mod layout;
 mod translate;
 
@@ -51,6 +52,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
+pub use hint::{compile_now, supported};
 use super::insn::{a_of, b_of};
 use super::op::ArithOp;
 use super::thread::Thread;
@@ -509,6 +511,7 @@ pub struct ProtoJit {
     /// Code replaced or retired. Native activations do not hold a reference to code they called
     /// directly, so it is kept until the prototype dies (at most `MAX_COMPILES` per prototype).
     old: RefCell<Vec<Rc<Native>>>,
+    hint: hint::Hint,
 }
 
 impl ProtoJit {
@@ -557,7 +560,7 @@ pub(super) fn on_entry<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) 
     let mode = lang.jit_mode();
     let calls = p.tier.calls.get();
     let hot = calls >= FN_CALLS_PER_OP.saturating_mul(p.code.len() as u32);
-    if mode == JitMode::Eager || st == FS_PENDING || hot {
+    if mode == JitMode::Eager || st == FS_PENDING || hot || p.jit.hint.eager.get() {
         compile(lang, th, p, None);
     }
     p.tier.fstate.get() == FS_CODE
@@ -731,6 +734,13 @@ fn retire<L: Lang>(p: &Proto<L>, why: &str) {
 /// Translate `p` and compile it (here, or on the background thread). `header`: the loop header
 /// whose backedge asked (its live registers' current values pick their kinds).
 fn compile<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, header: Option<usize>) {
+    // SAFETY: called with `p`'s frame innermost.
+    let f = unsafe { *th.frames.last().unwrap_unchecked() };
+    compile_from(lang, p, &th.stack[f.base as usize..f.extent as usize], header);
+}
+
+/// [`compile`] with the registers' current values given.
+fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: Option<usize>) {
     let j = &p.jit;
     if j.compiles.get() >= MAX_COMPILES {
         p.tier.fstate.set(FS_DEAD);
@@ -742,14 +752,12 @@ fn compile<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, header: Opti
         return;
     }
     j.compiles.set(j.compiles.get() + 1);
-    // SAFETY: called with `p`'s frame innermost.
-    let f = unsafe { *th.frames.last().unwrap_unchecked() };
-    let regs = &th.stack[f.base as usize..f.extent as usize];
     let hints = translate::Hints {
         regs,
         header,
         widen_pcs: j.widen_pcs.borrow().clone(),
         widen_regs: j.widen_regs.get(),
+        speculate: !j.hint.eager.get(),
     };
     let built = match translate::build(p, &hints) {
         Ok(b) => b,
@@ -763,7 +771,7 @@ fn compile<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, header: Opti
     };
     let (func, rest) = built;
     let cfg = native::config(16, None, None);
-    if lang.jit_mode() == JitMode::Background && native::worker::available() {
+    if lang.jit_mode() == JitMode::Background && !j.hint.eager.get() && native::worker::available() {
         let slot = Arc::new(CompileSlot::default());
         let s2 = slot.clone();
         let job: native::worker::Job = Box::new(move || {

@@ -11,11 +11,21 @@ from that release, commit `d87dca35`).
   and while-local bindings (statement and expression forms), string interpolation, `0b` and
   `_` number forms, explicit type instantiation `f<<T>>()`, `export` values, generic
   packs in signatures, `class` declarations and attributes. Type annotations are parsed and
-  skipped: there is no type checker.
+  skipped (there is no type checker), except parameter annotations, which become the bytecode
+  type information upstream records (`ast::TypeAnn`, `compile::ParamType`: aliases and
+  generics resolved, `T?` optional, host names userdata or one of
+  `Options::userdata_types`), recorded with `Options::type_info_level = 1` or in a `--!native`
+  module.
 - **Attributes.** `@native`, `@checked`, `@deprecated` and `@debugnoinline` are accepted
   (`parser.rs`, `attributes()`); any other name is a parse error (`Invalid attribute '@name'`).
-  They do not change behaviour: `@native` only marks a function as a candidate for eager
-  compilation in the shared JIT, which compiles by its own tiering rules.
+  Only `@native` has an effect: the function is compiled by the shared JIT when its chunk
+  loads (`jit::compile_now`, plus `Proto::request_native`: synchronous recompiles, no
+  speculation on operands of unknown kinds, so it stays native). A `--!native` header hot
+  comment does this for every function of the module. Typed parameters become native-entry
+  guards (`Proto::set_param_guards`): a call whose arguments do not match runs in the
+  interpreter, as upstream's native code exits to the VM at its entry check. A field read of a
+  parameter typed as one of `Options::userdata_types` compiles to `GET_UDATA_FIELD`, which in
+  native code asks `Runtime::userdata_access` first (upstream's codegen `userdataAccess` hook).
 - `compile.rs` compiles the resolved AST to `lumen_vm::bytecode` through a `CompileTarget: Lang`
   trait. It folds constants as Luau does, keeps captured-and-assigned locals in cells (fresh per
   loop iteration), and rewrites functions whose branches do not fit 16-bit offsets with 24-bit
@@ -127,9 +137,17 @@ cargo test -p lumen-luau                         # also the JIT and unit tests
 lumen-luau --conformance crates/lumen-luau/tests/conformance/math.luau
 ```
 
-Status: **53 of 55 runnable scripts pass** (the status file has 53 `pass`, 2 `fail` and 3 `skip`
-entries; `native_userdata` runs in any build). The result is the same in debug and `fast` builds
-and with the JIT normal and eager. Not passing:
+Status: **56 of 58 scripts pass** (the status file has 56 `pass` and 2 `fail` entries). The
+result is the same in debug and `fast` builds and with the JIT normal, eager and background.
+With `LUMEN_VM_JIT=off` the runner skips `native`, `native_atomic_calls` and `native_types`
+(it prints `SKIP`), as upstream's runner does without codegen
+(`if (!codegen || !luau_codegen_supported()) return;`), and 53 of 55 pass. Those three run with
+code generation on: every function of the script compiled at load (as `CodeGen::compile` of the
+module), `is_native()` from `Thread::native_caller`, and for `native_atomic_calls` the
+`vec2` members `NoGcNum` ... `GcGated` answered by the host's `userdata_access` hook in native
+code only (`GcGatedDenied` declines and the interpreter's read raises). The other scripts run
+without code generation (upstream's default), so their `is_native_if_supported()` is true.
+Not passing:
 
 - `debugger` (fail): needs dispatch-loop debugging support: line breakpoints (patch an
   instruction and re-execute the original), a per-instruction single-step hook,
@@ -137,9 +155,6 @@ and with the JIT normal and eager. Not passing:
   thread. Each is a change to the `lumen-vm` loop that must cost nothing when disabled.
 - `types` (fail): the RTTI global is built from the type checker's builtin definitions; Lumen has
   no type checker.
-- `native`, `native_atomic_calls`, `native_types` (skip): upstream runs them only when native
-  code generation is supported and enabled (`if (!codegen || !luau_codegen_supported()) return;`);
-  the same scripts are skipped by upstream's runner without codegen.
 
 `tests/jit.rs` runs scripts with `LUMEN_VM_JIT=eager` (every function compiled at its first
 entry or backedge) to exercise the inline table paths and natives called from native code inside
@@ -168,7 +183,10 @@ implement (the shared JIT is Lumen's native tier).
 
 - No type checker (`types` conformance script, type-directed features, `--!strict` diagnostics).
 - Debugger hooks (breakpoints, single-step, local inspection, `lua_break`); see the roadmap.
-- Upstream's native codegen is not implemented; `@native` has no effect.
+- Upstream's native codegen is not implemented; `@native` and `--!native` compile through the
+  shared JIT instead. A frame that left native code (a callee's deopt, a call that cannot nest
+  on a coroutine) continues in the interpreter until its next loop header or call; upstream
+  re-enters native code at the return point.
 - 64-bit hosts only (`vector` is stored inline in `Value`).
 
 ## CLI

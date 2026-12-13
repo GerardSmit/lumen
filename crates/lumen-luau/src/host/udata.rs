@@ -124,6 +124,15 @@ pub mod hostudata {
         y: f32,
     }
 
+    /// The components of a `vec2` userdata.
+    pub fn vec2_of(v: &Value) -> Option<(f32, f32)> {
+        userdata::<Vec2>(v).map(|p| (p.x, p.y))
+    }
+
+    pub fn new_vec2(rt: &mut LuauCtx, x: f32, y: f32) -> LResult<Value> {
+        Luau::new_instance(rt, Vec2 { x, y })
+    }
+
     #[methods]
     impl Vec2 {
         #[constructor]
@@ -274,4 +283,24 @@ pub fn install(rt: &mut lumen_luau::Runtime, globals: &[(&str, &str)]) {
             rt.set_global(global, ctor);
         }
     }
+}
+
+/// The members `NativeAtomicCalls` lowers to atomic calls for a `vec2`-typed parameter
+/// (`atomicOpsUserdataAccess`): native code only, the VM has no such members. `GcGatedDenied`'s
+/// gate declines, so the read falls back to the VM's (which raises).
+pub fn atomic_access(rt: &mut LuauCtx, ty: &str, obj: &Value, key: &[u8]) -> Option<LResult<Value>> {
+    const CTX_ADDEND: f64 = 1000.0;
+    if ty != "vec2" {
+        return None;
+    }
+    let (x, y) = hostudata::vec2_of(obj)?;
+    Some(Ok(match key {
+        b"NoGcNum" => Value::Num(x as f64 + CTX_ADDEND),
+        b"NoGcInt" => Value::Bool(x > 0.0),
+        b"NoGcVec" => Value::Vector(Vec3::new(x, y, x + y)),
+        b"NoGcBoxed" => return Some(hostudata::new_vec2(rt, x * 2.0, y * 2.0)),
+        b"GcStr" => Value::str("vec2!"),
+        b"GcGated" => Value::Num(x as f64),
+        _ => return None,
+    }))
 }

@@ -106,16 +106,16 @@ pub mod conformance {
         let _ = args;
     }
 
-    /// The interpreter never runs natively compiled code.
+    /// Whether the calling function runs as native code (`luaG_isnative(L, 1)`).
     #[op]
-    pub fn is_native() -> bool {
-        false
+    pub fn is_native(rt: &mut LuauCtx) -> bool {
+        rt.caller_is_native()
     }
 
-    /// Without code generation the check is waived.
+    /// `is_native()`, waived (true) when the script runs without code generation.
     #[op]
-    pub fn is_native_if_supported() -> bool {
-        true
+    pub fn is_native_if_supported(rt: &mut LuauCtx) -> bool {
+        !rt.native_all || rt.caller_is_native()
     }
 
     /// Light userdata from a number or an object's identity (`tables.luau`).
@@ -158,8 +158,22 @@ pub mod conformance {
 /// `limitedRealloc`'s default limit.
 const DEFAULT_ALLOC_LIMIT: usize = 8 << 20;
 
-/// Set up `rt` as `runConformance` does for script `name`.
-pub fn setup(rt: &mut Runtime, name: &str) {
+/// Scripts upstream runs only with native code generation (`if (!codegen || !luau_codegen_supported()) return;`).
+const NATIVE_ONLY: [&str; 3] = ["native.luau", "native_types.luau", "native_atomic_calls.luau"];
+
+/// Set up `rt` as `runConformance` does for script `name`, with type information on
+/// (`typeInfoLevel = 1`). The native-only scripts run with code generation (every function of
+/// the script compiled when it loads, as `CodeGen::compile` of the module), the others without
+/// it (upstream's default; the JIT still tiers them up by its own rules). False when upstream
+/// would skip the script: a native-only one without a JIT.
+pub fn setup(rt: &mut Runtime, name: &str) -> bool {
+    if NATIVE_ONLY.contains(&name) {
+        if !rt.codegen_supported() {
+            return false;
+        }
+        rt.native_all = true;
+    }
+    rt.compile_opts.type_info_level = 1;
     if matches!(name, "pcall.luau" | "tables.luau") {
         rt.set_alloc_limit(DEFAULT_ALLOC_LIMIT);
     }
@@ -173,6 +187,13 @@ pub fn setup(rt: &mut Runtime, name: &str) {
             setup_vector_helpers(rt);
             udata::install(rt, &[("vec2", "vec2"), ("vertex", "vertex")]);
         }
+        "native_atomic_calls.luau" => {
+            setup_vector_helpers(rt);
+            udata::install(rt, &[("vec2", "vec2"), ("vertex", "vertex")]);
+            rt.compile_opts.userdata_types = ["vec2", "color", "mat3", "vertex"].map(Into::into).to_vec();
+            rt.userdata_access = Some(udata::atomic_access);
+        }
+        "native_types.luau" => setup_vector_helpers(rt),
         "cyield.luau" => {
             for (n, f) in cfuncs::cyield_globals() {
                 rt.set_global(n, f);
@@ -189,6 +210,7 @@ pub fn setup(rt: &mut Runtime, name: &str) {
         _ => {}
     }
     rt.set_global("maxcstack", Value::Num(8000.0));
+    true
 }
 
 /// `ndebug_upvalues.luau`: at the yield, the yielding function's first upvalue is 5.
