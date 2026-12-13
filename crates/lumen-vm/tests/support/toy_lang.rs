@@ -103,6 +103,8 @@ pub const EXT_JNIL: u8 = EXT_BASE + 1;
 pub const EXT_AWAIT: u8 = EXT_BASE + 2;
 /// `R(A) = top` (the thread's top slot, as a number).
 pub const EXT_TOP: u8 = EXT_BASE + 3;
+/// The debugger's trap (twins only).
+pub const EXT_TRAP: u8 = EXT_BASE + 4;
 
 /// When prototypes compile: eager in the `*_jit` test binaries (the suite again with every
 /// prototype compiled at its first entry), else as `LUMEN_VM_JIT` says.
@@ -155,6 +157,7 @@ pub struct Toy {
     pub hot_backedges: u32,
     pub global_misses: u32,
     pub jit: ToyJit,
+    pub debug: lumen_vm::bytecode::debug::DebugSlot<Toy>,
 }
 
 fn err(msg: impl Into<String>) -> Value {
@@ -582,6 +585,18 @@ impl Lang for Toy {
         }
     }
 
+    const DEBUG_TRAP: Option<u32> = Some(lumen_vm::bytecode::insn::abc(EXT_TRAP, 0, 0, 0));
+
+    fn twin_data(_: &Proto<Toy>, _: &[usize]) {}
+
+    fn debug_slot(&mut self) -> Option<&mut lumen_vm::bytecode::debug::DebugSlot<Toy>> {
+        Some(&mut self.debug)
+    }
+
+    fn debug_repr(&mut self, v: &Value) -> String {
+        format!("{v:?}")
+    }
+
     fn ext_target_aux(insn: &Insn) -> Option<usize> {
         (insn.opcode() == EXT_JNIL).then_some(1)
     }
@@ -607,6 +622,7 @@ impl Lang for Toy {
                 dst: i.a() as u8,
                 want: 1,
             }),
+            EXT_TRAP => lumen_vm::bytecode::debug::trap_op(self, th, &cx),
             EXT_TOP => {
                 th.set_slot(cx.base + i.a(), Value::Num(th.top() as f64));
                 Ok(ExtFlow::Next)

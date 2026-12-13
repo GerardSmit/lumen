@@ -13,6 +13,7 @@ use super::insn::{a_of, b_of, c_of, d_of, e_of, op_of, Insn};
 use super::jit::{self, JitMode, Outcome};
 use super::lang::{CallOther, Callee, ExtCtx, ExtFlow, IterStep, NativeCall, NativeRet, Site, VmError};
 use super::op::{ArithOp, CmpOp, Op, CMP_NEGATE, EXT_BASE};
+use super::debug::{on_break, poll, BreakFlow, BREAK};
 use super::step;
 use super::thread::{Frame, Thread};
 use super::{Closure, Lang, Proto};
@@ -119,6 +120,10 @@ fn eager<L: Lang>(lang: &L) -> bool {
 
 #[inline(always)]
 fn entry_hook<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) -> bool {
+    if p.debug.trapped() {
+        super::debug::enter_twin(lang, th);
+        return false;
+    }
     if L::JIT.is_some() && p.tier.fstate.get() == crate::exec::tier::FS_CODE {
         return true;
     }
@@ -342,6 +347,9 @@ fn throw<L: Lang>(
     pc: usize,
     raised: bool,
 ) -> Result<(), L::Value> {
+    if raised {
+        super::debug::on_throw(lang, th, &exc, pc);
+    }
     let f = *th.frames.last().expect("frame");
     lang.throw_at(
         &mut exc,
@@ -378,8 +386,22 @@ fn throw<L: Lang>(
 /// Run the innermost frame of `th` until frame `stop` returns or the thread suspends, first
 /// throwing `pending` `(exception, pc, raised)` there (see [`throw`]). `jit_entry`:
 /// the frame was just entered and its native code is to run (see [`enter`]).
-#[inline(never)]
+#[inline]
 pub(super) fn dispatch<L: Lang>(
+    lang: &mut L,
+    th: &mut Thread<L>,
+    stop: usize,
+    pending: Option<(L::Value, usize, bool)>,
+    jit_entry: bool,
+) -> Result<Exit<L::Value>, L::Value> {
+    let outer = std::mem::replace(&mut th.loop_stop, stop as u32);
+    let r = dispatch_loop(lang, th, stop, pending, jit_entry);
+    th.loop_stop = outer;
+    r
+}
+
+#[inline(never)]
+fn dispatch_loop<L: Lang>(
     lang: &mut L,
     th: &mut Thread<L>,
     stop: usize,
@@ -515,6 +537,10 @@ pub(super) fn dispatch<L: Lang>(
                 () => {
                     if (*proto!()).tier.backedge_due(|| eager(lang)) {
                         save!(pc!());
+                        if poll(lang, th) {
+                            load!();
+                            continue;
+                        }
                         if L::SAFEPOINTS {
                             // Already at the loop header, which may be pc 0: blame the header, not the
                             // instruction before the pc as `tri!` does.
@@ -541,7 +567,7 @@ pub(super) fn dispatch<L: Lang>(
                 native!(0);
             }
             loop {
-                let w = *ip;
+                let mut w = *ip;
                 ip = ip.add(1);
                 macro_rules! tri {
                     ($e:expr) => {
@@ -659,7 +685,29 @@ pub(super) fn dispatch<L: Lang>(
                         }
                     }};
                 }
-                let op = op_of(w);
+                let mut op = op_of(w);
+                if op >= EXT_BASE {
+                    if op == BREAK {
+                        let at = pc!() - 1;
+                        save!(at);
+                        match on_break(lang, th, at) {
+                            Ok(BreakFlow::Run(o)) => {
+                                w = o;
+                                op = op_of(w);
+                                reload!();
+                            }
+                            Ok(BreakFlow::Reload) => {
+                                load!();
+                                continue;
+                            }
+                            Ok(BreakFlow::Suspend) => return Ok(Exit::Suspend(Suspend::Yield(Default::default()))),
+                            Err(e) => {
+                                pending = Some((e, at, true));
+                                continue 'outer;
+                            }
+                        }
+                    }
+                }
                 if op >= EXT_BASE {
                     let start = pc!() - 1;
                     let len = L::ext_len(op, w).max(1);

@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use super::insn::{self, decode, Insn, Insns, D_MAX, D_MIN, E_MAX, E_MIN};
 use super::op::{Aux, Format, Op, CAPTURE_REG, CAPTURE_UPVAL, CMP_NEGATE, EXT_BASE};
+use super::debug::{Code, DebugInfo, LocalVar, UpvalName};
 use super::Lang;
 use super::jit::ProtoJit;
 use crate::exec::tier::TierCounters;
@@ -20,7 +21,9 @@ pub const IC_WAYS: usize = 4;
 /// state). Built only by [`Builder::finish`], which verifies every operand the dispatch loop
 /// reads unchecked.
 pub struct Proto<L: Lang> {
-    pub code: Box<[u32]>,
+    /// The instruction words. A breakpoint patches an instruction to `debug::BREAK` (the
+    /// original stays in `debug`); [`Proto::insn`] and [`Proto::insns`] decode the originals.
+    pub code: Code,
     pub consts: Box<[L::Value]>,
     pub protos: Box<[Rc<Proto<L>>]>,
     /// `(pc, line)` at each line change, by pc.
@@ -40,6 +43,8 @@ pub struct Proto<L: Lang> {
     pub nupvals: u8,
     pub name: Rc<str>,
     pub data: L::ProtoData,
+    /// Local variable and upvalue names, breakpoints and the debugging twin.
+    pub debug: DebugInfo<L>,
     /// One bit per word: an instruction starts there.
     starts: Box<[u64]>,
 }
@@ -62,7 +67,15 @@ impl<L: Lang> Proto<L> {
 
     /// The instruction at `pc`.
     pub fn insn(&self, pc: usize) -> Option<Insn> {
-        decode::<L>(&self.code, pc)
+        match self.debug.original(pc) {
+            None => decode::<L>(&self.code, pc),
+            Some(w) => {
+                let mut words = [w, 0, 0];
+                let n = (self.code.len() - pc).min(3);
+                words[1..n].copy_from_slice(&self.code[pc + 1..pc + n]);
+                decode::<L>(&words[..n], 0)
+            }
+        }
     }
 
     /// Whether an instruction starts at `pc`.
@@ -138,6 +151,8 @@ pub struct Builder<L: Lang> {
     nupvals: u8,
     reserve: u8,
     name: Rc<str>,
+    locals: Vec<LocalVar>,
+    upval_names: Vec<UpvalName>,
 }
 
 impl<L: Lang> Builder<L> {
@@ -155,6 +170,8 @@ impl<L: Lang> Builder<L> {
             nupvals: 0,
             reserve: nparams,
             name: name.into(),
+            locals: Vec::new(),
+            upval_names: Vec::new(),
         }
     }
 
@@ -191,6 +208,24 @@ impl<L: Lang> Builder<L> {
     /// The source line of the instructions emitted from now on.
     pub fn line(&mut self, line: u32) {
         self.line = line;
+    }
+
+    /// A local variable for debuggers: `name` lives in register `reg` (in a cell when `cell`:
+    /// captured and assigned) while the pc is in `start..end`. Declare locals in source order;
+    /// the n-th active one is what `getlocal(level, n)` reports.
+    pub fn local(&mut self, name: &str, reg: u8, start: usize, end: usize, cell: bool) {
+        self.locals.push(LocalVar {
+            name: name.into(),
+            reg,
+            start: start as u32,
+            end: end as u32,
+            cell,
+        });
+    }
+
+    /// The names of the upvalues, in order.
+    pub fn upval_names(&mut self, names: Vec<UpvalName>) {
+        self.upval_names = names;
     }
 
     /// The pc of the next instruction.
@@ -371,11 +406,14 @@ impl<L: Lang> Builder<L> {
             nupvals,
             reserve,
             name,
+            locals,
+            upval_names,
             ..
         } = self;
         let (max_stack, starts) = verify::<L>(&code, consts.len(), &protos, nupvals, ics, vararg, reserve)?;
         Ok(Proto {
-            code: code.into(),
+            debug: DebugInfo::new(locals, upval_names),
+            code: Code::new(code),
             consts: consts.into(),
             protos: protos.into(),
             lines: lines.into(),
@@ -639,7 +677,8 @@ impl<L: Lang> Proto<L> {
             self.max_stack,
         )?;
         Ok(Proto {
-            code: code.into(),
+            debug: DebugInfo::default(),
+            code: Code::new(code),
             consts: self.consts.clone(),
             protos: self.protos.clone(),
             lines: lines.into(),

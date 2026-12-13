@@ -506,6 +506,31 @@ pub trait Lang: Sized + 'static {
         let _ = insn;
         None
     }
+    /// The language's one-word trap instruction (an extension op whose [`Lang::ext`] arm calls
+    /// [`debug::trap_op`](super::debug::trap_op)): debugging twins carry it before line starts.
+    /// `None`: no stepping or tracing (breakpoints and inspection still work).
+    const DEBUG_TRAP: Option<u32> = None;
+    /// The language data of a debugging twin of `p` (only with [`Lang::DEBUG_TRAP`]); `map` takes
+    /// `p`'s pcs to the twin's (see [`instrument`](super::instrument::instrument)).
+    fn twin_data(p: &Proto<Self>, map: &[usize]) -> Self::ProtoData {
+        let _ = (p, map);
+        unreachable!("twin_data without DEBUG_TRAP")
+    }
+    /// Where the language keeps its debugger (see [`debug`](super::debug)); `None`: never debugged.
+    #[inline(always)]
+    fn debug_slot(&mut self) -> Option<&mut super::debug::DebugSlot<Self>> {
+        None
+    }
+    /// A value as the language displays it to a debugger.
+    fn debug_repr(&mut self, v: &Self::Value) -> String {
+        let _ = v;
+        String::from("?")
+    }
+    /// The children of a value a debugger's variables view expands (fields, elements).
+    fn debug_children(&mut self, v: &Self::Value) -> Vec<(String, Self::Value)> {
+        let _ = v;
+        Vec::new()
+    }
     /// Run an extension instruction.
     fn ext(&mut self, th: &mut Thread<Self>, cx: ExtCtx<'_, Self>) -> Result<ExtFlow<Self::Value>, Self::Value> {
         let _ = th;

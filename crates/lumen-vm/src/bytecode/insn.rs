@@ -188,7 +188,7 @@ impl<L: Lang> Iterator for Insns<'_, L> {
     type Item = (usize, Insn);
 
     fn next(&mut self) -> Option<(usize, Insn)> {
-        let insn = decode::<L>(&self.proto.code, self.pc)?;
+        let insn = self.proto.insn(self.pc)?;
         let pc = self.pc;
         self.pc += insn.len as usize;
         Some((pc, insn))
