@@ -72,6 +72,8 @@ pub struct Runtime {
     pub debug: lumen_vm::bytecode::debug::DebugSlot<Runtime>,
     /// The native being called (its name outlives the call: the function value is on the stack).
     pub(crate) native_name: *const str,
+    pub dl: crate::delegates::State,
+    pub asy: crate::async_rt::State,
 }
 
 impl Runtime {
@@ -90,6 +92,8 @@ impl Runtime {
             main_th: main,
             debug: Default::default(),
             native_name: "" as *const str,
+            dl: Default::default(),
+            asy: Default::default(),
         }
     }
 
@@ -150,13 +154,28 @@ impl Runtime {
                     self.missing_native(&native.unwrap_or(sig_key))
                 }
             },
-            _ => match self.il_override(m) {
+            _ => match self.replaced_value(m) {
                 Some(v) => v,
-                None => Value::Func(alloc(NO_TYPE, ObjData::Method(MethodFn { method: m, closure: OnceCell::new() }))),
+                None => Value::Func(alloc(NO_TYPE, ObjData::Method(MethodFn { method: m, closure: OnceCell::new(), body: false }))),
             },
         };
         self.funcs.insert(m, v.clone());
         v
+    }
+
+    /// The native that stands in for a method the runtime implements or replaces: delegate
+    /// members.
+    fn replaced_value(&mut self, m: MethodId) -> Option<Value> {
+        if let Some(v) = crate::delegates::runtime_method(self, m) {
+            return Some(v);
+        }
+        if let Some(v) = self.il_override(m) {
+            return Some(v);
+        }
+        let md = self.ts.method(m);
+        let key = format!("{}::{}{}", self.ts.ty(md.owner).name, md.name, md.sig.short_params());
+        let f = crate::delegates::replacement(&key)?;
+        Some(Value::Func(alloc(NO_TYPE, ObjData::Native(NativeFn { f, name: key.into() }))))
     }
 
     fn missing_native(&mut self, name: &str) -> Value {
@@ -206,12 +225,13 @@ impl Runtime {
         Some(v)
     }
 
-    pub(crate) fn build_closure(&mut self, th: &mut VmThread, m: MethodId) -> Result<Closure<Runtime>, Value> {
+    pub(crate) fn build_closure(&mut self, th: &mut VmThread, m: MethodId, body: bool) -> Result<Closure<Runtime>, Value> {
         let owner = self.ts.method(m).owner;
         if !self.ts.initialises_lazily(owner) {
             self.ensure_class_init(th, owner)?;
         }
-        match crate::translate::translate(self, m) {
+        let built = if !body && crate::async_rt::is_async(self, m) { crate::async_rt::thunk(self, m) } else { crate::translate::translate(self, m) };
+        match built {
             Ok(p) => {
                 if std::env::var_os("LUMEN_CIL_DISASM").is_some() {
                     eprintln!("== {}\n{}", self.ts.method_name(m), p.disassemble());

@@ -14,6 +14,9 @@ use super::super::mem;
 use super::super::sysnative as sn;
 use super::sys::{last_error, set_last_error, write_fd};
 use crate::bind::{Addr, CilCtx};
+use crate::value::Value;
+
+type R<T> = Result<T, Value>;
 
 const STD_INPUT: i32 = -10;
 const STD_OUTPUT: i32 = -11;
@@ -202,14 +205,14 @@ pub mod win {
     }
 
     #[op(rename(cil = "kernel32!Sleep"))]
-    pub fn sleep(ms: u32) {
-        std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+    pub fn sleep(rt: &mut CilCtx, ms: u32) -> R<()> {
+        crate::corelib::natives::sleep_running(rt, ms as u64)
     }
 
     #[op(rename(cil = "kernel32!SleepEx"))]
-    pub fn sleep_ex(ms: u32, _alertable: i32) -> u32 {
-        std::thread::sleep(std::time::Duration::from_millis(ms as u64));
-        0
+    pub fn sleep_ex(rt: &mut CilCtx, ms: u32, _alertable: i32) -> R<u32> {
+        crate::corelib::natives::sleep_running(rt, ms as u64)?;
+        Ok(0)
     }
 
     #[op(rename(cil = "kernel32!GetEnvironmentVariableW"))]

@@ -325,6 +325,12 @@ impl IntoRet<Cil> for Value {
     }
 }
 
+impl lumen_bind::IntoError<Cil> for Value {
+    fn into_error(self, _: &mut Runtime) -> Value {
+        self
+    }
+}
+
 /// A raw address argument or result: a managed or unmanaged pointer, `native int` or `nuint`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Addr(pub usize);

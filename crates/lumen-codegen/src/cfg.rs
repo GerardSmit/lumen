@@ -299,10 +299,32 @@ fn intersect(idom: &[Option<Block>], rpo_index: &[usize], mut a: Block, mut b: B
 /// stays out of its way. Values a cold block defines are only used in blocks it dominates,
 /// which are cold too, so no hot block reads one.
 pub fn sink_cold(f: &Function, cfg: &Cfg, order: Vec<Block>) -> Vec<Block> {
-    let mut cold = cold_blocks(f, cfg, &order);
+    let cold = rarely_run(f, cfg, &order);
+    let entry = f.entry();
+    let (mut hot, rest): (Vec<Block>, Vec<Block>) = order
+        .into_iter()
+        .partition(|&b| b == entry || !cold[b.index()]);
+    hot.extend(rest);
+    hot
+}
+
+/// The blocks [sink_cold] moves out of the way (indexed by block): those that only lead to
+/// the function's exits, and those dominated by a block marked cold.
+pub fn rarely_run(f: &Function, cfg: &Cfg, order: &[Block]) -> Vec<bool> {
+    let mut cold = cold_blocks(f, cfg, order);
     // Blocks dominated by one marked rarely executed (a slow path and what only it reaches)
     // go last too: they read only values their dominators define, so no hot block reads one.
-    for &b in &order {
+    for (c, m) in cold.iter_mut().zip(marked_cold(f, cfg, order)) {
+        *c |= m;
+    }
+    cold
+}
+
+/// The blocks marked cold by the front end ([crate::ir::BlockData::cold]) and those they
+/// dominate, indexed by block.
+pub fn marked_cold(f: &Function, cfg: &Cfg, order: &[Block]) -> Vec<bool> {
+    let mut cold = vec![false; f.blocks.len()];
+    for &b in order {
         let mut x = b;
         loop {
             if f.blocks[x.index()].cold {
@@ -315,12 +337,7 @@ pub fn sink_cold(f: &Function, cfg: &Cfg, order: Vec<Block>) -> Vec<Block> {
             }
         }
     }
-    let entry = f.entry();
-    let (mut hot, rest): (Vec<Block>, Vec<Block>) = order
-        .into_iter()
-        .partition(|&b| b == entry || !cold[b.index()]);
-    hot.extend(rest);
-    hot
+    cold
 }
 
 /// The blocks from which every path ends the function (a return or trap), indexed by block.

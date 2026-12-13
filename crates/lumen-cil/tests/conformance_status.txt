@@ -63,6 +63,7 @@ delegates/lambda_forms.cs skip not implemented yet (P1)
 delegates/local_functions.cs skip not implemented yet (P1)
 delegates/method_groups_and_instance.cs skip not implemented yet (P1)
 delegates/multicast.cs skip not implemented yet (P1)
+delegates/static_method_groups.cs pass
 enums/attributes_names.cs skip not implemented yet (P1)
 enums/basic.cs skip not implemented yet (P1)
 enums/dictionary_keys.cs skip not implemented yet (P1)

@@ -75,6 +75,7 @@ pub fn find_for(native: Option<&str>, signature_key: &str, bare_key: &str) -> Op
 }
 
 pub use runtime::exit_code;
+pub(crate) use runtime::sleep_running;
 
 #[cfg(test)]
 mod tests {

@@ -259,7 +259,7 @@ impl TextDecoder {
                     .map_err(|_| DecodeError::ResourceLimit)?;
             }
             output.push_str(
-                core::str::from_utf8(&scratch[..written]).map_err(|_| DecodeError::Malformed)?,
+                crate::utf::from_utf8(&scratch[..written]).map_err(|_| DecodeError::Malformed)?,
             );
             input = &input[read..];
             if finished {

@@ -189,6 +189,7 @@ pub fn compile_owned_aligned(
         &mut f,
         Legal {
             checked_i32: true,
+            checked_i64: true,
             js_to_i32: false,
             from_u64: false,
             to_uint: false,

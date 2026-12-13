@@ -82,9 +82,23 @@ pub fn escape_into(out: &mut String, s: &str, q: &Quote) {
     let b = s.as_bytes();
     let del_escaped = q.ascii_only || q.escapes == Escapes::Inspect;
     let smuggled = q.spelling != Spelling::Plain && (q.lone_surrogates || q.ascii_only);
+    // Vector skip over bytes that are copied as they are; 0x7F and other quotes need the loop.
+    let skip: Option<fn(&[u8]) -> usize> = if q.quote != b'"' || del_escaped {
+        None
+    } else if q.escapes == Escapes::Json && !smuggled {
+        Some(crate::scan::json_string_prefix)
+    } else {
+        Some(crate::scan::json_ascii_prefix)
+    };
     let mut run = 0;
     let mut i = 0;
     while i < b.len() {
+        if let Some(skip) = skip {
+            i += skip(&b[i..]);
+            if i == b.len() {
+                break;
+            }
+        }
         let c = b[i];
         if c < 0x80 {
             if c >= 0x20 && c != b'\\' && c != q.quote && !(c == 0x7f && del_escaped) {
@@ -633,21 +647,15 @@ impl<'a> Parser<'a> {
     #[inline(always)]
     pub fn string_body(&mut self) -> Result<Str<'a>, Error> {
         let start = self.pos;
-        let mut i = start;
-        while let Some(&c) = self.b.get(i) {
-            if c == b'"' {
-                self.pos = i + 1;
-                return Ok(Str {
-                    text: Cow::Borrowed(&self.src[start..i]),
-                    start: start.saturating_sub(1),
-                    end: i + 1,
-                    lone_surrogate: false,
-                });
-            }
-            if c == b'\\' || c < 0x20 {
-                break;
-            }
-            i += 1;
+        let i = start + crate::scan::json_string_prefix(&self.b[start..]);
+        if self.b.get(i) == Some(&b'"') {
+            self.pos = i + 1;
+            return Ok(Str {
+                text: Cow::Borrowed(&self.src[start..i]),
+                start: start.saturating_sub(1),
+                end: i + 1,
+                lone_surrogate: false,
+            });
         }
         self.string_escaped(start, i)
     }

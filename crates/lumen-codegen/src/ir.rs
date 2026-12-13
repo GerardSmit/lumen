@@ -535,6 +535,22 @@ pub enum InstData {
         op: VectorOp,
         args: [Value; 2],
     },
+    /// A 128-bit constant: `lo` holds bytes 0..8, `hi` bytes 8..16.
+    Vconst {
+        lo: u64,
+        hi: u64,
+    },
+    /// Every lane set to the scalar `arg` (of `lane.ty()`).
+    Vsplat {
+        lane: Lane,
+        arg: Value,
+    },
+    /// Lane `idx` of `arg` as a scalar of `lane.ty()`.
+    Vextract {
+        lane: Lane,
+        idx: u8,
+        arg: Value,
+    },
     Iconst {
         ty: Type,
         imm: i64,
@@ -557,7 +573,8 @@ pub enum InstData {
         op: BinaryOp,
         args: [Value; 2],
     },
-    /// Signed I32 arithmetic: wrapped I32 result and I32 overflow flag (0/1).
+    /// Signed arithmetic on I32 (or I64 for IaddOv / IsubOv): the wrapped result, of the
+    /// operands' type, and an I32 overflow flag (0/1).
     CheckedBinary {
         op: CheckedOp,
         args: [Value; 2],
@@ -663,6 +680,60 @@ pub enum VectorOp {
     And,
     AndNot,
     Or,
+    I32x4Sub,
+    F64x2Sub,
+    F64x2Div,
+    F32x4Add,
+    F32x4Sub,
+    F32x4Mul,
+    F32x4Div,
+    F32x4Min,
+    F32x4Max,
+    F32x4Eq,
+    F32x4Lt,
+    Xor,
+}
+
+impl VectorOp {
+    /// The lane layout the operation reads, or `None` for bitwise operations.
+    pub fn lane(self) -> Option<Lane> {
+        use VectorOp::*;
+        Some(match self {
+            And | AndNot | Or | Xor => return None,
+            I32x4Add | I32x4Sub | I32x4Mul | I32x4Min | I32x4Max | I32x4Eq | I32x4Lt => Lane::I32,
+            F32x4Add | F32x4Sub | F32x4Mul | F32x4Div | F32x4Min | F32x4Max | F32x4Eq | F32x4Lt => {
+                Lane::F32
+            }
+            F64x2Add | F64x2Sub | F64x2Mul | F64x2Div | F64x2Min | F64x2Max | F64x2Eq | F64x2Lt => {
+                Lane::F64
+            }
+        })
+    }
+}
+
+/// The lane layout of a vector for [`InstData::Vsplat`] and [`InstData::Vextract`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Lane {
+    I32,
+    F32,
+    F64,
+}
+
+impl Lane {
+    /// The scalar type of one lane.
+    pub fn ty(self) -> Type {
+        match self {
+            Lane::I32 => Type::I32,
+            Lane::F32 => Type::F32,
+            Lane::F64 => Type::F64,
+        }
+    }
+    pub fn count(self) -> u8 {
+        match self {
+            Lane::F64 => 2,
+            _ => 4,
+        }
+    }
 }
 
 impl InstData {
@@ -684,6 +755,9 @@ impl InstData {
             self,
             InstData::Vzero
                 | InstData::VectorBinary { .. }
+                | InstData::Vconst { .. }
+                | InstData::Vsplat { .. }
+                | InstData::Vextract { .. }
                 | InstData::Iconst { .. }
                 | InstData::F32const { .. }
                 | InstData::F64const { .. }
@@ -701,13 +775,16 @@ impl InstData {
     /// Visit the value operands, including branch arguments.
     pub fn for_each_arg(&self, mut f: impl FnMut(Value)) {
         match self {
-            InstData::Vzero => {}
+            InstData::Vzero | InstData::Vconst { .. } => {}
             InstData::Iconst { .. }
             | InstData::F32const { .. }
             | InstData::F64const { .. }
             | InstData::Trap { .. } => {}
             InstData::SymbolAddr { .. } => {}
-            InstData::Unary { arg, .. } | InstData::Convert { arg, .. } => f(*arg),
+            InstData::Unary { arg, .. }
+            | InstData::Convert { arg, .. }
+            | InstData::Vsplat { arg, .. }
+            | InstData::Vextract { arg, .. } => f(*arg),
             InstData::Binary { args, .. }
             | InstData::VectorBinary { args, .. }
             | InstData::CheckedBinary { args, .. }
@@ -766,13 +843,16 @@ impl InstData {
             }
         }
         match self {
-            InstData::Vzero => {}
+            InstData::Vzero | InstData::Vconst { .. } => {}
             InstData::Iconst { .. }
             | InstData::F32const { .. }
             | InstData::F64const { .. }
             | InstData::Trap { .. } => {}
             InstData::SymbolAddr { .. } => {}
-            InstData::Unary { arg, .. } | InstData::Convert { arg, .. } => *arg = f(*arg),
+            InstData::Unary { arg, .. }
+            | InstData::Convert { arg, .. }
+            | InstData::Vsplat { arg, .. }
+            | InstData::Vextract { arg, .. } => *arg = f(*arg),
             InstData::Binary { args, .. }
             | InstData::VectorBinary { args, .. }
             | InstData::CheckedBinary { args, .. }
@@ -1204,7 +1284,11 @@ impl Function {
         let ty = |v: Value| self.value_type(v);
         let one = |t: Type| ([Some(t), None], None);
         match data {
-            InstData::Vzero | InstData::VectorBinary { .. } => one(Type::V128),
+            InstData::Vzero
+            | InstData::VectorBinary { .. }
+            | InstData::Vconst { .. }
+            | InstData::Vsplat { .. } => one(Type::V128),
+            InstData::Vextract { lane, .. } => one(lane.ty()),
             InstData::Iconst { ty, .. } => one(*ty),
             InstData::SymbolAddr { .. } => one(Type::I64),
             InstData::F32const { .. } => one(Type::F32),
@@ -1215,7 +1299,7 @@ impl Function {
                 ty(*arg)
             }),
             InstData::Binary { args, .. } => one(ty(args[0])),
-            InstData::CheckedBinary { .. } => ([Some(Type::I32), Some(Type::I32)], None),
+            InstData::CheckedBinary { args, .. } => ([Some(ty(args[0])), Some(Type::I32)], None),
             InstData::IntCmp { .. } | InstData::FloatCmp { .. } => one(Type::I32),
             InstData::Select { if_true, .. } => one(ty(*if_true)),
             InstData::Convert { to, .. } => one(*to),

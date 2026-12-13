@@ -7,6 +7,24 @@ use std::cell::Cell;
 
 use super::super::mem;
 use crate::bind::{Addr, CilCtx};
+
+type R<T> = Result<T, Value>;
+
+/// Run the next queued work item of the single-thread run queue (a yield on one thread). Whether one ran.
+fn run_one(rt: &mut CilCtx) -> R<bool> {
+    match rt.run_queue_item() {
+        Some(r) => r.map(|()| true),
+        None => Ok(false),
+    }
+}
+
+/// Sleep for ms: queued work runs while the time passes, the remainder is slept.
+pub(crate) fn sleep_running(rt: &mut CilCtx, ms: u64) -> R<()> {
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    while std::time::Instant::now() < end && run_one(rt)? {}
+    std::thread::sleep(end.saturating_duration_since(std::time::Instant::now()));
+    Ok(())
+}
 use crate::value::Value;
 
 thread_local! {
@@ -123,17 +141,47 @@ pub mod runtime {
     pub fn debugger_notify(_data: Addr) {}
 
     #[op(rename(cil = "System.Threading.Thread::YieldInternal"))]
-    pub fn yield_thread() -> i32 {
-        0
+    pub fn yield_thread(rt: &mut CilCtx) -> R<bool> {
+        run_one(rt)
     }
 
     #[op(rename(cil = "QCall!ThreadNative_YieldThread"))]
-    pub fn yield_thread_qcall() -> i32 {
-        0
+    pub fn yield_thread_qcall(rt: &mut CilCtx) -> R<bool> {
+        run_one(rt)
     }
 
     #[op(rename(cil = "QCall!ThreadNative_SpinWait"))]
-    pub fn spin_wait(_iterations: i32) {}
+    pub fn spin_wait(rt: &mut CilCtx, _iterations: i32) -> R<()> {
+        run_one(rt).map(|_| ())
+    }
+
+    #[op(rename(cil = "QCall!ThreadNative_Sleep"))]
+    pub fn sleep(rt: &mut CilCtx, ms: i32) -> R<()> {
+        sleep_running(rt, ms.max(0) as u64)
+    }
+
+    #[op(rename(cil = "System.Threading.Thread::CatchAtSafePoint"))]
+    pub fn catch_at_safe_point() -> bool {
+        false
+    }
+
+    #[op(rename(cil = "System.Threading.Thread::PollGCInternal"))]
+    pub fn poll_gc() {}
+
+    #[op(rename(cil = "System.Threading.Thread::FastPollGC"))]
+    pub fn fast_poll_gc() {}
+
+    #[op(rename(cil = "QCall!ThreadNative_SetWaitSleepJoinState"))]
+    pub fn set_wait_sleep_join() {}
+
+    #[op(rename(cil = "QCall!ThreadNative_ClearWaitSleepJoinState"))]
+    pub fn clear_wait_sleep_join() {}
+
+    #[op(rename(cil = "QCall!ThreadNative_InformThreadNameChange"))]
+    pub fn thread_name_change(_thread: Addr, _name: Addr, _len: i32) {}
+
+    #[op(rename(cil = "QCall!ThreadNative_SetPriority"))]
+    pub fn set_priority(_thread: Addr, _priority: i32) {}
 
     #[op(rename(cil = "QCall!ThreadNative_GetCurrentOSThreadId"))]
     pub fn current_thread_id() -> u64 {
