@@ -1164,7 +1164,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 }
             }
             Op::Return => {
-                if !L::FRAME_HOOKS && b != 0 && b - 1 <= MAX_FAST_RETS && !self.p.vararg && self.p.max_stack as usize <= MAX_FAST_CLEAR {
+                if b != 0 && b - 1 <= MAX_FAST_RETS && !self.p.vararg && self.p.max_stack as usize <= MAX_FAST_CLEAR {
                     self.fast_return(pc, a, b - 1);
                 } else {
                     self.exit(pc, EXIT_RETURN);
@@ -2001,6 +2001,16 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.exit(pc, EXIT_RETURN);
 
         self.fb.switch_to_block(fast);
+        if L::FRAME_HOOKS {
+            // The hook sees the results in their slots (and may replace them).
+            for r in a..a + n {
+                self.sync(r);
+            }
+            let f = self.helper(helpers::h_leave::<L> as helpers::HLeave<L> as usize, &[PTR, Type::I32, Type::I32], None);
+            let (ra, rn) = (self.i32c(a as i64), self.i32c(n as i64));
+            self.fb.call_fn(f, &[self.frame, ra, rn]);
+            self.reload();
+        }
         let nil = self.spec.nil_tag;
         let mut moved = RegSet::default();
         for i in 0..n {
@@ -2008,7 +2018,8 @@ impl<L: Lang> Tr<'_, '_, L> {
             let dst = i as i32 - 1;
             self.drop_slot(dst);
             let s = self.slots();
-            match self.var(src) {
+            let var = if L::FRAME_HOOKS { None } else { self.var(src) };
+            match var {
                 Some(var) => {
                     let v = self.fb.use_var(var);
                     if matches!(self.kind(src), Kind::Num | Kind::Int) {

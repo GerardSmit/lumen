@@ -112,6 +112,17 @@ pub(super) unsafe extern "C" fn h_finish<L: Lang>(f: *mut Frame<L>, word: u64) {
     }
 }
 
+/// `Lang::frame_leave` of the innermost frame returning `n` values from its register `src`
+/// (written to their slots), before native code pops it (a fast return).
+pub(super) unsafe extern "C" fn h_leave<L: Lang>(f: *mut Frame<L>, src: u32, n: u32) {
+    let (lang, th) = parts(f);
+    let (base, _) = window(th);
+    lang.frame_leave(th, Some((base + src as usize, n as usize)));
+    refresh(f, th);
+}
+
+pub(super) type HLeave<L> = unsafe extern "C" fn(*mut Frame<L>, u32, u32);
+
 /// A direct call from native code pushed the callee's frame (innermost) with `nargs`
 /// arguments: fill its missing parameters and run `Lang::frame_enter`, pointing the callee's
 /// native frame `jf` at its registers. On an error the callee's frame is popped and the error

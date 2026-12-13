@@ -75,6 +75,7 @@ thread_local! {
 pub(crate) fn realms_changed(live: usize) {
     if live > 1 {
         NO_DIRECT.with(|c| c.set(true));
+        ANY_NO_DIRECT.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -172,13 +173,36 @@ impl<I: Iterator> ExactSizeIterator for ExactLen<I> {}
 /// chunk translated. `None`: the call takes the engine's call path (`Interp::call`).
 #[inline]
 pub(crate) fn direct_closure(o: &crate::value::Gc) -> Option<&Closure<JsLang>> {
-    if NO_DIRECT.with(|c| c.get()) {
-        return None;
-    }
     let b = o.try_borrow().ok()?;
     let crate::value::Callable::User(u) = &b.call else {
         return None;
     };
+    let w = u.direct.get() as usize;
+    let c = if w != 0 && !ANY_NO_DIRECT.load(std::sync::atomic::Ordering::Relaxed) {
+        // Bit 0: the chunk may be read through `f.arguments` (direct only while nothing can).
+        if w & 1 != 0 && super::reflect::enabled() {
+            return None;
+        }
+        (w & !1) as *const Closure<JsLang>
+    } else {
+        resolve_direct_slow(u)?
+    };
+    // SAFETY: the closure lives in the chunk the function object holds, alive while `o` is.
+    Some(unsafe { &*c })
+}
+
+/// Some thread has more than one realm (see [`NO_DIRECT`]): the closures cached in function
+/// objects are not trusted.
+static ANY_NO_DIRECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// [`direct_closure`] without the cache; caches a closure that stays valid for the function
+/// object (its chunk never changes), tagged when `f.arguments` reflection could reach it.
+#[cold]
+#[inline(never)]
+fn resolve_direct_slow(u: &crate::value::UserCallable) -> Option<*const Closure<JsLang>> {
+    if NO_DIRECT.with(|c| c.get()) {
+        return None;
+    }
     let Some(Some(chunk)) = u.func.code.get() else {
         return None;
     };
@@ -189,8 +213,8 @@ pub(crate) fn direct_closure(o: &crate::value::Gc) -> Option<&Closure<JsLang>> {
     if u.env.try_borrow().map_or(true, |e| e.under_with()) {
         return None;
     }
-    // SAFETY: the closure lives in the chunk the function object holds, alive while `o` is.
-    Some(unsafe { &*c })
+    u.direct.set((c as usize | chunk.reflect_args as usize) as *const u8);
+    Some(c)
 }
 
 /// [`Lang::frame_enter`](lumen_vm::bytecode::Lang::frame_enter) for JS: a frame pushed by a
@@ -201,18 +225,37 @@ pub(crate) fn direct_closure(o: &crate::value::Gc) -> Option<&Closure<JsLang>> {
 /// is empty) was set up by its caller.
 pub(crate) fn enter_direct(i: &mut Interp, th: &mut JsThread, at: FrameEntry) -> Result<(), Abrupt> {
     use crate::interpreter::frames::{NO_SITE, SITE_PC};
+    use translate::{FN_ARROW, FN_KNOWN, FN_STRICT};
     let fo = match th.slot(at.func) {
-        Value::Obj(o) => o.clone(),
+        Value::Obj(o) => o as *const crate::value::Gc,
         _ => return Ok(()),
     };
-    let fn_ptr = crate::value::Gc::as_ptr(&fo) as usize;
-    let (strict, arrow, env0) = {
+    // SAFETY: the callee slot holds the function for the whole call; nothing below writes it.
+    let fo = unsafe { &*fo };
+    let fn_ptr = crate::value::Gc::as_ptr(fo) as usize;
+    let (data, caller_site) = {
+        let mut fr = th.frames();
+        let me = fr.next().expect("the entered frame");
+        let site = fr
+            .next()
+            .and_then(|c| c.proto.data.call_site(c.pc))
+            .map_or(NO_SITE, |p| SITE_PC | p as u32);
+        (&me.proto.data as *const translate::Data, site)
+    };
+    // SAFETY: the chunk owns the callee's prototype, alive while its frame is.
+    let data = unsafe { &*data };
+    let env0 = {
         let b = fo.borrow();
         let crate::value::Callable::User(u) = &b.call else {
             unreachable!("a direct callee is a compiled function")
         };
-        (u.func.is_strict, u.func.is_arrow, u.env.clone())
+        if data.fn_flags.get() == 0 {
+            let f = FN_KNOWN | if u.func.is_strict { FN_STRICT } else { 0 } | if u.func.is_arrow { FN_ARROW } else { 0 };
+            data.fn_flags.set(f);
+        }
+        u.env.clone()
     };
+    let (strict, arrow) = (data.fn_flags.get() & FN_STRICT != 0, data.fn_flags.get() & FN_ARROW != 0);
     let construct = std::mem::take(&mut i.vm_shared.construct_next);
     if !construct && !i.class_info.is_empty() && i.class_info.contains_key(&fn_ptr) {
         let name = match &fo.borrow().call {
@@ -223,7 +266,7 @@ pub(crate) fn enter_direct(i: &mut Interp, th: &mut JsThread, at: FrameEntry) ->
         return Err(i.throw("TypeError", &msg));
     }
     i.depth += 1;
-    if i.depth > i.max_depth || i.stack_guard() {
+    if lumen_vm::exec::over_depth(i.depth, i.max_depth, &mut i.depth_limit) {
         i.depth -= 1;
         return Err(i.throw("RangeError", "Maximum call stack size exceeded"));
     }
@@ -231,17 +274,7 @@ pub(crate) fn enter_direct(i: &mut Interp, th: &mut JsThread, at: FrameEntry) ->
         i.depth -= 1;
         return Err(e);
     }
-    let (chunk, caller_site) = {
-        let mut fr = th.frames();
-        let me = fr.next().expect("the entered frame");
-        let site = fr
-            .next()
-            .and_then(|c| c.proto.data.call_site(c.pc))
-            .map_or(NO_SITE, |p| SITE_PC | p as u32);
-        (me.proto.data.chunk as *const Chunk, site)
-    };
-    // SAFETY: the chunk owns the callee's prototype, alive while its frame is.
-    let chunk = unsafe { &*chunk };
+    let chunk = data.chunk();
     let this_in = std::mem::take(&mut th.window_mut(at.func - 1, at.func)[0]);
     let saved_ctor;
     let mut saved_nt = None;
@@ -255,7 +288,6 @@ pub(crate) fn enter_direct(i: &mut Interp, th: &mut JsThread, at: FrameEntry) ->
             saved_nt = Some(std::mem::replace(&mut i.new_target, Value::Undefined));
         }
     }
-    drop(fo);
     super::jit::sync_frames(i);
     i.fn_frames.push(crate::interpreter::FnFrame {
         fn_ptr,
