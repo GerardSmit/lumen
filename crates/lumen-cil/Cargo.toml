@@ -21,4 +21,7 @@ lumen-bind = { path = "../lumen-bind" }
 lumen-common = { path = "../lumen-common" }
 lumen-os = { path = "../lumen-os" }
 lumen-vm = { path = "../lumen-vm" }
+libm = "0.2"
+memchr = "2"
+web-time = "1"
 cildec = { version = "0.1", default-features = false, features = ["std"] }
