@@ -613,7 +613,7 @@ impl Interp {
                 let g = super::globals_of(cx.closure);
                 let mut found = t!(self.mapping_lookup(&mapping, &name));
                 if found.is_none() {
-                    found = dict_get_name(&g, &name).or_else(|| dict_get_name(&self.builtins, &name));
+                    found = t!(self.load_global(&g, &name));
                 }
                 match found {
                     Some(v) => set!(a, v),

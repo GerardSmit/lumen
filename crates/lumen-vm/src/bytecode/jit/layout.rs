@@ -42,6 +42,7 @@ pub(super) struct Layout {
     /// From an `Rc<Proto>` word to the prototype.
     pub rc_value: i32,
     pub p_nparams: i32,
+    pub p_bind: i32,
     pub p_max_stack: i32,
     pub p_dentry: i32,
     pub p_dconsts: i32,
@@ -115,6 +116,7 @@ pub(super) fn layout<L: Lang>() -> Layout {
         cl_upvals: i(offset_of!(Closure<L>, upvals)) + box_slice_ptr(),
         rc_value: rc_value::<Proto<L>>(),
         p_nparams: i(offset_of!(Proto<L>, nparams)),
+        p_bind: i(offset_of!(Proto<L>, bind)),
         p_max_stack: i(offset_of!(Proto<L>, max_stack)),
         p_dentry: i(p_jit + offset_of!(ProtoJit, dentry)),
         p_dconsts: i(p_jit + offset_of!(ProtoJit, dconsts)),

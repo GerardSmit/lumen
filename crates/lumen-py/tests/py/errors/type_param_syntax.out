@@ -14,4 +14,4 @@ Cannot use lambda in annotation scope within class scope
 Cannot use comprehension in annotation scope within class scope
 yield expression cannot be used within a type alias
 await expression cannot be used within a TypeVar bound
-named expression cannot be used within the definition of a generic
+named expression cannot be used within an annotation

@@ -319,6 +319,37 @@ fn flow<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> (Vec<usize>, bool) {
 /// Registers an instruction reads and those it surely overwrites (interpreter semantics, with
 /// unknowns read rather than written).
 fn use_kill<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> (RegSet, RegSet) {
+    let (u, k) = op_use_kill(p, insn, n);
+    if L::JIT_FRAME_VISIBLE && runs_code(insn) {
+        return (RegSet::all(n), k);
+    }
+    (u, k)
+}
+
+/// The instruction may run code that reads the frame ([`Lang::JIT_FRAME_VISIBLE`]).
+fn runs_code(insn: &Insn) -> bool {
+    !matches!(
+        insn.op(),
+        Some(
+            Op::Nop
+                | Op::Capture
+                | Op::Jump
+                | Op::JumpBack
+                | Op::JumpX
+                | Op::Move
+                | Op::LoadNil
+                | Op::LoadBool
+                | Op::LoadInt
+                | Op::LoadK
+                | Op::LoadKX
+                | Op::PushHandler
+                | Op::PopHandler
+                | Op::Return
+        )
+    )
+}
+
+fn op_use_kill<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> (RegSet, RegSet) {
     let mut u = RegSet::default();
     let mut k = RegSet::default();
     let Some(op) = insn.op() else {

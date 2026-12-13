@@ -306,6 +306,13 @@ pub fn assign_version(td: &TypeData) -> u32 {
     if cur != 0 {
         return cur;
     }
+    // As CPython: a tagged type's bases are tagged, so `type_modified` of an untagged base
+    // has no tagged subclass to reach.
+    for b in td.bases.borrow().iter() {
+        if let Kind::Type(bd) = &b.kind {
+            assign_version(bd);
+        }
+    }
     let tag = NEXT_TAG.with(|n| {
         let t = n.get();
         n.set(t.wrapping_add(1).max(1));

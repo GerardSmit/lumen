@@ -15,6 +15,7 @@ enum Part {
 struct Body<'a> {
     s: &'a [char],
     raw: bool,
+    template: bool,
     line: u32,
     col: u32,
     newlines: Vec<usize>,
@@ -33,7 +34,7 @@ impl Body<'_> {
 
     fn err<T>(&self, msg: impl Into<String>) -> PResult<T> {
         Err(SyntaxError {
-            msg: msg.into(),
+            msg: lexer::tstring_msg(msg.into(), self.template),
             line: self.tok_pos.line,
             col: self.tok_pos.col,
         })
@@ -81,6 +82,7 @@ impl Parser {
     pub(super) fn strings(&mut self) -> PResult<Expr> {
         let pos = self.pos();
         let (mut seen_bytes, mut seen_str, mut has_f) = (false, false, false);
+        let (mut seen_t, mut seen_plain) = (false, false);
         let mut parts: Vec<Part> = Vec::new();
         let mut bytes: Vec<u8> = Vec::new();
         loop {
@@ -88,24 +90,34 @@ impl Parser {
             match self.tok() {
                 Tok::Str(s) => {
                     seen_str = true;
+                    seen_plain = true;
                     parts.push(Part::Lit(s.to_string(), tok_pos));
                 }
                 Tok::Bytes(b) => {
                     seen_bytes = true;
+                    seen_plain = true;
                     bytes.extend_from_slice(b);
                 }
                 Tok::FStr {
                     body,
                     raw,
+                    template,
                     line,
                     col,
                 } => {
                     seen_str = true;
                     has_f = true;
-                    let (body, raw, line, col) = (body.clone(), *raw, *line, *col);
+                    if *template {
+                        seen_t = true;
+                    } else {
+                        seen_plain = true;
+                    }
+                    let (body, raw, template, line, col) =
+                        (body.clone(), *raw, *template, *line, *col);
                     let b = Body {
                         s: &body,
                         raw,
+                        template,
                         line,
                         col,
                         newlines: body
@@ -121,6 +133,12 @@ impl Parser {
                 }
                 _ => break,
             }
+            if seen_t && seen_plain {
+                return self.error_at(
+                    pos,
+                    "cannot mix t-string literals with string or bytes literals",
+                );
+            }
             if seen_bytes && seen_str {
                 return self.error_at(pos, "cannot mix bytes and nonbytes literals");
             }
@@ -131,6 +149,9 @@ impl Parser {
                 pos,
                 ExprKind::Constant(Constant::Bytes(Rc::from(bytes))),
             ));
+        }
+        if seen_t {
+            return Ok(mk(pos, ExprKind::TemplateStr(join_parts(parts))));
         }
         if has_f {
             return Ok(mk(pos, ExprKind::JoinedStr(join_parts(parts))));
@@ -209,7 +230,7 @@ impl Parser {
                 }
                 '{' => {
                     flush(&mut seg, seg_start, &mut parts)?;
-                    let (next, field) = self.fstring_field(b, i + 1)?;
+                    let (next, field) = self.fstring_field(b, i + 1, in_spec)?;
                     parts.extend(field);
                     i = next;
                 }
@@ -230,7 +251,7 @@ impl Parser {
     }
 
     /// Parses a replacement field starting just after its `{`; returns the index after `}`.
-    fn fstring_field(&mut self, b: &Body, start: usize) -> PResult<(usize, Vec<Part>)> {
+    fn fstring_field(&mut self, b: &Body, start: usize, in_spec: bool) -> PResult<(usize, Vec<Part>)> {
         let s = b.s;
         let (end, kind) = match scan_field_expr(s, start, self.depth) {
             Ok(r) => r,
@@ -268,10 +289,12 @@ impl Parser {
             j += 1;
             match s.get(j) {
                 Some(&c @ ('s' | 'r' | 'a')) => conversion = Some(c),
-                _ => {
-                    return b
-                        .err("f-string: invalid conversion character: expected 's', 'r', or 'a'")
+                Some(&c) if c != '}' && c != ':' && !c.is_whitespace() => {
+                    return b.err(format!(
+                        "f-string: invalid conversion character '{c}': expected 's', 'r', or 'a'"
+                    ))
                 }
+                _ => return b.err("f-string: missing conversion character"),
             }
             j += 1;
             while s.get(j).is_some_and(|c| c.is_whitespace()) {
@@ -292,14 +315,29 @@ impl Parser {
         if debug && conversion.is_none() && format_spec.is_none() {
             conversion = Some('r');
         }
-        parts.push(Part::Value(mk(
-            brace,
+        let kind = if b.template && !in_spec {
+            let mut text = String::new();
+            let mut in_comment = false;
+            for &c in &s[start..end] {
+                in_comment = (in_comment || c == '#') && c != '\n';
+                if !in_comment {
+                    text.push(c);
+                }
+            }
+            ExprKind::Interpolation {
+                value: Box::new(value),
+                str: Rc::from(text.as_str()),
+                conversion,
+                format_spec,
+            }
+        } else {
             ExprKind::FormattedValue {
                 value: Box::new(value),
                 conversion,
                 format_spec,
-            },
-        )));
+            }
+        };
+        parts.push(Part::Value(mk(brace, kind)));
         Ok((j + 1, parts))
     }
 

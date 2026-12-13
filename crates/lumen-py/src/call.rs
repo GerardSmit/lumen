@@ -447,9 +447,10 @@ impl Interp {
                 }
             }
         }
-        let annotations = match ann {
-            Some(Value::Obj(d)) => Some(d),
-            _ => None,
+        let (annotations, annotate) = match ann {
+            Some(Value::Obj(d)) if matches!(d.kind, Kind::Dict(_)) => (Some(d), None),
+            Some(Value::Obj(f)) => (None, Some(f)),
+            _ => (None, None),
         };
         let f = Function {
             name: RefCell::new(code.name.clone()),
@@ -460,6 +461,7 @@ impl Interp {
             kwdefaults: RefCell::new(kwdefaults),
             closure,
             annotations: RefCell::new(annotations),
+            annotate: RefCell::new(annotate),
             type_params: RefCell::new(None),
             #[cfg(feature = "shared-loop")]
             shared: Default::default(),

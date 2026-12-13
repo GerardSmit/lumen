@@ -358,6 +358,29 @@ pub trait Lang: Sized + 'static {
     ) -> Result<Self::Value, Self::Value> {
         self.get_field_slow(th, obj, name, ic)
     }
+    /// The pair a `Method` instruction stores in `R(a)` and `R(a + 1)`; by default the method and
+    /// the receiver. A language whose lookup can find a plain attribute instead (Python's
+    /// method form of `LOAD_ATTR`) returns its own pair, such as a marker that its
+    /// [`Lang::call_other`] drops before calling the attribute in `R(a + 1)`.
+    #[inline]
+    fn method_pair_fast(
+        &mut self,
+        obj: &Self::Value,
+        name: &Self::Value,
+        ic: &Cell<Self::Ic>,
+    ) -> Option<(Self::Value, Self::Value)> {
+        self.get_method_fast(obj, name, ic).map(|m| (m, obj.clone()))
+    }
+    fn method_pair_slow(
+        &mut self,
+        th: &mut Thread<Self>,
+        obj: Self::Value,
+        name: &Self::Value,
+        ic: &Cell<Self::Ic>,
+    ) -> Result<(Self::Value, Self::Value), Self::Value> {
+        let recv = obj.clone();
+        self.get_method_slow(th, obj, name, ic).map(|m| (m, recv))
+    }
     #[inline]
     fn get_global_fast(&mut self, name: &Self::Value, ic: &Cell<Self::Ic>) -> Option<Self::Value> {
         let _ = (name, ic);
@@ -608,6 +631,10 @@ pub trait Lang: Sized + 'static {
     /// Element access the language emits as IR (see [`ElemSpec`]); `None` leaves element ops
     /// to `JIT_TABLE` or their helpers.
     const JIT_ELEM: Option<ElemSpec> = None;
+    /// Code a call or helper runs may read the calling frame's registers (Python's `locals()`,
+    /// `sys._getframe().f_locals`): native code writes every unboxed register back before it,
+    /// not only the operands.
+    const JIT_FRAME_VISIBLE: bool = false;
     /// Field reads the language emits as IR from the site cache (see [`IcFieldSpec`]).
     const JIT_FIELD: Option<IcFieldSpec<Self::Ic>> = None;
     /// The closure native code calls directly for the value at the address (a function value

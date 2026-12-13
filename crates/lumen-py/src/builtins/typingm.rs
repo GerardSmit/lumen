@@ -1130,6 +1130,7 @@ impl Generic {
 
 pub fn intrinsic1(it: &mut Interp, k: u32, v: Value) -> R<Value> {
     match k {
+        INTRINSIC1_INTERPOLATION => crate::builtins::templatelib::build_interpolation(it, v),
         INTRINSIC1_TYPEVAR => Ok(Py::new(
             it,
             TypeVar {
@@ -1195,6 +1196,7 @@ pub fn intrinsic1(it: &mut Interp, k: u32, v: Value) -> R<Value> {
 
 pub fn intrinsic2(it: &mut Interp, k: u32, a: Value, b: Value) -> R<Value> {
     match k {
+        INTRINSIC2_TEMPLATE => Ok(crate::builtins::templatelib::build_template(it, a, b)),
         INTRINSIC2_TYPEVAR_WITH_BOUND | INTRINSIC2_TYPEVAR_WITH_CONSTRAINTS => {
             let constraints = k == INTRINSIC2_TYPEVAR_WITH_CONSTRAINTS;
             let data = TypeVar {

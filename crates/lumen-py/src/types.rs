@@ -347,7 +347,7 @@ impl Interp {
     }
 
     pub fn type_of_obj(&self, o: &Obj) -> Obj {
-        match &o.cls {
+        match &*o.cls {
             Some(c) => c.clone(),
             None => self.kind_type(&o.kind),
         }
@@ -487,7 +487,7 @@ impl Interp {
 
     pub fn is_exact(&self, v: &Value, t: &Obj) -> bool {
         match v {
-            Value::Obj(o) => match &o.cls {
+            Value::Obj(o) => match &*o.cls {
                 Some(c) => Obj::ptr_eq(c, t),
                 None => Obj::ptr_eq(&self.kind_type(&o.kind), t),
             },
@@ -553,7 +553,7 @@ impl Interp {
         None
     }
 
-    fn hooks_of(&self, cls: &Obj) -> u8 {
+    pub(crate) fn hooks_of(&self, cls: &Obj) -> u8 {
         let td = match &cls.kind {
             Kind::Type(td) => td,
             _ => return 0,
@@ -735,10 +735,92 @@ impl Interp {
         }
     }
 
+    /// The method form of `LOAD_ATTR`: `(function, obj)` when `obj.name` would bind a function
+    /// or method descriptor found on the type, else `(no_self, obj.name)`; `CALL_METHOD` calls
+    /// the second item when the first is the `no_self` marker.
+    pub fn get_method(&mut self, obj: &Value, name: &Obj) -> R<(Value, Value)> {
+        if let Some(m) = self.method_descr(obj, name) {
+            return Ok((m, obj.clone()));
+        }
+        let v = self.get_attr(obj, name)?;
+        Ok((Value::Obj(self.no_self.clone()), v))
+    }
+
+    /// The function or method descriptor `obj.name` would bind (nothing in the instance dict
+    /// shadows it and the type has no attribute hooks).
+    pub fn method_descr(&mut self, obj: &Value, name: &Obj) -> Option<Value> {
+        if let Value::Obj(o) = obj {
+            if matches!(o.kind, Kind::Type(_) | Kind::Module | Kind::Super(..)) {
+                return None;
+            }
+        }
+        let cls = self.type_of(obj);
+        if self.hooks_of(&cls) != 0 {
+            return None;
+        }
+        let d = self.lookup_mro_name(&cls, name)?;
+        let is_method = match &d {
+            Value::Obj(f) => match &f.kind {
+                Kind::Function(_) => true,
+                Kind::Native(nd) => nd.method,
+                _ => false,
+            },
+            _ => false,
+        };
+        if !is_method {
+            return None;
+        }
+        if let Value::Obj(o) = obj {
+            if let Some(dd) = o.dict.borrow().as_ref() {
+                if dict_get_name(dd, name).is_some() {
+                    return None;
+                }
+            }
+        }
+        let nm = name.as_str_kind().unwrap_or("");
+        if nm.starts_with("__") || !matches!(self.special_attr(obj, nm), Ok(None)) {
+            return None;
+        }
+        Some(d)
+    }
+
     fn call_getattr_hook(&mut self, obj: &Value, cls: &Obj, name: &Obj) -> R<Value> {
         let ga = self.lookup_mro(cls, "__getattr__").unwrap();
         let b = self.bind_descr(&ga, obj, cls)?;
         self.call(&b, vec![Value::Obj(name.clone())], Vec::new())
+    }
+
+    /// A module's `__annotate__` (absent: `None`) or `__annotations__` when its dict has no
+    /// such entry (PEP 649): the result of `__annotate__(VALUE)`, cached once the module has
+    /// finished initializing.
+    fn module_annotations(&mut self, d: &Obj, annotate_only: bool) -> R<Value> {
+        let annotate = dict_get_str(d, "__annotate__").unwrap_or(Value::None);
+        if annotate_only {
+            return Ok(annotate);
+        }
+        let v = if self.is_callable(&annotate) {
+            let v = self.call(&annotate, vec![Value::Int(1)], Vec::new())?;
+            if !matches!(&v, Value::Obj(o) if matches!(o.kind, Kind::Dict(_))) {
+                let t = self.type_name_of(&v);
+                return Err(self.type_error(&format!(
+                    "__annotate__ returned non-dict of type '{t}'"
+                )));
+            }
+            v
+        } else {
+            Value::dict(PyDict::new())
+        };
+        let initializing = match dict_get_str(d, "__spec__") {
+            Some(spec) if !spec.is_none() => match self.get_attr_str(&spec, "_initializing") {
+                Ok(v) => self.truthy(&v)?,
+                Err(_) => false,
+            },
+            _ => false,
+        };
+        if !initializing {
+            dict_set_str(d, "__annotations__", v.clone());
+        }
+        Ok(v)
     }
 
     pub fn generic_getattr(&mut self, obj: &Value, cls: &Obj, name: &Obj) -> R<Value> {
@@ -750,6 +832,9 @@ impl Interp {
                     let d = o.dict.borrow().clone();
                     if let Some(v) = d.as_ref().and_then(|d| dict_get_name(d, name)) {
                         return Ok(v);
+                    }
+                    if let (Some(d), "__annotations__" | "__annotate__") = (d.as_ref(), nm) {
+                        return self.module_annotations(d, nm == "__annotate__");
                     }
                     if let Some(v) = self.special_attr(obj, nm)? {
                         return Ok(v);
@@ -1024,6 +1109,14 @@ impl Interp {
                     return Ok(Some(Value::dict(pd)));
                 }
                 "__globals__" => return Ok(Some(Value::Obj(f.globals.clone()))),
+                "__builtins__" => {
+                    let b = match dict_get_str(&f.globals, "__builtins__") {
+                        Some(Value::Obj(m)) if matches!(m.kind, Kind::Module) => m.dict.borrow().clone(),
+                        Some(Value::Obj(d)) if matches!(d.kind, Kind::Dict(_)) => Some(d),
+                        _ => None,
+                    };
+                    return Ok(Some(Value::Obj(b.unwrap_or_else(|| self.builtins.clone()))));
+                }
                 "__code__" => {
                     return Ok(Some(Value::Obj(crate::bytecode::Code::object(
                         &f.code.borrow(),
@@ -1039,14 +1132,30 @@ impl Interp {
                 }
                 "__annotations__" => {
                     let a = f.annotations.borrow().clone();
-                    return Ok(Some(match a {
-                        Some(d) => Value::Obj(d),
-                        None => {
-                            let d = Object::new(Kind::Dict(RefCell::new(PyDict::new())));
-                            *f.annotations.borrow_mut() = Some(d.clone());
-                            Value::Obj(d)
+                    if let Some(d) = a {
+                        return Ok(Some(Value::Obj(d)));
+                    }
+                    let annotate = f.annotate.borrow().clone();
+                    let d = match annotate {
+                        Some(af) => {
+                            let d = self.call(&Value::Obj(af), vec![Value::Int(1)], Vec::new())?;
+                            match d {
+                                Value::Obj(d) if matches!(d.kind, Kind::Dict(_)) => d,
+                                other => {
+                                    let t = self.type_name_of(&other);
+                                    return Err(self.type_error(&format!(
+                                        "__annotate__ returned non-dict of type '{t}'"
+                                    )));
+                                }
+                            }
                         }
-                    }));
+                        None => Object::new(Kind::Dict(RefCell::new(PyDict::new()))),
+                    };
+                    *f.annotations.borrow_mut() = Some(d.clone());
+                    return Ok(Some(Value::Obj(d)));
+                }
+                "__annotate__" => {
+                    return Ok(Some(f.annotate.borrow().clone().map_or(Value::None, Value::Obj)));
                 }
                 "__type_params__" => {
                     return Ok(Some(
@@ -1254,7 +1363,7 @@ impl Interp {
                 }
                 if matches!(
                     nm,
-                    "__module__" | "__name__" | "__qualname__" | "__annotations__" | "__doc__"
+                    "__module__" | "__name__" | "__qualname__" | "__annotations__" | "__annotate__" | "__doc__"
                 ) {
                     let f = f.clone();
                     match self.get_attr_str(&f, nm) {
@@ -1292,7 +1401,7 @@ impl Interp {
             "__class__" => Ok(Some(Value::Obj(self.type_of_obj(o)))),
             "__dict__" => {
                 if matches!(o.kind, Kind::Instance) {
-                    if let Some(c) = &o.cls {
+                    if let Some(c) = &*o.cls {
                         if self.lookup_mro(c, "__slots__").is_some() {
                             if self.slots_forbid(c, "\0") {
                                 return Ok(None);
@@ -1568,7 +1677,28 @@ impl Interp {
                         self.func_event(crate::watch::FuncEvent::ModifyKwDefaults, o, Some(&v));
                     }
                     "__code__" => self.set_function_code(o, &v)?,
-                    "__annotations__" => *f.annotations.borrow_mut() = v.as_obj().cloned(),
+                    "__annotations__" => {
+                        match &v {
+                            Value::None => {}
+                            Value::Obj(d) if matches!(d.kind, Kind::Dict(_)) => {}
+                            _ => {
+                                return Err(
+                                    self.type_error("__annotations__ must be set to a dict object")
+                                )
+                            }
+                        }
+                        *f.annotations.borrow_mut() = v.as_obj().cloned();
+                        *f.annotate.borrow_mut() = None;
+                    }
+                    "__annotate__" => {
+                        if !v.is_none() && !self.is_callable(&v) {
+                            return Err(self.type_error("__annotate__ must be callable or None"));
+                        }
+                        if !v.is_none() {
+                            *f.annotations.borrow_mut() = None;
+                        }
+                        *f.annotate.borrow_mut() = v.as_obj().cloned();
+                    }
                     "__type_params__" => {
                         if v.tuple_items().is_none() {
                             return Err(self.type_error("__type_params__ must be set to a tuple"));
@@ -1584,7 +1714,7 @@ impl Interp {
             }
             Kind::Instance | Kind::Module => {
                 if nm == "__class__" {
-                    return Err(self.new_exc_str("TypeError", "__class__ assignment not supported"));
+                    return self.set_class(o, &v);
                 }
                 if matches!(o.kind, Kind::Instance)
                     && self.lookup_mro(cls, "__slots__").is_some()
@@ -1678,6 +1808,40 @@ impl Interp {
             }
         }
         out
+    }
+
+    /// `obj.__class__ = cls` for instances of classes made by `class` statements (and module
+    /// subclasses): the new class must have the same layout and `__slots__`.
+    fn set_class(&mut self, o: &Obj, v: &Value) -> R<()> {
+        let new = match v {
+            Value::Obj(c) if matches!(c.kind, Kind::Type(_)) => c.clone(),
+            _ => {
+                let t = self.tp_name_of(v);
+                return Err(self.type_error(&format!(
+                    "__class__ must be set to a class, not '{t}' object"
+                )));
+            }
+        };
+        let old = self.type_of_obj(o);
+        if !self.is_heap(&new) || !self.is_heap(&old) {
+            return Err(self.type_error(
+                "__class__ assignment only supported for mutable types or ModuleType subclasses",
+            ));
+        }
+        let slots = |c: &Obj| -> Vec<Rc<[Rc<str>]>> {
+            let Kind::Type(td) = &c.kind else { return Vec::new() };
+            td.mro.borrow().iter().filter_map(class_slots).collect()
+        };
+        if self.type_layout(&new) != self.type_layout(&old) || slots(&new) != slots(&old) {
+            let (n, m) = (self.type_name(&new), self.type_name(&old));
+            return Err(self.type_error(&format!(
+                "__class__ assignment: '{n}' object layout differs from '{m}'"
+            )));
+        }
+        if let Some(prev) = o.cls.replace(Some(new)) {
+            self.replaced_classes.push(prev);
+        }
+        Ok(())
     }
 
     fn slots_forbid(&self, cls: &Obj, name: &str) -> bool {
@@ -2114,7 +2278,7 @@ impl Interp {
             Some(meta.clone())
         };
         let ty = Object::alloc(Object {
-            cls: cls_field,
+            cls: cls_field.into(),
             dict: RefCell::new(Some(dict.clone())),
             id: std::cell::Cell::new(0),
             gc: GcCell::new(),

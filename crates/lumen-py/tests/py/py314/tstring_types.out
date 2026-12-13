@@ -1,0 +1,19 @@
+Template(strings=('ab', '', ''), interpolations=(Interpolation(1, 'x', None, ''), Interpolation(2, '', None, '')))
+Template(strings=('',), interpolations=())
+Template(strings=('', ''), interpolations=(Interpolation(1, '', None, ''),))
+Interpolation(1, 'x', 'r', 'spec') 1 x r spec
+Interpolation(5, 'e', 's', '>3')
+('value', 'expression', 'conversion', 'format_spec')
+match 1 x r spec
+(<class 'string.templatelib.Interpolation'>, (1, 'x', 'r', 'spec'))
+ValueError Interpolation() argument 'conversion' must be one of 's', 'a' or 'r'
+TypeError Interpolation() argument 'conversion' must be str, not int
+ValueError Interpolation() argument 'conversion' must be one of 's', 'a' or 'r'
+Template.__new__ *args need to be of type 'str' or 'Interpolation', got int
+Template.__new__ only accepts *args arguments
+Template ('a', 'b', 'c') (Interpolation('n', 'name', None, ''), Interpolation(3, 'value', 'r', '>4'))
+Interpolation(3, 'value', 'r', '>4')
+string.templatelib.Template[int] string.templatelib.Interpolation[str]
+no subclass: Template
+no subclass: Interpolation
+True TemplateIter ['a', Interpolation('n', 'name', None, ''), 'b', Interpolation(3, 'value', 'r', '>4'), 'c']

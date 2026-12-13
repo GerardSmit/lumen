@@ -4,7 +4,7 @@ T T [typing.Unpack[Ts]]
 1 (~T,) __main__.Stack[int] <class '__main__.Stack'> (<class 'int'>,)
 __main__.Stack[int]
 __main__.Pair[str, int] (<class 'str'>, <class 'int'>) (~KT, ~T)
-TypeError Too few arguments for <class '__main__.Pair'>; actual 1, expected 2
+TypeError Too few arguments for <class '__main__.Pair'>; actual 1, expected at least 2
 TypeError Parameters to Generic[...] must all be type variables or parameter specification variables.
 TypeError Cannot inherit from plain Generic
 True False True
@@ -20,7 +20,7 @@ Emp(name='a', id=1)
 typing.List[int] typing.Dict[str, int] typing.Tuple[int, ...] (<class 'int'>, Ellipsis)
 list[int] dict[str, int]
 typing.Tuple[typing.Unpack[Ts]] tuple[typing.Unpack[Ts]]
-{'a': <class 'int'>, 'b': <class 'str'>, 'c': typing.Optional[typing.List[int]], 'return': typing.Dict[str, typing.Any]}
+{'a': <class 'int'>, 'b': <class 'str'>, 'c': typing.List[int] | None, 'return': typing.Dict[str, typing.Any]}
 {'x': typing.ClassVar[int], 'y': typing.Final, 'z': <class '__main__.WithVars'>}
 typing.ClassVar[int]
 3 2

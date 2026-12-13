@@ -1,0 +1,19 @@
+True __annotate__
+NameError name 'Undefined' is not defined
+{'x': <class 'list'>, 'y': <class 'int'>, 'return': <class 'str'>}
+True
+STRING not implemented by the compiler
+{'a': <class 'int'>, 'b': 'str', 'd': <class 'float'>}
+False x
+{'other': <class '__main__.C'>, 'return': <class '__main__.C'>}
+{} None
+{} None
+{'a': 1} None
+{'z': 1}
+True {'x': <class 'int'>, 'y': <class 'bytes'>}
+{'a': 'Nope', 'b': <class 'int'>, 'return': 'Nada'}
+{'a': 'Nope', 'b': 'int', 'return': 'Nada'}
+{'p': 'list[int]', 'q': 'Fwd', 'r': 'Unknown | None'}
+{'v': T} {'u': U, 'w': list[T], 'return': T}
+{'a': <class 'int'>, 'return': <class 'int'>}
+{'a': <class 'int'>}

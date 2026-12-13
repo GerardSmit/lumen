@@ -690,7 +690,7 @@ impl Interp {
         if op == BinOp::Add && !inplace || op == BinOp::Add {
             let seq_left = matches!(
                 ta.as_str(),
-                "str" | "list" | "tuple" | "bytes" | "bytearray"
+                "str" | "list" | "tuple" | "bytes" | "bytearray" | "string.templatelib.Template"
             );
             if seq_left && matches!(a, Value::Obj(_)) {
                 return self.type_error(&format!(

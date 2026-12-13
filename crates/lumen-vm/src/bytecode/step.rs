@@ -490,18 +490,18 @@ pub(super) unsafe fn method<L: Lang>(
     at: impl FnOnce() -> usize,
 ) -> Done<L::Value> {
     let o = &*(*regs).add(b);
-    let m = match lang.get_method_fast(o, name, ic) {
-        Some(m) => m,
+    let (m, recv) = match lang.method_pair_fast(o, name, ic) {
+        Some(p) => p,
         None => {
             let o = o.clone();
             slow_entry(th, at());
-            let m = lang.get_method_slow(th, o, name, ic);
+            let p = lang.method_pair_slow(th, o, name, ic);
             *regs = regs_of(th);
-            m?
+            p?
         }
     };
     let r = *regs;
-    put::<L>(r.add(a + 1), copy_val::<L>(&*r.add(b)));
+    put::<L>(r.add(a + 1), recv);
     put::<L>(r.add(a), m);
     Ok(())
 }
