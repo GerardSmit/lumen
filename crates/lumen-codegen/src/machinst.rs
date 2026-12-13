@@ -232,6 +232,11 @@ pub struct VBlock {
     pub end: usize,
     pub succs: Vec<usize>,
     pub loop_depth: u32,
+    /// Rarely executed (a slow path or exit). Calls here do not block the caller-saved
+    /// registers of values live across them: the emitter saves and restores those registers
+    /// around the call instead (see [crate::regalloc::Allocation::call_saves]). Only backends
+    /// whose emitter does that set it.
+    pub cold: bool,
 }
 
 /// Lowered code for one function.

@@ -294,6 +294,7 @@ pub fn lower(
             end: l.vc.insts.len(),
             succs: vec![1],
             loop_depth: 0,
+            cold: false,
         });
     }
 
@@ -317,6 +318,7 @@ pub fn lower(
             end: l.vc.insts.len(),
             succs,
             loop_depth: cfg.loop_depth[b.index()],
+            cold: false,
         });
     }
 
