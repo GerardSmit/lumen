@@ -326,6 +326,59 @@ pub struct IcFieldSpec<I: 'static> {
     pub words: PackFns,
 }
 
+/// The cache of one direct call site in native code: the callee value it last resolved (its
+/// handle word, pinned by a clone so the word cannot come to name another object), that
+/// callee's closure and what the language keeps per site ([`Lang::jit_bind`]). A call whose
+/// callee has the cached word skips the resolve; any other value rebinds the cell (`h_bind`).
+#[repr(C)]
+pub struct CallCell<L: Lang> {
+    /// The cached callee's handle word (0: nothing bound).
+    pub(super) key: u64,
+    pub(super) closure: *const super::Closure<L>,
+    /// `*Lang::jit_call_epoch()` when the cell was bound.
+    pub(super) epoch: u32,
+    /// Rebinds so far; past [`CALL_REBINDS`] the site stays unbound (a polymorphic site
+    /// resolves each call).
+    pub(super) rebinds: u32,
+    pub(super) words: [u64; CALL_WORDS],
+    pub(super) pin: L::Value,
+}
+
+/// Words a language keeps per bound call site ([`Lang::jit_bind`]).
+pub const CALL_WORDS: usize = 4;
+/// Rebinds after which a call site stops caching its callee.
+pub(super) const CALL_REBINDS: u32 = 16;
+
+impl<L: Lang> CallCell<L> {
+    pub(super) fn new() -> Box<Self> {
+        Box::new(CallCell {
+            key: 0,
+            closure: std::ptr::null(),
+            epoch: 0,
+            rebinds: 0,
+            words: [0; CALL_WORDS],
+            pin: Default::default(),
+        })
+    }
+}
+
+/// The fast forms of a language's frame hooks for direct calls from native code
+/// (`Lang::JIT_FRAME`): leaf functions that do the common case and decline the rest.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameLeaves {
+    /// `enter(lang, words, regs, nargs) -> u32` for the frame native code just pushed at a
+    /// bound call site (`words`: the site's [`Lang::jit_bind`] words, `regs`: the frame's
+    /// register 0, the function value in the register below it, `nargs` arguments passed).
+    /// 0: it did all of `Lang::frame_enter`, and gave the parameters the call did not pass
+    /// the empty value. Nonzero: it changed nothing and the generic entry runs. It must not
+    /// run code, throw or move the register stack.
+    pub enter: unsafe extern "C" fn(*mut u8, *const u64, *mut u8, u32) -> u32,
+    /// `leave(lang) -> u32` for the innermost frame about to return in native code. 0: it did
+    /// all of `Lang::frame_leave` (for a frame whose results need no rewriting). Nonzero: it
+    /// changed nothing and the interpreter finishes the return.
+    pub leave: unsafe extern "C" fn(*mut u8) -> u32,
+}
+
 /// `Len` of a table whose `ok` fields are zero ([`TableSpec::len`]): `len(handle)` (it runs
 /// with the borrow guard passed), or a negative value to take the helper.
 #[derive(Clone, Copy, Debug)]
@@ -533,6 +586,8 @@ pub(super) struct Native {
     guarded: Vec<u32>,
     /// Per entry: the unboxed registers live there and their kinds.
     entries: Vec<Vec<(u8, analyze::Kind)>>,
+    /// The call-site caches the code reads (dropped with it).
+    _cells: Box<dyn std::any::Any>,
 }
 
 impl Native {
@@ -835,6 +890,7 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: 
         widen_pcs: j.widen_pcs.borrow().clone(),
         widen_regs: j.widen_regs.get(),
         speculate: !j.hint.eager.get(),
+        call_epoch: lang.jit_call_epoch() as usize,
     };
     let built = match translate::build(p, &hints) {
         Ok(b) => b,
@@ -930,6 +986,7 @@ fn install<L: Lang>(
                 osr: rest.osr,
                 guarded: rest.guarded,
                 entries: rest.entries,
+                _cells: rest.cells,
             })));
             if let Some(old) = old {
                 p.jit.old.borrow_mut().push(old);

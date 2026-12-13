@@ -13,7 +13,7 @@
 
 use std::cell::Cell;
 
-use super::jit::{ElemSpec, ExtJit, IcFieldSpec, JitMode, JitSpec, TableSpec};
+use super::jit::{ElemSpec, ExtJit, FrameLeaves, IcFieldSpec, JitMode, JitSpec, TableSpec, CALL_WORDS};
 use super::op::{ArithOp, CmpOp, Op};
 use super::{Closure, Insn, Proto, Thread};
 use crate::exec::{IcSlot, Suspend};
@@ -601,6 +601,22 @@ pub trait Lang: Sized + 'static {
     /// semantics": for languages whose closures sit at no fixed offset from the handle. It
     /// must agree with [`Lang::callee`]. `None` uses `CallSpec::closure`.
     const JIT_RESOLVE: Option<unsafe extern "C" fn(*const u8) -> *const u8> = None;
+    /// The fast forms of the frame hooks native code calls at direct calls and returns (see
+    /// [`FrameLeaves`]); `None` runs `frame_enter` / `frame_leave` through helpers.
+    const JIT_FRAME: Option<FrameLeaves> = None;
+    /// A direct call site at `pc` of `caller` binds its cache to `callee` (a value
+    /// [`Lang::callee`] resolved to a closure): the words `FrameLeaves::enter` gets for calls
+    /// of it from this site.
+    fn jit_bind(&mut self, callee: &Self::Value, caller: &Proto<Self>, pc: usize) -> [u64; CALL_WORDS] {
+        let _ = (callee, caller, pc);
+        [0; CALL_WORDS]
+    }
+    /// The address of a counter the language bumps whenever a value [`Lang::callee`] resolved
+    /// to a closure may no longer do so (or to another one); null when that never happens.
+    /// Call-site caches bound under an older count are rebound.
+    fn jit_call_epoch(&self) -> *const u32 {
+        std::ptr::null()
+    }
     /// Whether and when prototypes compile; read at frame entries, so keep it cheap.
     #[inline(always)]
     fn jit_mode(&self) -> JitMode {

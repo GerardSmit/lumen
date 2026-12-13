@@ -75,7 +75,20 @@ thread_local! {
 pub(crate) fn realms_changed(live: usize) {
     if live > 1 {
         NO_DIRECT.with(|c| c.set(true));
+        invalidate_direct();
     }
+}
+
+/// Bumped whenever [`direct_closure`] may answer differently for a function it resolved
+/// (`Lang::jit_call_epoch`: native call sites then resolve again).
+static CALL_EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub(crate) fn invalidate_direct() {
+    CALL_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn call_epoch() -> *const u32 {
+    CALL_EPOCH.as_ptr()
 }
 
 /// The interpreter's shared-loop state.
@@ -346,15 +359,21 @@ pub(crate) fn leave_direct(i: &mut Interp, th: &mut JsThread, ret: Option<(usize
             }
         }
     }
+    #[cfg(feature = "profiler")]
+    if i.call_trace.is_some() {
+        i.trace_exit(i.fn_frames.len());
+    }
+    leave_state(i, f);
+}
+
+/// Put back the engine state direct frame `f` (popped) saved when it was entered.
+#[inline(always)]
+fn leave_state(i: &mut Interp, f: Frame) {
     i.strict = f.saved_strict;
     i.tco_ok = f.saved_tco;
     i.in_field_init_code = f.saved_field_init;
     i.in_async_gen_body = f.saved_agb;
     let n = i.fn_frames.len() - 1;
-    #[cfg(feature = "profiler")]
-    if i.call_trace.is_some() {
-        i.trace_exit(n + 1);
-    }
     i.cur_site = i.fn_frames[n].caller_site;
     i.fn_frames.truncate(n);
     i.constructing = f.saved_ctor;
@@ -362,6 +381,145 @@ pub(crate) fn leave_direct(i: &mut Interp, th: &mut JsThread, ret: Option<(usize
         i.new_target = nt;
     }
     i.depth -= 1;
+}
+
+/// Site-word flags of [`bind_site`] (the high half of word 2; the low half is the caller's
+/// site).
+const SITE_FAST: u64 = 1 << 32;
+const SITE_STRICT: u64 = 1 << 33;
+const SITE_ARROW: u64 = 1 << 34;
+
+/// `Lang::jit_bind`: what [`enter_fast`] needs for calls of function `callee` from the `Call`
+/// at `pc` of `caller`: `[environment, function, site | flags, chunk]`. Without `SITE_FAST`
+/// (a class constructor, or a chunk whose entry builds an activation, `arguments`, a rest
+/// array or resets slots) the leaf declines every call.
+pub(super) fn bind_site(i: &Interp, callee: &Value, caller: &lumen_vm::bytecode::Proto<JsLang>, pc: usize) -> [u64; 4] {
+    use crate::interpreter::frames::{NO_SITE, SITE_PC};
+    let Value::Obj(o) = callee else { return [0; 4] };
+    let fn_ptr = crate::value::Gc::as_ptr(o) as usize;
+    let b = o.borrow();
+    let crate::value::Callable::User(u) = &b.call else { return [0; 4] };
+    let Some(Some(chunk)) = u.func.code.get() else { return [0; 4] };
+    let site = caller.data.call_site(pc).map_or(NO_SITE, |p| SITE_PC | p as u32);
+    let simple = chunk.activation_layout.is_none()
+        && chunk.arguments_slot.is_none()
+        && chunk.rest_slot.is_none()
+        && chunk.virt_base.is_none()
+        && chunk.var_force_resets.is_empty()
+        && !i.class_info.contains_key(&fn_ptr);
+    let mut w = site as u64;
+    if simple {
+        w |= SITE_FAST;
+    }
+    if u.func.is_strict {
+        w |= SITE_STRICT;
+    }
+    if u.func.is_arrow {
+        w |= SITE_ARROW;
+    }
+    [Rc::as_ptr(&u.env) as u64, fn_ptr as u64, w, Rc::as_ptr(chunk) as u64]
+}
+
+/// `FrameLeaves::enter`: [`enter_direct`] for an ordinary call of a function bound by
+/// [`bind_site`], when nothing unusual is due (a construct, the depth limit, a collector
+/// poll, a call trace); it declines otherwise, having changed nothing.
+///
+/// # Safety
+/// `lang` is the running interpreter, `words` a bound site's words, `regs` the callee
+/// frame's register 0 with the function value one register below and the receiver two.
+pub(super) unsafe extern "C" fn enter_fast(lang: *mut u8, words: *const u64, regs: *mut u8, nargs: u32) -> u32 {
+    use crate::interpreter::frames::NO_SITE;
+    let i = &mut *(lang as *mut Interp);
+    let [envp, fn_ptr, w, chunkp] = *(words as *const [u64; 4]);
+    if w & SITE_FAST == 0 || i.vm_shared.construct_next {
+        return 1;
+    }
+    #[cfg(feature = "profiler")]
+    if i.call_trace.is_some() {
+        return 1;
+    }
+    let tick = i.gc_tick.wrapping_add(1);
+    if i.depth + 1 >= i.depth_limit || tick & crate::interpreter::GC_CALL_POLL_MASK == 0 || i.terminating {
+        return 1;
+    }
+    i.gc_tick = tick;
+    i.depth += 1;
+    let (strict, arrow) = (w & SITE_STRICT != 0, w & SITE_ARROW != 0);
+    let chunk = &*(chunkp as *const Chunk);
+    let regs = regs as *mut Value;
+    let nargs = nargs as usize;
+    let saved_ctor = std::mem::replace(&mut i.constructing, false);
+    let saved_nt = if !arrow && !matches!(i.new_target, Value::Undefined) {
+        Some(std::mem::replace(&mut i.new_target, Value::Undefined))
+    } else {
+        None
+    };
+    super::jit::sync_frames(i);
+    i.fn_frames.push(crate::interpreter::FnFrame {
+        fn_ptr: fn_ptr as usize,
+        coro: i.cur_coro,
+        caller_site: w as u32,
+        strict,
+        construct: false,
+        extra: None,
+    });
+    i.cur_site = NO_SITE;
+    let this_in = std::mem::take(&mut *regs.sub(2));
+    let this_val = if chunk.uses_this() {
+        i.bind_compiled_this_flags(strict, chunk, this_in, false)
+    } else {
+        drop(this_in);
+        Value::Undefined
+    };
+    let saved_strict = std::mem::replace(&mut i.strict, strict);
+    let saved_tco = std::mem::replace(&mut i.tco_ok, strict);
+    let saved_field_init = i.in_field_init_code;
+    let saved_agb = i.in_async_gen_body;
+    if !arrow {
+        i.in_field_init_code = false;
+        i.in_async_gen_body = false;
+    }
+    let (np, ns) = (chunk.n_params, chunk.n_slots);
+    for k in np.min(nargs)..nargs.max(ns) {
+        *regs.add(k) = Value::Undefined;
+    }
+    *regs.add(ns) = this_val;
+    // SAFETY: the site pins the function, which owns the environment.
+    Rc::increment_strong_count(envp as *const std::cell::RefCell<crate::interpreter::Scope>);
+    let env = Env::from_raw(envp as *const std::cell::RefCell<crate::interpreter::Scope>);
+    i.vm_shared.frames.push(Frame {
+        chunk: chunk as *const Chunk,
+        env,
+        direct: true,
+        construct: false,
+        saved_ctor,
+        saved_strict,
+        saved_tco,
+        saved_field_init,
+        saved_agb,
+        saved_nt,
+    });
+    0
+}
+
+/// `FrameLeaves::leave`: [`leave_direct`] for a returning frame that is not a construct.
+///
+/// # Safety
+/// `lang` is the running interpreter, whose innermost shared-loop frame returns.
+pub(super) unsafe extern "C" fn leave_fast(lang: *mut u8) -> u32 {
+    let i = &mut *(lang as *mut Interp);
+    #[cfg(feature = "profiler")]
+    if i.call_trace.is_some() {
+        return 1;
+    }
+    match i.vm_shared.frames.last() {
+        Some(f) if !f.direct => return 0,
+        Some(f) if !f.construct => {}
+        _ => return 1,
+    }
+    let f = i.vm_shared.frames.pop().expect("a direct frame");
+    leave_state(i, f);
+    0
 }
 
 /// `ext::NEW_PREP` on a direct construct: the instance (`OrdinaryCreateFromConstructor` with

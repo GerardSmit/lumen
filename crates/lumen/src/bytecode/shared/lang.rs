@@ -445,6 +445,19 @@ impl Lang for JsLang {
 
     const JIT_RESOLVE: Option<unsafe extern "C" fn(*const u8) -> *const u8> = Some(resolve_direct);
 
+    const JIT_FRAME: Option<lumen_vm::bytecode::jit::FrameLeaves> = Some(lumen_vm::bytecode::jit::FrameLeaves {
+        enter: super::enter_fast,
+        leave: super::leave_fast,
+    });
+
+    fn jit_bind(&mut self, callee: &Value, caller: &lumen_vm::bytecode::Proto<Self>, pc: usize) -> [u64; 4] {
+        super::bind_site(&self.0, callee, caller, pc)
+    }
+
+    fn jit_call_epoch(&self) -> *const u32 {
+        super::call_epoch()
+    }
+
     #[cfg(feature = "jit")]
     const JIT_ELEM: Option<ElemSpec> = Some(ElemSpec {
         get: elem_get,

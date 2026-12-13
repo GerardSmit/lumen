@@ -6,7 +6,7 @@
 use std::mem::{offset_of, size_of};
 use std::rc::Rc;
 
-use super::{Ctx, Frame as JFrame, ProtoJit, Slab, Tail};
+use super::{CallCell, Ctx, Frame as JFrame, ProtoJit, Slab, Tail};
 use crate::bytecode::stack::Stack;
 use crate::bytecode::thread::{Frame, Thread};
 use crate::bytecode::{Closure, Lang, Proto};
@@ -55,6 +55,11 @@ pub(super) struct Layout {
     pub jf_chunk: i32,
     pub jf_upvals: i32,
     pub jf_raised: i32,
+    /// `CallCell`.
+    pub c_key: i32,
+    pub c_closure: i32,
+    pub c_epoch: i32,
+    pub c_words: i32,
 }
 
 /// Where a boxed slice keeps its data pointer.
@@ -122,5 +127,9 @@ pub(super) fn layout<L: Lang>() -> Layout {
         jf_chunk: i(offset_of!(JFrame<L>, chunk)),
         jf_upvals: i(tail + offset_of!(Tail, upvals)),
         jf_raised: i(tail + offset_of!(Tail, raised)),
+        c_key: i(offset_of!(CallCell<L>, key)),
+        c_closure: i(offset_of!(CallCell<L>, closure)),
+        c_epoch: i(offset_of!(CallCell<L>, epoch)),
+        c_words: i(offset_of!(CallCell<L>, words)),
     }
 }
