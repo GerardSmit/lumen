@@ -1,9 +1,9 @@
 # Expected status of tests/cs programs (`tests/conformance.rs`): `path pass|fail|skip reason`.
-arrays/array_algorithms.cs skip not implemented yet (P1)
+arrays/array_algorithms.cs pass
 arrays/array_in_loops_perf.cs pass
-arrays/array_of_structs_sorting.cs skip not implemented yet (P1)
-arrays/covariance_and_defaults.cs skip not implemented yet (P1)
-arrays/index_range.cs skip not implemented yet (P1)
+arrays/array_of_structs_sorting.cs pass
+arrays/covariance_and_defaults.cs pass
+arrays/index_range.cs pass
 arrays/multidim_jagged.cs skip not implemented yet (P1)
 async/async_enumerable.cs pass
 async/async_lambda_closure.cs pass
@@ -31,12 +31,12 @@ async/valuetask.cs pass
 async/when_all_any.cs skip not implemented yet (P1)
 async/yield_resume.cs pass
 boxing/boxed_in_collections.cs pass
-boxing/enum_boxing.cs skip not implemented yet (P1)
+boxing/enum_boxing.cs pass
 boxing/identity.cs pass
-boxing/interface_box.cs skip not implemented yet (P1)
+boxing/interface_box.cs pass
 boxing/nullable_boxing.cs skip not implemented yet (P1)
 boxing/value_mutation.cs pass
-boxing/valuetype_dispatch_and_equals.cs skip not implemented yet (P1)
+boxing/valuetype_dispatch_and_equals.cs pass
 collections/array_apis.cs pass
 collections/bitarray_misc.cs pass
 collections/collection_initializers.cs pass
@@ -76,9 +76,9 @@ ehcore/type_init.cs pass
 enums/attributes_names.cs skip not implemented yet (P1)
 enums/basic.cs skip not implemented yet (P1)
 enums/dictionary_keys.cs skip not implemented yet (P1)
-enums/flags.cs skip not implemented yet (P1)
+enums/flags.cs pass
 enums/switch_and_arithmetic.cs skip not implemented yet (P1)
-enums/underlying_types.cs skip not implemented yet (P1)
+enums/underlying_types.cs pass
 exceptions/aggregate_and_inner.cs skip not implemented yet (P1)
 exceptions/builtin_types.cs skip not implemented yet (P1)
 exceptions/checked_arith.cs pass
