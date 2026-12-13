@@ -352,7 +352,8 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
     `(fb, cells, name, obj, miss) -> address` emit the guards from the site's `IC_WAYS` cells
     and return the address of the value, and `layout` says how it is held:
     `SlotLayout::Word(PackFns)` (one NaN-boxed word: JS own properties) or `SlotLayout::Value`
-    (a 16-byte `Lang::Value`: Python dict entries). `Lang::JIT_SLOT_FIELD` serves `GetField` /
+    (a 16-byte `Lang::Value`: Python dict entries); `class` is the alias class of word loads and
+    stores (JS: its value class, so a store keeps the object's structure known). `Lang::JIT_SLOT_FIELD` serves `GetField` /
     `SetField` (`obj`: the receiver's slot), `Lang::JIT_SLOT_GLOBAL` serves `GetGlobal` (`obj`:
     the closure's upvalue array). One translator path loads and stores both layouts: a word
     read converts like any table word, a word store packs the register and releases the old
