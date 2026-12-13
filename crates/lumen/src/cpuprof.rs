@@ -7,12 +7,9 @@
 //! pending tick count. The
 //! engine thread polls that counter at the safepoints that exist in every tier
 //! (`Interp::gc_check_amortized`: function entry and bytecode backedges; `Interp::gc_check`:
-//! tree-walker loop turns and the JIT loop safepoint) and, when it is non-zero, records the
-//! current JS stack (`Interp::fn_frames` plus the JIT's pending direct-call records, as stack
-//! traces read them) into a per-engine [`Profile`]. Nothing is read from another thread.
-//!
-//! While the profiler is on, JIT loops reach their safepoint every [`JIT_BUDGET`] turns instead
-//! of every `SAFEPOINT_BUDGET`; the full collector check still runs only on every 16th of them.
+//! tree-walker loop turns and the shared loop's safepoints) and, when it is non-zero, records the
+//! current JS stack (`Interp::fn_frames`, as stack traces read them) into a per-engine
+//! [`Profile`]. Nothing is read from another thread.
 //!
 //! The sampler thread runs while at least one profile exists in the process and sleeps
 //! otherwise ([`crate::Engine::stop_cpu_profile`]); it ticks at the rate of the latest profile
@@ -59,10 +56,6 @@ const PHASE_NAMES: [&str; 7] = [
     "(idle)",
     "(lazy-parse)",
 ];
-
-/// JIT loop turns between safepoints while profiling (the low byte must stay 0, see `JitFrame`).
-pub(crate) const JIT_BUDGET: i64 = 1 << 8;
-const _: () = assert!(JIT_BUDGET & 0xff == 0);
 
 const MAX_WEIGHT: u32 = 16;
 

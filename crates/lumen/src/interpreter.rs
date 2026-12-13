@@ -2064,8 +2064,8 @@ impl Interp {
             jsx_options_loader: None,
             jsx_module_keys: Default::default(),
             module_ns: Default::default(),
-            // "jit" (and anything unrecognized) selects bytecode: native tier being rewritten;
-            // see docs/jit.md.
+            // `jit` (and anything unrecognized) selects bytecode; the shared loop's JIT policy is
+            // `Engine::set_jit_mode` / `LUMEN_VM_JIT`.
             tier: match std::env::var("LUMEN_TIER").as_deref() {
                 Ok("interp") => crate::bytecode::Tier::Interp,
                 _ => crate::bytecode::Tier::Bytecode,
