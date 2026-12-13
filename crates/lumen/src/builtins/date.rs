@@ -491,6 +491,15 @@ fn parse_iso(s: &str) -> f64 {
         }
         offset_min = zone;
     }
+    if !(1..=12).contains(&mo)
+        || !(1..=31).contains(&d)
+        || h > 24
+        || mi > 59
+        || sec > 59
+        || (h == 24 && (mi, sec, ml) != (0, 0, 0))
+    {
+        return f64::NAN;
+    }
     let base = parts_to_ms(y, mo - 1, d, h, mi, sec, ml);
     // A date-only form is UTC; a date-time without an offset is local time.
     let adjusted = match offset_min {

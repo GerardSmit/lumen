@@ -211,6 +211,9 @@ fn exponential_layout(digits: &str, e: i32) -> String {
     }
 }
 
+/// Number::toString(radix) for non-decimal radices: the shortest digit string that round-trips
+/// (V8's DoubleToRadixCString): fraction digits stop once the remaining value is below half an ulp,
+/// and integer digits beyond double precision are zeros.
 fn to_radix_string(n: f64, radix: u32) -> String {
     if n.is_nan() {
         return "NaN".to_string();
@@ -221,37 +224,63 @@ fn to_radix_string(n: f64, radix: u32) -> String {
     if n == 0.0 {
         return "0".to_string();
     }
-    let digits = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let chars = b"0123456789abcdefghijklmnopqrstuvwxyz";
     let neg = n < 0.0;
-    let x = n.abs();
-    let mut int = x.trunc() as u64;
-    // Integer part (most-significant digit first after reversal).
-    let mut ipart = Vec::new();
-    if int == 0 {
-        ipart.push(b'0');
+    let value = n.abs();
+    let radix_f = radix as f64;
+    let mut integer = value.floor();
+    let mut fraction = value - integer;
+    let mut delta = (0.5 * (f64::from_bits(value.to_bits() + 1) - value)).max(f64::from_bits(1));
+    let mut frac_digits: Vec<u8> = Vec::new();
+    if fraction >= delta {
+        loop {
+            fraction *= radix_f;
+            delta *= radix_f;
+            let digit = fraction as usize;
+            frac_digits.push(digit as u8);
+            fraction -= digit as f64;
+            if (fraction > 0.5 || (fraction == 0.5 && digit & 1 == 1)) && fraction + delta > 1.0 {
+                loop {
+                    match frac_digits.pop() {
+                        None => {
+                            integer += 1.0;
+                            break;
+                        }
+                        Some(d) if (d as u32) + 1 < radix => {
+                            frac_digits.push(d + 1);
+                            break;
+                        }
+                        Some(_) => {}
+                    }
+                }
+                break;
+            }
+            if fraction < delta {
+                break;
+            }
+        }
     }
-    while int > 0 {
-        ipart.push(digits[(int % radix as u64) as usize]);
-        int /= radix as u64;
+    let mut int_digits: Vec<u8> = Vec::new();
+    while integer >= 9007199254740992.0 {
+        integer /= radix_f;
+        int_digits.push(b'0');
     }
-    ipart.reverse();
+    loop {
+        let rem = integer % radix_f;
+        int_digits.push(chars[rem as usize]);
+        integer = (integer - rem) / radix_f;
+        if integer <= 0.0 {
+            break;
+        }
+    }
     let mut out = String::new();
     if neg {
         out.push('-');
     }
-    out.push_str(std::str::from_utf8(&ipart).unwrap());
-    // Fractional part: repeatedly multiply by the radix, emitting the integer digit each step.
-    let mut frac = x.fract();
-    if frac > 0.0 {
+    out.extend(int_digits.iter().rev().map(|&b| b as char));
+    if !frac_digits.is_empty() {
         out.push('.');
-        let mut count = 0;
-        while frac > 0.0 && count < 52 {
-            frac *= radix as f64;
-            let d = frac.trunc() as usize;
-            out.push(digits[d] as char);
-            frac -= d as f64;
-            count += 1;
-        }
+        out.extend(frac_digits.iter().map(|&d| chars[d as usize] as char));
     }
     out
 }
