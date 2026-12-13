@@ -1,6 +1,8 @@
-//! lumen-cli — run JS on the lumen runtime, node/deno style.
+//! lumen-cli — the command line for every language Lumen hosts: JS/TS (node/deno style),
+//! Python and Luau. `--lang`, the script's extension or its `#!` line picks the language (see
+//! `lang.rs`); Python and Luau run through their libraries' command lines
+//! (`lumen_py::run_main`, `lumen_luau::cli::run`). The JavaScript usage:
 //!
-//! Usage:
 //!   lumen-cli                          repl when stdin is a terminal, else eval stdin
 //!   lumen-cli repl                     repl explicitly (even when piped — for scripting it)
 //!   lumen-cli <file.js> [args...]      run a script to loop quiescence
@@ -24,6 +26,7 @@ mod aot_config;
 mod aot_runtime_plan;
 mod aot_transport;
 mod dotenv;
+mod lang;
 mod options;
 mod render;
 mod typed;
@@ -34,41 +37,49 @@ mod typed;
 #[global_allocator]
 static GLOBAL_ALLOC: lumen::fastalloc::ClassAlloc = lumen::fastalloc::ClassAlloc;
 
-/// The interpreter, the regex backtracker and the JSON/structured-clone walkers all recurse on
-/// the native stack, and a debug build's frames are several KiB each — deep enough JS recursion
-/// (well within the engine's own `MAX_EVAL_DEPTH` guard) overflows the default 8 MiB main-thread
-/// stack before the guard fires. The reservation is virtual; pages are committed as touched.
-const MAIN_STACK_BYTES: usize = lumen::MAIN_THREAD_STACK_SIZE;
-
-/// Writing past RLIMIT_FSIZE must fail with EFBIG, not kill the process with SIGXFSZ.
-#[cfg(unix)]
-fn ignore_sigxfsz() {
-    extern "C" {
-        fn signal(signum: i32, handler: usize) -> usize;
-    }
-    const SIGXFSZ: i32 = 25;
-    const SIG_IGN: usize = 1;
-    // SAFETY: installing SIG_IGN for a signal has no handler code to run.
-    unsafe {
-        signal(SIGXFSZ, SIG_IGN);
-    }
-}
-
+/// The interpreters, the regex backtracker and the JSON/structured-clone walkers all recurse on
+/// the native stack, so every language runs on a thread with the main-thread stack size.
 fn main() {
-    #[cfg(unix)]
-    ignore_sigxfsz();
-    let worker = std::thread::Builder::new()
-        .name("lumen-main".to_string())
-        .stack_size(MAIN_STACK_BYTES)
-        .spawn(real_main)
-        .expect("spawn main thread");
-    if worker.join().is_err() {
-        std::process::exit(1);
+    let code = lumen_os::thread::run_on_main_stack("lumen-main", real_main);
+    std::process::exit(code.unwrap_or(1));
+}
+
+fn real_main() -> i32 {
+    let all_args: Vec<String> = std::env::args().collect();
+    if !matches!(lumen_os::embedded::blob(), Ok(None)) {
+        js_main(all_args);
+        return 0;
+    }
+    match lang::select(&all_args[1..]) {
+        Ok(lang::Selection::Help(l)) => print!("{}", lang::help_text(l)),
+        Ok(lang::Selection::Version) => println!("{}", lang::version_text(&full_version())),
+        Ok(lang::Selection::Run { lang: lang::Lang::Js, args }) => {
+            let argv0 = all_args.first().cloned().unwrap_or_else(|| "lumen".to_string());
+            js_main(std::iter::once(argv0).chain(args).collect());
+        }
+        Ok(lang::Selection::Run { lang, args }) => return run_other(lang, &args),
+        Err(message) => die(2, &format!("lumen-cli: {message}")),
+    }
+    0
+}
+
+/// Python and Luau, through their libraries' command lines; an error when this build left the
+/// language out.
+fn run_other(lang: lang::Lang, args: &[String]) -> i32 {
+    match lang {
+        #[cfg(feature = "py")]
+        lang::Lang::Py => lumen_py::run_main(args),
+        #[cfg(feature = "luau")]
+        lang::Lang::Luau => lumen_luau::cli::run(args),
+        #[allow(unreachable_patterns)]
+        other => {
+            let _ = args;
+            die(2, &format!("lumen-cli: built without {} support", other.name()))
+        }
     }
 }
 
-fn real_main() {
-    let all_args: Vec<String> = std::env::args().collect();
+fn js_main(all_args: Vec<String>) {
     match lumen_os::embedded::blob() {
         Ok(Some(blob)) => {
             let mut runtime = Runtime::new();
@@ -187,11 +198,11 @@ fn real_main() {
         die(e.status, &e.message);
     }
     if cli.help {
-        println!("usage: lumen-cli [repl | file.js [args...] | -e code] [--tier=interp|bytecode]");
+        print!("{}", lang::help_text(lang::Lang::Js));
         return;
     }
     if cli.version {
-        println!("lumen {}", full_version());
+        println!("{}", lang::version_text(&full_version()));
         return;
     }
 

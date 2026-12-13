@@ -134,8 +134,12 @@ for current numbers.
 
 ## CLI
 
-- `lumen-cli` (crate `lumen-cli`): REPL, `file.js [args]`, `-e 'code'`, `typed` analysis
-  subcommand, and the packaging entry points of `lumen-aot`.
+- `lumen-cli` (crate `lumen-cli`): the CLI for every Lumen language; JS is the default for the
+  REPL, `-e` and stdin, and any `.js .mjs .cjs .ts .mts .cts .jsx .tsx` script (or `--lang js`,
+  or a `node` shebang). REPL, `file.js [args]`, `-e 'code'`, `-p`, stdin (`-`), the `typed`
+  analysis subcommand and the packaging entry points of `lumen-aot` (JS-only). See the README's
+  "One CLI for every language". The binary becomes `lumen` once `crates/lumen` is renamed to
+  `crates/lumen-js` and the test262 host below gets its own name.
 - `lumen` (crate `lumen`, `src/bin/lumen.rs`): the minimal shell used as the test262 host;
   `lumen [--module] [--tier=interp|bytecode|jit] [--tier-threshold=N] [file.js ...]`,
   `-h` for all flags and environment variables.

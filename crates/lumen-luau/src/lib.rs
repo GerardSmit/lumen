@@ -10,6 +10,7 @@ pub mod shape;
 
 pub mod bind;
 pub mod class;
+pub mod cli;
 pub mod error;
 pub mod lang;
 pub mod number;

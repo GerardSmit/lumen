@@ -86,6 +86,28 @@ pub fn get_name() -> Option<String> {
     }
 }
 
+/// Runs a whole program (a language CLI's `main`) on a thread named `name` with
+/// [`lumen_common::stack::MAIN_THREAD_STACK_SIZE`] of stack, and returns its exit status, or
+/// `Err` when it panicked. Interpreters recurse natively, and a debug build's frames outgrow the
+/// default main-thread stack long before their depth guards fire.
+///
+/// `SIGXFSZ` is ignored (a write past `RLIMIT_FSIZE` fails with `EFBIG`) and the calling thread,
+/// which only waits, blocks asynchronous signals so process-directed ones reach the program's
+/// thread.
+pub fn run_on_main_stack<F>(name: &str, f: F) -> std::thread::Result<i32>
+where
+    F: FnOnce() -> i32 + Send + 'static,
+{
+    crate::signal::ignore_file_size_limit_signal();
+    let worker = std::thread::Builder::new()
+        .name(name.to_string())
+        .stack_size(lumen_common::stack::MAIN_THREAD_STACK_SIZE)
+        .spawn(f)
+        .expect("spawn main thread");
+    crate::signal::block_on_this_thread();
+    worker.join()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

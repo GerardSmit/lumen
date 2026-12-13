@@ -104,9 +104,18 @@ than the current VM. The heap and collector move was a replacement of Python's o
 ## CLI
 
 ```sh
-cargo build --release -p lumen-py
-lumen-py [--timeout=MS] [--max-memory=MB] [-X int_max_str_digits=N] (<script.py> | -m module | -c command) [args]
+cargo build --release -p lumen-cli
+lumen-cli script.py [args]                     # .py, or a python shebang, picks Python
+lumen-cli --lang py [options] (-c command | -e command | -m module | -) [args]
+lumen-cli --lang py                            # the REPL (stdin a terminal; else runs stdin)
+
+cargo build --release -p lumen-py              # the standalone binary, same options
+lumen-py [--timeout=MS] [--max-memory=MB] [-X int_max_str_digits=N] [-i] [<script.py> | -m module | -c command | -] [args]
 ```
+
+Both call `lumen_py::run_main`. With no script, a terminal on stdin (or `-i`) gets the REPL, a
+port of CPython's basic interactive loop; otherwise stdin runs as the script. `sys.exit(n)` is
+the exit status and an uncaught exception prints a traceback and exits with 1.
 
 Cargo features: `py-stdlib-full`, `py-stdlib-comments`, `py-stdlib-external` (read the stdlib from
 `LUMEN_PY_STDLIB`). `LUMEN_PY_STDLIB_EXCLUDE=name1,name2` adds build-time exclusions.
