@@ -38,7 +38,10 @@ fn log_bails() -> bool {
 /// and for a frame entered by a direct call (see [`enter_direct`]) the engine state it saved.
 pub(crate) struct Frame {
     chunk: *const Chunk,
-    env: Env,
+    /// Owned when `env_owned`; else the callee's own environment, which the function object in
+    /// the frame's callee slot keeps alive for the call.
+    env: std::mem::ManuallyDrop<Env>,
+    env_owned: bool,
     direct: bool,
     construct: bool,
     saved_ctor: bool,
@@ -53,7 +56,8 @@ impl Frame {
     fn root(chunk: &Chunk, env: Env) -> Frame {
         Frame {
             chunk: chunk as *const Chunk,
-            env,
+            env: std::mem::ManuallyDrop::new(env),
+            env_owned: true,
             direct: false,
             construct: false,
             saved_ctor: false,
@@ -62,6 +66,15 @@ impl Frame {
             saved_field_init: false,
             saved_agb: false,
             saved_nt: None,
+        }
+    }
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        if self.env_owned {
+            // SAFETY: an owned environment is dropped once, here.
+            unsafe { std::mem::ManuallyDrop::drop(&mut self.env) };
         }
     }
 }
@@ -225,7 +238,7 @@ fn resolve_direct_slow(u: &crate::value::UserCallable) -> Option<*const Closure<
 /// is empty) was set up by its caller.
 pub(crate) fn enter_direct(i: &mut Interp, th: &mut JsThread, at: FrameEntry) -> Result<(), Abrupt> {
     use crate::interpreter::frames::{NO_SITE, SITE_PC};
-    use translate::{FN_ARROW, FN_KNOWN, FN_STRICT};
+    use translate::{FN_ARROW, FN_PLAIN, FN_STRICT};
     let fo = match th.slot(at.func) {
         Value::Obj(o) => o as *const crate::value::Gc,
         _ => return Ok(()),
@@ -244,18 +257,33 @@ pub(crate) fn enter_direct(i: &mut Interp, th: &mut JsThread, at: FrameEntry) ->
     };
     // SAFETY: the chunk owns the callee's prototype, alive while its frame is.
     let data = unsafe { &*data };
+    // A bitwise copy of the callee's environment, owning no count: the function object keeps it.
     let env0 = {
         let b = fo.borrow();
         let crate::value::Callable::User(u) = &b.call else {
             unreachable!("a direct callee is a compiled function")
         };
         if data.fn_flags.get() == 0 {
-            let f = FN_KNOWN | if u.func.is_strict { FN_STRICT } else { 0 } | if u.func.is_arrow { FN_ARROW } else { 0 };
-            data.fn_flags.set(f);
+            data.fn_flags.set(fn_flags_of(u, data.chunk()));
         }
-        u.env.clone()
+        // SAFETY: see above; never dropped.
+        std::mem::ManuallyDrop::new(unsafe { std::ptr::read(&u.env) })
     };
-    let (strict, arrow) = (data.fn_flags.get() & FN_STRICT != 0, data.fn_flags.get() & FN_ARROW != 0);
+    let flags = data.fn_flags.get();
+    let (strict, arrow) = (flags & FN_STRICT != 0, flags & FN_ARROW != 0);
+    #[cfg(feature = "profiler")]
+    let traced = i.call_trace.is_some();
+    #[cfg(not(feature = "profiler"))]
+    let traced = false;
+    if flags & FN_PLAIN != 0
+        && !i.vm_shared.construct_next
+        && i.jit_frames == 0
+        && !traced
+        && (i.class_info.is_empty() || !i.class_info.contains_key(&fn_ptr))
+    {
+        return enter_plain(i, th, at, data.chunk(), env0, fn_ptr, caller_site, strict, arrow);
+    }
+    let env0: Env = (*env0).clone();
     let construct = std::mem::take(&mut i.vm_shared.construct_next);
     if !construct && !i.class_info.is_empty() && i.class_info.contains_key(&fn_ptr) {
         let name = match &fo.borrow().call {
@@ -344,9 +372,95 @@ pub(crate) fn enter_direct(i: &mut Interp, th: &mut JsThread, at: FrameEntry) ->
     args[ns] = this_val;
     i.vm_shared.frames.push(Frame {
         chunk: chunk as *const Chunk,
-        env,
+        env: std::mem::ManuallyDrop::new(env),
+        env_owned: true,
         direct: true,
         construct,
+        saved_ctor,
+        saved_strict,
+        saved_tco,
+        saved_field_init,
+        saved_agb,
+        saved_nt,
+    });
+    Ok(())
+}
+
+/// [`translate::Data::fn_flags`] of a function's chunk.
+fn fn_flags_of(u: &crate::value::UserCallable, chunk: &Chunk) -> u8 {
+    use translate::{FN_ARROW, FN_KNOWN, FN_PLAIN, FN_STRICT};
+    let plain = chunk.activation_layout.is_none()
+        && chunk.arguments_slot.is_none()
+        && chunk.rest_slot.is_none()
+        && chunk.virt_base.is_none()
+        && chunk.var_force_resets.is_empty();
+    FN_KNOWN
+        | if u.func.is_strict { FN_STRICT } else { 0 }
+        | if u.func.is_arrow { FN_ARROW } else { 0 }
+        | if plain { FN_PLAIN } else { 0 }
+}
+
+/// [`enter_direct`] of a call (not a construct) of a function that builds no environment,
+/// `arguments` or rest parameter and resets no slots.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn enter_plain(
+    i: &mut Interp,
+    th: &mut JsThread,
+    at: FrameEntry,
+    chunk: &Chunk,
+    env: std::mem::ManuallyDrop<Env>,
+    fn_ptr: usize,
+    caller_site: u32,
+    strict: bool,
+    arrow: bool,
+) -> Result<(), Abrupt> {
+    i.depth += 1;
+    if lumen_vm::exec::over_depth(i.depth, i.max_depth, &mut i.depth_limit) {
+        i.depth -= 1;
+        return Err(i.throw("RangeError", "Maximum call stack size exceeded"));
+    }
+    if let Err(e) = i.gc_check_amortized() {
+        i.depth -= 1;
+        return Err(e);
+    }
+    let this_in = std::mem::take(&mut th.window_mut(at.func - 1, at.func)[0]);
+    let this_val = i.bind_compiled_this_flags(strict, chunk, this_in, false);
+    let saved_ctor = std::mem::replace(&mut i.constructing, false);
+    let saved_nt = if !arrow && !matches!(i.new_target, Value::Undefined) {
+        Some(std::mem::replace(&mut i.new_target, Value::Undefined))
+    } else {
+        None
+    };
+    i.fn_frames.push(crate::interpreter::FnFrame {
+        fn_ptr,
+        coro: i.cur_coro,
+        caller_site,
+        strict,
+        construct: false,
+        extra: None,
+    });
+    i.cur_site = crate::interpreter::frames::NO_SITE;
+    let saved_strict = std::mem::replace(&mut i.strict, strict);
+    let saved_tco = std::mem::replace(&mut i.tco_ok, strict);
+    let saved_field_init = i.in_field_init_code;
+    let saved_agb = i.in_async_gen_body;
+    if !arrow {
+        i.in_field_init_code = false;
+        i.in_async_gen_body = false;
+    }
+    let (base, nargs, np, ns) = (at.base, at.nargs, chunk.n_params, chunk.n_slots);
+    let args = th.window_mut(base, base + nargs.max(ns + 1));
+    for v in &mut args[np.min(nargs)..nargs] {
+        *v = Value::Undefined;
+    }
+    args[ns] = this_val;
+    i.vm_shared.frames.push(Frame {
+        chunk: chunk as *const Chunk,
+        env,
+        env_owned: false,
+        direct: true,
+        construct: false,
         saved_ctor,
         saved_strict,
         saved_tco,
@@ -364,7 +478,7 @@ pub(crate) fn leave_direct(i: &mut Interp, th: &mut JsThread, ret: Option<(usize
     if !i.vm_shared.frames.last().is_some_and(|f| f.direct) {
         return;
     }
-    let f = i.vm_shared.frames.pop().expect("a direct frame");
+    let mut f = i.vm_shared.frames.pop().expect("a direct frame");
     if f.construct {
         if let (Some((src, n)), Some((func, base))) = (ret, th.frame_func_base()) {
             // SAFETY: the frame's chunk outlives it.
@@ -390,7 +504,7 @@ pub(crate) fn leave_direct(i: &mut Interp, th: &mut JsThread, ret: Option<(usize
     i.cur_site = i.fn_frames[n].caller_site;
     i.fn_frames.truncate(n);
     i.constructing = f.saved_ctor;
-    if let Some(nt) = f.saved_nt {
+    if let Some(nt) = f.saved_nt.take() {
         i.new_target = nt;
     }
     i.depth -= 1;

@@ -85,7 +85,7 @@ pub struct Data {
     /// The JS pc of the `Call` at each pc (`u32::MAX`: not a call).
     calls: Box<[u32]>,
     /// The function's strictness and arrow-ness, learned at its first direct entry ([`FN_KNOWN`] |
-    /// [`FN_STRICT`] | [`FN_ARROW`]; 0: not yet).
+    /// [`FN_STRICT`] | [`FN_ARROW`] | [`FN_PLAIN`]; 0: not yet).
     pub(crate) fn_flags: std::cell::Cell<u8>,
 }
 
@@ -113,6 +113,9 @@ impl Data {
 pub(crate) const FN_KNOWN: u8 = 1;
 pub(crate) const FN_STRICT: u8 = 2;
 pub(crate) const FN_ARROW: u8 = 4;
+/// No environment, `arguments`, rest parameter or slot resets to set up (see
+/// `shared::enter_plain`).
+pub(crate) const FN_PLAIN: u8 = 8;
 
 /// The constant indices every prototype starts with.
 const K_ONE: u8 = 0;

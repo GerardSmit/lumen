@@ -108,7 +108,7 @@ fn names(l: &mut JsLang, th: &mut JsThread, cx: &ExtCtx<'_, JsLang>) -> Result<E
     let f = l.0.vm_shared.frames.last().expect("a JS frame runs");
     // SAFETY: the frame's environment outlives the op; the frame stack is only pushed and
     // popped around nested runs, which restore it.
-    let env = unsafe { &*(&f.env as *const crate::interpreter::Env) };
+    let env = unsafe { &*(&*f.env as *const crate::interpreter::Env) };
     let i = &mut l.0;
     let r = match chunk.ops[jpc] {
         Op::LoadName(n, c) => chunk.load_name_ic(i, env, n, c).map(|v| th.set_slot(at, v)),
@@ -204,7 +204,7 @@ pub(super) unsafe extern "C" fn name_leaf(lang: *mut u8, proto: *const u8, pc: u
     let a = lumen_vm::bytecode::insn::a_of(w);
     let chunk = p.data.chunk();
     let Some(f) = l.0.vm_shared.frames.last() else { return 1 };
-    let env = &f.env;
+    let env: &crate::interpreter::Env = &f.env;
     let regs = regs as *mut Value;
     match chunk.ops[jpc] {
         Op::LoadName(_, c) => match chunk.name_ic_hit(&l.0, env, c) {
