@@ -35,6 +35,11 @@
 //! conditions from the header's parameters. Nothing that may trap or not return precedes it
 //! in its block or on the way (the rule of `licm`).
 //!
+//! A `stable` load (see `MemFlags`) needs only the invariant conditions leading to it: it is
+//! hoisted from any block that no unfolded branch on an invariant condition decides. A block
+//! such a branch does decide runs on every iteration or on none, so the dispatcher requires
+//! its folded conditions only when the branch goes its way.
+//!
 //! Values of the original loop reaching code both copies now reach (the exits, and the blocks
 //! the cut edges enter) get block parameters merging the two definitions.
 
@@ -73,6 +78,9 @@ struct Plan {
     replay: Vec<bool>,
     /// For an invariant block parameter of a non-header block: the value it always equals.
     rep: FastMap<Value, Value>,
+    /// By block: the unfolded branches on invariant conditions (block, successor slot) the fast
+    /// copy takes to reach it. The dispatcher requires its folded condition only under them.
+    when: Vec<Vec<(Block, usize)>>,
 }
 
 /// Version the innermost loops worth it; whether the function changed.
@@ -366,7 +374,10 @@ fn plan(func: &Function, cfg: &Cfg, lp: &Loop) -> Option<Plan> {
                     return true;
                 }
                 let (sb, sd) = canon(sa);
-                sb == a && (shi + sd <= lo || hi <= slo + sd)
+                // A store into a cell (a tagged value) clobbers the whole cell.
+                let g = func.cell(sc);
+                let (s0, s1) = ((slo + sd).div_euclid(g) * g, (shi + sd + g - 1).div_euclid(g) * g);
+                sb == a && (s1 <= lo || hi <= s0)
             })
     };
     let good = |b: Block| in_loop[b.index()] && !cut[b.index()];
@@ -555,6 +566,24 @@ fn plan(func: &Function, cfg: &Cfg, lp: &Loop) -> Option<Plan> {
             }
             x = idom[x];
         }
+        // A block on one side of an unfolded invariant branch runs only when the branch goes
+        // its way, on every iteration or on none.
+        let mut when: Vec<Vec<(Block, usize)>> = vec![Vec::new(); n];
+        for (k, &b) in order.iter().enumerate().skip(1) {
+            let d = order[idom[k]];
+            let mut w = when[d.index()].clone();
+            if let [(p, s)] = fpred[k][..] {
+                if p == idom[k] && fold[d.index()].is_none() {
+                    let t = func.terminator(d).expect("a loop block ends in a branch");
+                    if let InstData::Brif { cond, .. } = func.inst(t) {
+                        if is_inv(&inv, func.resolve(*cond)) {
+                            w.push((d, s));
+                        }
+                    }
+                }
+            }
+            when[b.index()] = w;
+        }
         // A load off that spine still runs on the first iteration when the dispatcher checks
         // the branches leading to it (the header's exit test, say): each block on the way is
         // the only one reaching the next, and none may not continue.
@@ -575,8 +604,12 @@ fn plan(func: &Function, cfg: &Cfg, lp: &Loop) -> Option<Plan> {
                 {
                     continue;
                 }
+                // A stable load needs only the invariant conditions leading to it: the
+                // dispatcher requires them outright, or runs the load under the unfolded
+                // branches that decide its block.
                 let ok = clear
                     && (spine[k]
+                        || func.mem_flags(i).stable
                         || *peeled[k].get_or_insert_with(|| {
                             peel(func, &order, &fpred, &fold, &inv, &in_loop_val, h, k, &mut guard)
                         }));
@@ -610,6 +643,9 @@ fn plan(func: &Function, cfg: &Cfg, lp: &Loop) -> Option<Plan> {
                 let data = func.inst(i);
                 if let (Some(_), InstData::Brif { cond, .. }) = (fold[b.index()], data) {
                     root(*cond, &mut need, &mut work);
+                    for &(d, _) in &when[b.index()] {
+                        root(brif_cond(func, d), &mut need, &mut work);
+                    }
                     continue;
                 }
                 let hoisted = !data.is_terminator()
@@ -693,6 +729,7 @@ fn plan(func: &Function, cfg: &Cfg, lp: &Loop) -> Option<Plan> {
             guard,
             replay,
             rep,
+            when,
         });
     }
 }
@@ -747,6 +784,19 @@ fn apply(func: &mut Function, cfg: &Cfg, lp: &Loop, plan: &Plan) {
     let mut chain = vec![ph];
     for &b in &plan.order {
         let insts = func.blocks[b.index()].insts.clone();
+        // A block some unfolded invariant branch decides has its loads run only when the
+        // branch goes its way (they may fault otherwise); what they define is zero if not.
+        let arm = &plan.when[b.index()];
+        let guarded = !arm.is_empty()
+            && insts.iter().any(|&i| {
+                plan.hoist[i.index()] && matches!(func.inst(i), InstData::Load { .. }) && !func.mem_flags(i).notrap
+            });
+        let before = cur;
+        let mut defined: Vec<Value> = Vec::new();
+        if guarded {
+            cur = func.create_block();
+            chain.push(cur);
+        }
         for &i in &insts {
             if !plan.hoist[i.index()] && !plan.replay[i.index()] {
                 continue;
@@ -759,11 +809,79 @@ fn apply(func: &mut Function, cfg: &Cfg, lp: &Loop, plan: &Plan) {
             let (old, new) = (func.results(i).to_vec(), func.results(ni).to_vec());
             for (o, nw) in old.into_iter().zip(new) {
                 pmap.insert(o, nw);
+                defined.push(o);
             }
+        }
+        if guarded {
+            let merge = func.create_block();
+            chain.push(merge);
+            let mut reached: Option<Value> = None;
+            let mut zeros = Vec::new();
+            {
+                let mut push = |func: &mut Function, data: InstData| {
+                    let i = func.make_inst(data);
+                    func.blocks[before.index()].insts.push(i);
+                    func.results(i)[0]
+                };
+                for &(d, s) in arm {
+                    let dc = get(&pmap, &plan.rep, brif_cond(func, d));
+                    let ty = func.value_type(dc);
+                    let z = push(func, InstData::Iconst { ty, imm: 0 });
+                    let cc = if s == 0 { IntCC::Ne } else { IntCC::Eq };
+                    let on = push(func, InstData::IntCmp { cc, args: [dc, z] });
+                    reached = Some(match reached {
+                        None => on,
+                        Some(r) => push(func, InstData::Binary { op: BinaryOp::Band, args: [r, on] }),
+                    });
+                }
+                for &o in &defined {
+                    let zero = zero_data(func.value_type(o));
+                    zeros.push(push(func, zero));
+                }
+            }
+            let taken: Vec<Value> = defined.iter().map(|o| pmap[o]).collect();
+            for &o in &defined {
+                let ty = func.value_type(o);
+                let p = func.append_block_param(merge, ty);
+                pmap.insert(o, p);
+            }
+            let br = func.make_inst(InstData::Brif {
+                cond: reached.expect("an arm has a deciding branch"),
+                then: BlockCall { block: cur, args: vec![] },
+                else_: BlockCall { block: merge, args: zeros },
+            });
+            func.blocks[before.index()].insts.push(br);
+            let j = func.make_inst(InstData::Jump { dest: BlockCall { block: merge, args: taken } });
+            func.blocks[cur.index()].insts.push(j);
+            cur = merge;
         }
         if let Some(slot) = plan.fold[b.index()].or(plan.guard[b.index()]) {
             let cond = brif_cond(func, b);
-            let c = get(&pmap, &plan.rep, cond);
+            let mut c = get(&pmap, &plan.rep, cond);
+            let mut slot = slot;
+            let when = if plan.fold[b.index()].is_some() { &plan.when[b.index()][..] } else { &[] };
+            if !when.is_empty() {
+                // Required only when the fast copy reaches the block: `!reached | holds`.
+                let mut push = |func: &mut Function, data: InstData| {
+                    let i = func.make_inst(data);
+                    func.blocks[cur.index()].insts.push(i);
+                    func.results(i)[0]
+                };
+                let mut is = |func: &mut Function, v: Value, slot: usize| {
+                    let ty = func.value_type(v);
+                    let z = push(func, InstData::Iconst { ty, imm: 0 });
+                    let cc = if slot == 0 { IntCC::Ne } else { IntCC::Eq };
+                    push(func, InstData::IntCmp { cc, args: [v, z] })
+                };
+                let mut ok = is(func, c, slot);
+                for &(d, s) in when {
+                    let dc = get(&pmap, &plan.rep, brif_cond(func, d));
+                    let away = is(func, dc, 1 - s);
+                    ok = push(func, InstData::Binary { op: BinaryOp::Bor, args: [ok, away] });
+                }
+                c = ok;
+                slot = 0;
+            }
             let next = func.create_block();
             let (then, else_) = if slot == 0 { (next, fail) } else { (fail, next) };
             let br = func.make_inst(InstData::Brif {
@@ -1108,14 +1226,17 @@ fn repair(func: &mut Function, lp: &Loop, vmap: &FastMap<Value, Value>, n_old: u
     }
 }
 
-fn zero_of(func: &mut Function, ty: Type) -> Value {
-    let data = match ty {
+fn zero_data(ty: Type) -> InstData {
+    match ty {
         Type::F32 => InstData::F32const { bits: 0 },
         Type::F64 => InstData::F64const { bits: 0 },
         Type::V128 => InstData::Vzero,
         t => InstData::Iconst { ty: t, imm: 0 },
-    };
-    let i = func.make_inst(data);
+    }
+}
+
+fn zero_of(func: &mut Function, ty: Type) -> Value {
+    let i = func.make_inst(zero_data(ty));
     func.results(i)[0]
 }
 
