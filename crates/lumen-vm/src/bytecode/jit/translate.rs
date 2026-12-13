@@ -875,12 +875,22 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// Release what the slots of `regs` hold and make them nil, one helper call per 64
     /// registers (an entry runs once per resume: no inline release per register).
     fn drop_slots_at_entry(&mut self, regs: &[usize]) {
+        self.call_drop_mask(regs);
+        let nil = self.spec.nil_tag;
+        for &r in regs {
+            self.store_tag(r, nil);
+        }
+    }
+
+    /// One `h_drop_mask` call per 64 registers of `regs`.
+    fn call_drop_mask(&mut self, regs: &[usize]) {
         let f = self.helper(
             helpers::h_drop_mask::<L> as helpers::HDropMask<L> as usize,
             &[PTR, Type::I32, Type::I64],
             None,
         );
-        for w in 0..4usize {
+        let words = regs.iter().max().map_or(0, |m| m / 64 + 1);
+        for w in 0..words {
             let mask = regs.iter().filter(|&&r| r / 64 == w).fold(0u64, |m, &r| m | 1u64 << (r % 64));
             if mask != 0 {
                 let base = self.i32c((w * 64) as i64);
@@ -889,9 +899,50 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
         }
         self.reload();
-        let nil = self.spec.nil_tag;
+    }
+
+    /// Release what the registers `regs` hold (and make them nil when `nil`): inline for one or
+    /// two, else one test of all their tags against the trivial ones and a single masked helper
+    /// call when any holds a counted value.
+    fn drop_regs(&mut self, regs: &[usize], nil: bool) {
+        let nil_tag = self.spec.nil_tag;
+        if regs.len() < 3 {
+            for &r in regs {
+                self.drop_reg(r);
+                if nil {
+                    self.store_tag(r, nil_tag);
+                }
+            }
+            return;
+        }
+        let s = self.slots();
+        let one = self.i64c(1);
+        let mut seen: Option<V> = None;
         for &r in regs {
-            self.store_tag(r, nil);
+            let t = self.fb.load(MemKind::I32U8, s, Self::roff(r));
+            let t = self.fb.convert(ConvOp::Uext, Type::I64, t);
+            let bit = self.fb.binary(BinaryOp::Ishl, one, t);
+            seen = Some(match seen {
+                Some(acc) => self.fb.binary(BinaryOp::Bor, acc, bit),
+                None => bit,
+            });
+        }
+        let counted = self.i64c(!self.spec.trivial as i64);
+        let hit = self.fb.binary(BinaryOp::Band, seen.expect("registers"), counted);
+        let zero = self.i64c(0);
+        let any = self.fb.icmp(IntCC::Ne, hit, zero);
+        let call = self.fb.create_block();
+        let cont = self.fb.create_block();
+        self.fb.brif(any, call, &[], cont, &[]);
+        self.fb.switch_to_block(call);
+        self.fb.mark_cold();
+        self.call_drop_mask(regs);
+        self.fb.jump(cont, &[]);
+        self.fb.switch_to_block(cont);
+        if nil {
+            for &r in regs {
+                self.store_tag(r, nil_tag);
+            }
         }
     }
 
@@ -1221,12 +1272,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         let drops: Vec<usize> = self.an.entry_drop[e].iter().filter(|&r| r < self.n()).collect();
         if e == 0 {
-            // Every call of the function passes here: the release stays inline.
-            for &r in &drops {
-                self.drop_reg(r);
-                let nil = self.spec.nil_tag;
-                self.store_tag(r, nil);
-            }
+            self.drop_regs(&drops, true);
         } else if !drops.is_empty() {
             self.drop_slots_at_entry(&drops);
         }
@@ -1412,10 +1458,9 @@ impl<L: Lang> Tr<'_, '_, L> {
             Op::LoadNil => {
                 for r in a..=a + b {
                     self.boxed(r)?;
-                    self.drop_reg(r);
-                    let nil = self.spec.nil_tag;
-                    self.store_tag(r, nil);
                 }
+                let regs: Vec<usize> = (a..=a + b).collect();
+                self.drop_regs(&regs, true);
             }
             Op::LoadBool => {
                 let v = self.i32c((b != 0) as i64);
@@ -3119,13 +3164,14 @@ impl<L: Lang> Tr<'_, '_, L> {
         };
         let join = self.fb.create_block();
         if let Some((first, count)) = writes {
+            let mut regs = Vec::new();
             for r in first as usize..(first as usize + count as usize).min(self.n()) {
                 self.boxed(r)?;
                 if r != read.reg as usize {
-                    self.drop_reg(r);
-                    self.store_tag(r, self.spec.nil_tag);
+                    regs.push(r);
                 }
             }
+            self.drop_regs(&regs, true);
         }
         match (at, w) {
             (Some(at), _) => self.value_to(read.reg as usize, at, read.slot_flags, slow, join),
@@ -3955,13 +4001,11 @@ impl<L: Lang> Tr<'_, '_, L> {
             let t = self.i32c(nil as i64);
             self.fb.store(MemKind::I32U8, s, t, -VS);
         }
-        for r in n.saturating_sub(1)..self.p.max_stack as usize {
-            if moved.contains(r) {
-                continue;
-            }
-            if self.an.dirty[self.cur].contains(r) {
-                self.drop_reg(r);
-            }
+        let clear: Vec<usize> =
+            (n.saturating_sub(1)..self.p.max_stack as usize).filter(|&r| !moved.contains(r)).collect();
+        let held: Vec<usize> = clear.iter().copied().filter(|&r| self.an.dirty[self.cur].contains(r)).collect();
+        self.drop_regs(&held, false);
+        for &r in &clear {
             self.store_tag(r, nil);
         }
         let flen = self.fb.load(PTR_MEM, th, t_flen);

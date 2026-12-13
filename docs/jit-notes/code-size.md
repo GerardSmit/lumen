@@ -20,8 +20,11 @@ not hot-path code. The sources of repeated code were:
 | `get_field_inline`: a separate nil path with its own `drop_reg` | ~100 B per site | the nil path (after the miss checks) joins the copy path |
 | Loop entries (OSR): one inline `drop_reg` per register unboxed later and dead at the header, per entry, up to 19 entries | ~90 B per register per entry | one `h_drop_mask` call per 64 registers plus one tag store per register |
 | Loop entries of loops that get no entry (they exit on every iteration or kept leaving at an unwidenable pc) | a full entry block with guards each | one shared block failing the entry |
+| Runs of 3 or more releases (fast return clearing the dirty registers, `LoadNil` ranges, entry 0, the registers an extension read writes): one inline `drop_reg` each, about 12 instructions and 4 blocks per register | ~90 B per register | `Tr::drop_regs`: load each tag, OR `1 << tag` into one word, test it against the non-trivial tags; if any hit, one cold `h_drop_mask` call per 64 registers, then the nil tag stores where the old code stored them |
 
-Entry 0 (a normal call) keeps its inline release: it runs on every call of the function.
+Runs of one or two releases stay inline (with the inline shared-handle decrement). Entry 0 (a normal
+call) uses `drop_regs`: the common case (nothing counted) costs the tag loads and one branch. The
+callee-slot releases of a fast return interleave with moves out of the registers and stay inline.
 
 ## Shared stubs
 
@@ -30,7 +33,7 @@ Entry 0 (a normal call) keeps its inline release: it runs on every call of the f
   jumps to the signature's ordinary exit tail. The deopt state is unchanged: the same registers
   are written back, with the same exit word.
 - `Tr::drop_slots_at_entry` and `helpers::h_drop_mask`: the release of a set of slots at an OSR
-  entry, as a mask per 64 registers.
+  entry, as a mask per 64 registers (`Tr::call_drop_mask`, shared with `Tr::drop_regs`).
 
 ## Estimates
 
@@ -52,5 +55,7 @@ and after.
 
 `crates/lumen-vm/tests/jit.rs`: `loop_entries_release_the_slots_of_registers_unboxed_later` (the
 OSR entry releases a string left in a register a later loop unboxes: strong count returns to one)
+`many_counted_registers_are_released_together` (a return, and a `LoadNil` range, over six registers
+holding one string: strong count returns to one, eager JIT against the interpreter),
 and `status_exits_restore_unboxed_registers` (a throw from a helper inside a loop with unboxed
 live registers hands the interpreter's handler the exact accumulator and index).
