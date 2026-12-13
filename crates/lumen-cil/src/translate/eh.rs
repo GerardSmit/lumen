@@ -38,6 +38,7 @@ pub(super) struct RegionInfo {
     pub exc_reg: u8,
     pub clauses: Vec<ClauseInfo>,
     pub stub_pc: usize,
+    pub after_push: usize,
 }
 
 #[derive(Default)]
@@ -45,6 +46,7 @@ pub(super) struct Eh {
     pub regions: Vec<RegionInfo>,
     pub conts: Vec<Vec<usize>>,
     pub pushes: Vec<(Label, usize)>,
+    pub cur: usize,
     nregs: usize,
 }
 
@@ -69,7 +71,7 @@ impl Eh {
             let pos = match regions.iter().position(|r| r.try_start == ts && r.try_end == te) {
                 Some(p) => p,
                 None => {
-                    regions.push(RegionInfo { try_start: ts, try_end: te, exc_reg: 0, clauses: Vec::new(), stub_pc: 0 });
+                    regions.push(RegionInfo { try_start: ts, try_end: te, exc_reg: 0, clauses: Vec::new(), stub_pc: 0, after_push: 0 });
                     regions.len() - 1
                 }
             };
@@ -101,7 +103,7 @@ impl Eh {
                 }
             }
         }
-        Ok(Eh { regions, conts: vec![Vec::new(); nfin], pushes: Vec::new(), nregs: reg - first_reg })
+        Ok(Eh { regions, conts: vec![Vec::new(); nfin], pushes: Vec::new(), cur: 0, nregs: reg - first_reg })
     }
 
     /// Instruction ranges `[start, end)` of filter code (between the end of the `try` block's
@@ -152,6 +154,7 @@ impl Translator<'_> {
                 let reg = self.eh.regions[ri].exc_reg;
                 let l = self.b.jump(Op::PushHandler, reg);
                 self.eh.pushes.push((l, ri));
+                self.eh.regions[ri].after_push = self.b.pc();
                 any = true;
             }
         }
@@ -161,15 +164,13 @@ impl Translator<'_> {
         Ok(())
     }
 
-    /// A branch from inside a region to the first instruction of its own `try` block would run
-    /// the region's `PushHandler` again.
-    pub(super) fn check_reentry(&self, from: usize, target: usize) -> Result<()> {
-        for r in &self.eh.regions {
-            if r.try_start == target && r.try_start <= from && from < r.try_end {
-                return Err("a branch to the start of its own try block is not supported".into());
-            }
-        }
-        Ok(())
+    /// The last region whose PushHandler a branch from rom to 	arget must skip: the ones
+    /// whose 	ry block starts at 	arget and holds rom are already pushed.
+    pub(super) fn reentered_region(&self, from: usize, target: usize) -> Option<usize> {
+        (0..self.eh.regions.len()).rev().find(|&ri| {
+            let r = &self.eh.regions[ri];
+            r.try_start == target && r.try_start <= from && from < r.try_end
+        })
     }
 
     pub(super) fn leave(&mut self, i: usize, target: usize) -> Result<()> {
@@ -201,7 +202,6 @@ impl Translator<'_> {
                 self.eh.conts[fin_id].push(at);
             }
         }
-        self.check_reentry(i, target)?;
         self.jump(i, target)?;
         self.last_def = None;
         self.reachable = false;

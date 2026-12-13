@@ -48,6 +48,7 @@ impl Translator<'_> {
                 self.last_def = None;
             }
             let ins = self.body.insns[i].clone();
+            self.eh.cur = i;
             self.cur_insn = i;
 
             self.b.line(ins.first_offset);

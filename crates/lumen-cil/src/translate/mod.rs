@@ -400,6 +400,12 @@ impl<'a> Translator<'a> {
     }
 
     fn jump_to_index(&mut self, l: Label, target: usize) -> Result<()> {
+        if self.filter.is_none() {
+            if let Some(ri) = self.reentered_region(self.eh.cur, target) {
+                let pc = self.eh.regions[ri].after_push;
+                return self.b.patch(l, pc).map_err(|e| e.to_string());
+            }
+        }
         if target < self.pc_of.len() && self.label_known(target) {
             let pc = self.pc_of[target];
             self.b.patch(l, pc).map_err(|e| e.to_string())
