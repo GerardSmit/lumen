@@ -13,9 +13,9 @@ async/cancellation.cs pass
 async/completed_task.cs pass
 async/continuations_order.cs pass
 async/custom_awaiter.cs pass
-async/exceptions.cs skip not implemented yet (P1)
-async/lock_semaphore.cs skip not implemented yet (P1)
-async/ra_basic.cs skip not implemented yet (P1)
+async/exceptions.cs pass
+async/lock_semaphore.cs pass
+async/ra_basic.cs pass
 async/ra_exceptions.cs pass
 async/ra_loops_and_locals.cs pass
 async/ra_recursion.cs pass
@@ -25,10 +25,10 @@ async/recursion_deep.cs pass
 async/sync_context_free_ordering.cs pass
 async/task_run_result.cs pass
 async/tcs.cs pass
-async/threads_join.cs skip not implemented yet (P1)
+async/threads_join.cs pass
 async/try_finally_await.cs pass
 async/valuetask.cs pass
-async/when_all_any.cs skip not implemented yet (P1)
+async/when_all_any.cs pass
 async/yield_resume.cs pass
 boxing/boxed_in_collections.cs pass
 boxing/enum_boxing.cs pass
@@ -41,7 +41,7 @@ collections/array_apis.cs pass
 collections/bitarray_misc.cs pass
 collections/collection_initializers.cs pass
 collections/custom_comparer_equality.cs pass
-collections/dictionary_basic.cs skip not implemented yet (P1)
+collections/dictionary_basic.cs pass
 collections/dictionary_insertion_order.cs pass
 collections/enumerator_patterns.cs pass
 collections/hashset.cs pass
@@ -54,8 +54,8 @@ collections/sorted_dictionary.cs pass
 corelib/math_fcalls.cs pass
 corelib/runtime_services.cs pass
 corelib/threads_handles.cs pass
-delegates/basic.cs skip not implemented yet (P1)
-delegates/begin_invoke_alternatives.cs skip not implemented yet (P1)
+delegates/basic.cs pass
+delegates/begin_invoke_alternatives.cs pass
 delegates/closure_classes.cs pass
 delegates/closures.cs pass
 delegates/custom_delegate_types.cs pass
@@ -74,12 +74,12 @@ ehcore/finally_order.cs pass
 ehcore/rethrow_filter.cs pass
 ehcore/type_init.cs pass
 enums/attributes_names.cs skip not implemented yet (P1)
-enums/basic.cs skip not implemented yet (P1)
-enums/dictionary_keys.cs skip not implemented yet (P1)
+enums/basic.cs pass
+enums/dictionary_keys.cs pass
 enums/flags.cs pass
-enums/switch_and_arithmetic.cs skip not implemented yet (P1)
+enums/switch_and_arithmetic.cs pass
 enums/underlying_types.cs pass
-exceptions/aggregate_and_inner.cs skip not implemented yet (P1)
+exceptions/aggregate_and_inner.cs pass
 exceptions/builtin_types.cs skip not implemented yet (P1)
 exceptions/checked_arith.cs pass
 exceptions/custom_exceptions.cs pass
@@ -121,7 +121,7 @@ generics/static_abstract_factory.cs pass
 generics/static_abstract.cs pass
 generics/static_per_instantiation.cs pass
 interfaces/basic.cs pass
-interfaces/default_methods.cs skip not implemented yet (P1)
+interfaces/default_methods.cs pass
 interfaces/diamond_default.cs pass
 interfaces/explicit_impl.cs pass
 interfaces/icomparable_sort.cs pass
@@ -131,7 +131,7 @@ interfaces/iequatable_hash.cs pass
 interfaces/interface_inheritance_calls.cs pass
 linq/aggregates.cs pass
 linq/custom_iterators.cs pass
-linq/deferred_execution.cs skip not implemented yet (P1)
+linq/deferred_execution.cs pass
 linq/grouping.cs pass
 linq/iterator_dispose_finally.cs pass
 linq/iterator_state_and_exceptions.cs pass
@@ -142,13 +142,13 @@ linq/to_collections_and_paging.cs pass
 linq/where_select.cs pass
 math/biginteger_and_int128.cs skip not implemented yet (P1)
 math/bit_ops_and_endian.cs pass
-math/conversions_matrix.cs skip not implemented yet (P1)
+math/conversions_matrix.cs pass
 math/decimal.cs pass
 math/float_special.cs pass
 math/integer_ops.cs pass
 math/math_functions.cs pass
 math/mathf_functions.cs pass
-math/numeric_parsing_formatting_edge.cs skip not implemented yet (P1)
+math/numeric_parsing_formatting_edge.cs pass
 objects/abstract_classes.cs pass
 objects/cast_failures.cs pass
 objects/ctor_order.cs pass
@@ -183,56 +183,56 @@ p0/statics_static_fields.cs pass
 p1objects/format_boxed.cs pass
 p1objects/mixed_copies.cs pass
 patterns/deconstruct_and_var.cs pass
-patterns/is_pattern_scoping.cs skip not implemented yet (P1)
+patterns/is_pattern_scoping.cs pass
 patterns/list_patterns.cs pass
 patterns/positional_and_tuple.cs pass
 patterns/property_patterns.cs pass
 patterns/relational_logical_const.cs pass
 patterns/switch_expr_basic.cs pass
 patterns/switch_statement_forms.cs pass
-patterns/type_and_null_patterns.cs skip not implemented yet (P1)
+patterns/type_and_null_patterns.cs pass
 pinvoke/basics.cs pass
 pinvoke/callbacks.cs pass
 pinvoke/function_pointers.cs pass
 pinvoke/marshal_api.cs pass
 pinvoke/structs.cs pass
-records/anonymous_types.cs skip not implemented yet (P1)
-records/basic.cs skip not implemented yet (P1)
-records/custom_members.cs skip not implemented yet (P1)
+records/anonymous_types.cs pass
+records/basic.cs pass
+records/custom_members.cs pass
 records/init_required.cs pass
-records/record_inheritance_equality.cs skip not implemented yet (P1)
-records/record_struct.cs skip not implemented yet (P1)
-records/with_and_nested.cs skip not implemented yet (P1)
+records/record_inheritance_equality.cs pass
+records/record_struct.cs pass
+records/with_and_nested.cs pass
 spans/marshal_and_cast.cs pass
-spans/memory_and_arraypool.cs skip not implemented yet (P1)
+spans/memory_and_arraypool.cs pass
 spans/ref_locals_returns.cs pass
 spans/ref_out_in_params.cs pass
 spans/ref_struct_user.cs pass
 spans/slicing.cs pass
-spans/span_methods.cs skip not implemented yet (P1)
+spans/span_methods.cs pass
 spans/stackalloc_basic.cs pass
 spans/unsafe_pointers.cs pass
-statics/extension_methods.cs skip not implemented yet (P1)
+statics/extension_methods.cs pass
 statics/initializers_order.cs pass
 statics/precise_cctor.cs pass
 statics/static_ctor_exception.cs pass
 statics/static_local_and_nested.cs pass
-statics/static_readonly_const.cs skip not implemented yet (P1)
+statics/static_readonly_const.cs pass
 statics/static_state.cs pass
 statics/thread_static.cs skip not implemented yet (P1)
-strings/basic_apis.cs skip not implemented yet (P1)
+strings/basic_apis.cs pass
 strings/char_apis.cs pass
 strings/comparison_ordinal.cs pass
 strings/encoding_format_invariant.cs pass
-strings/immutability_interning.cs skip not implemented yet (P1)
-strings/interpolation_formats.cs skip not implemented yet (P1)
+strings/immutability_interning.cs pass
+strings/interpolation_formats.cs pass
 strings/parse_and_convert.cs pass
 strings/raw_verbatim_escapes.cs pass
 strings/span_ops.cs pass
 strings/split_join_lines.cs pass
 strings/string_builder_and_format_perf.cs pass
 strings/string_switch_and_lookup.cs pass
-strings/stringbuilder.cs skip not implemented yet (P1)
+strings/stringbuilder.cs pass
 strings/unicode_utf8.cs pass
 structs/copy_semantics.cs pass
 structs/ctor_default.cs pass
