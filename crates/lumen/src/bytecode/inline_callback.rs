@@ -191,6 +191,11 @@ impl CbMethod {
 }
 
 const ARRAY_KEY: &str = "%InlineCb.Array%";
+
+/// Whether `f` is this realm's `Array` constructor.
+pub(crate) fn is_array_ctor(i: &Interp, f: &Gc) -> bool {
+    i.extra_protos.get(ARRAY_KEY).is_some_and(|c| Gc::ptr_eq(c, f))
+}
 const SPECIES_KEY: &str = "%InlineCb.species%";
 
 // ---------------------------------------------------------------------------------------------

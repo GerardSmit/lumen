@@ -156,6 +156,18 @@ pub(super) unsafe extern "C" fn apply_leaf(_lang: *mut u8, proto: *const u8, pc:
     u32::from(!apply_forward(regs, at, s as usize, base, chunk.n_params - base))
 }
 
+/// Whether `new callee(args)` is this realm's `new Array(..)` making the array of its arguments:
+/// not the one-Number form, which sets a length and may throw. Its prototype is always
+/// `%Array.prototype%` (`Array.prototype` is not writable).
+fn array_literal_new(i: &crate::interpreter::Interp, callee: &Value, args: &[Value]) -> bool {
+    let Value::Obj(o) = callee else { return false };
+    if matches!(args, [Value::Num(_)]) {
+        return false;
+    }
+    let native = o.try_borrow().is_ok_and(|b| matches!(b.call, crate::value::Callable::Native(_)));
+    native && crate::bytecode::inline_callback::is_array_ctor(i, o)
+}
+
 /// `ExtJit::LeafBranch` of `ext::NEW_PREP`: [`new_prep`] when no collector poll is due and
 /// the construct neither runs code nor throws (a planned constructor, or a direct one whose
 /// `prototype` is a data property); anything else declines.
@@ -182,6 +194,13 @@ pub(super) unsafe extern "C" fn new_leaf(lang: *mut u8, proto: *const u8, pc: u3
             *regs.add(k) = Value::Undefined;
         }
         *regs = Value::Obj(v);
+        return 2;
+    }
+    if array_literal_new(i, callee, std::slice::from_raw_parts(regs.add(1), argc)) {
+        i.gc_tick = tick;
+        let vals = std::slice::from_raw_parts_mut(regs.add(1), argc);
+        let v = i.make_array_iter(vals.iter_mut().map(std::mem::take));
+        *regs = v;
         return 2;
     }
     let Some(inst) = super::direct_instance_plain(i, callee) else { return 1 };
