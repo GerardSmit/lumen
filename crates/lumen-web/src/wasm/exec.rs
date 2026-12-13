@@ -200,8 +200,9 @@ impl LinearMem {
             .map(|r| (r, true))
             .or_else(|| {
                 let max = max_pages
-                    .map_or(1 << 32, |m| m as usize * PAGE_SIZE)
-                    .max(len);
+                    .map_or(1u64 << 32, |m| m as u64 * PAGE_SIZE as u64)
+                    .min(isize::MAX as u64) as usize;
+                let max = max.max(len);
                 Region::reserve(max.max(PAGE_SIZE)).map(|r| (r, false))
             });
         let (region, guarded) = region.ok_or("wasm: cannot reserve linear memory")?;

@@ -133,6 +133,13 @@ impl Runtime {
         FnPtr::Native(i)
     }
 
+    /// An instance method of a value type: its 	his is a managed pointer, which a delegate over a
+    /// boxed receiver takes into the box.
+    fn on_value_type(&self, m: MethodId) -> bool {
+        let md = self.ts.method(m);
+        !md.is_static() && matches!(self.ts.ty(md.owner).kind, TypeKind::Struct | TypeKind::Enum | TypeKind::Primitive(_))
+    }
+
     pub fn is_delegate_type(&self, t: TypeId) -> bool {
         self.ts.ty(t).kind == TypeKind::Delegate
     }
@@ -479,6 +486,10 @@ pub fn invoke(rt: &mut Runtime, th: &mut VmThread, call: NativeCall, d: Gc<Obj>)
         }
         Some(p @ (FnPtr::Method(_) | FnPtr::Native(_))) => {
             let f = func_of(rt, p)?;
+            let target = match (p, crate::objects::obj_of(&target)) {
+                (FnPtr::Method(m), Some(o)) if rt.on_value_type(m) => Value::Ptr(o.body() as usize),
+                _ => target,
+            };
             th.set_callee(&call, f);
             th.set_top(call.func + 1 + nargs + 1);
             let slots = th.slots_mut(call.func + 1, nargs + 1);

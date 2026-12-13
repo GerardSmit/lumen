@@ -11,7 +11,7 @@ use crate::bytecode::op::Op;
 use crate::bytecode::jit::analyze::{self, Kind};
 use crate::bytecode::jit::{helpers, off, ArraySpec, FieldSpec, PackFns, SlotLayout, SlotSpec, TableSpec, Width, Zero};
 use crate::bytecode::Lang;
-use crate::exec::native::{PTR, PTR_MEM};
+use crate::exec::native::{HANDLE_AS_I64, PTR, PTR_MEM, U32_AS_PTR};
 use crate::heap::BORROW_MUT;
 use crate::table::packed_vec::{PACKED_FLAT, PACKED_LEN, PACKED_PLAIN, PACKED_PTR};
 use crate::value::{PackLayoutInfo, VmValue};
@@ -140,7 +140,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         let inb = self.fb.icmp(IntCC::Ult, idx, len);
         self.guard_or(inb, slow);
         let elems = self.fb.load(PTR_MEM, h, vec + PACKED_PTR as i32);
-        let three = self.i64c(3);
+        let idx = self.i64_to_ptr(idx);
+        let three = self.ptrc(3);
         let off = self.fb.binary(BinaryOp::Ishl, idx, three);
         self.fb.binary(BinaryOp::Iadd, elems, off)
     }
@@ -267,16 +268,10 @@ impl<L: Lang> Tr<'_, '_, L> {
             let is_h = self.in_mask(handles, t);
             self.fb.brif(is_h, hb, &[], next, &[]);
             self.fb.switch_to_block(hb);
-            let t64 = self.fb.convert(ConvOp::Uext, Type::I64, t);
-            let three = self.i64c(3);
-            let o = self.fb.binary(BinaryOp::Ishl, t64, three);
-            let tbl = self.static_addr(lay.by_tag.as_ptr() as usize);
-            let at = self.fb.binary(BinaryOp::Iadd, tbl, o);
-            let tagw = self.fb.load(MemKind::I64, at, 0);
+            let w = self.handle_word(lay, r, t);
+
             let s = self.slots();
-            let p = self.fb.load(MemKind::I64, s, Self::roff(r) + PAYLOAD);
             self.rc_inc(s, Self::roff(r));
-            let w = self.fb.binary(BinaryOp::Bor, tagw, p);
             self.fb.jump(join, &[w]);
             self.fb.switch_to_block(next);
         }
@@ -505,31 +500,33 @@ impl<L: Lang> Tr<'_, '_, L> {
     fn field_entry(&mut self, fs: &FieldSpec, insn: &Insn, h: V, slow: Block) -> V {
         let k = insn.k();
         let icp = self.sym(Sym::Ic(insn.ic() as u32), self.p.ic(insn.ic()) as *const _ as i64);
-        let hint = self.fb.load(MemKind::I64U32, icp, 0);
-        let one = self.i64c(1);
+        let hint = self.fb.load(U32_AS_PTR, icp, 0);
+        let one = self.ptrc(1);
+
         let idx = self.fb.binary(BinaryOp::Isub, hint, one);
-        let cnt = self.fb.load(MemKind::I64, h, (fs.count)());
+        let cnt = self.fb.load(PTR_MEM, h, (fs.count)());
         let inb = self.fb.icmp(IntCC::Ult, idx, cnt);
         self.guard_or(inb, slow);
         let base = self.fb.load(PTR_MEM, h, (fs.entries)());
-        let sz = self.i64c(fs.entry_size as i64);
+        let sz = self.ptrc(fs.entry_size as i64);
         let off = self.fb.binary(BinaryOp::Imul, idx, sz);
         let ent = self.fb.binary(BinaryOp::Iadd, base, off);
         let kv = &self.p.consts[k];
         // SAFETY: the layout contract: the tag byte first, the handle word at the payload offset.
         let (ktag, kword) = unsafe {
             let p = kv as *const L::Value as *const u8;
-            (*p, *(p.add(PAYLOAD as usize) as *const u64))
+            (*p, *(p.add(PAYLOAD as usize) as *const usize) as u64)
         };
         let t = self.fb.load(MemKind::I32U8, ent, fs.key);
         let tok = self.is_tag(t, ktag);
         self.guard_or(tok, slow);
-        let w = self.fb.load(MemKind::I64, ent, fs.key + PAYLOAD);
+        let w = self.fb.load(HANDLE_AS_I64, ent, fs.key + PAYLOAD);
         let kw = if self.aot {
-            self.fb.load(MemKind::I64, self.consts, k as i32 * VS + PAYLOAD)
+            self.fb.load(HANDLE_AS_I64, self.consts, k as i32 * VS + PAYLOAD)
         } else {
             self.i64c(kword as i64)
         };
+
         let wok = self.fb.icmp(IntCC::Eq, w, kw);
         self.guard_or(wok, slow);
         ent
@@ -659,7 +656,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.brif(is_rc, rcb, &[], call, &[]);
         self.fb.switch_to_block(rcb);
         let (mk, ty) = if rc.wide { (MemKind::I64, Type::I64) } else { (MemKind::I32, Type::I32) };
-        let n = self.fb.load(mk, o1, rc.offset);
+        let optr = self.i64_to_ptr(o1);
+        let n = self.fb.load(mk, optr, rc.offset);
         let one = self.fb.iconst(ty, 1);
         let mut last = self.fb.icmp(IntCC::Ule, n, one);
         if rc.sticky {
@@ -671,7 +669,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.brif(last, call, &[], dec, &[]);
         self.fb.switch_to_block(dec);
         let n1 = self.fb.binary(BinaryOp::Isub, n, one);
-        self.fb.store(mk, o1, n1, rc.offset);
+        self.fb.store(mk, optr, n1, rc.offset);
         self.fb.jump(join, &[]);
         self.fb.switch_to_block(call);
         let f = self.helper(
@@ -1038,6 +1036,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 self.fb.switch_to_block(hit);
                 let rc = self.spec.rc.expect("rc spec");
                 let (mk, ty) = if rc.wide { (MemKind::I64, Type::I64) } else { (MemKind::I32, Type::I32) };
+                let ptr = self.i64_to_ptr(ptr);
                 let n = self.fb.load_with(mk, ptr, rc.offset, lumen_codegen::MemFlags::new(super::RC_CLASS));
                 let one = self.fb.iconst(ty, 1);
                 let mut last = self.fb.icmp(IntCC::Ule, n, one);
@@ -1124,18 +1123,25 @@ impl<L: Lang> Tr<'_, '_, L> {
         let hb = self.fb.create_block();
         self.fb.brif(is_h, hb, &[], miss, &[]);
         self.fb.switch_to_block(hb);
-        let t64 = self.fb.convert(ConvOp::Uext, Type::I64, t);
-        let three = self.i64c(3);
-        let o = self.fb.binary(BinaryOp::Ishl, t64, three);
+        let w = self.handle_word(lay, r, t);
+
+        self.fb.jump(join, &[w]);
+        self.fb.switch_to_block(join);
+        res
+    }
+
+    /// The word of the counted handle in boxed register `r` with tag `t` (no reference taken):
+    /// its `by_tag` word with the handle's pointer as payload.
+    fn handle_word(&mut self, lay: PackLayoutInfo, r: usize, t: V) -> V {
+        let tp = self.i32_to_ptr(t);
+        let three = self.ptrc(3);
+        let o = self.fb.binary(BinaryOp::Ishl, tp, three);
         let tbl = self.static_addr(lay.by_tag.as_ptr() as usize);
         let at = self.fb.binary(BinaryOp::Iadd, tbl, o);
         let tagw = self.fb.load(MemKind::I64, at, 0);
         let s = self.slots();
-        let p = self.fb.load(MemKind::I64, s, Self::roff(r) + PAYLOAD);
-        let w = self.fb.binary(BinaryOp::Bor, tagw, p);
-        self.fb.jump(join, &[w]);
-        self.fb.switch_to_block(join);
-        res
+        let p = self.fb.load(HANDLE_AS_I64, s, Self::roff(r) + PAYLOAD);
+        self.fb.binary(BinaryOp::Bor, tagw, p)
     }
 
     fn num_word_of(&mut self, lay: PackLayoutInfo, v: V) -> V {

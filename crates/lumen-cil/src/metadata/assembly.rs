@@ -268,6 +268,22 @@ impl Assembly {
             .collect()
     }
 
+    /// The type of the constructor of every custom attribute attached to `parent`.
+    pub fn attribute_types(&self, parent: Token) -> Vec<Token> {
+        let tables = self.md.tables();
+        let Ok(rids) = tables.custom_attributes(parent) else { return Vec::new() };
+        rids.into_iter()
+            .filter_map(|rid| {
+                let ctor = tables.custom_attribute(rid).ok()?.constructor;
+                match ctor.table()? {
+                    TableId::MemberRef => Some(tables.member_ref(ctor.rid()).ok()?.class),
+                    TableId::MethodDef => self.method_owner(ctor.rid()).map(|t| Token::new(TableId::TypeDef, t)),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
     /// The type that declares `MethodDef` `rid`.
     pub fn method_owner(&self, rid: u32) -> Option<u32> {
         let (mut lo, mut hi) = (1u32, self.type_def_count());

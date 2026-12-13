@@ -67,6 +67,12 @@ fn bit_comparable(rt: &mut Runtime, t: TypeId) -> R<bool> {
     Ok(packed == rt.ts.ty(t).obj.size.get() as usize)
 }
 
+/// The shared byte hash folded to 32 bits.
+fn bytes_hash(bytes: &[u8]) -> i32 {
+    let h = lumen_common::fasthash::hash_bytes(bytes);
+    (h ^ (h >> 32)) as i32
+}
+
 fn word(addr: usize) -> usize {
     // SAFETY: the caller addresses a field of a live struct.
     unsafe { crate::corelib::mem::read::<usize>(addr) }
@@ -121,13 +127,7 @@ fn hash_at(rt: &mut Runtime, t: TypeId, a: usize) -> R<i32> {
         let size = rt.ts.ty(t).obj.size.get() as usize;
         // SAFETY: the struct is `size` bytes.
         let bytes = unsafe { crate::corelib::mem::bytes(a, size) };
-        let mut h = 0u32;
-        for c in bytes.chunks(4) {
-            let mut w = [0u8; 4];
-            w[..c.len()].copy_from_slice(c);
-            h ^= u32::from_le_bytes(w);
-        }
-        return Ok(h as i32);
+        return Ok(bytes_hash(bytes));
     }
     for f in instance_fields(rt, t)? {
         let p = a + f.offset;
@@ -161,13 +161,7 @@ fn hash_at(rt: &mut Runtime, t: TypeId, a: usize) -> R<i32> {
             s => {
                 // SAFETY: `s.size()` bytes of a live struct.
                 let bytes = unsafe { crate::corelib::mem::bytes(p, s.size()) };
-                let mut h = 0u32;
-                for c in bytes.chunks(4) {
-                    let mut w = [0u8; 4];
-                    w[..c.len()].copy_from_slice(c);
-                    h ^= u32::from_le_bytes(w);
-                }
-                return Ok(h as i32);
+                return Ok(bytes_hash(bytes));
             }
         }
     }

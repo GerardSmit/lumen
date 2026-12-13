@@ -17,25 +17,167 @@ fn js_clock_ms() -> f64 {
 /// Browsers cap *synchronous* compilation on the main thread (Chrome: 4 KB modules), so a larger
 /// loop fails here and stays interpreted — run the engine in a Worker for the full tier.
 fn jit_instantiate(bytes: &[u8]) -> Option<u32> {
-    use js_sys::{Object, Reflect, WebAssembly};
-    use wasm_bindgen::JsCast;
-    let module = WebAssembly::Module::new(&js_sys::Uint8Array::from(bytes).into()).ok()?;
-    let table: WebAssembly::Table = wasm_bindgen::function_table().dyn_into().ok()?;
-    let env = Object::new();
-    Reflect::set(&env, &"memory".into(), &wasm_bindgen::memory()).ok()?;
-    Reflect::set(&env, &"table".into(), &table).ok()?;
-    let imports = Object::new();
-    Reflect::set(&imports, &"env".into(), &env).ok()?;
-    let instance = WebAssembly::Instance::new(&module, &imports).ok()?;
-    let entry: js_sys::Function = Reflect::get(&instance.exports(), &"f0".into())
-        .ok()?
-        .dyn_into()
-        .ok()?;
-    let index = table.grow(1).ok()?;
-    table.set(index, &entry).ok()?;
-    Some(index)
+    use std::sync::atomic::Ordering::Relaxed;
+    match instantiate(bytes) {
+        Ok(index) => {
+            JIT_MODULES.fetch_add(1, Relaxed);
+            Some(index)
+        }
+        Err(e) => {
+            JIT_FAILURES.fetch_add(1, Relaxed);
+            JIT_LAST_ERROR.with(|l| *l.borrow_mut() = format!("{e:?}"));
+            None
+        }
+    }
 }
 
+fn instantiate(bytes: &[u8]) -> Result<u32, JsValue> {
+    use js_sys::{Object, Reflect, WebAssembly};
+    use wasm_bindgen::JsCast;
+    let module = WebAssembly::Module::new(&js_sys::Uint8Array::from(bytes).into())?;
+    let table: WebAssembly::Table = wasm_bindgen::function_table().dyn_into()?;
+    let env = Object::new();
+    Reflect::set(&env, &"memory".into(), &wasm_bindgen::memory())?;
+    Reflect::set(&env, &"table".into(), &table)?;
+    let imports = Object::new();
+    Reflect::set(&imports, &"env".into(), &env)?;
+    let instance = WebAssembly::Instance::new(&module, &imports)?;
+    let entry: js_sys::Function = Reflect::get(&instance.exports(), &"f0".into())?.dyn_into()?;
+    let index = table.grow(1)?;
+    table.set(index, &entry)?;
+    Ok(index)
+}
+
+static JIT_MODULES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static JIT_FAILURES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+thread_local! {
+    static JIT_LAST_ERROR: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// JIT statistics: `{ modules, failures, lastError }` — WebAssembly modules the JIT host has
+/// instantiated (every tier, every language), modules it could not, and the last such error.
+#[wasm_bindgen(js_name = jitStats)]
+pub fn jit_stats() -> JsValue {
+    use std::sync::atomic::Ordering::Relaxed;
+    let out = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&out, &"modules".into(), &JIT_MODULES.load(Relaxed).into());
+    let _ = js_sys::Reflect::set(&out, &"failures".into(), &JIT_FAILURES.load(Relaxed).into());
+    let last = JIT_LAST_ERROR.with(|l| l.borrow().clone());
+    let _ = js_sys::Reflect::set(&out, &"lastError".into(), &last.into());
+    out.into()
+}
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = console, js_name = log)]
+    fn console_log(s: &str);
+}
+
+/// Log the shared VM's JIT decisions (compiles, failures, retirements) to `console.log`.
+#[wasm_bindgen(js_name = enableVmJitLog)]
+pub fn enable_vm_jit_log() {
+    lumen_vm::bytecode::jit::set_log_sink(console_log);
+}
+
+/// Process-wide set-up every session needs: the wall clock and the JIT host.
+fn init() {
+    lumen::set_host_clock(js_clock_ms);
+    lumen::set_wasm_jit_host(jit_instantiate);
+}
+
+/// The shared VM's JIT mode (every language on lumen-vm: Luau, the JS shared loop):
+/// "off", "on" (hot code), "eager", or "default".
+#[wasm_bindgen(js_name = setVmJit)]
+pub fn set_vm_jit(mode: &str) {
+    use lumen_vm::bytecode::jit::JitMode;
+    JitMode::set_process_default(match mode {
+        "off" | "0" => Some(JitMode::Off),
+        "on" | "1" => Some(JitMode::On),
+        "eager" => Some(JitMode::Eager),
+        _ => None,
+    });
+}
+
+/// Run JS functions compiled from now on on the shared register loop of lumen-vm (	rue) or
+/// the JS interpreter (alse).
+#[cfg(feature = "shared-loop")]
+#[wasm_bindgen(js_name = setJsSharedLoop)]
+pub fn set_js_shared_loop(on: bool) {
+    lumen::set_js_shared_loop(Some(on));
+}
+
+/// GDScript on the shared VM. Each `run` loads `src` as a fresh script (`main.gd`) on a fresh
+/// runtime, instantiates it and calls its `main()` (or `test()`).
+#[cfg(feature = "gdscript")]
+#[wasm_bindgen]
+pub struct GdSession;
+
+#[cfg(feature = "gdscript")]
+#[wasm_bindgen]
+impl GdSession {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> GdSession {
+        init();
+        GdSession
+    }
+
+    /// Returns `{ ok, error?, output }`: `output` is what the script printed.
+    pub fn run(&mut self, src: &str) -> JsValue {
+        use lumen_gdscript::value::Value;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let mut rt = lumen_gdscript::runtime::Runtime::new();
+        lumen_gdscript::host::install(&mut rt);
+        let src = src.to_string();
+        rt.loader = Some(Box::new(move |p| (p == "main.gd").then(|| src.clone())));
+        let lines = Rc::new(RefCell::new(String::new()));
+        let (o, e) = (lines.clone(), lines.clone());
+        rt.output = Box::new(move |s| {
+            o.borrow_mut().push_str(s);
+            o.borrow_mut().push('\n');
+        });
+        rt.err_output = Box::new(move |s| {
+            e.borrow_mut().push_str(s);
+            e.borrow_mut().push('\n');
+        });
+        lumen_gdscript::bind::enter(&mut rt);
+        let mut error = None;
+        match lumen_gdscript::compile::load_script(&mut rt, "main.gd") {
+            Ok(Value::Class(g)) => match lumen_gdscript::lang::instantiate(&mut rt, &g, &[]) {
+                Ok(obj) => {
+                    // SAFETY: classes are not mutably borrowed once built.
+                    let k = unsafe { lumen_gdscript::class::class_ref(&g) };
+                    if let Some(n) = ["main", "test"].into_iter().find(|n| k.methods.contains_key(*n)) {
+                        let _ = rt.call_method(&obj, n, &[]);
+                    }
+                    lumen_gdscript::cli::run_deferred(&mut rt);
+                }
+                Err(e) => error = Some(e.as_text().unwrap_or("error").to_string()),
+            },
+            Ok(_) => error = Some("not a class".into()),
+            Err(e) => error = Some(e.errors.iter().map(|(l, m)| format!("{l}: {m}")).collect::<Vec<_>>().join("\n")),
+        }
+        rt.flush_raw();
+        let failed = error.is_some() || rt.had_error;
+        drop(rt);
+        let out = js_sys::Object::new();
+        let set = |k: &str, v: &JsValue| {
+            let _ = js_sys::Reflect::set(&out, &JsValue::from_str(k), v);
+        };
+        set("ok", &JsValue::from_bool(!failed));
+        if let Some(e) = error {
+            set("error", &JsValue::from_str(&e));
+        }
+        set("output", &JsValue::from_str(&lines.borrow()));
+        out.into()
+    }
+}
+
+#[cfg(feature = "gdscript")]
+impl Default for GdSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 /// One engine realm, persistent across `eval` calls. `reset()` on the JS
 /// side is just dropping it and constructing a new one.
 #[wasm_bindgen]
@@ -47,13 +189,18 @@ pub struct Session {
 impl Session {
     #[wasm_bindgen(constructor)]
     pub fn new() -> Session {
-        lumen::set_host_clock(js_clock_ms);
-        lumen::set_wasm_jit_host(jit_instantiate);
+        init();
         let mut engine = lumen::Engine::new();
         // The $262 test harness object is meaningless for an embedder, and its agent machinery
         // needs OS threads (a trap on wasm) — drop it from the global.
         let _ = engine.eval("delete globalThis.$262;", false);
         Session { engine }
+    }
+
+    /// Turn this realm's JS JIT tiers off (alse) or back to the default (	rue).
+    #[wasm_bindgen(js_name = setJit)]
+    pub fn set_jit(&mut self, on: bool) {
+        self.engine.set_jit_mode(if on { lumen::JitMode::Hot } else { lumen::JitMode::Disabled });
     }
 
     /// Evaluate `src` as a script. Returns `{ ok, value?, error?, console: string[] }`:

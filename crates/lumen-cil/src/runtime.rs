@@ -98,6 +98,7 @@ pub struct Runtime {
     pub(crate) eh: crate::exceptions::EhState,
     /// The native being called (its name outlives the call: the function value is on the stack).
     pub(crate) native_name: *const str,
+    pub(crate) trace_natives: bool,
     pub dl: crate::delegates::State,
     pub asy: crate::async_rt::State,
     pub vt: crate::valuetypes::State,
@@ -121,6 +122,7 @@ impl Runtime {
             debug: Default::default(),
             eh: Default::default(),
             native_name: "" as *const str,
+            trace_natives: std::env::var_os("LUMEN_CIL_TRACE_NATIVES").is_some(),
             dl: Default::default(),
             asy: Default::default(),
             vt: Default::default(),
