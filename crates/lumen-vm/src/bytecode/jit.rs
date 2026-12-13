@@ -349,10 +349,11 @@ pub struct IcFieldSpec<I: 'static> {
     pub words: PackFns,
 }
 
-/// The cache of one direct call site in native code: the callee value it last resolved (its
-/// handle word, pinned by a clone so the word cannot come to name another object), that
-/// callee's closure and what the language keeps per site ([`Lang::jit_bind`]). A call whose
-/// callee has the cached word skips the resolve; any other value rebinds the cell (`h_bind`).
+/// One way of the cache of a direct call site in native code (a site has [`CALL_WAYS`]): a
+/// callee value it resolved (its handle word, pinned by a clone so the word cannot come to
+/// name another object), that callee's closure and what the language keeps per site
+/// ([`Lang::jit_bind`]). A call whose callee has a cached word skips the resolve; any other
+/// value binds a way (`h_bind`).
 #[repr(C)]
 pub struct CallCell<L: Lang> {
     /// The cached callee's handle word (0: nothing bound).
@@ -360,8 +361,8 @@ pub struct CallCell<L: Lang> {
     pub(super) closure: *const super::Closure<L>,
     /// `*Lang::jit_call_epoch()` when the cell was bound.
     pub(super) epoch: u32,
-    /// Rebinds so far; past [`CALL_REBINDS`] the site stays unbound (a polymorphic site
-    /// resolves each call).
+    /// In a site's first way: binds of the site so far; past [`CALL_REBINDS`] its ways stay
+    /// as they are (a megamorphic site resolves the other callees each call).
     pub(super) rebinds: u32,
     pub(super) words: [u64; CALL_WORDS],
     pub(super) pin: L::Value,
@@ -372,16 +373,20 @@ pub const CALL_WORDS: usize = 4;
 /// Rebinds after which a call site stops caching its callee.
 pub(super) const CALL_REBINDS: u32 = 16;
 
+/// Ways of a call site's cache.
+pub(super) const CALL_WAYS: usize = 4;
+
 impl<L: Lang> CallCell<L> {
-    pub(super) fn new() -> Box<Self> {
-        Box::new(CallCell {
+    /// The unbound ways of one site.
+    pub(super) fn site() -> Box<[Self; CALL_WAYS]> {
+        Box::new(std::array::from_fn(|_| CallCell {
             key: 0,
             closure: std::ptr::null(),
             epoch: 0,
             rebinds: 0,
             words: [0; CALL_WORDS],
             pin: Default::default(),
-        })
+        }))
     }
 }
 

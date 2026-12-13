@@ -135,25 +135,26 @@ pub(super) unsafe extern "C" fn h_enter<L: Lang>(f: *mut Frame<L>, jf: *mut Fram
     }
 }
 
-/// Bind call site cache `cell` to the callee in register `reg` (the `Call` at `pc`): the
-/// closure native code calls directly for it, or null when the call takes the generic path. A
-/// site that keeps rebinding stays unbound (its key 0) and only resolves.
-pub(super) unsafe extern "C" fn h_bind<L: Lang>(f: *mut Frame<L>, cell: *mut super::CallCell<L>, reg: u32, pc: u32) -> *const u8 {
+/// Bind a way of the call site cache `site` to the callee in register `reg` (the `Call` at
+/// `pc`): the closure native code calls directly for it, or null when the call takes the
+/// generic path. The bound way's address is left in the frame's scratch word, 0 when the site
+/// has stopped rebinding (the call only resolves).
+pub(super) unsafe extern "C" fn h_bind<L: Lang>(f: *mut Frame<L>, site: *mut super::CallCell<L>, reg: u32, pc: u32) -> *const u8 {
     let (lang, _) = parts(f);
     let v = &*(*f).slots.add(reg as usize);
     let cl = match L::callee(v) {
         Callee::Closure(c) => c as *const Closure<L>,
         _ => return std::ptr::null(),
     };
-    let c = &mut *cell;
-    if c.rebinds >= super::CALL_REBINDS {
-        if c.key != 0 {
-            c.key = 0;
-            c.pin = Default::default();
-        }
+    let scratch = &mut (*f).tail.scratch as *mut [f64; 2] as *mut usize;
+    let binds = (*site).rebinds;
+    if binds >= super::CALL_REBINDS {
+        *scratch = 0;
         return cl as *const u8;
     }
-    c.rebinds += 1;
+    (*site).rebinds = binds + 1;
+    let c = &mut *site.add(binds as usize % super::CALL_WAYS);
+    *scratch = c as *mut super::CallCell<L> as usize;
     c.key = 0;
     c.words = lang.jit_bind(v, proto(f), pc as usize);
     c.pin = v.clone();

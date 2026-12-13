@@ -537,6 +537,32 @@ impl T<'_> {
                     }
                 }
             }
+            Op::UpdateProp(n, _, kind) => {
+                let k = self.name_key(n);
+                let (obj, old, new) = (top(1), self.r(d), self.r(d + 1));
+                let (inc, mark) = match kind {
+                    UpdKind::PreInc | UpdKind::PostInc | UpdKind::IncDiscard => (V::AddK, Mark::Inc),
+                    UpdKind::PreDec | UpdKind::PostDec | UpdKind::DecDiscard => (V::SubK, Mark::Dec),
+                };
+                self.b.keyed(V::GetField, old, obj, k);
+                let post = matches!(kind, UpdKind::PostInc | UpdKind::PostDec);
+                if post {
+                    self.b.abc(V::SubK, old, old, K_ZERO);
+                    self.mark(Mark::ToNumeric);
+                }
+                self.b.abc(inc, new, old, K_ONE);
+                self.mark(mark);
+                self.b.keyed(V::SetField, new, obj, k);
+                match kind {
+                    UpdKind::PostInc | UpdKind::PostDec => {
+                        self.b.abc(V::Move, obj, old, 0);
+                    }
+                    UpdKind::PreInc | UpdKind::PreDec => {
+                        self.b.abc(V::Move, obj, new, 0);
+                    }
+                    UpdKind::IncDiscard | UpdKind::DecDiscard => {}
+                }
+            }
             Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod => {
                 let v = arith_op(ArithKind::of(&op).expect("arith")).expect("core");
                 self.b.abc(v, top(2), top(2), top(1));
