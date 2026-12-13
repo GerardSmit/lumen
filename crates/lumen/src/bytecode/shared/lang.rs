@@ -158,6 +158,7 @@ impl Lang for JsLang {
             ext::LOAD_NAME | ext::LOAD_NAME_CALL => [NONE, NONE],
             ext::STORE_NAME => [(a, 1), NONE],
             ext::NEW_PREP => [(a, b.saturating_add(1)), NONE],
+            ext::APPLY_PREP => [(a, 3), (0, p.data.s0 - 1)],
             _ => return None,
         })
     }
@@ -171,10 +172,17 @@ impl Lang for JsLang {
         let writes = match insn.opcode() {
             ext::OP => range(a, c as u16),
             ext::OP_SLOTS => range(0, a as u16 + c as u16),
-            ext::NEW_PREP => {
+            ext::APPLY_PREP => {
                 return ExtJit::Call {
-                    writes: range(a, b as u16 + 2),
+                    writes: Some((a, 255 - a)),
                     branch: Some(insn.aux2 as usize),
+                }
+            }
+            ext::NEW_PREP => {
+                return ExtJit::LeafBranch {
+                    writes: range(a, b as u16 + 2),
+                    leaf: super::ext::new_leaf,
+                    branch: insn.aux2 as usize,
                 }
             }
             ext::LOOSE_EQ | ext::LOOSE_NE => {
@@ -479,7 +487,7 @@ impl Lang for JsLang {
     }
 
     fn ext_len(op: u8, _: u32) -> usize {
-        if op == ext::NEW_PREP {
+        if op == ext::NEW_PREP || op == ext::APPLY_PREP {
             3
         } else {
             2

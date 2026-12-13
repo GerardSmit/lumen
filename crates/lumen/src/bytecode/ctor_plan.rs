@@ -656,6 +656,17 @@ pub(crate) fn construct_with_plan(
     new_target: &Value,
     args: &[Value],
 ) -> Option<Result<Value, Abrupt>> {
+    let (plan, proto) = planned(i, callee, new_target)?;
+    if let Err(e) = i.gc_check_amortized() {
+        return Some(Err(e));
+    }
+    Some(Ok(Value::Obj(plan.instantiate(proto, args))))
+}
+
+/// The plan and instance prototype [`construct_with_plan`] constructs with (its checks,
+/// before the collector poll and the allocation).
+#[inline]
+pub(crate) fn planned(i: &mut Interp, callee: &Value, new_target: &Value) -> Option<(Rc<CtorPlan>, Gc)> {
     let (Value::Obj(c), Value::Obj(nt)) = (callee, new_target) else {
         return None;
     };
@@ -684,10 +695,7 @@ pub(crate) fn construct_with_plan(
     if !plan.proto_ok(&proto) {
         return None;
     }
-    if let Err(e) = i.gc_check_amortized() {
-        return Some(Err(e));
-    }
-    Some(Ok(Value::Obj(plan.instantiate(proto, args))))
+    Some((plan, proto))
 }
 
 #[cfg(test)]

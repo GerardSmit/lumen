@@ -402,9 +402,7 @@ pub(super) fn bind_site(i: &Interp, callee: &Value, caller: &lumen_vm::bytecode:
     let Some(Some(chunk)) = u.func.code.get() else { return [0; 4] };
     let site = caller.data.call_site(pc).map_or(NO_SITE, |p| SITE_PC | p as u32);
     let simple = chunk.activation_layout.is_none()
-        && chunk.arguments_slot.is_none()
-        && chunk.rest_slot.is_none()
-        && chunk.virt_base.is_none()
+        && (chunk.virt_base.is_some() || (chunk.arguments_slot.is_none() && chunk.rest_slot.is_none()))
         && chunk.var_force_resets.is_empty()
         && !i.class_info.contains_key(&fn_ptr);
     let mut w = site as u64;
@@ -431,9 +429,16 @@ pub(super) unsafe extern "C" fn enter_fast(lang: *mut u8, words: *const u64, reg
     use crate::interpreter::frames::NO_SITE;
     let i = &mut *(lang as *mut Interp);
     let [envp, fn_ptr, w, chunkp] = *(words as *const [u64; 4]);
-    if w & SITE_FAST == 0 || i.vm_shared.construct_next {
+    if w & SITE_FAST == 0 {
         return 1;
     }
+    let chunk = &*(chunkp as *const Chunk);
+    let nargs = nargs as usize;
+    // Virtual `arguments` / rest: the count when every argument is in its slot.
+    if chunk.virt_base.is_some() && nargs > chunk.n_params {
+        return 1;
+    }
+    let construct = i.vm_shared.construct_next;
     #[cfg(feature = "profiler")]
     if i.call_trace.is_some() {
         return 1;
@@ -445,34 +450,39 @@ pub(super) unsafe extern "C" fn enter_fast(lang: *mut u8, words: *const u64, reg
     i.gc_tick = tick;
     i.depth += 1;
     let (strict, arrow) = (w & SITE_STRICT != 0, w & SITE_ARROW != 0);
-    let chunk = &*(chunkp as *const Chunk);
     let regs = regs as *mut Value;
-    let nargs = nargs as usize;
-    let saved_ctor = std::mem::replace(&mut i.constructing, false);
-    let saved_nt = if !arrow && !matches!(i.new_target, Value::Undefined) {
-        Some(std::mem::replace(&mut i.new_target, Value::Undefined))
+    let saved_ctor;
+    let mut saved_nt = None;
+    if construct {
+        i.vm_shared.construct_next = false;
+        saved_ctor = i.constructing;
+        saved_nt = Some(std::mem::replace(&mut i.new_target, (*regs.sub(1)).clone()));
+        drop(std::mem::take(&mut i.pending_new_target));
     } else {
-        None
-    };
+        saved_ctor = std::mem::replace(&mut i.constructing, false);
+        if !arrow && !matches!(i.new_target, Value::Undefined) {
+            saved_nt = Some(std::mem::replace(&mut i.new_target, Value::Undefined));
+        }
+    }
     super::jit::sync_frames(i);
     i.fn_frames.push(crate::interpreter::FnFrame {
         fn_ptr: fn_ptr as usize,
         coro: i.cur_coro,
         caller_site: w as u32,
         strict,
-        construct: false,
+        construct,
         extra: None,
     });
     i.cur_site = NO_SITE;
     let this_in = std::mem::take(&mut *regs.sub(2));
     let this_val = if chunk.uses_this() {
-        i.bind_compiled_this_flags(strict, chunk, this_in, false)
+        i.bind_compiled_this_flags(strict, chunk, this_in, construct)
     } else {
         drop(this_in);
         Value::Undefined
     };
     let saved_strict = std::mem::replace(&mut i.strict, strict);
-    let saved_tco = std::mem::replace(&mut i.tco_ok, strict);
+    let saved_tco = std::mem::replace(&mut i.tco_ok, strict && !construct);
     let saved_field_init = i.in_field_init_code;
     let saved_agb = i.in_async_gen_body;
     if !arrow {
@@ -483,6 +493,10 @@ pub(super) unsafe extern "C" fn enter_fast(lang: *mut u8, words: *const u64, reg
     for k in np.min(nargs)..nargs.max(ns) {
         *regs.add(k) = Value::Undefined;
     }
+    if let Some(base) = chunk.virt_base {
+        let s = chunk.arguments_slot.or(chunk.rest_slot).expect("virtual object slot");
+        *regs.add(s as usize) = Value::Num(nargs.saturating_sub(base as usize) as f64);
+    }
     *regs.add(ns) = this_val;
     // SAFETY: the site pins the function, which owns the environment.
     Rc::increment_strong_count(envp as *const std::cell::RefCell<crate::interpreter::Scope>);
@@ -491,7 +505,7 @@ pub(super) unsafe extern "C" fn enter_fast(lang: *mut u8, words: *const u64, reg
         chunk: chunk as *const Chunk,
         env,
         direct: true,
-        construct: false,
+        construct,
         saved_ctor,
         saved_strict,
         saved_tco,
@@ -502,20 +516,35 @@ pub(super) unsafe extern "C" fn enter_fast(lang: *mut u8, words: *const u64, reg
     0
 }
 
-/// `FrameLeaves::leave`: [`leave_direct`] for a returning frame that is not a construct.
+/// `FrameLeaves::leave`: [`leave_direct`] for a returning frame (a construct only when its
+/// result is in a register).
 ///
 /// # Safety
-/// `lang` is the running interpreter, whose innermost shared-loop frame returns.
-pub(super) unsafe extern "C" fn leave_fast(lang: *mut u8) -> u32 {
+/// `lang` is the running interpreter, whose innermost shared-loop frame returns; `regs` is
+/// that frame's register 0 and `ret` its result register or null.
+pub(super) unsafe extern "C" fn leave_fast(lang: *mut u8, regs: *mut u8, ret: *mut u8) -> u32 {
     let i = &mut *(lang as *mut Interp);
     #[cfg(feature = "profiler")]
     if i.call_trace.is_some() {
         return 1;
     }
-    match i.vm_shared.frames.last() {
+    let (construct, chunk) = match i.vm_shared.frames.last() {
         Some(f) if !f.direct => return 0,
-        Some(f) if !f.construct => {}
-        _ => return 1,
+        Some(f) => (f.construct, f.chunk),
+        None => return 1,
+    };
+    if construct {
+        if ret.is_null() {
+            return 1;
+        }
+        let (regs, ret) = (regs as *mut Value, ret as *mut Value);
+        let inst = &*regs.add((*chunk).n_slots);
+        if let (Value::Obj(ctor), Value::Obj(o)) = (&*regs.sub(1), inst) {
+            i.observe_construct_capacity(ctor, o);
+        }
+        if !matches!(*ret, Value::Obj(_)) {
+            *ret = inst.clone();
+        }
     }
     let f = i.vm_shared.frames.pop().expect("a direct frame");
     leave_state(i, f);
@@ -526,15 +555,32 @@ pub(super) unsafe extern "C" fn leave_fast(lang: *mut u8) -> u32 {
 /// `new.target` the callee), when `callee` is entered directly as a constructor.
 pub(crate) fn direct_instance(i: &mut Interp, callee: &Value) -> Result<Option<crate::value::Gc>, Abrupt> {
     let Value::Obj(o) = callee else { return Ok(None) };
-    if direct_closure(o).is_none() || super::inline_ctor(i, callee).is_none() {
+    if direct_closure(o).is_none() || !super::is_inline_ctor(i, callee) {
         return Ok(None);
     }
     i.materialize_fn(o);
     let own = super::class_fields::own_prototype(o);
-    let proto = match own.map_or_else(|| i.get_member(callee, "prototype"), Ok)? {
+    let proto = own.map_or_else(|| i.get_member(callee, "prototype"), Ok)?;
+    Ok(Some(instance(i, o, proto)))
+}
+
+/// [`direct_instance`] when the constructor's `prototype` is an own data property (nothing
+/// runs and nothing throws).
+pub(super) fn direct_instance_plain(i: &mut Interp, callee: &Value) -> Option<crate::value::Gc> {
+    let Value::Obj(o) = callee else { return None };
+    if direct_closure(o).is_none() || !super::is_inline_ctor(i, callee) {
+        return None;
+    }
+    i.materialize_fn(o);
+    let proto = super::class_fields::own_prototype(o)?;
+    Some(instance(i, o, proto))
+}
+
+fn instance(i: &mut Interp, ctor: &crate::value::Gc, proto: Value) -> crate::value::Gc {
+    let proto = match proto {
         Value::Obj(p) => p,
         _ => i.object_proto.clone(),
     };
-    let capacity = i.learned_construct_capacity(o);
-    Ok(Some(crate::value::Object::new_with_capacity(Some(proto), capacity)))
+    let capacity = i.learned_construct_capacity(ctor);
+    crate::value::Object::new_with_capacity(Some(proto), capacity)
 }

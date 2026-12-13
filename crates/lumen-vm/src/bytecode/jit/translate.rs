@@ -1614,7 +1614,18 @@ impl<L: Lang> Tr<'_, '_, L> {
         let done = self.fb.icmp(IntCC::Eq, r, zero);
         let slow = self.fb.create_block();
         let join = self.fb.create_block();
-        self.fb.brif(done, join, &[], slow, &[]);
+        match branch {
+            Some(t) => {
+                let other = self.fb.create_block();
+                self.fb.brif(done, join, &[], other, &[]);
+                self.fb.switch_to_block(other);
+                let two = self.i32c(2);
+                let taken = self.fb.icmp(IntCC::Eq, r, two);
+                let to = self.block_at(t);
+                self.fb.brif(taken, to, &[], slow, &[]);
+            }
+            None => self.fb.brif(done, join, &[], slow, &[]),
+        }
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
         self.ext_call(pc, insn, writes, branch)?;
@@ -2093,8 +2104,10 @@ impl<L: Lang> Tr<'_, '_, L> {
 
         self.fb.switch_to_block(fast);
         if let (true, Some(leaves)) = (L::FRAME_HOOKS, L::JIT_FRAME) {
-            let f = self.helper(leaves.leave as usize, &[PTR], Some(Type::I32));
-            let st = self.fb.call_fn(f, &[self.lang])[0];
+            let f = self.helper(leaves.leave as usize, &[PTR, PTR, PTR], Some(Type::I32));
+            let regs = self.slots();
+            let ret = if n >= 1 && self.var(a).is_none() { self.slot_addr(a) } else { self.ptrc(0) };
+            let st = self.fb.call_fn(f, &[self.lang, regs, ret])[0];
             let zero = self.i32c(0);
             let left = self.fb.icmp(IntCC::Eq, st, zero);
             let cont = self.fb.create_block();

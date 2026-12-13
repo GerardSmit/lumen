@@ -396,10 +396,12 @@ pub struct FrameLeaves {
     /// the empty value. Nonzero: it changed nothing and the generic entry runs. It must not
     /// run code, throw or move the register stack.
     pub enter: unsafe extern "C" fn(*mut u8, *const u64, *mut u8, u32) -> u32,
-    /// `leave(lang) -> u32` for the innermost frame about to return in native code. 0: it did
-    /// all of `Lang::frame_leave` (for a frame whose results need no rewriting). Nonzero: it
-    /// changed nothing and the interpreter finishes the return.
-    pub leave: unsafe extern "C" fn(*mut u8) -> u32,
+    /// `leave(lang, regs, ret) -> u32` for the innermost frame about to return in native code
+    /// (`regs`: its register 0; `ret`: the register holding its first result, which the leaf
+    /// may rewrite, or null when there is none or it is an unboxed number or boolean). 0: it
+    /// did all of `Lang::frame_leave`. Nonzero: it changed nothing and the interpreter
+    /// finishes the return.
+    pub leave: unsafe extern "C" fn(*mut u8, *mut u8, *mut u8) -> u32,
 }
 
 /// `Len` of a table whose `ok` fields are zero ([`TableSpec::len`]): `len(handle)` (it runs
@@ -476,9 +478,9 @@ pub enum ExtJit {
     /// Try `leaf` first, a cheap fast path without the helper's set-up; when it returns
     /// nonzero the op runs like `Call { writes, branch: None }`. See [`ExtLeaf`].
     Leaf { writes: Option<(u8, u8)>, leaf: ExtLeaf },
-    /// [`ExtJit::Leaf`] for an op that may branch: when `leaf` declines, the op runs like
-    /// `Call { writes, branch: Some(branch) }` (a loop step whose fast path continues and whose
-    /// exit takes the helper).
+    /// [`ExtJit::Leaf`] for an op that may branch: `leaf` returns 0 having done the op and
+    /// continuing, 2 having done it and taking the branch; when it declines, the op runs like
+    /// `Call { writes, branch: Some(branch) }`.
     LeafBranch { writes: Option<(u8, u8)>, leaf: ExtLeaf, branch: usize },
 }
 
