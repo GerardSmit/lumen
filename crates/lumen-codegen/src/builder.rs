@@ -383,7 +383,7 @@ impl<'a> FunctionBuilder<'a> {
         let no = self.vector_binary(VectorOp::AndNot, b, mask);
         self.vector_binary(VectorOp::Or, yes, no)
     }
-    /// Signed I32 arithmetic returning `(wrapped_result, overflow)`.
+    /// Signed I32 (or I64 add / sub) arithmetic returning `(wrapped_result, overflow)`.
     pub fn checked_binary(&mut self, op: CheckedOp, a: Value, b: Value) -> (Value, Value) {
         let inst = self.push(InstData::CheckedBinary { op, args: [a, b] });
         let results = self.func.results(inst);

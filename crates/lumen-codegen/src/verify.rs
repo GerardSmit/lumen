@@ -184,9 +184,13 @@ fn check_types(func: &Function, data: &InstData) -> Result<(), String> {
                 Err(format!("{op:?} on {t:?}"))
             }
         }
-        InstData::CheckedBinary { args, .. } => {
-            want(args[0], Type::I32)?;
-            want(args[1], Type::I32)
+        InstData::CheckedBinary { op, args } => {
+            let t = ty(args[0]);
+            want(args[1], t)?;
+            match (t, op) {
+                (Type::I32, _) | (Type::I64, CheckedOp::IaddOv | CheckedOp::IsubOv) => Ok(()),
+                _ => Err(format!("checked {op:?} on {t:?}")),
+            }
         }
         InstData::IntCmp { args, .. } => {
             want(args[1], ty(args[0]))?;

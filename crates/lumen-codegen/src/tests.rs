@@ -167,6 +167,7 @@ fn checked_i32_keeps_both_results_through_optimization_and_legalization() {
                 fcopysign: true,
                 js_to_i32: true,
                 checked_i32: false,
+                checked_i64: false,
             },
         );
         verify::verify(&portable).unwrap();
@@ -199,6 +200,141 @@ fn checked_i32_keeps_both_results_through_optimization_and_legalization() {
             }
         }
     }
+}
+
+#[test]
+fn checked_i64_add_sub_match_overflowing_arithmetic_natively_and_legalized() {
+    for op in [CheckedOp::IaddOv, CheckedOp::IsubOv] {
+        // Returns the wrapped result, or the result with bit 0 flipped on overflow: both the
+        // value and the flag are observable.
+        let mut f = Function::new("checked64", Signature::new(vec![Type::I64; 2], vec![Type::I64]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let args = b.block_params(entry).to_vec();
+        let (value, overflow) = b.checked_binary(op, args[0], args[1]);
+        let flag = b.convert(ConvOp::Uext, Type::I64, overflow);
+        let result = b.binary(BinaryOp::Bxor, value, flag);
+        b.ret(&[result]);
+        b.finish();
+        verify::verify(&f).unwrap();
+        let mut optimized = f.clone();
+        opt::optimize(&mut optimized);
+        let mut portable = optimized.clone();
+        legalize::legalize(
+            &mut portable,
+            legalize::Legal {
+                from_u64: true,
+                to_uint: true,
+                to_int_sat: true,
+                srem_min_neg1: true,
+                fcopysign: true,
+                js_to_i32: true,
+                checked_i32: false,
+                checked_i64: false,
+            },
+        );
+        verify::verify(&portable).unwrap();
+        assert!(!portable
+            .layout
+            .iter()
+            .flat_map(|b| &portable.blocks[b.index()].insts)
+            .any(|i| matches!(portable.inst(*i), InstData::CheckedBinary { .. })));
+        wasm::compile_module(&[optimized.clone()], &wasm::Config::default(), |_| None).unwrap();
+        aarch64::compile(&optimized, &aarch64::Config::host(None)).unwrap();
+        #[cfg(target_arch = "x86_64")]
+        let native = {
+            let code = x64::compile(&optimized, &x64::Config::host(None)).unwrap();
+            jitmem::ExecMemory::new(&code.code).unwrap()
+        };
+        let vals = [i64::MIN, i64::MIN + 1, -(1 << 40), -1, 0, 1, 1 << 40, i64::MAX];
+        for a in vals {
+            for b in vals {
+                let (value, overflow) = match op {
+                    CheckedOp::IaddOv => a.overflowing_add(b),
+                    _ => a.overflowing_sub(b),
+                };
+                let expected = vec![value as u64 ^ overflow as u64];
+                for function in [&f, &optimized, &portable] {
+                    assert_eq!(run(function, &mut env(), &[a as u64, b as u64]).unwrap(), expected);
+                }
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    let call: unsafe extern "C" fn(i64, i64) -> u64 =
+                        std::mem::transmute(native.as_ptr());
+                    assert_eq!(call(a, b), expected[0], "{op:?} {a} {b}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn dce_drops_unused_loads_that_cannot_trap_only() {
+    let mut f = Function::new("loads", Signature::new(vec![Type::I64], vec![Type::I64]));
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let p = b.block_params(entry)[0];
+    let safe = MemFlags::new(AliasClass::FRAME).readonly().notrap();
+    b.load_with(MemKind::I64, p, 8, safe);
+    b.load(MemKind::I64, p, 16);
+    let used = b.load_with(MemKind::I64, p, 24, safe);
+    b.ret(&[used]);
+    b.finish();
+    opt::optimize(&mut f);
+    let offsets: Vec<i32> = f
+        .layout
+        .iter()
+        .flat_map(|b| &f.blocks[b.index()].insts)
+        .filter_map(|&i| match f.inst(i) {
+            InstData::Load { offset, .. } => Some(*offset),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(offsets, vec![16, 24]);
+}
+
+/// `brif (flag ^ 1)` branches on the flag itself with the targets swapped.
+#[test]
+fn negated_boolean_branches_are_inverted() {
+    let mut f = Function::new("inv", Signature::new(vec![Type::I32; 2], vec![Type::I32]));
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let p = b.block_params(entry).to_vec();
+    let lt = b.icmp(IntCC::Slt, p[0], p[1]);
+    let one = b.iconst(Type::I32, 1);
+    let not = b.binary(BinaryOp::Bxor, lt, one);
+    let yes = b.create_block();
+    let no = b.create_block();
+    b.brif(not, yes, &[], no, &[]);
+    b.switch_to_block(yes);
+    let k = b.iconst(Type::I32, 10);
+    b.ret(&[k]);
+    b.switch_to_block(no);
+    let k = b.iconst(Type::I32, 20);
+    b.ret(&[k]);
+    b.finish();
+    let original = f.clone();
+    opt::optimize(&mut f);
+    assert!(!f
+        .layout
+        .iter()
+        .flat_map(|b| &f.blocks[b.index()].insts)
+        .any(|&i| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Bxor, .. })));
+    for (x, y) in [(1u64, 2u64), (2, 1), (3, 3)] {
+        assert_eq!(run(&f, &mut env(), &[x, y]).unwrap(), run(&original, &mut env(), &[x, y]).unwrap());
+    }
+}
+
+#[test]
+fn checked_i64_multiply_is_rejected() {
+    let mut f = Function::new("mul64", Signature::new(vec![Type::I64; 2], vec![Type::I64]));
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let args = b.block_params(entry).to_vec();
+    let (value, _) = b.checked_binary(CheckedOp::ImulOv, args[0], args[1]);
+    b.ret(&[value]);
+    b.finish();
+    assert!(verify::verify(&f).is_err());
 }
 
 /// sum = 0; for i in 0..n { sum += i * k } ; return sum   (k is a loop invariant constant)

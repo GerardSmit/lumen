@@ -542,7 +542,8 @@ pub enum InstData {
         op: BinaryOp,
         args: [Value; 2],
     },
-    /// Signed I32 arithmetic: wrapped I32 result and I32 overflow flag (0/1).
+    /// Signed arithmetic on I32 (or I64 for IaddOv / IsubOv): the wrapped result, of the
+    /// operands' type, and an I32 overflow flag (0/1).
     CheckedBinary {
         op: CheckedOp,
         args: [Value; 2],
@@ -1186,7 +1187,7 @@ impl Function {
                 ty(*arg)
             }),
             InstData::Binary { args, .. } => one(ty(args[0])),
-            InstData::CheckedBinary { .. } => ([Some(Type::I32), Some(Type::I32)], None),
+            InstData::CheckedBinary { args, .. } => ([Some(ty(args[0])), Some(Type::I32)], None),
             InstData::IntCmp { .. } | InstData::FloatCmp { .. } => one(Type::I32),
             InstData::Select { if_true, .. } => one(ty(*if_true)),
             InstData::Convert { to, .. } => one(*to),

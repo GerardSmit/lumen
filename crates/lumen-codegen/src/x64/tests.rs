@@ -802,6 +802,85 @@ fn high_pressure_across_calls() {
     }
 }
 
+/// Loop-carried values of both classes live across a call on a cold path: the call saves the
+/// caller-saved registers they occupy instead of pushing them into callee-saved ones or spills.
+#[test]
+fn cold_calls_save_live_caller_saved_registers() {
+    use Type::*;
+    let mut f = Function::new("cold_call", Signature::new(params(), vec![I64]));
+    let mix = f.import_function(mix_sig(), 1);
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let ps = b.block_params(entry).to_vec();
+    let header = b.create_block();
+    let body = b.create_block();
+    let slow = b.create_block();
+    let join = b.create_block();
+    let exit = b.create_block();
+    let n = 12;
+    let mut init = Vec::new();
+    for k in 0..n {
+        let c = b.iconst(I64, k * 31 + 1);
+        init.push(b.binary(BinaryOp::Iadd, ps[4], c));
+    }
+    for k in 0..n {
+        let c = b.f64const(k as f64 + 0.5);
+        init.push(b.binary(BinaryOp::Fadd, ps[6], c));
+    }
+    let zero = b.iconst(I64, 0);
+    init.push(zero);
+    for &v in &init {
+        let t = b.func.value_type(v);
+        b.append_block_param(header, t);
+    }
+    b.jump(header, &init);
+    b.switch_to_block(header);
+    let hp = b.block_params(header).to_vec();
+    let i = hp[2 * n as usize];
+    let limit = b.iconst(I64, 40);
+    let more = b.icmp(IntCC::Slt, i, limit);
+    b.brif(more, body, &[], exit, &[]);
+    b.switch_to_block(body);
+    let seven = b.iconst(I64, 7);
+    let low = b.binary(BinaryOp::Band, i, seven);
+    let rare = b.icmp(IntCC::Eq, low, zero);
+    let mut next = Vec::new();
+    for k in 0..n as usize {
+        next.push(b.binary(BinaryOp::Iadd, hp[k], i));
+    }
+    let half = b.f64const(0.5);
+    for k in 0..n as usize {
+        next.push(b.binary(BinaryOp::Fmul, hp[n as usize + k], half));
+    }
+    b.append_block_param(join, I64);
+    b.brif(rare, slow, &[], join, &[zero]);
+    b.switch_to_block(slow);
+    b.mark_cold();
+    let r = b.call_fn(mix, &[hp[0], hp[n as usize], ps[3], ps[5]])[0];
+    b.jump(join, &[r]);
+    b.switch_to_block(join);
+    let extra = b.block_params(join)[0];
+    next[0] = b.binary(BinaryOp::Bxor, next[0], extra);
+    let one = b.iconst(I64, 1);
+    let i1 = b.binary(BinaryOp::Iadd, i, one);
+    next.push(i1);
+    b.jump(header, &next);
+    b.switch_to_block(exit);
+    let mut acc = hp[2 * n as usize];
+    for k in 0..n as usize {
+        acc = b.binary(BinaryOp::Bxor, acc, hp[k]);
+        let t = b.convert(ConvOp::ToSintSat, I64, hp[n as usize + k]);
+        acc = b.binary(BinaryOp::Iadd, acc, t);
+    }
+    b.ret(&[acc]);
+    b.finish();
+    for args in arg_sets() {
+        let mut args = args;
+        args[6] = 1e6f64.to_bits();
+        check(&f, &args);
+    }
+}
+
 #[test]
 fn stack_limit_traps() {
     let mut f = Function::new("leaf", Signature::new(vec![Type::I64], vec![Type::I64]));
