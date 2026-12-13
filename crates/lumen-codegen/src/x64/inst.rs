@@ -377,6 +377,13 @@ pub enum MInst {
         dst: VReg,
         src: VReg,
     },
+    /// dst = dst op constant, the constant read from the constant pool as the memory operand.
+    XmmAluConst {
+        op: XmmOp,
+        double: bool,
+        dst: VReg,
+        bits: u64,
+    },
     XmmSqrt {
         double: bool,
         dst: VReg,
@@ -617,6 +624,7 @@ impl MachInst for MInst {
                 out.push(Operand::use_any(*src));
                 out.push(Operand::mod_reg(*dst));
             }
+            XmmAluConst { dst, .. } => out.push(Operand::mod_reg(*dst)),
             XmmMinMax { dst, src, .. } | XmmCmov { dst, src, .. } => {
                 out.push(Operand::use_reg(*src));
                 out.push(Operand::mod_reg(*dst));

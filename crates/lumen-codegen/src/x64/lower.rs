@@ -1371,6 +1371,38 @@ impl Lower<'_> {
                     Fmul => XmmOp::Mul,
                     _ => XmmOp::Div,
                 };
+                let fconst = |l: &Self, v: Value| match l.def(v) {
+                    Some(InstData::F64const { bits }) => Some(*bits),
+                    Some(InstData::F32const { bits }) => Some(*bits as u64),
+                    _ => None,
+                };
+                // A constant operand is read from the pool by the instruction itself.
+                let nan = |bits: u64| {
+                    if double {
+                        f64::from_bits(bits).is_nan()
+                    } else {
+                        f32::from_bits(bits as u32).is_nan()
+                    }
+                };
+                // (Swapping keeps the result except for which NaN payload wins.)
+                let (a, b) = if matches!(op, Fadd | Fmul)
+                    && fconst(self, b).is_none()
+                    && fconst(self, a).is_some_and(|k| !nan(k))
+                {
+                    (b, a)
+                } else {
+                    (a, b)
+                };
+                if let (Some(bits), None) = (fconst(self, b), fconst(self, a)) {
+                    self.copy_into(dst, a);
+                    self.push(MInst::XmmAluConst {
+                        op: xop,
+                        double,
+                        dst,
+                        bits,
+                    });
+                    return Ok(());
+                }
                 let src = self.use_val(b);
                 self.copy_into(dst, a);
                 self.push(MInst::XmmAlu {

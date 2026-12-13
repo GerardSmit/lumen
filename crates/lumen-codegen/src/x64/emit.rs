@@ -960,6 +960,16 @@ impl<'a> Emitter<'a> {
                 let rm = self.rm(*src);
                 self.sse(*double, *op as u8, d, rm);
             }
+            MInst::XmmAluConst {
+                op,
+                double,
+                dst,
+                bits,
+            } => {
+                let d = self.r(*dst);
+                let l = self.constant(*bits, 0);
+                self.sse(*double, *op as u8, d, RM::Rip(l));
+            }
             MInst::XmmSqrt { double, dst, src } => {
                 let d = self.r(*dst);
                 let rm = self.rm(*src);
