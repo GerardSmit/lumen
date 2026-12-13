@@ -242,10 +242,12 @@ Per-language status and known gaps: [JS](docs/languages/js.md), [Python](docs/la
   without reaching into the interpreter. The embedder surface also covers a native ARM64 JIT
   memory backend, a soft-float helper ABI, a collection API and a timer-only installation
   without the hosted filesystem and thread substrate.
+  See [docs/embedding.md](docs/embedding.md) for running each language from Rust.
 - **`lumen-bind`**: declare a native once (`#[lumen_bind::op]`, `#[class]`, `#[module]`) and every
   language host exposes it with its own names, arity, signature text and argument errors. Hosts:
   JS (`lumen::embed`), Python (`lumen-py`), Luau (`lumen-luau`, `bind.rs`). The Luau host is
   1-based: positions go through `lumen_bind::Index`.
+  See [docs/bind.md](docs/bind.md).
 - **`lumen-py`** is a library too (`lumen_py::vm::Interp`); `crates/lumen-py/tests/dual_lang.rs`
   binds one module into both the JS engine and Python.
 - **`lumen-luau`**: `Runtime::new()`, `load`, `run_main`; natives take `&mut LuauCtx`.

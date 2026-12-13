@@ -91,6 +91,7 @@ Luau adds:
 
 All natives are declared once with `lumen_bind` attributes (`#[op]`, `#[module]`, `#[class]`) and
 exposed by the Luau `Host` in `bind.rs`:
+(the general model is in [../bind.md](../bind.md); embedding in [../embedding.md](../embedding.md#luau))
 
 - Libraries (`src/stdlib/`): base functions, `string` (with patterns, `pack` / `unpack`, string
   interpolation support), `table`, `math`, `bit32`, `utf8`, `buffer`, `vector`, `coroutine`,

@@ -127,6 +127,7 @@ generators and `async` need.
 
 Luau (`crates/lumen-luau`) was the first language built on the shared loop from the start.
 The steps, with the Luau files:
+(The native-binding side of a new host is in [bind.md](bind.md#adding-a-host-for-a-new-language).)
 
 1. **Front end.** A lexer and parser producing an AST with name resolution
    (`lexer.rs`, `parser.rs`, `ast.rs`). Luau's type annotations are parsed and skipped.
@@ -168,6 +169,8 @@ its bytecode and JIT onto the shared ones is on the [roadmap](roadmap.md).
 
 ## Where to go next
 
+- [bind.md](bind.md): the `lumen-bind` declaration model and the `Host` trait, and
+  [embedding.md](embedding.md): running the engines from Rust.
 - [lumen-vm.md](lumen-vm.md): every shared module and its contract.
 - [languages/js.md](languages/js.md), [languages/python.md](languages/python.md),
   [languages/luau.md](languages/luau.md).

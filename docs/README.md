@@ -11,6 +11,13 @@ Start with the [top-level README](../README.md).
   tables, exec, bytecode, JIT, performance gate).
 - [roadmap.md](roadmap.md): what is next, by language.
 
+## Guides
+
+- [bind.md](bind.md): declaring natives once with `lumen-bind` and what each host derives from a
+  declaration (names, arity, errors, classes, operators), plus adding a host.
+- [embedding.md](embedding.md): running JS, Python and Luau from a Rust application: creating an
+  engine, evaluating code, calling functions, passing values, natives, errors, event loop, limits.
+
 ## Languages
 
 - [languages/js.md](languages/js.md): JavaScript / TypeScript, legacy and shared loop.

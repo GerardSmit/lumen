@@ -40,6 +40,9 @@ Other pieces: ahead-of-time compilation ([../aot.md](../aot.md), `lumen-aot`), t
 runtime crates listed in the [README](../../README.md#the-javascript-runtime). Native Web and Node
 pieces are described in `docs/native-*.md` ([index](../README.md)).
 
+Embedding the engine from Rust: [../embedding.md](../embedding.md#javascript). Declaring natives:
+[../bind.md](../bind.md).
+
 ## Use of lumen-vm and extensions
 
 JS already runs on these shared pieces: the heap and collector (`Gc<Object>` with
