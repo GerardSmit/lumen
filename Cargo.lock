@@ -1371,6 +1371,7 @@ dependencies = [
  "lumen-codegen",
  "lumen-common",
  "lumen-crypto",
+ "lumen-dap",
  "lumen-host",
  "lumen-html",
  "lumen-html-image",
