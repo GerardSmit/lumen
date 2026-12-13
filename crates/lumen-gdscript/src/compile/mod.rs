@@ -252,6 +252,10 @@ pub struct Compiler<'r> {
     rt: &'r mut Runtime,
     /// The binary expression being compiled is a compound assignment (`a += b`).
     assign_op: bool,
+    /// The comparison being compiled is a condition: it branches (to `fused`) when false
+    /// instead of producing a boolean.
+    fuse_cmp: bool,
+    fused: Option<Label>,
     path: Rc<str>,
     errors: Vec<(Line, String)>,
     warnings: Vec<Warning>,
@@ -272,6 +276,8 @@ impl<'r> Compiler<'r> {
         Compiler {
             rt,
             assign_op: false,
+            fuse_cmp: false,
+            fused: None,
             path: path.into(),
             errors: Vec::new(),
             warnings: Vec::new(),
@@ -1615,7 +1621,7 @@ impl<'r> Compiler<'r> {
             return;
         }
         let k = self.type_k(t);
-        self.f().b.ext(ext::COERCE, r, literal as u8, 0);
+        self.f().b.ext(ext::COERCE, r, literal as u8, crate::lang::coerce_hint(t));
         self.f().b.aux(k);
     }
 

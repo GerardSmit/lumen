@@ -143,8 +143,7 @@ impl Compiler<'_> {
             }
             ExprKind::Binary(op, a, b) => self.binary(*op, a, b, dst, e.line, e),
             ExprKind::Ternary { cond, then, other } => {
-                let (rc, _) = self.expr(cond)?;
-                let l_else = self.f().b.jump(Op::JumpIfNot, rc);
+                let l_else = self.jump_if_false(cond)?;
                 let t1 = self.expr_to(then, dst)?;
                 let l_end = self.f().b.jump(Op::Jump, 0);
                 self.f().b.here(l_else).map_err(|_| ())?;
@@ -533,6 +532,7 @@ impl Compiler<'_> {
     // ---- operators -------------------------------------------------------------------------------
 
     fn binary(&mut self, op: BinOp, a: &Expr, b: &Expr, dst: u8, line: Line, whole: &Expr) -> CResult<TypeSpec> {
+        let fuse = std::mem::take(&mut self.fuse_cmp);
         if matches!(op, BinOp::And | BinOp::Or) {
             let (ra, _) = self.expr(a)?;
             let jop = if op == BinOp::And { Op::JumpIfNot } else { Op::JumpIf };
@@ -559,8 +559,35 @@ impl Compiler<'_> {
         let constant = scalar(self.const_eval(a, false)) && scalar(self.const_eval(b, false));
         let assign = std::mem::take(&mut self.assign_op);
         let (ra, ta) = self.expr(a)?;
-        let (rb, tb) = self.expr(b)?;
+        let kop = match op {
+            BinOp::Add => Some(Op::AddK),
+            BinOp::Sub => Some(Op::SubK),
+            BinOp::Mul => Some(Op::MulK),
+            BinOp::Div => Some(Op::DivK),
+            BinOp::Mod => Some(Op::ModK),
+            BinOp::Pow => Some(Op::PowK),
+            _ => None,
+        };
+        let kb = match kop {
+            Some(_) if !matches!(ta, TypeSpec::Builtin(vt::STRING) | TypeSpec::Builtin(vt::STRING_NAME)) => {
+                self.const_eval(b, false).filter(|v| matches!(v, Value::Int(_) | Value::Float(_)))
+            }
+            _ => None,
+        };
+        let kb = kb.and_then(|v| {
+            let t = self.static_type_of_value(&v);
+            let k = self.konst(v);
+            u8::try_from(k).ok().map(|k| (k, t))
+        });
+        let (rb, tb) = match &kb {
+            Some((_, t)) => (0, t.clone()),
+            None => self.expr(b)?,
+        };
         self.check_operands(op, &ta, &tb, line, constant, assign);
+        if let (Some(kop), Some((k, _))) = (kop, &kb) {
+            self.f().b.abc(kop, dst, ra, *k);
+            return Ok(binop_type(op, &ta, &tb));
+        }
         let core = match op {
             BinOp::Add => Some(Op::Add),
             BinOp::Sub => Some(Op::Sub),
@@ -580,6 +607,20 @@ impl Compiler<'_> {
             self.f().b.ext(ext::BIN, dst, ra, rb);
             self.f().b.aux(ops::Op::Mod as u32);
             return Ok(types::STRING);
+        }
+        let jop = match core {
+            Some(Op::Eq) => Some(Op::JumpIfEq),
+            Some(Op::Ne) => Some(Op::JumpIfNe),
+            Some(Op::Lt) => Some(Op::JumpIfLt),
+            Some(Op::Le) => Some(Op::JumpIfLe),
+            Some(Op::Gt) => Some(Op::JumpIfGt),
+            Some(Op::Ge) => Some(Op::JumpIfGe),
+            _ => None,
+        };
+        if let (true, Some(j)) = (fuse, jop) {
+            let l = self.f().b.cmp_jump(j, ra, rb, true);
+            self.fused = Some(l);
+            return Ok(types::BOOL);
         }
         match core {
             Some(o) => {
@@ -728,6 +769,17 @@ impl Compiler<'_> {
         if n == "Object" {
             self.error(line, "Invalid constructor \"Object()\", use \"Object.new()\" instead.");
             return Err(());
+        }
+        if matches!(n, "float" | "int") && args.len() == 1 && self.global_class(n).is_some() {
+            let r = self.alloc();
+            let t = self.expr_to(&args[0], r)?;
+            let int = n == "int";
+            if (int && t == types::INT) || (!int && t == types::FLOAT) {
+                self.f().b.abc(Op::Move, dst, r, 0);
+            } else {
+                self.f().b.ext(ext::CONV, dst, r, int as u8);
+            }
+            return Ok(if int { types::INT } else { types::FLOAT });
         }
         if self.rt.global_map.contains_key(n) {
             let info = crate::builtins::utility_info(n);

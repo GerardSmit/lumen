@@ -441,6 +441,28 @@ pub fn builtin_property(_rt: &mut Runtime, _v: &Value, _name: &str) -> Option<Va
     None
 }
 
+/// `int(v)` (`None`: no such constructor).
+pub fn to_int(v: &Value) -> Option<Value> {
+    Some(match v {
+        Value::Int(i) => Value::Int(*i),
+        Value::Float(f) => Value::Int(ops::float_to_int(*f)),
+        Value::Bool(b) => Value::Int(*b as i64),
+        Value::Str(s) | Value::StrName(s) => Value::Int(string::to_int(s)),
+        _ => return None,
+    })
+}
+
+/// `float(v)` (`None`: no such constructor).
+pub fn to_float(v: &Value) -> Option<Value> {
+    Some(match v {
+        Value::Int(i) => Value::Float(*i as f64),
+        Value::Float(f) => Value::Float(*f),
+        Value::Bool(b) => Value::Float(*b as i64 as f64),
+        Value::Str(s) | Value::StrName(s) => Value::Float(string::to_float(s)),
+        _ => return None,
+    })
+}
+
 /// `Type(args)` for builtin and host types.
 pub fn construct(rt: &mut Runtime, g: &Gc<Obj>, args: &[Value]) -> R<Value> {
     if let Some(r) = bind::host_construct(rt, g, args) {
@@ -454,21 +476,9 @@ pub fn construct(rt: &mut Runtime, g: &Gc<Obj>, args: &[Value]) -> R<Value> {
         ("bool", 0) => Value::Bool(false),
         ("bool", 1) => Value::Bool(ops::truthy(&args[0])),
         ("int", 0) => Value::Int(0),
-        ("int", 1) => match &args[0] {
-            Value::Int(i) => Value::Int(*i),
-            Value::Float(f) => Value::Int(ops::float_to_int(*f)),
-            Value::Bool(b) => Value::Int(*b as i64),
-            Value::Str(s) | Value::StrName(s) => Value::Int(string::to_int(s)),
-            _ => return Err(bad()),
-        },
+        ("int", 1) => to_int(&args[0]).ok_or_else(bad)?,
         ("float", 0) => Value::Float(0.0),
-        ("float", 1) => match &args[0] {
-            Value::Int(i) => Value::Float(*i as f64),
-            Value::Float(f) => Value::Float(*f),
-            Value::Bool(b) => Value::Float(*b as i64 as f64),
-            Value::Str(s) | Value::StrName(s) => Value::Float(string::to_float(s)),
-            _ => return Err(bad()),
-        },
+        ("float", 1) => to_float(&args[0]).ok_or_else(bad)?,
         ("String", 0) => Value::str(""),
         ("String", 1) => Value::string(ops::stringify(rt, &args[0])),
         ("StringName", 0) => Value::name(""),

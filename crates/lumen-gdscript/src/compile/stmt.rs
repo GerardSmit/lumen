@@ -127,16 +127,14 @@ impl Compiler<'_> {
             StmtKind::If { cond, then, elifs, other } => {
                 let mut ends: Vec<Label> = Vec::new();
                 let mark = self.f().top;
-                let (rc, _) = self.expr(cond)?;
-                let mut next = self.f().b.jump(Op::JumpIfNot, rc);
+                let mut next = self.jump_if_false(cond)?;
                 self.f().top = mark;
                 let r = self.block(then);
                 let mut res = r;
                 for (c, b) in elifs {
                     ends.push(self.f().b.jump(Op::Jump, 0));
                     self.f().b.here(next).map_err(|_| ())?;
-                    let (rc, _) = self.expr(c)?;
-                    next = self.f().b.jump(Op::JumpIfNot, rc);
+                    next = self.jump_if_false(c)?;
                     self.f().top = mark;
                     if self.block(b).is_err() {
                         res = Err(());
@@ -159,8 +157,7 @@ impl Compiler<'_> {
             StmtKind::While { cond, body } => {
                 let start = self.f().b.pc();
                 let mark = self.f().top;
-                let (rc, _) = self.expr(cond)?;
-                let exit = self.f().b.jump(Op::JumpIfNot, rc);
+                let exit = self.jump_if_false(cond)?;
                 self.f().top = mark;
                 self.f().loops.push(LoopCtx { breaks: vec![], continues: vec![], cont: Some(start) });
                 let r = self.block(body);
@@ -227,7 +224,7 @@ impl Compiler<'_> {
                             let x = self.alloc();
                             self.f().b.abc(Op::Move, x, r, 0);
                             let k = self.type_k(&ret);
-                            self.f().b.ext(ext::COERCE, x, 2, 0);
+                            self.f().b.ext(ext::COERCE, x, 2, crate::lang::coerce_hint(&ret));
                             self.f().b.aux(k);
                             x
                         } else {
@@ -283,6 +280,23 @@ impl Compiler<'_> {
                 Ok(())
             }
         }
+    }
+
+    /// Evaluate condition `cond` and branch to the returned label when it is false (a
+    /// comparison as one compare-and-jump).
+    pub(super) fn jump_if_false(&mut self, cond: &Expr) -> CResult<Label> {
+        if matches!(cond.kind, ExprKind::Binary(BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, ..)) {
+            self.fuse_cmp = true;
+            let r = self.expr(cond);
+            self.fuse_cmp = false;
+            let (rc, _) = r?;
+            if let Some(l) = self.fused.take() {
+                return Ok(l);
+            }
+            return Ok(self.f().b.jump(Op::JumpIfNot, rc));
+        }
+        let (rc, _) = self.expr(cond)?;
+        Ok(self.f().b.jump(Op::JumpIfNot, rc))
     }
 
     fn end_loop(&mut self, cont: usize) -> CResult<()> {
@@ -496,12 +510,19 @@ impl Compiler<'_> {
                 };
                 match name {
                     Name::Local(reg, ty) => {
-                        let (r, t) = self.rhs(target, op, value, None, line)?;
+                        // Straight into the local: every expression writes its destination last.
+                        let t = match op {
+                            None => self.expr_to(value, reg)?,
+                            Some(o) => {
+                                let combined = Expr::new(ExprKind::Binary(o, Box::new(target.clone()), Box::new(value.clone())), line, 0);
+                                self.assign_op = true;
+                                let t = self.expr_to(&combined, reg);
+                                self.assign_op = false;
+                                t?
+                            }
+                        };
                         if op.is_none() {
                             self.check_assign(line, &t, &ty, Some(value));
-                        }
-                        if r != reg {
-                            self.f().b.abc(Op::Move, reg, r, 0);
                         }
                         if !ty.is_variant() && (!types::assignable(&t, &ty) || matches!(ty, TypeSpec::Array(_) | TypeSpec::Dict(..))) && t != ty {
                             let literal = matches!(value.kind, ExprKind::Array(_) | ExprKind::Dict(_)) && op.is_none();
@@ -820,14 +841,43 @@ impl Compiler<'_> {
             self.alloc();
         }
         let first = self.f().top;
+        let mut all_int = true;
         for x in args {
             let r = self.alloc();
             let t = self.expr_to(x, r)?;
             if !t.is_variant() && !t.is_numeric() && !matches!(t, TypeSpec::Builtin(vt::BOOL)) {
                 self.error(x.line, format!("Invalid argument for \"range()\" call. Argument should be int or float but \"{}\" was given.", t.name()));
             }
+            all_int &= t.is_int();
         }
-        self.f().b.ext(ext::RANGE, a, first, args.len() as u8);
+        let step = match args.len() {
+            3 => self.const_eval(&args[2], false).and_then(|v| match v {
+                Value::Int(s) if s != 0 => Some(s),
+                _ => None,
+            }),
+            _ => Some(1),
+        };
+        let one = if all_int { u8::try_from(self.konst(Value::Int(1))).ok() } else { None };
+        match (step, one) {
+            // Integer bounds and a known step: the loop registers straight from them.
+            (Some(step), Some(k)) => {
+                let end = first + (args.len() > 1) as u8;
+                let op = if step > 0 { Op::SubK } else { Op::AddK };
+                self.f().b.abc(op, a, end, k);
+                if self.f().b.load_int(a + 1, step).is_none() {
+                    let k = self.konst(Value::Int(step));
+                    self.f().b.load_k(a + 1, k);
+                }
+                if args.len() > 1 {
+                    self.f().b.abc(Op::Move, a + 2, first, 0);
+                } else {
+                    self.f().b.load_int(a + 2, 0);
+                }
+            }
+            _ => {
+                self.f().b.ext(ext::RANGE, a, first, args.len() as u8);
+            }
+        }
         self.f().top = a + 4;
         let var_t = if vty.is_variant() { types::INT } else { vty.clone() };
         if !vty.is_variant() && !vty.is_numeric() {
