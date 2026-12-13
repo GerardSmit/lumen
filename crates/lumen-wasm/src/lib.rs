@@ -1,4 +1,4 @@
-//! WebAssembly bindings for the lumen playground: a persistent [`Session`] wrapping one
+//! WebAssembly bindings for the lumen engine: a persistent [`Session`] wrapping one
 //! [`lumen::Engine`], with the wall clock bridged to the host page's `Date.now()` (the engine's
 //! `SystemTime` fallback panics on wasm32-unknown-unknown).
 
@@ -36,7 +36,7 @@ fn jit_instantiate(bytes: &[u8]) -> Option<u32> {
     Some(index)
 }
 
-/// One engine realm, persistent across `eval` calls (a playground "session"). `reset()` on the JS
+/// One engine realm, persistent across `eval` calls. `reset()` on the JS
 /// side is just dropping it and constructing a new one.
 #[wasm_bindgen]
 pub struct Session {
@@ -50,7 +50,7 @@ impl Session {
         lumen::set_host_clock(js_clock_ms);
         lumen::set_wasm_jit_host(jit_instantiate);
         let mut engine = lumen::Engine::new();
-        // The $262 test harness object is meaningless in a playground, and its agent machinery
+        // The $262 test harness object is meaningless for an embedder, and its agent machinery
         // needs OS threads (a trap on wasm) — drop it from the global.
         let _ = engine.eval("delete globalThis.$262;", false);
         Session { engine }
