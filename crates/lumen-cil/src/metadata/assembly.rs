@@ -32,6 +32,24 @@ pub fn parse_method_sig(bytes: &[u8]) -> Result<MethodSignature> {
     Ok(MethodSignature::from_cildec(&m))
 }
 
+/// A generic parameter declaration (`GenericParam` row with its constraints).
+#[derive(Clone, Debug)]
+pub struct GenericParamInfo {
+    pub number: u32,
+    pub flags: u16,
+    pub name: &'static str,
+    pub constraints: Vec<Token>,
+}
+
+impl GenericParamInfo {
+    pub const VARIANCE_MASK: u16 = 0x0003;
+    pub const COVARIANT: u16 = 0x0001;
+    pub const CONTRAVARIANT: u16 = 0x0002;
+    pub const REFERENCE_TYPE: u16 = 0x0004;
+    pub const VALUE_TYPE: u16 = 0x0008;
+    pub const DEFAULT_CTOR: u16 = 0x0010;
+}
+
 pub struct Assembly {
     pub id: AsmId,
     pub name: String,
@@ -250,6 +268,22 @@ impl Assembly {
             .collect()
     }
 
+    /// The type of the constructor of every custom attribute attached to `parent`.
+    pub fn attribute_types(&self, parent: Token) -> Vec<Token> {
+        let tables = self.md.tables();
+        let Ok(rids) = tables.custom_attributes(parent) else { return Vec::new() };
+        rids.into_iter()
+            .filter_map(|rid| {
+                let ctor = tables.custom_attribute(rid).ok()?.constructor;
+                match ctor.table()? {
+                    TableId::MemberRef => Some(tables.member_ref(ctor.rid()).ok()?.class),
+                    TableId::MethodDef => self.method_owner(ctor.rid()).map(|t| Token::new(TableId::TypeDef, t)),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
     /// The type that declares `MethodDef` `rid`.
     pub fn method_owner(&self, rid: u32) -> Option<u32> {
         let (mut lo, mut hi) = (1u32, self.type_def_count());
@@ -310,6 +344,11 @@ impl Assembly {
         Ok(SigType::from_cildec(&f.type_))
     }
 
+    pub fn standalone_sig(&self, token: Token) -> Result<MethodSignature> {
+        let row = self.md.tables().stand_alone_sig(token.rid()).map_err(err("StandAloneSig"))?;
+        self.sig_of_blob(row.signature)
+    }
+
     pub fn member_ref(&self, rid: u32) -> Result<MemberRefInfo> {
         let r: MemberRefRow = self.md.tables().member_ref(rid).map_err(err("MemberRef"))?;
         let sig = self.md.blobs().get(r.signature).map_err(err("MemberRef blob"))?;
@@ -325,6 +364,26 @@ impl Assembly {
 
     pub fn user_string(&self, token: cildec::UserStringToken) -> String {
         self.md.user_strings().get(token).map(|s| s.to_string_lossy()).unwrap_or_default()
+    }
+
+    // ---- generics ---------------------------------------------------------------------------
+
+    /// The generic parameters a TypeDef or MethodDef token declares, in order.
+    pub fn generic_params(&self, owner: Token) -> Vec<GenericParamInfo> {
+        let tables = self.md.tables();
+        let Ok(rids) = tables.generic_params(owner) else { return Vec::new() };
+        rids.into_iter()
+            .filter_map(|rid| {
+                let row = tables.generic_param(rid).ok()?;
+                let constraints = tables
+                    .generic_param_constraints(cildec::Rid::<cildec::marker::GenericParam>::new(rid))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|c| tables.generic_param_constraint(c).ok().map(|r| r.constraint))
+                    .collect();
+                Some(GenericParamInfo { number: row.number as u32, flags: row.flags, name: self.str(row.name), constraints })
+            })
+            .collect()
     }
 
     // ---- references -------------------------------------------------------------------------

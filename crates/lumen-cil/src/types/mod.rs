@@ -20,6 +20,7 @@
 
 mod byname;
 mod dispatch;
+mod inst;
 mod layout;
 mod load;
 pub mod method_table;
@@ -221,6 +222,8 @@ pub struct TypeSystem {
     by_def: HashMap<DefRef, TypeId>,
     method_by_def: HashMap<(AsmId, u32), MethodId>,
     field_by_def: HashMap<(AsmId, u32), FieldId>,
+    /// Instantiation tables, runtime dictionaries and compiled-code caches (`crate::generics`).
+    pub generics: crate::generics::Generics,
     pub obj: ObjState,
 }
 
@@ -242,6 +245,7 @@ impl TypeSystem {
             by_def: HashMap::new(),
             method_by_def: HashMap::new(),
             field_by_def: HashMap::new(),
+            generics: Default::default(),
             obj: ObjState::default(),
         }
     }

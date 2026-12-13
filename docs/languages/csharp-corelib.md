@@ -357,3 +357,12 @@ collections, `StringBuilder`, `Convert`/`BitConverter`/`BinaryPrimitives`, `Rand
   against the object model yet.
 - **Single-thread queue.** `Thread.Yield`, `SpinWait` and `Sleep` (QCall and `kernel32`) run queued work
   (`Runtime::run_queue_item`) while they wait.
+### Resources, threads and waits (status)
+
+- **`.resources` reader.** `System.SR` gets CoreCLR's message texts from `corelib/resources.rs`, a reader for the `.resources` v2 container (string entries only) over the manifest resource of `System.Private.CoreLib`. crates.io has no maintained crate for the binary `.resources` format (the only hit, `bilingua-resx`, parses the XML `.resx`), so the reader stays hand-written. `SR.GetResourceString(string)` and `SR.GetUsingResourceKeysSwitchValue()` are `override` natives (`natives/intrinsics.rs`).
+- **Waits and threads** (`natives/threading.rs`): `kernel32` events, semaphores, mutexes and `WaitFor*`/`SignalObjectAndWait` run queued work while they wait and report a deadlock when nothing can run; `QCall!ThreadNative_Start` queues `Thread.StartCallback`; `ThreadPool.EnsureWorkerRequested` queues one `ThreadPoolWorkQueue.Dispatch`. These need value types (P1-2) to be exercised end to end: the `ThreadHandle` and `ObjectHandleOnStack` QCall arguments are structs.
+- **Bootstrap.** `AppContext.Setup(char**, char**, int, Exception*)` and `Environment.InitializeCommandLineArgs` (5 parameters) are called with exception out-slots. Startup stops at `sizeof` and `ldloca` until P1-2 lands; `LUMEN_CIL_REAL_CONSOLE=1` stays opt-in until then.
+
+### Default bootstrap and real Console (status)
+
+CoreLib's own `Console` is the default; `AppContext.Setup` runs before `Main` with the invariant-globalization switches. `LUMEN_CIL_LEGACY_CONSOLE=1` brings back the P0 `Console` table as a fallback. `LUMEN_CIL_TRACE_ERRORS=1` prints why a method could not run and `LUMEN_CIL_TRACE_NATIVES=1` prints every native call. Threads run as queued items (`Thread.Join` drains the queue); `GCHandle`, `Thread.CurrentThread` and `GC.AllocateNewArray` are natives in `natives/threading.rs`. `EqualityComparer<T>.Default` needs `RuntimeType.MakeGenericType` (reflection, P1-4) and `INumberBase<uint>` static-abstract resolution is still missing, which keeps most of `collections`, `linq` and the number-parsing programs red.

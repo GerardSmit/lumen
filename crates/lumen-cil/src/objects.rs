@@ -399,6 +399,7 @@ impl Runtime {
                         unsafe { load(o.at(off), st) }
                     }
                     Value::Ptr(p) if from_ptr && *p != 0 => unsafe { load((*p + off) as *const u8, st) },
+                    Value::NInt(p) | Value::I8(p) if from_ptr && *p != 0 => unsafe { load((*p as usize + off) as *const u8, st) },
                     Value::Null | Value::Ptr(0) => return self.null_ref(),
                     other => return self.bad_program(format!("ldfld on a {}", other.kind_name())),
                 };
@@ -414,6 +415,7 @@ impl Runtime {
                         unsafe { store(o.at(off), st, &v) };
                     }
                     Value::Ptr(p) if from_ptr && *p != 0 => unsafe { store((*p + off) as *mut u8, st, &v) },
+                    Value::NInt(p) | Value::I8(p) if from_ptr && *p != 0 => unsafe { store((*p as usize + off) as *mut u8, st, &v) },
                     Value::Null | Value::Ptr(0) => return self.null_ref(),
                     other => return self.bad_program(format!("stfld on a {}", other.kind_name())),
                 }
@@ -523,12 +525,13 @@ impl Runtime {
                     }
                     linear = linear * len as usize + rel as usize;
                 }
-                if st == Store::Struct {
-                    return self.bad_program("a multi-dimensional array of a value type needs the value-type support");
-                }
                 // SAFETY: `linear` is within the array.
-                let p = unsafe { o.body().add(linear * st.size()) };
-                if i.aux & MD_SET != 0 {
+                let p = unsafe { o.body().add(linear * o.method_table().component_size()) };
+                if i.aux & MD_ADDR != 0 {
+                    th.set_slot(a, Value::Ptr(p as usize));
+                } else if st == Store::Struct {
+                    return self.bad_program("a value-type element is accessed through its address");
+                } else if i.aux & MD_SET != 0 {
                     let v = th.slot(a).clone();
                     unsafe { store(p, st, &v) };
                 } else {

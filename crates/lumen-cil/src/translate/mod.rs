@@ -17,7 +17,10 @@
 //! shifts, bit operations and conversions use the typed extension ops of `extops`.
 
 mod eh;
+mod generic;
+pub use generic::NEEDS_EXACT;
 mod stack;
+mod valuetypes;
 
 use std::collections::HashMap;
 
@@ -26,6 +29,7 @@ use lumen_vm::bytecode::{Builder, Closure, Label, Lang, Op};
 
 use crate::exceptions::EhTables;
 use crate::extops::{self, conv, AOp, Cond};
+use crate::generics::GenericArgs;
 use crate::metadata::assembly::Result;
 use crate::metadata::{AsmId, IlBody, SigType};
 use crate::runtime::Runtime;
@@ -33,12 +37,17 @@ use crate::types::CallTarget;
 use crate::types::{FieldId, MethodId};
 use crate::value::Value;
 use stack::{promote, Ent, Kind, Loc};
+use valuetypes::Home;
 
 pub use stack::Kind as StackKind;
 
 /// Language data on every prototype.
 pub struct CilProto {
     pub method: MethodId,
+    /// `(constant index, lookup index)` of the operands that depend on a shared generic
+    /// parameter: the constant holds the lookup until a code variant replaces it with the
+    /// resolved value (`crate::generics::proto_for`).
+    pub lookups: Vec<(u32, u32)>,
     pub eh: EhTables,
 }
 
@@ -46,19 +55,35 @@ pub struct CilProto {
 const MAX_FRAME: usize = 250;
 
 pub fn translate(rt: &mut Runtime, method: MethodId) -> Result<lumen_vm::bytecode::Proto<Runtime>> {
+    translate_in(rt, method, GenericArgs::default())
+}
+
+/// Translate the IL of `method` for the generic context `args` (the canonical instantiation
+/// when code is shared, see `crate::generics`).
+pub fn translate_in(rt: &mut Runtime, method: MethodId, args: GenericArgs) -> Result<lumen_vm::bytecode::Proto<Runtime>> {
     let (asm_id, rid, name) = method_source(rt, method);
     let asm = rt.ts.universe.get(asm_id).clone();
-    let body = IlBody::decode(&asm, rid)?.ok_or_else(|| format!("{name} has no IL body"))?;
-    let mut t = Translator::new(rt, method, asm_id, body, &name, None)?;
-    t.run()?;
-    let filters = t.build_filters(&name)?;
-    t.finish(&name, filters)
+    IlBody::decode(&asm, rid)?.ok_or_else(|| format!("{name} has no IL body"))?;
+    let mut force_frame = false;
+    loop {
+        let body = IlBody::decode(&asm, rid)?.ok_or_else(|| format!("{name} has no IL body"))?;
+        let mut t = Translator::new(rt, method, asm_id, body, &name, args.clone(), None, force_frame)?;
+        match t.run() {
+            Err(e) if e.contains(valuetypes::NEEDS_FRAME) && !force_frame => {
+                force_frame = true;
+                continue;
+            }
+            Err(e) => return Err(e),
+            Ok(()) => {}
+        }
+        let filters = t.build_filters(&name)?;
+        return t.finish(&name, filters);
+    }
 }
 
 fn method_source(rt: &Runtime, method: MethodId) -> (AsmId, u32, String) {
     let md = rt.ts.method(method);
-    (md.asm, md.rid, format!("{}::{}", rt.ts.ty(md.owner).name, md.name))
-}
+    (md.asm, md.rid, format!("{}::{}", rt.ts.ty(md.owner).name, md.name))}
 
 struct Translator<'a> {
     rt: &'a mut Runtime,
@@ -84,11 +109,23 @@ struct Translator<'a> {
     max_window: usize,
     returns: bool,
     ret_kind: Option<Kind>,
+    g: generic::GState,
     eh: eh::Eh,
     filter: Option<(usize, usize)>,
     async_body: bool,
     unhoisted: Vec<u8>,
     skip: usize,
+    homes: Vec<Home>,
+    has_frame: bool,
+    anchor: u8,
+    block_size: u32,
+    block_refs: Vec<u32>,
+    frame_pc: Option<usize>,
+    frame_end_pcs: Vec<usize>,
+    frame_trim_pcs: Vec<usize>,
+    ret_ty: Option<crate::types::TypeId>,
+    constrained: Option<crate::types::TypeId>,
+    cur_insn: usize,
 }
 
 fn kind_of(rt: &mut Runtime, asm: AsmId, t: &SigType) -> Result<Kind> {
@@ -101,11 +138,16 @@ fn kind_of(rt: &mut Runtime, asm: AsmId, t: &SigType) -> Result<Kind> {
         SigType::String | SigType::Object | SigType::Class(_) | SigType::Array(..) | SigType::SzArray(_) => Kind::Ref,
         SigType::GenericInst { value_type: false, .. } => Kind::Ref,
         SigType::ByRef(_) | SigType::Ptr(_) | SigType::FnPtr(_) => Kind::Ptr,
-        SigType::ValueType(tok) => match rt.ts.enum_underlying(asm, *tok) {
-            Some(u) => kind_of(rt, asm, &u)?,
-            None => return Err("value types are not supported yet (P1-2)".into()),
-        },
-        SigType::Var(_) | SigType::MVar(_) | SigType::GenericInst { .. } => return Err("generics are not supported yet (P1-4)".into()),
+        SigType::ValueType(tok) => {
+            let t = rt.ts.type_of_token(asm, *tok)?;
+            generic::kind_of_type(rt, t)?
+        }
+        SigType::Type(t) => generic::kind_of_type(rt, *t)?,
+        SigType::GenericInst { .. } => {
+            let t = rt.ts.type_of_sig_in(asm, t, &GenericArgs::default())?;
+            generic::kind_of_type(rt, t)?
+        }
+        SigType::Var(_) | SigType::MVar(_) => return Err("unbound generic parameter".into()),
         SigType::Void | SigType::TypedRef => return Err(format!("{t:?} is not a value type of the stack")),
     })
 }
@@ -113,12 +155,14 @@ fn kind_of(rt: &mut Runtime, asm: AsmId, t: &SigType) -> Result<Kind> {
 impl<'a> Translator<'a> {
     /// `filter`: translate only the instructions `[start, end)` of a filter block, as a proto
     /// taking the frame's arguments and locals and then the exception.
-    fn new(rt: &'a mut Runtime, mid: MethodId, asm: AsmId, body: IlBody, name: &str, filter: Option<(usize, usize)>) -> Result<Self> {
+    fn new(rt: &'a mut Runtime, mid: MethodId, asm: AsmId, mut body: IlBody, name: &str, args: GenericArgs, filter: Option<(usize, usize)>, force_frame: bool) -> Result<Self> {
         let md = rt.ts.method(mid);
-        let sig = md.sig.clone();
+        let sig = std::rc::Rc::new(crate::generics::subst_method_sig(&md.sig, &args));
+        body.locals = body.locals.iter().map(|l| crate::generics::subst(l, &args)).collect();
         let mut arg_kinds = Vec::new();
         if sig.has_this {
-            arg_kinds.push(Kind::Ref);
+            let owner = rt.ts.method(mid).owner;
+            arg_kinds.push(if rt.ts.ty(owner).kind == crate::types::TypeKind::Struct { Kind::Ptr } else { Kind::Ref });
         }
         for p in &sig.params {
             arg_kinds.push(kind_of(rt, asm, p)?);
@@ -139,13 +183,15 @@ impl<'a> Translator<'a> {
             None
         };
         let nargs = arg_kinds.len();
-        let s = nargs + local_kinds.len();
+        let scan = valuetypes::scan(&body, nargs);
+        let anchor = nargs + local_kinds.len();
+        let s = anchor + 1;
         let eh = if filter.is_some() { eh::Eh::default() } else { eh::Eh::analyze(rt, asm, &body, s + body.max_stack as usize + 2)? };
-        let w = s + body.max_stack as usize + 2 + eh.reg_count();
-        if w + 8 > MAX_FRAME {
+        let w = s + body.max_stack as usize + 2 + eh.reg_count();        if w + 8 > MAX_FRAME {
             return Err(format!("{name}: frame too large ({w} registers); wide frames are not supported yet"));
         }
         let leaders = Self::find_leaders(&body);
+        let g = generic::GState::new(rt, asm, &body, args, &leaders);
         let unhoisted = if async_body {
             body.locals.iter().enumerate().filter(|(_, t)| matches!(t, SigType::ByRef(_))).map(|(i, _)| (nargs + i) as u8).collect()
         } else {
@@ -164,8 +210,7 @@ impl<'a> Translator<'a> {
             leaders[i] = true;
         }
         let stack = if filter.is_some() { vec![Ent { kind: Kind::Ref, loc: Loc::Slot }] } else { Vec::new() };
-        Ok(Translator {
-            rt,
+        let mut t = Translator {            rt,
             mid,
             asm,
             b: Builder::new(name, nparams as u8, false),
@@ -187,13 +232,32 @@ impl<'a> Translator<'a> {
             max_window: 0,
             returns: ret_kind.is_some(),
             ret_kind,
+            g,
             eh,
             filter,
             async_body,
             unhoisted,
             skip: 0,
+            homes: Vec::new(),
+            has_frame: false,
+            anchor: anchor as u8,
+            block_size: 0,
+            block_refs: Vec::new(),
+            frame_pc: None,
+            frame_end_pcs: Vec::new(),
+            frame_trim_pcs: Vec::new(),
+            ret_ty: None,
+            constrained: None,
+            cur_insn: 0,
             body,
-        })
+        };
+        t.setup_homes(&scan, force_frame)?;
+        if !t.async_body && t.ret_kind == Some(Kind::Val) {
+            let asm = t.asm;
+            let ret = t.rt.ts.method(mid).sig.ret.clone();
+            t.ret_ty = Some(t.struct_type_of(asm, &ret)?);
+        }
+        Ok(t)
     }
 
     fn find_leaders(body: &IlBody) -> Vec<bool> {
@@ -350,6 +414,7 @@ impl<'a> Translator<'a> {
     }
 }
 
+mod intrinsics;
 mod objects;
 mod ops;
 mod p15;

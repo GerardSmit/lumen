@@ -53,6 +53,10 @@ impl TypeSystem {
         let mut td = TypeDesc::blank(id, kind, name, mt_flags);
         td.def = Some(d);
         td.extends = extends;
+        td.generic_params = asm.generic_params(Token::new(TableId::TypeDef, d.rid)).len() as u32;
+        if td.generic_params > 0 {
+            td.mt.flags |= crate::types::method_table::flags::TYPICAL_INST;
+        }
         td.obj.prim.set(prim);
         td.obj.before_field_init = asm.before_field_init(d.rid);
         self.types.push(td);
@@ -223,38 +227,21 @@ impl TypeSystem {
     /// The field a `Field` or `MemberRef` token names (a field of another assembly is a `MemberRef`
     /// whose parent is the declaring type).
     pub fn resolve_field_ref(&mut self, asm: AsmId, token: Token) -> Result<FieldId> {
-        if token.table() == Some(TableId::Field) {
-            return self.field_from_def(asm, token.rid());
-        }
-        if token.table() != Some(TableId::MemberRef) {
-            return Err(format!("bad field token {:#x}", token.value()));
-        }
-        let a = self.universe.get(asm).clone();
-        let info = a.member_ref(token.rid())?;
-        let type_name = self.token_type_name(asm, info.parent).unwrap_or_default();
-        let d = self
-            .universe
-            .resolve_type(asm, info.parent)
-            .ok_or_else(|| format!("cannot resolve type {type_name} (referenced from {})", a.name))?;
-        let t = self.type_from_def(d)?;
-        let mut cur = Some(t);
-        while let Some(c) = cur {
-            if let Some(&f) = self.ty(c).fields.iter().find(|&&f| *self.field(f).name == *info.name) {
-                return Ok(f);
-            }
-            cur = self.base_of(c);
-        }
-        Err(format!("field not found: {type_name}::{}", info.name))
+        self.resolve_field_token(asm, token, &crate::generics::GenericArgs::default())
     }
-
     /// The base type of `t`, loading it (and its assembly) on first use.
     pub fn base_of(&mut self, t: TypeId) -> Option<TypeId> {
         if let Some(b) = self.ty(t).base.get() {
             return Some(b);
         }
         let (asm, ext) = (self.ty(t).def?.asm, self.ty(t).extends?);
-        let d = self.universe.resolve_type(asm, ext)?;
-        let b = self.type_from_def(d).ok()?;
+        let args = crate::generics::GenericArgs { class: self.ty(t).generic_args.clone(), method: Vec::new() };
+        let b = if ext.table() == Some(TableId::TypeSpec) {
+            self.resolve_type_token(asm, ext, &args).ok()?
+        } else {
+            let d = self.universe.resolve_type(asm, ext)?;
+            self.type_from_def(d).ok()?
+        };
         self.ty(t).base.set(Some(b));
         let parent: *const MethodTable = &*self.ty(b).mt;
         // SAFETY: the record is boxed (stable address) and only written here, before any object of
@@ -288,6 +275,7 @@ impl TypeSystem {
                 Some(u) => self.default_value(asm, &u),
                 None => Value::Null,
             },
+            SigType::Type(t) => self.default_of_type(*t),
             _ => Value::Null,
         }
     }
@@ -327,11 +315,36 @@ impl TypeSystem {
                 format!("{}<{}>", self.token_type_name(asm, *def).unwrap_or_else(|| "?".into()), a.join(","))
             }
             SigType::FnPtr(_) => "fnptr".into(),
+            SigType::Type(t) => self.canon_of_type(*t),
             prim => prim.short_name().into(),
         }
     }
 
-    pub(super) fn sigs_match(&self, a_asm: AsmId, a: &MethodSignature, b_asm: AsmId, b: &MethodSignature) -> bool {
+    /// [`canon`] of the signature that denotes runtime type `t`, so a substituted signature
+    /// and a written one compare equal.
+    fn canon_of_type(&self, t: TypeId) -> String {
+        let td = self.ty(t);
+        if let Some(p) = td.obj.prim.get() {
+            return crate::generics::sig_of_prim(p).short_name().into();
+        }
+        match (&*td.name, td.kind) {
+            ("System.String", _) => "string".into(),
+            ("System.Object", _) => "object".into(),
+            (_, TypeKind::SzArray) => format!("{}[]", self.canon_of_type(td.element.unwrap_or(t))),
+            (_, TypeKind::Array { rank }) => format!("{}[{rank}]", self.canon_of_type(td.element.unwrap_or(t))),
+            (_, TypeKind::ByRef) => format!("{}&", self.canon_of_type(td.element.unwrap_or(t))),
+            (_, TypeKind::Pointer) => format!("{}*", self.canon_of_type(td.element.unwrap_or(t))),
+            _ => match td.generic_def {
+                Some(d) => {
+                    let a: Vec<String> = td.generic_args.iter().map(|&a| self.canon_of_type(a)).collect();
+                    format!("{}<{}>", self.ty(d).name, a.join(","))
+                }
+                None => td.name.to_string(),
+            },
+        }
+    }
+
+    pub(crate) fn sigs_match(&self, a_asm: AsmId, a: &MethodSignature, b_asm: AsmId, b: &MethodSignature) -> bool {
         a.has_this == b.has_this
             && a.params.len() == b.params.len()
             && a.generic_arity == b.generic_arity
@@ -341,6 +354,12 @@ impl TypeSystem {
 
     /// The method a call-site token (`call`, `callvirt`, `newobj`, `ldftn`) names.
     pub fn resolve_callee(&mut self, asm: AsmId, token: Token) -> Result<Callee> {
+        self.resolve_callee_in(asm, token, &crate::generics::GenericArgs::default())
+    }
+
+    /// [`TypeSystem::resolve_callee`] inside a generic context: `!n` / `!!n` in the token's
+    /// signatures and type specs are read from `args`.
+    pub fn resolve_callee_in(&mut self, asm: AsmId, token: Token, args: &crate::generics::GenericArgs) -> Result<Callee> {
         match token.table() {
             Some(TableId::MethodDef) => Ok(Callee::Method(self.method_from_def(asm, token.rid())?)),
             Some(TableId::MemberRef) => {
@@ -371,6 +390,10 @@ impl TypeSystem {
                         }
                         Err(format!("method not found: {key}{}", self.trimmed_note()))
                     }
+                    Some(TableId::TypeSpec) if self.array_parent(asm, info.parent).is_none() => {
+                        let owner = self.resolve_type_token(asm, info.parent, args)?;
+                        self.member_of_instance(owner, asm, info.name, &sig).map(Callee::Method)
+                    }
                     Some(TableId::TypeSpec) => {
                         let array = self.array_parent(asm, info.parent).ok_or_else(|| format!("unsupported member reference parent for {}", info.name))?;
                         let op = match &*info.name {
@@ -385,7 +408,7 @@ impl TypeSystem {
                     _ => Err(format!("unsupported member reference parent for {}", info.name)),
                 }
             }
-            Some(TableId::MethodSpec) => Err("generic method instantiation is not supported yet".into()),
+            Some(TableId::MethodSpec) => self.resolve_method_spec(asm, token.rid(), args).map(Callee::Method),
             _ => Err(format!("bad method token {:#x}", token.value())),
         }
     }

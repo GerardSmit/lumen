@@ -38,7 +38,7 @@ use std::rc::Rc;
 use lumen_vm::bytecode::{call1, ExtCtx, ExtFlow, Proto, Site};
 
 use crate::extops;
-use crate::heap::{alloc, payload, NativeEntry, Obj, ObjData, NO_TYPE};
+use crate::heap::{alloc, payload, Obj, ObjData, NO_TYPE};
 use crate::metadata::SigType;
 use crate::runtime::{RtExc, Runtime, VmThread};
 use crate::types::{MethodId, TypeId};
@@ -53,6 +53,7 @@ fn text_value(v: &Value) -> Option<String> {
     }
 }
 
+#[derive(Clone)]
 pub enum EhKind {
     Catch(TypeId),
     Filter { func: Value, nregs: usize },
@@ -60,6 +61,7 @@ pub enum EhKind {
     Fault,
 }
 
+#[derive(Clone)]
 pub struct EhClause {
     pub kind: EhKind,
     pub entry_pc: usize,
@@ -67,6 +69,7 @@ pub struct EhClause {
     pub cont_reg: u8,
 }
 
+#[derive(Clone)]
 pub struct EhRegion {
     pub stub_pc: usize,
     pub exc_reg: u8,
@@ -74,7 +77,7 @@ pub struct EhRegion {
     pub clauses: Vec<EhClause>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct EhTables {
     pub regions: Vec<EhRegion>,
     pub conts: Vec<Vec<usize>>,
@@ -113,6 +116,7 @@ pub struct EhState {
     types: HashMap<String, Option<TypeId>>,
     pub(crate) failed_init: HashMap<TypeId, Value>,
     filter_frames: Vec<usize>,
+    foreign: bool,
 }
 
 thread_local! {
@@ -185,6 +189,7 @@ fn clr_type_name(rt: &Runtime, asm: crate::metadata::AsmId, t: &SigType) -> Stri
         SigType::Var(n) => format!("!{n}"),
         SigType::MVar(n) => format!("!!{n}"),
         SigType::GenericInst { def, .. } => last(rt.ts.token_type_name(asm, *def).unwrap_or_else(|| "?".into())),
+        SigType::Type(t) => last(rt.ts.ty(*t).name.to_string()),
         SigType::TypedRef | SigType::FnPtr(_) => "?".into(),
     }
 }
@@ -244,7 +249,7 @@ impl Runtime {
         }
     }
 
-    fn obj_type(v: &Value) -> Option<TypeId> {
+    pub(crate) fn obj_type(v: &Value) -> Option<TypeId> {
         match v {
             // SAFETY: only the type handle is read.
             Value::Obj(g) => Some(unsafe { payload(g) }.type_id()).filter(|&t| t != NO_TYPE),
@@ -288,6 +293,10 @@ impl Runtime {
             return inner;
         }
         let full = self.ts.ty(t).name.to_string();
+        if std::env::var_os("LUMEN_CIL_TRACE_ERRORS").is_some() {
+            let s = self.exception_summary(&inner);
+            eprintln!("cctor of {full} failed: {s}");
+        }
         let wrapped = (|| {
             let tie_ty = self.corelib_type("System.TypeInitializationException")?;
             let v = self.new_exception("System.TypeInitializationException", &format!("The type initializer for '{full}' threw an exception."))?;
@@ -344,6 +353,32 @@ impl Runtime {
         }
     }
 
+    /// A copy of the trace xc carries so far (null when it has none): what ExceptionDispatchInfo
+    /// captures, unaffected by later throws of the exception.
+    pub(crate) fn frozen_stack_trace(&mut self, exc: &Value) -> Value {
+        match self.trace_object(exc, false) {
+            Some(_) => Value::Obj(alloc(NO_TYPE, ObjData::Trace(self.trace_frames(exc)))),
+            None => Value::Null,
+        }
+    }
+
+    /// Exception.RestoreDispatchState put a captured trace back: the next 	hrow continues it
+    /// after the nd of stack trace from previous location marker instead of starting a new one.
+    pub(crate) fn prepare_foreign_raise(&mut self) {
+        self.eh.foreign = true;
+    }
+
+    fn continue_foreign_trace(&mut self, exc: &Value) {
+        self.eh.foreign = false;
+        let Some(l) = self.exc_layout() else { return };
+        if self.trace_object(exc, false).is_none() {
+            return;
+        }
+        let mut frames = self.trace_frames(exc);
+        frames.push(TraceFrame { method: None, il: 0 });
+        Self::set_slot(exc, l.stack_trace, Value::Obj(alloc(NO_TYPE, ObjData::Trace(frames))));
+    }
+
     pub(crate) fn trace_frames(&mut self, exc: &Value) -> Vec<TraceFrame> {
         match self.trace_object(exc, false) {
             // SAFETY: the kind of an object never changes.
@@ -367,9 +402,23 @@ impl Runtime {
         self.push_trace(exc, frame);
     }
 
-    fn format_trace(&mut self, frames: &[TraceFrame]) -> String {
+    /// Whether m or its declaring type carries `[StackTraceHidden]`.
+    fn stack_trace_hidden(&self, m: MethodId) -> bool {
+        let md = self.ts.method(m);
+        let asm = self.ts.universe.get(md.asm);
+        let mut parents = vec![cildec::Token::new(cildec::TableId::MethodDef, md.rid)];
+        if let Some(d) = self.ts.ty(md.owner).def {
+            parents.push(cildec::Token::new(cildec::TableId::TypeDef, d.rid));
+        }
+        parents.into_iter().any(|p| asm.attribute_types(p).into_iter().any(|t| self.ts.token_type_name(md.asm, t).as_deref() == Some("System.Diagnostics.StackTraceHiddenAttribute")))
+    }
+
+    pub(crate) fn format_trace(&mut self, frames: &[TraceFrame]) -> String {
         let mut out = String::new();
         for f in frames {
+            if f.method.is_some_and(|m| self.stack_trace_hidden(m)) {
+                continue;
+            }
             if !out.is_empty() {
                 out.push('\n');
             }
@@ -411,7 +460,11 @@ impl Runtime {
                 if v.is_null() {
                     return Err(self.exc(RtExc::NullReference));
                 }
-                self.reset_trace(&v);
+                if self.eh.foreign {
+                    self.continue_foreign_trace(&v);
+                } else {
+                    self.reset_trace(&v);
+                }
                 Err(v)
             }
             extops::RETHROW => {
@@ -596,8 +649,12 @@ impl Runtime {
         let m = self.find_instance_method(t, name)?;
         let f = self.method_value(m);
         let th = self.th;
+        let mark = self.frame_stack_mark();
         // SAFETY: the thread that ran the throw is idle while the report is built.
         let r = call1(self, unsafe { &mut *th }, f, std::slice::from_ref(v));
+        if r.is_err() {
+            self.frame_stack_restore(mark);
+        }
         r.ok().and_then(|s| text_value(&s))
     }
 
@@ -662,21 +719,4 @@ struct Candidate {
     base: usize,
     hidx: usize,
     region: usize,
-}
-
-fn exception_get_stack_trace(rt: &mut Runtime, a: &[Value]) -> R<Value> {
-    let frames = rt.trace_frames(&a[0]);
-    let text = rt.format_trace(&frames);
-    rt.new_string(&text)
-}
-
-/// Natives for the exception-related internal calls of CoreLib.
-pub fn lookup(key: &str) -> Option<NativeEntry> {
-    Some(match key {
-        "System.Exception::GetStackTrace()" => exception_get_stack_trace,
-        "System.Exception::GetExceptionCount()" => |_, _| Ok(Value::i4(0)),
-        "System.Exception::PrepareForForeignExceptionRaise()" => |_, _| Ok(Value::Null),
-        "System.Exception::IsImmutableAgileException(?)" => |_, _| Ok(Value::i4(0)),
-        _ => return None,
-    })
 }

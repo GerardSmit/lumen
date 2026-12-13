@@ -123,6 +123,7 @@ pub struct ObjState {
     known: HashMap<&'static str, TypeId>,
     arrays: HashMap<(TypeId, u32), TypeId>,
     pub(super) casts: RefCell<HashMap<(TypeId, TypeId), bool>>,
+    frames: HashMap<(u32, Vec<u32>), TypeId>,
 }
 
 pub fn prim_of_name(name: &str) -> Option<Prim> {
@@ -233,24 +234,7 @@ impl TypeSystem {
     }
 
     pub fn type_of_sig(&mut self, asm: AsmId, t: &SigType) -> Result<TypeId> {
-        if let Some(p) = self.prim_of(t) {
-            return self.prim_type(p);
-        }
-        match t {
-            SigType::String => self.known_type("System.String"),
-            SigType::Object => self.known_type("System.Object"),
-            SigType::Class(tok) | SigType::ValueType(tok) => self.type_of_token(asm, *tok),
-            SigType::SzArray(e) => {
-                let e = self.type_of_sig(asm, e)?;
-                self.array_type(e, 0)
-            }
-            SigType::Array(e, rank) => {
-                let e = self.type_of_sig(asm, e)?;
-                self.array_type(e, *rank)
-            }
-            SigType::GenericInst { .. } | SigType::Var(_) | SigType::MVar(_) => Err("generic types are not supported yet (P1-4)".into()),
-            other => Err(format!("{other:?} has no runtime type")),
-        }
+        self.type_of_sig_in(asm, t, &crate::generics::GenericArgs::default())
     }
 
     /// The array type of `elem`: single-dimensional for `rank == 0`, else multi-dimensional.
@@ -309,6 +293,32 @@ impl TypeSystem {
         }
     }
 
+    /// A synthetic class of `size` zeroed body bytes whose references are at `refs`: the storage
+    /// of a frame's struct locals and temporaries.
+    pub fn frame_type(&mut self, size: u32, refs: &[u32]) -> TypeId {
+        let size = align_up(size.max(8), 8);
+        if let Some(&t) = self.obj.frames.get(&(size, refs.to_vec())) {
+            return t;
+        }
+        let id = TypeId(self.types.len() as u32);
+        let td = TypeDesc::blank(id, TypeKind::Class, format!("<frame {size}>").into(), 0);
+        td.obj.layout.set(2);
+        td.obj.size.set(size);
+        td.obj.align.set(8);
+        td.obj.has_refs.set(!refs.is_empty());
+        self.types.push(td);
+        self.obj.frames.insert((size, refs.to_vec()), id);
+        let mt = &mut *self.types[id.0 as usize].mt;
+        mt.base_size = 16 + size;
+        mt.shape = Shape::Object;
+        mt.data_off = 8;
+        if !refs.is_empty() {
+            mt.flags |= flags::CONTAINS_GC_POINTERS;
+        }
+        mt.set_refs(refs.to_vec());
+        id
+    }
+
     /// How a value of type `t` is stored in a field or element.
     pub fn store_of_type(&mut self, t: TypeId) -> Result<Store> {
         Ok(self.elem_storage(t)?.0)
@@ -322,6 +332,11 @@ impl TypeSystem {
         Ok(match sig {
             SigType::String | SigType::Object | SigType::Class(_) | SigType::Array(..) | SigType::SzArray(_) => FieldLay::reference(),
             SigType::GenericInst { value_type: false, .. } => FieldLay::reference(),
+            SigType::Type(t) => return self.type_layout(*t),
+            SigType::GenericInst { .. } => {
+                let t = self.type_of_sig(asm, sig)?;
+                return self.type_layout(t);
+            }
             SigType::Ptr(_) | SigType::FnPtr(_) | SigType::ByRef(_) => FieldLay { store: Store::Ptr, size: 8, align: 8, refs: Vec::new() },
             SigType::ValueType(tok) => {
                 let t = self.type_of_token(asm, *tok)?;
@@ -332,10 +347,26 @@ impl TypeSystem {
                 let o = &self.ty(t).obj;
                 FieldLay { store: Store::Struct, size: o.size.get(), align: o.align.get().max(1), refs: self.ty(t).mt.ref_offsets().to_vec() }
             }
-            SigType::GenericInst { .. } | SigType::Var(_) | SigType::MVar(_) => return Err("generic fields are not supported yet (P1-4)".into()),
+            SigType::Var(_) | SigType::MVar(_) => return Err("an unbound generic parameter has no layout".into()),
             SigType::Void | SigType::TypedRef => return Err(format!("{sig:?} is not a field type")),
             _ => return Err(format!("unsupported field type {sig:?}")),
         })
+    }
+
+    /// The layout facts of a field of runtime type `t`.
+    fn type_layout(&mut self, t: TypeId) -> Result<FieldLay> {
+        if !self.is_value_type(t) {
+            return Ok(match self.ty(t).kind {
+                TypeKind::Pointer | TypeKind::ByRef => FieldLay { store: Store::Ptr, size: 8, align: 8, refs: Vec::new() },
+                _ => FieldLay::reference(),
+            });
+        }
+        if let Some(p) = self.prim_of_type(t) {
+            return Ok(FieldLay::scalar(Store::of_prim(p)));
+        }
+        self.ensure_layout(t)?;
+        let o = &self.ty(t).obj;
+        Ok(FieldLay { store: Store::Struct, size: o.size.get(), align: o.align.get().max(1), refs: self.ty(t).mt.ref_offsets().to_vec() })
     }
 
     // ---- layout of one type -------------------------------------------------------------------

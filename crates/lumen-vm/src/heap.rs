@@ -762,7 +762,7 @@ pub struct Heap<T: GcPayload> {
     slab: slab::ObjHeap<T>,
     counters: Arc<RealmCounters>,
     /// The last [`Heap::trim_after_collection`] that kept a single spare chunk.
-    last_full_trim: Cell<Option<std::time::Instant>>,
+    last_full_trim: Cell<Option<web_time::Instant>>,
 }
 
 impl<T: GcPayload> Heap<T> {
@@ -848,7 +848,7 @@ impl<T: GcPayload> Heap<T> {
     /// fresh chunks every collection costs more than the sweep of a churning program;
     /// everything but one spare goes back at most once a second.
     pub fn trim_after_collection(&self) {
-        let now = std::time::Instant::now();
+        let now = web_time::Instant::now();
         let full = match self.last_full_trim.get() {
             Some(t) if now.duration_since(t) < std::time::Duration::from_secs(1) => false,
             _ => {

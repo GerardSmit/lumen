@@ -1,0 +1,13 @@
+   at T.Boom()
+   at T.Main()
+--- End of stack trace from previous location ---
+   at T.Throw(ExceptionDispatchInfo edi)
+   at T.Main()
+--
+   at T.Boom()
+   at T.Main()
+--- End of stack trace from previous location ---
+   at T.Throw(ExceptionDispatchInfo edi)
+   at T.Main()
+--
+   at T.Main()

@@ -119,6 +119,24 @@ pub fn ref_word(v: &Value) -> usize {
     }
 }
 
+/// Count one more owner of the object a non-zero reference word names.
+///
+/// # Safety
+/// `w` is the reference word of a live object.
+#[inline(always)]
+pub unsafe fn retain_word(w: usize) {
+    Gc::increment_strong_count(box_of(w));
+}
+
+/// Drop one owner of the object a non-zero reference word names.
+///
+/// # Safety
+/// `w` is the reference word of an object the caller owns a count of.
+#[inline(always)]
+pub unsafe fn release_word(w: usize) {
+    Gc::decrement_strong_count(box_of(w));
+}
+
 /// A counted handle for a reference word read from a body (null for 0).
 ///
 /// # Safety

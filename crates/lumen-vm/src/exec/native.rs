@@ -25,6 +25,12 @@ pub const HANDLE_AS_I64: MemKind = MemKind::I64U32;
 pub const PTR_MEM: MemKind = MemKind::I64;
 #[cfg(target_pointer_width = "32")]
 pub const PTR_MEM: MemKind = MemKind::I32;
+/// A `u32` field loaded zero-extended to a pointer-sized ([`PTR`]) integer, to compare with a
+/// `usize`.
+#[cfg(target_pointer_width = "64")]
+pub const U32_AS_PTR: MemKind = MemKind::I64U32;
+#[cfg(target_pointer_width = "32")]
+pub const U32_AS_PTR: MemKind = MemKind::I32;
 
 /// Instantiates a WebAssembly module of one function over the engine's memory and table and
 /// returns the function's table index (wasm32 only; see [`config`]).
@@ -217,12 +223,36 @@ mod backend {
     }
 }
 
-/// Whether this target has a backend that produces runnable code in process.
+/// Whether this target has a backend that produces runnable code in process (on wasm32 only
+/// once the embedder installed a [`WasmHost`]; see [`has_backend`]).
 pub const HAS_BACKEND: bool = cfg!(any(
     target_arch = "x86_64",
     all(target_arch = "aarch64", not(target_os = "ios")),
     all(target_arch = "arm", any(target_os = "linux", target_os = "android"))
 ));
+
+static WASM_HOST: std::sync::OnceLock<WasmHost> = std::sync::OnceLock::new();
+
+/// Install the process's WebAssembly JIT host (first call wins; meaningful on wasm32 only).
+/// Every JIT front end on wasm32 compiles to small modules that import the engine's own
+/// `env.memory` and `env.table` (the indirect-function table, which must be growable: link with
+/// `--growable-table`). `f` instantiates a module's bytes with those imports, appends its export
+/// `f0` to the table and returns that index, or `None` (the code then stays interpreted).
+pub fn set_wasm_host(f: WasmHost) {
+    let _ = WASM_HOST.set(f);
+}
+
+/// The installed WebAssembly JIT host.
+pub fn wasm_host() -> Option<WasmHost> {
+    WASM_HOST.get().copied()
+}
+
+/// Whether code can be generated and run in process now: a native backend, or wasm32 with a
+/// [`WasmHost`] installed.
+#[inline]
+pub fn has_backend() -> bool {
+    HAS_BACKEND || (cfg!(target_arch = "wasm32") && WASM_HOST.get().is_some())
+}
 
 /// The background compile thread (one per process, started on first use), where the pure half
 /// of compiles runs. Only on targets with native backends.

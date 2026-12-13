@@ -349,7 +349,7 @@ pub(super) struct ObjHeap<T> {
     /// Frees that left a chunk empty since the last trim (see [`ObjHeap::trim_if_emptied`]).
     emptied: Cell<u32>,
     /// When a pending purge of empty chunks is due.
-    purge_at: Cell<Option<std::time::Instant>>,
+    purge_at: Cell<Option<web_time::Instant>>,
 }
 
 impl<T: GcPayload> ObjHeap<T> {
@@ -656,7 +656,7 @@ impl<T> ObjHeap<T> {
     #[cold]
     #[inline(never)]
     fn trim_if_emptied_slow(&self, spare: usize) -> bool {
-        let now = std::time::Instant::now();
+        let now = web_time::Instant::now();
         match self.purge_at.get() {
             Some(at) if now < at => return false,
             Some(_) => {
@@ -705,7 +705,7 @@ impl<T> ObjHeap<T> {
 
     pub(super) fn expire_purge_delay(&self) {
         if self.purge_at.get().is_some() {
-            self.purge_at.set(Some(std::time::Instant::now()));
+            self.purge_at.set(Some(web_time::Instant::now()));
         }
     }
 

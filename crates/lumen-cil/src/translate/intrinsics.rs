@@ -1,0 +1,258 @@
+//! Calls the translator replaces: `System.Runtime.CompilerServices.Unsafe` and the type-shape
+//! queries of `RuntimeHelpers`. They act on managed pointers, which are raw addresses, so each is
+//! a few register ops over the same memory the value-type ops use.
+
+use super::objects::kind_of_store;
+use super::valuetypes::Cls;
+use super::*;
+use crate::extops::{AOp, Cond};
+use crate::types::{MethodId, Store, TypeId};
+use crate::objects::field_aux;
+
+const UNSAFE: &str = "System.Runtime.CompilerServices.Unsafe";
+const MARSHAL: &str = "System.Runtime.InteropServices.MemoryMarshal";
+const INTERLOCKED: &str = "System.Threading.Interlocked";
+const HELPERS: &str = "System.Runtime.CompilerServices.RuntimeHelpers";
+
+impl Translator<'_> {
+    fn size_and_refs(&mut self, t: TypeId) -> Result<(u32, bool)> {
+        Ok(match self.class_of_type(t)? {
+            Cls::Struct(s) => {
+                let td = self.rt.ts.ty(s);
+                (td.obj.size.get(), td.obj.has_refs.get())
+            }
+            Cls::Scalar(st) => (st.size() as u32, st == Store::Ref),
+        })
+    }
+
+    fn push_const_i4(&mut self, v: i32) -> Result<()> {
+        let r = self.push_slot(Kind::I4)?;
+        self.load_const(r, format!("i4:{v}"), Value::i4(v));
+        Ok(())
+    }
+
+    /// `ptr + n * size` (or `-`), `n` a register of integer kind.
+    fn scaled_offset(&mut self, size: u32, op: AOp) -> Result<()> {
+        let (_eo, off) = self.pop()?;
+        let (_ep, p) = self.pop()?;
+        let (w, w2) = (self.reg(self.w)?, self.reg(self.w + 1)?);
+        self.max_window = self.max_window.max(2);
+        let off = if size == 1 {
+            off
+        } else {
+            self.load_const(w, format!("i4:{size}"), Value::i4(size as i32));
+            self.ext2(extops::ARITH, w2, off, w, AOp::Mul as u32);
+            w2
+        };
+        let dst = self.push_slot(Kind::Ptr)?;
+        self.ext2(extops::ARITH, dst, p, off, op as u32);
+        Ok(())
+    }
+
+    fn compare_top(&mut self, c: Cond) -> Result<()> {
+        let (_ey, y) = self.pop()?;
+        let (_ex, x) = self.pop()?;
+        let dst = self.push_slot(Kind::I4)?;
+        self.ext2(extops::CMP, dst, x, y, c as u32);
+        Ok(())
+    }
+
+    /// Replace the call of `m` when it is an intrinsic; `false` leaves the call to the caller.
+    pub(super) fn try_intrinsic(&mut self, m: MethodId) -> Result<bool> {
+        let (owner, name) = {
+            let md = self.rt.ts.method(m);
+            (self.rt.ts.ty(md.owner).name.clone(), md.name.clone())
+        };
+        let targs: Vec<TypeId> = self.rt.ts.generics.method_inst(m).map(|mi| mi.args.method.clone()).unwrap_or_default();
+        match (&*owner, &*name) {
+            (HELPERS, "IsReferenceOrContainsReferences") if targs.len() == 1 => {
+                let (_, refs) = self.size_and_refs(targs[0])?;
+                self.push_const_i4(refs as i32)?;
+            }
+            (HELPERS, "IsBitwiseEquatable") if targs.len() == 1 => {
+                let bitwise = match self.rt.ts.prim_of_type(targs[0]) {
+                    Some(p) => !matches!(p, crate::types::Prim::R4 | crate::types::Prim::R8),
+                    None => false,
+                };
+                self.push_const_i4(bitwise as i32)?;
+            }
+            (MARSHAL, "GetArrayDataReference") if targs.len() == 1 => {
+                let (_e, arr) = self.pop()?;
+                let dst = self.push_slot(Kind::Ptr)?;
+                self.ext2(extops::ADDR, dst, arr, 0, field_aux(16, Store::NInt, false).ok_or("array data offset")?);
+            }
+            (INTERLOCKED, "CompareExchange" | "Exchange" | "Increment" | "Decrement" | "Add") => return self.interlocked(m, &name, &targs),
+            (UNSAFE, _) => return self.unsafe_intrinsic(&name, &targs),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// `Interlocked` over a location: nothing runs in parallel, so each is one read-modify-write op.
+    fn interlocked(&mut self, m: MethodId, name: &str, targs: &[TypeId]) -> Result<bool> {
+        let (sig, asm) = {
+            let md = self.rt.ts.method(m);
+            (md.sig.clone(), md.asm)
+        };
+        let elem = match (targs.first(), sig.params.first()) {
+            (Some(&t), _) => t,
+            (None, Some(crate::metadata::SigType::ByRef(inner) | crate::metadata::SigType::Ptr(inner))) => self.sig_type(asm, inner)?,
+            _ => return Ok(false),
+        };
+        let Cls::Scalar(st) = self.class_of_type(elem)? else { return Ok(false) };
+        let kind = kind_of_store(st).ok_or("interlocked kind")?;
+        let flag = match name {
+            "CompareExchange" => extops::ATOMIC_CAS,
+            "Exchange" => extops::ATOMIC_XCHG,
+            _ => extops::ATOMIC_ADD,
+        };
+        let operands = match name {
+            "CompareExchange" => 2,
+            "Exchange" | "Add" => 1,
+            _ => 0,
+        };
+        let mut regs = Vec::new();
+        for _ in 0..operands {
+            regs.push(self.pop()?.1);
+        }
+        regs.reverse();
+        let (_el, loc) = self.pop()?;
+        let (w, w1) = (self.reg(self.w)?, self.reg(self.w + 1)?);
+        self.max_window = self.max_window.max(3);
+        for (j, r) in regs.iter().enumerate() {
+            let dst = self.reg(self.w + 1 + j)?;
+            self.b.abc(Op::Move, dst, *r, 0);
+        }
+        if operands == 0 {
+            let delta = if name == "Increment" { 1 } else { -1 };
+            self.load_const(w1, format!("i{}:{delta}", if kind == Kind::I8 { 8 } else { 4 }), if kind == Kind::I8 { Value::I8(delta) } else { Value::i4(delta as i32) });
+        }
+        let dst = self.push_slot(kind)?;
+        self.ext2(extops::LDIND, dst, loc, w1, st as u32 | flag);
+        self.last_def = None;
+        let _ = w;
+        Ok(true)
+    }
+
+    fn unsafe_intrinsic(&mut self, name: &str, targs: &[TypeId]) -> Result<bool> {
+        let t0 = targs.first().copied();
+        match name {
+            "SizeOf" => {
+                let (size, _) = self.size_and_refs(t0.ok_or("SizeOf without a type")?)?;
+                self.push_const_i4(size as i32)?;
+            }
+            "As" | "AsRef" | "AsPointer" => {
+                let (_e, r) = self.pop()?;
+                let kind = if name == "As" && targs.len() == 1 { Kind::Ref } else { Kind::Ptr };
+                let dst = self.push_slot(kind)?;
+                self.mov(dst, r);
+            }
+            "Add" | "Subtract" => {
+                let (size, _) = self.size_and_refs(t0.ok_or("Add without a type")?)?;
+                self.scaled_offset(size, if name == "Add" { AOp::Add } else { AOp::Sub })?;
+            }
+            "AddByteOffset" => self.scaled_offset(1, AOp::Add)?,
+            "SubtractByteOffset" => self.scaled_offset(1, AOp::Sub)?,
+            "ByteOffset" => {
+                let (_et, target) = self.pop()?;
+                let (_eo, origin) = self.pop()?;
+                let dst = self.push_slot(Kind::NI)?;
+                self.ext2(extops::ARITH, dst, target, origin, AOp::Sub as u32);
+            }
+            "AreSame" => self.compare_top(Cond::Eq)?,
+            "IsAddressLessThan" => self.compare_top(Cond::LtUn)?,
+            "IsAddressGreaterThan" => self.compare_top(Cond::GtUn)?,
+            "NullRef" => {
+                let r = self.push_slot(Kind::Ptr)?;
+                self.load_const(r, "ptr:0".into(), Value::Ptr(0));
+            }
+            "IsNullRef" => {
+                let (_e, p) = self.pop()?;
+                let w = self.reg(self.w)?;
+                self.load_const(w, "ni:0".into(), Value::NInt(0));
+                let dst = self.push_slot(Kind::I4)?;
+                self.ext2(extops::CMP, dst, p, w, Cond::Eq as u32);
+            }
+            "SkipInit" => {
+                self.pop()?;
+            }
+            "Read" | "ReadUnaligned" => {
+                let (_e, p) = self.pop()?;
+                match self.class_of_type(t0.ok_or("Read without a type")?)? {
+                    Cls::Struct(t) => self.push_copy_of(p, t)?,
+                    Cls::Scalar(st) => {
+                        let dst = self.push_slot(kind_of_store(st).ok_or("read kind")?)?;
+                        self.ext2(extops::LDIND, dst, p, 0, st as u32);
+                    }
+                }
+            }
+            "Write" | "WriteUnaligned" => {
+                let (_ev, v) = self.pop()?;
+                let (_ep, p) = self.pop()?;
+                match self.class_of_type(t0.ok_or("Write without a type")?)? {
+                    Cls::Struct(t) => self.ext2(extops::COPY, p, v, 0, t.0),
+                    Cls::Scalar(st) => self.ext2(extops::STIND, p, v, 0, st as u32),
+                }
+                self.last_def = None;
+            }
+            "Copy" => {
+                let (_es, src) = self.pop()?;
+                let (_ed, dst) = self.pop()?;
+                match self.class_of_type(t0.ok_or("Copy without a type")?)? {
+                    Cls::Struct(t) => self.ext2(extops::COPY, dst, src, 0, t.0),
+                    Cls::Scalar(st) => {
+                        let w = self.reg(self.w)?;
+                        self.ext2(extops::LDIND, w, src, 0, st as u32);
+                        self.ext2(extops::STIND, dst, w, 0, st as u32);
+                    }
+                }
+                self.last_def = None;
+            }
+            "CopyBlock" | "CopyBlockUnaligned" => self.block_copy()?,
+            "InitBlock" | "InitBlockUnaligned" => self.block_init()?,
+            "BitCast" => self.bit_cast(targs)?,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    pub(super) fn block_copy(&mut self) -> Result<()> {
+        let (_en, n) = self.pop()?;
+        let (_es, src) = self.pop()?;
+        let (_ed, dst) = self.pop()?;
+        self.ext2(extops::COPY, dst, src, n, extops::BLOCK);
+        self.last_def = None;
+        Ok(())
+    }
+
+    pub(super) fn block_init(&mut self) -> Result<()> {
+        let (_en, n) = self.pop()?;
+        let (_ev, v) = self.pop()?;
+        let (_ed, dst) = self.pop()?;
+        self.ext2(extops::ZERO, dst, v, n, extops::BLOCK);
+        self.last_def = None;
+        Ok(())
+    }
+
+    fn bit_cast(&mut self, targs: &[TypeId]) -> Result<()> {
+        let [from, to] = targs else { return Err("BitCast needs two types".into()) };
+        let (fs, _) = self.size_and_refs(*from)?;
+        let (ts, _) = self.size_and_refs(*to)?;
+        let off = self.alloc_scratch(fs.max(ts))?;
+        let (_e, v) = self.pop()?;
+        let w = self.reg(self.w)?;
+        self.ext2(extops::LEA, w, self.anchor, 0, off);
+        match self.class_of_type(*from)? {
+            Cls::Struct(t) => self.ext2(extops::COPY, w, v, 0, t.0),
+            Cls::Scalar(st) => self.ext2(extops::STIND, w, v, 0, st as u32),
+        }
+        match self.class_of_type(*to)? {
+            Cls::Struct(t) => self.push_copy_of(w, t)?,
+            Cls::Scalar(st) => {
+                let dst = self.push_slot(kind_of_store(st).ok_or("bitcast kind")?)?;
+                self.ext2(extops::LDIND, dst, w, 0, st as u32);
+            }
+        }
+        Ok(())
+    }
+}

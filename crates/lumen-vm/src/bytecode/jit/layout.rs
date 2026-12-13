@@ -89,7 +89,6 @@ pub(super) fn layout<L: Lang>() -> Layout {
     let th_jit = offset_of!(Thread<L>, jit);
     let p_jit = offset_of!(Proto<L>, jit);
     let tail = offset_of!(JitFrame<L::Value, Ctx<L>, Proto<L>, Tail>, tail);
-    const _: () = assert!(size_of::<usize>() == size_of::<u64>(), "direct calls assume 64-bit words");
     Layout {
         frame_size: i(size_of::<Frame<L>>()),
         f_closure: i(offset_of!(Frame<L>, closure)),

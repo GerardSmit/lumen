@@ -25,8 +25,22 @@ use crate::value::Value;
 /// Whether JS runs on the shared loop (`LUMEN_JS_LOOP=shared`; `legacy` or unset: the JS
 /// interpreter).
 pub(crate) fn enabled() -> bool {
+    match CHOSEN.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LUMEN_JS_LOOP").is_ok_and(|v| v == "shared"))
+}
+
+/// [`set_enabled`]'s choice: 0 none (the variable decides), 1 off, 2 on.
+static CHOSEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Choose the loop in place of `LUMEN_JS_LOOP` (`None`: the variable again), for embedders
+/// without a process environment. Affects functions compiled from now on.
+pub(crate) fn set_enabled(on: Option<bool>) {
+    CHOSEN.store(on.map_or(0, |b| 1 + b as u8), std::sync::atomic::Ordering::Relaxed);
 }
 
 fn log_bails() -> bool {

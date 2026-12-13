@@ -40,7 +40,7 @@ impl Runtime {
         self.th = th as *mut VmThread;
     }
 
-    fn arith_err(&mut self, e: ArithError) -> Value {
+    pub(crate) fn arith_err(&mut self, e: ArithError) -> Value {
         self.exc(match e {
             ArithError::DivideByZero => RtExc::DivideByZero,
             ArithError::Overflow => RtExc::Overflow,
@@ -265,6 +265,9 @@ impl Lang for Runtime {
         let f = match unsafe { payload(&g).data() } {
             ObjData::Native(n) => {
                 self.native_name = &*n.name as *const str;
+                if self.trace_natives {
+                    eprintln!("native {}", n.name);
+                }
                 n.f
             }
             _ => unreachable!("call_native on a bytecode function"),
@@ -438,6 +441,15 @@ impl Lang for Runtime {
                 };
                 self.ensure_class_init(th, owner)?;
                 let v = self.ts.statics_of(owner).borrow()[slot].clone();
+                let v = match &v {
+                    Value::Cell(_) if self.is_ref_static(f) => {
+                        let p = Self::cell_word_addr(&v).unwrap_or(0);
+                        // SAFETY: the cell holds a counted reference word.
+                        unsafe { crate::corelib::mem::load(p, crate::types::Store::Ref) }
+                    }
+                    Value::Cell(_) => Self::cell_get(&v),
+                    _ => v,
+                };
                 th.set_slot(a, v);
             }
             extops::STSFLD => {
@@ -448,12 +460,23 @@ impl Lang for Runtime {
                 };
                 self.ensure_class_init(th, owner)?;
                 let v = th.slot(a).clone();
-                self.ts.statics_of(owner).borrow_mut()[slot] = v;
+                let cell = self.ts.statics_of(owner).borrow()[slot].clone();
+                match &cell {
+                    Value::Cell(_) if self.is_ref_static(f) => {
+                        let p = Self::cell_word_addr(&cell).unwrap_or(0);
+                        // SAFETY: the cell holds a counted reference word.
+                        unsafe { crate::corelib::mem::store(p, crate::types::Store::Ref, &v) };
+                    }
+                    Value::Cell(_) => Self::cell_set(&cell, v),
+                    _ => self.ts.statics_of(owner).borrow_mut()[slot] = v,
+                }
             }
             192..=207 => return self.eh_ext(th, cx),
             op if (extops::range::OBJECTS.0..=extops::range::OBJECTS.1).contains(&op) => self.ext_op(th, i, base)?,
             extops::LDFTN | extops::LDVIRTFTN | extops::NEWDELEGATE => crate::delegates::ext(self, th, cx)?,
             extops::AWAIT | extops::ASYNC_START => return crate::async_rt::ext(self, th, cx),
+            extops::FRAME..=extops::FNPTR => self.exec_value_op(th, i, base)?,
+            op if (extops::range::GENERICS.0..=extops::range::GENERICS.1).contains(&op) => return crate::generics::ext(self, th, cx),
             op => return Err(self.vm_error(VmError::BadOp(op))),
         }
         Ok(ExtFlow::Next)

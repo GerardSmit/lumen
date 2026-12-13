@@ -98,8 +98,10 @@ pub struct Runtime {
     pub(crate) eh: crate::exceptions::EhState,
     /// The native being called (its name outlives the call: the function value is on the stack).
     pub(crate) native_name: *const str,
+    pub(crate) trace_natives: bool,
     pub dl: crate::delegates::State,
     pub asy: crate::async_rt::State,
+    pub vt: crate::valuetypes::State,
 }
 
 impl Runtime {
@@ -120,8 +122,10 @@ impl Runtime {
             debug: Default::default(),
             eh: Default::default(),
             native_name: "" as *const str,
+            trace_natives: std::env::var_os("LUMEN_CIL_TRACE_NATIVES").is_some(),
             dl: Default::default(),
             asy: Default::default(),
+            vt: Default::default(),
         }
     }
 
@@ -245,8 +249,12 @@ impl Runtime {
         if let Some(v) = self.icalls.get(&cache) {
             return Some(v.clone());
         }
+        let md = self.ts.method(m);
+        let short_key = format!("{}::{}{}", self.ts.ty(md.owner).name, md.name, md.sig.short_params());
         let f = crate::corelib::lookup(&sig_key)
-            .or_else(|| crate::corelib::natives::find_for(native.as_deref(), &sig_key, &bare))?;
+            .or_else(|| crate::corelib::natives::find_for(native.as_deref(), &sig_key, &bare))
+            .or_else(|| crate::corelib::natives::find_for(None, &short_key, &bare))
+            .or_else(|| crate::corelib::lookup(&short_key))?;
         let v = Value::Func(alloc(NO_TYPE, ObjData::Native(NativeFn { f, name: cache.as_str().into() })));
         self.icalls.insert(cache, v.clone());
         Some(v)
@@ -258,16 +266,23 @@ impl Runtime {
         if (md.is_static() || md.is_ctor()) && !self.ts.initialises_lazily(owner) {
             self.ensure_class_init(th, owner)?;
         }
-        let built = if !body && crate::async_rt::is_async(self, m) { crate::async_rt::thunk(self, m) } else { crate::translate::translate(self, m) };
+        let built = if !body && crate::async_rt::is_async(self, m) {
+            crate::async_rt::thunk(self, m).map(|p| (std::rc::Rc::new(p), Vec::new()))
+        } else {
+            crate::generics::proto_for(self, m)
+        };
         match built {
-            Ok(p) => {
+            Ok((p, upvals)) => {
                 if std::env::var_os("LUMEN_CIL_DISASM").is_some() {
                     eprintln!("== {}\n{}", self.ts.method_name(m), p.disassemble());
                 }
-                Ok(Closure { proto: std::rc::Rc::new(p), upvals: Box::new([]) })
+                Ok(Closure { proto: p, upvals: upvals.into() })
             }
             Err(e) => {
                 let name = self.ts.method_name(m);
+                if std::env::var_os("LUMEN_CIL_TRACE_ERRORS").is_some() {
+                    eprintln!("cannot run {name}: {e}");
+                }
                 Err(self.exc(RtExc::InvalidProgram(format!("cannot run {name}: {e}"))))
             }
         }

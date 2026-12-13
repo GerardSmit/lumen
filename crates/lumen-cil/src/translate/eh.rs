@@ -272,6 +272,7 @@ impl Translator<'_> {
         for ri in 0..self.eh.regions.len() {
             let pc = self.b.pc();
             self.eh.regions[ri].stub_pc = pc;
+            self.frame_trim();
             let reg = self.eh.regions[ri].exc_reg;
             self.b.ext(extops::EH_ENTER, reg, 0, 0);
             self.b.aux(ri as u32);

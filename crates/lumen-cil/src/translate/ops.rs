@@ -22,6 +22,11 @@ impl Translator<'_> {
                 continue;
             }
             let leader = self.leaders[i];
+            if self.g.plan.dead[i] {
+                self.pc_of[i] = self.b.pc();
+                self.emitted[i] = true;
+                continue;
+            }
             if leader {
                 if self.reachable {
                     self.flush()?;
@@ -43,6 +48,8 @@ impl Translator<'_> {
                 self.last_def = None;
             }
             let ins = self.body.insns[i].clone();
+            self.cur_insn = i;
+
             self.b.line(ins.first_offset);
             if self.filter.is_none() {
                 self.emit_pushes(i)?;
@@ -73,8 +80,11 @@ impl Translator<'_> {
             let asm = self.rt.ts.universe.get(asm_id).clone();
             let body = IlBody::decode(&asm, rid)?.ok_or("filter of a method without a body")?;
             let fname = format!("{name}#filter{k}");
-            let mut t = Translator::new(&mut *self.rt, self.mid, asm_id, body, &fname, Some(range))?;
+            let mut t = Translator::new(&mut *self.rt, self.mid, asm_id, body, &fname, self.g.args.clone(), Some(range), false)?;
             t.run()?;
+            if t.g.uses_ctx {
+                return Err(format!("filter of a shared instantiation: {NEEDS_EXACT}"));
+            }
             let p = t.finish(&fname, Vec::new())?;
             let v = self.rt.new_closure(Closure { proto: std::rc::Rc::new(p), upvals: Box::new([]) });
             out.push(v);
@@ -83,7 +93,11 @@ impl Translator<'_> {
     }
 
     fn prologue(&mut self) -> Result<()> {
+        self.prologue_storage()?;
         for i in 0..self.locals.len() {
+            if self.homes[self.nargs + i] != Home::Reg || self.local_kinds[i] == Kind::Val {
+                continue;
+            }
             let dst = self.local_reg(i)?;
             let ty = self.locals[i].clone();
             let v = self.rt.ts.default_value(self.asm, &ty);
@@ -112,26 +126,24 @@ impl Translator<'_> {
             let r = self.local_reg(i)?;
             self.b.local(&format!("local{i}"), r, 0, end, false);
         }
+        self.frame_patches()?;
         self.b.reserve((self.w + 2 + self.max_window).min(255) as u8);
+        if self.g.uses_ctx {
+            self.b.upvals(1);
+        }
         let mid = self.mid;
-        self.b.finish(CilProto { method: mid, eh }).map_err(|e| format!("{name}: {e}"))
+        self.b.finish(CilProto { method: mid, lookups: std::mem::take(&mut self.g.lookup_consts), eh }).map_err(|e| format!("{name}: {e}"))
     }
 
     fn load_arg(&mut self, i: usize) -> Result<()> {
-        let kind = *self.arg_kinds.get(i).ok_or("ldarg out of range")?;
-        let r = self.arg_reg(i)?;
-        self.push_alias(kind, r);
-        Ok(())
+        self.ldarg(i)
     }
 
     fn load_local(&mut self, i: usize) -> Result<()> {
-        let kind = *self.local_kinds.get(i).ok_or("ldloc out of range")?;
-        let r = self.local_reg(i)?;
-        self.push_alias(kind, r);
-        Ok(())
+        self.ldloc(i)
     }
 
-    fn store_to(&mut self, dst: u8, i: usize) -> Result<()> {
+    pub(super) fn store_to(&mut self, dst: u8, i: usize) -> Result<()> {
         let (e, src) = self.pop()?;
         let had_alias = self.spill_aliases_of(dst)?;
         if e.loc == Loc::Slot && !had_alias && !self.leaders[i] {
@@ -204,7 +216,7 @@ impl Translator<'_> {
         } else {
             let k = promote(ea.kind, eb.kind).ok_or_else(|| format!("{op:?} on {:?} and {:?}", ea.kind, eb.kind))?;
             let int_only = !matches!(op, AOp::Add | AOp::Sub | AOp::Mul | AOp::Div | AOp::Rem | AOp::Neg);
-            if int_only && !k.is_int() {
+            if int_only && !k.is_int() && !(k == Kind::Ptr && matches!(op, AOp::And | AOp::Or | AOp::Xor)) {
                 return Err(format!("{op:?} on {k:?}"));
             }
             k
@@ -225,7 +237,7 @@ impl Translator<'_> {
 
     fn convert(&mut self, flags: u32, to: Kind) -> Result<()> {
         let (e, r) = self.pop()?;
-        if !(e.kind.is_int() || e.kind.is_float()) {
+        if !(e.kind.is_int() || e.kind.is_float() || e.kind == Kind::Ptr) {
             return Err(format!("conversion of {:?}", e.kind));
         }
         let dst = self.push_slot(to)?;
@@ -262,7 +274,7 @@ impl Translator<'_> {
     }
 
     /// The call window of a call of `func` with the top `n` stack entries as arguments.
-    pub(super) fn emit_call(&mut self, n: usize, func: (String, Value), ret: Option<Kind>) -> Result<()> {
+    pub(super) fn emit_call(&mut self, n: usize, func: (String, Value), ret: Option<Kind>, dynamic: Option<u32>) -> Result<()> {
         let mut args = Vec::with_capacity(n);
         for _ in 0..n {
             args.push(self.pop()?.1);
@@ -270,7 +282,10 @@ impl Translator<'_> {
         args.reverse();
         self.max_window = self.max_window.max(n + 1);
         let w = self.reg(self.w)?;
-        self.load_const(w, func.0, func.1);
+        match dynamic {
+            Some(idx) => self.emit_lookup(w, idx),
+            None => self.load_const(w, func.0, func.1),
+        }
         for (j, r) in args.iter().enumerate() {
             let dst = self.reg(self.w + 1 + j)?;
             self.b.abc(Op::Move, dst, *r, 0);
@@ -284,15 +299,24 @@ impl Translator<'_> {
         Ok(())
     }
 
-    fn static_field(&mut self, token: cildec::Token) -> Result<(FieldId, Kind)> {
-        let f = self.rt.ts.resolve_field_ref(self.asm, token)?;
+    /// The static field a token names: its id (or the lookup index of one that depends on a
+    /// shared generic parameter), whether that is a lookup, and its kind.
+    fn static_field(&mut self, token: cildec::Token) -> Result<(u32, bool, Kind)> {
+        if !matches!(token.table(), Some(TableId::Field | TableId::MemberRef)) {
+            return Err("fields of other assemblies are not supported yet (P1-1)".into());
+        }
+        let f = self.rt.ts.resolve_field_token(self.asm, token, &self.g.args)?;
+        let dynamic = self.dynamic_field(f, token);
         let fd = self.rt.ts.field(f);
         if !fd.is_static() {
             return Err("instance fields are not supported yet (P1-1)".into());
         }
         let (asm, ty) = (fd.asm, fd.ty.clone());
         let kind = kind_of(self.rt, asm, &ty)?;
-        Ok((f, kind))
+        Ok(match dynamic {
+            Some(idx) => (self.lookup_const(idx), true, kind),
+            None => (f.0, false, kind),
+        })
     }
 
     fn insn(&mut self, i: usize, ins: &Instruction) -> Result<()> {
@@ -303,6 +327,9 @@ impl Translator<'_> {
                 _ => Err("missing variable operand".to_string()),
             }
         };
+        if self.apply_fold(i, ins)? {
+            return Ok(());
+        }
         match ins.opcode {
             Nop | Break => {}
             Ldarg0 => self.load_arg(0)?,
@@ -315,30 +342,12 @@ impl Translator<'_> {
             Ldloc2 => self.load_local(2)?,
             Ldloc3 => self.load_local(3)?,
             LdlocS | Ldloc => self.load_local(var(&ins.operand)?)?,
-            Stloc0 => {
-                let r = self.local_reg(0)?;
-                self.store_to(r, i)?
-            }
-            Stloc1 => {
-                let r = self.local_reg(1)?;
-                self.store_to(r, i)?
-            }
-            Stloc2 => {
-                let r = self.local_reg(2)?;
-                self.store_to(r, i)?
-            }
-            Stloc3 => {
-                let r = self.local_reg(3)?;
-                self.store_to(r, i)?
-            }
-            StlocS | Stloc => {
-                let r = self.local_reg(var(&ins.operand)?)?;
-                self.store_to(r, i)?
-            }
-            StargS | Starg => {
-                let r = self.arg_reg(var(&ins.operand)?)?;
-                self.store_to(r, i)?
-            }
+            Stloc0 => self.stloc(0, i)?,
+            Stloc1 => self.stloc(1, i)?,
+            Stloc2 => self.stloc(2, i)?,
+            Stloc3 => self.stloc(3, i)?,
+            StlocS | Stloc => self.stloc(var(&ins.operand)?, i)?,
+            StargS | Starg => self.starg(var(&ins.operand)?, i)?,
             Ldnull => {
                 let r = self.push_slot(Kind::Ref)?;
                 let s = self.def_start();
@@ -401,6 +410,11 @@ impl Translator<'_> {
             Pop => {
                 self.pop()?;
             }
+            Call | Callvirt if self.body.insns[i].prefixes.constrained.is_some() => {
+                let Operand::Method(t) = ins.operand else { return Err("bad call operand".into()) };
+                let c = self.body.insns[i].prefixes.constrained.unwrap_or(t);
+                self.constrained_call(t, c)?
+            }
             Call => {
                 let Operand::Method(t) = ins.operand else { return Err("bad call operand".into()) };
                 if !self.p15_call(i, t)? {
@@ -410,11 +424,15 @@ impl Translator<'_> {
             Ret => {
                 if self.returns {
                     let (e, r) = self.pop()?;
-                    if Some(e.kind) != self.ret_kind && !(e.kind == Kind::Ref && self.ret_kind == Some(Kind::Ref)) {
+                    let addr = |k: Option<Kind>| matches!(k, Some(Kind::Ptr | Kind::NI));
+                    if Some(e.kind) != self.ret_kind && !(addr(Some(e.kind)) && addr(self.ret_kind)) {
                         return Err(format!("return of {:?} from a method returning {:?}", e.kind, self.ret_kind));
                     }
+                    let r = if e.kind == Kind::Val { self.return_struct(r)? } else { r };
+                    self.frame_end();
                     self.b.abc(Op::Return, r, 2, 0);
                 } else {
+                    self.frame_end();
                     self.b.abc(Op::Return, 0, 1, 0);
                 }
                 self.stack.clear();
@@ -514,18 +532,25 @@ impl Translator<'_> {
             ConvOvfIUn => self.convert(conv::I | conv::OVF | conv::UN, Kind::NI)?,
             ConvOvfUUn => self.convert(conv::U | conv::OVF | conv::UN, Kind::NI)?,
             Ldsfld => {
+                if self.value_insn(i, ins)? {
+                    return Ok(());
+                }
                 let Operand::Field(t) = ins.operand else { return Err("bad ldsfld operand".into()) };
-                let (f, kind) = self.static_field(t)?;
+                let (f, dynamic, kind) = self.static_field(t)?;
                 let r = self.push_slot(kind)?;
-                self.ext2(extops::LDSFLD, r, 0, 0, f.0);
+                self.ext2(if dynamic { crate::generics::GLDSFLD } else { extops::LDSFLD }, r, 0, 0, f);
             }
             Stsfld => {
+                if self.value_insn(i, ins)? {
+                    return Ok(());
+                }
                 let Operand::Field(t) = ins.operand else { return Err("bad stsfld operand".into()) };
-                let (f, _) = self.static_field(t)?;
+                let (f, dynamic, _) = self.static_field(t)?;
                 let (_e, r) = self.pop()?;
-                self.ext2(extops::STSFLD, r, 0, 0, f.0);
+                self.ext2(if dynamic { crate::generics::GSTSFLD } else { extops::STSFLD }, r, 0, 0, f);
                 self.last_def = None;
             }
+            Newobj if self.value_insn(i, ins)? => {}
             Leave | LeaveS => {
                 let t = self.branch_target(ins)?;
                 self.leave(i, t)?
@@ -533,10 +558,9 @@ impl Translator<'_> {
             Endfinally => self.endfinally(i)?,
             Endfilter => self.endfilter()?,
             Throw => self.throw()?,
-            Rethrow => self.rethrow(i)?,
-            Ldftn | Ldvirtftn | Newobj | Callvirt if self.p15(ins)? => {}
+            Rethrow => self.rethrow(i)?,            Ldftn | Ldvirtftn | Newobj | Callvirt if self.p15(ins)? => {}
             other => {
-                if !self.object_insn(i, ins)? {
+                if !self.value_insn(i, ins)? && !self.object_insn(i, ins)? {
                     return Err(format!("IL opcode {} is not supported yet", other.name()));
                 }
             }

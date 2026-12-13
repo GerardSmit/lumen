@@ -9,9 +9,9 @@ use super::{Sym, Tr, PAYLOAD, RC_CLASS, VS};
 use crate::bytecode::insn::Insn;
 use crate::bytecode::op::Op;
 use crate::bytecode::jit::analyze::{self, Kind};
-use crate::bytecode::jit::{helpers, off, ArraySpec, FieldSpec, PackFns, TableSpec, Width, Zero};
+use crate::bytecode::jit::{helpers, off, ArraySpec, FieldSpec, PackFns, SlotLayout, SlotSpec, TableSpec, Width, Zero};
 use crate::bytecode::Lang;
-use crate::exec::native::{PTR, PTR_MEM};
+use crate::exec::native::{HANDLE_AS_I64, PTR, PTR_MEM, U32_AS_PTR};
 use crate::heap::BORROW_MUT;
 use crate::table::packed_vec::{PACKED_FLAT, PACKED_LEN, PACKED_PLAIN, PACKED_PTR};
 use crate::value::{PackLayoutInfo, VmValue};
@@ -145,7 +145,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         let inb = self.fb.icmp(IntCC::Ult, idx, len);
         self.guard_or(inb, slow);
         let elems = self.fb.load(PTR_MEM, h, vec + PACKED_PTR as i32);
-        let three = self.i64c(3);
+        let idx = self.i64_to_ptr(idx);
+        let three = self.ptrc(3);
         let off = self.fb.binary(BinaryOp::Ishl, idx, three);
         self.fb.binary(BinaryOp::Iadd, elems, off)
     }
@@ -272,16 +273,10 @@ impl<L: Lang> Tr<'_, '_, L> {
             let is_h = self.in_mask(handles, t);
             self.fb.brif(is_h, hb, &[], next, &[]);
             self.fb.switch_to_block(hb);
-            let t64 = self.fb.convert(ConvOp::Uext, Type::I64, t);
-            let three = self.i64c(3);
-            let o = self.fb.binary(BinaryOp::Ishl, t64, three);
-            let tbl = self.static_addr(lay.by_tag.as_ptr() as usize);
-            let at = self.fb.binary(BinaryOp::Iadd, tbl, o);
-            let tagw = self.fb.load(MemKind::I64, at, 0);
+            let w = self.handle_word(lay, r, t);
+
             let s = self.slots();
-            let p = self.fb.load(MemKind::I64, s, Self::roff(r) + PAYLOAD);
             self.rc_inc(s, Self::roff(r));
-            let w = self.fb.binary(BinaryOp::Bor, tagw, p);
             self.fb.jump(join, &[w]);
             self.fb.switch_to_block(next);
         }
@@ -510,31 +505,33 @@ impl<L: Lang> Tr<'_, '_, L> {
     fn field_entry(&mut self, fs: &FieldSpec, insn: &Insn, h: V, slow: Block) -> V {
         let k = insn.k();
         let icp = self.sym(Sym::Ic(insn.ic() as u32), self.p.ic(insn.ic()) as *const _ as i64);
-        let hint = self.fb.load(MemKind::I64U32, icp, 0);
-        let one = self.i64c(1);
+        let hint = self.fb.load(U32_AS_PTR, icp, 0);
+        let one = self.ptrc(1);
+
         let idx = self.fb.binary(BinaryOp::Isub, hint, one);
-        let cnt = self.fb.load(MemKind::I64, h, (fs.count)());
+        let cnt = self.fb.load(PTR_MEM, h, (fs.count)());
         let inb = self.fb.icmp(IntCC::Ult, idx, cnt);
         self.guard_or(inb, slow);
         let base = self.fb.load(PTR_MEM, h, (fs.entries)());
-        let sz = self.i64c(fs.entry_size as i64);
+        let sz = self.ptrc(fs.entry_size as i64);
         let off = self.fb.binary(BinaryOp::Imul, idx, sz);
         let ent = self.fb.binary(BinaryOp::Iadd, base, off);
         let kv = &self.p.consts[k];
         // SAFETY: the layout contract: the tag byte first, the handle word at the payload offset.
         let (ktag, kword) = unsafe {
             let p = kv as *const L::Value as *const u8;
-            (*p, *(p.add(PAYLOAD as usize) as *const u64))
+            (*p, *(p.add(PAYLOAD as usize) as *const usize) as u64)
         };
         let t = self.fb.load(MemKind::I32U8, ent, fs.key);
         let tok = self.is_tag(t, ktag);
         self.guard_or(tok, slow);
-        let w = self.fb.load(MemKind::I64, ent, fs.key + PAYLOAD);
+        let w = self.fb.load(HANDLE_AS_I64, ent, fs.key + PAYLOAD);
         let kw = if self.aot {
-            self.fb.load(MemKind::I64, self.consts, k as i32 * VS + PAYLOAD)
+            self.fb.load(HANDLE_AS_I64, self.consts, k as i32 * VS + PAYLOAD)
         } else {
             self.i64c(kword as i64)
         };
+
         let wok = self.fb.icmp(IntCC::Eq, w, kw);
         self.guard_or(wok, slow);
         ent
@@ -664,7 +661,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.brif(is_rc, rcb, &[], call, &[]);
         self.fb.switch_to_block(rcb);
         let (mk, ty) = if rc.wide { (MemKind::I64, Type::I64) } else { (MemKind::I32, Type::I32) };
-        let n = self.fb.load(mk, o1, rc.offset);
+        let optr = self.i64_to_ptr(o1);
+        let n = self.fb.load(mk, optr, rc.offset);
         let one = self.fb.iconst(ty, 1);
         let mut last = self.fb.icmp(IntCC::Ule, n, one);
         if rc.sticky {
@@ -676,7 +674,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.brif(last, call, &[], dec, &[]);
         self.fb.switch_to_block(dec);
         let n1 = self.fb.binary(BinaryOp::Isub, n, one);
-        self.fb.store(mk, o1, n1, rc.offset);
+        self.fb.store(mk, optr, n1, rc.offset);
         self.fb.jump(join, &[]);
         self.fb.switch_to_block(call);
         let f = self.helper(
@@ -959,17 +957,12 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             self.fb.switch_to_block(miss);
         }
-        if let Some(slot) = set.slot {
+        if let Some(spec) = L::JIT_SLOT_FIELD.filter(|s| s.set.is_some()) {
             let miss = self.fb.create_block();
-            let w = self.word_borrowed(fs.words, a, miss);
-            if let Some(addr) = slot(&mut self.fb, cells, obj, miss) {
-                let class = lumen_codegen::MemFlags::new(set.slot_class);
-                let old = self.fb.load_with(MemKind::I64, addr, 0, class);
-                self.fb.store_with(MemKind::I64, addr, w, 0, class);
-                self.retain_borrowed(fs.words, a);
-                self.release_word(old, fs.words, join);
-            } else {
-                self.fb.jump(miss, &[]);
+            let name = &self.p.consts[insn.k()] as *const L::Value as *const u8;
+            match spec.set.and_then(|f| f(&mut self.fb, cells, name, obj, miss)) {
+                Some(at) => self.slot_store(spec, at, a, miss, join)?,
+                None => self.fb.jump(miss, &[]),
             }
             self.fb.switch_to_block(miss);
         }
@@ -1048,6 +1041,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 self.fb.switch_to_block(hit);
                 let rc = self.spec.rc.expect("rc spec");
                 let (mk, ty) = if rc.wide { (MemKind::I64, Type::I64) } else { (MemKind::I32, Type::I32) };
+                let ptr = self.i64_to_ptr(ptr);
                 let n = self.fb.load_with(mk, ptr, rc.offset, lumen_codegen::MemFlags::new(super::RC_CLASS));
                 let one = self.fb.iconst(ty, 1);
                 let mut last = self.fb.icmp(IntCC::Ule, n, one);
@@ -1134,18 +1128,25 @@ impl<L: Lang> Tr<'_, '_, L> {
         let hb = self.fb.create_block();
         self.fb.brif(is_h, hb, &[], miss, &[]);
         self.fb.switch_to_block(hb);
-        let t64 = self.fb.convert(ConvOp::Uext, Type::I64, t);
-        let three = self.i64c(3);
-        let o = self.fb.binary(BinaryOp::Ishl, t64, three);
+        let w = self.handle_word(lay, r, t);
+
+        self.fb.jump(join, &[w]);
+        self.fb.switch_to_block(join);
+        res
+    }
+
+    /// The word of the counted handle in boxed register `r` with tag `t` (no reference taken):
+    /// its `by_tag` word with the handle's pointer as payload.
+    fn handle_word(&mut self, lay: PackLayoutInfo, r: usize, t: V) -> V {
+        let tp = self.i32_to_ptr(t);
+        let three = self.ptrc(3);
+        let o = self.fb.binary(BinaryOp::Ishl, tp, three);
         let tbl = self.static_addr(lay.by_tag.as_ptr() as usize);
         let at = self.fb.binary(BinaryOp::Iadd, tbl, o);
         let tagw = self.fb.load(MemKind::I64, at, 0);
         let s = self.slots();
-        let p = self.fb.load(MemKind::I64, s, Self::roff(r) + PAYLOAD);
-        let w = self.fb.binary(BinaryOp::Bor, tagw, p);
-        self.fb.jump(join, &[w]);
-        self.fb.switch_to_block(join);
-        res
+        let p = self.fb.load(HANDLE_AS_I64, s, Self::roff(r) + PAYLOAD);
+        self.fb.binary(BinaryOp::Bor, tagw, p)
     }
 
     fn num_word_of(&mut self, lay: PackLayoutInfo, v: V) -> V {
@@ -1180,37 +1181,62 @@ impl<L: Lang> Tr<'_, '_, L> {
 }
 
 impl<L: Lang> Tr<'_, '_, L> {
-    // ---- fields holding VM values, emitted by the language (`Lang::JIT_SLOT_FIELD`) ------------
+    // ---- memory the language finds from the site cache (`SlotSpec`) -----------------------
+
+    fn slot_layout_ok(&self, layout: SlotLayout) -> bool {
+        match layout {
+            SlotLayout::Value => self.spec.rc.is_some(),
+            SlotLayout::Word(words) => words.layout.word_size == 8,
+        }
+    }
 
     pub(super) fn slot_field_inlines(&self, insn: &Insn) -> bool {
-        !self.aot && L::JIT_SLOT_FIELD.is_some() && self.spec.rc.is_some() && self.kind(insn.b()) == Kind::Boxed
+        !self.aot && L::JIT_SLOT_FIELD.is_some_and(|s| s.get.is_some() && self.slot_layout_ok(s.layout)) && self.kind(insn.b()) == Kind::Boxed
     }
 
     pub(super) fn slot_field_set_inlines(&self, insn: &Insn) -> bool {
-        !self.aot && L::JIT_SLOT_FIELD.is_some_and(|f| f.set.is_some())
-            && self.spec.rc.is_some()
-            && self.kind(insn.b()) == Kind::Boxed
-            && matches!(self.kind(insn.a()), Kind::Num | Kind::Int | Kind::Bool | Kind::Boxed)
+        if self.aot {
+            return false;
+        }
+        let Some(s) = L::JIT_SLOT_FIELD.filter(|s| s.set.is_some() && self.slot_layout_ok(s.layout)) else {
+            return false;
+        };
+        let int = matches!(s.layout, SlotLayout::Value) && self.kind(insn.a()) == Kind::Int;
+        self.kind(insn.b()) == Kind::Boxed && (int || matches!(self.kind(insn.a()), Kind::Num | Kind::Bool | Kind::Boxed))
+    }
+
+    pub(super) fn slot_global_inlines(&self) -> bool {
+        !self.aot && L::JIT_SLOT_GLOBAL.is_some_and(|s| s.get.is_some() && self.slot_layout_ok(s.layout))
     }
 
     /// `GetField a, b, k` through the language's emitter: the value it finds copied into `R(a)`.
     pub(super) fn slot_field_get(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
-        let fs = L::JIT_SLOT_FIELD.ok_or("no slot field spec")?;
-        self.spec.rc.ok_or("no rc spec")?;
-        let (a, b) = (insn.a(), insn.b());
+        let spec = L::JIT_SLOT_FIELD.ok_or("no slot field spec")?;
+        let obj = self.slot_addr(insn.b());
+        self.slot_get(pc, insn, spec, obj)
+    }
+
+    /// `GetGlobal a, k` through the language's emitter over the closure's upvalues.
+    pub(super) fn slot_global_get(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
+        let spec = L::JIT_SLOT_GLOBAL.ok_or("no slot global spec")?;
+        let obj = self.upvals;
+        self.slot_get(pc, insn, spec, obj)
+    }
+
+    fn slot_get(&mut self, pc: usize, insn: &Insn, spec: SlotSpec<L::Ic>, obj: V) -> Result<(), String> {
+        let get = spec.get.ok_or("no slot read")?;
+        let a = insn.a();
         let cells = self.p.ic(insn.ic()) as *const std::cell::Cell<L::Ic>;
         let name = &self.p.consts[insn.k()] as *const L::Value as *const u8;
         self.boxed(a)?;
         let slow = self.fb.create_block();
-        let obj = self.slot_addr(b);
-        let Some(at) = (fs.get)(&mut self.fb, cells, name, obj, slow) else {
+        let Some(at) = get(&mut self.fb, cells, name, obj, slow) else {
             self.fb.jump(slow, &[]);
             self.fb.switch_to_block(slow);
             return self.generic(pc, insn);
         };
         let join = self.fb.create_block();
-        self.value_to(a, at, MemFlags::DEFAULT, slow, join);
-
+        self.slot_load(spec, at, a, slow, join)?;
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
         self.generic(pc, insn)?;
@@ -1221,11 +1247,26 @@ impl<L: Lang> Tr<'_, '_, L> {
         Ok(())
     }
 
-    /// `SetField a, b, k` through the language's emitter: `R(a)` stored over the value it finds,
-    /// whose release is a decrement (the helper runs when it would drop the value).
+    /// The value at `at` (in `layout`) copied into boxed `R(a)`, then to `join`; to `slow`
+    /// before anything is written when native code does not copy it inline.
+    fn slot_load(&mut self, spec: SlotSpec<L::Ic>, at: V, a: usize, slow: Block, join: Block) -> Result<(), String> {
+        match spec.layout {
+            SlotLayout::Word(words) => {
+                let w = self.fb.load_with(MemKind::I64, at, 0, MemFlags::new(spec.class));
+                return self.word_to(a, w, words, slow, join);
+            }
+            SlotLayout::Value => {
+                self.spec.rc.ok_or("no rc spec")?;
+                self.value_to(a, at, MemFlags::DEFAULT, slow, join);
+            }
+        }
+        Ok(())
+    }
+
+    /// `SetField a, b, k` through the language's emitter: `R(a)` stored over the value it finds.
     pub(super) fn slot_field_set(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
-        let fs = L::JIT_SLOT_FIELD.ok_or("no slot field spec")?;
-        let set = fs.set.ok_or("no slot field store")?;
+        let spec = L::JIT_SLOT_FIELD.ok_or("no slot field spec")?;
+        let set = spec.set.ok_or("no slot field store")?;
         let (a, b) = (insn.a(), insn.b());
         let cells = self.p.ic(insn.ic()) as *const std::cell::Cell<L::Ic>;
         let name = &self.p.consts[insn.k()] as *const L::Value as *const u8;
@@ -1237,9 +1278,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             return self.generic(pc, insn);
         };
         let join = self.fb.create_block();
-        self.value_store(a, at, MemFlags::DEFAULT, slow)?;
-        self.fb.jump(join, &[]);
-
+        self.slot_store(spec, at, a, slow, join)?;
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
         self.generic(pc, insn)?;
@@ -1250,6 +1289,27 @@ impl<L: Lang> Tr<'_, '_, L> {
         Ok(())
     }
 
+    /// `R(a)` stored over the value at `at` (in `layout`), then to `join`; to `slow` before
+    /// anything is written when native code cannot store it inline. A word's old value is
+    /// released after the store (its last reference through the encoding's `release`); a VM
+    /// value's must keep a reference (the helper runs otherwise), so nothing runs code.
+    pub(super) fn slot_store(&mut self, spec: SlotSpec<L::Ic>, at: V, a: usize, slow: Block, join: Block) -> Result<(), String> {
+        match spec.layout {
+            SlotLayout::Word(words) => {
+                let w = self.word_borrowed(words, a, slow);
+                let class = MemFlags::new(spec.class);
+                let old = self.fb.load_with(MemKind::I64, at, 0, class);
+                self.fb.store_with(MemKind::I64, at, w, 0, class);
+                self.retain_borrowed(words, a);
+                self.release_word(old, words, join);
+            }
+            SlotLayout::Value => {
+                self.value_store(a, at, MemFlags::DEFAULT, slow)?;
+                self.fb.jump(join, &[]);
+            }
+        }
+        Ok(())
+    }
     /// A clone of `R(a)` stored over the VM value at `at` (accessed with flags `fl`), whose
     /// release is a decrement; to `slow`, nothing written, when it would drop the old value or
     /// either value is neither trivial nor a counted handle.
@@ -1332,7 +1392,6 @@ impl<L: Lang> Tr<'_, '_, L> {
         let dec = self.fb.create_block();
         self.fb.brif(was_rc, dec, &[], done, &[]);
         self.fb.switch_to_block(dec);
-        let optr = if PTR == Type::I64 { o1 } else { self.fb.convert(ConvOp::Wrap, PTR, o1) };
         let n = self.fb.load_with(mk, optr, rc.offset, MemFlags::new(RC_CLASS));
         let one = self.fb.iconst(ty, 1);
         let n1 = self.fb.binary(BinaryOp::Isub, n, one);

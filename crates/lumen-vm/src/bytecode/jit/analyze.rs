@@ -454,6 +454,7 @@ fn flow<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> (Vec<usize>, bool) {
             ExtJit::Int32 { .. }
             | ExtJit::Equal { .. }
             | ExtJit::Pass { .. }
+            | ExtJit::Clear { .. }
             | ExtJit::Leaf { .. }
             | ExtJit::LeafRead { .. }
             | ExtJit::Int64 { .. }
@@ -474,12 +475,37 @@ fn flow<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> (Vec<usize>, bool) {
     (succ, exits)
 }
 
+/// Whether every iteration of the loop headed at `h` passes an instruction where native code
+/// exits (straight-line from the header: no branch before it skips it within the loop).
+pub(crate) fn exits_each_iteration<L: Lang>(p: &Proto<L>, an: &Analysis, h: usize) -> bool {
+    let Some(back) = an
+        .insns
+        .iter()
+        .filter(|(pc, i)| i.op().is_some_and(|op| op.has(flags::BACK)) && i.target(*pc) == Some(h))
+        .map(|(pc, _)| *pc)
+        .max()
+    else {
+        return false;
+    };
+    for (pc, i) in an.insns.iter().filter(|(pc, _)| (h..=back).contains(pc)) {
+        let (succ, exits) = flow(p, *pc, i);
+        if exits {
+            return true;
+        }
+        let next = pc + i.len as usize;
+        if succ.iter().any(|&s| s != next && s > *pc && s <= back) {
+            return false;
+        }
+    }
+    false
+}
+
 /// Registers an instruction reads and those it surely overwrites (interpreter semantics, with
 /// unknowns read rather than written).
 fn use_kill<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> (RegSet, RegSet) {
-    let (u, k) = op_use_kill(p, insn, n);
+    let (mut u, k) = op_use_kill(p, insn, n);
     if L::JIT_FRAME_VISIBLE && runs_code(insn) {
-        return (RegSet::all(n), k);
+        u.range(0, L::jit_visible(p).min(n));
     }
     (u, k)
 }
@@ -526,6 +552,10 @@ fn op_use_kill<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> (RegSet, RegSet)
             }
             ExtJit::LeafRead { writes: Some((first, count)), .. } => {
                 k.range(first as usize, (first as usize + count as usize).min(n));
+            }
+            ExtJit::Clear { reg, .. } => {
+                k.insert(reg as usize);
+                return (u, k);
             }
             _ => {}
         }
@@ -774,6 +804,7 @@ fn writes<L: Lang>(
                 out.push((dst as usize, Kind::Num));
             }
             ExtJit::Equal { dst, .. } if (dst as usize) < n => out.push((dst as usize, Kind::Bool)),
+            ExtJit::Clear { reg, .. } if (reg as usize) < n => out.push((reg as usize, Kind::Boxed)),
             ExtJit::Pass { reg, tags, writes: Some((first, count)) } => {
                 let kr = kinds.get(reg as usize).copied().unwrap_or(Kind::Boxed);
                 if kr == Kind::Undef {

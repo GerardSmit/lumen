@@ -305,7 +305,14 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
     and loads copy trivial values and bump reference counts inline; everything else core
     (`h_op`: tables, globals, upvalue cells, concat, slow arithmetic and compares, handlers)
     runs the interpreter's own semantics in a helper (`h_one::<OP>` for the common table, global
-    and length ops, `h_op` for the rest).
+    and length ops, `h_op` for the rest). A loop that leaves native code on every iteration
+    (an exit no earlier branch of the loop skips, such as a generator's `yield`) gets no OSR
+    entry (`analyze::exits_each_iteration`), and `TierCounters::has_code` is only set when some
+    loop has one, so its backward jumps stay on the interpreter's fast path. The outermost
+    frame of a thread (a call from native code: a callback, `__init__` from a type call, a
+    generator body) running a function of at most `SHORT_ENTRY` code words without loop
+    entries is interpreted (not under JitMode::Eager): it returns before native code would pay for its entry and exit,
+    and the calls it makes enter native code as usual.
   - *Inline tables* (`translate/table.rs`). `Lang::JIT_TABLE: Option<TableSpec>` (a separate
     constant, so languages without it are untouched) describes a language's tables to native
     code: the table tag, the handle box's borrow state (`GcBox::BORROW_OFFSET`: reads need no
@@ -334,21 +341,28 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
     Option<ElemSpec>` (an IR emitter for numeric-key reads returning the element's word, and
     optionally for number stores) and `Lang::JIT_FIELD: Option<IcFieldSpec<Lang::Ic>>` (IR
     emitters over the site's `IC_WAYS` cache cells: `get` returns the word of the field a
-    `GetField` resolves, `set` (`FieldSet`) stores a number over an existing field (`num`), any value over one whose
-    word address the language gives (`slot`: the old word is released inline), or appends
-    the field a creation cache records, `num` (`FieldNum`) computes a number from the receiver;
+    `GetField` resolves, `set` (`FieldSet`) stores a number over an existing field (`num`) or
+    appends the field a creation cache records (`create`); between the two a store of any value
+    over an existing field goes through `JIT_SLOT_FIELD` (below), `num` (`FieldNum`) computes a number from the receiver;
     each returns `None` / `false`, emitting nothing, when the cache has nothing to inline) hand the fast path to the language; every
     guard branches to the op's helper. A read word is converted inline: numbers, booleans,
     payload-free tags and counted handles (`by_tag` reversed, the count taken inline), the rest
     through `PackFns::unpack`. A creation store packs the register without a helper
     (`word_borrowed`) and takes the reference only after the emitter's last guard.
-  - *Language slot fields.* `Lang::JIT_SLOT_FIELD: Option<SlotFieldSpec<Lang::Ic>>` is for
-    languages whose field values are VM values in memory the language owns (Python's instance
-    dict entries): `get(fb, cells, name, obj, miss)` emits the guards from the site's cache
-    cells and returns the address of the value, `set` the same for a store. The translator
-    copies the value (counted inline) or overwrites it: a store first checks the old value is
-    trivial or a counted handle that is not its last reference, writes the register (a boxed
-    handle counted inline), then drops the old count, so nothing runs code inline.
+  - *Language slots.* `SlotSpec<Lang::Ic>` is one spec for memory a language finds from a
+    site's cache and native code reads or overwrites in place: `get` / `set` emitters
+    `(fb, cells, name, obj, miss) -> address` emit the guards from the site's `IC_WAYS` cells
+    and return the address of the value, and `layout` says how it is held:
+    `SlotLayout::Word(PackFns)` (one NaN-boxed word: JS own properties) or `SlotLayout::Value`
+    (a 16-byte `Lang::Value`: Python dict entries); `class` is the alias class of word loads and
+    stores (JS: its value class, so a store keeps the object's structure known). `Lang::JIT_SLOT_FIELD` serves `GetField` /
+    `SetField` (`obj`: the receiver's slot), `Lang::JIT_SLOT_GLOBAL` serves `GetGlobal` (`obj`:
+    the closure's upvalue array). One translator path loads and stores both layouts: a word
+    read converts like any table word, a word store packs the register and releases the old
+    word through the encoding; a value is copied (counted inline), and a value store first checks
+    that the old value is trivial or a counted handle that is not its last reference, writes the
+    register (a boxed handle counted inline), then drops the old count, so nothing runs code
+    inline.
   - *Fast-hook leaves.* With `Lang::JIT_FAST_HOOKS` the generic path of `GetIndex`,
     `SetIndex`, `GetField`, `SetField`, `Method` and `GetGlobal` first calls
     `helpers::h_fast::<L, OP>`, which runs the language's `*_fast` hook (no code runs, so
@@ -500,8 +514,32 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
   JIT): `PTR` / `PTR_MEM` / `HANDLE_AS_I64`, the per-target backend (`config`, `generate` (pure,
   may run on the worker), `load` with eviction retries on `EXEC_EXHAUSTED`; machine code on
   x86-64 / AArch64 / ARM Linux, a module through the embedder's `WasmHost` on wasm32), and the
-  background `worker` thread. The legacy JS JIT keeps its own stack-bytecode translator; JS on
+  background `worker` thread. The host is process-wide (`set_wasm_host`; `lumen::set_wasm_jit_host`
+  forwards to it), and the shared JIT is on for wasm32 once one is installed (`has_backend`).
+  Pointer-sized fields go through `PTR_MEM` / `U32_AS_PTR` and handle payloads through
+  `HANDLE_AS_I64`, so direct calls, inline returns and the inline table paths work with 32-bit
+  pointers too; `JitMode::set_process_default` and `jit::set_log_sink` stand in for
+  `LUMEN_VM_JIT` / `LUMEN_VM_JIT_LOG` where there is no environment. The legacy JS JIT keeps its own stack-bytecode translator; JS on
   the shared loop (below) uses the shared JIT.
+- **Code variants** (`Proto::specialize` / `Proto::variant`, `kind_key`). One function can run as
+  several specialised copies chosen by a small *context key* (`u128`) the language supplies:
+  an instantiation's type arguments (CIL generics), the kinds of the arguments at a call site
+  (function splitting in a dynamic language). A variant is the base prototype with some
+  constants replaced (`overrides: (constant index, value)`) and `Proto::ctx_key` set; it has its
+  own tier counters, inline caches and `ProtoJit`, so the shared JIT compiles it as an
+  ordinary prototype and sees every override as a literal constant: a dictionary slot the base
+  code reads with `LoadK` is folded, and the value kinds that follow are known without guards.
+  Parameter kinds that the key fixes are declared through `Lang::jit_entry_reg(p, r, nargs)`,
+  which can read `p.ctx_key`. `Proto::variant(key, make)` is the cache: the first request
+  builds the variant (`make` returns the overrides and the variant's `ProtoData`, or `None` to
+  decline), later ones return the same `Rc`; after `Proto::MAX_VARIANTS` (16) keys, and for a
+  declined or invalid build, the base prototype is returned, so a megamorphic site runs one
+  shared body (CIL's canonical, dictionary-driven code is such a base). The key `0` is the base.
+  `kind_key(values)` packs the layout-contract tags of up to 15 values into a key. There is no
+  hook on the call path: the language chooses the variant where it creates the closure (CIL: the
+  closure of an exact instantiation) or, for call-site splitting, in `call_other` (return
+  `Callee::Other` for the generic closure, compute the key from the arguments, retry on the
+  variant). Tests: `crates/lumen-vm/tests/variants.rs` on the toy language.
 
 ### Debugging (`bytecode::debug`)
 
@@ -667,7 +705,7 @@ moved code is the only copy once legacy is deleted. Ordered roughly by v8-v7 pay
 | 11 | Feedback-typed element / property reads feeding unboxed arithmetic (`want_num`, `quick_num`) | yes: `num_reader` lookahead, exit after the read and widening of read and reader on non-numbers |
 | 12 | Dense-array element reads and number writes inline (`layout.rs` `elem_read` / `elem_write`) | yes (`JIT_ELEM`); non-number stores go through the helper |
 | 13 | Shape-guarded property loads from the IC, prototype chains (`prop_read`, `chain_read`) | yes (`JIT_FIELD`, first cache cell) |
-| 14 | Property stores inline, including appends along a transition (`prop_write`, `append_prop`) | yes: numbers and any other value over own fields, creations along a transition (`FieldSet::num` / `slot` / `create`, legacy `prop_set_num` / `prop_ref` / `prop_create`) |
+| 14 | Property stores inline, including appends along a transition (`prop_write`, `append_prop`) | yes: numbers and any other value over own fields, creations along a transition (`FieldSet::num`, `JIT_SLOT_FIELD`'s word-layout `set`, `FieldSet::create`; legacy `prop_set_num` / `prop_ref` / `prop_create`) |
 | 15 | Property and local update ops (`x.p++`, `update_prop`, `update_local`) | yes: `UpdateProp` is `GetField` + marked `AddK` / `SubK` + `SetField`; `UpdateElem` / `UpdateNameCached` are generic ops |
 | 16 | Binding reads (name / capture caches, name paths, region caches) | yes but name paths: reads of global-object names (`ExtRead::get`, `build::glob_entry_ir`), reads and stores of captures and of scope bindings of the environment or its parent (`ExtRead::slot` / `ExtJit::Store`, `build::cap_value_ir` / `name_value_ir` / `name_store_ir`); global-object stores, stores over a counted value and name paths through the op |
 | 17 | Binding writes (`store_name_inline`, `store_cap`) | yes: `ExtJit::Store` inline over a binding (`binding_store`), else the name cache's write hit in a leaf (`ext::store_leaf`: global properties included), else the helper |
@@ -822,8 +860,28 @@ prints each translation (legacy ops, then shared code).
   compile (they park at every `yield`, which native code exits for). Compiled Python functions
   call each other directly (`CallSpec` on object values, `JIT_RESOLVE` asking `callee`; the
   direct path guards `Lang::BIND_ARGS` callees to an exact argument count and no `Proto::bind`).
-  `Lang::JIT_FRAME_VISIBLE` (new) keeps every register live and written back at instructions
-  that can run code, because `locals()` and `f_locals` read the caller's registers. An
+  Callees with defaults take the direct path too: `Lang::DEFAULTS` / `Lang::fill_defaults`
+  (a fast hook writing the missing parameters' values; Python copies the tail of
+  `Function.defaults`) serve the interpreter's `enter` and native direct calls, which call it
+  through the `h_defaults` leaf. `Lang::JIT_FRAME_VISIBLE` keeps the registers
+  `Lang::jit_visible(p)` names live and written back at instructions that can run code,
+  because `locals()` and `f_locals` read them: for Python the locals and cells
+  (`cell_base + ncells`), not the operand stack. Calls and extension-op helpers write back only
+  the registers they read (`Lang::jit_ext_reads`) plus the visible ones. `Pop` of a stack value
+  (`DISCARD`) is `ExtJit::Clear` (new: nil over a trivial value or a counted handle with a
+  reference left, inline; a `poll` leaf then sends deferred weakref callbacks and watcher
+  events to the op's helper, as the interpreter drains them there); `is` / `is not` are
+  `ExtJit::Equal` (`None` alike only itself; bool, int and object payloads compare as words).
+  `GetGlobal` reads inline (`JIT_SLOT_GLOBAL`, `shared/global_ic.rs`): the site caches the
+  globals dict, the PEP 509 version tags of the globals dict and (for a builtin) the builtins
+  dict, and the address of the value in its entry; native code guards the closure's globals
+  box and both tags (and that the dicts are not mutably borrowed) and copies the value, the
+  interpreter's fast hook checks the same. `call_native` passes the arguments as a slice of the
+  call window (nested Python code runs on pooled threads, so the window cannot move). A loop
+  that leaves native code on every iteration (a `yield` no branch skips) gets no OSR entry
+  (`analyze::exits_each_iteration`), so a resumed generator body stays interpreted instead of
+  paying an entry and an exit per item. Generator bodies and other short functions called
+  from native code run interpreted in their outermost frame (see the translation notes). An
   allocation that pushes generation 0 over its threshold raises `attn::POLL` on the running
   thread (`Thread::attention_ptr`, new), so a native loop collects at its next backedge as
   CPython's eval breaker does. Attribute reads and stores of instance-dict fields run inline
@@ -834,9 +892,10 @@ prints each translation (legacy ops, then shared code).
   resets the dict's PEP 509 version. Field offsets of `Object` / `PyDict` / `RefCell`
   are measured once from live objects (`note_layout`). The other cached ops go through the
   fast-hook leaves (`JIT_FAST_HOOKS`), which write back only their operands. The JIT stays
-  off unless `LUMEN_VM_JIT` is set: native calls (`len`, `list.append`) and `FOR_ITER`
-  over generators still run through helpers that write every register back, which costs more
-  than the interpreter (see the table below).- **Tracing and debugging** (`shared/trace.rs`). Python's trap op is `Lang::DEBUG_TRAP`, and its
+  off unless `LUMEN_VM_JIT` is set: `FOR_ITER` over iterators the leaf does not step
+  (generators, `map`) pays about 25 ns more per item through `h_ext` than the interpreter's
+  dispatch of the same op (see the table below).
+- **Tracing and debugging** (`shared/trace.rs`). Python's trap op is `Lang::DEBUG_TRAP`, and its
   twins are the generic debugging twins (`debug::twin`, `Lang::twin_data` remaps the pc map,
   in-place marks and dead-register table): one trap op and one twin per prototype whether
   `sys.settrace` / `sys.setprofile` / `sys.monitoring`, a `Debugger` (`lumen-dap`), or both
@@ -880,9 +939,18 @@ string building and methods, method calls on an instance and a list):
 | str | 0.367 | 0.381 | 0.98-1.04 | 1.05-1.15 |
 | meth | 1.612 | 0.584 | 0.36 | 1.09-1.17 |
 
-(The machine was loaded; ranges are over repeated paired runs.) The JIT wins where loops,
-arithmetic and attributes dominate and loses up to about 15% where native calls, generators
-and string ops dominate, so it stays opt-in.
+(The machine was loaded; ranges are over repeated paired runs.)
+
+After narrow write-back, inline globals, defaults on the direct path, inline `DISCARD` and
+`is`, argument slices for natives and the short-entry rule (sequential runs alternating JIT
+off / on, median of 5-7, a loaded machine): attr 0.26-0.28, call 0.56-0.60, dict 0.93-0.97,
+gc 0.94-1.00, gen 0.99-1.12 (single outliers higher), loop 0.67-0.76, meth 0.87-1.01, str
+0.98-1.09. Micro-benchmarks: builtin global reads 0.39, discarded call results 0.64,
+`len` 0.74-0.82, calls with defaults and keywords 0.57, `__init__` from a type call 0.99-1.00,
+callbacks from natives (`map(f, ...)`) 0.97, a `for` over a generator or `map` 1.08-1.25. The
+JIT wins where loops, arithmetic, attributes, globals and Python calls dominate; it still
+loses on loops over generators and other non-builtin iterators (see "Remaining"), so it
+stays opt-in.
 
 Correctness gate: `cargo test -p lumen-py --test corpus` fails the same 17 platform-only
 scripts on Windows with the legacy loop, the shared loop and the shared loop with
@@ -915,13 +983,15 @@ attribute runtime and the compiler stay.
 - Nothing in the corpus runs legacy any more (`LUMEN_PY_LOOP_LOG=1` prints no fallback);
   the only translator rejection left is an inconsistent stack depth, which the compiler does
   not produce. Deleting the legacy loop is the dead list above.
-- JIT, before it can default on: native calls (`len`, bound native methods through
-  `CALL_METHOD`) need a leaf that calls the native without writing every register back and
-  without the `Vec` of arguments `call_native` builds; `GetGlobal` of builtins needs an
-  inline read keyed on the globals and builtins dict versions; `FOR_ITER` over generators,
-  calls with defaults (`bind_args`, then a nested `call_at`) and string ops still run
-  through full write-back helpers. `JIT_FRAME_VISIBLE` is the root cost: any helper that may
-  run code writes every unboxed register back first.
+- JIT, before it can default on: `FOR_ITER` over iterators the leaf does not step
+  (generators, `map`, `zip`, user iterators) costs about 25 ns more per item from native code
+  (`ext_call` → `h_ext` → `Lang::ext`) than the interpreter's dispatch of the same op, so a
+  loop over a generator stays 7-20% slower with the JIT on. The cost is in that round trip
+  itself (a loop body of ten integer ops over the same iterator runs at 0.54 of the
+  interpreter), not in write-back, which is now limited to the op's operands and the frame's
+  locals; it was not pinned down without a profiler. A leaf stepping shared generators
+  (resuming the body on its own thread without the helper's set-up) or a cheaper `h_ext`
+  entry would close it.
 - Windows-only corpus gaps are platform modules (`_socket`, `os.WNOHANG`, POSIX-only
   `osmods`), the same on both loops.
 ## Phases

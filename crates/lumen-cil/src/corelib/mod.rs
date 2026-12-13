@@ -20,6 +20,7 @@ mod legacy;
 pub mod math;
 pub mod mem;
 pub mod natives;
+pub mod resources;
 pub mod objects;
 pub mod span;
 pub mod sysnative;
@@ -28,11 +29,11 @@ pub mod text;
 pub use format::{format_r4, format_r8};
 pub use natives::exit_code;
 
-static LEGACY_CONSOLE: AtomicBool = AtomicBool::new(true);
+static LEGACY_CONSOLE: AtomicBool = AtomicBool::new(false);
 
 /// Whether the P0 `Console` natives override the framework's `Console`.
 pub fn legacy_console() -> bool {
-    LEGACY_CONSOLE.load(Ordering::Relaxed) && std::env::var_os("LUMEN_CIL_REAL_CONSOLE").is_none()
+    LEGACY_CONSOLE.load(Ordering::Relaxed) || std::env::var_os("LUMEN_CIL_LEGACY_CONSOLE").is_some()
 }
 
 pub fn set_legacy_console(on: bool) {
@@ -43,7 +44,7 @@ pub fn set_legacy_console(on: bool) {
 /// overrides it. Methods the framework implements as internal calls are not here: they resolve
 /// through [`natives`].
 pub fn lookup(key: &str) -> Option<NativeEntry> {
-    legacy_console().then(|| legacy::lookup(key)).flatten().or_else(|| objects::lookup(key)).or_else(|| crate::exceptions::lookup(key))
+    legacy_console().then(|| legacy::lookup(key)).flatten().or_else(|| objects::lookup(key))
 }
 
 /// The native that replaces the virtual framework method `key`; it is reached only through a
