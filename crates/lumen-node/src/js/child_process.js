@@ -1,9 +1,9 @@
 // node:child_process over the __child native ops (real std::process subprocesses). The argument
 // validation and the exec/execFile/spawnSync front ends follow Node's lib/child_process.js; the
 // ChildProcess object streams stdout/stderr as Readables pumped by one-shot reads. `fork` (and any
-// `stdio: [..., 'ipc']`) re-execs a Lumen binary and carries newline-framed IPC over a dedicated
-// descriptor (a socketpair dup2'd onto the child's stdio slot) on Unix, or over the child's piped
-// stdin/stdout on Windows.
+// `stdio: [..., 'ipc']`) re-execs a Lumen binary and carries Node's IPC framing over a dedicated
+// channel: a socketpair dup2'd onto the child's stdio slot on Unix, a duplex named pipe handed to
+// the child's C runtime on Windows.
 
 const EventEmitter = __builtins.get("events");
 const {
@@ -16,33 +16,6 @@ const {
   validateOneOf,
 } = __validators;
 const MAX_BUFFER = 1024 * 1024;
-const IPC_PREFIX = "\x1eLUMEN_IPC ";
-// The child's `process.disconnect()` closes its end of the channel with this control line.
-const IPC_DISCONNECT = "\x1eLUMEN_IPC_DISCONNECT";
-
-const __ipcWire = {
-  limit: 64 * 1024 * 1024,
-  encode(value, advanced) {
-    const text = advanced ? "\x1eLUMEN_IPC_ADV " + __builtins.get("v8").serialize(value).toString("base64")
-      : IPC_PREFIX + JSON.stringify(value === undefined ? null : value);
-    const bytes = Buffer.from(text + "\n");
-    if (bytes.length > this.limit) throw new RangeError("IPC frame exceeds 64 MiB");
-    return bytes;
-  },
-  decode(line) {
-    if (line.startsWith("\x1eLUMEN_IPC_ADV ")) return __builtins.get("v8").deserialize(Buffer.from(line.slice(15), "base64"));
-    if (line.startsWith(IPC_PREFIX)) return JSON.parse(line.slice(IPC_PREFIX.length));
-    throw new Error("Invalid Lumen IPC frame");
-  },
-  // Node's validation of what `send` accepts, shared with the child's `process.send`.
-  validate(message) {
-    if (message === undefined) throw new ERR_MISSING_ARGS("message");
-    if (typeof message !== "string" && typeof message !== "object" && typeof message !== "number" && typeof message !== "boolean") {
-      throw new ERR_INVALID_ARG_TYPE("message", ["string", "object", "number", "boolean"], message);
-    }
-  },
-};
-
 const isInt32 = (value) => value === (value | 0);
 
 function validateArgumentNullCheck(arg, propName) {
@@ -261,51 +234,17 @@ function nativeEnv(envPairs) {
   });
 }
 
-function makeReadable(childId, which, onIpcMessage) {
+function makeReadable(childId, which) {
   const { Readable } = __builtins.get("stream");
   const stream = new Readable({ read() {} });
-  let pending = "";
   (async () => {
     for (;;) {
       const chunk = await new Promise((resolve, reject) => __child.read(childId, which, resolve, reject));
       if (chunk === null) {
-        if (pending) stream.push(Buffer.from(pending));
         stream.push(null);
-        // The child's stdout closing is its channel closing (it exited or closed it).
-        if (onIpcMessage) onIpcMessage.close();
         return;
       }
-      if (!onIpcMessage) {
-        stream.push(Buffer.from(chunk));
-        continue;
-      }
-      pending += Buffer.from(chunk).toString("utf8");
-      for (;;) {
-        const newline = pending.indexOf("\n");
-        if (newline < 0) break;
-        const line = pending.slice(0, newline);
-        pending = pending.slice(newline + 1);
-        if (line === IPC_DISCONNECT) {
-          onIpcMessage.close();
-        } else if (line.startsWith(IPC_PREFIX)) {
-          let message;
-          try {
-            message = JSON.parse(line.slice(IPC_PREFIX.length));
-          } catch (error) {
-            stream.destroy(error);
-            return;
-          }
-          // A throwing 'message' listener is the program's uncaught exception, not a channel
-          // failure: swallowing it here left the parent running with the error lost.
-          try {
-            onIpcMessage(message);
-          } catch (error) {
-            process.nextTick(() => { throw error; });
-          }
-        } else {
-          stream.push(Buffer.from(line + "\n"));
-        }
-      }
+      stream.push(Buffer.from(chunk));
     }
   })().catch((e) => stream.destroy(e));
   return stream;
@@ -364,8 +303,6 @@ function flushStdio(child) {
   }
 }
 
-const kPending = Symbol("lumen.child.pendingIpc");
-
 class ChildProcess extends EventEmitter {
   constructor() {
     super();
@@ -378,7 +315,6 @@ class ChildProcess extends EventEmitter {
     this.spawnfile = null;
     this._handle = null;
     this._id = null;
-    this._ipcPipe = null;
   }
 
   spawn(options) {
@@ -400,30 +336,23 @@ class ChildProcess extends EventEmitter {
       validateArray(options.args, "options.args");
       this.spawnargs = options.args;
     }
-    const legacyIpc = ipc !== undefined && process.platform === "win32";
     const native = stdios.map((s, i) => {
       switch (s.type) {
         case "pipe": return "pipe";
         case "inherit": return i < 3 ? "inherit" : "ignore";
         case "relay": return i < 3 ? "pipe" : "ignore";
-        case "ipc": return !legacyIpc && i >= 3 ? "ipc" : "ignore";
+        case "ipc": return i >= 3 ? "ipc" : "ignore";
         case "wrap": return `fd:${s.fd}`;
         default: return "ignore";
       }
     });
     if (ipc !== undefined) {
       envPairs = envPairs.slice();
-      if (legacyIpc) {
-        native[0] = "pipe";
-        native[1] = "pipe";
-        envPairs.push("LUMEN_FORK_IPC=1");
-      } else {
-        // An ipc slot among the standard three moves past them (lumen's stdio 0-2 are std pipes).
-        const ipcSlot = ipcFd >= 3 ? ipcFd : Math.max(3, native.length);
-        while (native.length <= ipcSlot) native.push("ignore");
-        native[ipcSlot] = "ipc";
-        envPairs.push(`NODE_CHANNEL_FD=${ipcSlot}`, `NODE_CHANNEL_SERIALIZATION_MODE=${serialization}`);
-      }
+      // An ipc slot among the standard three moves past them (lumen's stdio 0-2 are std pipes).
+      const ipcSlot = ipcFd >= 3 ? ipcFd : Math.max(3, native.length);
+      while (native.length <= ipcSlot) native.push("ignore");
+      native[ipcSlot] = "ipc";
+      envPairs.push(`NODE_CHANNEL_FD=${ipcSlot}`, `NODE_CHANNEL_SERIALIZATION_MODE=${serialization}`);
     } else if (envPairs !== undefined) {
       validateArray(envPairs, "options.envPairs");
     }
@@ -475,12 +404,8 @@ class ChildProcess extends EventEmitter {
     this.stderr = streams[2] ?? null;
     this.stdio = streams;
     if (ipc !== undefined) {
-      if (legacyIpc) {
-        this._legacyIpc(stdios);
-      } else {
-        this._closesNeeded++;
-        setupChannel(this, new IpcPipe(__net.adoptFd(info.ipcFd).desc[0]), serialization);
-      }
+      this._closesNeeded++;
+      setupChannel(this, new IpcPipe(__net.adoptFd(info.ipcFd).desc[0]), serialization);
     }
     queueMicrotask(() => this.emit("spawn"));
     new Promise((resolve, reject) => __child.wait(id, resolve, reject)).then(
@@ -488,28 +413,6 @@ class ChildProcess extends EventEmitter {
       (err) => this.emit("error", err),
     );
     return 0;
-  }
-
-  _legacyIpc(stdios) {
-    const out = stdios[1];
-    Object.assign(this, legacyIpcMethods);
-    this.connected = true;
-    const onMessage = (message) => this.emit("message", message, null);
-    onMessage.close = () => this._ipcClosed();
-    this.stdout = makeReadable(this._id, 1, onMessage);
-    this.stdio[1] = this.stdout;
-    this._closesNeeded++;
-    this.stdout.once("close", () => maybeClose(this));
-    if (out.type !== "pipe" && out.type !== "ipc") {
-      if (out.type === "ignore") {
-        this.stdout.resume();
-      } else {
-        const target = out.type === "inherit" ? process.stdout : out.stream ?? out.fd;
-        relayPipe(1, this.stdout, target);
-      }
-      this.stdout = this.stdio[1] = null;
-    }
-    this._ipcAdvanced = false;
   }
 
   // A spawn that failed (missing program, no permission): like Node, the object still has its
@@ -550,10 +453,6 @@ class ChildProcess extends EventEmitter {
     else this.exitCode = code;
     if (this.stdin) this.stdin.destroy();
     this._handle = null;
-    if (this.connected && this._ipcClosed) {
-      const timer = setTimeout(() => this._ipcClosed(), 100);
-      timer.unref();
-    }
     this.emit("exit", this.exitCode, this.signalCode);
     process.nextTick(flushStdio, this);
     maybeClose(this);
@@ -588,68 +487,11 @@ class ChildProcess extends EventEmitter {
 
 }
 
-// Windows: the channel rides the child's stdin/stdout (see _legacyIpc).
-const legacyIpcMethods = {
-  send(message, handle, options, callback) {
-    if (typeof handle === "function") {
-      callback = handle;
-      handle = undefined;
-      options = undefined;
-    } else if (typeof options === "function") {
-      callback = options;
-      options = undefined;
-    } else if (options !== undefined) {
-      validateObject(options, "options");
-    }
-    if (this.connected) return this._send(message, handle, options, callback);
-    const ex = new ERR_IPC_CHANNEL_CLOSED();
-    if (typeof callback === "function") process.nextTick(callback, ex);
-    else process.nextTick(() => this.emit("error", ex));
-    return false;
-  },
-
-  _send(message, handle, options, callback) {
-    __ipcWire.validate(message);
-    if (handle != null) {
-      const error = new Error("child_process.fork handle transfer is not supported in lumen");
-      if (typeof callback === "function") process.nextTick(callback, error);
-      else process.nextTick(() => this.emit("error", error));
-      return false;
-    }
-    const target = this._ipcPipe || this.stdin;
-    const frame = __ipcWire.encode(message, this._ipcAdvanced);
-    const written = target.write(frame, typeof callback === "function" ? (error) => callback(error || null) : undefined);
-    return written && target.writableLength < 131072;
-  },
-
-  disconnect() {
-    if (!this.connected) {
-      this.emit("error", new ERR_IPC_DISCONNECTED());
-      return;
-    }
-    if (this._ipcPipe) this._ipcPipe.end(Buffer.from(IPC_DISCONNECT + "\n"));
-    else if (this.stdin) this.stdin.end();
-    this._ipcClosed();
-  },
-
-  // The channel went away (we disconnected, the child did, or it exited).
-  _ipcClosed() {
-    if (!this.connected) return;
-    this.connected = false;
-    this.channel = null;
-    if (!this._ipcPipe && this.stdin && !this.stdin.writableEnded) this.stdin.end();
-    process.nextTick(() => {
-      this.emit("disconnect");
-      if (this._ipcCounted) maybeClose(this);
-    });
-  }
-};
-
 // ---- the IPC channel (Node's lib/internal/child_process.js setupChannel) ----------------------
 // On unix the channel is a Unix socket (a socketpair the spawn wires onto the child's
-// NODE_CHANNEL_FD), framed as Node frames it: JSON lines, or length-prefixed v8 serialization
+// NODE_CHANNEL_FD), on Windows a duplex named pipe; either is framed as Node frames it: JSON lines, or length-prefixed v8 serialization
 // for `serialization: 'advanced'`. Handles (net/dgram sockets and servers) travel as SCM_RIGHTS
-// descriptors announced by a NODE_HANDLE message and acknowledged with NODE_HANDLE_ACK.
+// descriptors announced by a NODE_HANDLE message and acknowledged with NODE_HANDLE_ACK (unix only).
 
 const kChannelHandle = Symbol("kChannelHandle");
 const kPendingMessages = Symbol("kPendingMessages");
@@ -1230,6 +1072,13 @@ function setupChannel(target, channel, serializationMode) {
 
     let obj;
     // Package messages with a handle object
+    if (handle && process.platform === "win32") {
+      // The Windows channel is a plain pipe: there is no SCM_RIGHTS to carry a handle on.
+      const ex = new __errors.ERR_FEATURE_UNAVAILABLE_ON_PLATFORM("Sending handles over the IPC channel");
+      if (typeof callback === "function") process.nextTick(callback, ex);
+      else process.nextTick(() => this.emit("error", ex));
+      return false;
+    }
     if (handle) {
       // This message will be handled by an internalMessage event handler
       message = { cmd: "NODE_HANDLE", type: null, msg: message };
@@ -1787,7 +1636,6 @@ const __childProcessExports = {
   spawn,
   spawnSync,
 };
-Object.defineProperty(__childProcessExports, "_ipcWire", { value: __ipcWire, configurable: true });
 __builtins.set("child_process", __childProcessExports);
 // require('internal/child_process') under --expose-internals.
 __builtins.set("internal/child_process", internalChildProcess);

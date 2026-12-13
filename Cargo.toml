@@ -5,6 +5,7 @@ members = [
     "crates/lumen",
     "crates/lumen-aot",
     "crates/lumen-cli",
+    "crates/lumen-dap",
     "crates/lumen-codegen",
     "crates/lumen-bind",
     "crates/lumen-bind/macros",

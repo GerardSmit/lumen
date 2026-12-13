@@ -16,7 +16,7 @@
 //! raise, or suspend. A JIT compiles a twin like any prototype (`Lang::jit_ext` decides how the
 //! trap runs in native code).
 
-use super::insn::{self, decode, Insn, D_MAX, D_MIN, E_MAX, E_MIN};
+use super::insn::{self, Insn, D_MAX, D_MIN, E_MAX, E_MIN};
 use super::op::{Format, Op, EXT_BASE};
 use super::{Lang, Proto, VerifyError};
 
@@ -40,7 +40,7 @@ pub fn instrument<L: Lang>(
     let mut pc = 0;
     let mut out_len = 0;
     while pc < n {
-        let i = decode::<L>(&p.code, pc).ok_or_else(|| VerifyError {
+        let i = p.insn(pc).ok_or_else(|| VerifyError {
             pc,
             msg: "undecodable instruction".into(),
         })?;
@@ -59,6 +59,7 @@ pub fn instrument<L: Lang>(
         }
         let new_pc = code.len();
         let mut words: Vec<u32> = p.code[pc..pc + i.len as usize].to_vec();
+        words[0] = i.word;
         let far = |pc: usize| VerifyError {
             pc,
             msg: "branch out of range after instrumentation".into(),
@@ -102,5 +103,7 @@ pub fn instrument<L: Lang>(
         lines.push((m as u32, line));
     }
     let d = data(&map);
-    p.with_code(code, lines, d)
+    let mut twin = p.with_code(code, lines, d)?;
+    twin.debug = p.debug.remapped(&map);
+    Ok(twin)
 }

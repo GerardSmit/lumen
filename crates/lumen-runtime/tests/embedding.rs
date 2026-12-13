@@ -38,7 +38,13 @@ impl Scratch {
         let dir =
             std::env::temp_dir().join(format!("lumen-embedding-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        Scratch(dir.canonicalize().unwrap())
+        let dir = dir.canonicalize().unwrap();
+        // Windows canonical paths carry the `\\?\` verbatim prefix, which `process.cwd()` does not.
+        let dir = match dir.to_str().and_then(|d| d.strip_prefix(r"\\?\")) {
+            Some(plain) => PathBuf::from(plain),
+            None => dir,
+        };
+        Scratch(dir)
     }
 
     fn file(&self, name: &str, contents: &str) -> PathBuf {

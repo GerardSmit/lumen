@@ -17,6 +17,8 @@ Start with the [top-level README](../README.md).
   declaration (names, arity, errors, classes, operators), plus adding a host.
 - [embedding.md](embedding.md): running JS, Python and Luau from a Rust application: creating an
   engine, evaluating code, calling functions, passing values, natives, errors, event loop, limits.
+- [debugging.md](debugging.md): debugging Luau (and JS `debugger;`) from VS Code or any DAP
+  client with `lumen-cli dap`; what each language supports.
 
 ## Languages
 

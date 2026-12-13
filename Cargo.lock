@@ -1371,6 +1371,7 @@ dependencies = [
  "lumen-codegen",
  "lumen-common",
  "lumen-crypto",
+ "lumen-dap",
  "lumen-host",
  "lumen-html",
  "lumen-html-image",
@@ -1466,6 +1467,15 @@ dependencies = [
  "security-framework-sys",
  "signature",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "lumen-dap"
+version = "0.1.3"
+dependencies = [
+ "lumen-luau",
+ "lumen-vm",
+ "serde_json",
 ]
 
 [[package]]

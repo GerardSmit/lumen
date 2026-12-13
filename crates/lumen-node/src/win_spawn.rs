@@ -101,7 +101,8 @@ struct PROCESS_INFORMATION {
     dwThreadId: DWORD,
 }
 
-
+// win_pipe.rs declares `GetCurrentProcess` and `DuplicateHandle` with `isize` handles.
+#[allow(clashing_extern_declarations)]
 #[link(name = "kernel32")]
 extern "system" {
     fn CreateProcessW(
@@ -205,6 +206,13 @@ struct Owned(HANDLE);
 // SAFETY: a Windows kernel handle is a process-wide value usable from any thread.
 unsafe impl Send for Owned {}
 unsafe impl Sync for Owned {}
+impl Owned {
+    fn into_raw(self) -> isize {
+        let h = self.0 as isize;
+        std::mem::forget(self);
+        h
+    }
+}
 impl Drop for Owned {
     fn drop(&mut self) {
         if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
@@ -314,6 +322,18 @@ impl Write for PipeWriter {
 /// A duplex named pipe: the parent's overlapped end (split into read/write halves) and the
 /// child's synchronous, inheritable end.
 fn duplex_pipe() -> io::Result<(PipeReader, PipeWriter, Owned)> {
+    let (server, client) = named_pipe_pair(0, true)?;
+    let server = Arc::new(server);
+    Ok((
+        PipeReader(OvHalf::new(server.clone())?),
+        PipeWriter(OvHalf::new(server)?),
+        client,
+    ))
+}
+
+/// A connected duplex named pipe with a unique name: the server end (overlapped) and the client
+/// end opened with `client_flags`, inheritable when asked.
+fn named_pipe_pair(client_flags: DWORD, inheritable: bool) -> io::Result<(Owned, Owned)> {
     static COUNTER: AtomicU32 = AtomicU32::new(0);
     let mut nonce = [0u8; 8];
     let _ = lumen_os::proc::entropy(&mut nonce);
@@ -341,9 +361,10 @@ fn duplex_pipe() -> io::Result<(PipeReader, PipeWriter, Owned)> {
     if server == INVALID_HANDLE_VALUE {
         return Err(last_error());
     }
-    let server = Arc::new(Owned(server));
+    let server = Owned(server);
     let mut sa = inheritable_sa();
-    // SAFETY: as above; the client end is inheritable so the child can receive it.
+    sa.bInheritHandle = inheritable as BOOL;
+    // SAFETY: as above.
     let client = unsafe {
         CreateFileW(
             wname.as_ptr(),
@@ -351,20 +372,30 @@ fn duplex_pipe() -> io::Result<(PipeReader, PipeWriter, Owned)> {
             0,
             (&mut sa as *mut SECURITY_ATTRIBUTES).cast(),
             OPEN_EXISTING,
-            0,
+            client_flags,
             0,
         )
     } as HANDLE;
     if client == INVALID_HANDLE_VALUE {
         return Err(last_error());
     }
-    let client = Owned(client);
     // Opening the client connects the (single) server instance; no ConnectNamedPipe needed.
-    Ok((
-        PipeReader(OvHalf::new(server.clone())?),
-        PipeWriter(OvHalf::new(server)?),
-        client,
-    ))
+    Ok((server, Owned(client)))
+}
+
+/// An extra stdio slot for a child realm, which has no process to inherit the far end into: the
+/// near end's reader and writer, and the far end to keep open while the realm runs.
+pub fn realm_extra_pipe() -> io::Result<(Box<dyn Read + Send>, Box<dyn Write + Send>, Box<dyn Send>)>
+{
+    let (r, w, far) = duplex_pipe()?;
+    Ok((Box::new(r), Box::new(w), Box::new(far)))
+}
+
+/// Both ends of an IPC channel inside this process (a child realm's): overlapped pipe handles,
+/// neither inheritable, owned by the caller.
+pub fn ipc_pair() -> io::Result<(isize, isize)> {
+    let (server, client) = named_pipe_pair(FILE_FLAG_OVERLAPPED, false)?;
+    Ok((server.into_raw(), client.into_raw()))
 }
 
 /// A spawned process: waitable and killable.
@@ -413,6 +444,8 @@ pub struct Spawned {
     pub stderr: Option<Box<dyn Read + Send>>,
     /// `(fd, reader, writer)` for each extra `"pipe"` slot.
     pub extra: Vec<(u32, Box<dyn Read + Send>, Box<dyn Write + Send>)>,
+    /// The parent's end of the `"ipc"` slot: an overlapped pipe handle the caller now owns.
+    pub ipc: Option<isize>,
 }
 
 pub struct SpawnSpec<'a> {
@@ -422,7 +455,7 @@ pub struct SpawnSpec<'a> {
     pub cwd: Option<PathBuf>,
     /// `Some` replaces the environment; `None` inherits this process's.
     pub env: Option<Vec<(String, String)>>,
-    /// `"pipe" | "inherit" | "ignore"` per fd.
+    /// `"pipe" | "inherit" | "ignore"` per fd, and `"ipc"` for one slot past the standard three.
     pub stdio: &'a [String],
 }
 
@@ -626,10 +659,17 @@ pub fn spawn(spec: &SpawnSpec) -> io::Result<Spawned> {
     }
     let mut extra_parent = Vec::new();
     let mut extra_child: Vec<(u32, Owned)> = Vec::new();
+    let mut ipc = None;
     for (fd, kind) in spec.stdio.iter().enumerate().skip(3) {
         if kind == "pipe" {
             let (r, w, child) = duplex_pipe()?;
             extra_parent.push((fd as u32, r, w));
+            extra_child.push((fd as u32, child));
+        } else if kind == "ipc" && ipc.is_none() {
+            // Both ends overlapped: the child (another Lumen) reads and writes its end
+            // concurrently through `win_pipe::PipeStream`.
+            let (server, child) = named_pipe_pair(FILE_FLAG_OVERLAPPED, true)?;
+            ipc = Some(server);
             extra_child.push((fd as u32, child));
         }
     }
@@ -773,5 +813,6 @@ pub fn spawn(spec: &SpawnSpec) -> io::Result<Spawned> {
                 )
             })
             .collect(),
+        ipc: ipc.map(Owned::into_raw),
     })
 }

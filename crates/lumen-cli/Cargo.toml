@@ -25,6 +25,7 @@ lumen-html-text = { path = "../lumen-html-text" }
 lumen-repl = { path = "../lumen-repl", default-features = false }
 lumen-py = { path = "../lumen-py", optional = true }
 lumen-luau = { path = "../lumen-luau", optional = true }
+lumen-dap = { path = "../lumen-dap", default-features = false }
 lumen-runtime = { path = "../lumen-runtime", default-features = false, features = ["compiler", "jit", "aot-native", "intl", "typed", "bun", "http2", "cluster", "dgram", "wasi"] }
 serialport = { version = "4.10", default-features = false }
 serde_json = "1"
@@ -34,7 +35,7 @@ toml = "0.8"
 # The languages the CLI runs. JavaScript is always built; `js` only names it.
 js = []
 py = ["dep:lumen-py"]
-luau = ["dep:lumen-luau"]
+luau = ["dep:lumen-luau", "lumen-dap/luau"]
 default = ["js", "py", "luau", "typed", "crypto-openssl", "crypto-apple", "crypto-cng", "crypto-rustcrypto"]
 # `lumen typed` analysis modes (the engine's typed-tier checker); `--strip` works without it.
 typed = ["lumen/typed"]
