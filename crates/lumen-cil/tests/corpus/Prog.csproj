@@ -18,5 +18,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="$(Src)" />
+    <Compile Include="$(Src2)" Condition="'$(Src2)' != ''" />
+    <Compile Include="$(Src3)" Condition="'$(Src3)' != ''" />
   </ItemGroup>
 </Project>
