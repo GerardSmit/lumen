@@ -5,7 +5,7 @@
 
 use lumen_codegen::{BinaryOp, Block, ConvOp, FloatCC, IntCC, MemFlags, MemKind, Type, Value as V};
 
-use super::{Tr, PAYLOAD, RC_CLASS, VS};
+use super::{Sym, Tr, PAYLOAD, RC_CLASS, VS};
 use crate::bytecode::insn::Insn;
 use crate::bytecode::op::Op;
 use crate::bytecode::jit::analyze::{self, Kind};
@@ -270,7 +270,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             let t64 = self.fb.convert(ConvOp::Uext, Type::I64, t);
             let three = self.i64c(3);
             let o = self.fb.binary(BinaryOp::Ishl, t64, three);
-            let tbl = self.i64c(lay.by_tag.as_ptr() as i64);
+            let tbl = self.static_addr(lay.by_tag.as_ptr() as usize);
             let at = self.fb.binary(BinaryOp::Iadd, tbl, o);
             let tagw = self.fb.load(MemKind::I64, at, 0);
             let s = self.slots();
@@ -476,7 +476,7 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// The field spec and the site's cache cell address when `GetField` / `SetField` `insn`
     /// can run inline.
-    fn field_site(&self, insn: &Insn) -> Option<(TableSpec, FieldSpec, i64)> {
+    fn field_site(&self, insn: &Insn) -> Option<(TableSpec, FieldSpec)> {
         let ts = L::JIT_TABLE?;
         let fs = ts.field?;
         let rc = self.spec.rc?;
@@ -489,7 +489,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         if rc.tags >> tag & 1 == 0 {
             return None;
         }
-        Some((ts, fs, self.p.ic(insn.ic()) as *const _ as i64))
+        Some((ts, fs))
     }
 
     pub(super) fn get_field_inlines(&self, insn: &Insn) -> bool {
@@ -502,8 +502,9 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// The address of the entry of table `h` the site's cache names, when it holds the
     /// constant key `k` (else to `slow`).
-    fn field_entry(&mut self, fs: &FieldSpec, ic: i64, h: V, k: usize, slow: Block) -> V {
-        let icp = self.fb.iconst(PTR, ic);
+    fn field_entry(&mut self, fs: &FieldSpec, insn: &Insn, h: V, slow: Block) -> V {
+        let k = insn.k();
+        let icp = self.sym(Sym::Ic(insn.ic() as u32), self.p.ic(insn.ic()) as *const _ as i64);
         let hint = self.fb.load(MemKind::I64U32, icp, 0);
         let one = self.i64c(1);
         let idx = self.fb.binary(BinaryOp::Isub, hint, one);
@@ -524,7 +525,11 @@ impl<L: Lang> Tr<'_, '_, L> {
         let tok = self.is_tag(t, ktag);
         self.guard_or(tok, slow);
         let w = self.fb.load(MemKind::I64, ent, fs.key + PAYLOAD);
-        let kw = self.i64c(kword as i64);
+        let kw = if self.aot {
+            self.fb.load(MemKind::I64, self.consts, k as i32 * VS + PAYLOAD)
+        } else {
+            self.i64c(kword as i64)
+        };
         let wok = self.fb.icmp(IntCC::Eq, w, kw);
         self.guard_or(wok, slow);
         ent
@@ -532,7 +537,7 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// `GetField a, b, k` through the site's cache.
     pub(super) fn get_field_inline(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
-        let (ts, fs, ic) = self.field_site(insn).ok_or("no field spec")?;
+        let (ts, fs) = self.field_site(insn).ok_or("no field spec")?;
         let rc = self.spec.rc.ok_or("no rc spec")?;
         let (a, b) = (insn.a(), insn.b());
         self.boxed(a)?;
@@ -540,7 +545,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let join = self.fb.create_block();
         let h = self.table_handle(&ts, b, slow);
         self.borrow_ok(&ts, h, false, slow);
-        let ent = self.field_entry(&fs, ic, h, insn.k(), slow);
+        let ent = self.field_entry(&fs, insn, h, slow);
         let vt = self.fb.load(MemKind::I32U8, ent, fs.val);
 
         let nilb = self.fb.create_block();
@@ -584,7 +589,7 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// `SetField a, b, k` through the site's cache (the old value released after the store).
     pub(super) fn set_field_inline(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
-        let (ts, fs, ic) = self.field_site(insn).ok_or("no field spec")?;
+        let (ts, fs) = self.field_site(insn).ok_or("no field spec")?;
         let rc = self.spec.rc.ok_or("no rc spec")?;
         let (a, b) = (insn.a(), insn.b());
         let slow = self.fb.create_block();
@@ -592,7 +597,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let h = self.table_handle(&ts, b, slow);
         self.borrow_ok(&ts, h, true, slow);
         self.zeros_ok(h, ts.write_ok, slow);
-        let ent = self.field_entry(&fs, ic, h, insn.k(), slow);
+        let ent = self.field_entry(&fs, insn, h, slow);
         let o0 = self.fb.load(MemKind::I64, ent, fs.val);
         let o1 = self.fb.load(MemKind::I64, ent, fs.val + 8);
         match (self.var(a), self.kind(a)) {
@@ -902,7 +907,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     // ---- field reads the language emits from the site's cache (`Lang::JIT_FIELD`) ----------
 
     pub(super) fn ic_field_inlines(&self, insn: &Insn) -> bool {
-        L::JIT_FIELD.is_some_and(|f| f.words.layout.word_size == 8) && self.kind(insn.b()) == Kind::Boxed
+        !self.aot && L::JIT_FIELD.is_some_and(|f| f.words.layout.word_size == 8) && self.kind(insn.b()) == Kind::Boxed
     }
 
     /// `GetField a, b, k` through the language's emitter for the site's cache state; the
@@ -924,7 +929,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     pub(super) fn ic_field_set_inlines(&self, insn: &Insn) -> bool {
-        L::JIT_FIELD.is_some_and(|f| f.set.is_some() && f.words.layout.word_size == 8)
+        !self.aot && L::JIT_FIELD.is_some_and(|f| f.set.is_some() && f.words.layout.word_size == 8)
             && self.kind(insn.b()) == Kind::Boxed
             && matches!(self.kind(insn.a()), Kind::Num | Kind::Bool | Kind::Boxed)
     }
@@ -1127,7 +1132,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let t64 = self.fb.convert(ConvOp::Uext, Type::I64, t);
         let three = self.i64c(3);
         let o = self.fb.binary(BinaryOp::Ishl, t64, three);
-        let tbl = self.i64c(lay.by_tag.as_ptr() as i64);
+        let tbl = self.static_addr(lay.by_tag.as_ptr() as usize);
         let at = self.fb.binary(BinaryOp::Iadd, tbl, o);
         let tagw = self.fb.load(MemKind::I64, at, 0);
         let s = self.slots();
@@ -1173,11 +1178,11 @@ impl<L: Lang> Tr<'_, '_, L> {
     // ---- fields holding VM values, emitted by the language (`Lang::JIT_SLOT_FIELD`) ------------
 
     pub(super) fn slot_field_inlines(&self, insn: &Insn) -> bool {
-        L::JIT_SLOT_FIELD.is_some() && self.spec.rc.is_some() && self.kind(insn.b()) == Kind::Boxed
+        !self.aot && L::JIT_SLOT_FIELD.is_some() && self.spec.rc.is_some() && self.kind(insn.b()) == Kind::Boxed
     }
 
     pub(super) fn slot_field_set_inlines(&self, insn: &Insn) -> bool {
-        L::JIT_SLOT_FIELD.is_some_and(|f| f.set.is_some())
+        !self.aot && L::JIT_SLOT_FIELD.is_some_and(|f| f.set.is_some())
             && self.spec.rc.is_some()
             && self.kind(insn.b()) == Kind::Boxed
             && matches!(self.kind(insn.a()), Kind::Num | Kind::Int | Kind::Bool | Kind::Boxed)

@@ -34,7 +34,7 @@ enum Iv {
 impl<L: Lang> Tr<'_, '_, L> {
     /// The prototype to run in place of the call at `pc`, if its body qualifies.
     pub(super) fn inline_target(&self, pc: usize, c: usize) -> Option<Rc<Proto<L>>> {
-        if !L::CALL_FEEDBACK || c != 2 || L::JIT_FRAME.and_then(|f| f.inline).is_none() {
+        if self.aot || !L::CALL_FEEDBACK || c != 2 || L::JIT_FRAME.and_then(|f| f.inline).is_none() {
             return None;
         }
         let q = self.p.jit.callee_at::<L>(pc)?;

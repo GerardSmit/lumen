@@ -44,6 +44,11 @@ impl<L: Lang> Proto<L> {
         let n = masks.len().min(self.nparams as usize);
         *self.jit.hint.params.borrow_mut() = masks[..n].into();
     }
+
+    /// The masks [`Proto::set_param_guards`] set.
+    pub fn param_guards(&self) -> Box<[u64]> {
+        self.jit.hint.params.borrow().clone()
+    }
 }
 
 /// Compile `p` now, synchronously, as a host compiling a module when it loads does: nothing is
@@ -60,21 +65,27 @@ pub fn compile_now<L: Lang>(lang: &mut L, p: &Proto<L>) -> bool {
         _ => {}
     }
     if p.tier.fstate.get() != FS_COMPILING {
-        let spec = L::JIT.expect("jit spec");
-        let masks = p.jit.hint.params.borrow().clone();
-        let regs: Vec<L::Value> = (0..p.nparams as usize)
-            .map(|i| match masks.get(i) {
-                Some(&m) if m == 1 << spec.num_tag => L::from_num(0.0),
-                Some(&m) if spec.int_tag.is_some_and(|t| m == 1 << t) => L::from_int(0),
-                Some(&m) if m == 1 << <L::Value as crate::value::VmValue>::BOOL_TAG => L::from_bool(false),
-                _ => L::Value::default(),
-            })
-            .collect();
+        let regs = entry_regs(p);
         let eager = p.jit.hint.eager.replace(true);
         super::compile_from(lang, p, &regs, None);
         p.jit.hint.eager.set(eager);
     }
     p.tier.fstate.get() == FS_CODE
+}
+
+/// Register values standing for what the parameter guards promise at entry (a parameter
+/// guarded to numbers, integers or booleans is assumed one).
+pub(super) fn entry_regs<L: Lang>(p: &Proto<L>) -> Vec<L::Value> {
+    let spec = L::JIT.expect("jit spec");
+    let masks = p.jit.hint.params.borrow().clone();
+    (0..p.nparams as usize)
+        .map(|i| match masks.get(i) {
+            Some(&m) if m == 1 << spec.num_tag => L::from_num(0.0),
+            Some(&m) if spec.int_tag.is_some_and(|t| m == 1 << t) => L::from_int(0),
+            Some(&m) if m == 1 << <L::Value as crate::value::VmValue>::BOOL_TAG => L::from_bool(false),
+            _ => L::Value::default(),
+        })
+        .collect()
 }
 
 /// Whether the JIT runs native code for `lang` (a backend, a spec, and a mode that is not off).
