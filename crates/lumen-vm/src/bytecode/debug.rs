@@ -112,7 +112,7 @@ impl Drop for Code {
 #[derive(Clone, Debug)]
 pub struct LocalVar {
     pub name: Rc<str>,
-    pub reg: u8,
+    pub reg: u16,
     /// Active while the pc is in `start..end`.
     pub start: u32,
     pub end: u32,

@@ -5,9 +5,9 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use lumen_vm::bytecode::jit::{CallSpec, CellSpec, JitSpec, RcSpec, Truth};
+use lumen_vm::bytecode::jit::{CallSpec, CellSpec, ExtJit, Int64Op, JitSpec, RcSpec, Truth};
 use lumen_vm::bytecode::{
-    ArithOp, CallOther, Callee, Closure, CmpOp, ExtCtx, ExtFlow, IterStep, Lang, NativeCall, NativeRet, Site, VmError,
+    ArithOp, CallOther, Callee, Closure, CmpOp, ExtCtx, ExtFlow, Insn, IterStep, Lang, NativeCall, NativeRet, Site, VmError,
 };
 use lumen_vm::exec::{IcSlot, Suspend};
 use lumen_vm::heap::{Gc, GcBox};
@@ -18,12 +18,13 @@ use crate::obj::{alloc, payload, CallableObj, FuncState, GdFn, Obj, ObjKind};
 use crate::ops::{self, err, Op, R};
 use crate::runtime::{Runtime, VmThread};
 use crate::types::TypeSpec;
-use crate::value::{vt, Value, T_CELL, T_FUNC};
+use crate::value::{vt, Value, T_BOOL, T_CELL, T_FLOAT, T_FUNC, T_INT};
 
 /// Extension opcodes (from `EXT_BASE`). Ops with a `k` take it from one aux word.
 pub mod ext {
     use lumen_vm::bytecode::EXT_BASE;
-    /// `R(A) = coerce(R(A), types[k])`; `B`: 0 assignment, 1 literal, 2 return.
+    /// `R(A) = coerce(R(A), types[k])`; `B`: 0 assignment, 1 literal, 2 return; `C`: 0, or
+    /// one more than the value tag of a scalar `types[k]` (a value of that tag passes as is).
     pub const COERCE: u8 = EXT_BASE;
     /// `R(A) = [R(B)..R(B+n)]`, `n` in aux.
     pub const NEWARRAY: u8 = EXT_BASE + 1;
@@ -70,6 +71,8 @@ pub mod ext {
     pub const LAMBDA: u8 = EXT_BASE + 21;
     /// `R(A) = Callable(R(B))` for a utility function used as a value; name K(k).
     pub const MKCALLABLE: u8 = EXT_BASE + 22;
+    /// `R(A) = float(R(B))` (`C == 0`) or `int(R(B))` (`C == 1`).
+    pub const CONV: u8 = EXT_BASE + 23;
 
     /// Words an extension op takes.
     pub fn len(op: u8) -> usize {
@@ -949,6 +952,13 @@ impl Lang for Runtime {
                 }
             }
         }
+        if let Value::Dict(g) = obj {
+            // SAFETY: dictionaries are only borrowed mutably for short writes.
+            if let ObjKind::Dict(d) = unsafe { &payload(g).kind } {
+                let h = ops::key_hash(key);
+                return d.map.find(h, |x| ops::key_eq(x, key)).and_then(|p| d.map.get(p)).map(|e| e.val.clone());
+            }
+        }
         None
     }
 
@@ -967,6 +977,26 @@ impl Lang for Runtime {
                             *slot = val.clone();
                             return true;
                         }
+                    }
+                }
+            }
+        }
+        if let (Value::Dict(g), Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Str(_) | Value::StrName(_)) = (obj, key) {
+            if let Ok(mut b) = g.try_borrow_mut() {
+                if let ObjKind::Dict(d) = &mut b.kind {
+                    if d.key.is_none() && d.val.is_none() && !d.read_only {
+                        let h = ops::key_hash(key);
+                        match d.map.find_or_vacant(h, |x| ops::key_eq(x, key)) {
+                            Ok(p) => {
+                                if let Some(slot) = d.map.val_mut(p) {
+                                    *slot = val.clone();
+                                }
+                            }
+                            Err(vac) => {
+                                d.map.insert_vacant(vac, h, key.clone(), val.clone());
+                            }
+                        }
+                        return true;
                     }
                 }
             }
@@ -1377,6 +1407,65 @@ impl Lang for Runtime {
         ext::len(op)
     }
 
+    const EXT_FAST: bool = true;
+    const JIT_FAST_HOOKS: bool = true;
+
+    #[inline(always)]
+    unsafe fn ext_fast(i: &Insn, regs: *mut Value, _consts: *const Value) -> bool {
+        let r = |k: usize| &*regs.add(k);
+        let v = match i.opcode() {
+            ext::BIN => match (r(i.b()), r(i.c())) {
+                (Value::Int(x), Value::Int(y)) => {
+                    let (x, y) = (*x, *y);
+                    Value::Int(match op_from(i.aux) {
+                        Op::BitAnd => x & y,
+                        Op::BitOr => x | y,
+                        Op::BitXor => x ^ y,
+                        Op::Shl if (0..64).contains(&y) => x << y,
+                        Op::Shr if (0..64).contains(&y) => x >> y,
+                        _ => return false,
+                    })
+                }
+                _ => return false,
+            },
+            ext::CONV => match (r(i.b()), i.c()) {
+                (Value::Int(x), 0) => Value::Float(*x as f64),
+                (Value::Float(x), 0) => Value::Float(*x),
+                (Value::Int(x), 1) => Value::Int(*x),
+                _ => return false,
+            },
+            ext::COERCE => return i.c() != 0 && r(i.a()).tag() as usize + 1 == i.c(),
+            _ => return false,
+        };
+        *regs.add(i.a()) = v;
+        true
+    }
+
+    fn jit_ext(i: &Insn) -> ExtJit {
+        let (a, b, c) = (i.a() as u8, i.b() as u8, i.c() as u8);
+        let one = ExtJit::Call { writes: Some((a, 1)), branch: None };
+        match i.opcode() {
+            ext::BIN => {
+                let op = match op_from(i.aux) {
+                    Op::BitAnd => Int64Op::And,
+                    Op::BitOr => Int64Op::Or,
+                    Op::BitXor => Int64Op::Xor,
+                    Op::Shl => Int64Op::Shl,
+                    Op::Shr => Int64Op::Shr,
+                    _ => return one,
+                };
+                ExtJit::Int64 { op, dst: a, x: b, y: c }
+            }
+            ext::CONV if c == 0 => ExtJit::ToNum { dst: a, src: b },
+            ext::COERCE if c == T_FLOAT + 1 => ExtJit::ToNum { dst: a, src: a },
+            ext::COERCE if c != 0 => ExtJit::Pass { reg: a, tags: 1 << (c - 1), writes: Some((a, 1)) },
+            ext::RANGE => ExtJit::Call { writes: Some((a, 3)), branch: None },
+            ext::SETRAW | ext::SETRAW_STATIC | ext::ASSERT => ExtJit::Call { writes: None, branch: None },
+            ext::AWAIT => ExtJit::Deopt,
+            _ => one,
+        }
+    }
+
     fn ext(&mut self, th: &mut VmThread, cx: ExtCtx<'_, Self>) -> R<ExtFlow<Value>> {
         self.set_th(th);
         let i = cx.insn;
@@ -1666,6 +1755,12 @@ impl Lang for Runtime {
                 let v = crate::builtins::utility_callable(name.as_text().unwrap_or(""), f);
                 th.set_slot(a, v);
             }
+            ext::CONV => {
+                let x = th.slot(b).clone();
+                let (r, ty) = if i.c() == 0 { (crate::builtins::to_float(&x), "float") } else { (crate::builtins::to_int(&x), "int") };
+                let r = r.ok_or_else(|| err(format!("Invalid call. Nonexistent constructor of \"{ty}\" for the given arguments.")))?;
+                th.set_slot(a, r);
+            }
             op => return Err(self.vm_error(VmError::BadOp(op))),
         }
         Ok(ExtFlow::Next)
@@ -1727,6 +1822,13 @@ impl Lang for Runtime {
     fn frame_pool(&mut self) -> Option<&mut lumen_vm::exec::FramePool<Value>> {
         None
     }
+
+    const FRAME_CATCH: bool = true;
+
+    #[inline]
+    fn frame_catch(p: &lumen_vm::bytecode::Proto<Self>) -> Option<(usize, u8)> {
+        p.data.catch
+    }
 }
 
 /// `match` literal comparison: same type (String and StringName alike) and equal.
@@ -1784,6 +1886,16 @@ fn cast(rt: &mut Runtime, x: Value, t: &TypeSpec) -> R<Value> {
             }
         }
         _ => Ok(x),
+    }
+}
+
+/// The `C` operand of a `COERCE` to `t` (see `ext::COERCE`).
+pub(crate) fn coerce_hint(t: &TypeSpec) -> u8 {
+    match t {
+        TypeSpec::Builtin(vt::INT) => T_INT + 1,
+        TypeSpec::Builtin(vt::FLOAT) => T_FLOAT + 1,
+        TypeSpec::Builtin(vt::BOOL) => T_BOOL + 1,
+        _ => 0,
     }
 }
 

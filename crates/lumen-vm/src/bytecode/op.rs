@@ -219,6 +219,11 @@ ops! {
     /// Suspend the coroutine yielding `R(A..A+B-1)` (`B == 0`: up to the top); the resume
     /// values land in `R(A..A+C-1)` (`C == 0`: all, setting the top).
     Yield = Abc, None;
+    /// `R(A) = R(aux)`: reads a register beyond the 8-bit operands (frames of more than 256
+    /// registers keep their extra registers out of every other op).
+    MoveFrom = Abc, One;
+    /// `R(aux) = R(A)`
+    MoveTo = Abc, One;
 }
 
 /// [`Op::Capture`] kind: the enclosing frame's register.

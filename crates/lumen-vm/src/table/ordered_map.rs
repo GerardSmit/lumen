@@ -433,6 +433,12 @@ impl<K, V> Default for OrderedMap<K, V> {
 }
 
 impl<K, V> OrderedMap<K, V> {
+    /// Byte offset of the entry vector (a `Vec` of slots laid out as [`Entry`], whose `hash`
+    /// word has its top two bits clear for a live entry), for native code that reads entries.
+    pub const ENTRIES_OFFSET: usize = std::mem::offset_of!(OrderedMap<K, V>, entries);
+    /// The `hash` bits that are zero for a live entry.
+    pub const STATE_BITS: u64 = !HASH_MASK;
+
     /// Whether an entry's stored hash ([`Entry::hash`], masked) is the one a caller computed as `hash`.
     #[inline]
     pub fn same_hash(stored: u64, hash: u64) -> bool {

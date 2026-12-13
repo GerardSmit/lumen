@@ -15,6 +15,15 @@ use crate::object::*;
 use crate::vm::{cell_name, dict_del_name, dict_get_name, dict_get_str, dict_set_name, dict_set_str, GenResult, Interp};
 
 pub const CHECK_BOUND: u8 = EXT_BASE;
+
+/// The local a `CHECK_BOUND` / `DEL_FAST` names (see `translate::bound_operands`).
+fn local_of(a: usize, b: usize, c: usize) -> usize {
+    if c == 0 {
+        a
+    } else {
+        b | (c - 1) << 8
+    }
+}
 pub const DEL_FAST: u8 = EXT_BASE + 1;
 pub const LOAD_DEREF: u8 = EXT_BASE + 2;
 pub const DEL_DEREF: u8 = EXT_BASE + 3;
@@ -156,7 +165,7 @@ impl Interp {
             super::trace::TRACE => return self.trace_trap(th, &cx),
             CHECK_BOUND => {
                 if matches!(th.slot(base + a), Value::Unbound) {
-                    return Err(err(self.unbound_local(&cx, a)));
+                    return Err(err(self.unbound_local(&cx, local_of(a, b, c))));
                 }
             }
             DISCARD => {
@@ -165,7 +174,7 @@ impl Interp {
             }
             DEL_FAST => {
                 if matches!(th.slot(base + a), Value::Unbound) {
-                    return Err(err(self.unbound_local(&cx, a)));
+                    return Err(err(self.unbound_local(&cx, local_of(a, b, c))));
                 }
                 set!(a, Value::Unbound);
                 self.drain_pending();

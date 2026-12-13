@@ -47,7 +47,7 @@ impl<L: Lang> Proto<L> {
 }
 
 /// Compile `p` now, synchronously, as a host compiling a module when it loads does: nothing is
-/// known of the arguments but the parameter guards (a parameter guarded to numbers or to
+/// known of the arguments but the parameter guards (a parameter guarded to numbers, integers or
 /// booleans is assumed one). Whether `p` has native code.
 pub fn compile_now<L: Lang>(lang: &mut L, p: &Proto<L>) -> bool {
     if !super::enabled(lang) {
@@ -65,6 +65,7 @@ pub fn compile_now<L: Lang>(lang: &mut L, p: &Proto<L>) -> bool {
         let regs: Vec<L::Value> = (0..p.nparams as usize)
             .map(|i| match masks.get(i) {
                 Some(&m) if m == 1 << spec.num_tag => L::from_num(0.0),
+                Some(&m) if spec.int_tag.is_some_and(|t| m == 1 << t) => L::from_int(0),
                 Some(&m) if m == 1 << <L::Value as crate::value::VmValue>::BOOL_TAG => L::from_bool(false),
                 _ => L::Value::default(),
             })

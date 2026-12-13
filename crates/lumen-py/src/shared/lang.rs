@@ -122,6 +122,8 @@ impl Lang for Interp {
 
     const JIT_RESOLVE: Option<unsafe extern "C" fn(*const u8) -> *const u8> = Some(resolve_direct);
     const JIT_FRAME_VISIBLE: bool = true;
+    const JIT_FAST_HOOKS: bool = true;
+    const JIT_SLOT_FIELD: Option<lumen_vm::bytecode::jit::SlotFieldSpec<PyIc>> = Some(super::jit_field::SPEC);
 
     /// Off unless `LUMEN_VM_JIT` asks for it: attribute, method and native-call sites run
     /// through helpers that write every register back first (`JIT_FRAME_VISIBLE`), which costs
@@ -403,14 +405,17 @@ impl Lang for Interp {
             return None;
         }
         let d = o.dict.borrow();
-        dict_get_name(d.as_ref()?, n)
+        let Kind::Dict(dd) = &d.as_ref()?.kind else { return None };
+        let dd = dd.try_borrow().ok()?;
+        let i = attr_ic::dict_pos(&dd, n, ic)?;
+        dd.get(i).map(|e| e.val.clone())
     }
 
     fn get_field_slow(&mut self, th: &mut Th, obj: Value, name: &Value, ic: &Cell<PyIc>) -> Result<Value, Value> {
         let Value::Obj(n) = name else { unreachable!("attribute names are str constants") };
         let r = self.get_attr(&obj, n).map_err(err);
         if r.is_ok() {
-            attr_ic::fill_dict(self, &obj, n, ic);
+            attr_ic::fill_dict(self, &obj, n, ic, attr_ic::DICT);
         }
         drop(obj);
         self.clear_dead(th);
@@ -444,9 +449,36 @@ impl Lang for Interp {
         r
     }
 
-    fn set_field_slow(&mut self, th: &mut Th, obj: Value, name: &Value, val: Value, _ic: &Cell<PyIc>) -> Result<(), Value> {
+    #[inline]
+    fn set_field_fast(&mut self, obj: &Value, name: &Value, val: &Value, ic: &Cell<PyIc>) -> bool {
+        let (Value::Obj(o), Value::Obj(n)) = (obj, name) else { return false };
+        if attr_ic::kind(ic) != attr_ic::SET_DICT || !attr_ic::type_matches(self, o, ic) {
+            return false;
+        }
+        let Ok(d) = o.dict.try_borrow() else { return false };
+        let Some(d) = d.as_ref() else { return false };
+        let Kind::Dict(dd) = &d.kind else { return false };
+        let Ok(mut dd) = dd.try_borrow_mut() else { return false };
+        match attr_ic::dict_pos(&dd, n, ic) {
+            Some(i) => {
+                let old = dd.get(i).map(|e| e.val.clone());
+                dd.set_val(i, val.clone());
+                drop(dd);
+                drop(old);
+            }
+            None => {
+                let Kind::Str(s) = &n.kind else { return false };
+                dd.insert_new(s.hash(), Value::Obj(n.clone()), val.clone());
+            }
+        }
+        self.drain_pending();
+        true
+    }
+
+    fn set_field_slow(&mut self, th: &mut Th, obj: Value, name: &Value, val: Value, ic: &Cell<PyIc>) -> Result<(), Value> {
         let Value::Obj(n) = name else { unreachable!("attribute names are str constants") };
         self.set_attr(&obj, n, val).map_err(err)?;
+        attr_ic::fill_dict(self, &obj, n, ic, attr_ic::SET_DICT);
         drop(obj);
         self.clear_dead(th);
         self.drain_pending();

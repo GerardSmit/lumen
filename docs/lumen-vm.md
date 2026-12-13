@@ -186,7 +186,8 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
   Len Concat`; `Eq Ne Lt Le Gt Ge` (value results); `Jump JumpBack JumpX JumpIf JumpIfNot
   JumpIfEq JumpIfNe JumpIfLt JumpIfLe JumpIfGt JumpIfGe`; `Call TailCall Return Varargs`
   (Lua conventions: `B == 0` / `C == 0` mean "up to the top" / "all results"); `ForNPrep
-  ForNLoop ForGenPrep ForGenCall ForGenLoop`; `PushHandler PopHandler`; `Yield`.
+  ForNLoop ForGenPrep ForGenCall ForGenLoop`; `PushHandler PopHandler`; `Yield`; `MoveFrom MoveTo`
+  (`R(A) = R(aux)` / `R(aux) = R(A)`, the wide register forms below).
   Every comparison is its own op, since languages differ in how `>` relates to `<` and `!=`
   to `==`. `OpInfo` (format, aux, `flags::{JUMP, TERM, BACK, IC, CALL, SLOW}`) describes each.
 - **Locals and closures**: registers are locals; a captured-and-assigned local lives in a cell
@@ -205,6 +206,12 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
   `Builder` emits words (`abc`, `ad`, `ext`, `aux`, `load_k`, `load_int`, `keyed` (numbers IC
   slots in order), `closure`, `jump` / `cmp_jump` / `jump_far` + `patch` / `here`, `jump_to`) and
   computes `max_stack`.
+- **Wide registers**: operands are bytes, but a frame may have up to `MAX_REGS` (65535)
+  registers (`Proto::max_stack` is a `u16`; `Builder::reserve_wide`, `Builder::local_wide`
+  and `LocalVar::reg` take `u16`). Registers 256 and up are reached only through `MoveFrom`
+  / `MoveTo`, whose aux word names the wide register; a front end keeps its operand stack
+  and hot locals low and moves the rest through them, so ordinary code pays nothing. The JIT
+  declines prototypes with more than 256 registers.
 - **JIT-facing decoder**: `decode::<L>(code, pc) -> Insn` (word, aux words, length; `a/b/c/d/e`,
   `k`, `ic`, `target(pc)`), `Proto::insns()` iterator, `Proto::insn`, `is_start`, `insn_start`,
   `disassemble`, `Op::info`.
@@ -333,6 +340,27 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
     payload-free tags and counted handles (`by_tag` reversed, the count taken inline), the rest
     through `PackFns::unpack`. A creation store packs the register without a helper
     (`word_borrowed`) and takes the reference only after the emitter's last guard.
+  - *Language slot fields.* `Lang::JIT_SLOT_FIELD: Option<SlotFieldSpec<Lang::Ic>>` is for
+    languages whose field values are VM values in memory the language owns (Python's instance
+    dict entries): `get(fb, cells, name, obj, miss)` emits the guards from the site's cache
+    cells and returns the address of the value, `set` the same for a store. The translator
+    copies the value (counted inline) or overwrites it: a store first checks the old value is
+    trivial or a counted handle that is not its last reference, writes the register (a boxed
+    handle counted inline), then drops the old count, so nothing runs code inline.
+  - *Fast-hook leaves.* With `Lang::JIT_FAST_HOOKS` the generic path of `GetIndex`,
+    `SetIndex`, `GetField`, `SetField`, `Method` and `GetGlobal` first calls
+    `helpers::h_fast::<L, OP>`, which runs the language's `*_fast` hook (no code runs, so
+    only the op's own operands are written back); only a miss writes every register back and
+    runs the op's helper.
+  - *Integer feedback.* In languages with `JitSpec::int_tag`, arithmetic whose register
+    operands hold integers when a compile starts speculates on integers (`analyze::int_seeds`).
+    A number guess (a typed read, a numeric op on boxed operands) whose guard keeps failing on
+    integers is not widened: its pc and its reader go to `ProtoJit::int_pcs` and the
+    recompile speculates on integers there, guarding boxed operands to hold integers (a failing
+    integer guess widens as before). Numeric `for` loops whose limit or step is boxed next to
+    an integer one run as integer loops, and compares (value results and compare-and-jumps) of
+    integer and boxed registers compare integers inline when the boxed ones hold integers, then
+    numbers when both are boxed.
   - *Typed reads.* A `GetIndex` / `GetField` whose value the next reader consumes as a number
     (`analyze::num_reader`) gets the `Num` kind; native code exits after the read on anything
     else and the read and its reader are widened. With `Lang::KIND_FEEDBACK` the interpreter
@@ -661,9 +689,9 @@ the compiler and `Chunk` stay as the front end.
 
 ## Python on the shared loop
 
-Behind cargo feature `shared-loop` on `lumen-py`, with `LUMEN_PY_LOOP=shared` at run time
-(unset or `legacy`: the Python interpreter, unchanged and the default). Code:
-`crates/lumen-py/src/shared/{mod.rs,translate.rs,lang.rs,ext.rs}`. `LUMEN_PY_LOOP_LOG=1`
+The default: cargo feature `shared-loop` on `lumen-py` (a default feature);
+`LUMEN_PY_LOOP=legacy` at run time selects the legacy interpreter, unchanged, for comparison.
+Code: `crates/lumen-py/src/shared/{mod.rs,translate.rs,lang.rs,ext.rs,attr_ic.rs,jit_field.rs}`. `LUMEN_PY_LOOP_LOG=1`
 prints every function that stays on the legacy interpreter and why; `LUMEN_PY_LOOP_DIS=1`
 prints each translation (legacy ops, then shared code).
 
@@ -671,11 +699,15 @@ prints each translation (legacy ops, then shared code).
   `Proto<Interp>` on the first call of a function using it (`CodeSlot` on `Code`, the closure
   in `FnSlot` on `Function`, dropped when `__code__` is reassigned). Module code and class
   bodies run shared too (`try_run_ns`: a temporary closure whose last upvalue is the namespace
-  dict; name ops are ext ops over it). Rejected: more than 250 registers, inconsistent stack
-  depths. Those run on the legacy interpreter. The compiler follows CPython's
+  dict; name ops are ext ops over it). Rejected: inconsistent stack depths (none in the
+  corpus); those run on the legacy interpreter. The compiler follows CPython's
   `STACK_USE_GUIDELINE` (30): longer list / tuple / set / dict displays and calls are built
-  one item at a time (`LIST_APPEND`, `MAP_ADD`, `CALL_EX`), so large literals stay under the
-  limit; only functions with about 250 locals and cells still fall back.
+  one item at a time (`LIST_APPEND`, `MAP_ADD`, `CALL_EX`), so the operand stack stays small.
+  Functions with more locals than fit below register 250 keep the first ones (parameters
+  included) low and the rest above the stack, in wide registers: `LoadFast` of a high local
+  is `MoveFrom` into a stack register, `StoreFast` a `MoveTo`, `DeleteFast` both around
+  `DEL_FAST`; `CHECK_BOUND` / `DEL_FAST` name the local in their `B` / `C` operands
+  (`PyProto::local_reg` maps a local index to its register for frames and `f_locals`).
 - **Generators, coroutines, async generators.** A generator object keeps its legacy `Frame`
   shell, whose `sh` field holds a parked `Thread<Interp>` (`shared/gen.rs`, built with
   `Thread::prepare_closure`). `yield` / `await` are `ExtFlow::Suspend`; `yield from` / `await`
@@ -698,8 +730,8 @@ prints each translation (legacy ops, then shared code).
   for call windows; `Swap` / `Rot*` become a parallel move through one scratch register.
   Compare + `JumpIf*` fuse into compare-and-jumps. A definite-assignment pass emits
   `CHECK_BOUND` only for locals that may be unbound.
-- **Registers.** Locals (`varnames`, in binding order), then cells (cellvars, then freevars),
-  then the operand stack, then one scratch register. An unbound local is `Value::Unbound`
+- **Registers.** Locals (`varnames`, in binding order, the low ones), then cells (cellvars, then
+  freevars), then the operand stack, then one scratch register, then any high locals. An unbound local is `Value::Unbound`
   (tag 0, the VM's empty value). Constants: the code's constants, then names on demand.
   Closure upvalues: `[globals dict, free cells...]`.
 - **Calls.** A Rust-side call of a Python function (`Interp::call`, the legacy loop's inline
@@ -748,7 +780,9 @@ prints each translation (legacy ops, then shared code).
   exact-`str` (code-point order) / `None` compares, truthiness by tag, list / tuple indexing,
   globals lookups, and attribute caches (`shared/attr_ic.rs`): a `GetField` site caches the
   receiver type and its version tag for an attribute in the instance dict that the type does
-  not define, a `Method` site the function found on the type (types tag their bases first, as
+  not define, and the entry's position in that dict (checked against the name, refreshed on a
+  miss); a `SetField` site the same for a store over an existing instance-dict field or a new
+  one (`SET_DICT`, `Lang::set_field_fast`); a `Method` site the function found on the type (types tag their bases first, as
   CPython's `assign_version_tag`, so `type_modified` reaches every tagged subclass). Slow hooks call `binary_op`, `inplace_op`, `compare_op`, `get_attr`,
   `getitem`, ... `throw_at` adds traceback entries (legacy line and `lasti` via the pc map),
   links `__context__`, and honours re-raise. `SAFEPOINTS` runs GIL hand-off and signal checks
@@ -766,12 +800,17 @@ prints each translation (legacy ops, then shared code).
   that can run code, because `locals()` and `f_locals` read the caller's registers. An
   allocation that pushes generation 0 over its threshold raises `attn::POLL` on the running
   thread (`Thread::attention_ptr`, new), so a native loop collects at its next backedge as
-  CPython's eval breaker does. The JIT stays off unless `LUMEN_VM_JIT` is set: attribute,
-  method and native-call sites run through helpers that write every register back, which
-  costs more than the interpreter's inline caches (shared, JIT on / off: attr 1.11, meth 1.49,
-  dict 1.10, gc 1.15, str 1.16; call 0.98, loop 0.93). Python objects need an IR field emitter
-  (`JIT_FIELD`) and method / native-call leaves before it can default on.
-- **Tracing and debugging** (`shared/trace.rs`). Python's trap op is `Lang::DEBUG_TRAP`, and its
+  CPython's eval breaker does. Attribute reads and stores of instance-dict fields run inline
+  (`JIT_SLOT_FIELD`, `shared/jit_field.rs`): guards on the object tag, its type (the cached
+  type pointer), the type's version tag and the type-cache epoch (`watch::JIT_EPOCH`), the
+  instance dict being an exact, unborrowed dict without a set table (stores: unwatched), the
+  cached entry position being live and holding the very `str` object of the name; a store
+  resets the dict's PEP 509 version. Field offsets of `Object` / `PyDict` / `RefCell`
+  are measured once from live objects (`note_layout`). The other cached ops go through the
+  fast-hook leaves (`JIT_FAST_HOOKS`), which write back only their operands. The JIT stays
+  off unless `LUMEN_VM_JIT` is set: native calls (`len`, `list.append`) and `FOR_ITER`
+  over generators still run through helpers that write every register back, which costs more
+  than the interpreter (see the table below).- **Tracing and debugging** (`shared/trace.rs`). Python's trap op is `Lang::DEBUG_TRAP`, and its
   twins are the generic debugging twins (`debug::twin`, `Lang::twin_data` remaps the pc map,
   in-place marks and dead-register table): one trap op and one twin per prototype whether
   `sys.settrace` / `sys.setprofile` / `sys.monitoring`, a `Debugger` (`lumen-dap`), or both
@@ -806,22 +845,23 @@ string building and methods, method calls on an instance and a list):
 
 | bench | legacy | shared | shared / legacy | shared, JIT on / off |
 | --- | --- | --- | --- | --- |
-| attr | 0.727 | 0.462 | 0.64 | 1.11 |
-| call | 0.567 | 0.278 | 0.49 | 0.98 |
-| dict | 0.348 | 0.313 | 0.90 | 1.10 |
-| gc | 1.317 | 0.959 | 0.73 | 1.15 |
-| gen | 0.262 | 0.244 | 0.93 | 1.04 |
-| loop | 0.962 | 0.472 | 0.49 | 0.93 |
-| str | 0.309 | 0.286 | 0.93 | 1.16 |
-| meth | 1.638 | 0.618 | 0.38 | 1.49 |
+| attr | 0.741 | 0.244 | 0.33 | 0.27-0.34 |
+| call | 0.737 | 0.377 | 0.51 | 0.89-1.25 |
+| dict | 0.480 | 0.479 | 0.99-1.00 | 1.04-1.09 |
+| gc | 2.066 | 1.347 | 0.65 | 1.01-1.06 |
+| gen | 0.324 | 0.438 | 1.01-1.35 | 1.04-1.08 |
+| loop | 1.058 | 0.644 | 0.61 | 0.74-0.79 |
+| str | 0.367 | 0.381 | 0.98-1.04 | 1.05-1.15 |
+| meth | 1.612 | 0.584 | 0.36 | 1.09-1.17 |
 
-A `while` loop of int arithmetic that the JIT compiles without ext ops runs about 60x faster
-than legacy (0.24 s → 0.004 s for 3M iterations), which is the headroom once `for` loops and
-safepoints are native.
+(The machine was loaded; ranges are over repeated paired runs.) The JIT wins where loops,
+arithmetic and attributes dominate and loses up to about 15% where native calls, generators
+and string ops dominate, so it stays opt-in.
 
-Correctness gate so far: `cargo test -p lumen-py --test corpus` with `LUMEN_PY_LOOP=shared`
-fails the same 18 platform-only scripts as legacy on Windows (no new failures).
-
+Correctness gate: `cargo test -p lumen-py --test corpus` fails the same 17 platform-only
+scripts on Windows with the legacy loop, the shared loop and the shared loop with
+`LUMEN_VM_JIT=eager`; `LUMEN_PY_LOOP_LOG=1` reports no function running legacy across the
+corpus.
 ### Dead once the shared loop is the default
 
 - `Interp::exec` (the stack-VM dispatch in `vm.rs`) and its per-op arms; the `Frame` operand
@@ -836,22 +876,28 @@ fails the same 18 platform-only scripts as legacy on Windows (no new failures).
   applies its plan).
 - The legacy `LOAD_METHOD` / `CALL_METHOD` arms (`Interp::get_method` stays).
 - The `MONITORED` legacy fallback is gone already: tracing no longer leaves the shared loop.
+- The legacy-only paths of `call.rs` that enter `exec` for a Python function
+  (`try_call_shared` becomes the only entry), the `shared::enabled()` checks,
+  `LUMEN_PY_LOOP` and `log_fallback`; `Frame` keeps only what generators and frame
+  objects use.
 
 `bind_into`, `make_function_in`, the generator object and driver, the iteration / binary-op /
 attribute runtime and the compiler stay.
 
 ### Remaining before the legacy loop can go
 
-- Functions with about 250 locals and cells (generated code) stay legacy: register operands
-  are bytes. Lifting it needs wide register forms in `lumen-vm` (all languages) or spilling
-  locals to a side array in the translator. Large literals and calls no longer hit the limit.
-- JIT: an IR field emitter for Python instances (`JIT_FIELD` over the instance dict) and
-  leaves for method and native calls, so attribute- and call-heavy code is not slower compiled
-  and the JIT can default on (see the table above).
-- `SetField` has no cache yet (a store into the instance dict could use the same type key).
+- Nothing in the corpus runs legacy any more (`LUMEN_PY_LOOP_LOG=1` prints no fallback);
+  the only translator rejection left is an inconsistent stack depth, which the compiler does
+  not produce. Deleting the legacy loop is the dead list above.
+- JIT, before it can default on: native calls (`len`, bound native methods through
+  `CALL_METHOD`) need a leaf that calls the native without writing every register back and
+  without the `Vec` of arguments `call_native` builds; `GetGlobal` of builtins needs an
+  inline read keyed on the globals and builtins dict versions; `FOR_ITER` over generators,
+  calls with defaults (`bind_args`, then a nested `call_at`) and string ops still run
+  through full write-back helpers. `JIT_FRAME_VISIBLE` is the root cost: any helper that may
+  run code writes every unboxed register back first.
 - Windows-only corpus gaps are platform modules (`_socket`, `os.WNOHANG`, POSIX-only
   `osmods`), the same on both loops.
-
 ## Phases
 
 1. **Base (done).** Each module above is extracted from `crates/lumen` into `lumen-vm`, made generic,

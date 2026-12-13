@@ -106,10 +106,10 @@ pub(crate) fn kind_of<L: Lang>(spec: &JitSpec, v: &L::Value) -> Kind {
 /// Whether arithmetic op `insn` at `pc` takes the inline numeric path (operand guards, a number
 /// result): not widened, no boolean operand, a numeric constant. Without `speculate` only operands
 /// known to be numbers qualify (no guard can fail).
-pub(crate) fn arith_numeric<L: Lang>(p: &Proto<L>, insn: &Insn, kinds: &[Kind], widened: bool, speculate: bool) -> bool {
+pub(crate) fn arith_numeric<L: Lang>(p: &Proto<L>, insn: &Insn, kinds: &[Kind], widened: bool, speculate: bool, ints: bool) -> bool {
     let Some(op) = insn.op() else { return false };
     let num_ok = |k: Kind| !matches!(k, Kind::Bool | Kind::Int) && (speculate || k != Kind::Boxed);
-    if widened || !num_ok(kinds[insn.b()]) {
+    if widened || ints || !num_ok(kinds[insn.b()]) {
         return false;
     }
     if op == Op::Neg {
@@ -122,16 +122,35 @@ pub(crate) fn arith_numeric<L: Lang>(p: &Proto<L>, insn: &Insn, kinds: &[Kind], 
     }
 }
 
+/// Arithmetic pcs whose register operands all hold integers in `regs` (the frame's values when
+/// the compile starts): they speculate on integers rather than numbers from the start.
+pub(crate) fn int_seeds<L: Lang>(p: &Proto<L>, spec: &JitSpec, regs: &[L::Value]) -> Vec<u32> {
+    if !L::HAS_INT || spec.int_tag.is_none() || regs.is_empty() {
+        return Vec::new();
+    }
+    let int_at = |r: usize| regs.get(r).is_some_and(|v| L::int(v).is_some());
+    p.insns()
+        .filter(|(_, i)| match i.op() {
+            Some(Op::Add | Op::Sub | Op::Mul) => int_at(i.b()) && int_at(i.c()),
+            Some(Op::AddK | Op::SubK | Op::MulK) => int_at(i.b()) && L::int(&p.consts[i.c()]).is_some(),
+            _ => false,
+        })
+        .map(|(pc, _)| pc as u32)
+        .collect()
+}
+
 /// Whether arithmetic op `insn` at `pc` takes the inline integer path (overflow checked, an
-/// integer result): `Add`, `Sub`, `Mul` or `Neg` of integer registers and constants.
-pub(crate) fn arith_int<L: Lang>(p: &Proto<L>, spec: &JitSpec, insn: &Insn, kinds: &[Kind], widened: bool) -> bool {
+/// integer result): `Add`, `Sub`, `Mul` or `Neg` of integer registers and constants. With
+/// `ints` (integer feedback for the pc) boxed operands count too, guarded to hold integers.
+pub(crate) fn arith_int<L: Lang>(p: &Proto<L>, spec: &JitSpec, insn: &Insn, kinds: &[Kind], widened: bool, ints: bool) -> bool {
     let Some(op) = insn.op() else { return false };
-    if widened || spec.int_tag.is_none() || kinds[insn.b()] != Kind::Int {
+    let int_ok = |k: Kind| k == Kind::Int || (ints && k == Kind::Boxed);
+    if widened || spec.int_tag.is_none() || !int_ok(kinds[insn.b()]) {
         return false;
     }
     match op {
         Op::Neg => true,
-        Op::Add | Op::Sub | Op::Mul => kinds[insn.c()] == Kind::Int,
+        Op::Add | Op::Sub | Op::Mul => int_ok(kinds[insn.c()]),
         Op::AddK | Op::SubK | Op::MulK => int_const::<L>(spec, &p.consts[insn.c()]).is_some(),
         _ => false,
     }
@@ -311,6 +330,8 @@ fn flow<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> (Vec<usize>, bool) {
             | ExtJit::Pass { .. }
             | ExtJit::Leaf { .. }
             | ExtJit::LeafRead { .. }
+            | ExtJit::Int64 { .. }
+            | ExtJit::ToNum { .. }
             | ExtJit::Store { .. } => (vec![next], false),
         };
     };
@@ -365,7 +386,12 @@ fn op_use_kill<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> (RegSet, RegSet)
     let mut k = RegSet::default();
     let Some(op) = insn.op() else {
         match L::jit_ext(insn) {
-            ExtJit::Int32 { dst, x, y, .. } | ExtJit::Equal { dst, x, y, .. } => {
+            ExtJit::ToNum { dst, src } => {
+                u.insert(src as usize);
+                k.insert(dst as usize);
+                return (u, k);
+            }
+            ExtJit::Int32 { dst, x, y, .. } | ExtJit::Equal { dst, x, y, .. } | ExtJit::Int64 { dst, x, y, .. } => {
                 u.insert(x as usize);
                 u.insert(y as usize);
                 // The op writes its result or throws.
@@ -489,6 +515,14 @@ fn op_use_kill<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> (RegSet, RegSet)
             k.insert(a + 3);
         }
         Op::ForGenLoop => u.insert(a + 3),
+        Op::MoveFrom => {
+            u.insert(insn.aux as usize);
+            k.insert(a);
+        }
+        Op::MoveTo => {
+            u.insert(a);
+            k.insert(insn.aux as usize);
+        }
     }
     (u, k)
 }
@@ -537,6 +571,11 @@ pub(crate) fn num_reader<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn, n: usize
     None
 }
 
+/// Registers an instruction itself reads, whether or not the code it may run reads the frame.
+pub(crate) fn op_uses<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> RegSet {
+    op_use_kill(p, insn, n).0
+}
+
 /// Registers an instruction reads (of an [`Analysis`]).
 pub(crate) fn uses<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> RegSet {
     use_kill(p, insn, n).0
@@ -550,6 +589,7 @@ fn writes<L: Lang>(
     spec: &JitSpec,
     kinds: &[Kind],
     widen: &[u32],
+    ints: &[u32],
     speculate: bool,
     live_out: &RegSet,
     out: &mut Vec<(usize, Kind)>,
@@ -589,6 +629,23 @@ fn writes<L: Lang>(
                 };
                 out.push((dst as usize, k));
             }
+            ExtJit::Int64 { dst, x, y, .. } if (dst as usize) < n => {
+                let (kx, ky) = (kinds[x as usize], kinds[y as usize]);
+                let k = if kx == Kind::Int && ky == Kind::Int && spec.int_tag.is_some() {
+                    Kind::Int
+                } else if kx == Kind::Undef || ky == Kind::Undef {
+                    return;
+                } else {
+                    Kind::Boxed
+                };
+                out.push((dst as usize, k));
+            }
+            ExtJit::ToNum { dst, src } if (dst as usize) < n => {
+                if kinds[src as usize] == Kind::Undef {
+                    return;
+                }
+                out.push((dst as usize, Kind::Num));
+            }
             ExtJit::Equal { dst, .. } if (dst as usize) < n => out.push((dst as usize, Kind::Bool)),
             ExtJit::Pass { reg, tags, writes: Some((first, count)) } => {
                 let kr = kinds.get(reg as usize).copied().unwrap_or(Kind::Boxed);
@@ -612,6 +669,7 @@ fn writes<L: Lang>(
     };
     let (a, b, c) = (insn.a(), insn.b(), insn.c());
     let widened = widen.binary_search(&(pc as u32)).is_ok();
+    let int_fb = ints.binary_search(&(pc as u32)).is_ok();
     let boxed_range = |out: &mut Vec<(usize, Kind)>, lo: usize, hi: usize| {
         for r in lo..hi.min(n) {
             out.push((r, Kind::Boxed));
@@ -637,9 +695,10 @@ fn writes<L: Lang>(
         Op::GetIndex | Op::GetField
             if speculate
                 && !widened
+                && !int_fb
                 && !read_mixed(p, pc, insn)
                 && match num_reader(p, pc, insn, n) {
-                    Some(q) => widen.binary_search(&(q as u32)).is_err(),
+                    Some(q) => widen.binary_search(&(q as u32)).is_err() && ints.binary_search(&(q as u32)).is_err(),
                     None => read_numbers(p, pc, insn),
                 } =>
         {
@@ -654,9 +713,9 @@ fn writes<L: Lang>(
             if kinds[b] == Kind::Undef || (op != Op::Neg && !is_k(op) && kinds[c] == Kind::Undef) {
                 return;
             }
-            let k = if arith_int(p, spec, insn, kinds, widened) {
+            let k = if arith_int(p, spec, insn, kinds, widened, int_fb) {
                 Kind::Int
-            } else if arith_numeric(p, insn, kinds, widened, speculate) {
+            } else if arith_numeric(p, insn, kinds, widened, speculate, int_fb) {
                 Kind::Num
             } else {
                 Kind::Boxed
@@ -691,7 +750,7 @@ fn writes<L: Lang>(
             if spec.int_tag.is_none() {
                 out.push((a + 2, Kind::Num));
             } else if kinds[a] != Kind::Undef && kinds[a + 1] != Kind::Undef {
-                out.push((a + 2, if int_loop(kinds, a) { Kind::Int } else { Kind::Num }));
+                out.push((a + 2, if int_loop(kinds, a, !widened) { Kind::Int } else { Kind::Num }));
             }
         }
         Op::ForGenPrep => boxed_range(out, a, a + 3),
@@ -711,6 +770,8 @@ pub(crate) struct Assume<'a, V> {
     pub regs: &'a [V],
     pub header: Option<usize>,
     pub widen_pcs: &'a [u32],
+    /// Pcs that speculate on integers (sorted).
+    pub int_pcs: &'a [u32],
     pub widen_regs: RegSet,
     /// Guard operands of unknown kinds as numbers (`arith_numeric`).
     pub speculate: bool,
@@ -832,7 +893,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: &Assume<'_,
         }
         let (pc, i) = &insns[k];
         w.clear();
-        writes(p, *pc, i, spec, &all_boxed, assume.widen_pcs, assume.speculate, &live_out[k], &mut w);
+        writes(p, *pc, i, spec, &all_boxed, assume.widen_pcs, assume.int_pcs, assume.speculate, &live_out[k], &mut w);
         for &(r, _) in &w {
             if r < n {
                 defs[k].insert(r);
@@ -1011,7 +1072,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: &Assume<'_,
                 kv[r as usize] = kw[id as usize];
             }
             w.clear();
-            writes(p, *pc, i, spec, &kv, assume.widen_pcs, assume.speculate, &live_out[k], &mut w);
+            writes(p, *pc, i, spec, &kv, assume.widen_pcs, assume.int_pcs, assume.speculate, &live_out[k], &mut w);
             for &(r, kind) in &w {
                 if r < n && defs[k].contains(r) {
                     let id = droot[k][rank(&defs[k], r) as usize] as usize;
@@ -1191,6 +1252,10 @@ fn const_kind<L: Lang>(spec: &JitSpec, v: &L::Value) -> Kind {
 
 /// A numeric `for` at `a` counts in integers: limit and step are integers, and so is the counter
 /// (unless not yet known, during the fixpoint).
-pub(crate) fn int_loop(kinds: &[Kind], a: usize) -> bool {
-    kinds[a] == Kind::Int && kinds[a + 1] == Kind::Int && matches!(kinds[a + 2], Kind::Int | Kind::Undef)
+pub(crate) fn int_loop(kinds: &[Kind], a: usize, loose: bool) -> bool {
+    // `loose` (the loop's guards have not failed): a boxed limit or step next to an integer one
+    // is guarded to be an integer too.
+    let ok = |k: Kind| k == Kind::Int || (loose && k == Kind::Boxed);
+    let (l, s) = (kinds[a], kinds[a + 1]);
+    ok(l) && ok(s) && (l == Kind::Int || s == Kind::Int) && matches!(kinds[a + 2], Kind::Int | Kind::Undef)
 }

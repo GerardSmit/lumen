@@ -13,7 +13,7 @@
 
 use std::cell::Cell;
 
-use super::jit::{ElemSpec, EntryReg, ExtJit, FrameLeaves, IcFieldSpec, JitMode, JitSpec, TableSpec, CALL_WORDS};
+use super::jit::{ElemSpec, EntryReg, ExtJit, FrameLeaves, IcFieldSpec, JitMode, JitSpec, SlotFieldSpec, TableSpec, CALL_WORDS};
 use super::op::{ArithOp, CmpOp, Op};
 use super::{Closure, Insn, Proto, Thread};
 use crate::exec::{IcSlot, Suspend};
@@ -590,6 +590,32 @@ pub trait Lang: Sized + 'static {
         true
     }
 
+    /// The interpreter offers extension instructions to [`Lang::ext_fast`] first.
+    const EXT_FAST: bool = false;
+    /// Run extension instruction `insn` on the frame's registers without the frame bookkeeping
+    /// `Lang::ext` gets: `true` when it did the op (writing only registers, continuing at the
+    /// next instruction), `false` to decline having changed nothing (`Lang::ext` runs).
+    ///
+    /// # Safety
+    /// `regs` is the frame's register 0 and `consts` its prototype's constants; the operands
+    /// of `insn` index them in bounds only as far as the language's own encoding guarantees.
+    #[inline(always)]
+    unsafe fn ext_fast(insn: &Insn, regs: *mut Self::Value, consts: *const Self::Value) -> bool {
+        let _ = (insn, regs, consts);
+        false
+    }
+
+    /// Frames of some prototypes catch every exception their own handlers leave
+    /// ([`Lang::frame_catch`]), with no `PushHandler` run at each entry.
+    const FRAME_CATCH: bool = false;
+    /// The catch of a frame of `p` that has no handler left (only with [`Lang::FRAME_CATCH`]):
+    /// `(catch pc, register)` continues the frame at the pc with the exception in the register,
+    /// as a `PushHandler` at entry would; `None` lets the exception leave the frame.
+    fn frame_catch(p: &Proto<Self>) -> Option<(usize, u8)> {
+        let _ = p;
+        None
+    }
+
     // ---- tiering ------------------------------------------------------------------------
 
     /// A prototype's entry counter asks for a look ([`TierCounters::entry_due`](crate::exec::tier::TierCounters::entry_due)).
@@ -635,8 +661,16 @@ pub trait Lang: Sized + 'static {
     /// `sys._getframe().f_locals`): native code writes every unboxed register back before it,
     /// not only the operands.
     const JIT_FRAME_VISIBLE: bool = false;
+    /// Native code runs the fast hook of a `GetField`, `SetField`, `Method`, `GetIndex`,
+    /// `SetIndex` or `GetGlobal` it does not inline in a leaf first, with only the op's operands
+    /// written back (fast hooks run no code), and its helper only when the hook declines: for
+    /// languages whose helpers need every register written back ([`Lang::JIT_FRAME_VISIBLE`]).
+    const JIT_FAST_HOOKS: bool = false;
     /// Field reads the language emits as IR from the site cache (see [`IcFieldSpec`]).
     const JIT_FIELD: Option<IcFieldSpec<Self::Ic>> = None;
+    /// Field reads and stores the language emits as IR from the site cache over fields that
+    /// hold `Self::Value`s (see [`SlotFieldSpec`]); tried after `JIT_TABLE` and `JIT_FIELD`.
+    const JIT_SLOT_FIELD: Option<SlotFieldSpec<Self::Ic>> = None;
     /// The closure native code calls directly for the value at the address (a function value
     /// of `JitSpec::call`'s tag), or null for "make the call through the interpreter's
     /// semantics": for languages whose closures sit at no fixed offset from the handle. It

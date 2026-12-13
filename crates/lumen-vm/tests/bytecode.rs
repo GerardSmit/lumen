@@ -70,6 +70,36 @@ fn loads_and_moves() {
     );
 }
 
+#[test]
+fn wide_registers_move_through_low_ones() {
+    // R(1000) = a; R(700) = R(1000) + 1 through low registers; return R(700), R(1000).
+    let mut b = Builder::<Toy>::new("wide", 1, false);
+    b.reserve_wide(1001);
+    b.abc(Op::MoveTo, 0, 0, 0);
+    b.word(1000);
+    b.abc(Op::MoveFrom, 1, 0, 0);
+    b.word(1000);
+    let one = b.konst(num(1.0));
+    b.abc(Op::AddK, 1, 1, one as u8);
+    b.abc(Op::MoveTo, 1, 0, 0);
+    b.word(700);
+    b.abc(Op::MoveFrom, 2, 0, 0);
+    b.word(700);
+    b.abc(Op::MoveFrom, 3, 0, 0);
+    b.word(1000);
+    b.abc(Op::Return, 2, 3, 0);
+    let p = build(b);
+    assert_eq!(p.max_stack, 1001);
+    let mut toy = Toy::default();
+    assert_eq!(ok(&mut toy, &func(p), &[num(41.0)]), [num(42.0), num(41.0)]);
+
+    let mut b = Builder::<Toy>::new("out_of_frame", 0, false);
+    b.abc(Op::MoveFrom, 0, 0, 0);
+    b.word(70_000);
+    b.abc(Op::Return, 0, 1, 0);
+    assert!(b.finish(()).is_err());
+}
+
 fn binop(op: Op) -> Value {
     let mut b = Builder::<Toy>::new("binop", 2, false);
     b.abc(op, 2, 0, 1);

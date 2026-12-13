@@ -35,6 +35,8 @@ pub(crate) struct Hints<'a, V> {
     pub regs: &'a [V],
     pub header: Option<usize>,
     pub widen_pcs: Vec<u32>,
+    /// Pcs that speculate on integers (see `ProtoJit::int_pcs`).
+    pub int_pcs: Vec<u32>,
     pub widen_regs: [u64; 4],
     /// Guard operands of unknown kinds as numbers (off for prototypes asked to run natively,
     /// which take the generic path instead and stay native).
@@ -71,6 +73,7 @@ struct Tr<'a, 'f, L: Lang> {
     spec: JitSpec,
     an: Analysis,
     widen: Vec<u32>,
+    ints: Vec<u32>,
     fb: FunctionBuilder<'f>,
     frame: V,
     consts: V,
@@ -110,12 +113,20 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
     if L::HAS_INT && spec.int_tag.is_none() {
         return Err("no integer tag".into());
     }
+    if p.max_stack > 256 {
+        return Err(format!("{} registers", p.max_stack));
+    }
     let mut widen = h.widen_pcs.clone();
     widen.sort_unstable();
+    let mut ints = h.int_pcs.clone();
+    ints.extend(analyze::int_seeds::<L>(p, &spec, h.regs));
+    ints.sort_unstable();
+    ints.dedup();
     let assume = Assume {
         regs: h.regs,
         header: h.header,
         widen_pcs: &widen,
+        int_pcs: &ints,
         widen_regs: RegSet::from_bits(h.widen_regs),
         speculate: h.speculate,
     };
@@ -156,6 +167,7 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
         spec,
         an,
         widen,
+        ints: ints.clone(),
         fb,
         frame,
         consts,
@@ -726,10 +738,28 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
         }
         let n = self.n();
+        let join = match fast_hook::<L>(op) {
+            Some(h) => {
+                let operands = analyze::op_uses(self.p, insn, n);
+                self.sync_set(&operands);
+                let miss = self.call_pc(h, pc, None);
+                let join = self.fb.create_block();
+                let slow = self.fb.create_block();
+                self.fb.brif(miss, slow, &[], join, &[]);
+                self.fb.switch_to_block(slow);
+                self.fb.mark_cold();
+                Some(join)
+            }
+            None => None,
+        };
         let used = uses_of::<L>(self.p, insn, n);
         self.sync_set(&used);
         let st = self.call_pc(op_helper::<L>(op), pc, None);
         self.status(st, pc);
+        if let Some(join) = join {
+            self.fb.jump(join, &[]);
+            self.fb.switch_to_block(join);
+        }
         Ok(())
     }
 
@@ -1090,6 +1120,8 @@ impl<L: Lang> Tr<'_, '_, L> {
             Op::GetField if self.ic_field_inlines(insn) => self.ic_field_get(pc, insn)?,
             Op::SetField if self.set_field_inlines(insn) => self.set_field_inline(pc, insn)?,
             Op::SetField if self.ic_field_set_inlines(insn) => self.ic_field_set(pc, insn)?,
+            Op::GetField if self.slot_field_inlines(insn) => self.slot_field_get(pc, insn)?,
+            Op::SetField if self.slot_field_set_inlines(insn) => self.slot_field_set(pc, insn)?,
             Op::GetUpvalCell | Op::SetUpvalCell | Op::NewCell | Op::GetCell | Op::SetCell | Op::NewClosure
             | Op::GetGlobal | Op::SetGlobal | Op::GetIndex | Op::SetIndex | Op::GetField | Op::SetField
             | Op::Method | Op::Len | Op::Concat | Op::PushHandler | Op::PopHandler => {
@@ -1104,10 +1136,14 @@ impl<L: Lang> Tr<'_, '_, L> {
             Op::Add | Op::Sub | Op::Mul | Op::Div | Op::IDiv | Op::Mod | Op::Pow | Op::AddK | Op::SubK
             | Op::MulK | Op::DivK | Op::IDivK | Op::ModK | Op::PowK | Op::Neg => {
                 let widened = self.widened(pc);
-                if analyze::arith_int(self.p, &self.spec, insn, &self.kv, widened) {
+                let ints = self.ints.binary_search(&(pc as u32)).is_ok();
+                if analyze::arith_int(self.p, &self.spec, insn, &self.kv, widened, ints) {
                     return self.int_arith(pc, op, a, b, c);
                 }
-                if !analyze::arith_numeric(self.p, insn, &self.kv, widened, self.speculate) {
+                if !analyze::arith_numeric(self.p, insn, &self.kv, widened, self.speculate, ints) {
+                    if (widened || !self.speculate) && self.int_dispatch_ok(op, a, b, c) {
+                        return self.int_arith_dispatch(pc, insn, op, a, b, c);
+                    }
                     return self.generic(pc, insn);
                 }
                 let x = self.num_in(b, pc);
@@ -1163,6 +1199,33 @@ impl<L: Lang> Tr<'_, '_, L> {
                     let z = self.fb.fcmp(cc, x, y);
                     return self.store_bool(a, z);
                 }
+                if !widened && self.int_mix(b, c) {
+                    self.boxed(a)?;
+                    let icc = icc(CmpOp::of(op).ok_or("cmp")?);
+                    let (fast, slow) = self.int_pair_split(b, c);
+                    let join = self.fb.create_block();
+                    self.fb.switch_to_block(fast);
+                    let (x, y) = (self.int_unguarded(b), self.int_unguarded(c));
+                    let z = self.fb.icmp(icc, x, y);
+                    self.store_bool(a, z)?;
+                    self.fb.jump(join, &[]);
+                    self.fb.switch_to_block(slow);
+                    if self.kind(b) == Kind::Boxed && self.kind(c) == Kind::Boxed {
+                        let (fast, slow) = self.num_pair_split(b, c);
+                        self.fb.switch_to_block(fast);
+                        let (x, y) = (self.num_unguarded(b), self.num_unguarded(c));
+                        let z = self.fb.fcmp(cc, x, y);
+                        self.store_bool(a, z)?;
+                        self.fb.jump(join, &[]);
+                        self.fb.switch_to_block(slow);
+                    }
+                    self.generic(pc, insn)?;
+                    if !self.fb.is_filled() {
+                        self.fb.jump(join, &[]);
+                    }
+                    self.fb.switch_to_block(join);
+                    return Ok(());
+                }
                 if widened || self.unboxed_other(b) || self.unboxed_other(c) {
                     return self.generic(pc, insn);
                 }
@@ -1202,6 +1265,28 @@ impl<L: Lang> Tr<'_, '_, L> {
                 } else if self.kind(a) == Kind::Int && self.kind(y) == Kind::Int {
                     let (xv, yv) = (self.int_in(a, pc), self.int_in(y, pc));
                     self.fb.icmp(icc(CmpOp::of(op).ok_or("cmp")?), xv, yv)
+                } else if self.int_mix(a, y) {
+                    let icc = icc(CmpOp::of(op).ok_or("cmp")?);
+                    let join = self.fb.create_block();
+                    let res = self.fb.append_block_param(join, Type::I32);
+                    let (fast, other) = self.int_pair_split(a, y);
+                    self.fb.switch_to_block(fast);
+                    let (xv, yv) = (self.int_unguarded(a), self.int_unguarded(y));
+                    let z = self.fb.icmp(icc, xv, yv);
+                    self.fb.jump(join, &[z]);
+                    self.fb.switch_to_block(other);
+                    if self.kind(a) == Kind::Boxed && self.kind(y) == Kind::Boxed {
+                        let (fast, slow) = self.num_pair_split(a, y);
+                        self.fb.switch_to_block(fast);
+                        let (xv, yv) = (self.num_unguarded(a), self.num_unguarded(y));
+                        let z = self.fb.fcmp(cc, xv, yv);
+                        self.fb.jump(join, &[z]);
+                        self.fb.switch_to_block(slow);
+                    }
+                    let st = self.cmp_helper(pc, a, y);
+                    self.fb.jump(join, &[st]);
+                    self.fb.switch_to_block(join);
+                    res
                 } else if !self.unboxed_other(a) && !self.unboxed_other(y) {
                     let (fast, slow) = self.num_pair_split(a, y);
                     let join = self.fb.create_block();
@@ -1252,14 +1337,15 @@ impl<L: Lang> Tr<'_, '_, L> {
                 }
             }
             Op::TailCall | Op::Varargs | Op::Yield => self.exit(pc, EXIT_RESUME),
-            Op::ForNPrep if analyze::int_loop(&self.kv, a) && self.kind(a + 2) == Kind::Int => {
+            Op::MoveFrom | Op::MoveTo => return Err("wide register".into()),
+            Op::ForNPrep if analyze::int_loop(&self.kv, a, !self.widened(pc)) && self.kind(a + 2) == Kind::Int => {
                 let lim = self.int_in(a, pc);
                 let step = self.int_in(a + 1, pc);
                 let i = self.int_in(a + 2, pc);
                 let go = self.int_in_range(step, i, lim);
                 self.branch(go, next, insn.target(pc).ok_or("for target")?);
             }
-            Op::ForNLoop if analyze::int_loop(&self.kv, a) && self.kind(a + 2) == Kind::Int => {
+            Op::ForNLoop if analyze::int_loop(&self.kv, a, !self.widened(pc)) && self.kind(a + 2) == Kind::Int => {
                 let lim = self.int_in(a, pc);
                 let step = self.int_in(a + 1, pc);
                 let i = self.int_in(a + 2, pc);
@@ -1283,6 +1369,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 self.branch(go, next, insn.target(pc).ok_or("for target")?);
             }
             Op::ForNLoop => {
+
                 let lim = self.num_in(a, pc);
                 let step = self.num_in(a + 1, pc);
                 let i = self.num_in(a + 2, pc);
@@ -1415,6 +1502,55 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.store_int(a, z)
     }
 
+    /// Whether `Add`/`Sub`/`Mul` into a boxed register can test its operands' tags inline
+    /// instead of always calling the generic op: code that does not speculate (or a widened pc)
+    /// still adds integers without a call, and anything else takes the generic op, never a deopt.
+    fn int_dispatch_ok(&self, op: Op, a: usize, b: usize, c: usize) -> bool {
+        let int_or_boxed = |k: Kind| matches!(k, Kind::Int | Kind::Boxed);
+        if self.spec.int_tag.is_none() || self.def_kind(a) != Kind::Boxed || !int_or_boxed(self.kind(b)) {
+            return false;
+        }
+        match op {
+            Op::Add | Op::Sub | Op::Mul => int_or_boxed(self.kind(c)),
+            Op::AddK | Op::SubK | Op::MulK => analyze::int_const::<L>(&self.spec, &self.p.consts[c]).is_some(),
+            _ => false,
+        }
+    }
+
+    /// See [`Self::int_dispatch_ok`]: integers (no overflow) inline, the rest generic.
+    fn int_arith_dispatch(&mut self, pc: usize, insn: &Insn, op: Op, a: usize, b: usize, c: usize) -> Result<(), String> {
+        let k = analyze::is_k(op);
+        let (fast, slow) = if k { self.int_pair_split(b, b) } else { self.int_pair_split(b, c) };
+        let join = self.fb.create_block();
+        self.fb.switch_to_block(fast);
+        let x = self.int_unguarded(b);
+        let y = if k {
+            let v = analyze::int_const::<L>(&self.spec, &self.p.consts[c]).ok_or("constant operand")?;
+            self.i64c(v)
+        } else {
+            self.int_unguarded(c)
+        };
+        let cop = match op {
+            Op::Add | Op::AddK => CheckedOp::IaddOv,
+            Op::Sub | Op::SubK => CheckedOp::IsubOv,
+            _ => CheckedOp::ImulOv,
+        };
+        let (z, ov) = self.checked_i64(cop, x, y);
+        let done = self.fb.create_block();
+        self.fb.brif(ov, slow, &[], done, &[]);
+        self.fb.switch_to_block(done);
+        self.store_as(a, Kind::Int, z)?;
+        self.fb.jump(join, &[]);
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        self.generic(pc, insn)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
+        Ok(())
+    }
+
     /// `step > 0 ? i <= lim : i >= lim` as I32.
     fn in_range(&mut self, step: V, i: V, lim: V) -> V {
         let z = self.fb.f64const(0.0);
@@ -1451,6 +1587,42 @@ impl<L: Lang> Tr<'_, '_, L> {
         (fast, slow)
     }
 
+    /// Registers compared as integers when the boxed ones hold integers (a language with an
+    /// integer tag; integers or boxed values, not both unboxed).
+    fn int_mix(&self, x: usize, y: usize) -> bool {
+        let ok = |k: Kind| matches!(k, Kind::Int | Kind::Boxed);
+        self.spec.int_tag.is_some() && ok(self.kind(x)) && ok(self.kind(y)) && !(self.kind(x) == Kind::Int && self.kind(y) == Kind::Int)
+    }
+
+    /// Blocks for "every boxed one of `x`, `y` holds an integer" and the rest.
+    fn int_pair_split(&mut self, x: usize, y: usize) -> (Block, Block) {
+        let mut ok = None;
+        for r in [x, y] {
+            if self.var(r).is_none() {
+                let t = self.tag(r);
+                let is = self.is_tag(t, self.int_tag());
+                ok = Some(match ok {
+                    None => is,
+                    Some(o) => self.fb.binary(BinaryOp::Band, o, is),
+                });
+            }
+        }
+        let fast = self.fb.create_block();
+        let slow = self.fb.create_block();
+        match ok {
+            Some(ok) => self.fb.brif(ok, fast, &[], slow, &[]),
+            None => self.fb.jump(fast, &[]),
+        }
+        (fast, slow)
+    }
+
+    fn int_unguarded(&mut self, r: usize) -> V {
+        match self.var(r) {
+            Some(v) => self.fb.use_var(v),
+            None => self.payload_i64(r),
+        }
+    }
+
     /// A register known (on this path) to hold a number.
     fn num_unguarded(&mut self, r: usize) -> V {
         match self.var(r) {
@@ -1480,7 +1652,87 @@ impl<L: Lang> Tr<'_, '_, L> {
             ExtJit::Leaf { writes, leaf } => self.ext_leaf(pc, insn, writes, leaf)?,
             ExtJit::LeafBranch { writes, leaf, branch } => self.ext_leaf_branch(pc, insn, writes, leaf, branch)?,
             ExtJit::LeafRead { writes, leaf, read } => self.ext_leaf_read(pc, insn, writes, leaf, read)?,
+            ExtJit::Int64 { op, dst, x, y } => self.int64(pc, insn, op, dst as usize, x as usize, y as usize)?,
+            ExtJit::ToNum { dst, src } => self.to_num(pc, insn, dst as usize, src as usize)?,
         }
+        Ok(())
+    }
+
+    /// An [`ExtJit::Int64`]: inline for two unboxed integers, else the extension op's helper.
+    fn int64(&mut self, pc: usize, insn: &Insn, op: super::Int64Op, dst: usize, x: usize, y: usize) -> Result<(), String> {
+        use super::Int64Op;
+        if !(self.kind(x) == Kind::Int && self.kind(y) == Kind::Int) {
+            return self.ext_call_into(pc, insn, dst);
+        }
+        let (xv, yv) = (self.int_in(x, pc), self.int_in(y, pc));
+        let bop = match op {
+            Int64Op::And => BinaryOp::Band,
+            Int64Op::Or => BinaryOp::Bor,
+            Int64Op::Xor => BinaryOp::Bxor,
+            Int64Op::Shl => BinaryOp::Ishl,
+            Int64Op::Shr => BinaryOp::Sshr,
+        };
+        if !matches!(op, Int64Op::Shl | Int64Op::Shr) {
+            let z = self.fb.binary(bop, xv, yv);
+            return self.store_int(dst, z);
+        }
+        let max = self.i64c(63);
+        let ok = self.fb.icmp(IntCC::Ule, yv, max);
+        let fast = self.fb.create_block();
+        let slow = self.fb.create_block();
+        let join = self.fb.create_block();
+        self.fb.brif(ok, fast, &[], slow, &[]);
+        self.fb.switch_to_block(fast);
+        let z = self.fb.binary(bop, xv, yv);
+        self.store_int(dst, z)?;
+        self.fb.jump(join, &[]);
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        self.ext_call_into(pc, insn, dst)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
+        Ok(())
+    }
+
+    /// An [`ExtJit::ToNum`]: inline for a number or an integer, else the extension op's helper.
+    fn to_num(&mut self, pc: usize, insn: &Insn, dst: usize, src: usize) -> Result<(), String> {
+        match self.kind(src) {
+            Kind::Num | Kind::Int => {
+                let v = self.num_in(src, pc);
+                return self.store_num(dst, v);
+            }
+            Kind::Bool => return self.ext_call_into(pc, insn, dst),
+            _ => {}
+        }
+        let t = self.tag(src);
+        let is_num = self.is_tag(t, self.spec.num_tag);
+        let is_int = self.is_tag(t, self.int_tag());
+        let num = self.fb.create_block();
+        let other = self.fb.create_block();
+        let int = self.fb.create_block();
+        let slow = self.fb.create_block();
+        let join = self.fb.create_block();
+        self.fb.brif(is_num, num, &[], other, &[]);
+        self.fb.switch_to_block(num);
+        let v = self.payload_f64(src);
+        self.store_num(dst, v)?;
+        self.fb.jump(join, &[]);
+        self.fb.switch_to_block(other);
+        self.fb.brif(is_int, int, &[], slow, &[]);
+        self.fb.switch_to_block(int);
+        let i = self.payload_i64(src);
+        let v = self.fb.convert(ConvOp::FromSint, Type::F64, i);
+        self.store_num(dst, v)?;
+        self.fb.jump(join, &[]);
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        self.ext_call_into(pc, insn, dst)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
         Ok(())
     }
 
@@ -1698,6 +1950,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.ext_call(pc, insn, None, None)?;
         let v = match kind {
             Kind::Num => self.payload_f64(dst),
+            Kind::Int => self.payload_i64(dst),
             Kind::Bool => {
                 let s = self.slots();
                 self.fb.load(MemKind::I32U8, s, Self::roff(dst) + BOOL)
@@ -1901,6 +2154,22 @@ fn op_helper<L: Lang>(op: Op) -> usize {
         };
     }
     one!(GetIndex, SetIndex, GetField, SetField, Method, GetGlobal, SetGlobal, Len, Concat, GetUpvalCell, SetUpvalCell)
+}
+
+/// The fast-hook leaf of `op` ([`Lang::JIT_FAST_HOOKS`]).
+fn fast_hook<L: Lang>(op: Op) -> Option<usize> {
+    if !L::JIT_FAST_HOOKS {
+        return None;
+    }
+    macro_rules! one {
+        ($($o:ident),*) => {
+            match op {
+                $(Op::$o => Some(helpers::h_fast::<L, { Op::$o as u8 }> as helpers::H1<L> as usize),)*
+                _ => None,
+            }
+        };
+    }
+    one!(GetIndex, SetIndex, GetField, SetField, Method, GetGlobal)
 }
 
 /// How [`Tr::move_boxed`] copies a value it does not handle inline.
@@ -2194,7 +2463,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             let plain = self.fb.icmp(IntCC::Eq, bind, z8);
             self.guard_or(plain, slow);
         }
-        let ms = self.fb.load(MemKind::I32U8, p, p_max_stack);
+        let ms = self.fb.load(MemKind::I32U16, p, p_max_stack);
         let ext = self.fb.binary(BinaryOp::Iadd, nb, ms);
         let ext64 = self.fb.convert(ConvOp::Uext, Type::I64, ext);
         let slen = self.fb.load(MemKind::I64, th, t_slen);

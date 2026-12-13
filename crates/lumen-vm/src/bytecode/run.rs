@@ -299,6 +299,9 @@ impl<L: Lang> FrameOps<()> for Unwinder<'_, L> {
         let f = self.th.frames.last()?;
         if self.th.handlers.len() > f.handlers as usize {
             self.th.handlers.pop()
+        } else if L::FRAME_CATCH {
+            let (catch_pc, reg) = L::frame_catch(f.proto())?;
+            Some(Handler { catch_pc, stack_depth: f.base as usize + reg as usize })
         } else {
             None
         }
@@ -745,6 +748,10 @@ fn dispatch_loop<L: Lang>(
                         aux2: if len > 2 { *ip.add(1) } else { 0 },
                         len: len as u8,
                     };
+                    if L::EXT_FAST && L::ext_fast(&insn, regs, consts) {
+                        ip = ip.add(len - 1);
+                        continue;
+                    }
                     save!(start + len);
                     step::frame_entry(th);
                     let cx = ExtCtx {
@@ -794,6 +801,16 @@ fn dispatch_loop<L: Lang>(
                         let x = *ip as usize;
                         ip = ip.add(1);
                         set!(a_of(w), dup!(&k!(x)));
+                    }
+                    Op::MoveFrom => {
+                        let x = *ip as usize;
+                        ip = ip.add(1);
+                        set!(a_of(w), dup!(&r!(x)));
+                    }
+                    Op::MoveTo => {
+                        let x = *ip as usize;
+                        ip = ip.add(1);
+                        set!(x, dup!(&r!(a_of(w))));
                     }
                     Op::GetUpval => set!(a_of(w), dup!(ups!().get_unchecked(b_of(w)))),
                     Op::GetUpvalCell => set!(a_of(w), L::cell_get(ups!().get_unchecked(b_of(w)))),
