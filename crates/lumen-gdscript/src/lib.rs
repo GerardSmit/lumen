@@ -3,5 +3,20 @@
 //! `lumen-vm` (see `docs/languages/gdscript.md`).
 
 pub mod ast;
+pub mod bind;
+pub mod builtins;
+pub mod class;
+pub mod cli;
+pub mod compile;
+pub mod format;
+pub mod lang;
 pub mod lexer;
+pub mod obj;
+pub mod ops;
 pub mod parser;
+pub mod runtime;
+pub mod types;
+pub mod value;
+
+pub use runtime::Runtime;
+pub use value::Value;
