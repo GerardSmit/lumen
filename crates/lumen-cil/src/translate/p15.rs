@@ -7,6 +7,7 @@ use super::*;
 use crate::async_rt::{self, AwaitKind};
 use crate::delegates;
 use crate::types::CallTarget as Callee;
+use crate::types::TypeId;
 
 const ASYNC_HELPERS: &str = "System.Runtime.CompilerServices.AsyncHelpers";
 
@@ -54,6 +55,29 @@ impl Translator<'_> {
         Some((kind, result))
     }
 
+    /// The type of the first parameter of the `AsyncHelpers` method at `token`, as instantiated at
+    /// the call site (`TypeId(0)` for a task, which needs no type).
+    fn awaited_type(&mut self, token: Token) -> Result<TypeId> {
+        let asm = self.rt.ts.universe.get(self.asm).clone();
+        let (member, inst) = match token.table() {
+            Some(TableId::MethodSpec) => {
+                let (m, a) = asm.method_spec(token.rid()).map_err(|e| e.to_string())?;
+                (m, a)
+            }
+            _ => (token, Vec::new()),
+        };
+        let info = asm.member_ref(member.rid()).map_err(|e| e.to_string())?;
+        let sig = crate::metadata::assembly::parse_method_sig(info.sig).map_err(|e| e.to_string())?;
+        let Some(param) = sig.params.first() else { return Ok(TypeId(0)) };
+        let mut method = Vec::with_capacity(inst.len());
+        for t in &inst {
+            let t = crate::generics::subst(t, &self.g.args);
+            method.push(self.rt.ts.type_of_sig(self.asm, &t)?);
+        }
+        let args = crate::generics::GenericArgs { class: Vec::new(), method };
+        self.rt.ts.type_of_sig_in(self.asm, param, &args)
+    }
+
     fn is_named_call(&self, i: usize, member: &str) -> bool {
         let f = &self.body.insns[i];
         matches!((&f.instruction.opcode, &f.instruction.operand), (OpCode::Call | OpCode::Callvirt, Operand::Method(t))
@@ -98,7 +122,8 @@ impl Translator<'_> {
                 }
                 None => self.slot(self.stack.len())?,
             };
-            self.ext2(extops::AWAIT, dst, r, 0, kind as u32);
+            let ty = self.awaited_type(token)?;
+            self.ext2(extops::AWAIT, dst, r, 0, async_rt::Await { kind, ty }.encode());
             self.clear_unhoisted();
             return Ok(true);
         }

@@ -160,15 +160,15 @@ pub mod runtime {
         sleep_running(rt, ms.max(0) as u64)
     }
 
-    #[op(rename(cil = "System.Threading.Thread::CatchAtSafePoint"))]
+    #[op(rename(cil = "override System.Threading.Thread::CatchAtSafePoint()"))]
     pub fn catch_at_safe_point() -> bool {
         false
     }
 
-    #[op(rename(cil = "System.Threading.Thread::PollGCInternal"))]
+    #[op(rename(cil = "override System.Threading.Thread::PollGCInternal()"))]
     pub fn poll_gc() {}
 
-    #[op(rename(cil = "System.Threading.Thread::FastPollGC"))]
+    #[op(rename(cil = "override System.Threading.Thread::FastPollGC()"))]
     pub fn fast_poll_gc() {}
 
     #[op(rename(cil = "QCall!ThreadNative_SetWaitSleepJoinState"))]
@@ -192,6 +192,12 @@ pub mod runtime {
     pub fn max_spin_waits() -> i32 {
         1
     }
+
+    #[op(rename(cil = "override System.Threading.Interlocked::MemoryBarrier()"))]
+    pub fn memory_barrier() {}
+
+    #[op(rename(cil = "override System.Threading.Interlocked::ReadMemoryBarrier()"))]
+    pub fn read_memory_barrier() {}
 
     #[op(rename(cil = "QCall!Interlocked_MemoryBarrierProcessWide"))]
     pub fn process_wide_barrier() {}
@@ -227,8 +233,24 @@ pub mod runtime {
 
     #[op(rename(cil = "System.Buffer::BulkMoveWithWriteBarrierInternal"))]
     pub fn bulk_move(dst: Addr, src: Addr, len: usize) {
-        // SAFETY: the managed caller passes ranges of `len` valid bytes.
-        unsafe { mem::copy(dst.0, src.0, len) };
+        // SAFETY: the managed caller passes ranges of `len` valid bytes of object references: each
+        // reference gained is retained and each overwritten one released, so counts stay exact.
+        unsafe {
+            let words = len / std::mem::size_of::<usize>();
+            for k in 0..words {
+                let w = mem::read::<usize>(src.0 + k * 8);
+                if w != 0 {
+                    crate::heap::retain_word(w);
+                }
+            }
+            for k in 0..words {
+                let w = mem::read::<usize>(dst.0 + k * 8);
+                if w != 0 {
+                    crate::heap::release_word(w);
+                }
+            }
+            mem::copy(dst.0, src.0, len);
+        }
     }
 }
 
