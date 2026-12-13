@@ -123,6 +123,8 @@ impl SigType {
 pub struct MethodSignature {
     pub has_this: bool,
     pub generic_arity: u32,
+    /// An unmanaged calling convention (`delegate* unmanaged`, a `calli` to native code).
+    pub unmanaged: bool,
     pub ret: SigType,
     pub params: Vec<SigType>,
 }
@@ -132,6 +134,7 @@ impl MethodSignature {
         MethodSignature {
             has_this: m.has_this,
             generic_arity: m.calling_convention.generic_param_count(),
+            unmanaged: m.calling_convention.is_unmanaged(),
             ret: SigType::from_param(&m.return_type),
             params: m.params.iter().map(SigType::from_param).collect(),
         }

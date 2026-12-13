@@ -118,6 +118,35 @@ pub struct State {
     pub natives: Vec<Value>,
     native_index: HashMap<usize, u32>,
     wrapper: Option<TypeId>,
+    /// The native every [`op_delegate`] calls.
+    op_trampoline: Option<FnPtr>,
+}
+
+/// The method of an [`op_delegate`]: its target is the `ObjData::Op` to run.
+fn op_trampoline(rt: &mut Runtime, a: &[Value]) -> R<Value> {
+    if let Some(Value::Obj(g)) = a.first() {
+        // SAFETY: `a[0]` keeps the object alive; function objects never change kind.
+        if let ObjData::Op(f) = unsafe { payload(g).data() } {
+            let f = f.clone();
+            return f(rt, &a[1..]);
+        }
+    }
+    Err(rt.exc(RtExc::NullReference))
+}
+
+/// A delegate of type `ty` whose invocation runs `f` with the invoke arguments.
+pub fn op_delegate(rt: &mut Runtime, ty: TypeId, f: Rc<crate::heap::OpFn>) -> R<Value> {
+    let ptr = match rt.dl.op_trampoline {
+        Some(p) => p,
+        None => {
+            let native = Value::Func(alloc(NO_TYPE, ObjData::Native(crate::heap::NativeFn { f: op_trampoline, name: "runtime delegate".into() })));
+            let p = rt.native_fnptr(native);
+            rt.dl.op_trampoline = Some(p);
+            p
+        }
+    };
+    let target = Value::Obj(alloc(NO_TYPE, ObjData::Op(f)));
+    new_delegate(rt, ty, target, ptr.encode())
 }
 
 impl Runtime {

@@ -68,7 +68,7 @@ use std::rc::Rc;
 use lumen_vm::bytecode::{Builder, ExtCtx, ExtFlow, Op, Proto};
 use lumen_vm::exec::{Coroutine, Resume, Suspend};
 
-use crate::heap::{alloc, payload, MethodFn, NativeFn, ObjData, NO_TYPE};
+use crate::heap::{alloc, payload, MethodFn, ObjData, NO_TYPE};
 use crate::metadata::{AsmId, SigType};
 use crate::runtime::{RtExc, Runtime, VmThread};
 use crate::translate::CilProto;
@@ -168,12 +168,11 @@ pub struct State {
     bodies: HashMap<MethodId, Value>,
     /// The kind of the await that is suspending (read by the driver right after the suspension).
     pending_kind: Option<Await>,
-    trampoline: Option<crate::delegates::FnPtr>,
 }
 
 impl Default for State {
     fn default() -> Self {
-        State { tasks: Rc::new(CoreTasks), queue: VecDeque::new(), bodies: HashMap::new(), pending_kind: None, trampoline: None }
+        State { tasks: Rc::new(CoreTasks), queue: VecDeque::new(), bodies: HashMap::new(), pending_kind: None }
     }
 }
 
@@ -604,36 +603,17 @@ impl Tasks for CoreTasks {
     }
 }
 
-fn op_trampoline(rt: &mut Runtime, a: &[Value]) -> R<Value> {
-    if let Value::Obj(g) = &a[0] {
-        if let ObjData::Op(f) = unsafe { payload(g).data() } {
-            let f = f.clone();
-            return f(rt, &a[1..]);
-        }
-    }
-    Err(rt.exc(RtExc::NullReference))
-}
-
 /// An `Action` delegate that runs `k` when invoked.
 pub fn continuation_action(rt: &mut Runtime, k: Rc<dyn Fn(&mut Runtime)>) -> R<Value> {
-    let ptr = match rt.asy.trampoline {
-        Some(p) => p,
-        None => {
-            let f = Value::Func(alloc(NO_TYPE, ObjData::Native(NativeFn { f: op_trampoline, name: "async continuation".into() })));
-            let p = rt.native_fnptr(f);
-            rt.asy.trampoline = Some(p);
-            p
-        }
-    };
     let action = core_type(rt, "System", "Action")?;
-    let target = Value::Obj(alloc(
-        NO_TYPE,
-        ObjData::Op(Rc::new(move |rt, _| {
+    crate::delegates::op_delegate(
+        rt,
+        action,
+        Rc::new(move |rt, _| {
             k(rt);
             Ok(Value::Null)
-        })),
-    ));
-    crate::delegates::new_delegate(rt, action, target, ptr.encode())
+        }),
+    )
 }
 
 #[cfg(test)]

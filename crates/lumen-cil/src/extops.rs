@@ -136,7 +136,7 @@ pub const MD_ADDR: u32 = 1 << 17;
 /// | [`TAKE`] `A B` | 2 | move the struct of type `aux` out of the return buffer `R(B)` into `R(A)` |
 /// | [`LDSFLDA`] `A` | 2 | `R(A) =` pointer to the storage of static field `aux` |
 /// | [`LOCALLOC`] `A B` | 2 | `R(A) =` pointer to `R(B)` zeroed bytes released with the frame |
-/// | [`FNPTR`] `A B` | 2 | `R(A) =` the function a function pointer `R(B)` names |
+/// | [`FNPTR`] `A B` | 2 | `R(A) =` the function a function pointer `R(B)` names; with `aux` = site + 1, the native function at the address `R(B)` called through unmanaged `calli` site `aux - 1` (`pinvoke::register_calli`) |
 pub const FRAME: u8 = 176;
 pub const FRAME_END: u8 = 177;
 pub const LEA: u8 = 178;

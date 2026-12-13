@@ -102,6 +102,7 @@ pub struct Runtime {
     pub dl: crate::delegates::State,
     pub asy: crate::async_rt::State,
     pub vt: crate::valuetypes::State,
+    pub pinv: crate::pinvoke::State,
 }
 
 impl Runtime {
@@ -126,6 +127,7 @@ impl Runtime {
             dl: Default::default(),
             asy: Default::default(),
             vt: Default::default(),
+            pinv: Default::default(),
         }
     }
 
@@ -174,7 +176,7 @@ impl Runtime {
         let md = self.ts.method(m);
         let imp = md.imp;
         let v = match imp {
-            MethodImpl::Internal => match self.internal_value(m) {
+            MethodImpl::Internal => match crate::pinvoke::method_value(self, m).or_else(|| self.internal_value(m)) {
                 Some(v) => v,
                 None => {
                     let (native, sig_key, _) = self.ts.icall_keys(m);

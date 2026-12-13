@@ -41,6 +41,7 @@ wrapper keeps every use behind `metadata/`, so replacing it touches one director
 | `delegates.rs`, `async_rt.rs`, `translate/p15.rs` | P1-5, see *Delegates and async* below |
 | `generics/` | P1-4, done for what the other areas allow: instantiated types, methods and fields (`types/inst.rs`), canonical shared code with run-time lookups and per-context code variants, constrained and static abstract calls (`dispatch.rs`), `typeof(T)` folding and dead-branch removal (`fold.rs`), variance and constraints (`constraints.rs`); design in the module doc |
 | `bind.rs` | documented stub: the module each P1 area fills |
+| `pinvoke/`, `corelib/natives/interop.rs` | P/Invoke into native libraries, callbacks, unmanaged `calli`, `Marshal` layout services; see *P/Invoke and native interop* below |
 
 ## Value model
 
@@ -270,7 +271,49 @@ Details are in the module docs of `delegates.rs` and `async_rt.rs`; the decision
   waits, joins, sleeps, `Monitor.Wait`) or the host's event loop turns; a wait with an empty queue is a deadlock
   error instead of a hang. Nothing runs in parallel, so `Interlocked` and `Monitor` are plain operations.
 - **Awaiting.** `AWAIT` normalizes its operand (Tasks::normalize): a `ValueTask` becomes the `Task` behind it (`AsTask`), a`ConfiguredTaskAwaitable` its task; any other awaiter is driven through `get_IsCompleted`, `UnsafeOnCompleted`/`OnCompleted` and `GetResult` on its own type, which the translator encodes in the op's aux word (`async_rt::Await`).
-- **Not done yet**: `ConfiguredValueTaskAwaitable<T>`, `calli` (decodes with `FnPtr::decode`), and the failures that wait on other areas (`Span<__Canon>` constructor in shared generics, `QCall_GetGCHandleForTypeHandle`, `try` start-branch in `CancellationTokenSource`, `Delegate.Method` reflection).
+- **Not done yet**: `ConfiguredValueTaskAwaitable<T>`, and the failures that wait on other areas (`Span<__Canon>` constructor in shared generics, `QCall_GetGCHandleForTypeHandle`, `try` start-branch in `CancellationTokenSource`, `Delegate.Method` reflection).
+
+## P/Invoke and native interop
+
+Module doc: `pinvoke/mod.rs`. Desktop only (Windows, Linux, macOS on x86-64 and AArch64); elsewhere every import of
+an application assembly throws `DllNotFoundException` and an unmanaged `calli` throws
+`PlatformNotSupportedException`.
+
+- **Which imports bind to native code.** `[DllImport]` methods (and the ones `[LibraryImport]` generates) of
+  non-framework assemblies. CoreLib's own imports (`QCall`, `libSystem.Native`, the framework's `kernel32`/`user32`
+  calls) keep going to Lumen's natives. The library and entry point are bound on the first call.
+- **Probing**, as .NET does it: the importing assembly's directory, then the system search path, with `name.dll` on
+  Windows and `libname.so` / `libname.dylib` (and the bare names) elsewhere; `libc` is the C library. On Windows an
+  entry point without `ExactSpelling` is also tried with its `CharSet`'s `W`/`A` suffix.
+- **Layers.** `lumen_os::dynlib` loads libraries; `lumen_codegen::ffi` builds the call thunks (one per lowered C
+  signature: `thunk(target, args, ret)`) and the callback thunks (a C function that forwards its arguments and a
+  context word to one dispatcher), and classifies small structs for the host C ABI. `pinvoke/` holds what is CLR:
+  marshalling plans (`plan.rs`), native struct layouts and field conversion (`layout.rs`, also used by
+  `Marshal.SizeOf` / `StructureToPtr` / `PtrToStructure` / `DestroyStructure` in `corelib/natives/interop.rs`),
+  strings (`strings.rs`), the call (`call.rs`) and callbacks (`callback.rs`).
+- **Marshalling.** Primitives, pointers and function pointers; blittable structs by value (registers or a copy per
+  the C ABI) and by pointer; non-blittable structs (`bool`, ANSI `char`, `ByValTStr`, `ByValArray`, string and
+  delegate fields) through a converted copy; `ref`/`out` with `[In]`/`[Out]`; arrays of blittable elements as the
+  address of their first element; `string` as UTF-16 or UTF-8 (ANSI is UTF-8, as on .NET for Unix); `bool` as
+  `BOOL` (4 bytes) unless `MarshalAs(U1/I1/VariantBool)`; `SafeHandle` arguments and results (results are built with
+  the type's parameterless constructor); delegates as function pointers. `[assembly: DisableRuntimeMarshalling]`
+  and unmanaged function pointers allow blittable types only.
+- **Last error.** Lumen emulates the system error CoreLib reads (`Marshal.GetLastSystemError`); every native call
+  sets the real one from it before and copies it back after, and a `SetLastError = true` import stores it for
+  `Marshal.GetLastPInvokeError` / `GetLastWin32Error`.
+- **Callbacks.** A delegate passed to native code (or `Marshal.GetFunctionPointerForDelegate`) gets one callback
+  thunk for the life of the runtime, which also keeps the delegate alive. `&M` of an `[UnmanagedCallersOnly]` method
+  is the native address of its thunk, so `delegate* unmanaged` calls and native code reach it the same way. A callback
+  runs on the runtime of the native call in progress on its thread; a call from another thread, or with no call in
+  progress, returns 0. An exception thrown in a callback is rethrown when the native call returns.
+  `Marshal.GetDelegateForFunctionPointer` gives back the original delegate for a pointer of one of its thunks, and
+  otherwise a delegate that calls the native function.
+- **Unmanaged `calli`.** The translator registers each `calli` with an unmanaged signature (`register_calli`); its
+  `FNPTR` op carries the site, and the run time builds and caches a callable per (site, address).
+- **Not done:** `StringBuilder`, arrays of non-blittable elements, `LPArray`/`SizeParamIndex`, `PreserveSig = false`,
+  structs returned in two registers (SysV/AArch64 9–16 bytes) and SysV structs over 16 bytes by value, `SafeHandle`
+  reference counting during a call, freeing strings native code returns, `NativeLibrary`.
+
 ## Tests
 
 `tests/conformance.rs` builds each `tests/cs/<area>/<name>.cs` with the SDK (`tests/corpus/Prog.csproj`, net11.0;

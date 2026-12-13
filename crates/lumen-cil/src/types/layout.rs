@@ -430,18 +430,24 @@ impl TypeSystem {
             });
         }
 
+        // `StructLayout.Pack` caps the alignment of the fields of a sequential or explicit struct.
+        let pack = match asm.class_layout(def.rid) {
+            Some((p, _)) if is_value && p > 0 && (layout_kind == 2 || sequential) => p as u32,
+            _ => u32::MAX,
+        };
         let mut cursor = start;
         let mut max_align = 1u32;
         let mut placed: Vec<(FieldId, u32, Store)> = Vec::with_capacity(items.len());
         for &i in &order {
             let (fid, l) = &items[i];
+            let align = l.align.min(pack);
             let off = if layout_kind == 2 {
                 start + asm.field_offset(self.field(*fid).rid).unwrap_or(cursor - start)
             } else {
-                align_up(cursor, l.align)
+                align_up(cursor, align)
             };
             cursor = cursor.max(off + l.size);
-            max_align = max_align.max(l.align);
+            max_align = max_align.max(align);
             for r in &l.refs {
                 refs.push(off + r);
             }

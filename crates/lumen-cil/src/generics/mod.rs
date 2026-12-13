@@ -186,6 +186,7 @@ pub fn subst_method_sig(sig: &MethodSignature, args: &GenericArgs) -> MethodSign
     MethodSignature {
         has_this: sig.has_this,
         generic_arity: sig.generic_arity,
+        unmanaged: sig.unmanaged,
         ret: subst(&sig.ret, args),
         params: sig.params.iter().map(|p| subst(p, args)).collect(),
     }

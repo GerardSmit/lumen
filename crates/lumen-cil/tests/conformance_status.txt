@@ -116,6 +116,7 @@ generics/generic_math_numbers.cs pass
 generics/generic_methods.cs pass
 generics/generic_struct.cs pass
 generics/generic_virtual_methods.cs pass
+generics/reflection_generics.cs pass
 generics/static_abstract_factory.cs pass
 generics/static_abstract.cs pass
 generics/static_per_instantiation.cs pass
@@ -179,6 +180,8 @@ p0/control_branches.cs pass
 p0/control_loops.cs pass
 p0/statics_cctor.cs pass
 p0/statics_static_fields.cs pass
+p1objects/format_boxed.cs pass
+p1objects/mixed_copies.cs pass
 patterns/deconstruct_and_var.cs pass
 patterns/is_pattern_scoping.cs skip not implemented yet (P1)
 patterns/list_patterns.cs pass
@@ -188,6 +191,11 @@ patterns/relational_logical_const.cs pass
 patterns/switch_expr_basic.cs pass
 patterns/switch_statement_forms.cs pass
 patterns/type_and_null_patterns.cs skip not implemented yet (P1)
+pinvoke/basics.cs pass
+pinvoke/callbacks.cs pass
+pinvoke/function_pointers.cs pass
+pinvoke/marshal_api.cs pass
+pinvoke/structs.cs pass
 records/anonymous_types.cs skip not implemented yet (P1)
 records/basic.cs skip not implemented yet (P1)
 records/custom_members.cs skip not implemented yet (P1)
@@ -242,11 +250,8 @@ valuetypes/byref_basic.cs pass
 valuetypes/fnptr.cs pass
 valuetypes/struct_basic.cs pass
 valuetypes/struct_calls.cs pass
+valuetypes/struct_equals_nullable.cs pass
 valuetypes/struct_exceptions.cs pass
 valuetypes/struct_heap.cs pass
 valuetypes/struct_unwind.cs pass
 valuetypes/unsafe_locals.cs pass
-valuetypes/struct_equals_nullable.cs pass
-generics/reflection_generics.cs pass
-p1objects/format_boxed.cs pass
-p1objects/mixed_copies.cs pass
