@@ -98,21 +98,59 @@ fn type_name_of(rt: &mut Runtime, t: &Value) -> Result<crate::types::TypeId, Val
 /// The name CoreCLR reports for `t`: ``Namespace.List`1`` for a generic type, the same with the
 /// type arguments in brackets for an instantiation (`with_args`, as `ToString` prints them).
 fn clr_name(rt: &Runtime, t: crate::types::TypeId, with_args: bool) -> String {
+    clr_name_in(rt, t, with_args, false)
+}
+
+/// `Type.FullName`: the arguments of an instantiation are bracketed and assembly-qualified.
+fn clr_full_name(rt: &Runtime, t: crate::types::TypeId) -> String {
+    clr_name_in(rt, t, true, true)
+}
+
+fn clr_name_in(rt: &Runtime, t: crate::types::TypeId, with_args: bool, qualified: bool) -> String {
     let d = rt.ts.ty(t);
     if let Some(def) = d.generic_def {
         let mut s = rt.ts.ty(def).name.to_string();
         if with_args {
-            let args: Vec<String> = d.generic_args.iter().map(|&a| clr_name(rt, a, true)).collect();
+            let args: Vec<String> = d
+                .generic_args
+                .iter()
+                .map(|&a| {
+                    let n = clr_name_in(rt, a, true, qualified);
+                    if qualified {
+                        format!("[{n}, {}]", assembly_of(rt, a))
+                    } else {
+                        n
+                    }
+                })
+                .collect();
             s = format!("{s}[{}]", args.join(","));
         }
         return s;
     }
+    if with_args && d.generic_params > 0 {
+        let names: Vec<String> = rt.ts.generic_param_infos(t).iter().map(|p| p.name.to_string()).collect();
+        return format!("{}[{}]", d.name, names.join(","));
+    }
     match (d.kind, d.element) {
-        (TypeKind::SzArray, Some(e)) => format!("{}[]", clr_name(rt, e, with_args)),
-        (TypeKind::Array { rank }, Some(e)) => format!("{}[{}]", clr_name(rt, e, with_args), ",".repeat(rank.saturating_sub(1) as usize)),
-        (TypeKind::ByRef, Some(e)) => format!("{}&", clr_name(rt, e, with_args)),
-        (TypeKind::Pointer, Some(e)) => format!("{}*", clr_name(rt, e, with_args)),
+        (TypeKind::SzArray, Some(e)) => format!("{}[]", clr_name_in(rt, e, with_args, qualified)),
+        (TypeKind::Array { rank }, Some(e)) => format!("{}[{}]", clr_name_in(rt, e, with_args, qualified), ",".repeat(rank.saturating_sub(1) as usize)),
+        (TypeKind::ByRef, Some(e)) => format!("{}&", clr_name_in(rt, e, with_args, qualified)),
+        (TypeKind::Pointer, Some(e)) => format!("{}*", clr_name_in(rt, e, with_args, qualified)),
         _ => d.name.to_string(),
+    }
+}
+
+/// The display name of the assembly that declares `t` (an array's or instantiation's element or
+/// definition).
+fn assembly_of(rt: &Runtime, t: crate::types::TypeId) -> String {
+    let mut cur = t;
+    while let Some(e) = rt.ts.ty(cur).element {
+        cur = e;
+    }
+    let d = rt.ts.ty(cur);
+    match d.generic_def.map_or(d.def, |g| rt.ts.ty(g).def) {
+        Some(def) => rt.ts.universe.get(def.asm).display_name(),
+        None => String::new(),
     }
 }
 
@@ -204,7 +242,7 @@ pub fn lookup(key: &str) -> Option<NativeEntry> {
             rt.type_object(t)
         },
         "System.Object::MemberwiseClone()" => |rt, a| rt.clone_object(&a[0]),
-        "System.Runtime.CompilerServices.RuntimeHelpers::GetHashCode(object)" => |_, a| Ok(Value::i4(obj_of(&a[0]).map_or(0, |o| o.hash_code()))),
+        "System.Runtime.CompilerServices.RuntimeHelpers::TryGetHashCode(object)" | "System.Runtime.CompilerServices.RuntimeHelpers::GetHashCode(object)" => |_, a| Ok(Value::i4(obj_of(&a[0]).map_or(0, |o| o.hash_code()))),
         "System.Array::get_Length()" => |rt, a| Ok(Value::i4(array_obj(rt, &a[0])?.len() as i32)),
         "System.Array::get_LongLength()" => |rt, a| Ok(Value::I8(array_obj(rt, &a[0])?.len() as i64)),
         "System.Array::get_Rank()" => |rt, a| {
@@ -301,7 +339,12 @@ pub fn replacement(key: &str) -> Option<NativeEntry> {
             let short = simple_name(&full).to_string();
             rt.new_string(&short)
         },
-        "System.RuntimeType::get_FullName()" | "System.RuntimeType::ToString()" => |rt, a| {
+        "System.RuntimeType::get_FullName()" => |rt, a| {
+            let t = type_name_of(rt, &a[0])?;
+            let full = clr_full_name(rt, t);
+            rt.new_string(&full)
+        },
+        "System.RuntimeType::ToString()" => |rt, a| {
             let t = type_name_of(rt, &a[0])?;
             let full = clr_name(rt, t, true);
             rt.new_string(&full)

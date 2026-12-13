@@ -14,6 +14,8 @@ use crate::types::{FieldId, MethodId, TypeId, TypeSystem};
 pub enum LookupKind {
     /// A runtime type handle (`ldtoken`, and the type operand of object and array ops).
     Type,
+    /// The `System.Type` object of a type (`typeof`).
+    TypeObject,
     /// A method value (call targets).
     Method,
     /// A static field (`ldsfld` / `stsfld`).

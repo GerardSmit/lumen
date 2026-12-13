@@ -32,6 +32,24 @@ fn free_slot(slot: usize) {
     drop(unsafe { Box::from_raw(slot as *mut usize) });
 }
 
+/// A dependent handle: two adjacent reference words, the target and the dependent.
+fn new_pair(target: &Value, dependent: &Value) -> usize {
+    let slot = Box::into_raw(Box::new([0usize; 2])) as usize;
+    set_slot(slot, target);
+    set_slot(slot + 8, dependent);
+    slot
+}
+
+fn free_pair(slot: usize) {
+    if slot == 0 {
+        return;
+    }
+    set_slot(slot, &Value::Null);
+    set_slot(slot + 8, &Value::Null);
+    // SAFETY: `slot` came from `new_pair` and is freed once.
+    drop(unsafe { Box::from_raw(slot as *mut [usize; 2]) });
+}
+
 fn read_slot(slot: usize) -> Value {
     // SAFETY: `slot` is a live handle word.
     unsafe { value_of_word(mem::read::<usize>(slot)) }
@@ -83,6 +101,49 @@ pub mod gchandle {
             set_slot(handle.0, &value);
         }
         old
+    }
+
+    #[op(rename(cil = "System.Runtime.DependentHandle::InternalAlloc"))]
+    pub fn dependent_alloc(target: Value, dependent: Value) -> Addr {
+        Addr(new_pair(&target, &dependent))
+    }
+
+    #[op(rename(cil = "QCall!DependentHandle_InternalAllocWithGCTransition"))]
+    pub fn dependent_alloc_slow(target: Addr, dependent: Addr) -> Addr {
+        Addr(new_pair(&on_stack(target), &on_stack(dependent)))
+    }
+
+    #[op(rename(cil = "System.Runtime.DependentHandle::InternalFree"))]
+    pub fn dependent_free(handle: Addr) -> bool {
+        free_pair(handle.0);
+        true
+    }
+
+    #[op(rename(cil = "QCall!DependentHandle_InternalFreeWithGCTransition"))]
+    pub fn dependent_free_slow(handle: Addr) {
+        free_pair(handle.0);
+    }
+
+    #[op(rename(cil = "System.Runtime.DependentHandle::InternalGetDependent"))]
+    pub fn dependent_get(handle: Addr) -> Value {
+        read_slot(handle.0 + 8)
+    }
+
+    #[op(rename(cil = "System.Runtime.DependentHandle::InternalGetTargetAndDependent"))]
+    pub fn dependent_get_both(handle: Addr, dependent: Addr) -> Value {
+        // SAFETY: `dependent` addresses a managed reference slot.
+        unsafe { store(dependent.0 as *mut u8, Store::Ref, &read_slot(handle.0 + 8)) };
+        read_slot(handle.0)
+    }
+
+    #[op(rename(cil = "System.Runtime.DependentHandle::InternalSetDependent"))]
+    pub fn dependent_set(handle: Addr, dependent: Value) {
+        set_slot(handle.0 + 8, &dependent);
+    }
+
+    #[op(rename(cil = "System.Runtime.DependentHandle::InternalSetTargetToNull"))]
+    pub fn dependent_clear_target(handle: Addr) {
+        set_slot(handle.0, &Value::Null);
     }
 
     #[op(rename(cil = "QCall!QCall_GetGCHandleForTypeHandle"))]

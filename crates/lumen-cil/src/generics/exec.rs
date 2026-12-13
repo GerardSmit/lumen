@@ -16,6 +16,7 @@ pub const GVMTARGET: u8 = range::GENERICS.0 + 3;
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Resolved {
     Type(TypeId),
+    TypeObject(TypeId),
     Method(MethodId),
     Field(FieldId),
 }
@@ -41,6 +42,7 @@ impl Runtime {
     pub(crate) fn folded_lookup(&mut self, ctx: u32, idx: u32) -> Option<Value> {
         Some(match self.lookup_in(ctx, idx).ok()? {
             Resolved::Type(t) => self.type_handle(t),
+            Resolved::TypeObject(t) => self.type_object(t).ok()?,
             Resolved::Method(m) => self.method_value(m),
             Resolved::Field(f) => Value::NInt(f.0 as i64),
         })
@@ -54,6 +56,7 @@ impl Runtime {
         let l = *self.ts.generics.lookups.get(idx as usize).ok_or("dangling generic lookup")?;
         let r = match l.kind {
             LookupKind::Type => Resolved::Type(self.ts.resolve_type_token(l.asm, l.token, &args)?),
+            LookupKind::TypeObject => Resolved::TypeObject(self.ts.resolve_type_token(l.asm, l.token, &args)?),
             LookupKind::Method => match self.ts.resolve_callee_in(l.asm, l.token, &args)? {
                 CallTarget::Method(m) => Resolved::Method(m),
                 CallTarget::Icall { key, .. } => return Err(format!("internal call {key} is not a generic target")),
@@ -82,6 +85,7 @@ pub fn ext(rt: &mut Runtime, th: &mut VmThread, cx: ExtCtx<'_, Runtime>) -> Resu
             let v = match cx.proto.consts[i.aux as usize].clone() {
                 Value::Ptr(idx) => match rt.lookup(&cx, idx as u32)? {
                     Resolved::Type(t) => rt.type_handle(t),
+                    Resolved::TypeObject(t) => rt.type_object(t)?,
                     Resolved::Method(m) => rt.method_value(m),
                     Resolved::Field(_) => return Err(rt.exc(RtExc::InvalidProgram("field lookup read as a value".into()))),
                 },

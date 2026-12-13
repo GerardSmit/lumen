@@ -369,6 +369,22 @@ impl Assembly {
         rids.into_iter().filter_map(|r| tables.custom_attribute(r).ok().map(|row| row.constructor)).collect()
     }
 
+    /// The assembly's display name as `Type.FullName` qualifies a type: `name, Version=a.b.c.d,
+    /// Culture=neutral, PublicKeyToken=...` (`null` without a strong name).
+    pub fn display_name(&self) -> String {
+        let Ok(r) = self.md.tables().row::<cildec::tables::AssemblyRow>(1) else { return self.name.clone() };
+        let token = match self.md.blobs().get(r.public_key) {
+            Ok(key) if !key.is_empty() => {
+                let d = lumen_common::hash::digest(lumen_common::hash::Algo::Sha1, key);
+                d[d.len() - 8..].iter().rev().map(|b| format!("{b:02x}")).collect::<String>()
+            }
+            _ => "null".to_string(),
+        };
+        let culture = self.md.strings().str(r.culture).unwrap_or("");
+        let culture = if culture.is_empty() { "neutral" } else { culture };
+        format!("{}, Version={}.{}.{}.{}, Culture={culture}, PublicKeyToken={token}", self.name, r.major_version, r.minor_version, r.build_number, r.revision_number)
+    }
+
     pub fn field_row(&self, rid: u32) -> Result<FieldRow> {
         self.md.tables().field(rid).map_err(err("Field"))
     }

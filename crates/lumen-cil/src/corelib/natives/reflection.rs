@@ -218,6 +218,12 @@ pub mod reflection {
         Ok(cor_element(rt, t, false))
     }
 
+    #[op(rename(cil = "System.Runtime.CompilerServices.MethodTable::GetNumInstanceFieldBytes()"))]
+    pub fn num_instance_field_bytes(rt: &mut CilCtx, this: Addr) -> Result<i32, Value> {
+        let t = type_of_mt(rt, this.0)?;
+        Ok(rt.ts.ty(t).obj.size.get() as i32)
+    }
+
     #[op(rename(cil = "QCall!RuntimeTypeHandle_Instantiate"))]
     pub fn handle_instantiate(rt: &mut CilCtx, def: Addr, args: Addr, count: i32, out: Addr) -> Result<(), Value> {
         let def = qcall_type(rt, def)?;
@@ -281,13 +287,21 @@ pub mod reflection {
                 list.push((v, fd.name.to_string()));
             }
         }
-        let u64t = rt.ts.known_type("System.UInt64");
-        let u64t = rt.lift(u64t)?;
-        let arr = rt.new_array_of(u64t, list.len() as i64)?;
+        let Some(prim) = rt.ts.prim_of_type(t) else { return rt.bad_program("enum without underlying type") };
+        let elem = rt.ts.prim_type(prim);
+        let elem = rt.lift(elem)?;
+        let arr = rt.new_array_of(elem, list.len() as i64)?;
         if let Some(o) = obj_of(&arr) {
+            let (width, kind) = match prim_element(prim) {
+                ET_I1 | ET_U1 | ET_BOOLEAN => (1, Store::I1),
+                ET_I2 | ET_U2 | ET_CHAR => (2, Store::I2),
+                ET_I4 | ET_U4 => (4, Store::I4),
+                _ => (8, Store::I8),
+            };
             for (i, (v, _)) in list.iter().enumerate() {
-                // SAFETY: i < len and the elements are eight-byte integers.
-                unsafe { store(o.body().add(i * 8), Store::I8, &Value::I8(*v as i64)) };
+                let value = if width == 8 { Value::I8(*v as i64) } else { Value::i4(*v as i32) };
+                // SAFETY: i < len and the element width matches the array's element type.
+                unsafe { store(o.body().add(i * width), kind, &value) };
             }
         }
         set_out(values, &arr);
@@ -304,6 +318,20 @@ pub mod reflection {
             }
             set_out(names, &arr);
         }
+        Ok(())
+    }
+
+    #[op(rename(cil = "System.RuntimeTypeHandle::InternalAllocNoChecks_FastPath"))]
+    pub fn alloc_fast(rt: &mut CilCtx, mt: Addr) -> Result<Value, Value> {
+        let t = type_of_mt(rt, mt.0)?;
+        rt.new_object(t)
+    }
+
+    #[op(rename(cil = "QCall!RuntimeTypeHandle_InternalAllocNoChecks"))]
+    pub fn alloc_slow(rt: &mut CilCtx, mt: Addr, out: Addr) -> Result<(), Value> {
+        let t = type_of_mt(rt, mt.0)?;
+        let o = rt.new_object(t)?;
+        set_out(out, &o);
         Ok(())
     }
 
