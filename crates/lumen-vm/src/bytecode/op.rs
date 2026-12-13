@@ -78,6 +78,7 @@ macro_rules! ops {
             /// Number of core opcodes.
             pub const COUNT: usize = Self::ALL.len();
 
+            #[inline]
             pub const fn info(self) -> OpInfo {
                 match self {
                     $(Op::$name => OpInfo {

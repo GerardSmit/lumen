@@ -284,6 +284,46 @@ impl PackFns {
     }
 }
 
+
+/// Element access whose fast path a language emits as IR itself (`Lang::JIT_ELEM`), for
+/// element storage the generic [`ArraySpec`] does not describe. `GetIndex` / `SetIndex` whose
+/// key is a number call the emitters; every guard they emit branches to `miss` (the op's helper
+/// runs the interpreter's semantics), and nothing is written before the last guard.
+#[derive(Clone, Copy)]
+pub struct ElemSpec {
+    /// `get(fb, obj, index, miss)`: `obj` the address of the indexed value (any tag), `index` an
+    /// `F64`; returns the element's word in the encoding `words` (borrowed: nothing retained).
+    pub get: for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, lumen_codegen::Value, lumen_codegen::Value, lumen_codegen::Block) -> lumen_codegen::Value,
+    /// `set_num(fb, obj, index, n, miss)`: overwrite the element with the number `n` (`F64`).
+    pub set_num: Option<
+        for<'f> fn(
+            &mut lumen_codegen::FunctionBuilder<'f>,
+            lumen_codegen::Value,
+            lumen_codegen::Value,
+            lumen_codegen::Value,
+            lumen_codegen::Block,
+        ),
+    >,
+    pub words: PackFns,
+}
+
+/// Field reads (`GetField`) a language emits as IR from the site's inline cache
+/// (`Lang::JIT_FIELD`), for objects the generic [`TableSpec`] does not describe.
+#[derive(Clone, Copy)]
+pub struct IcFieldSpec<I: 'static> {
+    /// `get(fb, ic, obj, miss)`: `obj` the address of the receiver value (any tag). `Some` word
+    /// (encoding `words`, borrowed: nothing retained) of the field the cache state `ic` (the
+    /// site's first cell at compile time) resolves, every guard branching to `miss` and nothing
+    /// written before the last; `None`, emitting nothing, when the state has nothing to inline.
+    pub get: for<'f> fn(
+        &mut lumen_codegen::FunctionBuilder<'f>,
+        &I,
+        lumen_codegen::Value,
+        lumen_codegen::Block,
+    ) -> Option<lumen_codegen::Value>,
+    pub words: PackFns,
+}
+
 /// `Len` of a table whose `ok` fields are zero ([`TableSpec::len`]): `len(handle)` (it runs
 /// with the borrow guard passed), or a negative value to take the helper.
 #[derive(Clone, Copy, Debug)]
@@ -345,6 +385,14 @@ pub enum ExtJit {
     /// 32, `UShr` an unsigned result) when both operands are numbers; otherwise the op runs
     /// like `Call { writes: Some((dst, 1)), branch: None }`.
     Int32 { op: Int32Op, dst: u8, x: u8, y: u8 },
+    /// `R(dst) = R(x) == R(y)` (`!=` when `negate`), a boolean: a value whose tag is in `alike`
+    /// equals exactly the values whose tags are in it; two values of one tag in `identity` are
+    /// equal when their payloads are (numbers as IEEE doubles, booleans as booleans, others as
+    /// words). Anything else runs like `Call { writes: Some((dst, 1)), branch: None }`.
+    Equal { dst: u8, x: u8, y: u8, negate: bool, identity: u64, alike: u64 },
+    /// No effect when the tag of `R(reg)` is in `tags`; otherwise runs like
+    /// `Call { writes, branch: None }`.
+    Pass { reg: u8, tags: u64, writes: Option<(u8, u8)> },
 }
 
 /// The operation of an [`ExtJit::Int32`].

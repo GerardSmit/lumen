@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 
-use lumen_vm::bytecode::jit::{CallSpec, ExtJit, Int32Op, JitMode, JitSpec, RcSpec, Truth};
+use lumen_vm::bytecode::jit::{CallSpec, ElemSpec, IcFieldSpec, PackFns, ExtJit, Int32Op, JitMode, JitSpec, RcSpec, Truth};
 use lumen_vm::bytecode::{
     ArithOp, CallOther, Callee, CmpOp, ExtCtx, ExtFlow, FrameEntry, Insn, Lang, NativeCall, NativeRet, Thread, VmError,
 };
@@ -144,6 +144,23 @@ impl Lang for JsLang {
         JitMode::from_env()
     }
 
+    const CALL_RECEIVER: bool = true;
+
+    fn jit_ext_reads(p: &lumen_vm::bytecode::Proto<Self>, insn: &Insn) -> Option<[(u8, u8); 2]> {
+        const NONE: (u8, u8) = (0, 0);
+        let (a, b, c) = (insn.a() as u8, insn.b() as u8, insn.c() as u8);
+        Some(match insn.opcode() {
+            ext::OP | ext::OP_EXIT => [(a, b), (p.data.s0 - 1, 1)],
+            ext::LOAD_LOCAL => [(b, 1), NONE],
+            ext::LOOSE_EQ | ext::LOOSE_NE => [(b, 1), (c, 1)],
+            op if (ext::BIT..ext::BIT_END).contains(&op) => [(b, 1), (c, 1)],
+            ext::LOAD_NAME | ext::LOAD_NAME_CALL => [NONE, NONE],
+            ext::STORE_NAME => [(a, 1), NONE],
+            ext::NEW_PREP => [(a, b.saturating_add(1)), NONE],
+            _ => return None,
+        })
+    }
+
     fn jit_ext(insn: &Insn) -> ExtJit {
         let (a, b, c) = (insn.a() as u8, insn.b() as u8, insn.c() as u8);
         let range = |first: u8, n: u16| match n {
@@ -159,7 +176,21 @@ impl Lang for JsLang {
                     branch: Some(insn.aux2 as usize),
                 }
             }
-            ext::LOAD_LOCAL | ext::LOOSE_EQ | ext::LOOSE_NE | ext::LOAD_NAME => range(a, 1),
+            ext::LOOSE_EQ | ext::LOOSE_NE => {
+                const BIT: fn(u8) -> u64 = |t| 1 << t;
+                return ExtJit::Equal {
+                    dst: a,
+                    x: b,
+                    y: c,
+                    negate: insn.opcode() == ext::LOOSE_NE,
+                    // Value tags: Bool, Num, Sym, Obj compare by payload; Undefined and Null alike.
+                    identity: BIT(3) | BIT(4) | BIT(7) | BIT(8),
+                    alike: BIT(0) | BIT(2),
+                };
+            }
+            ext::TO_KEY => return ExtJit::Pass { reg: a, tags: 1 << 4 | 1 << 6, // Num, Str
+                writes: range(a, 1) },
+            ext::LOAD_LOCAL | ext::LOAD_NAME => range(a, 1),
             ext::LOAD_NAME_CALL => range(a, 2),
             ext::STORE_NAME => range(a, 1),
             op if (ext::BIT..ext::BIT_END).contains(&op) => {
@@ -413,6 +444,19 @@ impl Lang for JsLang {
 
     const JIT_RESOLVE: Option<unsafe extern "C" fn(*const u8) -> *const u8> = Some(resolve_direct);
 
+    #[cfg(feature = "jit")]
+    const JIT_ELEM: Option<ElemSpec> = Some(ElemSpec {
+        get: elem_get,
+        set_num: Some(elem_set_num),
+        words: PackFns::of::<crate::value::JsPack>(),
+    });
+
+    #[cfg(feature = "jit")]
+    const JIT_FIELD: Option<IcFieldSpec<crate::bytecode::IcState>> = Some(IcFieldSpec {
+        get: field_get,
+        words: PackFns::of::<crate::value::JsPack>(),
+    });
+
     fn call_native(&mut self, _: &mut JsThread, _: NativeCall) -> Result<NativeRet, Value> {
         Err(self.vm_error(VmError::BadOp(lumen_vm::bytecode::Op::Call as u8)))
     }
@@ -450,6 +494,36 @@ impl Lang for JsLang {
         let r = self.0.gc_check();
         self.lift(r)
     }
+}
+
+/// `Lang::JIT_ELEM`: dense elements of plain arrays and ordinary objects (the engine's layout
+/// emitters).
+#[cfg(feature = "jit")]
+fn elem_get(fb: &mut lumen_codegen::FunctionBuilder<'_>, obj: lumen_codegen::Value, idx: lumen_codegen::Value, miss: lumen_codegen::Block) -> lumen_codegen::Value {
+    crate::bytecode::jit::layout::elem_get_word(fb, obj, idx, miss)
+}
+
+/// `Lang::JIT_FIELD`: the engine's property-IC emitter over the site's cache state.
+#[cfg(feature = "jit")]
+fn field_get(
+    fb: &mut lumen_codegen::FunctionBuilder<'_>,
+    ic: &crate::bytecode::IcState,
+    obj: lumen_codegen::Value,
+    miss: lumen_codegen::Block,
+) -> Option<lumen_codegen::Value> {
+    let ic = crate::bytecode::jit::layout::prop_ic_of(ic)?;
+    Some(crate::bytecode::jit::layout::prop_word(fb, obj, &ic, miss))
+}
+
+#[cfg(feature = "jit")]
+fn elem_set_num(
+    fb: &mut lumen_codegen::FunctionBuilder<'_>,
+    obj: lumen_codegen::Value,
+    idx: lumen_codegen::Value,
+    n: lumen_codegen::Value,
+    miss: lumen_codegen::Block,
+) {
+    crate::bytecode::jit::layout::elem_set_num(fb, obj, idx, n, miss)
 }
 
 /// `Lang::JIT_RESOLVE`: the closure native code calls directly for the value at `v`.

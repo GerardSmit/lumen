@@ -860,6 +860,7 @@ pub(crate) fn array_len_i64(
 /// `ic_shape_probe` relies on the same fact). Prototype hits (`depth` 1-3) are baked for reads
 /// only, as the shapes of every level from the receiver to the holder: a match of each
 /// intermediate level proves it still lacks the name.
+#[derive(Default)]
 pub(crate) struct PropIc {
     ways: Vec<(u32, u32)>,
     /// Prototype hits: `(shapes, receiver first and holder last; the holder's entry slot)`.
@@ -890,11 +891,37 @@ pub(crate) fn site_unrun(chunk: &Chunk, cache: u32) -> bool {
 /// `cache` must be a property-access site's cache (`GetProp`), which owns `PROP_IC_WAYS`
 /// consecutive cells: a neighbouring site's cell would name a different property.
 pub(crate) fn prop_ic(chunk: &Chunk, cache: u32) -> Option<PropIc> {
-    let mut ways: Vec<(u32, u32)> = Vec::new();
-    let mut proto: Vec<(Vec<u32>, u32)> = Vec::new();
-    let mut absent: Vec<(Vec<u32>, bool)> = Vec::new();
+    let mut ic = PropIc::default();
     for k in 0..PROP_IC_WAYS {
-        let st = chunk.caches.peek(cache as usize + k)?;
+        ic.add(&chunk.caches.peek(cache as usize + k)?);
+    }
+    ic.nonempty()
+}
+
+/// The [`PropIc`] of one cache state.
+pub(crate) fn prop_ic_of(st: &crate::bytecode::IcState) -> Option<PropIc> {
+    let mut ic = PropIc::default();
+    ic.add(st);
+    ic.nonempty()
+}
+
+/// The NaN-boxed word of `v.<prop>` via the baked IC: a borrowed data property (the guards of
+/// [`prop_get`]).
+pub(crate) fn prop_word(fb: &mut FunctionBuilder, v: IrValue, ic: &PropIc, miss: Block) -> IrValue {
+    let Some(l) = layout() else {
+        always_miss(fb, miss);
+        return fb.iconst(Type::I64, 0);
+    };
+    prop_word_l(fb, l, v, ic, miss)
+}
+
+impl PropIc {
+    fn nonempty(self) -> Option<PropIc> {
+        (!self.ways.is_empty() || !self.proto.is_empty() || !self.absent.is_empty()).then_some(self)
+    }
+
+    fn add(&mut self, st: &crate::bytecode::IcState) {
+        let (ways, proto, absent) = (&mut self.ways, &mut self.proto, &mut self.absent);
         // Exactly 0-3: no `IC_ARR_KEYCHK` (array holder) or `IC_GETTER`, and not EMPTY /
         // ABSENT / CREATE.
         let mids = match st.depth {
@@ -921,11 +948,6 @@ pub(crate) fn prop_ic(chunk: &Chunk, cache: u32) -> Option<PropIc> {
             }
         }
     }
-    (!ways.is_empty() || !proto.is_empty() || !absent.is_empty()).then_some(PropIc {
-        ways,
-        proto,
-        absent,
-    })
 }
 
 /// `v.<prop>` via the baked IC: guard `v` is an object with the IC's shape and read the data

@@ -901,8 +901,11 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             Op::GetIndex if self.get_index_inlines(insn) => self.get_index_inline(pc, insn)?,
             Op::SetIndex if self.set_index_inlines(insn) => self.set_index_inline(pc, insn)?,
+            Op::GetIndex if self.get_index_elem_inlines(insn) => self.get_index_elem(pc, insn)?,
+            Op::SetIndex if self.set_index_elem_inlines(insn) => self.set_index_elem(pc, insn)?,
             Op::Len if self.len_inlines(insn) => self.len_inline(pc, insn)?,
             Op::GetField if self.get_field_inlines(insn) => self.get_field_inline(pc, insn)?,
+            Op::GetField if self.ic_field_inlines(insn) => self.ic_field_get(pc, insn)?,
             Op::SetField if self.set_field_inlines(insn) => self.set_field_inline(pc, insn)?,
             Op::GetUpvalCell | Op::SetUpvalCell | Op::NewCell | Op::GetCell | Op::SetCell | Op::NewClosure
             | Op::GetGlobal | Op::SetGlobal | Op::GetIndex | Op::SetIndex | Op::GetField | Op::SetField
@@ -1042,7 +1045,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let n = self.vars.len();
                 let mut s = RegSet::default();
                 let hi = if b == 0 { n } else { a + b };
-                for r in a..hi.min(n) {
+                for r in a - usize::from(L::CALL_RECEIVER && a > 0)..hi.min(n) {
                     s.insert(r);
                 }
                 self.sync_set(&s);
@@ -1280,9 +1283,126 @@ impl<L: Lang> Tr<'_, '_, L> {
         match L::jit_ext(insn) {
             ExtJit::Deopt => self.exit(pc, EXIT_RESUME),
             ExtJit::Int32 { op, dst, x, y } => self.int32(pc, insn, op, dst, x as usize, y as usize)?,
+            ExtJit::Equal { dst, x, y, negate, identity, alike } => {
+                self.equal(pc, insn, dst, x as usize, y as usize, negate, identity, alike)?
+            }
+            ExtJit::Pass { reg, tags, writes } => self.pass(pc, insn, reg as usize, tags, writes)?,
             ExtJit::Call { writes, branch } => self.ext_call(pc, insn, writes, branch)?,
         }
         Ok(())
+    }
+
+    /// An [`ExtJit::Equal`] of two boxed registers inline (see there), else the helper.
+    #[allow(clippy::too_many_arguments)]
+    fn equal(&mut self, pc: usize, insn: &Insn, dst: u8, x: usize, y: usize, negate: bool, identity: u64, alike: u64) -> Result<(), String> {
+        let writes = Some((dst, 1));
+        if self.vars[x].is_some() || self.vars[y].is_some() {
+            return self.ext_call(pc, insn, writes, None);
+        }
+        self.boxed(dst as usize)?;
+        let alike_b = self.fb.create_block();
+        let rest = self.fb.create_block();
+        let cmp = self.fb.create_block();
+        let num_b = self.fb.create_block();
+        let other = self.fb.create_block();
+        let bool_b = self.fb.create_block();
+        let word_b = self.fb.create_block();
+        let done = self.fb.create_block();
+        let e = self.fb.append_block_param(done, Type::I32);
+        let slow = self.fb.create_block();
+        let join = self.fb.create_block();
+        let tx = self.tag(x);
+        let ty = self.tag(y);
+        let ax = self.in_mask(alike, tx);
+        let ay = self.in_mask(alike, ty);
+        let any = self.fb.binary(BinaryOp::Bor, ax, ay);
+        self.fb.brif(any, alike_b, &[], rest, &[]);
+
+        self.fb.switch_to_block(alike_b);
+        let both = self.fb.binary(BinaryOp::Band, ax, ay);
+        self.fb.jump(done, &[both]);
+
+        self.fb.switch_to_block(rest);
+        let same = self.fb.icmp(IntCC::Eq, tx, ty);
+        let idt = self.in_mask(identity, tx);
+        let ok = self.fb.binary(BinaryOp::Band, same, idt);
+        self.fb.brif(ok, cmp, &[], slow, &[]);
+
+        self.fb.switch_to_block(cmp);
+        let isn = self.is_tag(tx, self.spec.num_tag);
+        self.fb.brif(isn, num_b, &[], other, &[]);
+        self.fb.switch_to_block(num_b);
+        let (fx, fy) = (self.payload_f64(x), self.payload_f64(y));
+        let r = self.fb.fcmp(FloatCC::Eq, fx, fy);
+        self.fb.jump(done, &[r]);
+
+        self.fb.switch_to_block(other);
+        let isb = self.is_tag(tx, <L::Value as VmValue>::BOOL_TAG);
+        self.fb.brif(isb, bool_b, &[], word_b, &[]);
+        self.fb.switch_to_block(bool_b);
+        let s = self.slots();
+        let bx = self.fb.load(MemKind::I32U8, s, Self::roff(x) + BOOL);
+        let by = self.fb.load(MemKind::I32U8, s, Self::roff(y) + BOOL);
+        let r = self.fb.icmp(IntCC::Eq, bx, by);
+        self.fb.jump(done, &[r]);
+        self.fb.switch_to_block(word_b);
+        let s = self.slots();
+        let wx = self.fb.load(MemKind::I64, s, Self::roff(x) + PAYLOAD);
+        let wy = self.fb.load(MemKind::I64, s, Self::roff(y) + PAYLOAD);
+        let r = self.fb.icmp(IntCC::Eq, wx, wy);
+        self.fb.jump(done, &[r]);
+
+        self.fb.switch_to_block(done);
+        let v = if negate {
+            let one = self.i32c(1);
+            self.fb.binary(BinaryOp::Bxor, e, one)
+        } else {
+            e
+        };
+        self.drop_reg(dst as usize);
+        self.raw_bool(dst as usize, v);
+        self.fb.jump(join, &[]);
+
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        self.ext_call(pc, insn, writes, None)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
+        Ok(())
+    }
+
+    /// An [`ExtJit::Pass`]: nothing when `R(reg)`'s tag is in `tags`, else the helper.
+    fn pass(&mut self, pc: usize, insn: &Insn, reg: usize, tags: u64, writes: Option<(u8, u8)>) -> Result<(), String> {
+        match self.vars[reg] {
+            Some(_) => {
+                let t = match self.kind(reg) {
+                    Kind::Num => self.spec.num_tag,
+                    Kind::Int => self.int_tag(),
+                    _ => <L::Value as VmValue>::BOOL_TAG,
+                };
+                if tags >> t & 1 != 0 {
+                    return Ok(());
+                }
+                self.ext_call(pc, insn, writes, None)
+            }
+            None => {
+                let slow = self.fb.create_block();
+                let join = self.fb.create_block();
+                let t = self.tag(reg);
+                let ok = self.in_mask(tags, t);
+                self.fb.brif(ok, join, &[], slow, &[]);
+                self.fb.switch_to_block(slow);
+                self.fb.mark_cold();
+                self.ext_call(pc, insn, writes, None)?;
+                if !self.fb.is_filled() {
+                    self.fb.jump(join, &[]);
+                }
+                self.fb.switch_to_block(join);
+                Ok(())
+            }
+        }
     }
 
     /// An [`ExtJit::Int32`]: inline for two numbers, else the extension op's helper.

@@ -13,7 +13,7 @@
 
 use std::cell::Cell;
 
-use super::jit::{ExtJit, JitMode, JitSpec, TableSpec};
+use super::jit::{ElemSpec, ExtJit, IcFieldSpec, JitMode, JitSpec, TableSpec};
 use super::op::{ArithOp, CmpOp, Op};
 use super::{Closure, Insn, Proto, Thread};
 use crate::exec::{IcSlot, Suspend};
@@ -543,6 +543,11 @@ pub trait Lang: Sized + 'static {
     /// The tables native code indexes inline (see [`TableSpec`]); `None` runs every table op
     /// through its helper.
     const JIT_TABLE: Option<TableSpec> = None;
+    /// Element access the language emits as IR (see [`ElemSpec`]); `None` leaves element ops
+    /// to `JIT_TABLE` or their helpers.
+    const JIT_ELEM: Option<ElemSpec> = None;
+    /// Field reads the language emits as IR from the site cache (see [`IcFieldSpec`]).
+    const JIT_FIELD: Option<IcFieldSpec<Self::Ic>> = None;
     /// The closure native code calls directly for the value at the address (a function value
     /// of `JitSpec::call`'s tag), or null for "make the call through the interpreter's
     /// semantics": for languages whose closures sit at no fixed offset from the handle. It
@@ -553,6 +558,15 @@ pub trait Lang: Sized + 'static {
     fn jit_mode(&self) -> JitMode {
         JitMode::from_env()
     }
+    /// The registers extension instruction `insn` of `p` reads, as up to two `(first, count)`
+    /// ranges; `None` (the default): every register. Native code takes registers outside them
+    /// as dead at the instruction.
+    fn jit_ext_reads(p: &Proto<Self>, insn: &Insn) -> Option<[(u8, u8); 2]> {
+        let _ = (p, insn);
+        None
+    }
+    /// A call also reads the register below its function (a receiver the language passes there).
+    const CALL_RECEIVER: bool = false;
     /// How native code runs extension instruction `insn`; the default exits to the
     /// interpreter at its pc.
     fn jit_ext(insn: &Insn) -> ExtJit {

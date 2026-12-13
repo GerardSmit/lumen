@@ -44,6 +44,8 @@ pub(crate) mod ext {
     /// instance in `R(A)` for that call; any other construct runs here, its result in `R(A)`,
     /// and continues after the call.
     pub(crate) const NEW_PREP: u8 = BIT_END + 3;
+    /// `ToPropKeyLocal` at the aux pc on the key `R(A)` (operands like [`OP`]).
+    pub(crate) const TO_KEY: u8 = BIT_END + 4;
 }
 
 /// The bitwise operators of [`ext::BIT`]`..`, in opcode order.
@@ -689,6 +691,7 @@ impl T<'_> {
                 self.call(a, argc as u8, pc);
                 debug_assert_eq!(self.b.pc(), after);
             }
+            Op::ToPropKeyLocal(_) => self.ext(ext::TO_KEY, top(1), 1, 1, pc),
             Op::Return => {
                 self.b.abc(V::Return, top(1), 2, 0);
             }
