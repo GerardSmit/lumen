@@ -44,10 +44,11 @@ impl Interp {
 
     /// Run the shared body of generator `g` (its frame moved out by `begin`): deliver `send`
     /// or raise `throw` at the suspension point, then park the frame or finish the generator.
-    pub(crate) fn resume_shared(&mut self, g: &Obj, mut frame: Frame, send: Option<Value>, throw: Option<Obj>) -> R<GenResult> {
+    pub(crate) fn resume_shared(&mut self, g: &Obj, mut frame: Box<Frame>, send: Option<Value>, throw: Option<Obj>) -> R<GenResult> {
         let Kind::Generator(gd) = &g.kind else { unreachable!() };
         let tp: *mut PyThread = &mut **frame.sh.as_mut().expect("a shared generator body");
-        // SAFETY: the thread is boxed in `frame`, which lives until this call parks or drops it.
+        // SAFETY: the thread is boxed in `frame`, which lives until this call parks or drops it
+        // (moving the box does not move the thread).
         let th = unsafe { &mut *tp };
         if let Some(v) = send {
             th.deliver_resume(std::slice::from_ref(&v));
@@ -64,7 +65,7 @@ impl Interp {
             let event = if throw.is_some() { crate::trace::ev::PY_THROW } else { crate::trace::ev::PY_RESUME };
             if let Err(e) = self.shared_gen_event(th, event, None) {
                 self.pop_seg();
-                gd.park(Box::new(frame));
+                gd.park(frame);
                 return Err(e);
             }
         }
@@ -78,7 +79,7 @@ impl Interp {
         self.pop_seg();
         let out = match r {
             Ok(Exit::Suspend(Suspend::Yield(v) | Suspend::Await(v))) => {
-                gd.park(Box::new(frame));
+                gd.park(frame);
                 Ok(GenResult::Yield(v))
             }
             Ok(Exit::Suspend(_)) => unreachable!("Python bodies suspend only by yielding"),
@@ -109,7 +110,7 @@ impl Interp {
         let Kind::Generator(gd) = &g.kind else { unreachable!() };
         let th = frame.sh.as_deref().expect("a shared generator body");
         let Some((a, exit)) = yield_from_at(th) else {
-            return self.resume_shared(g, *frame, None, Some(exc));
+            return self.resume_shared(g, frame, None, Some(exc));
         };
         let base = th.frames().next().map_or(0, |f| f.base);
         let sub = th.slot(base + a).clone();
@@ -128,9 +129,9 @@ impl Interp {
                     *r = v;
                 }
                 th.set_parked_pc(exit);
-                self.resume_shared(g, *frame, None, None)
+                self.resume_shared(g, frame, None, None)
             }
-            Err(e) => self.resume_shared(g, *frame, None, Some(e)),
+            Err(e) => self.resume_shared(g, frame, None, Some(e)),
         }
     }
 

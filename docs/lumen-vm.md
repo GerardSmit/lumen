@@ -418,7 +418,10 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
     the inline frame push a bound call runs `FrameLeaves::enter(lang, words, regs, nargs)` in
     place of `Lang::frame_enter`, and a native return runs `FrameLeaves::leave(lang, regs,
     ret)` in place of `frame_leave`; either declines (nonzero, nothing changed) to the generic
-    path. `ExtJit::LeafBranch`'s leaf may return 2: done, and take the branch. An
+    path. `ExtJit::LeafBranch`'s leaf may return 2: done, and take the branch. The op's
+    helper runs right after a leaf declines, so a leaf may also decline after doing work the
+    helper finishes (an error it parked), and run code that leaves the thread's slots alone
+    (see `ExtLeaf`). An
     `ExtJit::Store` whose inline store misses (or has none) tries `ExtStore::leaf` before the
     helper.
   - *Equality by tags.* `Lang::JIT_EQ: Option<EqSpec>` describes what `Lang::equals` decides
@@ -855,9 +858,17 @@ positions.
 - **JIT.** `JitSpec`: nil tag 0 (`Unbound`), int tag 5, float tag 6, tags 0..=6 trivial,
   objects (`Gc<Object>`) refcounted inline (`u32` strong count, sticky), IEEE `+ - *`;
   `jit_ext` gives the register writes of the common ext ops. Leaves (`shared/leaf.rs`):
-  `FOR_ITER` over built-in list, tuple and range iterators steps inline
-  (`ExtJit::LeafBranch`, new: a leaf for an op that may branch, the helper taking the exit),
-  and the bitwise operators on two `int`s run inline (`ExtJit::Leaf`). Generator bodies never
+  `FOR_ITER` is an `ExtJit::LeafBranch` (a leaf for an op that may branch): built-in list,
+  tuple and range iterators with an item left step inline; every other iterator (generators,
+  `map`, `filter`, `zip`, `enumerate`, user `__next__`) steps through `Interp::iter_step` from
+  the leaf, which also takes the loop exit, so a loop over a generator resumes the body
+  without `h_ext` / `Lang::ext` / `run_ext`. That step runs Python code on threads of its own,
+  which leave the frame's registers alone (the leaf contract allows it, see `ExtLeaf`); the
+  leaf saves the frame's pc first (stack walkers), and an error is parked in
+  `State::leaf_err` for the helper, which native code calls next, to raise from the op. The
+  bitwise operators on two `int`s run inline (`ExtJit::Leaf`). Generator resumes keep the
+  body's frame in its box (no move per item), and `map` / `filter` call a Python function
+  whose parameters the arguments fill exactly without the binder (`Interp::call_pos`). Generator bodies never
   compile (they park at every `yield`, which native code exits for). Compiled Python functions
   call each other directly (`CallSpec` on object values, `JIT_RESOLVE` asking `callee`; the
   direct path guards `Lang::BIND_ARGS` callees to an exact argument count and no `Proto::bind`).
@@ -892,10 +903,8 @@ positions.
   cached entry position being live and holding the very `str` object of the name; a store
   resets the dict's PEP 509 version. Field offsets of `Object` / `PyDict` / `RefCell`
   are measured once from live objects (`note_layout`). The other cached ops go through the
-  fast-hook leaves (`JIT_FAST_HOOKS`), which write back only their operands. The JIT stays
-  off unless `LUMEN_VM_JIT` is set: `FOR_ITER` over iterators the leaf does not step
-  (generators, `map`) pays about 25 ns more per item through `h_ext` than the interpreter's
-  dispatch of the same op (see the table below).
+  fast-hook leaves (`JIT_FAST_HOOKS`), which write back only their operands. The JIT is on by
+  default (`Lang::jit_mode`'s default, `LUMEN_VM_JIT=0` turns it off).
 - **Tracing and debugging** (`shared/trace.rs`). Python's trap op is `Lang::DEBUG_TRAP`, and its
   twins are the generic debugging twins (`debug::twin`, `Lang::twin_data` remaps the pc map,
   in-place marks and dead-register table): one trap op and one twin per prototype whether
@@ -949,9 +958,10 @@ gc 0.94-1.00, gen 0.99-1.12 (single outliers higher), loop 0.67-0.76, meth 0.87-
 0.98-1.09. Micro-benchmarks: builtin global reads 0.39, discarded call results 0.64,
 `len` 0.74-0.82, calls with defaults and keywords 0.57, `__init__` from a type call 0.99-1.00,
 callbacks from natives (`map(f, ...)`) 0.97, a `for` over a generator or `map` 1.08-1.25. The
-JIT wins where loops, arithmetic, attributes, globals and Python calls dominate; it still
-loses on loops over generators and other non-builtin iterators (see "Remaining"), so it
-stays opt-in.
+JIT wins where loops, arithmetic, attributes, globals and Python calls dominate. Those
+`for` loops lost because `FOR_ITER` over iterators the leaf did not step went through
+`h_ext` (about 25 ns more per item than the interpreter's dispatch of the op); the leaf now
+steps every iterator, and the JIT is on by default.
 
 Correctness gate: `cargo test -p lumen-py --test corpus` fails the same 17 platform-only
 scripts on Windows with the shared loop and with `LUMEN_VM_JIT=eager`.
@@ -971,15 +981,6 @@ and frame objects use: code, globals, locals, cells, position, the trace fields 
 generator's parked thread.
 
 ### Remaining
-- JIT, before it can default on: `FOR_ITER` over iterators the leaf does not step
-  (generators, `map`, `zip`, user iterators) costs about 25 ns more per item from native code
-  (`ext_call` → `h_ext` → `Lang::ext`) than the interpreter's dispatch of the same op, so a
-  loop over a generator stays 7-20% slower with the JIT on. The cost is in that round trip
-  itself (a loop body of ten integer ops over the same iterator runs at 0.54 of the
-  interpreter), not in write-back, which is now limited to the op's operands and the frame's
-  locals; it was not pinned down without a profiler. A leaf stepping shared generators
-  (resuming the body on its own thread without the helper's set-up) or a cheaper `h_ext`
-  entry would close it.
 - Windows-only corpus gaps are platform modules (`_socket`, `os.WNOHANG`, POSIX-only
   `osmods`).
 ## Phases

@@ -50,6 +50,7 @@ On the shared core today:
 Python runs on the shared register bytecode, loop and JIT; the stack VM it started with is gone.
 The translation, attribute caches, tracing and the JIT status are described in
 [../lumen-vm.md](../lumen-vm.md#python-on-the-shared-loop).
+The JIT is on by default; `LUMEN_VM_JIT=0` (or `off`) runs everything interpreted, `eager` compiles every function at its first entry.
 
 Python-specific semantics stay in `lumen-py`: the object model (`types.rs`, `object.rs`, dunder
 dispatch in `ops.rs`), integers (`pyint.rs`), exceptions and tracebacks, the code-point string
@@ -104,8 +105,6 @@ than the current VM. The heap and collector move was a replacement of Python's o
 - Modules without support: `_tkinter`, `_ctypes`, `_curses`, `_dbm`/`_gdbm`, `_sqlite3`, and
   platform modules that do not apply (`winreg`, `_winapi`, ...), as the CPython runner reports.
 - `dir_fd` is emulated through the directory path (racy); real `*at` calls are needed.
-- The JIT (shared loop only) is opt-in (`LUMEN_VM_JIT`): it is still slower than the
-  interpreter on attribute- and call-heavy code.
 
 ## CLI
 

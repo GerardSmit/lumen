@@ -252,6 +252,9 @@ impl Interp {
                 set!(a, v);
             }
             FOR_ITER => {
+                if let Some(e) = self.sh.leaf_err.take() {
+                    return Err(e);
+                }
                 let it = r(th, b);
                 match t!(self.iter_step(&it)) {
                     Some(v) => set!(a, v),

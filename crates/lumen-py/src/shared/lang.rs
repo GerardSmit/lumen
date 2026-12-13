@@ -8,7 +8,7 @@ use std::cell::Cell;
 use lumen_vm::bytecode::{
     ArithOp, CallOther, Callee, Closure, CmpOp, ExtCtx, ExtFlow, Lang, NativeCall, NativeRet, Site, Thread, VmError,
 };
-use lumen_vm::bytecode::jit::{CallSpec, ExtJit, IntDivSpec, IntRound, JitMode, JitSpec, RcSpec, Truth};
+use lumen_vm::bytecode::jit::{CallSpec, ExtJit, IntDivSpec, IntRound, JitSpec, RcSpec, Truth};
 use lumen_vm::bytecode::Insn;
 use lumen_vm::exec::IcSlot;
 use lumen_vm::heap::GcBox;
@@ -133,19 +133,6 @@ impl Lang for Interp {
     const JIT_FAST_HOOKS: bool = true;
     const JIT_SLOT_FIELD: Option<lumen_vm::bytecode::jit::SlotSpec<PyIc>> = Some(super::jit_field::SPEC);
     const JIT_SLOT_GLOBAL: Option<lumen_vm::bytecode::jit::SlotSpec<PyIc>> = Some(super::global_ic::SPEC);
-
-    /// Off unless `LUMEN_VM_JIT` asks for it: attribute, method and native-call sites run
-    /// through helpers that write every register back first (`JIT_FRAME_VISIBLE`), which costs
-    /// more than the interpreter's inline caches, so attribute- and call-heavy code runs slower
-    /// compiled. Python objects have no IR field emitter (`JIT_FIELD`) yet.
-    fn jit_mode(&self) -> JitMode {
-        static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *SET.get_or_init(|| std::env::var_os("LUMEN_VM_JIT").is_some()) {
-            JitMode::from_env()
-        } else {
-            JitMode::Off
-        }
-    }
 
     /// Frame introspection reads the locals and cells (`shared_snapshot`), not the operand stack.
     fn jit_visible(p: &lumen_vm::bytecode::Proto<Self>) -> usize {
