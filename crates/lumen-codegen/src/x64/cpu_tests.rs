@@ -521,6 +521,54 @@ fn branches_on_combined_compares_test_twice_without_setcc() {
     }
 }
 
+/// A conditional branch over an empty forwarding block (a split critical edge laid out right
+/// after it) is one `jcc` to the destination; the empty block emits nothing.
+#[test]
+fn empty_forwarding_blocks_emit_nothing() {
+    let mut f = Function::new("fwd", Signature::new(vec![Type::I64; 3], vec![Type::I64]));
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let p = b.block_params(entry).to_vec();
+    let empty = b.create_block();
+    let work = b.create_block();
+    let join = b.create_block();
+    let four = b.iconst(Type::I64, 4);
+    let c = b.icmp(IntCC::Ult, p[0], four);
+    b.brif(c, empty, &[], work, &[]);
+    b.switch_to_block(empty);
+    b.jump(join, &[]);
+    b.switch_to_block(work);
+    let one = b.iconst(Type::I64, 1);
+    let s = b.binary(BinaryOp::Ushr, p[1], p[0]);
+    let t = b.binary(BinaryOp::Band, s, one);
+    b.store(MemKind::I64, p[2], t, 0);
+    b.jump(join, &[]);
+    b.switch_to_block(join);
+    let k = b.iconst(Type::I64, 9);
+    b.ret(&[k]);
+    b.finish();
+    for abi in [regs::win64(), regs::sysv()] {
+        let compiled = compile(
+            &f,
+            &Config {
+                abi,
+                features: Features::default(),
+                traps: None,
+            },
+        )
+        .unwrap();
+        let (jmp, jcc, _) = branches(&compiled.code);
+        assert_eq!((jmp, jcc), (0, 1), "{:02x?}", compiled.code);
+        let memory = crate::jitmem::ExecMemory::new(&compiled.code).unwrap();
+        let mut slot = 0u64;
+        let out = &mut slot as *mut u64 as u64;
+        assert_eq!(unsafe { invoke(memory.as_ptr(), abi, [2, 0xff, out]) }, 9);
+        assert_eq!(slot, 0);
+        assert_eq!(unsafe { invoke(memory.as_ptr(), abi, [5, 0x20, out]) }, 9);
+        assert_eq!(slot, 1);
+    }
+}
+
 /// Additions whose operands stay live are three-operand `lea`s, wrapping like `add`.
 #[test]
 fn adds_with_live_operands_use_lea_and_wrap() {

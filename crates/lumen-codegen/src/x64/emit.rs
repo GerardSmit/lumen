@@ -101,6 +101,8 @@ pub struct Emitter<'a> {
     /// Where a branch to each block really goes: through blocks that hold nothing but a jump
     /// without arguments (split critical edges, emptied blocks) to the first that does more.
     fwd: Vec<usize>,
+    /// The block emitted after the current one (fallthrough target).
+    next: usize,
     trap_labels: Vec<(u32, Label)>,
     consts: Vec<(u64, u64, Label)>,
     tables: Vec<(Label, Vec<usize>)>,
@@ -141,13 +143,18 @@ impl<'a> Emitter<'a> {
         let fwd = (0..code.blocks.len())
             .map(|b| {
                 let mut t = b;
-                for _ in 0..8 {
+                for _ in 0..code.blocks.len() {
                     match hop(t) {
                         Some(n) if n != b => t = n,
                         _ => break,
                     }
                 }
-                t
+                // A cycle of empty blocks (an empty infinite loop) stays as it is.
+                if hop(t).is_some() {
+                    b
+                } else {
+                    t
+                }
             })
             .collect();
         Emitter {
@@ -159,6 +166,7 @@ impl<'a> Emitter<'a> {
             a,
             blocks,
             fwd,
+            next: 0,
             trap_labels: Vec::new(),
             consts: Vec::new(),
             tables: Vec::new(),
@@ -375,8 +383,17 @@ impl<'a> Emitter<'a> {
         mut self,
     ) -> Result<(Vec<u8>, Vec<bool>, Vec<Reloc>, Vec<Reloc>, Vec<u8>, Vec<u8>), String> {
         self.prologue();
-        for bi in 0..self.code.blocks.len() {
+        let nb = self.code.blocks.len();
+        // Forwarding blocks emit nothing: every branch to one goes to its destination, and a
+        // block falls through only into the next block that is emitted.
+        let skip: Vec<bool> = (0..nb).map(|b| b != 0 && self.fwd[b] != b).collect();
+        for bi in 0..nb {
             let l = self.blocks[bi];
+            if skip[bi] {
+                self.a.bind(l);
+                continue;
+            }
+            self.next = (bi + 1..nb).find(|&b| !skip[b]).unwrap_or(nb);
             if self.alignment > 1
                 && self.code.blocks.iter().enumerate().any(|(from, block)| {
                     from >= bi
@@ -423,7 +440,7 @@ impl<'a> Emitter<'a> {
             self.a.align(4, 0xcc);
             self.a.bind(table);
             for t in targets {
-                let tl = self.blocks[t];
+                let tl = self.blocks[self.fwd[t]];
                 self.a.table_entry(tl, table);
             }
         }
@@ -1119,7 +1136,7 @@ impl<'a> Emitter<'a> {
                     .collect();
                 self.parallel(moves);
                 let ti = self.fwd[*target];
-                if *target != bi + 1 && ti != bi + 1 {
+                if ti != self.next {
                     let l = self.blocks[ti];
                     self.a.jmp(l);
                 }
@@ -1129,16 +1146,16 @@ impl<'a> Emitter<'a> {
                 taken,
                 not_taken,
             } => {
-                let next = bi + 1;
+                let next = self.next;
                 let (ti, ni) = (self.fwd[*taken], self.fwd[*not_taken]);
                 let (t, n) = (self.blocks[ti], self.blocks[ni]);
                 if ti == ni {
-                    if ti != next && *taken != next {
+                    if ti != next {
                         self.a.jmp(t);
                     }
-                } else if ni == next || *not_taken == next {
+                } else if ni == next {
                     self.jcc_to(*cc, t);
-                } else if ti == next || *taken == next {
+                } else if ti == next {
                     self.jcc_to(cc.invert(), n);
                 } else {
                     self.jcc_to(*cc, t);
@@ -1156,7 +1173,7 @@ impl<'a> Emitter<'a> {
             } => {
                 let i = self.r(*index);
                 self.a.alu_imm(false, 7, RM::Reg(i), targets.len() as i32);
-                let dl = self.blocks[*default];
+                let dl = self.blocks[self.fwd[*default]];
                 self.a.jcc(CC::AE.code(), dl);
                 let table = self.a.new_label();
                 // lea r11, [rip + table]; movsxd r10, [r11 + i*4]; add r10, r11; jmp r10
