@@ -26,6 +26,9 @@ py-stdlib-comments = []
 # Embed no stdlib: read it from a directory at run time (`LUMEN_PY_STDLIB`, or
 # `frozen::set_external_dir`).
 py-stdlib-external = []
+# Run Python on the shared register bytecode, loop and JIT (`lumen_vm::bytecode`) when
+# `LUMEN_PY_LOOP=shared` is set (see docs/lumen-vm.md).
+shared-loop = []
 
 [lints]
 workspace = true

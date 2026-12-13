@@ -695,6 +695,15 @@ impl Interp {
         back.unwrap_or(Value::None)
     }
 
+    /// A frame object over a frame that is not on the legacy stack (a shared frame's
+    /// snapshot), chained to `back`.
+    pub fn snapshot_frame_object(&self, fr: Frame, back: Option<Value>) -> Value {
+        let mut data = FrameObj::of(&fr);
+        data.back = back;
+        data.dead = Some(Box::new(fr));
+        new_opaque(&self.types.frame, data)
+    }
+
     pub fn dead_frame_object(&self, code: Rc<Code>, globals: Obj, line: u32, lasti: u32) -> Value {
         let data = FrameObj {
             serial: 0,
@@ -796,11 +805,7 @@ impl FrameObj {
     #[getter]
     fn f_back(&self, it: &mut Interp) -> Value {
         if let Some(d) = self.running_at(it) {
-            return if d > 0 {
-                it.frame_object(d - 1)
-            } else {
-                Value::None
-            };
+            return it.legacy_back(d);
         }
         self.back.clone().unwrap_or(Value::None)
     }
@@ -1065,6 +1070,8 @@ impl CodeType {
             doc: c.doc.clone(),
             pyobj: Default::default(),
             info: Default::default(),
+            #[cfg(feature = "shared-loop")]
+            shared: Default::default(),
         };
         let obj = Object::new(Kind::Code(Rc::new(code)));
         it.code_created(&obj);

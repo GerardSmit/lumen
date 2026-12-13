@@ -237,6 +237,9 @@ pub struct Interp {
     pub frame_serial: std::cell::Cell<u64>,
     /// The GIL and the bookkeeping of the interpreter's Python threads (see `threads`).
     pub threads: crate::threads::Threads,
+    /// The shared-loop state (segments of the frame stack, idle threads).
+    #[cfg(feature = "shared-loop")]
+    pub sh: crate::shared::State,
 }
 
 pub enum GenResult {
@@ -316,6 +319,8 @@ impl Interp {
             mon: crate::trace::Monitor::new(),
             frame_serial: std::cell::Cell::new(0),
             threads: Default::default(),
+            #[cfg(feature = "shared-loop")]
+            sh: Default::default(),
         };
         it.bootstrap_types();
         crate::builtins::init(&mut it);
@@ -431,7 +436,11 @@ impl Interp {
     }
 
     pub fn push_frame(&mut self, frame: Frame) -> R<()> {
-        if self.frames.len() >= self.recursion_limit || lumen_common::stack::exhausted() {
+        #[cfg(feature = "shared-loop")]
+        let depth = self.py_depth();
+        #[cfg(not(feature = "shared-loop"))]
+        let depth = self.frames.len();
+        if depth >= self.recursion_limit || lumen_common::stack::exhausted() {
             return Err(self.new_exc_str("RecursionError", "maximum recursion depth exceeded"));
         }
         self.preempt();
@@ -564,7 +573,7 @@ impl Interp {
         }
     }
 
-    fn link_context(&mut self, exc: &Obj) {
+    pub(crate) fn link_context(&mut self, exc: &Obj) {
         let Kind::Exception(d) = &exc.kind else { return };
         {
             let mut d = d.borrow_mut();
@@ -644,6 +653,63 @@ impl Interp {
         let Kind::Str(ax) = &ao.kind else { unreachable!() };
         let grown = PyStr::grown(ax, by);
         Ok(Ok(Value::Obj(Object::new(Kind::Str(grown)))))
+    }
+
+    /// `a + b` for an exact `str` `a` and a `str` `b`, growing `a` in place when this is its only
+    /// reference (the shared loop's `local += x`, which released the local's reference first).
+    #[cfg(feature = "shared-loop")]
+    pub(crate) fn str_append_owned(&mut self, a: Value, b: &Value) -> R<Value> {
+        let (Value::Obj(mut ao), Some(by)) = (a, b.as_pystr()) else {
+            unreachable!("str_append_owned on non-strings")
+        };
+        let Kind::Str(ax) = &ao.kind else { unreachable!() };
+        self.check_str_len(ax.s.len() + by.s.len())?;
+        if let Some(o) = Obj::get_mut(&mut ao) {
+            if let Kind::Str(p) = &mut o.kind {
+                if p.append_in_place(by) {
+                    return Ok(Value::Obj(ao));
+                }
+            }
+        }
+        let Kind::Str(ax) = &ao.kind else { unreachable!() };
+        Ok(Value::Obj(Object::new(Kind::Str(PyStr::grown(ax, by)))))
+    }
+
+    /// The globals of the innermost Python frame.
+    #[cfg(not(feature = "shared-loop"))]
+    pub fn cur_globals(&self) -> Option<Obj> {
+        self.frames.last().map(|f| f.globals.clone())
+    }
+
+    /// Python frames on the stack.
+    #[cfg(not(feature = "shared-loop"))]
+    pub fn py_depth(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// The frame object of the `k`-th frame from the top.
+    #[cfg(not(feature = "shared-loop"))]
+    pub fn py_frame_object(&mut self, k: usize) -> Value {
+        match self.frames.len().checked_sub(1 + k) {
+            Some(d) => self.frame_object(d),
+            None => Value::None,
+        }
+    }
+
+    /// `f_back` of the running frame at depth `d`.
+    #[cfg(not(feature = "shared-loop"))]
+    pub fn legacy_back(&mut self, d: usize) -> Value {
+        if d > 0 {
+            self.frame_object(d - 1)
+        } else {
+            Value::None
+        }
+    }
+
+    /// The innermost frame as a snapshot when it runs on the shared loop.
+    #[cfg(not(feature = "shared-loop"))]
+    pub fn shared_top_snapshot(&self) -> Option<Frame> {
+        None
     }
 
     fn name_err(&mut self, name: &Obj) -> Obj {

@@ -124,6 +124,8 @@ pub enum VmError<'a, V> {
 /// Where a thrown value passes ([`Lang::throw_at`]).
 pub struct Site<'a, L: Lang> {
     pub proto: &'a Proto<L>,
+    /// The function the frame runs.
+    pub closure: &'a Closure<L>,
     /// The instruction (for a caller: its call instruction).
     pub pc: usize,
     /// The frame's own instruction raised it (as opposed to a callee frame it passed up from).
@@ -433,6 +435,18 @@ pub trait Lang: Sized + 'static {
     fn call_other(&mut self, th: &mut Thread<Self>, call: NativeCall) -> Result<CallOther, Self::Value> {
         let f = th.slot(call.func).clone();
         Err(self.vm_error(VmError::NotCallable(&f)))
+    }
+
+    /// Calls of bytecode functions may need their arguments bound ([`Lang::bind_args`]).
+    const BIND_ARGS: bool = false;
+    /// Bind the `call.nargs` arguments of a call of closure `c` (at slots `call.first()..`, the
+    /// top just past them) to exactly `c.proto.nparams` parameter values in the same slots:
+    /// defaults, packed rest arguments, arity errors (Python). Only called with
+    /// [`Lang::BIND_ARGS`], when the prototype asks for it ([`Proto::bind`]) or the argument
+    /// count is not `nparams`; the frame is not pushed yet.
+    fn bind_args(&mut self, th: &mut Thread<Self>, c: &Closure<Self>, call: NativeCall) -> Result<(), Self::Value> {
+        let _ = (th, c, call);
+        Ok(())
     }
 
     // ---- generic for --------------------------------------------------------------------

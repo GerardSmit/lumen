@@ -126,11 +126,11 @@ pub mod sys {
     /// only.
     #[op]
     fn _getframe(it: &mut Interp, #[default(0)] depth: i64) -> R<Value> {
-        let n = it.frames.len() as i64;
+        let n = it.py_depth() as i64;
         if depth < 0 || depth >= n {
             return Err(it.value_error("call stack is not deep enough"));
         }
-        Ok(it.frame_object((n - 1 - depth) as usize))
+        Ok(it.py_frame_object(depth as usize))
     }
 
     /// Return the reference count of object.
@@ -212,11 +212,11 @@ pub mod sys {
         #[default(0)]
         depth: i64,
     ) -> R<Value> {
-        let n = it.frames.len() as i64;
+        let n = it.py_depth() as i64;
         if depth < 0 || depth >= n {
             return Ok(Value::None);
         }
-        let frame = it.frame_object((n - 1 - depth) as usize);
+        let frame = it.py_frame_object(depth as usize);
         let globals = it.get_attr_str(&frame, "f_globals")?;
         match &globals {
             Value::Obj(d) => Ok(dict_get_str(d, "__name__").unwrap_or(Value::None)),

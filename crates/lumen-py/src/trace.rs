@@ -175,6 +175,8 @@ impl Monitor {
         self.union = self.tools.iter().fold(0, |a, t| a | t.events);
         self.locals.retain(|l| l.events.iter().any(|&e| e != 0));
         self.active = self.union != 0 || !self.locals.is_empty();
+        #[cfg(feature = "shared-loop")]
+        crate::shared::note_monitoring(self.active);
     }
 }
 

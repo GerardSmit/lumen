@@ -273,6 +273,14 @@ impl<L: Lang> Thread<L> {
         self.stack[i] = v;
     }
 
+    /// Take the value of register `r` of the innermost frame, leaving the empty value: a slow
+    /// hook releasing the frame's own reference to an operand it holds a copy of, so that copy
+    /// is the only one (Python's `s += x` growing a string in place).
+    pub fn take_reg(&mut self, r: usize) -> L::Value {
+        let base = self.frames.last().expect("a frame").base as usize;
+        std::mem::take(&mut self.stack[base + r])
+    }
+
     /// Slots `i..i + n` at or above the floor, in place (an extension op working on its
     /// frame's registers). Grows the stack to cover them.
     pub fn slots_mut(&mut self, i: usize, n: usize) -> &mut [L::Value] {

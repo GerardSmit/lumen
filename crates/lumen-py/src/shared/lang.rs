@@ -1,0 +1,518 @@
+//! `impl Lang for Interp`: Python's values, fast paths and runtime on the shared loop. Fast
+//! hooks cover exact ints, floats, strings, lists, tuples and globals; everything else calls
+//! the runtime operations the legacy interpreter uses (`binary_op`, `compare_op`, `get_attr`,
+//! `getitem`, `call`, ...).
+
+use std::cell::Cell;
+
+use lumen_vm::bytecode::{
+    ArithOp, CallOther, Callee, Closure, CmpOp, ExtCtx, ExtFlow, Lang, NativeCall, NativeRet, Site, Thread, VmError,
+};
+use lumen_vm::exec::IcSlot;
+
+use super::{globals_of, monitored, PyProto};
+use crate::ast::{BinOp, CmpOp as PyCmp};
+use crate::bytecode::UnOp;
+use crate::object::*;
+use crate::vm::{dict_get_name, dict_set_name, Interp};
+
+/// Per-site inline-cache state (unused cells stay empty).
+#[derive(Clone, Copy, Default)]
+pub struct PyIc(pub u64);
+
+impl IcSlot for PyIc {
+    const EMPTY: Self = PyIc(0);
+}
+
+type Th = Thread<Interp>;
+
+fn binop(op: ArithOp) -> BinOp {
+    match op {
+        ArithOp::Add => BinOp::Add,
+        ArithOp::Sub => BinOp::Sub,
+        ArithOp::Mul => BinOp::Mult,
+        ArithOp::Div => BinOp::Div,
+        ArithOp::IDiv => BinOp::FloorDiv,
+        ArithOp::Mod => BinOp::Mod,
+        ArithOp::Pow => BinOp::Pow,
+    }
+}
+
+fn pycmp(op: CmpOp) -> PyCmp {
+    match op {
+        CmpOp::Eq => PyCmp::Eq,
+        CmpOp::Ne => PyCmp::NotEq,
+        CmpOp::Lt => PyCmp::Lt,
+        CmpOp::Le => PyCmp::LtE,
+        CmpOp::Gt => PyCmp::Gt,
+        CmpOp::Ge => PyCmp::GtE,
+    }
+}
+
+/// An `i64` that converts to `f64` exactly.
+#[inline(always)]
+fn exact_f64(i: i64) -> Option<f64> {
+    const LIM: i64 = 1 << 53;
+    (-LIM..=LIM).contains(&i).then_some(i as f64)
+}
+
+#[inline(always)]
+fn exact_obj(v: &Value) -> Option<&Object> {
+    match v {
+        Value::Obj(o) if o.cls.is_none() => Some(o),
+        _ => None,
+    }
+}
+
+/// `seq[i]` for an index inside `len` (negative from the end).
+#[inline(always)]
+fn index_in(i: i64, len: usize) -> Option<usize> {
+    let j = if i < 0 { i + len as i64 } else { i };
+    (j >= 0 && (j as usize) < len).then_some(j as usize)
+}
+
+fn err(e: Obj) -> Value {
+    Value::Obj(e)
+}
+
+impl Lang for Interp {
+    type Value = Value;
+    type Ic = PyIc;
+    type ProtoData = PyProto;
+
+    const HAS_INT: bool = true;
+    const BIND_ARGS: bool = true;
+    const SAFEPOINTS: bool = true;
+
+    #[inline(always)]
+    fn num(v: &Value) -> Option<f64> {
+        match v {
+            Value::Float(f) => Some(*f),
+            _ => None,
+        }
+    }
+    #[inline(always)]
+    fn from_num(n: f64) -> Value {
+        Value::Float(n)
+    }
+    #[inline(always)]
+    fn int(v: &Value) -> Option<i64> {
+        match v {
+            Value::Int(i) => Some(*i),
+            _ => None,
+        }
+    }
+    #[inline(always)]
+    fn from_int(i: i64) -> Value {
+        Value::Int(i)
+    }
+    #[inline(always)]
+    fn from_bool(b: bool) -> Value {
+        Value::Bool(b)
+    }
+    #[inline(always)]
+    fn trivial(v: &Value) -> bool {
+        !matches!(v, Value::Obj(_))
+    }
+    #[inline(always)]
+    fn is_nil(v: &Value) -> bool {
+        matches!(v, Value::Unbound)
+    }
+
+    #[inline(always)]
+    fn arith_num(op: ArithOp, a: f64, b: f64) -> Option<f64> {
+        match op {
+            ArithOp::Add => Some(a + b),
+            ArithOp::Sub => Some(a - b),
+            ArithOp::Mul => Some(a * b),
+            ArithOp::Div if b != 0.0 => Some(a / b),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn arith_int(op: ArithOp, a: i64, b: i64) -> Option<Value> {
+        match op {
+            ArithOp::Add => a.checked_add(b).map(Value::Int),
+            ArithOp::Sub => a.checked_sub(b).map(Value::Int),
+            ArithOp::Mul => a.checked_mul(b).map(Value::Int),
+            ArithOp::Div if b != 0 => Some(Value::Float(exact_f64(a)? / exact_f64(b)?)),
+            ArithOp::IDiv if b != 0 => {
+                let q = a.checked_div(b)?;
+                Some(Value::Int(if (a % b != 0) && ((a < 0) != (b < 0)) { q - 1 } else { q }))
+            }
+            ArithOp::Mod if b != 0 => {
+                let r = a.checked_rem(b)?;
+                Some(Value::Int(if r != 0 && ((r < 0) != (b < 0)) { r + b } else { r }))
+            }
+            _ => None,
+        }
+    }
+
+    fn arith_slow(&mut self, th: &mut Th, op: ArithOp, a: Value, b: Value) -> Result<Value, Value> {
+        let (inplace, same) = match th.frames().next() {
+            Some(f) => {
+                let start = f.proto.insn_start(f.pc.saturating_sub(1));
+                let inplace = f.proto.data.is_inplace(start);
+                let w = f.proto.code[start];
+                let (ra, rb) = ((w >> 8) as u8 as usize, (w >> 16) as u8 as usize);
+                (inplace, (inplace && ra == rb).then_some(ra))
+            }
+            None => (false, None),
+        };
+        if !inplace {
+            return self.binary_op(binop(op), &a, &b).map_err(err);
+        }
+        // `local += x`: the local's own reference is released first, so a uniquely held `str`
+        // grows in place (the legacy loop's `str_append_in_place`).
+        if let (Some(slot), ArithOp::Add, Value::Obj(ao)) = (same, op, &a) {
+            if let (Kind::Str(ax), Some(by), true) = (&ao.kind, b.as_pystr(), ao.cls.is_none()) {
+                self.check_str_len(ax.s.len() + by.s.len()).map_err(err)?;
+                drop(th.take_reg(slot));
+                return self.str_append_owned(a, &b).map_err(err);
+            }
+        }
+        self.inplace_op(binop(op), a, &b).map_err(err)
+    }
+
+    fn neg_slow(&mut self, _th: &mut Th, a: Value) -> Result<Value, Value> {
+        self.unary_op(UnOp::Neg, &a).map_err(err)
+    }
+
+    #[inline(always)]
+    fn compare_fast(op: CmpOp, a: &Value, b: &Value) -> Option<bool> {
+        match (a, b) {
+            (Value::Int(x), Value::Float(y)) => Some(op.num(exact_f64(*x)?, *y)),
+            (Value::Float(x), Value::Int(y)) => Some(op.num(*x, exact_f64(*y)?)),
+            (Value::Obj(x), Value::Obj(y)) if x.cls.is_none() && y.cls.is_none() => match (&x.kind, &y.kind) {
+                (Kind::Str(p), Kind::Str(q)) => Some(match op {
+                    CmpOp::Eq => p.s == q.s,
+                    CmpOp::Ne => p.s != q.s,
+                    _ => {
+                        let o = lumen_common::smuggle::cmp_code_points(&p.s, &q.s);
+                        match op {
+                            CmpOp::Lt => o.is_lt(),
+                            CmpOp::Le => o.is_le(),
+                            CmpOp::Gt => o.is_gt(),
+                            _ => o.is_ge(),
+                        }
+                    }
+                }),
+                _ => None,
+            },
+            (Value::None, Value::None) => match op {
+                CmpOp::Eq => Some(true),
+                CmpOp::Ne => Some(false),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn compare_slow(&mut self, _th: &mut Th, op: CmpOp, a: Value, b: Value) -> Result<Value, Value> {
+        self.compare_op(pycmp(op), &a, &b).map_err(err)
+    }
+
+    #[inline(always)]
+    fn truthy(v: &Value) -> Option<bool> {
+        match v {
+            Value::Bool(b) => Some(*b),
+            Value::Int(i) => Some(*i != 0),
+            Value::None | Value::Unbound => Some(false),
+            Value::Float(f) => Some(*f != 0.0),
+            Value::Ellipsis => Some(true),
+            Value::NotImplemented => None,
+            Value::Obj(o) => {
+                if o.cls.is_some() {
+                    return None;
+                }
+                match &o.kind {
+                    Kind::Str(s) => Some(s.nchars != 0),
+                    Kind::Tuple(t) => Some(!t.is_empty()),
+                    Kind::List(l) => l.try_borrow().ok().map(|l| !l.is_empty()),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    fn truthy_slow(&mut self, _th: &mut Th, v: Value) -> Result<bool, Value> {
+        self.truthy(&v).map_err(err)
+    }
+
+    fn len_slow(&mut self, _th: &mut Th, v: Value) -> Result<Value, Value> {
+        self.len_of(&v).map(|n| Value::Int(n as i64)).map_err(err)
+    }
+
+    fn concat(&mut self, _th: &mut Th, _first: usize, _n: usize) -> Result<Value, Value> {
+        Err(err(self.new_exc_str("SystemError", "Concat is not a Python op")))
+    }
+
+    #[inline(always)]
+    fn get_index_fast(&mut self, obj: &Value, key: &Value) -> Option<Value> {
+        let Value::Int(i) = key else { return None };
+        let o = exact_obj(obj)?;
+        match &o.kind {
+            Kind::List(l) => {
+                let l = l.try_borrow().ok()?;
+                l.get(index_in(*i, l.len())?).cloned()
+            }
+            Kind::Tuple(t) => t.get(index_in(*i, t.len())?).cloned(),
+            _ => None,
+        }
+    }
+
+    fn get_index_slow(&mut self, _th: &mut Th, obj: Value, key: Value) -> Result<Value, Value> {
+        self.getitem(&obj, &key).map_err(err)
+    }
+
+    #[inline(always)]
+    fn set_index_fast(&mut self, obj: &Value, key: &Value, val: &Value) -> bool {
+        let (Value::Int(i), Some(o)) = (key, exact_obj(obj)) else { return false };
+        if let Kind::List(l) = &o.kind {
+            if let Ok(mut l) = l.try_borrow_mut() {
+                if let Some(j) = index_in(*i, l.len()) {
+                    let old = std::mem::replace(&mut l[j], val.clone());
+                    drop(l);
+                    drop(old);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn set_index_slow(&mut self, _th: &mut Th, obj: Value, key: Value, val: Value) -> Result<(), Value> {
+        self.setitem(&obj, key, val).map_err(err)?;
+        self.drain_pending();
+        Ok(())
+    }
+
+    fn get_field_slow(&mut self, _th: &mut Th, obj: Value, name: &Value, _ic: &Cell<PyIc>) -> Result<Value, Value> {
+        let Value::Obj(n) = name else { unreachable!("attribute names are str constants") };
+        self.get_attr(&obj, n).map_err(err)
+    }
+
+    fn set_field_slow(&mut self, _th: &mut Th, obj: Value, name: &Value, val: Value, _ic: &Cell<PyIc>) -> Result<(), Value> {
+        let Value::Obj(n) = name else { unreachable!("attribute names are str constants") };
+        self.set_attr(&obj, n, val).map_err(err)?;
+        self.drain_pending();
+        Ok(())
+    }
+
+    fn get_global_slow(&mut self, _th: &mut Th, name: &Value, _ic: &Cell<PyIc>) -> Result<Value, Value> {
+        let Value::Obj(n) = name else { unreachable!() };
+        Err(err(self.shared_name_err(n)))
+    }
+
+    fn set_global_slow(&mut self, _th: &mut Th, _name: &Value, _val: Value, _ic: &Cell<PyIc>) -> Result<(), Value> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn get_global_fast_in(&mut self, cl: &Closure<Self>, name: &Value, _ic: &Cell<PyIc>) -> Option<Value> {
+        let (Some(Value::Obj(g)), Value::Obj(n)) = (cl.upvals.first(), name) else { return None };
+        dict_get_name(g, n).or_else(|| dict_get_name(&self.builtins, n))
+    }
+
+    fn get_global_slow_in(&mut self, th: &mut Th, _cl: &Closure<Self>, name: &Value, ic: &Cell<PyIc>) -> Result<Value, Value> {
+        self.get_global_slow(th, name, ic)
+    }
+
+    #[inline(always)]
+    fn set_global_fast_in(&mut self, cl: &Closure<Self>, name: &Value, val: &Value, _ic: &Cell<PyIc>) -> bool {
+        let (Some(Value::Obj(g)), Value::Obj(n)) = (cl.upvals.first(), name) else { return false };
+        dict_set_name(g, n, val.clone());
+        if crate::weak::has_pending() || crate::watch::has_pending() {
+            return false;
+        }
+        true
+    }
+
+    fn set_global_slow_in(&mut self, _th: &mut Th, _cl: &Closure<Self>, _name: &Value, _val: Value, _ic: &Cell<PyIc>) -> Result<(), Value> {
+        // Reached only after the fast hook stored the value, to run what became pending.
+        self.drain_pending();
+        Ok(())
+    }
+
+    fn new_cell(&mut self, v: Value) -> Value {
+        let v = if matches!(v, Value::Unbound) { None } else { Some(v) };
+        Value::Obj(Object::new(Kind::Cell(std::cell::RefCell::new(v))))
+    }
+
+    #[inline(always)]
+    fn cell_get(cell: &Value) -> Value {
+        if let Value::Obj(o) = cell {
+            if let Kind::Cell(c) = &o.kind {
+                return c.borrow().clone().unwrap_or_default();
+            }
+        }
+        Value::Unbound
+    }
+
+    #[inline(always)]
+    fn cell_set(cell: &Value, v: Value) {
+        if let Value::Obj(o) = cell {
+            if let Kind::Cell(c) = &o.kind {
+                let v = if matches!(v, Value::Unbound) { None } else { Some(v) };
+                let old = std::mem::replace(&mut *c.borrow_mut(), v);
+                drop(old);
+            }
+        }
+    }
+
+    fn new_closure(&mut self, _c: Closure<Self>) -> Value {
+        Value::None
+    }
+
+    #[inline(always)]
+    fn callee(v: &Value) -> Callee<'_, Self> {
+        let Value::Obj(o) = v else { return Callee::Other };
+        match &o.kind {
+            Kind::Function(f) => {
+                if let Some(c) = f.shared.ready() {
+                    if !monitored() {
+                        return Callee::Closure(c);
+                    }
+                    return Callee::Other;
+                }
+                if monitored() {
+                    return Callee::Other;
+                }
+                match f.shared.closure(f) {
+                    Some(c) => Callee::Closure(c),
+                    None => Callee::Other,
+                }
+            }
+            Kind::Native(_) => Callee::Native,
+            _ => Callee::Other,
+        }
+    }
+
+    fn call_native(&mut self, th: &mut Th, call: NativeCall) -> Result<NativeRet, Value> {
+        let f = th.slot(call.func).clone();
+        let Value::Obj(fo) = &f else { unreachable!("natives are objects") };
+        let Kind::Native(nd) = &fo.kind else { unreachable!("call_native on a non-native") };
+        let args = th.args(&call).to_vec();
+        self.drain_pending();
+        let v = (nd.f)(self, &args, &[]).map_err(err)?;
+        th.push(v);
+        self.after_native_call().map_err(err)?;
+        Ok(NativeRet::Return(1))
+    }
+
+    fn call_other(&mut self, th: &mut Th, call: NativeCall) -> Result<CallOther, Value> {
+        let f = th.slot(call.func).clone();
+        if let Value::Obj(fo) = &f {
+            if let Kind::Method(m, this) = &fo.kind {
+                if let Value::Obj(mo) = m {
+                    if let Kind::Function(mf) = &mo.kind {
+                        if !monitored() && mf.shared.closure(mf).is_some() {
+                            // A bound method of a shared function: call the function with the
+                            // instance as argument 0.
+                            let first = call.first();
+                            let n = call.nargs;
+                            th.set_top(first + n + 1);
+                            let s = th.slots_mut(first, n + 1);
+                            s[..=n].rotate_right(1);
+                            s[0] = this.clone();
+                            th.set_callee(&call, m.clone());
+                            return Ok(CallOther::Retry { nargs: n + 1 });
+                        }
+                    }
+                }
+            }
+        }
+        let args = th.args(&call).to_vec();
+        self.drain_pending();
+        let v = self.call(&f, args, Vec::new()).map_err(err)?;
+        th.push(v);
+        self.after_native_call().map_err(err)?;
+        Ok(CallOther::Return(1))
+    }
+
+    fn bind_args(&mut self, th: &mut Th, c: &Closure<Self>, call: NativeCall) -> Result<(), Value> {
+        let f = th.slot(call.func).clone();
+        let Value::Obj(fo) = &f else {
+            // `call_closure` from `run_closure`: the parameters are bound already.
+            return Ok(());
+        };
+        let Kind::Function(func) = &fo.kind else { return Ok(()) };
+        let np = c.proto.nparams as usize;
+        let args: Vec<Value> = th.slots_mut(call.first(), call.nargs).iter_mut().map(std::mem::take).collect();
+        let code = func.code.borrow().clone();
+        let mut locals = std::mem::take(&mut self.sh.bind_buf);
+        locals.clear();
+        locals.resize(code.varnames.len().max(np), None);
+        let r = self.bind_into(func, &code, args, Vec::new(), &mut locals);
+        if let Err(e) = r {
+            self.sh.bind_buf = locals;
+            return Err(err(e));
+        }
+        let first = call.first();
+        th.set_top(first + np);
+        for (k, v) in locals.drain(..np).enumerate() {
+            th.set_slot(first + k, v.unwrap_or_default());
+        }
+        self.sh.bind_buf = locals;
+        Ok(())
+    }
+
+    fn ext_len(op: u8, _word: u32) -> usize {
+        super::ext::ext_len(op)
+    }
+
+    fn ext(&mut self, th: &mut Th, cx: ExtCtx<'_, Self>) -> Result<ExtFlow<Value>, Value> {
+        self.run_ext(th, cx)
+    }
+
+    fn vm_error(&mut self, e: VmError<'_, Value>) -> Value {
+        let o = match e {
+            VmError::StackOverflow => self.new_exc_str("RecursionError", "maximum recursion depth exceeded"),
+            VmError::NotCallable(v) => {
+                let t = self.type_name_of(v);
+                self.new_exc_str("TypeError", &format!("'{}' object is not callable", t))
+            }
+            VmError::ForLoop(..) => self.new_exc_str("TypeError", "'for' loop operand is not a number"),
+            VmError::YieldOutside => self.new_exc_str("RuntimeError", "yield outside generator context"),
+            VmError::BadOp(op) => self.new_exc_str("SystemError", &format!("bad shared opcode {op}")),
+        };
+        Value::Obj(o)
+    }
+
+    fn throw_at(&mut self, exc: &mut Value, at: Site<'_, Self>) {
+        let Value::Obj(e) = exc else { return };
+        if at.raised {
+            let e2 = self.supersede_by_interrupt(e.clone());
+            if !Obj::ptr_eq(&e2, e) {
+                *exc = Value::Obj(e2);
+            }
+            let Value::Obj(e) = &*exc else { return };
+            let e = e.clone();
+            self.link_context(&e);
+            if std::mem::replace(&mut self.no_tb, false) {
+                return;
+            }
+        }
+        let Value::Obj(e) = &*exc else { return };
+        let Some(code) = at.proto.data.code.upgrade() else { return };
+        let lasti = at.proto.data.legacy_pc(at.pc);
+        let entry = TbEntry {
+            file: code.filename.clone(),
+            line: code.line_at(lasti),
+            lasti: lasti as u32,
+            name: code.name.clone(),
+            code: code.clone(),
+            globals: globals_of(at.closure),
+            frame: None,
+        };
+        if let Kind::Exception(d) = &e.kind {
+            d.borrow_mut().tb.push(entry);
+        }
+    }
+
+    fn safepoint(&mut self, _th: &mut Th) -> Result<(), Value> {
+        self.preempt();
+        self.poll().map_err(err)
+    }
+}

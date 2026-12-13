@@ -46,6 +46,11 @@ pub(super) unsafe fn enter<L: Lang>(
         return Err(overflow(lang));
     }
     let np = p.nparams as usize;
+    let nargs = if L::BIND_ARGS && (p.bind || nargs != np) {
+        bind_args(lang, th, &*c, func, nargs)?
+    } else {
+        nargs
+    };
     let (base, nvar) = if p.vararg {
         vararg_shift(th, func, nargs, np, p.max_stack as usize)
     } else {
@@ -73,6 +78,18 @@ pub(super) unsafe fn enter<L: Lang>(
         return Ok(entry_hook(lang, th, p));
     }
     Ok(false)
+}
+
+#[cold]
+#[inline(never)]
+fn bind_args<L: Lang>(lang: &mut L, th: &mut Thread<L>, c: &Closure<L>, func: usize, nargs: usize) -> Result<usize, L::Value> {
+    let floor = th.floor;
+    th.floor = func + 1;
+    th.top = func + 1 + nargs;
+    let r = lang.bind_args(th, c, NativeCall { func, nargs });
+    th.floor = floor;
+    r?;
+    Ok(c.proto.nparams as usize)
 }
 
 /// Whether prototypes compile at their first entry or backedge.
@@ -278,6 +295,8 @@ impl<L: Lang> FrameOps<()> for Unwinder<'_, L> {
                 exc,
                 Site {
                     proto: f.proto(),
+                    // SAFETY: the closure lives while its frame does.
+                    closure: unsafe { &*f.closure },
                     pc: (f.pc as usize).saturating_sub(1),
                     raised: false,
                 },
@@ -306,6 +325,8 @@ fn throw<L: Lang>(
         &mut exc,
         Site {
             proto: f.proto(),
+            // SAFETY: the closure lives while its frame does.
+            closure: unsafe { &*f.closure },
             pc,
             raised,
         },

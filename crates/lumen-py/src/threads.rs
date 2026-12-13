@@ -163,6 +163,8 @@ impl Gil {
 /// What a thread keeps in the interpreter while it runs and parks while it does not.
 pub struct ThreadState {
     frames: Vec<Frame>,
+    #[cfg(feature = "shared-loop")]
+    segs: Vec<crate::shared::Seg>,
     handled: Option<Obj>,
     yielded: Option<Frame>,
     no_tb: bool,
@@ -307,6 +309,8 @@ impl Interp {
     fn take_thread_state(&mut self) -> ThreadState {
         ThreadState {
             frames: std::mem::take(&mut self.frames),
+            #[cfg(feature = "shared-loop")]
+            segs: std::mem::take(&mut self.sh.segs),
             handled: self.handled.take(),
             yielded: self.yielded.take(),
             no_tb: std::mem::replace(&mut self.no_tb, false),
@@ -318,6 +322,10 @@ impl Interp {
 
     fn put_thread_state(&mut self, s: ThreadState) {
         self.frames = s.frames;
+        #[cfg(feature = "shared-loop")]
+        {
+            self.sh.segs = s.segs;
+        }
         self.handled = s.handled;
         self.yielded = s.yielded;
         self.no_tb = s.no_tb;
@@ -490,13 +498,19 @@ impl Interp {
     /// `(identifier, innermost frame)` of every thread.
     pub fn current_frames(&mut self) -> Vec<(u64, Value)> {
         let mut out = Vec::new();
-        if !self.frames.is_empty() {
-            let top = self.frame_object(self.frames.len() - 1);
+        if self.py_depth() > 0 {
+            let top = self.py_frame_object(0);
             out.push((lumen_os::thread::ident(), top));
         }
         for (ident, state) in &self.threads.parked {
-            if !state.frames.is_empty() {
-                out.push((*ident, self.frame_chain_snapshot(&state.frames)));
+            let back = (!state.frames.is_empty()).then(|| self.frame_chain_snapshot(&state.frames));
+            #[cfg(feature = "shared-loop")]
+            if let Some(fr) = self.seg_top_snapshot(&state.segs, state.frames.len()) {
+                out.push((*ident, self.snapshot_frame_object(fr, back)));
+                continue;
+            }
+            if let Some(b) = back {
+                out.push((*ident, b));
             }
         }
         out
