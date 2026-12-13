@@ -968,7 +968,11 @@ impl Lower<'_> {
         }
         match data {
             InstData::Prefetch { .. } => {}
-            InstData::Vzero | InstData::VectorBinary { .. } => {
+            InstData::Vzero
+            | InstData::VectorBinary { .. }
+            | InstData::Vconst { .. }
+            | InstData::Vsplat { .. }
+            | InstData::Vextract { .. } => {
                 return Err("arm32: vectors are unsupported".into())
             }
             InstData::SymbolAddr { .. } => {

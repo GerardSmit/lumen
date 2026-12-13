@@ -1,0 +1,11 @@
+var a = new HashSet<int> { 1, 2, 3, 4 }; var b = new HashSet<int> { 3, 4, 5 };
+Console.WriteLine(a.Add(2) + " " + a.Add(9) + " " + a.Count);
+var u = new HashSet<int>(a); u.UnionWith(b); Console.WriteLine(string.Join(",", u.Order()));
+var i = new HashSet<int>(a); i.IntersectWith(b); Console.WriteLine(string.Join(",", i.Order()));
+var x = new HashSet<int>(a); x.ExceptWith(b); Console.WriteLine(string.Join(",", x.Order()));
+var s = new HashSet<int>(a); s.SymmetricExceptWith(b); Console.WriteLine(string.Join(",", s.Order()));
+Console.WriteLine(a.IsSupersetOf(new[] { 1, 2 }) + " " + a.IsSubsetOf(u) + " " + a.Overlaps(b) + " " + a.SetEquals(new[] { 9, 4, 3, 2, 1 }));
+Console.WriteLine(a.Remove(9) + " " + a.Remove(99) + " " + a.Contains(1));
+var strs = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "A", "a", "B" };
+Console.WriteLine(strs.Count);
+a.RemoveWhere(n => n % 2 == 0); Console.WriteLine(string.Join(",", a.Order()));

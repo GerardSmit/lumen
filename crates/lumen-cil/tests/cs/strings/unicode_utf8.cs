@@ -1,0 +1,12 @@
+var s = "héllo wörld ✓ 😀";
+Console.WriteLine(s.Length);
+var b = System.Text.Encoding.UTF8.GetBytes(s);
+Console.WriteLine(b.Length + " " + BitConverter.ToString(b, 0, 6));
+Console.WriteLine(System.Text.Encoding.UTF8.GetString(b) == s);
+Console.WriteLine(System.Text.Encoding.ASCII.GetBytes("abc").Length + " " + System.Text.Encoding.Unicode.GetBytes("ab").Length);
+foreach (var r in "a😀b".EnumerateRunes()) Console.Write(r.Value.ToString("X") + " ");
+Console.WriteLine();
+Console.WriteLine("ǅ".ToUpperInvariant() + " " + "ß".ToUpperInvariant() + " " + "İ".ToLowerInvariant().Length);
+Console.WriteLine(string.Concat("😀".Select(c => ((int)c).ToString("X"))));
+Console.WriteLine(Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes("Many hands")));
+Console.WriteLine(Convert.ToHexString(new byte[] { 1, 0xAB, 0xFF }));

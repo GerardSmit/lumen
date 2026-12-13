@@ -138,6 +138,24 @@ pub struct JitSpec {
     /// `Lang::from_int` makes it; `Lang::arith_int` of `Add`, `Sub` and `Mul` is the integer result
     /// whenever it does not overflow; `Truth::Nonzero` for the tag tests the integer.
     pub int_tag: Option<u8>,
+    /// Float vectors held inline in the value, whose arithmetic native code does as SIMD.
+    pub vector: Option<VecSpec>,
+}
+
+/// Inline float vectors ([`JitSpec::vector`]): a value with tag `tag` is four `f32` lanes over its
+/// 16 bytes, the lanes in `lanes` (bit `k` for bytes `4k..4k+4`) holding its components and the
+/// others the tag word (rewritten as `tag` followed by zero bytes). For the operators in `lanewise`,
+/// `Lang::arith` of two such vectors is the vector of the component-wise `f32` results; for those
+/// in `scaled`, a vector and a number (either order) give the vector of each component combined
+/// with the number rounded to `f32`; `Neg` (when `neg`) negates each component. No metamethod
+/// is consulted for these. The language's values are 16 bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct VecSpec {
+    pub tag: u8,
+    pub lanes: u8,
+    pub lanewise: &'static [ArithOp],
+    pub scaled: &'static [ArithOp],
+    pub neg: bool,
 }
 
 /// Function values whose compiled callees native code calls directly ([`JitSpec::call`]): values
@@ -341,6 +359,10 @@ pub struct IcFieldSpec<I: 'static> {
 #[derive(Clone, Copy)]
 pub struct SlotSpec<I: 'static> {
     pub layout: SlotLayout,
+    /// The alias class of the memory the emitters address (`AliasClass::HEAP` when they use
+    /// no finer classes): a word store to it then leaves what they read of the object's
+    /// structure known.
+    pub class: lumen_codegen::ir::AliasClass,
     /// The value a read copies (borrowed).
     pub get: Option<SlotFn<I>>,
     /// The existing value a store overwrites. A [`SlotLayout::Value`] store takes the helper
@@ -572,6 +594,53 @@ pub enum ExtJit {
     /// [`ExtJit::Leaf`] whose result the language can also read inline from its own caches
     /// (see [`ExtRead`]): the inline read first, then the leaf, then the helper.
     LeafRead { writes: Option<(u8, u8)>, leaf: ExtLeaf, read: ExtRead },
+    /// `R(dst) = op(R(x), R(y))` on the language's integers (`JitSpec::int_tag`, 64-bit) when
+    /// both operands are integers (a shift count outside `0..64` takes the helper); otherwise
+    /// the op runs like `Call { writes: Some((dst, 1)), branch: None }`. When both operands are
+    /// integers the result is an integer (or the op throws).
+    Int64 { op: Int64Op, dst: u8, x: u8, y: u8 },
+    /// `R(dst) = R(src)` as a number, an integer converted, when it is one of them; otherwise
+    /// the op runs like `Call { writes: Some((dst, 1)), branch: None }`. The result is always a
+    /// number (or the op throws).
+    ToNum { dst: u8, src: u8 },
+    /// [`ExtJit::Call`] of an op that moves `R(reg)` into a place the language can also write
+    /// inline (see [`ExtStore`]), leaving its nil in the register: the inline store first, then
+    /// the helper.
+    Store { reg: u8, store: ExtStore },
+}
+
+/// The operation of an [`ExtJit::Int64`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Int64Op {
+    And,
+    Or,
+    Xor,
+    Shl,
+    /// Arithmetic.
+    Shr,
+}
+
+/// The inline store of an [`ExtJit::Store`].
+#[derive(Clone, Copy)]
+pub struct ExtStore {
+    /// `slot(fb, lang, proto, pc, miss)`: the address of the VM value the op overwrites, every
+    /// guard branching to `miss` and nothing written; `None`, emitting nothing, when the op has
+    /// nothing to inline. Native code stores there only over a value that needs no release.
+    pub slot: for<'f> fn(
+        &mut lumen_codegen::FunctionBuilder<'f>,
+        lumen_codegen::Value,
+        *const u8,
+        usize,
+        lumen_codegen::Block,
+    ) -> Option<lumen_codegen::Value>,
+    /// How accesses through `slot`'s address are flagged.
+    pub flags: lumen_codegen::ir::MemFlags,
+}
+
+impl std::fmt::Debug for ExtStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtStore").finish_non_exhaustive()
+    }
 }
 
 /// The inline read of an [`ExtJit::LeafRead`]: the op writes one value to `R(reg)` and the
@@ -589,6 +658,20 @@ pub struct ExtRead {
         lumen_codegen::Block,
     ) -> Option<lumen_codegen::Value>,
     pub words: PackFns,
+    /// `slot(fb, lang, proto, pc, miss)`, tried before `get`: the address of the value where it
+    /// lives as a VM value (a binding, say), borrowed, under the same contract.
+    pub slot: Option<
+        for<'f> fn(
+            &mut lumen_codegen::FunctionBuilder<'f>,
+            lumen_codegen::Value,
+            *const u8,
+            usize,
+            lumen_codegen::Block,
+        ) -> Option<lumen_codegen::Value>,
+    >,
+    /// How loads through `slot`'s address are flagged (`MemFlags::new(AliasClass::HEAP)` when the
+    /// language has nothing finer).
+    pub slot_flags: lumen_codegen::ir::MemFlags,
     pub reg: u8,
 }
 
@@ -1014,7 +1097,12 @@ pub(super) fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32) -> Outc
                         ip.jit.int_pcs.borrow_mut().extend([at as u32, reader as u32]);
                         retire(ip, "integer operands");
                     } else {
-                        ip.jit.widen_pcs.borrow_mut().extend([at as u32, reader as u32]);
+                        let mut widen = ip.jit.widen_pcs.borrow_mut();
+                        widen.extend([at as u32, reader as u32]);
+                        if let Some(n) = &code {
+                            widen.extend(vector_readers(ip, th, inner.base as usize, &n.guarded));
+                        }
+                        drop(widen);
                         retire(ip, "deopts");
                     }
                 }
@@ -1048,6 +1136,32 @@ pub(super) fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32) -> Outc
 /// Whether a number guard at `at` (feeding arithmetic `reader`) failed on integers that integer
 /// speculation would take, and has not tried that yet: the read's result or the arithmetic's
 /// register operands are integers or numbers, at least one an integer.
+/// Speculating arithmetic guards (among `guarded`) with an operand that holds an inline vector
+/// ([`JitSpec::vector`]) now. Vectors flow through a loop's registers, so every such guard would
+/// fail next; widening them together keeps the prototype from running out of recompiles one
+/// guard at a time.
+fn vector_readers<L: Lang>(p: &Proto<L>, th: &Thread<L>, base: usize, guarded: &[u32]) -> Vec<u32> {
+    let Some(vs) = L::JIT.and_then(|s| s.vector) else { return Vec::new() };
+    let is_vec = |r: usize| {
+        th.stack.get(base + r).is_some_and(|v| {
+            // SAFETY: values keep their tag byte at VALUE_TAG_OFFSET (the layout contract).
+            unsafe { *(v as *const L::Value as *const u8).add(crate::value::VALUE_TAG_OFFSET) == vs.tag }
+        })
+    };
+    guarded
+        .iter()
+        .copied()
+        .filter(|&pc| {
+            let Some(i) = p.insn(pc as usize) else { return false };
+            let Some(op) = i.op() else { return false };
+            if ArithOp::of(op).is_none() && op != Op::Neg {
+                return false;
+            }
+            is_vec(i.b()) || (!analyze::is_k(op) && op != Op::Neg && is_vec(i.c()))
+        })
+        .collect()
+}
+
 fn saw_ints<L: Lang>(p: &Proto<L>, th: &Thread<L>, base: usize, at: usize, reader: usize) -> bool {
     let Some(spec) = L::JIT else { return false };
     if !L::HAS_INT || spec.int_tag.is_none() || p.jit.int_pcs.borrow().contains(&(reader as u32)) {

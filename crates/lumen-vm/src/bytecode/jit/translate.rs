@@ -1,8 +1,8 @@
 //! Bytecode → `lumen-codegen` IR for one prototype (see the contract in the module above).
 
 use lumen_codegen::{
-    AliasClass, BinaryOp, Block, CheckedOp, ConvOp, FloatCC, FuncRef, Function, FunctionBuilder, IntCC, MemFlags,
-    MemKind, Signature, Type, UnaryOp, Value as V, Variable,
+    AliasClass, BinaryOp, Block, CheckedOp, ConvOp, FloatCC, FuncRef, Function, FunctionBuilder, IntCC, Lane,
+    MemFlags, MemKind, Signature, Type, UnaryOp, Value as V, Variable, VectorOp,
 };
 
 use super::analyze::{self, Analysis, Assume, Kind, RegSet};
@@ -258,6 +258,8 @@ fn classify(func: &mut Function, lay: &Layout) {
             inward: 0,
         },
     );
+    // A register is a tag over a payload.
+    func.set_cell(AliasClass(10), VS as u8);
 }
 
 impl<L: Lang> Tr<'_, '_, L> {
@@ -1146,6 +1148,12 @@ impl<L: Lang> Tr<'_, '_, L> {
                     return self.int_arith(pc, op, a, b, c);
                 }
                 if !analyze::arith_numeric(self.p, insn, &self.kv, widened, self.speculate, ints) {
+                    if (widened || !self.speculate) && self.int_dispatch_ok(op, a, b, c) {
+                        return self.int_arith_dispatch(pc, insn, op, a, b, c);
+                    }
+                    if self.vec_arith_ok(op, b, c) {
+                        return self.vec_arith(pc, insn, op, a, b, c);
+                    }
                     return self.generic(pc, insn);
                 }
                 let x = self.num_in(b, pc);
@@ -1498,6 +1506,55 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.store_int(a, z)
     }
 
+    /// Whether `Add`/`Sub`/`Mul` into a boxed register can test its operands' tags inline
+    /// instead of always calling the generic op: code that does not speculate (or a widened pc)
+    /// still adds integers without a call, and anything else takes the generic op, never a deopt.
+    fn int_dispatch_ok(&self, op: Op, a: usize, b: usize, c: usize) -> bool {
+        let int_or_boxed = |k: Kind| matches!(k, Kind::Int | Kind::Boxed);
+        if self.spec.int_tag.is_none() || self.def_kind(a) != Kind::Boxed || !int_or_boxed(self.kind(b)) {
+            return false;
+        }
+        match op {
+            Op::Add | Op::Sub | Op::Mul => int_or_boxed(self.kind(c)),
+            Op::AddK | Op::SubK | Op::MulK => analyze::int_const::<L>(&self.spec, &self.p.consts[c]).is_some(),
+            _ => false,
+        }
+    }
+
+    /// See [`Self::int_dispatch_ok`]: integers (no overflow) inline, the rest generic.
+    fn int_arith_dispatch(&mut self, pc: usize, insn: &Insn, op: Op, a: usize, b: usize, c: usize) -> Result<(), String> {
+        let k = analyze::is_k(op);
+        let (fast, slow) = if k { self.int_pair_split(b, b) } else { self.int_pair_split(b, c) };
+        let join = self.fb.create_block();
+        self.fb.switch_to_block(fast);
+        let x = self.int_unguarded(b);
+        let y = if k {
+            let v = analyze::int_const::<L>(&self.spec, &self.p.consts[c]).ok_or("constant operand")?;
+            self.i64c(v)
+        } else {
+            self.int_unguarded(c)
+        };
+        let cop = match op {
+            Op::Add | Op::AddK => CheckedOp::IaddOv,
+            Op::Sub | Op::SubK => CheckedOp::IsubOv,
+            _ => CheckedOp::ImulOv,
+        };
+        let (z, ov) = self.checked_i64(cop, x, y);
+        let done = self.fb.create_block();
+        self.fb.brif(ov, slow, &[], done, &[]);
+        self.fb.switch_to_block(done);
+        self.store_as(a, Kind::Int, z)?;
+        self.fb.jump(join, &[]);
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        self.generic(pc, insn)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
+        Ok(())
+    }
+
     /// `step > 0 ? i <= lim : i >= lim` as I32.
     fn in_range(&mut self, step: V, i: V, lim: V) -> V {
         let z = self.fb.f64const(0.0);
@@ -1527,6 +1584,10 @@ impl<L: Lang> Tr<'_, '_, L> {
             Some(ok) => self.fb.brif(ok, fast, &[], slow, &[]),
             None => self.fb.jump(fast, &[]),
         }
+        // Operands that are not numbers are the rare case: off the hot path, so a loop of
+        // numbers keeps its invariant guards hoistable.
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
         (fast, slow)
     }
 
@@ -1566,6 +1627,194 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
     }
 
+    // ---- inline vectors ([`JitSpec::vector`]) -------------------------------------------------
+
+    /// Whether arithmetic `op` on `b`, `c` may take the inline vector path: the language has
+    /// vectors doing `op`, and some operand may hold one.
+    fn vec_arith_ok(&self, op: Op, b: usize, c: usize) -> bool {
+        let Some(vs) = self.spec.vector else { return false };
+        let maybe_num = |k: Kind| matches!(k, Kind::Boxed | Kind::Num);
+        if op == Op::Neg {
+            return vs.neg && self.kind(b) == Kind::Boxed;
+        }
+        let Some(aop) = ArithOp::of(op) else { return false };
+        if !vs.lanewise.contains(&aop) && !vs.scaled.contains(&aop) {
+            return false;
+        }
+        if analyze::is_k(op) {
+            return self.kind(b) == Kind::Boxed
+                && vs.scaled.contains(&aop)
+                && L::num(&self.p.consts[c]).is_some();
+        }
+        maybe_num(self.kind(b))
+            && maybe_num(self.kind(c))
+            && (self.kind(b) == Kind::Boxed || self.kind(c) == Kind::Boxed)
+    }
+
+    /// A vector constant with `bits` in every component lane (zero elsewhere).
+    fn vec_lanes(&mut self, bits: u32) -> V {
+        let lanes = self.spec.vector.expect("vector spec").lanes;
+        let v = (0..4).filter(|k| lanes >> k & 1 != 0).fold(0u128, |v, k| v | (bits as u128) << (32 * k));
+        self.fb.vconst(v)
+    }
+
+    /// Vector register `r`'s components (the tag word zeroed, so it cannot slow the float unit).
+    fn vec_in(&mut self, r: usize) -> V {
+        let s = self.slots();
+        let v = self.fb.load(MemKind::V128, s, Self::roff(r));
+        let mask = self.vec_lanes(u32::MAX);
+        self.fb.vector_binary(VectorOp::And, v, mask)
+    }
+
+    /// A number operand rounded to `f32` in every lane.
+    fn vec_splat(&mut self, x: V) -> V {
+        let x = self.fb.convert(ConvOp::Demote, Type::F32, x);
+        self.fb.vsplat(Lane::F32, x)
+    }
+
+    /// Store vector components `v` (other lanes ignored) into boxed register `a`.
+    fn vec_out(&mut self, a: usize, v: V) {
+        let vs = self.spec.vector.expect("vector spec");
+        let mask = self.vec_lanes(u32::MAX);
+        let v = self.fb.vector_binary(VectorOp::And, v, mask);
+        let tag = self.fb.vconst(vs.tag as u128);
+        let v = self.fb.vector_binary(VectorOp::Or, v, tag);
+        self.drop_reg(a);
+        let s = self.slots();
+        self.fb.store(MemKind::V128, s, v, Self::roff(a));
+    }
+
+    fn vec_op(&mut self, aop: ArithOp, x: V, y: V) -> V {
+        let op = match aop {
+            ArithOp::Add => VectorOp::F32x4Add,
+            ArithOp::Sub => VectorOp::F32x4Sub,
+            ArithOp::Mul => VectorOp::F32x4Mul,
+            _ => VectorOp::F32x4Div,
+        };
+        self.fb.vector_binary(op, x, y)
+    }
+
+    /// Branch on register `r`'s tag being `tag`.
+    fn split_tag(&mut self, r: usize, tag: u8, yes: Block, no: Block) {
+        let t = self.tag(r);
+        let ok = self.is_tag(t, tag);
+        self.fb.brif(ok, yes, &[], no, &[]);
+    }
+
+    /// Arithmetic `op` on inline vectors as SIMD, everything else through [`Tr::generic`].
+    fn vec_arith(&mut self, pc: usize, insn: &Insn, op: Op, a: usize, b: usize, c: usize) -> Result<(), String> {
+        let vs = self.spec.vector.expect("vector spec");
+        let num = self.spec.num_tag;
+        self.boxed(a)?;
+        let join = self.fb.create_block();
+        let slow = self.fb.create_block();
+        if op == Op::Neg {
+            let neg = self.fb.create_block();
+            self.split_tag(b, vs.tag, neg, slow);
+            self.fb.switch_to_block(neg);
+            let x = self.vec_in(b);
+            let sign = self.vec_lanes(0x8000_0000);
+            let z = self.fb.vector_binary(VectorOp::Xor, x, sign);
+            self.vec_out(a, z);
+            self.fb.jump(join, &[]);
+        } else {
+            let aop = ArithOp::of(op).ok_or("arith")?;
+            let lanewise = vs.lanewise.contains(&aop);
+            let scaled = vs.scaled.contains(&aop);
+            if analyze::is_k(op) {
+                let k = L::num(&self.p.consts[c]).ok_or("constant operand")?;
+                let vn = self.fb.create_block();
+                self.split_tag(b, vs.tag, vn, slow);
+                self.fb.switch_to_block(vn);
+                let x = self.vec_in(b);
+                let kv = self.fb.f64const(k);
+                let y = self.vec_splat(kv);
+                let z = self.vec_op(aop, x, y);
+                self.vec_out(a, z);
+                self.fb.jump(join, &[]);
+            } else {
+                // `b` a vector: `c` a vector or a number.
+                let b_vec = self.fb.create_block();
+                let b_other = self.fb.create_block();
+                if self.kind(b) == Kind::Boxed {
+                    self.split_tag(b, vs.tag, b_vec, b_other);
+                } else {
+                    self.fb.jump(b_other, &[]);
+                }
+                self.fb.switch_to_block(b_vec);
+                let vn = self.fb.create_block();
+                if self.kind(c) == Kind::Boxed {
+                    let vv = self.fb.create_block();
+                    let c_other = self.fb.create_block();
+                    if lanewise {
+                        self.split_tag(c, vs.tag, vv, c_other);
+                    } else {
+                        self.fb.jump(c_other, &[]);
+                    }
+                    self.fb.switch_to_block(vv);
+                    if lanewise {
+                        let (x, y) = (self.vec_in(b), self.vec_in(c));
+                        let z = self.vec_op(aop, x, y);
+                        self.vec_out(a, z);
+                        self.fb.jump(join, &[]);
+                    } else {
+                        self.fb.jump(slow, &[]);
+                    }
+                    self.fb.switch_to_block(c_other);
+                    if scaled {
+                        self.split_tag(c, num, vn, slow);
+                    } else {
+                        self.fb.jump(slow, &[]);
+                    }
+                } else if scaled {
+                    self.fb.jump(vn, &[]);
+                } else {
+                    self.fb.jump(slow, &[]);
+                }
+                self.fb.switch_to_block(vn);
+                if scaled {
+                    let x = self.vec_in(b);
+                    let n = self.num_unguarded(c);
+                    let y = self.vec_splat(n);
+                    let z = self.vec_op(aop, x, y);
+                    self.vec_out(a, z);
+                    self.fb.jump(join, &[]);
+                } else {
+                    self.fb.jump(slow, &[]);
+                }
+                // `b` a number, `c` a vector.
+                self.fb.switch_to_block(b_other);
+                if scaled && self.kind(c) == Kind::Boxed {
+                    let b_num = self.fb.create_block();
+                    let nv = self.fb.create_block();
+                    if self.kind(b) == Kind::Boxed {
+                        self.split_tag(b, num, b_num, slow);
+                    } else {
+                        self.fb.jump(b_num, &[]);
+                    }
+                    self.fb.switch_to_block(b_num);
+                    self.split_tag(c, vs.tag, nv, slow);
+                    self.fb.switch_to_block(nv);
+                    let n = self.num_unguarded(b);
+                    let x = self.vec_splat(n);
+                    let y = self.vec_in(c);
+                    let z = self.vec_op(aop, x, y);
+                    self.vec_out(a, z);
+                    self.fb.jump(join, &[]);
+                } else {
+                    self.fb.jump(slow, &[]);
+                }
+            }
+        }
+        self.fb.switch_to_block(slow);
+        self.generic(pc, insn)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
+        Ok(())
+    }
+
     /// A register known (on this path) to hold a number.
     fn num_unguarded(&mut self, r: usize) -> V {
         match self.var(r) {
@@ -1592,10 +1841,91 @@ impl<L: Lang> Tr<'_, '_, L> {
             ExtJit::Pass { reg, tags, writes } => self.pass(pc, insn, reg as usize, tags, writes)?,
             ExtJit::Clear { reg, poll } => self.clear(pc, insn, reg as usize, poll)?,
             ExtJit::Call { writes, branch } => self.ext_call(pc, insn, writes, branch)?,
+            ExtJit::Store { reg, store } => self.ext_store(pc, insn, reg as usize, store)?,
             ExtJit::Leaf { writes, leaf } => self.ext_leaf(pc, insn, writes, leaf)?,
             ExtJit::LeafBranch { writes, leaf, branch } => self.ext_leaf_branch(pc, insn, writes, leaf, branch)?,
             ExtJit::LeafRead { writes, leaf, read } => self.ext_leaf_read(pc, insn, writes, leaf, read)?,
+            ExtJit::Int64 { op, dst, x, y } => self.int64(pc, insn, op, dst as usize, x as usize, y as usize)?,
+            ExtJit::ToNum { dst, src } => self.to_num(pc, insn, dst as usize, src as usize)?,
         }
+        Ok(())
+    }
+
+    /// An [`ExtJit::Int64`]: inline for two unboxed integers, else the extension op's helper.
+    fn int64(&mut self, pc: usize, insn: &Insn, op: super::Int64Op, dst: usize, x: usize, y: usize) -> Result<(), String> {
+        use super::Int64Op;
+        if !(self.kind(x) == Kind::Int && self.kind(y) == Kind::Int) {
+            return self.ext_call_into(pc, insn, dst);
+        }
+        let (xv, yv) = (self.int_in(x, pc), self.int_in(y, pc));
+        let bop = match op {
+            Int64Op::And => BinaryOp::Band,
+            Int64Op::Or => BinaryOp::Bor,
+            Int64Op::Xor => BinaryOp::Bxor,
+            Int64Op::Shl => BinaryOp::Ishl,
+            Int64Op::Shr => BinaryOp::Sshr,
+        };
+        if !matches!(op, Int64Op::Shl | Int64Op::Shr) {
+            let z = self.fb.binary(bop, xv, yv);
+            return self.store_int(dst, z);
+        }
+        let max = self.i64c(63);
+        let ok = self.fb.icmp(IntCC::Ule, yv, max);
+        let fast = self.fb.create_block();
+        let slow = self.fb.create_block();
+        let join = self.fb.create_block();
+        self.fb.brif(ok, fast, &[], slow, &[]);
+        self.fb.switch_to_block(fast);
+        let z = self.fb.binary(bop, xv, yv);
+        self.store_int(dst, z)?;
+        self.fb.jump(join, &[]);
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        self.ext_call_into(pc, insn, dst)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
+        Ok(())
+    }
+
+    /// An [`ExtJit::ToNum`]: inline for a number or an integer, else the extension op's helper.
+    fn to_num(&mut self, pc: usize, insn: &Insn, dst: usize, src: usize) -> Result<(), String> {
+        match self.kind(src) {
+            Kind::Num | Kind::Int => {
+                let v = self.num_in(src, pc);
+                return self.store_num(dst, v);
+            }
+            Kind::Bool => return self.ext_call_into(pc, insn, dst),
+            _ => {}
+        }
+        let t = self.tag(src);
+        let is_num = self.is_tag(t, self.spec.num_tag);
+        let is_int = self.is_tag(t, self.int_tag());
+        let num = self.fb.create_block();
+        let other = self.fb.create_block();
+        let int = self.fb.create_block();
+        let slow = self.fb.create_block();
+        let join = self.fb.create_block();
+        self.fb.brif(is_num, num, &[], other, &[]);
+        self.fb.switch_to_block(num);
+        let v = self.payload_f64(src);
+        self.store_num(dst, v)?;
+        self.fb.jump(join, &[]);
+        self.fb.switch_to_block(other);
+        self.fb.brif(is_int, int, &[], slow, &[]);
+        self.fb.switch_to_block(int);
+        let i = self.payload_i64(src);
+        let v = self.fb.convert(ConvOp::FromSint, Type::F64, i);
+        self.store_num(dst, v)?;
+        self.fb.jump(join, &[]);
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        self.ext_call_into(pc, insn, dst)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
         Ok(())
     }
 
@@ -1895,6 +2225,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.ext_call(pc, insn, None, None)?;
         let v = match kind {
             Kind::Num => self.payload_f64(dst),
+            Kind::Int => self.payload_i64(dst),
             Kind::Bool => {
                 let s = self.slots();
                 self.fb.load(MemKind::I32U8, s, Self::roff(dst) + BOOL)
@@ -1913,8 +2244,14 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// An [`ExtJit::LeafRead`]: the inline read, else the leaf, else the helper.
     fn ext_leaf_read(&mut self, pc: usize, insn: &Insn, writes: Option<(u8, u8)>, leaf: super::ExtLeaf, read: super::ExtRead) -> Result<(), String> {
         let slow = self.fb.create_block();
-        let Some(w) = (read.get)(&mut self.fb, self.lang, self.p as *const Proto<L> as *const u8, pc, slow) else {
-            return self.ext_leaf_branch(pc, insn, writes, leaf, None);
+        let proto = self.p as *const Proto<L> as *const u8;
+        let at = read.slot.and_then(|f| f(&mut self.fb, self.lang, proto, pc, slow));
+        let w = match at {
+            Some(_) => None,
+            None => match (read.get)(&mut self.fb, self.lang, proto, pc, slow) {
+                Some(w) => Some(w),
+                None => return self.ext_leaf_branch(pc, insn, writes, leaf, None),
+            },
         };
         let join = self.fb.create_block();
         if let Some((first, count)) = writes {
@@ -1926,7 +2263,11 @@ impl<L: Lang> Tr<'_, '_, L> {
                 }
             }
         }
-        self.word_to(read.reg as usize, w, read.words, slow, join)?;
+        match (at, w) {
+            (Some(at), _) => self.value_to(read.reg as usize, at, read.slot_flags, slow, join),
+            (None, Some(w)) => self.word_to(read.reg as usize, w, read.words, slow, join)?,
+            (None, None) => unreachable!("an inline read has an address or a word"),
+        }
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
         self.ext_leaf_branch(pc, insn, writes, leaf, None)?;
@@ -1937,6 +2278,73 @@ impl<L: Lang> Tr<'_, '_, L> {
         Ok(())
     }
 
+    /// An [`ExtJit::Store`]: `R(a)` moved over the value the language addresses when that
+    /// needs no release and `R(a)` holds a trivial value or a counted handle; else the helper.
+    fn ext_store(&mut self, pc: usize, insn: &Insn, a: usize, store: super::ExtStore) -> Result<(), String> {
+        let writes = Some((a as u8, 1));
+        if a >= self.n() {
+            return self.ext_call(pc, insn, writes, None);
+        }
+        self.boxed(a)?;
+        self.sync(a);
+        let slow = self.fb.create_block();
+        let proto = self.p as *const Proto<L> as *const u8;
+        let Some(at) = (store.slot)(&mut self.fb, self.lang, proto, pc, slow) else {
+            return self.ext_call(pc, insn, writes, None);
+        };
+        let join = self.fb.create_block();
+        let old = self.fb.load_with(MemKind::I32U8, at, 0, store.flags);
+        let plain = self.in_mask(self.spec.trivial, old);
+        self.guard_or(plain, slow);
+        let t = self.tag(a);
+        let movable = self.in_mask(self.spec.trivial | self.spec.rc.map_or(0, |rc| rc.tags), t);
+        self.guard_or(movable, slow);
+        let s = self.slots();
+        let w0 = self.fb.load(MemKind::I64, s, Self::roff(a));
+        let w1 = self.fb.load(MemKind::I64, s, Self::roff(a) + 8);
+        self.fb.store_with(MemKind::I64, at, w0, 0, store.flags);
+        self.fb.store_with(MemKind::I64, at, w1, 8, store.flags);
+        self.store_tag(a, self.spec.nil_tag);
+        self.fb.jump(join, &[]);
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        self.ext_call(pc, insn, writes, None)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
+        Ok(())
+    }
+    /// A clone of the VM value at `at` (loaded with flags `fl`, borrowed) into boxed `R(a)`,
+    /// then to `join`: trivial values and counted handles; anything else to `slow`.
+    fn value_to(&mut self, a: usize, at: V, fl: MemFlags, slow: Block, join: Block) {
+        let t = self.fb.load_with(MemKind::I32U8, at, 0, fl);
+        let triv = self.in_mask(self.spec.trivial, t);
+        let copy = self.fb.create_block();
+        let other = self.fb.create_block();
+        self.fb.brif(triv, copy, &[], other, &[]);
+        self.fb.switch_to_block(other);
+        match self.spec.rc {
+            Some(rc) => {
+                let is_rc = self.in_mask(rc.tags, t);
+                let inc = self.fb.create_block();
+                self.fb.brif(is_rc, inc, &[], slow, &[]);
+                self.fb.switch_to_block(inc);
+                let ptr = self.fb.load_with(PTR_MEM, at, PAYLOAD, fl);
+                self.rc_inc_ptr(ptr);
+                self.fb.jump(copy, &[]);
+            }
+            None => self.fb.jump(slow, &[]),
+        }
+        self.fb.switch_to_block(copy);
+        self.drop_reg(a);
+        let w0 = self.fb.load_with(MemKind::I64, at, 0, fl);
+        let w1 = self.fb.load_with(MemKind::I64, at, 8, fl);
+        let s = self.slots();
+        self.fb.store(MemKind::I64, s, w0, Self::roff(a));
+        self.fb.store(MemKind::I64, s, w1, Self::roff(a) + 8);
+        self.fb.jump(join, &[]);
+    }
     /// An [`ExtJit::LeafBranch`] (`branch` set) or [`ExtJit::Leaf`]: the leaf, else the helper.
     fn ext_leaf_branch(&mut self, pc: usize, insn: &Insn, writes: Option<(u8, u8)>, leaf: super::ExtLeaf, branch: impl Into<Option<usize>>) -> Result<(), String> {
         let branch = branch.into();
@@ -2455,7 +2863,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         let js = self.fb.load(PTR_MEM, jf, jf_slots);
         let ns = self.fb.binary(BinaryOp::Isub, js, win);
         self.fb.store_with(PTR_MEM, self.frame, ns, off::SLOTS, MemFlags::new(AliasClass::FRAME));
-        self.fb.def_var(self.slots, ns);
+        // Read back from the frame, so accesses through it keep the slots' alias class.
+        self.reload();
         let mask = self.i64c(0xff);
         let kind = self.fb.binary(BinaryOp::Band, word, mask);
         let done = self.i64c(EXIT_DONE as i64);

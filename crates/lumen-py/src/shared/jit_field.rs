@@ -195,6 +195,6 @@ fn set(fb: &mut FunctionBuilder<'_>, cells: *const Cell<PyIc>, name: *const u8, 
     entry(fb, cells, name, obj, miss, true)
 }
 
-pub(super) const SPEC: SlotSpec<PyIc> = SlotSpec { layout: SlotLayout::Value, get: Some(get), set: Some(set) };
+pub(super) const SPEC: SlotSpec<PyIc> = SlotSpec { layout: SlotLayout::Value, class: lumen_codegen::ir::AliasClass::HEAP, get: Some(get), set: Some(set) };
 
 const _: () = assert!(std::mem::size_of::<Value>() == 16);

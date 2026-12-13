@@ -603,6 +603,32 @@ pub trait Lang: Sized + 'static {
         true
     }
 
+    /// The interpreter offers extension instructions to [`Lang::ext_fast`] first.
+    const EXT_FAST: bool = false;
+    /// Run extension instruction `insn` on the frame's registers without the frame bookkeeping
+    /// `Lang::ext` gets: `true` when it did the op (writing only registers, continuing at the
+    /// next instruction), `false` to decline having changed nothing (`Lang::ext` runs).
+    ///
+    /// # Safety
+    /// `regs` is the frame's register 0 and `consts` its prototype's constants; the operands
+    /// of `insn` index them in bounds only as far as the language's own encoding guarantees.
+    #[inline(always)]
+    unsafe fn ext_fast(insn: &Insn, regs: *mut Self::Value, consts: *const Self::Value) -> bool {
+        let _ = (insn, regs, consts);
+        false
+    }
+
+    /// Frames of some prototypes catch every exception their own handlers leave
+    /// ([`Lang::frame_catch`]), with no `PushHandler` run at each entry.
+    const FRAME_CATCH: bool = false;
+    /// The catch of a frame of `p` that has no handler left (only with [`Lang::FRAME_CATCH`]):
+    /// `(catch pc, register)` continues the frame at the pc with the exception in the register,
+    /// as a `PushHandler` at entry would; `None` lets the exception leave the frame.
+    fn frame_catch(p: &Proto<Self>) -> Option<(usize, u8)> {
+        let _ = p;
+        None
+    }
+
     // ---- tiering ------------------------------------------------------------------------
 
     /// A prototype's entry counter asks for a look ([`TierCounters::entry_due`](crate::exec::tier::TierCounters::entry_due)).

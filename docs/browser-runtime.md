@@ -58,6 +58,16 @@ page ──postMessage──▶ Worker: lumen-wasm (engine + lumen-runtime)
 5. **Crypto and compression.** RustCrypto on every platform for `node:crypto` and
    `crypto.subtle`; WebCrypto is not used underneath (async-only, small algorithm set, no
    incremental hashing). Compression through zlib-rs, `brotli`, and a pure-Rust zstd.
+6. **SIMD.** The wasm build enables `simd128` (`.cargo/config.toml`), which turns on the
+   vector paths of `lumen-common::scan` (UTF-8/UTF-16/Latin-1 transcoding, ASCII checks, case
+   mapping, JSON string scanning, UTF-16 search, typed-array `indexOf`), `memchr` (byte and
+   substring search) and `simdutf8` (`lumen_common::utf::from_utf8`). Like .NET's
+   NativeAOT-LLVM, this is a build-time choice: a module that contains `v128` instructions does
+   not validate on an engine without SIMD (Safari before 16.4, Chrome before 91, Firefox before
+   89). For those, build a second module with `LUMEN_WASM_SIMD=0 crates/lumen-wasm/build.sh`
+   (every vector path has a scalar fallback compiled in its place) and have the loader pick one
+   with `WebAssembly.validate` on a tiny module that uses a `v128` instruction. See
+   `docs/jit-notes/simd.md`.
 
 ## Verification
 

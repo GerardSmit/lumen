@@ -10,6 +10,7 @@ pub enum Lang {
     Py,
     Luau,
     Gd,
+    Cil,
 }
 
 impl Lang {
@@ -19,6 +20,7 @@ impl Lang {
             Lang::Py => "Python",
             Lang::Luau => "Luau",
             Lang::Gd => "GDScript",
+            Lang::Cil => "C# (IL)",
         }
     }
 
@@ -28,6 +30,7 @@ impl Lang {
             "py" | "python" | "python3" => Lang::Py,
             "luau" | "lua" => Lang::Luau,
             "gd" | "gdscript" => Lang::Gd,
+            "cs" | "cil" | "csharp" | "dotnet" => Lang::Cil,
             _ => return None,
         })
     }
@@ -42,6 +45,7 @@ impl Lang {
             "py" => Lang::Py,
             "luau" | "lua" => Lang::Luau,
             "gd" => Lang::Gd,
+            "dll" => Lang::Cil,
             _ => return None,
         })
     }
@@ -129,12 +133,12 @@ fn scan(input: &[String], mut lang: Option<Lang>) -> Result<Scan, String> {
                     input
                         .get(i)
                         .map(String::as_str)
-                        .ok_or("--lang requires an argument (js|py|luau|gd)")?
+                        .ok_or("--lang requires an argument (js|py|luau|gd|cs)")?
                 }
             };
             lang = Some(
                 Lang::parse(value)
-                    .ok_or_else(|| format!("unknown language '{value}' (js|py|luau|gd)"))?,
+                    .ok_or_else(|| format!("unknown language '{value}' (js|py|luau|gd|cs)"))?,
             );
             i += 1;
             continue;
@@ -237,7 +241,7 @@ pub fn select(args: &[String]) -> Result<Selection, String> {
                 args.insert(0, "--repl".to_string());
             }
         }
-        Lang::Gd => {}
+        Lang::Gd | Lang::Cil => {}
     }
     Ok(Selection::Run { lang, args })
 }
@@ -263,6 +267,9 @@ pub fn compiled_in() -> Vec<&'static str> {
     if cfg!(feature = "gdscript") {
         v.push("gd");
     }
+    if cfg!(feature = "cil") {
+        v.push("cs");
+    }
     v
 }
 
@@ -272,18 +279,18 @@ pub fn version_text(version: &str) -> String {
 
 pub fn help_text(lang: Lang) -> String {
     let mut s = format!(
-        "usage: lumen-cli [--lang js|py|luau|gd] [options] [script [args...] | -e code | - [args...]]
+        "usage: lumen-cli [--lang js|py|luau|gd|cs] [options] [script [args...] | -e code | - [args...]]
 
   lumen-cli script.ext [args...]   run a script; the extension picks the language
                                    (.js .mjs .cjs .ts .mts .cts .jsx .tsx: js, .py: py,
-                                   .luau .lua: luau, .gd: gd), else its #! line, else js
+                                   .luau .lua: luau, .gd: gd, .dll: cs), else its #! line, else js
   lumen-cli -e code [args...]      evaluate a string (-c too with --lang py)
   lumen-cli - [args...]            run standard input
   lumen-cli [repl]                 interactive prompt (stdin a terminal), else run stdin
   lumen-cli dap [--lang luau] [--tcp host:port]
                                    Debug Adapter Protocol server (docs/debugging.md)
-  --lang js|py|luau|gd             choose the language (aliases: javascript, ts, python, lua,
-                                   gdscript);
+  --lang js|py|luau|gd|cs          choose the language (aliases: javascript, ts, python, lua,
+                                   gdscript, cil, csharp);
                                    applies to -e, stdin and the prompt too (default js)
   -h, --help                       this help;  --version  the version and languages
 
@@ -314,6 +321,11 @@ Luau (--lang luau): --disasm script (print the bytecode); script arguments are `
             "
 GDScript (--lang gd): runs the script's `main()` (or `test()`) function; --godot-test root
   script.gd runs a script as Godot's GDScript test runner does
+"
+        }
+        Lang::Cil => {
+            "
+C# (--lang cs): runs the entry point of a .NET assembly built by the SDK (app.dll)
 "
         }
     });

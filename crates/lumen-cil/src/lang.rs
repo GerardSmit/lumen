@@ -1,0 +1,407 @@
+//! `Lang` for CIL: the runtime as the shared dispatch loop's language.
+//!
+//! Values are typed (`value.rs`), so the number hooks only claim what the loop may compute with
+//! core ops: `float64` (`num`) and `int64` (`int`, `HAS_INT`). Everything else, `int32`,
+//! `native int`, `float32`, unsigned and checked forms, goes through the typed extension ops
+//! (`extops`), which `ext_fast` runs on the registers directly.
+//!
+//! The JIT is off in P0 (`JIT = None`); the value tags are laid out for it (`R8` is the number
+//! tag, `I8` the integer tag, `int32` ops are `ARITH`-shaped ops that `jit_ext` can lower to
+//! `ExtJit::Int32`-style helpers), see `docs/languages/csharp.md`.
+
+use std::cell::{Cell, OnceCell};
+
+use lumen_vm::bytecode::{
+    ArithOp, CallOther, Callee, Closure, CmpOp, ExtCtx, ExtFlow, Insn, Lang, NativeCall, NativeRet, Site, VmError,
+};
+use lumen_vm::exec::IcSlot;
+
+use crate::arith::{self, ArithError};
+use crate::extops::{self, AOp, Cond};
+use crate::heap::{alloc, payload, MethodFn, ObjData, NO_TYPE};
+use crate::runtime::{RtExc, Runtime, VmThread};
+use crate::translate::CilProto;
+use crate::types::FieldId;
+use crate::value::{Value, W};
+
+type R<T> = Result<T, Value>;
+
+/// Inline-cache state. P0 has no cached sites; P1-1 caches field offsets and vtable targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ic(pub u64);
+
+impl IcSlot for Ic {
+    const EMPTY: Ic = Ic(0);
+}
+
+impl Runtime {
+    fn set_th(&mut self, th: &mut VmThread) {
+        self.th = th as *mut VmThread;
+    }
+
+    fn arith_err(&mut self, e: ArithError) -> Value {
+        self.exc(match e {
+            ArithError::DivideByZero => RtExc::DivideByZero,
+            ArithError::Overflow => RtExc::Overflow,
+            ArithError::Invalid => RtExc::InvalidProgram("operands of an operation have invalid types".into()),
+        })
+    }
+
+    fn bad(&mut self, what: &str) -> Value {
+        self.exc(RtExc::InvalidProgram(what.into()))
+    }
+}
+
+fn aop_of(op: ArithOp) -> AOp {
+    match op {
+        ArithOp::Add => AOp::Add,
+        ArithOp::Sub => AOp::Sub,
+        ArithOp::Mul => AOp::Mul,
+        ArithOp::Div | ArithOp::IDiv => AOp::Div,
+        ArithOp::Mod => AOp::Rem,
+        ArithOp::Pow => AOp::Add,
+    }
+}
+
+fn cond_of(op: CmpOp) -> Cond {
+    match op {
+        CmpOp::Eq => Cond::Eq,
+        CmpOp::Ne => Cond::Ne,
+        CmpOp::Lt => Cond::Lt,
+        CmpOp::Le => Cond::Le,
+        CmpOp::Gt => Cond::Gt,
+        CmpOp::Ge => Cond::Ge,
+    }
+}
+
+impl Lang for Runtime {
+    type Value = Value;
+    type Ic = Ic;
+    type ProtoData = CilProto;
+
+    const HAS_INT: bool = true;
+
+    #[inline(always)]
+    fn num(v: &Value) -> Option<f64> {
+        match v {
+            Value::R8(f) => Some(*f),
+            _ => None,
+        }
+    }
+    #[inline(always)]
+    fn from_num(n: f64) -> Value {
+        Value::R8(n)
+    }
+    #[inline(always)]
+    fn int(v: &Value) -> Option<i64> {
+        match v {
+            Value::I8(i) => Some(*i),
+            _ => None,
+        }
+    }
+    #[inline(always)]
+    fn from_int(i: i64) -> Value {
+        Value::I8(i)
+    }
+    #[inline(always)]
+    fn from_bool(b: bool) -> Value {
+        Value::bool(b)
+    }
+    #[inline(always)]
+    fn trivial(v: &Value) -> bool {
+        v.tag() <= crate::value::T_BOOL
+    }
+    #[inline(always)]
+    fn is_nil(v: &Value) -> bool {
+        matches!(v, Value::Null)
+    }
+
+    #[inline(always)]
+    fn arith_num(op: ArithOp, a: f64, b: f64) -> Option<f64> {
+        match op {
+            ArithOp::Add => Some(a + b),
+            ArithOp::Sub => Some(a - b),
+            ArithOp::Mul => Some(a * b),
+            ArithOp::Div => Some(a / b),
+            ArithOp::Mod => Some(a % b),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn arith_int(op: ArithOp, a: i64, b: i64) -> Option<Value> {
+        match op {
+            ArithOp::Add => Some(Value::I8(a.wrapping_add(b))),
+            ArithOp::Sub => Some(Value::I8(a.wrapping_sub(b))),
+            ArithOp::Mul => Some(Value::I8(a.wrapping_mul(b))),
+            _ => None,
+        }
+    }
+
+    fn arith_slow(&mut self, _th: &mut VmThread, op: ArithOp, a: Value, b: Value) -> R<Value> {
+        if op == ArithOp::Pow {
+            return Err(self.bad("no such operation"));
+        }
+        arith::binary(aop_of(op), &a, &b).map_err(|e| self.arith_err(e))
+    }
+
+    fn neg_slow(&mut self, _th: &mut VmThread, a: Value) -> R<Value> {
+        arith::unary(AOp::Neg, &a).map_err(|e| self.arith_err(e))
+    }
+
+    #[inline]
+    fn compare_fast(op: CmpOp, a: &Value, b: &Value) -> Option<bool> {
+        if let (Value::I4(W(x)), Value::I4(W(y))) = (a, b) {
+            return Some(match op {
+                CmpOp::Eq => x == y,
+                CmpOp::Ne => x != y,
+                CmpOp::Lt => x < y,
+                CmpOp::Le => x <= y,
+                CmpOp::Gt => x > y,
+                CmpOp::Ge => x >= y,
+            });
+        }
+        arith::compare(cond_of(op), a, b).ok()
+    }
+
+    fn compare_slow(&mut self, _th: &mut VmThread, op: CmpOp, a: Value, b: Value) -> R<Value> {
+        arith::compare(cond_of(op), &a, &b).map(Value::bool).map_err(|e| self.arith_err(e))
+    }
+
+    #[inline]
+    fn truthy(v: &Value) -> Option<bool> {
+        Some(match v {
+            Value::Null => false,
+            Value::I4(W(x)) => *x != 0,
+            Value::I8(x) | Value::NInt(x) => *x != 0,
+            Value::Ptr(p) => *p != 0,
+            Value::Bool(b) => *b,
+            _ => true,
+        })
+    }
+
+    fn len_slow(&mut self, _th: &mut VmThread, _v: Value) -> R<Value> {
+        Err(self.bad("length of a non-array"))
+    }
+
+    fn concat(&mut self, _th: &mut VmThread, _first: usize, _n: usize) -> R<Value> {
+        Err(self.bad("concatenation is not an IL operation"))
+    }
+
+    fn get_index_slow(&mut self, _th: &mut VmThread, _obj: Value, _key: Value) -> R<Value> {
+        Err(self.bad("indexed access is not an IL operation"))
+    }
+
+    fn set_index_slow(&mut self, _th: &mut VmThread, _obj: Value, _key: Value, _val: Value) -> R<()> {
+        Err(self.bad("indexed access is not an IL operation"))
+    }
+
+    fn get_field_slow(&mut self, _th: &mut VmThread, _obj: Value, _name: &Value, _ic: &Cell<Ic>) -> R<Value> {
+        Err(self.bad("named field access is not an IL operation"))
+    }
+
+    fn set_field_slow(&mut self, _th: &mut VmThread, _obj: Value, _name: &Value, _val: Value, _ic: &Cell<Ic>) -> R<()> {
+        Err(self.bad("named field access is not an IL operation"))
+    }
+
+    fn get_global_slow(&mut self, _th: &mut VmThread, _name: &Value, _ic: &Cell<Ic>) -> R<Value> {
+        Err(self.bad("globals do not exist in IL"))
+    }
+
+    fn set_global_slow(&mut self, _th: &mut VmThread, _name: &Value, _val: Value, _ic: &Cell<Ic>) -> R<()> {
+        Err(self.bad("globals do not exist in IL"))
+    }
+
+    fn new_cell(&mut self, v: Value) -> Value {
+        Value::Cell(alloc(NO_TYPE, ObjData::Cell(v)))
+    }
+
+    fn cell_get(cell: &Value) -> Value {
+        match cell {
+            // SAFETY: cells are borrowed mutably only by `cell_set`.
+            Value::Cell(g) => match unsafe { &payload(g).data } {
+                ObjData::Cell(v) => v.clone(),
+                _ => Value::Null,
+            },
+            _ => Value::Null,
+        }
+    }
+
+    fn cell_set(cell: &Value, v: Value) {
+        if let Value::Cell(g) = cell {
+            if let ObjData::Cell(x) = &mut g.borrow_mut().data {
+                *x = v;
+            }
+        }
+    }
+
+    fn new_closure(&mut self, c: Closure<Self>) -> Value {
+        let method = c.proto.data.method;
+        Value::Func(alloc(NO_TYPE, ObjData::Method(MethodFn { method, closure: OnceCell::from(c) })))
+    }
+
+    #[inline(always)]
+    fn callee(v: &Value) -> Callee<'_, Self> {
+        if let Value::Func(g) = v {
+            // SAFETY: a function object never changes kind; `v` keeps it alive.
+            match unsafe { &payload(g).data } {
+                ObjData::Method(m) => match m.closure.get() {
+                    Some(c) => Callee::Closure(c),
+                    None => Callee::Other,
+                },
+                ObjData::Native(_) => Callee::Native,
+                _ => Callee::Other,
+            }
+        } else {
+            Callee::Other
+        }
+    }
+
+    fn call_native(&mut self, th: &mut VmThread, call: NativeCall) -> R<NativeRet> {
+        self.set_th(th);
+        let Value::Func(g) = th.slot(call.func).clone() else { unreachable!("call_native on a non-function") };
+        // SAFETY: native function objects are immutable.
+        let f = match unsafe { &payload(&g).data } {
+            ObjData::Native(n) => n.f,
+            _ => unreachable!("call_native on a bytecode function"),
+        };
+        let args: Vec<Value> = th.args(&call).to_vec();
+        let v = f(self, &args)?;
+        th.push(v);
+        Ok(NativeRet::Return(1))
+    }
+
+    fn call_other(&mut self, th: &mut VmThread, call: NativeCall) -> R<CallOther> {
+        self.set_th(th);
+        let f = th.slot(call.func).clone();
+        if let Value::Func(g) = &f {
+            // SAFETY: as above.
+            if let ObjData::Method(m) = unsafe { &payload(g).data } {
+                let closure = self.build_closure(th, m.method)?;
+                let _ = m.closure.set(closure);
+                return Ok(CallOther::Retry { nargs: call.nargs });
+            }
+        }
+        Err(self.vm_error(VmError::NotCallable(&f)))
+    }
+
+    const EXT_FAST: bool = true;
+
+    fn ext_len(op: u8, _word: u32) -> usize {
+        extops::len(op)
+    }
+
+    #[inline(always)]
+    unsafe fn ext_fast(i: &Insn, regs: *mut Value, _consts: *const Value) -> bool {
+        let r = |k: usize| &*regs.add(k);
+        let v = match i.opcode() {
+            extops::ADD_I4 => match (r(i.b()), r(i.c())) {
+                (Value::I4(W(x)), Value::I4(W(y))) => Value::i4(x.wrapping_add(*y)),
+                _ => return false,
+            },
+            extops::SUB_I4 => match (r(i.b()), r(i.c())) {
+                (Value::I4(W(x)), Value::I4(W(y))) => Value::i4(x.wrapping_sub(*y)),
+                _ => return false,
+            },
+            extops::MUL_I4 => match (r(i.b()), r(i.c())) {
+                (Value::I4(W(x)), Value::I4(W(y))) => Value::i4(x.wrapping_mul(*y)),
+                _ => return false,
+            },
+            extops::ARITH => {
+                let Some(op) = AOp::from_u32(i.aux) else { return false };
+                match arith::arith(op, r(i.b()), r(i.c())) {
+                    Ok(v) => v,
+                    Err(_) => return false,
+                }
+            }
+            extops::CONV => match arith::convert(i.aux, r(i.b())) {
+                Ok(v) => v,
+                Err(_) => return false,
+            },
+            extops::CMP => {
+                let Some(c) = Cond::from_u32(i.aux) else { return false };
+                match arith::compare(c, r(i.b()), r(i.c())) {
+                    Ok(b) => Value::bool(b),
+                    Err(_) => return false,
+                }
+            }
+            _ => return false,
+        };
+        *regs.add(i.a()) = v;
+        true
+    }
+
+    fn ext(&mut self, th: &mut VmThread, cx: ExtCtx<'_, Self>) -> R<ExtFlow<Value>> {
+        self.set_th(th);
+        let i = cx.insn;
+        let base = cx.base;
+        let (a, b, c) = (base + i.a(), base + i.b(), base + i.c());
+        match i.opcode() {
+            extops::ADD_I4 | extops::SUB_I4 | extops::MUL_I4 => {
+                let op = match i.opcode() {
+                    extops::ADD_I4 => AOp::Add,
+                    extops::SUB_I4 => AOp::Sub,
+                    _ => AOp::Mul,
+                };
+                let v = arith::binary(op, th.slot(b), th.slot(c)).map_err(|e| self.arith_err(e))?;
+                th.set_slot(a, v);
+            }
+            extops::ARITH => {
+                let op = AOp::from_u32(i.aux).ok_or_else(|| self.bad("unknown arithmetic operation"))?;
+                let v = arith::arith(op, th.slot(b), th.slot(c)).map_err(|e| self.arith_err(e))?;
+                th.set_slot(a, v);
+            }
+            extops::CONV => {
+                let v = arith::convert(i.aux, th.slot(b)).map_err(|e| self.arith_err(e))?;
+                th.set_slot(a, v);
+            }
+            extops::CMP => {
+                let cond = Cond::from_u32(i.aux).ok_or_else(|| self.bad("unknown comparison"))?;
+                let r = arith::compare(cond, th.slot(b), th.slot(c)).map_err(|e| self.arith_err(e))?;
+                th.set_slot(a, Value::bool(r));
+            }
+            extops::LDSFLD => {
+                let f = FieldId(i.aux);
+                let (owner, slot) = {
+                    let fd = self.ts.field(f);
+                    (fd.owner, fd.slot as usize)
+                };
+                self.ensure_class_init(th, owner)?;
+                let v = self.ts.statics_of(owner).borrow()[slot].clone();
+                th.set_slot(a, v);
+            }
+            extops::STSFLD => {
+                let f = FieldId(i.aux);
+                let (owner, slot) = {
+                    let fd = self.ts.field(f);
+                    (fd.owner, fd.slot as usize)
+                };
+                self.ensure_class_init(th, owner)?;
+                let v = th.slot(a).clone();
+                self.ts.statics_of(owner).borrow_mut()[slot] = v;
+            }
+            op => return Err(self.vm_error(VmError::BadOp(op))),
+        }
+        Ok(ExtFlow::Next)
+    }
+
+    fn debug_slot(&mut self) -> Option<&mut lumen_vm::bytecode::debug::DebugSlot<Self>> {
+        Some(&mut self.debug)
+    }
+
+    fn debug_repr(&mut self, v: &Value) -> String {
+        format!("{v:?}")
+    }
+
+    fn vm_error(&mut self, e: VmError<'_, Value>) -> Value {
+        match e {
+            VmError::StackOverflow => self.exc(RtExc::StackOverflow),
+            VmError::NotCallable(v) => self.exc(RtExc::InvalidProgram(format!("a value of type {} is not callable", v.kind_name()))),
+            VmError::ForLoop(..) => self.exc(RtExc::InvalidProgram("numeric for is not an IL operation".into())),
+            VmError::YieldOutside => self.exc(RtExc::InvalidProgram("yield outside a coroutine".into())),
+            VmError::BadOp(op) => self.exc(RtExc::InvalidProgram(format!("unknown extension opcode {op}"))),
+        }
+    }
+
+    fn throw_at(&mut self, _exc: &mut Value, _at: Site<'_, Self>) {}
+}

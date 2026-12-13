@@ -1,0 +1,13 @@
+object a = 5; object b = 5;
+Console.WriteLine(a == b);
+Console.WriteLine(a.Equals(b));
+Console.WriteLine(ReferenceEquals(a, b));
+object c = a;
+Console.WriteLine(ReferenceEquals(a, c));
+int i = (int)a; i++;
+Console.WriteLine(a + " " + i);
+object s1 = "ab", s2 = "a" + "b";
+Console.WriteLine(ReferenceEquals(s1, s2));
+string t = new string(new[] { 'a', 'b' });
+Console.WriteLine(ReferenceEquals(s1, t) + " " + (s1.Equals(t)) + " " + ((string)s1 == t));
+Console.WriteLine(ReferenceEquals(string.Intern(t), s1));

@@ -162,6 +162,12 @@ fn read_mixed<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> bool {
     L::KIND_FEEDBACK && p.jit.feedback(pc + insn.len as usize - 1) & super::FB_OTHER != 0
 }
 
+/// Whether the interpreter saw the read `insn` at `pc` produce numbers and nothing else: such a
+/// read is speculated on whatever consumes it (a value kept in a variable across a loop, say).
+fn read_numbers<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> bool {
+    L::KIND_FEEDBACK && p.jit.feedback(pc + insn.len as usize - 1) == super::FB_NUM
+}
+
 /// The integer `v` holds, if the JIT keeps integers unboxed.
 pub(crate) fn int_const<L: Lang>(spec: &JitSpec, v: &L::Value) -> Option<i64> {
     if L::HAS_INT && spec.int_tag.is_some() {
@@ -324,7 +330,10 @@ fn flow<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> (Vec<usize>, bool) {
             | ExtJit::Pass { .. }
             | ExtJit::Clear { .. }
             | ExtJit::Leaf { .. }
-            | ExtJit::LeafRead { .. } => (vec![next], false),
+            | ExtJit::LeafRead { .. }
+            | ExtJit::Int64 { .. }
+            | ExtJit::ToNum { .. }
+            | ExtJit::Store { .. } => (vec![next], false),
         };
     };
     let target = insn.target(pc);
@@ -403,7 +412,12 @@ fn op_use_kill<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> (RegSet, RegSet)
     let mut k = RegSet::default();
     let Some(op) = insn.op() else {
         match L::jit_ext(insn) {
-            ExtJit::Int32 { dst, x, y, .. } | ExtJit::Equal { dst, x, y, .. } => {
+            ExtJit::ToNum { dst, src } => {
+                u.insert(src as usize);
+                k.insert(dst as usize);
+                return (u, k);
+            }
+            ExtJit::Int32 { dst, x, y, .. } | ExtJit::Equal { dst, x, y, .. } | ExtJit::Int64 { dst, x, y, .. } => {
                 u.insert(x as usize);
                 u.insert(y as usize);
                 // The op writes its result or throws.
@@ -633,6 +647,7 @@ fn writes<L: Lang>(
                     out.push((r, Kind::Boxed));
                 }
             }
+            ExtJit::Store { reg, .. } if (reg as usize) < n => out.push((reg as usize, Kind::Boxed)),
             ExtJit::Int32 { dst, x, y, .. } if (dst as usize) < n => {
                 let (kx, ky) = (kinds[x as usize], kinds[y as usize]);
                 let k = if matches!(kx, Kind::Num | Kind::Int) || matches!(ky, Kind::Num | Kind::Int) {
@@ -643,6 +658,23 @@ fn writes<L: Lang>(
                     Kind::Boxed
                 };
                 out.push((dst as usize, k));
+            }
+            ExtJit::Int64 { dst, x, y, .. } if (dst as usize) < n => {
+                let (kx, ky) = (kinds[x as usize], kinds[y as usize]);
+                let k = if kx == Kind::Int && ky == Kind::Int && spec.int_tag.is_some() {
+                    Kind::Int
+                } else if kx == Kind::Undef || ky == Kind::Undef {
+                    return;
+                } else {
+                    Kind::Boxed
+                };
+                out.push((dst as usize, k));
+            }
+            ExtJit::ToNum { dst, src } if (dst as usize) < n => {
+                if kinds[src as usize] == Kind::Undef {
+                    return;
+                }
+                out.push((dst as usize, Kind::Num));
             }
             ExtJit::Equal { dst, .. } if (dst as usize) < n => out.push((dst as usize, Kind::Bool)),
             ExtJit::Clear { reg, .. } if (reg as usize) < n => out.push((reg as usize, Kind::Boxed)),
@@ -696,8 +728,10 @@ fn writes<L: Lang>(
                 && !widened
                 && !int_fb
                 && !read_mixed(p, pc, insn)
-                && num_reader(p, pc, insn, n)
-                    .is_some_and(|q| widen.binary_search(&(q as u32)).is_err() && ints.binary_search(&(q as u32)).is_err()) =>
+                && match num_reader(p, pc, insn, n) {
+                    Some(q) => widen.binary_search(&(q as u32)).is_err() && ints.binary_search(&(q as u32)).is_err(),
+                    None => read_numbers(p, pc, insn),
+                } =>
         {
             out.push((a, Kind::Num))
         }

@@ -354,6 +354,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.fb.jump(join, &[]);
             self.fb.switch_to_block(next);
         }
+        self.fb.mark_cold();
         let sc = self.scratch_addr();
         let f = self.helper(words.unpack as usize, &[Type::I64, PTR], None);
         self.fb.call_fn(f, &[w, sc]);
@@ -952,7 +953,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             let miss = self.fb.create_block();
             let name = &self.p.consts[insn.k()] as *const L::Value as *const u8;
             match spec.set.and_then(|f| f(&mut self.fb, cells, name, obj, miss)) {
-                Some(at) => self.slot_store(spec.layout, at, a, miss, join)?,
+                Some(at) => self.slot_store(spec, at, a, miss, join)?,
                 None => self.fb.jump(miss, &[]),
             }
             self.fb.switch_to_block(miss);
@@ -1032,7 +1033,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 self.fb.switch_to_block(hit);
                 let rc = self.spec.rc.expect("rc spec");
                 let (mk, ty) = if rc.wide { (MemKind::I64, Type::I64) } else { (MemKind::I32, Type::I32) };
-                let n = self.fb.load(mk, ptr, rc.offset);
+                let n = self.fb.load_with(mk, ptr, rc.offset, lumen_codegen::MemFlags::new(super::RC_CLASS));
                 let one = self.fb.iconst(ty, 1);
                 let mut last = self.fb.icmp(IntCC::Ule, n, one);
                 if rc.sticky {
@@ -1044,7 +1045,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 self.fb.brif(last, rel, &[], dec, &[]);
                 self.fb.switch_to_block(dec);
                 let n1 = self.fb.binary(BinaryOp::Isub, n, one);
-                self.fb.store(mk, ptr, n1, rc.offset);
+                self.fb.store_with(mk, ptr, n1, rc.offset, lumen_codegen::MemFlags::new(super::RC_CLASS));
                 self.fb.jump(join, &[]);
                 self.fb.switch_to_block(next);
             }
@@ -1216,7 +1217,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             return self.generic(pc, insn);
         };
         let join = self.fb.create_block();
-        self.slot_load(spec.layout, at, a, slow, join)?;
+        self.slot_load(spec, at, a, slow, join)?;
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
         self.generic(pc, insn)?;
@@ -1229,10 +1230,10 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// The value at `at` (in `layout`) copied into boxed `R(a)`, then to `join`; to `slow`
     /// before anything is written when native code does not copy it inline.
-    fn slot_load(&mut self, layout: SlotLayout, at: V, a: usize, slow: Block, join: Block) -> Result<(), String> {
-        let rc = match layout {
+    fn slot_load(&mut self, spec: SlotSpec<L::Ic>, at: V, a: usize, slow: Block, join: Block) -> Result<(), String> {
+        let rc = match spec.layout {
             SlotLayout::Word(words) => {
-                let w = self.fb.load(MemKind::I64, at, 0);
+                let w = self.fb.load_with(MemKind::I64, at, 0, MemFlags::new(spec.class));
                 return self.word_to(a, w, words, slow, join);
             }
             SlotLayout::Value => self.spec.rc.ok_or("no rc spec")?,
@@ -1273,7 +1274,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             return self.generic(pc, insn);
         };
         let join = self.fb.create_block();
-        self.slot_store(spec.layout, at, a, slow, join)?;
+        self.slot_store(spec, at, a, slow, join)?;
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
         self.generic(pc, insn)?;
@@ -1288,12 +1289,13 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// anything is written when native code cannot store it inline. A word's old value is
     /// released after the store (its last reference through the encoding's `release`); a VM
     /// value's must keep a reference (the helper runs otherwise), so nothing runs code.
-    pub(super) fn slot_store(&mut self, layout: SlotLayout, at: V, a: usize, slow: Block, join: Block) -> Result<(), String> {
-        let rc = match layout {
+    pub(super) fn slot_store(&mut self, spec: SlotSpec<L::Ic>, at: V, a: usize, slow: Block, join: Block) -> Result<(), String> {
+        let rc = match spec.layout {
             SlotLayout::Word(words) => {
                 let w = self.word_borrowed(words, a, slow);
-                let old = self.fb.load(MemKind::I64, at, 0);
-                self.fb.store(MemKind::I64, at, w, 0);
+                let class = MemFlags::new(spec.class);
+                let old = self.fb.load_with(MemKind::I64, at, 0, class);
+                self.fb.store_with(MemKind::I64, at, w, 0, class);
                 self.retain_borrowed(words, a);
                 self.release_word(old, words, join);
                 return Ok(());

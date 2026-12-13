@@ -414,6 +414,12 @@ pub struct MemFlags {
     /// The address is always dereferenceable, so the load may run where the program would not
     /// have run it (hoisted out of a conditional or ahead of a loop's first test).
     pub notrap: bool,
+    /// The address is dereferenceable wherever the values it is computed from are what the
+    /// branches leading to the load found them to be: no branch on something that changes
+    /// while the address stays the same is what makes it so (a field of an object whose kind
+    /// was checked, not an element whose index was). In a loop where the address is invariant,
+    /// the load may then run in the preheader once the invariant conditions leading to it hold.
+    pub stable: bool,
 }
 
 impl MemFlags {
@@ -421,6 +427,7 @@ impl MemFlags {
         class: AliasClass::UNKNOWN,
         readonly: false,
         notrap: false,
+        stable: false,
     };
 
     pub fn new(class: AliasClass) -> MemFlags {
@@ -440,6 +447,11 @@ impl MemFlags {
         self.notrap = true;
         self
     }
+
+    pub fn stable(mut self) -> MemFlags {
+        self.stable = true;
+        self
+    }
 }
 
 impl fmt::Display for MemFlags {
@@ -457,6 +469,9 @@ impl fmt::Display for MemFlags {
         }
         if self.notrap {
             write!(f, " notrap")?;
+        }
+        if self.stable {
+            write!(f, " stable")?;
         }
         Ok(())
     }
@@ -519,6 +534,22 @@ pub enum InstData {
     VectorBinary {
         op: VectorOp,
         args: [Value; 2],
+    },
+    /// A 128-bit constant: `lo` holds bytes 0..8, `hi` bytes 8..16.
+    Vconst {
+        lo: u64,
+        hi: u64,
+    },
+    /// Every lane set to the scalar `arg` (of `lane.ty()`).
+    Vsplat {
+        lane: Lane,
+        arg: Value,
+    },
+    /// Lane `idx` of `arg` as a scalar of `lane.ty()`.
+    Vextract {
+        lane: Lane,
+        idx: u8,
+        arg: Value,
     },
     Iconst {
         ty: Type,
@@ -648,6 +679,60 @@ pub enum VectorOp {
     And,
     AndNot,
     Or,
+    I32x4Sub,
+    F64x2Sub,
+    F64x2Div,
+    F32x4Add,
+    F32x4Sub,
+    F32x4Mul,
+    F32x4Div,
+    F32x4Min,
+    F32x4Max,
+    F32x4Eq,
+    F32x4Lt,
+    Xor,
+}
+
+impl VectorOp {
+    /// The lane layout the operation reads, or `None` for bitwise operations.
+    pub fn lane(self) -> Option<Lane> {
+        use VectorOp::*;
+        Some(match self {
+            And | AndNot | Or | Xor => return None,
+            I32x4Add | I32x4Sub | I32x4Mul | I32x4Min | I32x4Max | I32x4Eq | I32x4Lt => Lane::I32,
+            F32x4Add | F32x4Sub | F32x4Mul | F32x4Div | F32x4Min | F32x4Max | F32x4Eq | F32x4Lt => {
+                Lane::F32
+            }
+            F64x2Add | F64x2Sub | F64x2Mul | F64x2Div | F64x2Min | F64x2Max | F64x2Eq | F64x2Lt => {
+                Lane::F64
+            }
+        })
+    }
+}
+
+/// The lane layout of a vector for [`InstData::Vsplat`] and [`InstData::Vextract`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Lane {
+    I32,
+    F32,
+    F64,
+}
+
+impl Lane {
+    /// The scalar type of one lane.
+    pub fn ty(self) -> Type {
+        match self {
+            Lane::I32 => Type::I32,
+            Lane::F32 => Type::F32,
+            Lane::F64 => Type::F64,
+        }
+    }
+    pub fn count(self) -> u8 {
+        match self {
+            Lane::F64 => 2,
+            _ => 4,
+        }
+    }
 }
 
 impl InstData {
@@ -669,6 +754,9 @@ impl InstData {
             self,
             InstData::Vzero
                 | InstData::VectorBinary { .. }
+                | InstData::Vconst { .. }
+                | InstData::Vsplat { .. }
+                | InstData::Vextract { .. }
                 | InstData::Iconst { .. }
                 | InstData::F32const { .. }
                 | InstData::F64const { .. }
@@ -686,13 +774,16 @@ impl InstData {
     /// Visit the value operands, including branch arguments.
     pub fn for_each_arg(&self, mut f: impl FnMut(Value)) {
         match self {
-            InstData::Vzero => {}
+            InstData::Vzero | InstData::Vconst { .. } => {}
             InstData::Iconst { .. }
             | InstData::F32const { .. }
             | InstData::F64const { .. }
             | InstData::Trap { .. } => {}
             InstData::SymbolAddr { .. } => {}
-            InstData::Unary { arg, .. } | InstData::Convert { arg, .. } => f(*arg),
+            InstData::Unary { arg, .. }
+            | InstData::Convert { arg, .. }
+            | InstData::Vsplat { arg, .. }
+            | InstData::Vextract { arg, .. } => f(*arg),
             InstData::Binary { args, .. }
             | InstData::VectorBinary { args, .. }
             | InstData::CheckedBinary { args, .. }
@@ -751,13 +842,16 @@ impl InstData {
             }
         }
         match self {
-            InstData::Vzero => {}
+            InstData::Vzero | InstData::Vconst { .. } => {}
             InstData::Iconst { .. }
             | InstData::F32const { .. }
             | InstData::F64const { .. }
             | InstData::Trap { .. } => {}
             InstData::SymbolAddr { .. } => {}
-            InstData::Unary { arg, .. } | InstData::Convert { arg, .. } => *arg = f(*arg),
+            InstData::Unary { arg, .. }
+            | InstData::Convert { arg, .. }
+            | InstData::Vsplat { arg, .. }
+            | InstData::Vextract { arg, .. } => *arg = f(*arg),
             InstData::Binary { args, .. }
             | InstData::VectorBinary { args, .. }
             | InstData::CheckedBinary { args, .. }
@@ -1008,6 +1102,8 @@ pub struct Function {
     func_effects: Vec<CallEffects>,
     /// Per-call-site effects, by instruction; they override `func_effects`.
     site_effects: Vec<Option<CallEffects>>,
+    /// Classes whose memory is an array of cells of a size (see [`Function::set_cell`]).
+    cells: Vec<(AliasClass, u8)>,
 }
 
 impl Function {
@@ -1101,6 +1197,18 @@ impl Function {
         }
     }
 
+    /// Memory of `class` is cells of `size` bytes (from the base its accesses are offsets of),
+    /// each one value: a store into a cell changes what the rest of it means (a tag over a
+    /// payload), so a load from the cell is not kept across it.
+    pub fn set_cell(&mut self, class: AliasClass, size: u8) {
+        self.cells.retain(|&(c, _)| c != class);
+        self.cells.push((class, size));
+    }
+
+    /// The cell size of `class` (1 without cells).
+    pub fn cell(&self, class: AliasClass) -> i64 {
+        self.cells.iter().find(|&&(c, _)| c == class).map_or(1, |&(_, n)| n.max(1) as i64)
+    }
     pub fn set_mem_flags(&mut self, inst: Inst, flags: MemFlags) {
         debug_assert!(
             flags.class.0 <= AliasClass::LAST,
@@ -1175,7 +1283,11 @@ impl Function {
         let ty = |v: Value| self.value_type(v);
         let one = |t: Type| ([Some(t), None], None);
         match data {
-            InstData::Vzero | InstData::VectorBinary { .. } => one(Type::V128),
+            InstData::Vzero
+            | InstData::VectorBinary { .. }
+            | InstData::Vconst { .. }
+            | InstData::Vsplat { .. } => one(Type::V128),
+            InstData::Vextract { lane, .. } => one(lane.ty()),
             InstData::Iconst { ty, .. } => one(*ty),
             InstData::SymbolAddr { .. } => one(Type::I64),
             InstData::F32const { .. } => one(Type::F32),

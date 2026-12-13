@@ -1,0 +1,16 @@
+start
+1
+2
+cleanup
+---
+start
+cleanup
+1
+---
+start
+cleanup
+start
+cleanup
+disposed early
+h1
+D disposed

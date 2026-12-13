@@ -123,4 +123,4 @@ fn get(fb: &mut FunctionBuilder<'_>, cells: *const Cell<PyIc>, _name: *const u8,
     Some(fb.iconst(Type::I64, at as i64))
 }
 
-pub(super) const SPEC: SlotSpec<PyIc> = SlotSpec { layout: SlotLayout::Value, get: Some(get), set: None };
+pub(super) const SPEC: SlotSpec<PyIc> = SlotSpec { layout: SlotLayout::Value, class: lumen_codegen::ir::AliasClass::HEAP, get: Some(get), set: None };

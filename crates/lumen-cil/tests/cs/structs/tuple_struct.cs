@@ -1,0 +1,15 @@
+(int, string) t = (1, "a");
+var u = t; u.Item1 = 2;
+Console.WriteLine(t + " " + u);
+var (a, b) = t;
+Console.WriteLine(a + b);
+(int x, int y) p = (3, 4);
+Console.WriteLine(p.x * p.y);
+Console.WriteLine(p == (3, 4));
+Console.WriteLine(p.Equals((3, 4)));
+(int, int) Swap((int, int) v) => (v.Item2, v.Item1);
+Console.WriteLine(Swap(p));
+var big = (1, 2, 3, 4, 5, 6, 7, 8, 9);
+Console.WriteLine(big.Item9 + " " + big);
+Console.WriteLine(t.GetHashCode() == (1, "a").GetHashCode());
+Console.WriteLine((1, 2).CompareTo((1, 3)));
