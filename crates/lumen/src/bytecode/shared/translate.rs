@@ -82,8 +82,11 @@ pub struct Data {
     pub(crate) epilogue: u32,
     /// Arithmetic ops with JS update semantics, by the pc after them.
     marks: Box<[(u32, Mark)]>,
-    /// The JS pc of each `Call`, by its pc (sorted).
-    calls: Box<[(u32, u32)]>,
+    /// The JS pc of the `Call` at each pc (`u32::MAX`: not a call).
+    calls: Box<[u32]>,
+    /// The function's strictness and arrow-ness, learned at its first direct entry ([`FN_KNOWN`] |
+    /// [`FN_STRICT`] | [`FN_ARROW`] | [`FN_PLAIN`]; 0: not yet).
+    pub(crate) fn_flags: std::cell::Cell<u8>,
 }
 
 impl Data {
@@ -95,8 +98,10 @@ impl Data {
 
     /// The JS pc of the call op whose `Call` is at `pc`.
     pub(crate) fn call_site(&self, pc: usize) -> Option<usize> {
-        let i = self.calls.binary_search_by_key(&(pc as u32), |&(p, _)| p).ok()?;
-        Some(self.calls[i].1 as usize)
+        match self.calls.get(pc) {
+            Some(&j) if j != u32::MAX => Some(j as usize),
+            _ => None,
+        }
     }
 
     pub(crate) fn chunk(&self) -> &Chunk {
@@ -104,6 +109,13 @@ impl Data {
         unsafe { &*self.chunk }
     }
 }
+
+pub(crate) const FN_KNOWN: u8 = 1;
+pub(crate) const FN_STRICT: u8 = 2;
+pub(crate) const FN_ARROW: u8 = 4;
+/// No environment, `arguments`, rest parameter or slot resets to set up (see
+/// `shared::enter_plain`).
+pub(crate) const FN_PLAIN: u8 = 8;
 
 /// The constant indices every prototype starts with.
 const K_ONE: u8 = 0;
@@ -366,7 +378,14 @@ pub(crate) fn translate(chunk: &Chunk) -> Result<Proto<JsLang>, Bail> {
         s0: s0 as u8,
         epilogue: end,
         marks: marks.into_boxed_slice(),
-        calls: std::mem::take(&mut t.calls).into_boxed_slice(),
+        fn_flags: std::cell::Cell::new(0),
+        calls: {
+            let mut calls = vec![u32::MAX; end as usize + 1];
+            for &(p, j) in &t.calls {
+                calls[p as usize] = j;
+            }
+            calls.into_boxed_slice()
+        },
     };
     t.b.finish(data).map_err(|e| e.to_string())
 }

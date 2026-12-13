@@ -247,6 +247,16 @@ pub enum ExprKind {
         conversion: Option<char>,
         format_spec: Option<Box<Expr>>,
     },
+    /// A t-string (PEP 750): plain string pieces are [`ExprKind::Constant`] with
+    /// [`Constant::Str`], fields are [`ExprKind::Interpolation`].
+    TemplateStr(Vec<Expr>),
+    /// One field of a t-string; `str` is the source text of `value`.
+    Interpolation {
+        value: Box<Expr>,
+        str: Rc<str>,
+        conversion: Option<char>,
+        format_spec: Option<Box<Expr>>,
+    },
     Constant(Constant),
     Attribute {
         value: Box<Expr>,

@@ -50,7 +50,9 @@ fn flow(op: Op, pc: usize, st: &State) -> Option<Vec<(usize, State)>> {
     let one = |s: State| Some(vec![(next, s)]);
     let eff = |s: &State, pops: usize, pushes: usize| s.clone().effect(pops, pushes).map(|s| vec![(next, s)]);
     match op {
-        Op::Nop | Op::SetupAnnotations | Op::LoadMethod(_) | Op::CallMethod(_) => one(s),
+        Op::Nop | Op::SetupAnnotations => one(s),
+        Op::LoadMethod(_) => eff(&s, 1, 2),
+        Op::CallMethod(n) => eff(&s, n as usize + 2, 1),
         Op::Pop => eff(&s, 1, 0),
         Op::Dup => {
             let k = *s.stack.last()?;
@@ -275,13 +277,23 @@ pub struct Plan {
     pub target: usize,
     /// The stack and the block stack stay as they are.
     pub in_place: bool,
+    /// The stack slots the move drops, innermost last: (depth, whether it holds the exception
+    /// that was being handled before an `except` block, to restore).
+    pub drop: Vec<(usize, bool)>,
+    /// The blocks both positions share (outermost first); the target's other blocks follow
+    /// as (legacy handler pc, stack depth).
+    pub keep_blocks: usize,
+    pub push_blocks: Vec<(usize, usize)>,
 }
 
 /// [`set_lineno`]'s checks for a frame at legacy `pc` (the op after the current one).
 pub fn plan(it: &mut Interp, code: &Code, pc: usize, line: i64) -> R<Plan> {
     let (target, source, dest, keep) = resolve(it, code, pc, line)?;
     let in_place = keep == source.stack.len() && keep == dest.stack.len() && source.blocks == dest.blocks;
-    Ok(Plan { target, in_place })
+    let drop = (keep..source.stack.len()).map(|d| (d, source.stack[d] == Slot::PrevExc)).collect();
+    let keep_blocks = source.blocks.iter().zip(&dest.blocks).take_while(|(a, b)| a == b).count();
+    let push_blocks = dest.blocks[keep_blocks..].iter().map(|&(h, d)| (h as usize, d as usize)).collect();
+    Ok(Plan { target, in_place, drop, keep_blocks, push_blocks })
 }
 
 /// `frame.f_lineno = line`: `at` is the position of the frame on the interpreter stack when it

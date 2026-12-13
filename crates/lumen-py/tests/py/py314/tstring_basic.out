@@ -1,0 +1,28 @@
+<class 'string.templatelib.Template'> string.templatelib Template
+Template(strings=('Hello, ', ''), interpolations=(Interpolation('Python', 'name', None, ''),))
+('Hello, ', '') (Interpolation('Python', 'name', None, ''),) ('Python',)
+['Hello, ', Interpolation('Python', 'name', None, '')]
+('Value: value=', '') [(42, 'value', 'r', '')]
+('Value: value=', '') [(42, 'value', None, '.2f')]
+('Value: value=', '') [(42, 'value', 's', '')]
+('Value:  value = ', '') [(42, ' value ', 'r', '')]
+('', '') [(42, ' value ', 'r', '')]
+('', '') [(42, 'value', None, '42>3')]
+('', '') [(42, 'value', 'a', '>5')]
+Template(strings=('Hello',), interpolations=())
+Template(strings=('',), interpolations=())
+Template(strings=('a', 'b', ''), interpolations=(Interpolation('Python', 'name', None, ''), Interpolation(42, 'value', None, '')))
+Template(strings=('', '', ''), interpolations=(Interpolation('Python', 'name', None, ''), Interpolation(42, 'value', None, '')))
+Template(strings=('x', 'y'), interpolations=(Interpolation('Python', 'name', None, ''),))
+Template(strings=('', '', ''), interpolations=(Interpolation('Python', 'name', None, ''), Interpolation(42, 'value', None, '')))
+can only concatenate string.templatelib.Template (not "str") to string.templatelib.Template
+can only concatenate str (not "string.templatelib.Template") to str
+('', '\\n') ('\\d',)
+('\n  ', '\n')
+[Interpolation('Python', 'name', None, ''), Interpolation(42, 'value', None, '')] [] ['a', Interpolation('Python', 'name', None, '')]
+6.2f
+a0042b'Python'c  Python
+1 'x' '\xe9' 2
+invalid conversion specifier: z
+[1, 2] (1, 2)
+True False True

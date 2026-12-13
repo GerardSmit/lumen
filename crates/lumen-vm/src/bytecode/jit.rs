@@ -313,17 +313,60 @@ pub struct ElemSpec {
 /// (`Lang::JIT_FIELD`), for objects the generic [`TableSpec`] does not describe.
 #[derive(Clone, Copy)]
 pub struct IcFieldSpec<I: 'static> {
-    /// `get(fb, ic, obj, miss)`: `obj` the address of the receiver value (any tag). `Some` word
-    /// (encoding `words`, borrowed: nothing retained) of the field the cache state `ic` (the
-    /// site's first cell at compile time) resolves, every guard branching to `miss` and nothing
-    /// written before the last; `None`, emitting nothing, when the state has nothing to inline.
+    /// `get(fb, cells, obj, miss)`: `cells` the site's cache cells (see [`FieldSet`]), `obj` the
+    /// address of the receiver value (any tag). `Some` word (encoding `words`, borrowed: nothing
+    /// retained) of the field the cells resolve at compile time, every guard branching to `miss`
+    /// and nothing written before the last; `None`, emitting nothing, when they resolve nothing
+    /// to inline.
     pub get: for<'f> fn(
         &mut lumen_codegen::FunctionBuilder<'f>,
-        &I,
+        *const std::cell::Cell<I>,
         lumen_codegen::Value,
         lumen_codegen::Block,
     ) -> Option<lumen_codegen::Value>,
     pub words: PackFns,
+    /// Fields read as a number computed from the receiver (JS `length`), see [`FieldNum`].
+    pub num: Option<FieldNum>,
+    /// `SetField` stores, see [`FieldSet`].
+    pub set: Option<FieldSet<I>>,
+}
+
+/// `SetField` stores a language emits from the site's cache cells (`cells`: the site's
+/// [`IC_WAYS`](crate::bytecode::IC_WAYS) consecutive cells), into `obj` (the address of the
+/// receiver value, any tag). Every guard branches to `miss`, nothing is written before the last,
+/// and an emitter returns `false`, emitting nothing, when the cells hold nothing it can store
+/// through.
+#[derive(Clone, Copy)]
+pub struct FieldSet<I: 'static> {
+    /// `num(fb, cells, obj, n, miss)`: overwrite the existing field with number `n` (`F64`)
+    /// when its old value needs no release.
+    pub num: for<'f> fn(
+        &mut lumen_codegen::FunctionBuilder<'f>,
+        *const std::cell::Cell<I>,
+        lumen_codegen::Value,
+        lumen_codegen::Value,
+        lumen_codegen::Block,
+    ) -> bool,
+    /// `create(fb, cells, obj, word, miss)`: add the field as the cells' creation states
+    /// record, holding `word` (encoding [`IcFieldSpec::words`]; its reference moves in).
+    pub create: for<'f> fn(
+        &mut lumen_codegen::FunctionBuilder<'f>,
+        *const std::cell::Cell<I>,
+        lumen_codegen::Value,
+        lumen_codegen::Value,
+        lumen_codegen::Block,
+    ) -> bool,
+}
+
+/// A `GetField` key whose value the language computes as a number from the receiver's layout
+/// (an array's or a string's `length`).
+#[derive(Clone, Copy)]
+pub struct FieldNum {
+    /// `key(proto, k)`: whether constant `k` of the prototype (`*const Proto<L>`) is such a key.
+    pub key: fn(*const u8, usize) -> bool,
+    /// `get(fb, obj, miss)`: the `F64` value for the receiver at address `obj` (any tag), every
+    /// guard branching to `miss`.
+    pub get: for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, lumen_codegen::Value, lumen_codegen::Block) -> lumen_codegen::Value,
 }
 
 /// `Len` of a table whose `ok` fields are zero ([`TableSpec::len`]): `len(handle)` (it runs
@@ -404,6 +447,33 @@ pub enum ExtJit {
     /// `Call { writes, branch: Some(branch) }` (a loop step whose fast path continues and whose
     /// exit takes the helper).
     LeafBranch { writes: Option<(u8, u8)>, leaf: ExtLeaf, branch: usize },
+    /// [`ExtJit::Leaf`] whose result the language can also read inline from its own caches
+    /// (see [`ExtRead`]): the inline read first, then the leaf, then the helper.
+    LeafRead { writes: Option<(u8, u8)>, leaf: ExtLeaf, read: ExtRead },
+}
+
+/// The inline read of an [`ExtJit::LeafRead`]: the op writes one value to `R(reg)` and the
+/// language's nil (`JitSpec::nil_tag`) to the other registers of its `writes`.
+#[derive(Clone, Copy)]
+pub struct ExtRead {
+    /// `get(fb, lang, proto, pc, miss)`: `lang` the `*mut L` value, `proto` the `*const
+    /// Proto<L>`. `Some` word (encoding `words`, borrowed) of the value, every guard branching to
+    /// `miss` and nothing written; `None`, emitting nothing, when the op has nothing to inline.
+    pub get: for<'f> fn(
+        &mut lumen_codegen::FunctionBuilder<'f>,
+        lumen_codegen::Value,
+        *const u8,
+        usize,
+        lumen_codegen::Block,
+    ) -> Option<lumen_codegen::Value>,
+    pub words: PackFns,
+    pub reg: u8,
+}
+
+impl std::fmt::Debug for ExtRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtRead").field("reg", &self.reg).finish_non_exhaustive()
+    }
 }
 
 /// `leaf(lang, proto, pc, regs) -> u32`: the fast path of the extension op at `pc` of `proto`
@@ -535,6 +605,8 @@ pub(super) struct Native {
     osr: Vec<u32>,
     /// Pcs of speculation guards (their resume exits count toward widening), sorted.
     guarded: Vec<u32>,
+    /// `(exit pc, read pc)`: exits after typed reads, counted toward widening the read.
+    read_guards: Vec<(u32, u32, u32)>,
     /// Per entry: the unboxed registers live there and their kinds.
     entries: Vec<Vec<(u8, analyze::Kind)>>,
 }
@@ -726,11 +798,19 @@ pub(super) fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32) -> Outc
         EXIT_RESUME => {
             // SAFETY: as above.
             unsafe { th.frames.last_mut().unwrap_unchecked().pc = pc as u32 };
-            if code.is_some_and(|n| n.guarded.binary_search(&(pc as u32)).is_ok())
-                && note_deopt(&mut ip.jit.deopts.borrow_mut(), pc)
-            {
-                ip.jit.widen_pcs.borrow_mut().push(pc as u32);
-                retire(ip, "deopts");
+            let at = code.as_ref().and_then(|n| {
+                if n.guarded.binary_search(&(pc as u32)).is_ok() {
+                    return Some((pc, pc));
+                }
+                let k = n.read_guards.partition_point(|&(e, ..)| (e as usize) < pc);
+                n.read_guards.get(k).filter(|&&(e, ..)| e as usize == pc).map(|&(_, r, u)| (r as usize, u as usize))
+            });
+            // A typed read that saw a non-number also widens its reader, whose guards would fail next.
+            if let Some((at, reader)) = at {
+                if note_deopt(&mut ip.jit.deopts.borrow_mut(), at) {
+                    ip.jit.widen_pcs.borrow_mut().extend([at as u32, reader as u32]);
+                    retire(ip, "deopts");
+                }
             }
             Outcome::Resume
         }
@@ -933,6 +1013,7 @@ fn install<L: Lang>(
                 entry: l.entry,
                 osr: rest.osr,
                 guarded: rest.guarded,
+                read_guards: rest.read_guards,
                 entries: rest.entries,
             })));
             if let Some(old) = old {

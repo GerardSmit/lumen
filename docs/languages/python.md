@@ -8,8 +8,15 @@ unmodified.
 ## Front end
 
 `lexer.rs` (tokens including INDENT/DEDENT), `parser.rs` and `parser/` (to `ast::Module`, which
-mirrors CPython's `ast` node for node; the grammar is still the 3.12 shape, so t-strings, PEP 750,
-are not parsed yet), `symtable.rs` (scopes) and `compile.rs` (to `bytecode.rs`).
+mirrors CPython's `ast` node for node), `symtable.rs` (scopes) and `compile.rs` (to `bytecode.rs`).
+3.14 language features in place: t-strings (PEP 750; `string.templatelib`'s `Template` and
+`Interpolation` are native, `builtins/templatelib.rs`), lazy annotations (PEP 649/749:
+`__annotate__` functions, `__annotate_func__` / `__annotations_cache__` on classes,
+`__conditional_annotations__`, so `annotationlib`'s `FORWARDREF` / `STRING` formats work),
+`__class__` assignment for heap types with the same layout, and CPython's
+`STACK_USE_GUIDELINE` (displays and calls longer than 30 items are built one item at a time).
+`obj.m(args)` compiles to `LOAD_METHOD` / `CALL_METHOD`, which call the function found on the
+type with the receiver instead of building a bound method.
 
 ## Runtime
 
@@ -40,10 +47,11 @@ On the shared core today:
   compared through `OrderedMap::same_hash` (hashes are kept masked to 62 bits).
 - Strings and the execution helpers (`exec`) are used where the engine needs them.
 
-Not yet on the shared core: the bytecode itself, the dispatch loop and the JIT. Python keeps its
-own stack bytecode; moving to the shared register bytecode and JIT is on the
-[roadmap](../roadmap.md), behind the same performance gate as JS (corpus timings on par or
-better).
+The shared register bytecode, loop and JIT run Python behind cargo feature `shared-loop` with
+`LUMEN_PY_LOOP=shared` (the stack VM stays the default until the legacy loop can go). The
+translation, attribute caches, tracing and the JIT status are described in
+[../lumen-vm.md](../lumen-vm.md#python-on-the-shared-loop), with the list of what still blocks
+removing the stack VM.
 
 Python-specific semantics stay in `lumen-py`: the object model (`types.rs`, `object.rs`, dunder
 dispatch in `ops.rs`), integers (`pyint.rs`), exceptions and tracebacks, the code-point string
@@ -72,9 +80,9 @@ index.
   code and last stderr line) must match output recorded from CPython. `cargo test -p lumen-py
   --test corpus`; `LUMEN_PY_CORPUS_FILTER=substr` runs a subset; `scripts/py-corpus.sh regen|run`
   regenerates or prints per-directory counts. Known failures are listed with reasons in
-  `tests/py/expected-failures.txt`: currently 13, of which 12 wait for t-strings (`annotationlib`
-  uses `t""`; this blocks `typing`-heavy scripts such as dataclasses and asyncio ones) and one
-  (`tracing/opcode_stack_effect.py`) was written for 3.12 opcodes.
+  `tests/py/expected-failures.txt`: currently 6: five need modules Windows lacks (`_socket`,
+  `os.WNOHANG`, `os.O_NONBLOCK`) and one (`tracing/opcode_stack_effect.py`) was written for
+  3.12 opcodes.
 - **CPython's own `Lib/test`**: `scripts/cpython-fetch.sh` checks out CPython 3.14.x into
   `./cpython`; `crates/cpython-test-runner` runs each `test_*.py` in its own process under
   `unittest -v`, compares to `baseline.txt` (`--check`) and rewrites it with `--bless`. The
@@ -92,14 +100,14 @@ than the current VM. The heap and collector move was a replacement of Python's o
 
 ## Known gaps
 
-- Python 3.14 language work (first: PEP 750 t-strings, which unblocks `annotationlib`, `typing`,
-  `dataclasses`, `asyncio` and the real-world corpus; then PEP 649/749 deferred annotations, PEP
-  667 `locals()` / `FrameLocalsProxy`, PEP 696 type parameter defaults) and 3.14 natives
+- Python 3.14 language work (PEP 667 `locals()` / `FrameLocalsProxy` on legacy frames, PEP 696
+  type parameter defaults) and 3.14 natives
   (`_zstd`, `_interpreters` queues, `_hmac`, Unicode 16.0 UCD, `_ast` for 3.14).
 - Modules without support: `_tkinter`, `_ctypes`, `_curses`, `_dbm`/`_gdbm`, `_sqlite3`, and
   platform modules that do not apply (`winreg`, `_winapi`, ...), as the CPython runner reports.
 - `dir_fd` is emulated through the directory path (racy); real `*at` calls are needed.
-- No JIT.
+- The JIT (shared loop only) is opt-in (`LUMEN_VM_JIT`): it is still slower than the
+  interpreter on attribute- and call-heavy code.
 
 ## CLI
 

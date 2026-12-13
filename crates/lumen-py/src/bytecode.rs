@@ -182,10 +182,14 @@ pub const INTRINSIC1_SUBSCRIPT_GENERIC: u32 = 3;
 pub const INTRINSIC1_TYPEALIAS: u32 = 4;
 /// Passes an interactive expression statement's value to `sys.displayhook`.
 pub const INTRINSIC1_PRINT: u32 = 5;
+/// A t-string field from `(value, expression, conversion, format_spec)`.
+pub const INTRINSIC1_INTERPOLATION: u32 = 6;
 
 pub const INTRINSIC2_TYPEVAR_WITH_BOUND: u32 = 0;
 pub const INTRINSIC2_TYPEVAR_WITH_CONSTRAINTS: u32 = 1;
 pub const INTRINSIC2_SET_FUNCTION_TYPE_PARAMS: u32 = 2;
+/// A t-string from its strings tuple and interpolations tuple.
+pub const INTRINSIC2_TEMPLATE: u32 = 3;
 
 pub const MF_DEFAULTS: u32 = 1;
 pub const MF_KWDEFAULTS: u32 = 2;

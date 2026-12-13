@@ -1407,102 +1407,8 @@ impl Tr<'_, '_> {
     /// [`Tr::glob_entry`] for name cache `c` of `chunk` read under the environment at `envp`
     /// (a `*const Env`, the running frame's by default).
     fn glob_entry_in(&mut self, chunk: &Chunk, envp: V, c: u32, miss: Block) -> Option<V> {
-        if cfg!(target_arch = "wasm32") || !cfg!(target_pointer_width = "64") {
-            return None;
-        }
-        let (so, o) = (scope_offs()?, offs()?);
-        let cell = chunk.name_caches.get(c as usize)?;
-        let static_path = cell.get().env & 4 != 0;
-        let chain = chunk.name_chains.get(c as usize)?;
-        let depth = chain.get().depth as usize;
-        if static_path && !(1..=crate::bytecode::STATIC_CHAIN).contains(&depth) {
-            return None;
-        }
-        let icp = self.ptrc(cell as *const _ as usize as i64);
-        let ic_env = self.fb.load_with(PTR_MEM, icp, so.ic_env, mem::ics());
-        let rc = self.fb.load_with(PTR_MEM, envp, 0, mem::scope());
         let interp = self.fb.load(PTR_MEM, self.frame, FRAME_INTERP);
-        if static_path {
-            let anchor = if chunk.activation_layout.is_some() {
-                let off = self.ptrc(so.rc_value);
-                let act = self.fb.binary(BinaryOp::Iadd, rc, off);
-                let flag = self.fb.load_with(PTR_MEM, act, so.borrow, mem::scope());
-                let z = self.ptrc(0);
-                let ok = self.fb.icmp(IntCC::Sge, flag, z);
-                self.guard_to(ok, miss);
-                let g = self.fb.load_with(MemKind::I32, act, so.gen, mem::scope());
-                let z = self.i32c(0);
-                let ok = self.fb.icmp(IntCC::Eq, g, z);
-                self.guard_to(ok, miss);
-                self.fb.load_with(PTR_MEM, act, so.parent, mem::scope())
-            } else {
-                rc
-            };
-            let off = self.ptrc(so.rc_value + 4);
-            let tagged = self.fb.binary(BinaryOp::Iadd, anchor, off);
-            let ok = self.fb.icmp(IntCC::Eq, ic_env, tagged);
-            self.guard_to(ok, miss);
-            let cp = self.ptrc(chain as *const _ as usize as i64);
-            let stored = self.fb.load_with(MemKind::I32, cp, so.chain_depth, mem::ics());
-            let want = self.i32c(depth as i64);
-            let ok = self.fb.icmp(IntCC::Eq, stored, want);
-            self.guard_to(ok, miss);
-            let off = self.ptrc(so.rc_value);
-            let mut word = anchor;
-            for hop in 0..depth {
-                let scope = self.fb.binary(BinaryOp::Iadd, word, off);
-                let flag = self.fb.load_with(PTR_MEM, scope, so.borrow, mem::scope());
-                let z = self.ptrc(0);
-                let ok = self.fb.icmp(IntCC::Sge, flag, z);
-                self.guard_to(ok, miss);
-                let g = self.fb.load_with(MemKind::I32, scope, so.gen, mem::scope());
-                let cached = if hop == 0 {
-                    self.fb.load_with(MemKind::I32, icp, so.ic_gen, mem::ics())
-                } else {
-                    self.fb.load_with(
-                        MemKind::I32,
-                        cp,
-                        so.chain_gens + 4 * (hop as i32 - 1),
-                        mem::ics(),
-                    )
-                };
-                let ok = self.fb.icmp(IntCC::Eq, g, cached);
-                self.guard_to(ok, miss);
-                word = self.fb.load_with(PTR_MEM, scope, so.parent, mem::scope());
-            }
-            let global_env = self.fb.load(PTR_MEM, interp, o.global_env);
-            let ok = self.fb.icmp(IntCC::Eq, word, global_env);
-            self.guard_to(ok, miss);
-            let gscope = self.fb.binary(BinaryOp::Iadd, word, off);
-            let flag = self.fb.load_with(PTR_MEM, gscope, so.borrow, mem::scope());
-            let z = self.ptrc(0);
-            let ok = self.fb.icmp(IntCC::Sge, flag, z);
-            self.guard_to(ok, miss);
-            let g = self.fb.load_with(MemKind::I32, gscope, so.gen, mem::scope());
-            let icg = self.fb.load_with(MemKind::I32, icp, so.ic_act_gen, mem::ics());
-            let ok = self.fb.icmp(IntCC::Eq, g, icg);
-            self.guard_to(ok, miss);
-        } else {
-            let off = self.ptrc(so.rc_value + 1);
-            let tagged = self.fb.binary(BinaryOp::Iadd, rc, off);
-            let ok = self.fb.icmp(IntCC::Eq, ic_env, tagged);
-            self.guard_to(ok, miss);
-            let off = self.ptrc(so.rc_value);
-            let scope = self.fb.binary(BinaryOp::Iadd, rc, off);
-            let flag = self.fb.load_with(PTR_MEM, scope, so.borrow, mem::scope());
-            let z = self.ptrc(0);
-            let ok = self.fb.icmp(IntCC::Sge, flag, z);
-            self.guard_to(ok, miss);
-            let g = self.fb.load_with(MemKind::I32, scope, so.gen, mem::scope());
-            let icg = self.fb.load_with(MemKind::I32, icp, so.ic_gen, mem::ics());
-            let ok = self.fb.icmp(IntCC::Eq, g, icg);
-            self.guard_to(ok, miss);
-        }
-        // The binding word packs the shape id (high half) over the entry slot (low half).
-        let slot = self.fb.load_with(MemKind::I64U32, icp, so.ic_binding, mem::ics());
-        let shape = self.fb.load_with(MemKind::I32, icp, so.ic_binding + 4, mem::ics());
-        let gp = self.fb.load(PTR_MEM, interp, o.global);
-        Some(layout::gc_data_entry(&mut self.fb, gp, shape, slot, miss))
+        glob_entry_ir(&mut self.fb, chunk, envp, interp, c, miss)
     }
 
     /// The inline check of `pr` (see [`IntrProbe`]): the receiver read through its name cache
@@ -2975,4 +2881,111 @@ fn global_name(interp: &Interp, chunk: &Chunk, pp: usize, op: Op, p: &mut Plan) 
 fn virt_site(cc: &Chunk) -> Option<(u16, u16)> {
     let base = cc.virt_base?;
     Some((cc.arguments_slot.or(cc.rest_slot)?, base))
+}
+
+/// [`Tr::glob_entry`] for name cache `c` of `chunk` read under the environment at `envp` (a
+/// `*const Env`) with the interpreter at `interp`.
+pub(crate) fn glob_entry_ir(fb: &mut FunctionBuilder, chunk: &Chunk, envp: V, interp: V, c: u32, miss: Block) -> Option<V> {
+    if cfg!(target_arch = "wasm32") || !cfg!(target_pointer_width = "64") {
+        return None;
+    }
+    let (so, o) = (scope_offs()?, offs()?);
+    let cell = chunk.name_caches.get(c as usize)?;
+    let static_path = cell.get().env & 4 != 0;
+    let chain = chunk.name_chains.get(c as usize)?;
+    let depth = chain.get().depth as usize;
+    if static_path && !(1..=crate::bytecode::STATIC_CHAIN).contains(&depth) {
+        return None;
+    }
+    let icp = fb.iconst(PTR, cell as *const _ as usize as i64);
+    let ic_env = fb.load_with(PTR_MEM, icp, so.ic_env, mem::ics());
+    let rc = fb.load_with(PTR_MEM, envp, 0, mem::scope());
+    if static_path {
+        let anchor = if chunk.activation_layout.is_some() {
+            let off = fb.iconst(PTR, so.rc_value);
+            let act = fb.binary(BinaryOp::Iadd, rc, off);
+            let flag = fb.load_with(PTR_MEM, act, so.borrow, mem::scope());
+            let z = fb.iconst(PTR, 0);
+            let ok = fb.icmp(IntCC::Sge, flag, z);
+            guard_to(fb, ok, miss);
+            let g = fb.load_with(MemKind::I32, act, so.gen, mem::scope());
+            let z = fb.iconst(Type::I32, 0);
+            let ok = fb.icmp(IntCC::Eq, g, z);
+            guard_to(fb, ok, miss);
+            fb.load_with(PTR_MEM, act, so.parent, mem::scope())
+        } else {
+            rc
+        };
+        let off = fb.iconst(PTR, so.rc_value + 4);
+        let tagged = fb.binary(BinaryOp::Iadd, anchor, off);
+        let ok = fb.icmp(IntCC::Eq, ic_env, tagged);
+        guard_to(fb, ok, miss);
+        let cp = fb.iconst(PTR, chain as *const _ as usize as i64);
+        let stored = fb.load_with(MemKind::I32, cp, so.chain_depth, mem::ics());
+        let want = fb.iconst(Type::I32, depth as i64);
+        let ok = fb.icmp(IntCC::Eq, stored, want);
+        guard_to(fb, ok, miss);
+        let off = fb.iconst(PTR, so.rc_value);
+        let mut word = anchor;
+        for hop in 0..depth {
+            let scope = fb.binary(BinaryOp::Iadd, word, off);
+            let flag = fb.load_with(PTR_MEM, scope, so.borrow, mem::scope());
+            let z = fb.iconst(PTR, 0);
+            let ok = fb.icmp(IntCC::Sge, flag, z);
+            guard_to(fb, ok, miss);
+            let g = fb.load_with(MemKind::I32, scope, so.gen, mem::scope());
+            let cached = if hop == 0 {
+                fb.load_with(MemKind::I32, icp, so.ic_gen, mem::ics())
+            } else {
+                fb.load_with(
+                    MemKind::I32,
+                    cp,
+                    so.chain_gens + 4 * (hop as i32 - 1),
+                    mem::ics(),
+                )
+            };
+            let ok = fb.icmp(IntCC::Eq, g, cached);
+            guard_to(fb, ok, miss);
+            word = fb.load_with(PTR_MEM, scope, so.parent, mem::scope());
+        }
+        let global_env = fb.load(PTR_MEM, interp, o.global_env);
+        let ok = fb.icmp(IntCC::Eq, word, global_env);
+        guard_to(fb, ok, miss);
+        let gscope = fb.binary(BinaryOp::Iadd, word, off);
+        let flag = fb.load_with(PTR_MEM, gscope, so.borrow, mem::scope());
+        let z = fb.iconst(PTR, 0);
+        let ok = fb.icmp(IntCC::Sge, flag, z);
+        guard_to(fb, ok, miss);
+        let g = fb.load_with(MemKind::I32, gscope, so.gen, mem::scope());
+        let icg = fb.load_with(MemKind::I32, icp, so.ic_act_gen, mem::ics());
+        let ok = fb.icmp(IntCC::Eq, g, icg);
+        guard_to(fb, ok, miss);
+    } else {
+        let off = fb.iconst(PTR, so.rc_value + 1);
+        let tagged = fb.binary(BinaryOp::Iadd, rc, off);
+        let ok = fb.icmp(IntCC::Eq, ic_env, tagged);
+        guard_to(fb, ok, miss);
+        let off = fb.iconst(PTR, so.rc_value);
+        let scope = fb.binary(BinaryOp::Iadd, rc, off);
+        let flag = fb.load_with(PTR_MEM, scope, so.borrow, mem::scope());
+        let z = fb.iconst(PTR, 0);
+        let ok = fb.icmp(IntCC::Sge, flag, z);
+        guard_to(fb, ok, miss);
+        let g = fb.load_with(MemKind::I32, scope, so.gen, mem::scope());
+        let icg = fb.load_with(MemKind::I32, icp, so.ic_gen, mem::ics());
+        let ok = fb.icmp(IntCC::Eq, g, icg);
+        guard_to(fb, ok, miss);
+    }
+    // The binding word packs the shape id (high half) over the entry slot (low half).
+    let slot = fb.load_with(MemKind::I64U32, icp, so.ic_binding, mem::ics());
+    let shape = fb.load_with(MemKind::I32, icp, so.ic_binding + 4, mem::ics());
+    let gp = fb.load(PTR_MEM, interp, o.global);
+    Some(layout::gc_data_entry(fb, gp, shape, slot, miss))
+}
+
+fn guard_to(fb: &mut FunctionBuilder, ok: V, miss: Block) {
+    let next = fb.create_block();
+    fb.brif(ok, next, &[], miss, &[]);
+    fb.seal_block(next);
+    fb.switch_to_block(next);
 }

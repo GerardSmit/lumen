@@ -57,7 +57,7 @@ macro_rules! types {
 /// A builtin (static) type: like CPython's, never tracked by the cycle collector.
 pub fn new_type_raw(name: &str, layout: Layout) -> Obj {
     Object::alloc_untracked(Object {
-        cls: None,
+        cls: None.into(),
         id: std::cell::Cell::new(0),
         gc: GcCell::new(),
         dict: RefCell::new(Some(Object::new(Kind::Dict(RefCell::new(PyDict::new()))))),
@@ -208,6 +208,10 @@ pub struct Interp {
     pub argv: Vec<String>,
     pub sources: BTreeMap<String, Vec<String>>,
     pub type_epoch: u64,
+    /// Classes replaced by `__class__` assignment, kept alive (see `ClsCell::replace`).
+    pub replaced_classes: Vec<Obj>,
+    /// The marker `LOAD_METHOD` pushes in place of a method when it found a plain attribute.
+    pub no_self: Obj,
     pub main_globals: Option<Obj>,
     pub exit_code: Option<i32>,
     pub start_ns: u64,
@@ -299,6 +303,8 @@ impl Interp {
             argv: Vec::new(),
             sources: BTreeMap::new(),
             type_epoch: 0,
+            replaced_classes: Vec::new(),
+            no_self: Object::new(Kind::Instance),
             main_globals: None,
             exit_code: None,
             start_ns,
@@ -722,6 +728,21 @@ impl Interp {
         None
     }
 
+    /// A global name read: `globals[name]` (through `__getitem__`, so a dict subclass's
+    /// `__missing__` applies), then the builtins.
+    pub fn load_global(&mut self, globals: &Obj, name: &Obj) -> R<Option<Value>> {
+        if globals.cls.is_some() {
+            match self.getitem(&Value::Obj(globals.clone()), &Value::Obj(name.clone())) {
+                Ok(v) => return Ok(Some(v)),
+                Err(e) if self.exc_is(&e, "KeyError") => {}
+                Err(e) => return Err(e),
+            }
+        } else if let Some(v) = dict_get_name(globals, name) {
+            return Ok(Some(v));
+        }
+        Ok(dict_get_name(&self.builtins, name))
+    }
+
     fn name_err(&mut self, name: &Obj) -> Obj {
         let n = name.as_str_kind().unwrap_or("?").to_string();
         let e = self.new_exc_str("NameError", &format!("name '{}' is not defined", n));
@@ -890,10 +911,8 @@ impl Interp {
                 Op::LoadGlobal(i) => {
                     let fr = fr!();
                     let name = fr.code.names[i as usize].clone();
-                    let mut found = dict_get_name(&fr.globals, &name);
-                    if found.is_none() {
-                        found = dict_get_name(&self.builtins, &name);
-                    }
+                    let g = fr.globals.clone();
+                    let found = self.load_global(&g, &name)?;
                     match found {
                         Some(v) => push!(v),
                         None => return Err(self.name_err(&name)),
@@ -1015,7 +1034,33 @@ impl Interp {
                         self.flush_watchers();
                     }
                 }
-                Op::LoadMethod(_) | Op::CallMethod(_) => {}
+                Op::LoadMethod(i) => {
+                    let name = fr!().code.names[i as usize].clone();
+                    let obj = pop!();
+                    let (m, recv) = self.get_method(&obj, &name)?;
+                    push!(m);
+                    push!(recv);
+                }
+                Op::CallMethod(argc) => {
+                    if crate::weak::has_pending() {
+                        self.run_weak_callbacks();
+                    }
+                    if crate::watch::has_pending() {
+                        self.flush_watchers();
+                    }
+                    let fr = fr!();
+                    let at = fr.stack.len() - argc as usize - 1;
+                    let mut args: Vec<Value> = fr.stack.drain(at..).collect();
+                    let m = fr.stack.pop().unwrap();
+                    let f = if matches!(&m, Value::Obj(o) if Obj::ptr_eq(o, &self.no_self)) {
+                        args.remove(0)
+                    } else {
+                        m
+                    };
+                    if self.call_inline(&f, args, Vec::new())? {
+                        continue;
+                    }
+                }
                 Op::Subscr => {
                     let key = pop!();
                     let obj = pop!();
@@ -1738,10 +1783,8 @@ impl Interp {
                     let name = fr!().code.names[i as usize].clone();
                     let mut found = self.mapping_lookup(&mapping, &name)?;
                     if found.is_none() {
-                        found = dict_get_name(&fr!().globals, &name);
-                    }
-                    if found.is_none() {
-                        found = dict_get_name(&self.builtins, &name);
+                        let g = fr!().globals.clone();
+                        found = self.load_global(&g, &name)?;
                     }
                     match found {
                         Some(v) => push!(v),
