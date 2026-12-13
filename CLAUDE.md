@@ -12,6 +12,10 @@ verbatim when delegating.
   language-neutral core into a shared crate and keep a thin adapter per language. Never copy it.
 - Language-neutral algorithms go in `lumen-common` (keep it free of OS calls so it can become
   `no_std + alloc`); OS-facing code goes in `lumen-os`.
+- One language's contracts stay in that language's crate: a runtime's ABI, its status codes and
+  structs, its hash or formatting rules, its internal-call tables (for example everything named
+  after the CLR, CPython or Luau). They are thin adapters over the shared cores. `lumen-common` and
+  `lumen-os` only get neutral primitives with neutral names.
 - Only write new code when nothing in Lumen covers it.
 - Never hand-write a codec, compression format, cryptographic primitive, certificate/ASN.1 parser or
   similar well-specified format when a maintained crate exists. Check crates.io first; prefer pure
