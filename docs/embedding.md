@@ -27,7 +27,7 @@ the closure on a thread with a large stack (see [Stack size](#stack-size)).
 
 | Crate | Depend on it as | Notes |
 |---|---|---|
-| `lumen` | `lumen = { version = "..", default-features = false, features = ["embed", "compiler"] }` | The JS engine and its embedder surface, `lumen::embed`. `compiler` is required to evaluate source: without it `eval` fails with "dynamic code is unavailable in native execution". The default features add the JIT, `Intl` and typed-array fast paths; leave them off for a small build. |
+| `lumen` | `lumen = { version = "..", default-features = false, features = ["embed", "compiler"] }` | The JS engine and its embedder surface, `lumen::embed`. `compiler` is required to evaluate source: without it `eval` fails with "dynamic code is unavailable in native execution". `embed` does not imply it on purpose: library crates that only declare natives (`lumen-node`, `lumen-runtime`, `lumen-host`) enable `embed` alone and leave the choice of `compiler` to the final program, which may run AOT-compiled code only. The default features add the JIT, `Intl` and typed-array fast paths; leave them off for a small build. |
 | `lumen-bind` | `lumen-bind = ".."` | The declaration macros and neutral types ([bind.md](bind.md)). |
 | `lumen-runtime` | path or git dependency | Event loop, timers, `console`, Node-compatible modules, `Embedding` for running a program inside a host. `publish = false`. |
 | `lumen-py` | path or git dependency | The Python interpreter. `publish = false`. |
@@ -48,7 +48,7 @@ StdPlatform}`).
 | Result of a run | `Completion` or a `Value` | an exit status (`i32`) | `Vec<Value>` |
 | Call a function | `engine.call_function(&f, this, &args)` | `interp.call(&f, args, kwargs)` | `rt.call(&f, &args)` |
 | Import / globals | `engine.global_this()` | `interp.import_module(name)` | `rt.get_global`, `rt.set_global` |
-| Stop it | `set_interrupt(flag)`, `set_max_depth`, `set_heap_limit` | `interrupt_handle()`, `set_heap_limit` | call-depth limit, `set_alloc_limit` |
+| Stop it | `set_interrupt(flag)`, `set_max_depth`, `set_heap_limit` | `interrupt_handle()`, `set_heap_limit` | `set_interrupt(handle)`, `set_heap_limit`, call-depth limit, `set_alloc_limit` |
 | Event loop | `lumen-runtime` (`Runtime`) | the VM runs `asyncio` and `threading` | coroutines, no timers |
 | Threads | one engine per thread | one interpreter per OS thread; `threading` runs under a GIL | one runtime per thread |
 
@@ -264,7 +264,8 @@ fn abrupt_completions_convert_to_values() {
 
 The `lumen-bind` route is the one to use: declare once, install with `engine.define_module::<M>()`
 (see [bind.md](bind.md#registration)). A module can use JS-only types such as `&mut Ctx`,
-`JsFunction`, `State<T>`, `Promise` and `SyncFn`, when it is only installed in JS:
+`JsFunction`, `Promise` and `SyncFn` (mark such an op `only(js)` when the module is also installed
+in another language); `State<T>` and `Callback` are neutral:
 
 <!-- from: crates/lumen/tests/embed_guide.rs -->
 ```rust
@@ -297,7 +298,8 @@ fn natives_declared_with_lumen_bind() {
 ```
 
 `State<T>` is typed per-engine state: the embedder puts it in `ctx.op_state()` before the script
-runs, and every native that names `&mut State<T>` reads it.
+runs, and every native that names `&mut State<T>` reads it. Python (`interp.put_state(value)`) and
+Luau (`rt.put_state(value)`) install it the same way.
 
 A hand-written native is a `fn(&mut Ctx, Value, &[Value]) -> Result<Value, Value>` registered with
 `engine.define_global(name, length, fn)`. Use it only when nothing in `lumen-bind` fits: it has no
@@ -1079,7 +1081,9 @@ fn any_value_can_be_thrown() {
 ### Natives
 
 Declare them with `lumen-bind` and install with `lumen_luau::bind::install_module::<M>(&mut rt,
-Some("name"))` ([bind.md](bind.md#registration)). A native error reaches Luau as its message string.
+Some("name"))` ([bind.md](bind.md#registration)). A native error reaches Luau as a table with
+`kind`, `message`, `code` and `errno` fields whose `tostring` is the message; to Rust it is a
+`LuauError` whose `message()` is that text.
 
 <!-- from: crates/lumen-luau/tests/embed_guide.rs -->
 ```rust
@@ -1109,14 +1113,34 @@ fn natives_declared_with_lumen_bind() {
         install_module::<host::Module>(&mut rt, Some("host")).unwrap();
         let chunk = rt
             .load(
-                b"local ok, err = pcall(host.checked_sqrt, -1)\nreturn host.double(21), ok, err",
+                b"local ok, err = pcall(host.checked_sqrt, -1)\nreturn host.double(21), ok, err.kind, tostring(err)",
                 "=native",
             )
             .unwrap();
         let results = rt.run_main(chunk, &[]).unwrap();
         assert!(matches!(results[0], Value::Num(n) if n == 42.0));
         assert!(matches!(results[1], Value::Bool(false)));
-        assert!(matches!(&results[2], Value::Str(s) if s.as_bytes() == b"math domain error"));
+        assert!(matches!(&results[2], Value::Str(s) if s.as_bytes() == b"value"));
+        assert!(matches!(&results[3], Value::Str(s) if s.as_bytes() == b"math domain error"));
+    });
+}
+```
+
+`register_module::<M>(&mut rt)` registers a module without a global: `require("name")` returns it.
+`install_module` with a name does both.
+
+<!-- from: crates/lumen-luau/tests/embed_guide.rs -->
+```rust
+fn require_a_native_module() {
+    on_big_stack(|| {
+        let mut rt = Runtime::new();
+        register_module::<host::Module>(&mut rt).unwrap();
+        let chunk = rt
+            .load(b"local host = require('host') return host.double(4), _G.host == nil", "=req")
+            .unwrap();
+        let results = rt.run_main(chunk, &[]).unwrap();
+        assert!(matches!(results[0], Value::Num(n) if n == 8.0));
+        assert!(matches!(results[1], Value::Bool(true)));
     });
 }
 ```
@@ -1185,15 +1209,54 @@ A native can yield too ([bind.md](bind.md#natives-that-suspend)).
 
 ### Limits and isolation
 
-Luau has no interrupt flag and no heap limit. What exists:
-
+- `rt.set_interrupt(handle)` with a `lumen_common::limits::InterruptHandle` (the type Python's
+  `interrupt_handle` uses): once another thread calls `handle.interrupt()`, the script fails with
+  `INTERRUPTED` ("interrupted") at its next safepoint (loop back-edges, calls and native calls).
+  The VM polls only when an interrupt or heap limit is set.
+- `rt.set_heap_limit(bytes)`: a budget for what the runtime allocates from then on, checked at the
+  same safepoints. Over it, a full collection runs, and if the heap is still over, the script gets
+  "not enough memory". The count is the runtime's object slabs, exact without any allocator
+  support, or what the thread allocated through `ClassAlloc` when that is the global allocator
+  and counts more (`rt.heap_used()`).
 - Call depth: at most 19999 Lua calls and 200 nested native calls, after which the script gets a
   catchable "stack overflow" or "C stack overflow" error.
 - `rt.set_alloc_limit(bytes)`: the largest single allocation (`table.create`, `string.rep`,
-  `buffer.create`); it is not a heap budget.
+  `buffer.create`).
 - `rt.sandbox()`: makes the standard libraries read-only and gives each script its own writable
   globals, as Roblox's sandbox does.
 
+<!-- from: crates/lumen-luau/tests/embed_guide.rs -->
+```rust
+fn stop_a_script_from_another_thread() {
+    on_big_stack(|| {
+        let mut rt = Runtime::new();
+        let stop = InterruptHandle::new();
+        rt.set_interrupt(stop.clone());
+        let watchdog = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            stop.interrupt();
+        });
+        let chunk = rt.load(b"while true do end", "=spin").unwrap();
+        let failure = rt.run_main(chunk, &[]).unwrap_err();
+        watchdog.join().unwrap();
+        assert_eq!(failure.message(), lumen_luau::runtime::INTERRUPTED);
+    });
+}
+```
+<!-- from: crates/lumen-luau/tests/embed_guide.rs -->
+```rust
+fn heap_limit() {
+    on_big_stack(|| {
+        let mut rt = Runtime::new();
+        rt.set_heap_limit(64 << 20);
+        let chunk = rt
+            .load(b"local keep = {} while true do keep[#keep + 1] = {} end", "=grow")
+            .unwrap();
+        let failure = rt.run_main(chunk, &[]).unwrap_err();
+        assert_eq!(failure.message(), "not enough memory");
+    });
+}
+```
 <!-- from: crates/lumen-luau/tests/embed_guide.rs -->
 ```rust
 fn sandbox_a_runtime() {
@@ -1232,8 +1295,8 @@ fn limits() {
 }
 ```
 
-`require` is file-based and resolves against `rt.script_dir`; host natives are globals. To bound a
-script's running time, run it as a coroutine through `run_main_with` and stop resuming it.
+`require` returns a registered native module by name, and otherwise loads a file relative to
+`rt.script_dir`.
 
 ## JavaScript and Python in one process
 
@@ -1248,6 +1311,6 @@ and the Rust side is where values move between them (as strings, numbers and byt
 
 - Engines are `!Send`; threads share only plain data and handles.
 - `heap_limit` in JS and Python depends on `ClassAlloc` being the global allocator.
-- Luau has no interrupt and no heap budget (above).
 - A JS `Value` has no `Debug`; match on `Result`s instead of `unwrap`.
-- Only JS natives can be `async`; see [bind.md](bind.md#where-the-hosts-differ).
+- Only JS runs `#[op(async)]` natives off the script thread; Python and Luau compute them when
+  called (see [bind.md](bind.md#natives-that-suspend)).
