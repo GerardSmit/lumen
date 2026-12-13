@@ -108,10 +108,23 @@ modules were instantiated. `scripts/wasm-exec-check.js` runs emitted modules dif
 against the IR interpreter (see its header); `LUMEN_VM_JIT_DUMP=<dir>` on native writes each
 function's `.wasm` too.
 
+Node 24, `fast` profile, simd128 (ms, JIT off → on; results identical; 14 modules, none failed):
+
+| engine | fib(27) | numeric loop | array loop |
+|---|---|---|---|
+| JS, legacy loop | 119 → 46 (2.6x) | 1884 → 1195 (1.6x) | 1173 → 234 (5.0x) |
+| JS, shared loop | 196 → 67 (2.9x) | 4908 → 4848 (1.0x) | 2051 → 3543 (0.6x) |
+| GDScript | 104 → 34 (3.1x) | 395 → 496 (0.8x) | 278 → 297 (0.9x) |
+
+The build without simd128 gives the same picture. The shared loop's losses on the loop and array
+benchmarks are not wasm-specific: the native CLI (`LUMEN_JS_LOOP=shared`) shows them too
+(2063 → 2910 and 1176 → 1644 ms); GDScript's array loop retires and recompiles its function on
+deopts. A JIT module is small (2–3 KB) and costs about 0.15 ms to compile and instantiate.
+
 ### What is left for wasm JIT performance
 
 - **Instantiation cost.** One `WebAssembly.Module` + `Instance` per compiled function, compiled
-  synchronously on the engine's thread. V8 compiles a new module with Liftoff first and tiers it
+  synchronously on the engine's thread (about 0.15 ms for a 2–3 KB module in Node). V8 compiles a new module with Liftoff first and tiers it
   up to TurboFan in the background after it gets hot, so short-lived hot code runs Liftoff-quality
   code. Batching several functions per module, or `WebAssembly.compile` off the critical path
   with the interpreter continuing meanwhile (an async install like the native background

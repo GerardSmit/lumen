@@ -6,12 +6,12 @@
 // instantiated wasm modules.
 
 import { createRequire } from 'node:module';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
-const pkg = args.find((a) => !a.startsWith('--')) || join(here, 'pkg-node');
+const pkg = resolve(args.find((a) => !a.startsWith('--')) || join(here, 'pkg-node'));
 const w = createRequire(import.meta.url)(join(pkg, 'lumen_wasm.js'));
 if (args.includes('--log') && w.enableVmJitLog) w.enableVmJitLog();
 
