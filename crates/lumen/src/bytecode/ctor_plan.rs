@@ -584,14 +584,19 @@ fn plan_lookup(i: &mut Interp, c: &Gc, ptr: usize) -> Option<Rc<CtorPlan>> {
             return plan;
         }
     }
+    // The key without a count of its own: a hit never touches the `Function`, whose header is
+    // usually cold when `new` runs.
+    let fkey = match &c.borrow().call {
+        Callable::User(u) => Rc::as_ptr(&u.func) as usize,
+        _ => return None,
+    };
+    if let Some((_, st)) = i.ctor_plans.get(&fkey) {
+        return st.clone();
+    }
     let func = match &c.borrow().call {
         Callable::User(u) => u.func.clone(),
         _ => return None,
     };
-    let fkey = Rc::as_ptr(&func) as usize;
-    if let Some((_, st)) = i.ctor_plans.get(&fkey) {
-        return st.clone();
-    }
     let plan = build(None, &[], &func, &|_| None).map(|p| Rc::new(CtorPlan::new(p)));
     i.ctor_plans.insert(fkey, (func, plan.clone()));
     plan
