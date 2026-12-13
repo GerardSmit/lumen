@@ -183,7 +183,7 @@ fn flow<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> (Vec<usize>, bool) {
                 s.extend(branch);
                 (s, false)
             }
-            ExtJit::Int32 { .. } => (vec![next], false),
+            ExtJit::Int32 { .. } | ExtJit::Equal { .. } | ExtJit::Pass { .. } => (vec![next], false),
         };
     };
     let target = insn.target(pc);
@@ -205,7 +205,23 @@ fn use_kill<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> (RegSet, RegSet) {
     let mut u = RegSet::default();
     let mut k = RegSet::default();
     let Some(op) = insn.op() else {
-        return (RegSet::all(n), k);
+        match L::jit_ext(insn) {
+            ExtJit::Int32 { x, y, .. } | ExtJit::Equal { x, y, .. } => {
+                u.insert(x as usize);
+                u.insert(y as usize);
+                return (u, k);
+            }
+            _ => {}
+        }
+        return match L::jit_ext_reads(p, insn) {
+            Some(ranges) => {
+                for (first, count) in ranges {
+                    u.range(first as usize, (first as usize + count as usize).min(n));
+                }
+                (u, k)
+            }
+            None => (RegSet::all(n), k),
+        };
     };
     let (a, b, c) = (insn.a(), insn.b(), insn.c());
     match op {
@@ -276,6 +292,9 @@ fn use_kill<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> (RegSet, RegSet) {
             u.insert((insn.aux & 0xff) as usize);
         }
         Op::Call | Op::TailCall => {
+            if L::CALL_RECEIVER && a > 0 {
+                u.insert(a - 1);
+            }
             if b == 0 {
                 u.range(a, n);
             } else {
@@ -344,7 +363,23 @@ fn writes<L: Lang>(
                     out.push((r, Kind::Boxed));
                 }
             }
-            ExtJit::Int32 { dst, .. } if (dst as usize) < n => out.push((dst as usize, Kind::Boxed)),
+            ExtJit::Int32 { dst, x, y, .. } if (dst as usize) < n => {
+                let (kx, ky) = (kinds[x as usize], kinds[y as usize]);
+                let k = if matches!(kx, Kind::Num | Kind::Int) || matches!(ky, Kind::Num | Kind::Int) {
+                    Kind::Num
+                } else if kx == Kind::Undef || ky == Kind::Undef {
+                    return;
+                } else {
+                    Kind::Boxed
+                };
+                out.push((dst as usize, k));
+            }
+            ExtJit::Equal { dst, .. } if (dst as usize) < n => out.push((dst as usize, Kind::Bool)),
+            ExtJit::Pass { writes: Some((first, count)), .. } => {
+                for r in first as usize..(first as usize + count as usize).min(n) {
+                    out.push((r, Kind::Boxed));
+                }
+            }
             _ => {}
         }
         return;

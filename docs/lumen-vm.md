@@ -314,6 +314,24 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
     replaced (the old one released inline, its last reference by `h_drop_words`), and a write
     zeroes `write_clear` (Luau: the known-absent metamethod bits). Luau interns the string
     constants of each chunk it loads, so the caches hit across its functions.
+  - *Language-emitted access.* For objects `TableSpec` does not describe, `Lang::JIT_ELEM:
+    Option<ElemSpec>` (an IR emitter for numeric-key reads returning the element's word, and
+    optionally for number stores) and `Lang::JIT_FIELD: Option<IcFieldSpec<Lang::Ic>>` (an IR
+    emitter for `GetField` given the site's first cache cell at compile time, `None` when the
+    state has nothing to inline) hand the fast path to the language; every guard branches to
+    the op's helper. The read word is converted like an array element (numbers inline, the rest
+    through `PackFns::unpack`). `ExtJit::Equal` (equal tags compare by payload for an
+    `identity` tag set, an `alike` set equals only itself, a boolean result) and `ExtJit::Pass`
+    (a no-op for a tag set) inline common extension ops; `Lang::jit_ext_reads` names the
+    registers an extension op reads (default: all) and `Lang::CALL_RECEIVER` adds the register
+    below a call's function to its reads, so liveness stays precise.
+  - *Frame hooks.* A language with `Lang::FRAME_HOOKS` gets `frame_enter(th, FrameEntry { func,
+    base, nargs })` after every frame push (interpreter calls, `enter`, JIT direct calls through
+    `h_enter`; an error pops the frame without a leave) and `frame_leave(th, ret)` before every
+    pop (`ret`: the returned values' first register and count, `None` on unwind). Such languages
+    emit no `TailCall`, and native returns finish in `h_finish`. `Lang::JIT_RESOLVE` is a leaf
+    the JIT calls to resolve a callee value to its closure (null: not a direct callee), which
+    must agree with `Lang::callee`.
   - *Calls.* A `Call` (with a fixed argument count, or `B == 0` with the arguments up to
     `Thread::top`) whose callee is a closure with native code
     (`ProtoJit::dentry`, non-vararg prototypes) is a direct call: the call site checks the
@@ -395,14 +413,16 @@ or `legacy`: the JS interpreter and JIT, unchanged and the default). Code:
   | `Dup Dup2 Nip`, `LoadLocal`, `StoreLocal`, `LoadThis`, `Pop` | `Move` (or nothing); TDZ-able `LoadLocal`: ext `LOAD_LOCAL` |
   | `Add Sub Mul Div Mod`, `ArithLL/LK`, `Neg Not` | core arithmetic (`…K` when the constant index fits) |
   | `UpdateLocal`, `PostInc/PostDec` | `AddK`/`SubK` of `1` (and `SubK 0` for ToNumeric) marked in `Data::marks`, so the slow path applies JS update semantics |
-  | bitwise / shifts | ext `BIT+k` (JIT: `ExtJit::Int32`, inline for numbers) |
+  | bitwise / shifts | ext `BIT+k` (JIT: `ExtJit::Int32`, inline for numbers; a number result whenever an operand is a number) |
   | `Lt Le Gt Ge StrictEq StrictNe`, `JumpIfNotCmp*` | core compares / compare-and-jumps (`Eq`/`Ne` are `===`) |
-  | `EqEq NotEq` | ext `LOOSE_EQ` / `LOOSE_NE` |
+  | `EqEq NotEq` | ext `LOOSE_EQ` / `LOOSE_NE` (JIT: `ExtJit::Equal`: equal tags by payload, `null`/`undefined` alike, a boolean result) |
+  | `ToPropKeyLocal` | ext `TO_KEY` (JIT: `ExtJit::Pass`, nothing for number and string keys) |
   | `Jump JumpIfFalse JumpIfTrue` (+ peek forms), `JumpIfNotNullishPeek` | core jumps |
-  | `GetProp GetPropThis GetPropLocal GetMethod`, `SetProp*` | `GetField` / `SetField` with the JS property IC (`IcState`, 4 ways) |
-  | `GetElem*`, `SetElem*` | `GetIndex` / `SetIndex` (JS element fast paths) |
+  | `GetProp GetPropThis GetPropLocal GetMethod`, `SetProp*` | `GetField` / `SetField` with the JS property IC (`IcState`); JIT reads through `Lang::JIT_FIELD` (the engine's `prop_word` emitter over the site's cache state) |
+  | `GetElem*`, `SetElem*` | `GetIndex` / `SetIndex` (JS element fast paths); JIT through `Lang::JIT_ELEM` (`elem_get_word`, `elem_set_num`) |
   | `LoadName LoadCap`, `LoadNameForCall`, `StoreNameCached StoreCap StoreCapInit` | ext `LOAD_NAME`, `LOAD_NAME_CALL`, `STORE_NAME` (the chunk's name / capture caches) |
-  | `Call CallWithThis`, `New` | ext `CALL`, `NEW` (through `Interp::call` / construct plans) |
+  | `Call CallWithThis` | `Call A+1, argc+1, 2; Move A, A+1`: the receiver in the register below the callee (`Lang::CALL_RECEIVER`) |
+  | `New` | ext `NEW_PREP` (a construct plan, or the instance for a direct construct with the window moved up one register), then the same `Call` |
   | `Return ReturnUndef` | `Return` |
   | `PushHandler PopHandler` | core handlers (catch value in the handler's register) |
   | everything else | ext `OP` / `OP_SLOTS` / `OP_EXIT`: the JS interpreter's own arm for that op (`run_vm::<true>`, one step) on the stack registers |
@@ -413,8 +433,16 @@ or `legacy`: the JS interpreter and JIT, unchanged and the default). Code:
   `get_elem_slow`, ...). `SAFEPOINTS` polls the collector and interrupts at due backedges.
   JIT spec: number tag 4, nil tag 0, trivial tags 0..=4, strings and objects refcounted
   (`u32` at offset 0, sticky), IEEE `+ - * /`.
-- **Calls** go through `Interp::call`, so every JS call enters a fresh shared run; the shared
-  JIT's direct calls are not used for JS yet.
+- **Calls.** A callee that is an ordinary compiled function with a translated chunk (and no
+  `f.arguments` reflection, no `with` scope, a single realm) is entered directly on the
+  caller's thread: `Lang::callee` returns its closure, and the `Lang` frame hooks
+  (`FRAME_HOOKS`, `frame_enter` / `frame_leave` = `shared::enter_direct` / `leave_direct`) do
+  what `enter_frame` / `leave_frame` do for an inline frame (depth and stack guard, collector
+  poll, `constructing` / `new.target`, the reflection `FnFrame` with its caller site from
+  `Data::calls`, the bound `this`, strictness flags, the activation environment, `arguments`,
+  the rest parameter, a construct's instance result). The shared JIT's direct calls apply
+  (`JIT_RESOLVE` resolves the callee in a leaf). Anything else runs through `Interp::call` in
+  `Lang::call_other`.
 
 ### Dead once the shared loop is the default
 
@@ -429,13 +457,15 @@ the compiler and `Chunk` stay as the front end.
 
 - Generators, async functions and derived constructors (need `Yield` / resumable frames mapped
   to the shared coroutine support).
-- Direct calls: JS calls should push shared frames (a `Lang` frame enter/leave hook for
-  `this`, activation environments, `arguments`, `new.target`, the reflection frame) so the
-  shared JIT's direct calls apply; today every call costs a full `Interp::call` round trip
-  and dominates call-heavy code.
-- A translator that keeps operand-stack values in their source registers instead of
-  copying them (`LoadLocal` → `Move`) and inline JIT paths for field access (the generic
-  inline field hook being added for Luau).
+- Register kinds: the JIT analysis gives each register one kind for the whole function, and
+  the operand-stack registers hold values of every type, so nearly all JS temporaries (and the
+  locals they are stored into) are boxed. Per-web kinds (split a register's live ranges into
+  def-use webs and type each) are the next generic step; Crypto and NavierStokes spend most of
+  their time in native code that tag-checks and stores boxed numbers.
+- Call cost: `enter_direct` / `leave_direct`, `h_enter` / `h_finish` and the closure resolve run
+  for every call (the legacy JIT inlines small callees and keeps frameless calls).
+- Name reads (`LoadName` / `LoadCap`) and `SetField` still go through helpers; values read
+  inline that are not numbers are cloned through the encoding's `unpack` leaf.
 - JIT safepoints (native loops do not poll the collector).
 
 ## Phases

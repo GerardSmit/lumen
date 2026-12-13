@@ -8,12 +8,12 @@ use lumen_codegen::{BinaryOp, Block, ConvOp, FloatCC, IntCC, MemKind, Type, Valu
 use super::{Tr, PAYLOAD, VS};
 use crate::bytecode::insn::Insn;
 use crate::bytecode::jit::analyze::Kind;
-use crate::bytecode::jit::{helpers, off, ArraySpec, FieldSpec, TableSpec, Width, Zero};
+use crate::bytecode::jit::{helpers, off, ArraySpec, FieldSpec, PackFns, TableSpec, Width, Zero};
 use crate::bytecode::Lang;
 use crate::exec::native::{PTR, PTR_MEM};
 use crate::heap::BORROW_MUT;
 use crate::table::packed_vec::{PACKED_FLAT, PACKED_LEN, PACKED_PLAIN, PACKED_PTR};
-use crate::value::VmValue;
+use crate::value::{PackLayoutInfo, VmValue};
 
 const BOOL: i32 = crate::value::VALUE_LAYOUT.bool_offset as i32;
 
@@ -145,8 +145,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     /// Whether word `w` holds a number (its bits above the payload are no tag).
-    fn word_is_num(&mut self, a: &ArraySpec, w: V) -> V {
-        let lay = a.words.layout;
+    fn word_is_num(&mut self, lay: PackLayoutInfo, w: V) -> V {
         let sh = self.i64c(lay.tag_shift as i64);
         let hi = self.fb.binary(BinaryOp::Ushr, w, sh);
         let m = self.i64c(0x7fff);
@@ -168,7 +167,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.binary(BinaryOp::Iadd, self.frame, o)
     }
 
-    fn slot_addr(&mut self, r: usize) -> V {
+    pub(super) fn slot_addr(&mut self, r: usize) -> V {
         let s = self.slots();
         let o = self.fb.iconst(PTR, Self::roff(r) as i64);
         self.fb.binary(BinaryOp::Iadd, s, o)
@@ -190,7 +189,7 @@ impl<L: Lang> Tr<'_, '_, L> {
 
         let numb = self.fb.create_block();
         let other = self.fb.create_block();
-        let isn = self.word_is_num(&arr, w);
+        let isn = self.word_is_num(arr.words.layout, w);
         self.fb.brif(isn, numb, &[], other, &[]);
         self.fb.switch_to_block(numb);
         self.drop_reg(a);
@@ -356,7 +355,7 @@ impl<L: Lang> Tr<'_, '_, L> {
 
         let rel = self.fb.create_block();
         let not_num = self.fb.create_block();
-        let isn = self.word_is_num(&arr, old);
+        let isn = self.word_is_num(arr.words.layout, old);
         self.fb.brif(isn, join, &[], not_num, &[]);
         self.fb.switch_to_block(not_num);
         let hole = self.i64c(lay.hole as i64);
@@ -624,6 +623,148 @@ impl<L: Lang> Tr<'_, '_, L> {
             None,
         );
         self.fb.call_fn(f, &[o0, o1]);
+        self.fb.jump(join, &[]);
+
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        self.generic(pc, insn)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
+        Ok(())
+    }
+
+    // ---- element access the language emits (`Lang::JIT_ELEM`) ----------------------------
+
+    pub(super) fn get_index_elem_inlines(&self, insn: &Insn) -> bool {
+        L::JIT_ELEM.is_some_and(|e| e.words.layout.word_size == 8)
+            && array_spec::<L>().is_none()
+            && self.kind(insn.b()) == Kind::Boxed
+            && matches!(self.kind(insn.c()), Kind::Num | Kind::Boxed)
+    }
+
+    pub(super) fn set_index_elem_inlines(&self, insn: &Insn) -> bool {
+        L::JIT_ELEM.is_some_and(|e| e.set_num.is_some())
+            && array_spec::<L>().is_none()
+            && self.kind(insn.b()) == Kind::Boxed
+            && matches!(self.kind(insn.c()), Kind::Num | Kind::Boxed)
+            && matches!(self.kind(insn.a()), Kind::Num | Kind::Boxed)
+    }
+
+    /// The `F64` number in register `r` (unboxed, or boxed with the number tag; else to `slow`).
+    fn num_or(&mut self, r: usize, slow: Block) -> V {
+        match self.vars[r] {
+            Some(var) => self.fb.use_var(var),
+            None => {
+                let t = self.tag(r);
+                let ok = self.is_tag(t, self.spec.num_tag);
+                self.guard_or(ok, slow);
+                self.payload_f64(r)
+            }
+        }
+    }
+
+    /// `GetIndex a, b, c` through the language's element emitter: a number element converted
+    /// here, anything else through the encoding's `unpack`.
+    pub(super) fn get_index_elem(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
+        let es = L::JIT_ELEM.ok_or("no elem spec")?;
+        let (a, b, c) = (insn.a(), insn.b(), insn.c());
+        self.boxed(a)?;
+        let slow = self.fb.create_block();
+        let join = self.fb.create_block();
+        let idx = self.num_or(c, slow);
+        let obj = self.slot_addr(b);
+        let w = (es.get)(&mut self.fb, obj, idx, slow);
+        self.finish_word(pc, insn, a, w, es.words, slow, join)
+    }
+
+    /// The end of a read whose fast path produced the borrowed word `w` (encoding `words`) for
+    /// `R(a)`: a number stored here, a hole to `slow`, anything else cloned through `unpack`;
+    /// `slow` runs the op's helper. Both continue at `join`.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_word(
+        &mut self,
+        pc: usize,
+        insn: &Insn,
+        a: usize,
+        w: V,
+        words: PackFns,
+        slow: Block,
+        join: Block,
+    ) -> Result<(), String> {
+        let lay = words.layout;
+        let numb = self.fb.create_block();
+        let other = self.fb.create_block();
+        let isn = self.word_is_num(lay, w);
+        self.fb.brif(isn, numb, &[], other, &[]);
+        self.fb.switch_to_block(numb);
+        self.drop_reg(a);
+        let s = self.slots();
+        self.fb.store(MemKind::I64, s, w, Self::roff(a) + PAYLOAD);
+        self.store_tag(a, self.spec.num_tag);
+        self.fb.jump(join, &[]);
+
+        self.fb.switch_to_block(other);
+        let hole = self.i64c(lay.hole as i64);
+        let not_hole = self.fb.icmp(IntCC::Ne, w, hole);
+        self.guard_or(not_hole, slow);
+        let sc = self.scratch_addr();
+        let f = self.helper(words.unpack as usize, &[Type::I64, PTR], None);
+        self.fb.call_fn(f, &[w, sc]);
+        self.drop_reg(a);
+        let w0 = self.fb.load(MemKind::I64, self.frame, off::SCRATCH);
+        let w1 = self.fb.load(MemKind::I64, self.frame, off::SCRATCH + 8);
+        let s = self.slots();
+        self.fb.store(MemKind::I64, s, w0, Self::roff(a));
+        self.fb.store(MemKind::I64, s, w1, Self::roff(a) + 8);
+        self.fb.jump(join, &[]);
+
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        self.generic(pc, insn)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
+        Ok(())
+    }
+
+    // ---- field reads the language emits from the site's cache (`Lang::JIT_FIELD`) ----------
+
+    pub(super) fn ic_field_inlines(&self, insn: &Insn) -> bool {
+        L::JIT_FIELD.is_some_and(|f| f.words.layout.word_size == 8) && self.kind(insn.b()) == Kind::Boxed
+    }
+
+    /// `GetField a, b, k` through the language's emitter for the site's cache state; the
+    /// helper when the cache holds nothing to inline.
+    pub(super) fn ic_field_get(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
+        let fs = L::JIT_FIELD.ok_or("no field spec")?;
+        let (a, b) = (insn.a(), insn.b());
+        let ic = self.p.ic(insn.ic()).get();
+        self.boxed(a)?;
+        let slow = self.fb.create_block();
+        let obj = self.slot_addr(b);
+        let Some(w) = (fs.get)(&mut self.fb, &ic, obj, slow) else {
+            self.fb.jump(slow, &[]);
+            self.fb.switch_to_block(slow);
+            return self.generic(pc, insn);
+        };
+        let join = self.fb.create_block();
+        self.finish_word(pc, insn, a, w, fs.words, slow, join)
+    }
+
+    /// `SetIndex a, b, c` of a number through the language's element emitter.
+    pub(super) fn set_index_elem(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
+        let es = L::JIT_ELEM.ok_or("no elem spec")?;
+        let set = es.set_num.ok_or("no elem store")?;
+        let (a, b, c) = (insn.a(), insn.b(), insn.c());
+        let slow = self.fb.create_block();
+        let join = self.fb.create_block();
+        let idx = self.num_or(c, slow);
+        let n = self.num_or(a, slow);
+        let obj = self.slot_addr(b);
+        set(&mut self.fb, obj, idx, n, slow);
         self.fb.jump(join, &[]);
 
         self.fb.switch_to_block(slow);

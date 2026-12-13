@@ -69,10 +69,29 @@ pub(super) unsafe fn enter<L: Lang>(
         handlers: th.handlers.len() as u32,
         want,
     });
+    if L::FRAME_HOOKS {
+        frame_enter(lang, th, func, base, nargs)?;
+    }
     if p.tier.entry_due(|| eager(lang)) {
         return Ok(entry_hook(lang, th, p));
     }
     Ok(false)
+}
+
+/// [`Lang::frame_enter`] for the frame just pushed; on an error the frame is popped again.
+#[inline]
+pub(super) fn frame_enter<L: Lang>(
+    lang: &mut L,
+    th: &mut Thread<L>,
+    func: usize,
+    base: usize,
+    nargs: usize,
+) -> Result<(), L::Value> {
+    let r = lang.frame_enter(th, super::lang::FrameEntry { func, base, nargs });
+    if r.is_err() {
+        th.frames.pop();
+    }
+    r
 }
 
 /// Whether prototypes compile at their first entry or backedge.
@@ -186,7 +205,10 @@ pub(super) unsafe fn ret_move<L: Lang>(
 /// # Safety
 /// A frame is on the stack; `src..src + n` are in the stack.
 #[inline(always)]
-pub(super) unsafe fn pop_return<L: Lang>(th: &mut Thread<L>, src: usize, n: usize) -> (Frame<L>, usize) {
+pub(super) unsafe fn pop_return<L: Lang>(lang: &mut L, th: &mut Thread<L>, src: usize, n: usize) -> (Frame<L>, usize) {
+    if L::FRAME_HOOKS {
+        lang.frame_leave(th, Some((src, n)));
+    }
     let f = th.frames.pop().unwrap_unchecked();
     th.handlers.truncate(f.handlers as usize);
     let hi = (f.extent as usize).max(th.top.min(th.stack.len()));
@@ -271,7 +293,7 @@ impl<L: Lang> FrameOps<()> for Unwinder<'_, L> {
         if self.th.frames.len() <= self.stop + 1 {
             return false;
         }
-        self.th.pop_frame();
+        self.th.pop_frame(self.lang);
         let f = *self.th.frames.last().expect("caller frame");
         if let Some(exc) = self.exc.as_mut() {
             self.lang.throw_at(
@@ -312,7 +334,7 @@ fn throw<L: Lang>(
     );
     if !L::catchable(&exc) {
         while th.frames.len() > stop {
-            th.pop_frame();
+            th.pop_frame(lang);
         }
         return Err(exc);
     }
@@ -326,7 +348,7 @@ fn throw<L: Lang>(
         Ok(_) => Ok(()),
         Err(()) => {
             let exc = u.exc.take().unwrap_or_default();
-            th.pop_frame();
+            th.pop_frame(lang);
             Err(exc)
         }
     }
@@ -436,7 +458,7 @@ pub(super) fn dispatch<L: Lang>(
             // Return `$n` values from slot `$src` out of the innermost frame.
             macro_rules! ret {
                 ($src:expr, $n:expr) => {{
-                    let (f, count) = pop_return(th, $src, $n);
+                    let (f, count) = pop_return(lang, th, $src, $n);
                     if th.frames.len() == stop {
                         th.top = f.func as usize + count;
                         return Ok(Exit::Return(count));
@@ -785,6 +807,7 @@ pub(super) fn dispatch<L: Lang>(
                         call!(func, nargs, c_of(w) as i32 - 1);
                     }
                     Op::TailCall => {
+                        debug_assert!(!L::FRAME_HOOKS, "frame-hook languages do not emit TailCall");
                         let (a, b) = (a_of(w), b_of(w));
                         let func = base!() + a;
                         let mut nargs = if b != 0 { b - 1 } else { th.top.saturating_sub(func + 1) };

@@ -24,11 +24,6 @@ pub(crate) mod ext {
     pub(crate) const OP_SLOTS: u8 = EXT_BASE + 1;
     /// [`OP`] for an op that may jump or return (native code exits to the interpreter).
     pub(crate) const OP_EXIT: u8 = EXT_BASE + 2;
-    /// A call of `R(A + C)` with `this` `R(A)` (`C == 1`, else undefined) and `B` arguments
-    /// after the callee; the result in `R(A)`.
-    pub(crate) const CALL: u8 = EXT_BASE + 3;
-    /// `new R(A)(R(A+1..A+1+B))` into `R(A)`.
-    pub(crate) const NEW: u8 = EXT_BASE + 4;
     /// `R(A) = R(B)` with the TDZ check of slot `B`.
     pub(crate) const LOAD_LOCAL: u8 = EXT_BASE + 5;
     /// `R(A) = R(B) == R(C)` / `!=` (loose).
@@ -44,6 +39,13 @@ pub(crate) mod ext {
     /// The binding write of the `StoreNameCached` / `StoreCap` / `StoreCapInit` op at the aux pc,
     /// of `R(A)`.
     pub(crate) const STORE_NAME: u8 = BIT_END + 2;
+    /// `new R(A)(R(A+1..A+1+B))`, three words (the JS pc, then the pc after the call that
+    /// follows): a direct construct moves the window up one register and puts the new
+    /// instance in `R(A)` for that call; any other construct runs here, its result in `R(A)`,
+    /// and continues after the call.
+    pub(crate) const NEW_PREP: u8 = BIT_END + 3;
+    /// `ToPropKeyLocal` at the aux pc on the key `R(A)` (operands like [`OP`]).
+    pub(crate) const TO_KEY: u8 = BIT_END + 4;
 }
 
 /// The bitwise operators of [`ext::BIT`]`..`, in opcode order.
@@ -78,6 +80,8 @@ pub(crate) struct Data {
     pub(crate) epilogue: u32,
     /// Arithmetic ops with JS update semantics, by the pc after them.
     marks: Box<[(u32, Mark)]>,
+    /// The JS pc of each `Call`, by its pc (sorted).
+    calls: Box<[(u32, u32)]>,
 }
 
 impl Data {
@@ -85,6 +89,12 @@ impl Data {
     pub(crate) fn mark(&self, pc_after: usize) -> Option<Mark> {
         let i = self.marks.binary_search_by_key(&(pc_after as u32), |&(p, _)| p).ok()?;
         Some(self.marks[i].1)
+    }
+
+    /// The JS pc of the call op whose `Call` is at `pc`.
+    pub(crate) fn call_site(&self, pc: usize) -> Option<usize> {
+        let i = self.calls.binary_search_by_key(&(pc as u32), |&(p, _)| p).ok()?;
+        Some(self.calls[i].1 as usize)
     }
 
     pub(crate) fn chunk(&self) -> &Chunk {
@@ -113,6 +123,7 @@ struct T<'c> {
     /// Forward branches to JS pcs.
     fixups: Vec<(Label, usize)>,
     marks: Vec<(u32, Mark)>,
+    calls: Vec<(u32, u32)>,
     /// Constant of name `n` as a field key.
     name_k: HashMap<u32, u32>,
 }
@@ -316,6 +327,7 @@ pub(crate) fn translate(chunk: &Chunk) -> Result<Proto<JsLang>, Bail> {
         pc_map: vec![0; chunk.ops.len() + 1],
         fixups: Vec::new(),
         marks: Vec::new(),
+        calls: Vec::new(),
         name_k: HashMap::new(),
     };
     let mut pc = 0;
@@ -347,6 +359,7 @@ pub(crate) fn translate(chunk: &Chunk) -> Result<Proto<JsLang>, Bail> {
         s0: s0 as u8,
         epilogue: end,
         marks: marks.into_boxed_slice(),
+        calls: std::mem::take(&mut t.calls).into_boxed_slice(),
     };
     t.b.finish(data).map_err(|e| e.to_string())
 }
@@ -655,17 +668,30 @@ impl T<'_> {
                 self.b.abc(V::SetIndex, top(1), o, top(2));
             }
             Op::Call(argc) if argc <= 250 => {
+                // [callee, args] -> [undefined, callee, args]: the receiver below the callee.
                 let a = top(argc as usize + 1);
-                self.ext(ext::CALL, a, argc as u8, 0, pc);
+                for i in (0..=argc as u8).rev() {
+                    self.b.abc(V::Move, a + 1 + i, a + i, 0);
+                }
+                self.b.abc(V::LoadNil, a, 0, 0);
+                self.call(a, argc as u8, pc);
             }
             Op::CallWithThis(argc) if argc <= 250 => {
                 let a = top(argc as usize + 2);
-                self.ext(ext::CALL, a, argc as u8, 1, pc);
+                self.call(a, argc as u8, pc);
             }
             Op::New(argc) if argc <= 250 => {
+                // A direct construct shifts the window up and puts the instance below the
+                // callee; any other runs whole and skips the call.
                 let a = top(argc as usize + 1);
-                self.ext(ext::NEW, a, argc as u8, 0, pc);
+                self.b.ext(ext::NEW_PREP, a, argc as u8, 0);
+                self.b.aux(pc as u32);
+                let after = self.b.pc() + 1 + 2;
+                self.b.aux(after as u32);
+                self.call(a, argc as u8, pc);
+                debug_assert_eq!(self.b.pc(), after);
             }
+            Op::ToPropKeyLocal(_) => self.ext(ext::TO_KEY, top(1), 1, 1, pc),
             Op::Return => {
                 self.b.abc(V::Return, top(1), 2, 0);
             }
@@ -695,6 +721,14 @@ impl T<'_> {
                 self.jump_js(V::JumpIfNot, tmp, None, pc, target)
             }
         }
+    }
+
+    /// The call of `R(A + 1)` with receiver `R(A)` and `argc` arguments after the callee, its
+    /// result into `R(A)`.
+    fn call(&mut self, a: u8, argc: u8, pc: usize) {
+        self.calls.push((self.b.pc() as u32, pc as u32));
+        self.b.abc(V::Call, a + 1, argc + 1, 2);
+        self.b.abc(V::Move, a, a + 1, 0);
     }
 
     /// Mark the arithmetic op just emitted (see [`Mark`]).
