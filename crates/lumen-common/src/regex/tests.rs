@@ -636,3 +636,28 @@ fn unicode_sets_ignore_case_complements_the_folded_set() {
     assert_eq!(js_find("(?-i:[^a])", "iv", "A"), Some((0, 1)));
     assert_eq!(js_find("[^a]", "v", "A"), Some((0, 1)));
 }
+
+#[test]
+fn js_assertions_other_than_lookahead_are_not_quantifiable() {
+    for pattern in ["^*", "$+", "\\b?", "\\B{2}", "(?<=a)*", "^{1,2}"] {
+        for flags in ["", "u"] {
+            let f = js::Flags::parse(flags).unwrap();
+            assert!(
+                js::compile(pattern.chars().collect(), &f).is_err(),
+                "{pattern} /{flags}"
+            );
+        }
+    }
+    let f = js::Flags::parse("").unwrap();
+    assert!(js::compile("(?=a)*".chars().collect(), &f).is_ok());
+    assert!(js::compile("(?:^)*".chars().collect(), &f).is_ok());
+}
+
+#[test]
+fn basic_emoji_excludes_regional_indicators_and_keycap_bases() {
+    assert_eq!(js_find("^\\p{Basic_Emoji}$", "v", "\u{1F1FA}"), None);
+    assert_eq!(js_find("^\\p{Basic_Emoji}$", "v", "1\u{FE0F}"), None);
+    assert_eq!(js_find("^\\p{Basic_Emoji}$", "v", "#\u{FE0F}"), None);
+    assert_eq!(js_find("^\\p{Basic_Emoji}$", "v", "\u{A9}\u{FE0F}"), Some((0, 2)));
+    assert_eq!(js_find("^\\p{Basic_Emoji}$", "v", "\u{1F600}"), Some((0, 1)));
+}

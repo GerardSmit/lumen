@@ -159,9 +159,12 @@ impl Parser {
             },
             _ => return Ok(atom),
         };
-        // A lookbehind can never be quantified; a lookahead only outside Unicode mode
-        // (the Annex B QuantifiableAssertion carve-out).
-        if matches!(atom, Node::LookBehind(..)) || (self.unicode && matches!(atom, Node::Look(..)))
+        // Only a lookahead outside Unicode mode is quantifiable (the Annex B QuantifiableAssertion
+        // carve-out); every other assertion has nothing to repeat.
+        if matches!(
+            atom,
+            Node::LookBehind(..) | Node::Start | Node::End | Node::WordB(..)
+        ) || (self.unicode && matches!(atom, Node::Look(..)))
         {
             return Err("quantifier on an assertion".into());
         }

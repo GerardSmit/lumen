@@ -153,16 +153,25 @@ pub(super) fn property_of_strings(name: &str) -> Option<ClassSet> {
     };
     match name {
         "Basic_Emoji" => {
-            // Emoji_Presentation singletons, plus (Emoji minus Emoji_Presentation) + FE0F.
+            // Emoji_Presentation singletons (minus regional indicators), plus (Emoji minus Emoji_Presentation) + FE0F.
             let ep = ClassSet {
                 ranges: ranges_of("Emoji_Presentation"),
                 strings: Vec::new(),
-            };
+            }
+            .subtract(ClassSet {
+                ranges: vec![(0x1F1E6, 0x1F1FF)],
+                strings: Vec::new(),
+            });
             let emoji = ClassSet {
                 ranges: ranges_of("Emoji"),
                 strings: Vec::new(),
             };
-            let text_only = emoji.subtract(ep.clone());
+            let text_only = emoji
+                .subtract(ep.clone())
+                .subtract(ClassSet {
+                    ranges: vec![(0x23, 0x23), (0x2A, 0x2A), (0x30, 0x39)],
+                    strings: Vec::new(),
+                });
             let mut strings = Vec::new();
             for &(lo, hi) in &text_only.ranges {
                 for u in lo..=hi {
