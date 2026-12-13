@@ -32,6 +32,24 @@ pub fn parse_method_sig(bytes: &[u8]) -> Result<MethodSignature> {
     Ok(MethodSignature::from_cildec(&m))
 }
 
+/// A generic parameter declaration (`GenericParam` row with its constraints).
+#[derive(Clone, Debug)]
+pub struct GenericParamInfo {
+    pub number: u32,
+    pub flags: u16,
+    pub name: &'static str,
+    pub constraints: Vec<Token>,
+}
+
+impl GenericParamInfo {
+    pub const VARIANCE_MASK: u16 = 0x0003;
+    pub const COVARIANT: u16 = 0x0001;
+    pub const CONTRAVARIANT: u16 = 0x0002;
+    pub const REFERENCE_TYPE: u16 = 0x0004;
+    pub const VALUE_TYPE: u16 = 0x0008;
+    pub const DEFAULT_CTOR: u16 = 0x0010;
+}
+
 pub struct Assembly {
     pub id: AsmId,
     pub name: String,
@@ -294,6 +312,40 @@ impl Assembly {
 
     pub fn user_string(&self, token: cildec::UserStringToken) -> String {
         self.md.user_strings().get(token).map(|s| s.to_string_lossy()).unwrap_or_default()
+    }
+
+    // ---- generics ---------------------------------------------------------------------------
+
+    /// The generic parameters a TypeDef or MethodDef token declares, in order.
+    pub fn generic_params(&self, owner: Token) -> Vec<GenericParamInfo> {
+        let tables = self.md.tables();
+        let Ok(rids) = tables.generic_params(owner) else { return Vec::new() };
+        rids.into_iter()
+            .filter_map(|rid| {
+                let row = tables.generic_param(rid).ok()?;
+                let constraints = tables
+                    .generic_param_constraints(cildec::Rid::<cildec::marker::GenericParam>::new(rid))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|c| tables.generic_param_constraint(c).ok().map(|r| r.constraint))
+                    .collect();
+                Some(GenericParamInfo { number: row.number as u32, flags: row.flags, name: self.str(row.name), constraints })
+            })
+            .collect()
+    }
+
+    /// (body, declaration) of the MethodImpl rows of a type: explicit overrides.
+    pub fn method_impls(&self, type_rid: u32) -> Vec<(Token, Token)> {
+        let tables = self.md.tables();
+        let Ok(rids) = tables.method_impls(cildec::Rid::<cildec::marker::TypeDef>::new(type_rid)) else { return Vec::new() };
+        rids.into_iter().filter_map(|r| tables.method_impl(r).ok().map(|row| (row.method_body, row.method_declaration))).collect()
+    }
+
+    /// The TypeDefOrRef tokens of the InterfaceImpl rows of a type.
+    pub fn interface_impl_tokens(&self, type_rid: u32) -> Vec<Token> {
+        let tables = self.md.tables();
+        let Ok(rids) = tables.interface_impls(cildec::Rid::<cildec::marker::TypeDef>::new(type_rid)) else { return Vec::new() };
+        rids.into_iter().filter_map(|r| tables.interface_impl(r).ok().map(|row| row.interface)).collect()
     }
 
     // ---- references -------------------------------------------------------------------------

@@ -158,12 +158,12 @@ impl Runtime {
     pub(crate) fn build_closure(&mut self, th: &mut VmThread, m: MethodId) -> Result<Closure<Runtime>, Value> {
         let owner = self.ts.method(m).owner;
         self.ensure_class_init(th, owner)?;
-        match crate::translate::translate(self, m) {
-            Ok(p) => {
+        match crate::generics::proto_for(self, m) {
+            Ok((p, upvals)) => {
                 if std::env::var_os("LUMEN_CIL_DISASM").is_some() {
                     eprintln!("== {}\n{}", self.ts.method_name(m), p.disassemble());
                 }
-                Ok(Closure { proto: std::rc::Rc::new(p), upvals: Box::new([]) })
+                Ok(Closure { proto: p, upvals: upvals.into() })
             }
             Err(e) => {
                 let name = self.ts.method_name(m);

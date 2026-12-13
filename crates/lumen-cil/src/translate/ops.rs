@@ -8,6 +8,11 @@ impl Translator<'_> {
         let n = self.body.insns.len();
         for i in 0..n {
             let leader = self.leaders[i];
+            if self.g.plan.dead[i] {
+                self.pc_of[i] = self.b.pc();
+                self.emitted[i] = true;
+                continue;
+            }
             if leader {
                 if self.reachable {
                     self.flush()?;
@@ -75,8 +80,11 @@ impl Translator<'_> {
             self.b.local(&format!("local{i}"), r, 0, end, false);
         }
         self.b.reserve((self.w + 2 + self.max_window).min(255) as u8);
+        if self.g.uses_ctx {
+            self.b.upvals(1);
+        }
         let mid = self.mid;
-        self.b.finish(CilProto { method: mid }).map_err(|e| format!("{name}: {e}"))
+        self.b.finish(CilProto { method: mid, lookups: std::mem::take(&mut self.g.lookup_consts) }).map_err(|e| format!("{name}: {e}"))
     }
 
     fn load_arg(&mut self, i: usize) -> Result<()> {
@@ -122,7 +130,7 @@ impl Translator<'_> {
         self.label_state.entry(target).or_insert(k);
     }
 
-    fn jump(&mut self, i: usize, target: usize) -> Result<()> {
+    pub(super) fn jump(&mut self, i: usize, target: usize) -> Result<()> {
         self.note_target(target);
         let back = target <= i;
         let l = self.b.jump(if back { Op::JumpBack } else { Op::Jump }, 0);
@@ -224,7 +232,15 @@ impl Translator<'_> {
     }
 
     fn call(&mut self, token: cildec::Token) -> Result<()> {
-        let target = self.rt.ts.resolve_callee(self.asm, token)?;
+        let target = self.rt.ts.resolve_callee_in(self.asm, token, &self.g.args)?;
+        let dynamic = match &target {
+            CallTarget::Method(m) => self.dynamic_callee(*m, token),
+            _ => None,
+        };
+        self.call_resolved(target, dynamic)
+    }
+
+    pub(super) fn call_resolved(&mut self, target: CallTarget, dynamic: Option<u32>) -> Result<()> {
         let (sig, sig_asm, func) = match target {
             CallTarget::Method(m) => {
                 let md = self.rt.ts.method(m);
@@ -244,7 +260,10 @@ impl Translator<'_> {
         args.reverse();
         self.max_window = self.max_window.max(n + 1);
         let w = self.reg(self.w)?;
-        self.load_const(w, func.0, func.1);
+        match dynamic {
+            Some(idx) => self.emit_lookup(w, idx),
+            None => self.load_const(w, func.0, func.1),
+        }
         for (j, r) in args.iter().enumerate() {
             let dst = self.reg(self.w + 1 + j)?;
             self.b.abc(Op::Move, dst, *r, 0);
@@ -258,18 +277,24 @@ impl Translator<'_> {
         Ok(())
     }
 
-    fn static_field(&mut self, token: cildec::Token) -> Result<(FieldId, Kind)> {
-        if token.table() != Some(TableId::Field) {
+    /// The static field a token names: its id (or the lookup index of one that depends on a
+    /// shared generic parameter), whether that is a lookup, and its kind.
+    fn static_field(&mut self, token: cildec::Token) -> Result<(u32, bool, Kind)> {
+        if !matches!(token.table(), Some(TableId::Field | TableId::MemberRef)) {
             return Err("fields of other assemblies are not supported yet (P1-1)".into());
         }
-        let f = self.rt.ts.field_from_def(self.asm, token.rid())?;
+        let f = self.rt.ts.resolve_field_token(self.asm, token, &self.g.args)?;
+        let dynamic = self.dynamic_field(f, token);
         let fd = self.rt.ts.field(f);
         if !fd.is_static() {
             return Err("instance fields are not supported yet (P1-1)".into());
         }
         let (asm, ty) = (fd.asm, fd.ty.clone());
         let kind = kind_of(self.rt, asm, &ty)?;
-        Ok((f, kind))
+        Ok(match dynamic {
+            Some(idx) => (self.lookup_const(idx), true, kind),
+            None => (f.0, false, kind),
+        })
     }
 
     fn insn(&mut self, i: usize, ins: &Instruction) -> Result<()> {
@@ -280,6 +305,9 @@ impl Translator<'_> {
                 _ => Err("missing variable operand".to_string()),
             }
         };
+        if self.apply_fold(i, ins)? {
+            return Ok(());
+        }
         match ins.opcode {
             Nop | Break => {}
             Ldarg0 => self.load_arg(0)?,
@@ -377,9 +405,13 @@ impl Translator<'_> {
             Pop => {
                 self.pop()?;
             }
-            Call => {
+            Call | Callvirt => {
                 let Operand::Method(t) = ins.operand else { return Err("bad call operand".into()) };
-                self.call(t)?
+                match self.body.insns[i].prefixes.constrained {
+                    Some(c) => self.constrained_call(t, c)?,
+                    None if ins.opcode == Callvirt => return Err("callvirt is not supported yet (P1-1)".into()),
+                    None => self.call(t)?,
+                }
             }
             Ret => {
                 if self.returns {
@@ -489,15 +521,15 @@ impl Translator<'_> {
             ConvOvfUUn => self.convert(conv::U | conv::OVF | conv::UN, Kind::NI)?,
             Ldsfld => {
                 let Operand::Field(t) = ins.operand else { return Err("bad ldsfld operand".into()) };
-                let (f, kind) = self.static_field(t)?;
+                let (f, dynamic, kind) = self.static_field(t)?;
                 let r = self.push_slot(kind)?;
-                self.ext2(extops::LDSFLD, r, 0, 0, f.0);
+                self.ext2(if dynamic { crate::generics::GLDSFLD } else { extops::LDSFLD }, r, 0, 0, f);
             }
             Stsfld => {
                 let Operand::Field(t) = ins.operand else { return Err("bad stsfld operand".into()) };
-                let (f, _) = self.static_field(t)?;
+                let (f, dynamic, _) = self.static_field(t)?;
                 let (_e, r) = self.pop()?;
-                self.ext2(extops::STSFLD, r, 0, 0, f.0);
+                self.ext2(if dynamic { crate::generics::GSTSFLD } else { extops::STSFLD }, r, 0, 0, f);
                 self.last_def = None;
             }
             other => return Err(format!("IL opcode {} is not supported yet", other.name())),

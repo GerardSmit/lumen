@@ -50,7 +50,7 @@ impl TypeSystem {
             element: None,
             generic_def: None,
             generic_args: Vec::new(),
-            generic_params: 0,
+            generic_params: asm.generic_params(Token::new(TableId::TypeDef, d.rid)).len() as u32,
             methods: Vec::new(),
             fields: Vec::new(),
             instance_slots: 0,
@@ -112,6 +112,9 @@ impl TypeSystem {
         }
         if matches!(name, "System.Enum" | "System.ValueType" | "System.Object") {
             return TypeKind::Class;
+        }
+        if let Some(p) = crate::generics::prim_of_name(name) {
+            return TypeKind::Primitive(p);
         }
         let Some(ext) = extends else { return TypeKind::Class };
         match self.token_type_name(asm, ext).as_deref() {
@@ -194,8 +197,13 @@ impl TypeSystem {
             return Some(b);
         }
         let (asm, ext) = (self.ty(t).def?.asm, self.ty(t).extends?);
-        let d = self.universe.resolve_type(asm, ext)?;
-        let b = self.type_from_def(d).ok()?;
+        let args = crate::generics::GenericArgs { class: self.ty(t).generic_args.clone(), method: Vec::new() };
+        let b = if ext.table() == Some(TableId::TypeSpec) {
+            self.resolve_type_token(asm, ext, &args).ok()?
+        } else {
+            let d = self.universe.resolve_type(asm, ext)?;
+            self.type_from_def(d).ok()?
+        };
         self.ty(t).base.set(Some(b));
         let parent: *const MethodTable = &*self.ty(b).mt;
         // SAFETY: the record is boxed (stable address) and only written here, before any object of
@@ -229,6 +237,7 @@ impl TypeSystem {
                 Some(u) => self.default_value(asm, &u),
                 None => Value::Null,
             },
+            SigType::Type(t) => self.default_of_type(*t),
             _ => Value::Null,
         }
     }
@@ -268,11 +277,12 @@ impl TypeSystem {
                 format!("{}<{}>", self.token_type_name(asm, *def).unwrap_or_else(|| "?".into()), a.join(","))
             }
             SigType::FnPtr(_) => "fnptr".into(),
+            SigType::Type(t) => self.ty(*t).name.to_string(),
             prim => prim.short_name().into(),
         }
     }
 
-    fn sigs_match(&self, a_asm: AsmId, a: &MethodSignature, b_asm: AsmId, b: &MethodSignature) -> bool {
+    pub(crate) fn sigs_match(&self, a_asm: AsmId, a: &MethodSignature, b_asm: AsmId, b: &MethodSignature) -> bool {
         a.has_this == b.has_this
             && a.params.len() == b.params.len()
             && a.generic_arity == b.generic_arity
@@ -282,6 +292,12 @@ impl TypeSystem {
 
     /// The method a call-site token (`call`, `callvirt`, `newobj`, `ldftn`) names.
     pub fn resolve_callee(&mut self, asm: AsmId, token: Token) -> Result<Callee> {
+        self.resolve_callee_in(asm, token, &crate::generics::GenericArgs::default())
+    }
+
+    /// [`TypeSystem::resolve_callee`] inside a generic context: `!n` / `!!n` in the token's
+    /// signatures and type specs are read from `args`.
+    pub fn resolve_callee_in(&mut self, asm: AsmId, token: Token, args: &crate::generics::GenericArgs) -> Result<Callee> {
         match token.table() {
             Some(TableId::MethodDef) => Ok(Callee::Method(self.method_from_def(asm, token.rid())?)),
             Some(TableId::MemberRef) => {
@@ -306,10 +322,14 @@ impl TypeSystem {
                         });
                         found.map(Callee::Method).ok_or_else(|| format!("method not found: {key}"))
                     }
+                    Some(TableId::TypeSpec) => {
+                        let owner = self.resolve_type_token(asm, info.parent, args)?;
+                        self.member_of_instance(owner, asm, info.name, &sig).map(Callee::Method)
+                    }
                     _ => Err(format!("unsupported member reference parent for {}", info.name)),
                 }
             }
-            Some(TableId::MethodSpec) => Err("generic method instantiation is not supported yet".into()),
+            Some(TableId::MethodSpec) => self.resolve_method_spec(asm, token.rid(), args).map(Callee::Method),
             _ => Err(format!("bad method token {:#x}", token.value())),
         }
     }

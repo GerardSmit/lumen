@@ -18,6 +18,7 @@
 //! storage; the runtime's `ensure_class_init` (see `runtime.rs`) runs the `.cctor` through the
 //! normal call path and is invoked by static-field ops and the first call into a type.
 
+mod inst;
 mod load;
 pub mod method_table;
 pub use method_table::MethodTable;
@@ -179,6 +180,8 @@ pub struct TypeSystem {
     by_def: HashMap<DefRef, TypeId>,
     method_by_def: HashMap<(AsmId, u32), MethodId>,
     field_by_def: HashMap<(AsmId, u32), FieldId>,
+    /// Instantiation tables, runtime dictionaries and compiled-code caches (`crate::generics`).
+    pub generics: crate::generics::Generics,
 }
 
 impl TypeSystem {
@@ -191,6 +194,7 @@ impl TypeSystem {
             by_def: HashMap::new(),
             method_by_def: HashMap::new(),
             field_by_def: HashMap::new(),
+            generics: Default::default(),
         }
     }
 

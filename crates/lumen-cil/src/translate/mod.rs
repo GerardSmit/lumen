@@ -16,6 +16,8 @@
 //! `Int` / `Num` kinds); `int32` and `native int` arithmetic, unsigned and checked forms,
 //! shifts, bit operations and conversions use the typed extension ops of `extops`.
 
+mod generic;
+pub use generic::NEEDS_EXACT;
 mod stack;
 
 use std::collections::HashMap;
@@ -24,6 +26,7 @@ use cildec::{Instruction, OpCode, Operand, TableId};
 use lumen_vm::bytecode::{Builder, Label, Op};
 
 use crate::extops::{self, conv, AOp, Cond};
+use crate::generics::GenericArgs;
 use crate::metadata::assembly::Result;
 use crate::metadata::{AsmId, IlBody, SigType};
 use crate::runtime::Runtime;
@@ -37,12 +40,22 @@ pub use stack::Kind as StackKind;
 /// Language data on every prototype.
 pub struct CilProto {
     pub method: MethodId,
+    /// `(constant index, lookup index)` of the operands that depend on a shared generic
+    /// parameter: the constant holds the lookup until a code variant replaces it with the
+    /// resolved value (`crate::generics::proto_for`).
+    pub lookups: Vec<(u32, u32)>,
 }
 
 /// Registers are 8-bit operands; frames this crate builds stay below this.
 const MAX_FRAME: usize = 250;
 
 pub fn translate(rt: &mut Runtime, method: MethodId) -> Result<lumen_vm::bytecode::Proto<Runtime>> {
+    translate_in(rt, method, GenericArgs::default())
+}
+
+/// Translate the IL of `method` for the generic context `args` (the canonical instantiation
+/// when code is shared, see `crate::generics`).
+pub fn translate_in(rt: &mut Runtime, method: MethodId, args: GenericArgs) -> Result<lumen_vm::bytecode::Proto<Runtime>> {
     let md = rt.ts.method(method);
     let (asm_id, rid, name) = (md.asm, md.rid, format!("{}::{}", rt.ts.ty(md.owner).name, md.name));
     let asm = rt.ts.universe.get(asm_id).clone();
@@ -50,7 +63,7 @@ pub fn translate(rt: &mut Runtime, method: MethodId) -> Result<lumen_vm::bytecod
     if !body.handlers.is_empty() {
         return Err(format!("{name}: exception handling is not supported yet (P1-3)"));
     }
-    let mut t = Translator::new(rt, method, asm_id, body, &name)?;
+    let mut t = Translator::new(rt, method, asm_id, body, &name, args)?;
     t.run()?;
     t.finish(&name)
 }
@@ -79,6 +92,7 @@ struct Translator<'a> {
     max_window: usize,
     returns: bool,
     ret_kind: Option<Kind>,
+    g: generic::GState,
 }
 
 fn kind_of(rt: &mut Runtime, asm: AsmId, t: &SigType) -> Result<Kind> {
@@ -95,15 +109,21 @@ fn kind_of(rt: &mut Runtime, asm: AsmId, t: &SigType) -> Result<Kind> {
             Some(u) => kind_of(rt, asm, &u)?,
             None => return Err("value types are not supported yet (P1-2)".into()),
         },
-        SigType::Var(_) | SigType::MVar(_) | SigType::GenericInst { .. } => return Err("generics are not supported yet (P1-4)".into()),
+        SigType::Type(t) => generic::kind_of_type(rt, *t)?,
+        SigType::GenericInst { .. } => {
+            let t = rt.ts.type_of_sig(asm, t, &GenericArgs::default())?;
+            generic::kind_of_type(rt, t)?
+        }
+        SigType::Var(_) | SigType::MVar(_) => return Err("unbound generic parameter".into()),
         SigType::Void | SigType::TypedRef => return Err(format!("{t:?} is not a value type of the stack")),
     })
 }
 
 impl<'a> Translator<'a> {
-    fn new(rt: &'a mut Runtime, mid: MethodId, asm: AsmId, body: IlBody, name: &str) -> Result<Self> {
+    fn new(rt: &'a mut Runtime, mid: MethodId, asm: AsmId, mut body: IlBody, name: &str, args: GenericArgs) -> Result<Self> {
         let md = rt.ts.method(mid);
-        let sig = md.sig.clone();
+        let sig = std::rc::Rc::new(crate::generics::subst_method_sig(&md.sig, &args));
+        body.locals = body.locals.iter().map(|l| crate::generics::subst(l, &args)).collect();
         let mut arg_kinds = Vec::new();
         if sig.has_this {
             arg_kinds.push(Kind::Ref);
@@ -123,6 +143,7 @@ impl<'a> Translator<'a> {
             return Err(format!("{name}: frame too large ({w} registers); wide frames are not supported yet"));
         }
         let leaders = Self::find_leaders(&body);
+        let g = generic::GState::new(rt, asm, &body, args, &leaders);
         let n = body.insns.len();
         Ok(Translator {
             rt,
@@ -147,6 +168,7 @@ impl<'a> Translator<'a> {
             max_window: 0,
             returns: sig.returns_value(),
             ret_kind,
+            g,
             body,
         })
     }

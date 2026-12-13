@@ -77,6 +77,7 @@ pub mod range {
 pub const fn len(op: u8) -> usize {
     match op {
         ARITH | CONV | CMP | LDSFLD | STSFLD => 2,
+        crate::generics::GLOOKUP | crate::generics::GLDSFLD | crate::generics::GSTSFLD | crate::generics::GVMTARGET => 2,
         _ => 1,
     }
 }
@@ -92,6 +93,10 @@ pub const fn name(op: u8) -> Option<&'static str> {
         CMP => "Cmp",
         LDSFLD => "LdSFld",
         STSFLD => "StSFld",
+        crate::generics::GLOOKUP => "GLookup",
+        crate::generics::GLDSFLD => "GLdSFld",
+        crate::generics::GSTSFLD => "GStSFld",
+        crate::generics::GVMTARGET => "GvmTarget",
         TRAP => "Trap",
         _ => return None,
     })

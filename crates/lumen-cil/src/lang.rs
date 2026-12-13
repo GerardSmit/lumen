@@ -380,6 +380,7 @@ impl Lang for Runtime {
                 let v = th.slot(a).clone();
                 self.ts.statics_of(owner).borrow_mut()[slot] = v;
             }
+            op if (extops::range::GENERICS.0..=extops::range::GENERICS.1).contains(&op) => return crate::generics::ext(self, th, cx),
             op => return Err(self.vm_error(VmError::BadOp(op))),
         }
         Ok(ExtFlow::Next)
