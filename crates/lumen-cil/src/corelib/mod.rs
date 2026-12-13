@@ -16,6 +16,7 @@ mod format;
 pub mod hash;
 pub mod icalls_inventory;
 pub mod math;
+pub mod objects;
 pub mod span;
 pub mod sysnative;
 pub mod text;
@@ -56,14 +57,20 @@ pub fn lookup(key: &str) -> Option<NativeEntry> {
         "System.Console::Write(r4)" => |rt, a| raw(rt, display(&a[0], Show::R4)),
         "System.Console::Write(bool)" => |rt, a| raw(rt, display(&a[0], Show::Bool)),
         "System.Console::Write(char)" => |rt, a| raw(rt, display(&a[0], Show::Char)),
-        _ => return None,
+        _ => return objects::lookup(key),
     })
+}
+
+/// The natives that replace virtual and managed methods of the base library (reached through
+/// vtables and by `MethodDef`, never bound at a call site).
+pub fn replacement(key: &str) -> Option<NativeEntry> {
+    objects::replacement(key)
 }
 
 fn text(v: &Value) -> String {
     match v {
         Value::Str(s) => s.as_str().to_string(),
-        _ => String::new(),
+        v => crate::objects::text_of(v).unwrap_or_default(),
     }
 }
 

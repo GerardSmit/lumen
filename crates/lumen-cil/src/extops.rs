@@ -56,6 +56,48 @@ pub const CMP: u8 = EXT_BASE + 5;
 pub const LDSFLD: u8 = EXT_BASE + 6;
 pub const STSFLD: u8 = EXT_BASE + 7;
 
+/// P1-1 objects (`160..=175`). Operands are registers; `aux` is the second word.
+///
+/// | op | words | semantics |
+/// |---|---|---|
+/// | [`NEWOBJ`] `A` | 2 | `R(A) =` a zeroed instance of type `aux` (the constructor is a separate call) |
+/// | [`LDFLD`] `A B` | 2 | `R(A) =` field of object `R(B)` (or of the value `R(B)` points at, see [`field_aux`]) |
+/// | [`STFLD`] `A B` | 2 | field of `R(A)` `= R(B)` |
+/// | [`LDVIRT`] `A B` | 2 | `R(A) =` the method that virtual method `aux` runs on `R(B)`; a value-type target gets `R(A+1)` rewritten to a pointer to the boxed value |
+/// | [`CASTCLASS`] `A B` | 2 | `R(A) = R(B)` when it is null or an instance of type `aux`, else `InvalidCastException` |
+/// | [`ISINST`] `A B` | 2 | `R(A) = R(B)` when it is an instance of type `aux`, else null |
+/// | [`NEWARR`] `A B` | 2 | `R(A) =` a zeroed array of type `aux` with `R(B)` elements |
+/// | [`LDELEM`] `A B C` | 2 | `R(A) = R(B)[R(C)]`; `aux` is the element [`Store`](crate::types::Store) |
+/// | [`STELEM`] `A B C` | 2 | `R(A)[R(B)] = R(C)`; `aux` is the store, [`ELEM_CHECKED`] for `stelem.ref` |
+/// | [`LDLEN`] `A B` | 1 | `R(A) =` length of `R(B)` as `native int` |
+/// | [`BOX`] `A B` | 2 | `R(A) =` a box of type `aux` holding `R(B)` |
+/// | [`UNBOX`] `A B` | 2 | `R(A) =` the value of type `aux` in box `R(B)` |
+/// | [`NULLCHK`] `A` | 1 | `NullReferenceException` when `R(A)` is null |
+/// | [`NEWMDARR`] `A B` | 2 | `R(A) =` a zeroed multi-dimensional array of type `aux` with the lengths in `R(B)..` |
+/// | [`MDELEM`] `A B C` | 2 | element of array `R(B)` at the indices in `R(C)..`; `aux` is `rank | store << 8 | `[`MD_SET`]; a set stores `R(A)` |
+/// | [`INITARR`] `A` | 2 | copy the data of RVA field `aux` into array `R(A)` |
+pub const NEWOBJ: u8 = 160;
+pub const LDFLD: u8 = 161;
+pub const STFLD: u8 = 162;
+pub const LDVIRT: u8 = 163;
+pub const CASTCLASS: u8 = 164;
+pub const ISINST: u8 = 165;
+pub const NEWARR: u8 = 166;
+pub const LDELEM: u8 = 167;
+pub const STELEM: u8 = 168;
+pub const LDLEN: u8 = 169;
+pub const BOX: u8 = 170;
+pub const UNBOX: u8 = 171;
+pub const NULLCHK: u8 = 172;
+pub const NEWMDARR: u8 = 173;
+pub const MDELEM: u8 = 174;
+pub const INITARR: u8 = 175;
+
+/// `STELEM` aux flag: check the stored object against the array's element type.
+pub const ELEM_CHECKED: u32 = 1 << 8;
+/// `MDELEM` aux flag: a store rather than a load.
+pub const MD_SET: u32 = 1 << 16;
+
 /// The debugger's trap (only in debugging twins; `lumen_vm::bytecode::debug::trap_op`).
 pub const TRAP: u8 = 254;
 
@@ -77,6 +119,7 @@ pub mod range {
 pub const fn len(op: u8) -> usize {
     match op {
         ARITH | CONV | CMP | LDSFLD | STSFLD => 2,
+        NEWOBJ | LDFLD | STFLD | LDVIRT | CASTCLASS | ISINST | NEWARR | LDELEM | STELEM | BOX | UNBOX | NEWMDARR | MDELEM | INITARR => 2,
         _ => 1,
     }
 }
@@ -92,6 +135,22 @@ pub const fn name(op: u8) -> Option<&'static str> {
         CMP => "Cmp",
         LDSFLD => "LdSFld",
         STSFLD => "StSFld",
+        NEWOBJ => "NewObj",
+        LDFLD => "LdFld",
+        STFLD => "StFld",
+        LDVIRT => "LdVirt",
+        CASTCLASS => "CastClass",
+        ISINST => "IsInst",
+        NEWARR => "NewArr",
+        LDELEM => "LdElem",
+        STELEM => "StElem",
+        LDLEN => "LdLen",
+        BOX => "Box",
+        UNBOX => "Unbox",
+        NULLCHK => "NullChk",
+        NEWMDARR => "NewMdArr",
+        MDELEM => "MdElem",
+        INITARR => "InitArr",
         TRAP => "Trap",
         _ => return None,
     })

@@ -29,6 +29,14 @@ pub enum RtExc {
     InvalidProgram(String),
     StackOverflow,
     Internal(String),
+    /// `castclass` / `unbox.any` on an object of another type; the message names both types.
+    InvalidCast(String),
+    IndexOutOfRange,
+    /// `stelem.ref` of an object the array's element type does not accept.
+    ArrayTypeMismatch,
+    OutOfMemory,
+    /// The `.cctor` of the named type threw (or threw earlier).
+    TypeInitialization(String),
 }
 
 impl RtExc {
@@ -40,6 +48,11 @@ impl RtExc {
             RtExc::InvalidProgram(_) => "System.InvalidProgramException",
             RtExc::StackOverflow => "System.StackOverflowException",
             RtExc::Internal(_) => "System.ExecutionEngineException",
+            RtExc::InvalidCast(_) => "System.InvalidCastException",
+            RtExc::IndexOutOfRange => "System.IndexOutOfRangeException",
+            RtExc::ArrayTypeMismatch => "System.ArrayTypeMismatchException",
+            RtExc::OutOfMemory => "System.OutOfMemoryException",
+            RtExc::TypeInitialization(_) => "System.TypeInitializationException",
         }
     }
 
@@ -48,8 +61,12 @@ impl RtExc {
             RtExc::DivideByZero => "Attempted to divide by zero.".into(),
             RtExc::Overflow => "Arithmetic operation resulted in an overflow.".into(),
             RtExc::NullReference => "Object reference not set to an instance of an object.".into(),
-            RtExc::InvalidProgram(m) | RtExc::Internal(m) => m.clone(),
+            RtExc::InvalidProgram(m) | RtExc::Internal(m) | RtExc::InvalidCast(m) => m.clone(),
             RtExc::StackOverflow => "Stack overflow.".into(),
+            RtExc::IndexOutOfRange => "Index was outside the bounds of the array.".into(),
+            RtExc::ArrayTypeMismatch => "Attempted to access an element as a type incompatible with the array.".into(),
+            RtExc::OutOfMemory => "Array dimensions exceeded supported range.".into(),
+            RtExc::TypeInitialization(t) => format!("The type initializer for '{t}' threw an exception."),
         }
     }
 }
@@ -61,7 +78,8 @@ enum Out {
 
 pub struct Runtime {
     pub ts: TypeSystem,
-    funcs: HashMap<MethodId, Value>,
+    pub objs: crate::objects::ObjRt,
+    funcs: Vec<Option<Value>>,
     icalls: HashMap<String, Value>,
     out: Out,
     pub err_output: Box<dyn FnMut(&str)>,
@@ -78,7 +96,8 @@ impl Runtime {
         let main = Box::into_raw(main);
         Runtime {
             ts: TypeSystem::new(universe),
-            funcs: HashMap::new(),
+            objs: Default::default(),
+            funcs: Vec::new(),
             icalls: HashMap::new(),
             out: Out::Stdout(std::io::BufWriter::with_capacity(1 << 16, std::io::stdout())),
             err_output: Box::new(|s| eprint!("{s}")),
@@ -118,23 +137,32 @@ impl Runtime {
     /// The callable value of a method (created on first use; a managed method translates when
     /// first called).
     pub fn method_value(&mut self, m: MethodId) -> Value {
-        if let Some(v) = self.funcs.get(&m) {
+        if let Some(Some(v)) = self.funcs.get(m.0 as usize) {
             return v.clone();
         }
         let md = self.ts.method(m);
         let (imp, name) = (md.imp, self.ts.method_name(m));
-        let v = match imp {
-            MethodImpl::Internal => {
-                let key = format!("{}::{}{}", self.ts.ty(md.owner).name, md.name, md.sig.short_params());
-                match self.icall_value(&key) {
-                    Some(v) => v,
-                    None => self.missing_native(&name),
-                }
-            }
+        let in_corelib = self.ts.universe.get(md.asm).name == crate::types::CORELIB;
+        let key = (imp == MethodImpl::Internal || in_corelib)
+            .then(|| format!("{}::{}{}", self.ts.ty(md.owner).name, md.name, md.sig.short_params()));
+        let native = key.as_deref().and_then(|k| self.icall_value(k).or_else(|| self.replacement_value(k)));
+        let v = match (imp, native) {
+            (_, Some(v)) => v,
+            (MethodImpl::Internal, None) => self.missing_native(&name),
             _ => Value::Func(alloc(NO_TYPE, ObjData::Method(MethodFn { method: m, closure: OnceCell::new() }))),
         };
-        self.funcs.insert(m, v.clone());
+        if self.funcs.len() <= m.0 as usize {
+            self.funcs.resize(m.0 as usize + 1, None);
+        }
+        self.funcs[m.0 as usize] = Some(v.clone());
         v
+    }
+
+    /// A native that stands in for the managed or virtual method `key`: the base library methods
+    /// whose managed bodies depend on reflection and runtime caches.
+    fn replacement_value(&mut self, key: &str) -> Option<Value> {
+        let f = crate::corelib::replacement(key)?;
+        Some(Value::Func(alloc(NO_TYPE, ObjData::Native(NativeFn { f, name: key.into() }))))
     }
 
     fn missing_native(&mut self, name: &str) -> Value {
@@ -156,8 +184,13 @@ impl Runtime {
     }
 
     pub(crate) fn build_closure(&mut self, th: &mut VmThread, m: MethodId) -> Result<Closure<Runtime>, Value> {
-        let owner = self.ts.method(m).owner;
-        self.ensure_class_init(th, owner)?;
+        let md = self.ts.method(m);
+        let owner = md.owner;
+        // A type without `beforefieldinit` initialises at its first static method call or
+        // constructor; a `beforefieldinit` type at its first static field access (the field ops).
+        if (md.is_static() || md.is_ctor()) && !self.ts.ty(owner).obj.before_field_init {
+            self.ensure_class_init(th, owner)?;
+        }
         match crate::translate::translate(self, m) {
             Ok(p) => {
                 if std::env::var_os("LUMEN_CIL_DISASM").is_some() {
@@ -178,8 +211,13 @@ impl Runtime {
     /// thread) is used as it stands, as the CLI specifies for re-entrant accesses.
     pub fn ensure_class_init(&mut self, th: &mut VmThread, t: TypeId) -> Result<(), Value> {
         let ty = self.ts.ty(t);
-        if ty.init.get() != InitState::Pending {
-            return Ok(());
+        match ty.init.get() {
+            InitState::Pending => {}
+            InitState::Failed => {
+                let name = ty.name.to_string();
+                return Err(self.exc(RtExc::TypeInitialization(name)));
+            }
+            _ => return Ok(()),
         }
         let Some(cctor) = ty.cctor else {
             ty.init.set(InitState::Done);
@@ -188,8 +226,14 @@ impl Runtime {
         ty.init.set(InitState::Running);
         let f = self.method_value(cctor);
         let r = lumen_vm::bytecode::call1(self, th, f, &[]);
-        self.ts.ty(t).init.set(InitState::Done);
-        r.map(|_| ())
+        self.ts.ty(t).init.set(if r.is_ok() { InitState::Done } else { InitState::Failed });
+        match r {
+            Ok(_) => Ok(()),
+            Err(_inner) => {
+                let name = self.ts.ty(t).name.to_string();
+                Err(self.exc(RtExc::TypeInitialization(name)))
+            }
+        }
     }
 
     // ---- entry point --------------------------------------------------------------------------

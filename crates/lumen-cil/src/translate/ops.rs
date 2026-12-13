@@ -8,6 +8,12 @@ impl Translator<'_> {
         let n = self.body.insns.len();
         for i in 0..n {
             let leader = self.leaders[i];
+            if i == self.skip_next {
+                self.skip_next = usize::MAX;
+                self.pc_of[i] = self.b.pc();
+                self.emitted[i] = true;
+                continue;
+            }
             if leader {
                 if self.reachable {
                     self.flush()?;
@@ -223,46 +229,8 @@ impl Translator<'_> {
         self.cond_jump_truth(target, scratch, true)
     }
 
-    fn call(&mut self, token: cildec::Token) -> Result<()> {
-        let target = self.rt.ts.resolve_callee(self.asm, token)?;
-        let (sig, sig_asm, func) = match target {
-            CallTarget::Method(m) => {
-                let md = self.rt.ts.method(m);
-                (md.sig.clone(), md.asm, (format!("fn:{}", m.0), self.rt.method_value(m)))
-            }
-            CallTarget::Icall { key, sig } => {
-                let v = self.rt.icall_value(&key).ok_or_else(|| format!("missing internal call {key}"))?;
-                (sig, self.asm, (format!("icall:{key}"), v))
-            }
-        };
-        let n = sig.arg_count();
-        let ret = if sig.returns_value() { Some(kind_of(self.rt, sig_asm, &sig.ret)?) } else { None };
-        let mut args = Vec::with_capacity(n);
-        for _ in 0..n {
-            args.push(self.pop()?.1);
-        }
-        args.reverse();
-        self.max_window = self.max_window.max(n + 1);
-        let w = self.reg(self.w)?;
-        self.load_const(w, func.0, func.1);
-        for (j, r) in args.iter().enumerate() {
-            let dst = self.reg(self.w + 1 + j)?;
-            self.b.abc(Op::Move, dst, *r, 0);
-        }
-        self.b.abc(Op::Call, w, (n + 1) as u8, ret.is_some() as u8 + 1);
-        self.last_def = None;
-        if let Some(k) = ret {
-            let dst = self.push_slot(k)?;
-            self.mov(dst, w);
-        }
-        Ok(())
-    }
-
     fn static_field(&mut self, token: cildec::Token) -> Result<(FieldId, Kind)> {
-        if token.table() != Some(TableId::Field) {
-            return Err("fields of other assemblies are not supported yet (P1-1)".into());
-        }
-        let f = self.rt.ts.field_from_def(self.asm, token.rid())?;
+        let f = self.rt.ts.field_from_token(self.asm, token)?;
         let fd = self.rt.ts.field(f);
         if !fd.is_static() {
             return Err("instance fields are not supported yet (P1-1)".into());
@@ -360,8 +328,9 @@ impl Translator<'_> {
                 let Operand::String(t) = ins.operand else { return Err("bad ldstr operand".into()) };
                 let asm = self.rt.ts.universe.get(self.asm).clone();
                 let s = asm.user_string(t);
+                let v = self.rt.intern(&s).map_err(|_| "System.String is not available".to_string())?;
                 let r = self.push_slot(Kind::Ref)?;
-                self.load_const(r, format!("str:{s}"), Value::string(s));
+                self.load_const(r, format!("str:{s}"), v);
             }
             Dup => {
                 let top = *self.stack.last().ok_or("dup on an empty stack")?;
@@ -379,7 +348,7 @@ impl Translator<'_> {
             }
             Call => {
                 let Operand::Method(t) = ins.operand else { return Err("bad call operand".into()) };
-                self.call(t)?
+                self.call_site(t, super::objects::CallMode::Call)?
             }
             Ret => {
                 if self.returns {
@@ -500,7 +469,11 @@ impl Translator<'_> {
                 self.ext2(extops::STSFLD, r, 0, 0, f.0);
                 self.last_def = None;
             }
-            other => return Err(format!("IL opcode {} is not supported yet", other.name())),
+            other => {
+                if !self.object_insn(i, ins)? {
+                    return Err(format!("IL opcode {} is not supported yet", other.name()));
+                }
+            }
         }
         Ok(())
     }

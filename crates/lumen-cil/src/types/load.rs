@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use cildec::{TableId, Token};
 
-use super::{MethodTable, FieldDesc, FieldId, InitState, MethodDesc, MethodId, MethodImpl, Prim, TypeDesc, TypeId, TypeKind, TypeSystem};
+use super::{FieldDesc, FieldId, InitState, MethodDesc, MethodId, MethodImpl, MethodTable, Prim, Store, TypeDesc, TypeId, TypeKind, TypeSystem};
 use crate::metadata::assembly::Result;
 use crate::metadata::{AsmId, DefRef, MethodSignature, SigType};
 use crate::value::Value;
@@ -20,6 +20,16 @@ pub enum Callee {
     Method(MethodId),
     /// A method implemented by the runtime, keyed `Namespace.Type::name(params)`.
     Icall { key: String, sig: Rc<MethodSignature> },
+    /// A method of an array type (`newobj`, `Get`, `Set`, `Address` of a multi-dimensional array).
+    ArrayMethod { array: TypeId, op: ArrayOp, sig: Rc<MethodSignature> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArrayOp {
+    Ctor,
+    Get,
+    Set,
+    Address,
 }
 
 impl TypeSystem {
@@ -38,28 +48,13 @@ impl TypeSystem {
             TypeKind::Struct | TypeKind::Enum => crate::types::method_table::flags::CATEGORY_VALUE_TYPE,
             _ => 0,
         };
-        self.types.push(TypeDesc {
-            mt: MethodTable::new(id.0, mt_flags, crate::types::method_table::MIN_OBJECT_SIZE),
-            id,
-            kind,
-            name,
-            def: Some(d),
-            extends,
-            base: Cell::new(None),
-            interfaces: Vec::new(),
-            element: None,
-            generic_def: None,
-            generic_args: Vec::new(),
-            generic_params: 0,
-            methods: Vec::new(),
-            fields: Vec::new(),
-            instance_slots: 0,
-            vtable: Vec::new(),
-            interface_map: Vec::new(),
-            statics: RefCell::new(Vec::new()),
-            cctor: None,
-            init: Cell::new(InitState::Done),
-        });
+        let prim = if asm.name == super::layout::CORELIB { super::layout::prim_of_name(&name) } else { None };
+        let mut td = TypeDesc::blank(id, kind, name, mt_flags);
+        td.def = Some(d);
+        td.extends = extends;
+        td.obj.prim.set(prim);
+        td.obj.before_field_init = asm.before_field_init(d.rid);
+        self.types.push(td);
         self.by_def.insert(d, id);
 
         let methods: Vec<MethodId> = asm.type_methods(d.rid).map(|rid| self.method_from_def(d.asm, rid)).collect::<Result<_>>()?;
@@ -88,6 +83,8 @@ impl TypeSystem {
                 flags: f.flags,
                 ty: asm.field_type(rid)?,
                 slot,
+                offset: 0,
+                store: Store::Ref,
             });
             self.field_by_def.insert((d.asm, rid), fid);
             fields.push(fid);
@@ -272,7 +269,7 @@ impl TypeSystem {
         }
     }
 
-    fn sigs_match(&self, a_asm: AsmId, a: &MethodSignature, b_asm: AsmId, b: &MethodSignature) -> bool {
+    pub(super) fn sigs_match(&self, a_asm: AsmId, a: &MethodSignature, b_asm: AsmId, b: &MethodSignature) -> bool {
         a.has_this == b.has_this
             && a.params.len() == b.params.len()
             && a.generic_arity == b.generic_arity
@@ -299,12 +296,29 @@ impl TypeSystem {
                             .universe
                             .resolve_type(asm, info.parent)
                             .ok_or_else(|| format!("cannot resolve type {type_name} (referenced from {})", a.name))?;
-                        let t = self.type_from_def(d)?;
-                        let found = self.ty(t).methods.clone().into_iter().find(|&m| {
-                            let md = self.method(m);
-                            *md.name == *info.name && self.sigs_match(asm, &sig, md.asm, &md.sig)
-                        });
-                        found.map(Callee::Method).ok_or_else(|| format!("method not found: {key}"))
+                        let mut cur = Some(self.type_from_def(d)?);
+                        while let Some(t) = cur {
+                            let found = self.ty(t).methods.clone().into_iter().find(|&m| {
+                                let md = self.method(m);
+                                *md.name == *info.name && self.sigs_match(asm, &sig, md.asm, &md.sig)
+                            });
+                            if let Some(m) = found {
+                                return Ok(Callee::Method(m));
+                            }
+                            cur = self.base_of(t);
+                        }
+                        Err(format!("method not found: {key}"))
+                    }
+                    Some(TableId::TypeSpec) => {
+                        let array = self.array_parent(asm, info.parent).ok_or_else(|| format!("unsupported member reference parent for {}", info.name))?;
+                        let op = match &*info.name {
+                            ".ctor" => ArrayOp::Ctor,
+                            "Get" => ArrayOp::Get,
+                            "Set" => ArrayOp::Set,
+                            "Address" => ArrayOp::Address,
+                            other => return Err(format!("unsupported array method {other}")),
+                        };
+                        Ok(Callee::ArrayMethod { array, op, sig })
                     }
                     _ => Err(format!("unsupported member reference parent for {}", info.name)),
                 }

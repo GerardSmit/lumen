@@ -79,6 +79,8 @@ struct Translator<'a> {
     max_window: usize,
     returns: bool,
     ret_kind: Option<Kind>,
+    /// Index of an instruction a peephole fold already consumed (`usize::MAX`: none).
+    skip_next: usize,
 }
 
 fn kind_of(rt: &mut Runtime, asm: AsmId, t: &SigType) -> Result<Kind> {
@@ -147,6 +149,7 @@ impl<'a> Translator<'a> {
             max_window: 0,
             returns: sig.returns_value(),
             ret_kind,
+            skip_next: usize::MAX,
             body,
         })
     }
@@ -305,4 +308,5 @@ impl<'a> Translator<'a> {
     }
 }
 
+mod objects;
 mod ops;
