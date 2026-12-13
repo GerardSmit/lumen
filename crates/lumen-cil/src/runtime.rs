@@ -64,11 +64,14 @@ pub struct Runtime {
     funcs: HashMap<MethodId, Value>,
     icalls: HashMap<String, Value>,
     out: Out,
+    pending_out: Vec<u8>,
     pub err_output: Box<dyn FnMut(&str)>,
     /// The thread the loop runs on now.
     pub(crate) th: *mut VmThread,
     main_th: *mut VmThread,
     pub debug: lumen_vm::bytecode::debug::DebugSlot<Runtime>,
+    /// The native being called (its name outlives the call: the function value is on the stack).
+    pub(crate) native_name: *const str,
 }
 
 impl Runtime {
@@ -81,10 +84,12 @@ impl Runtime {
             funcs: HashMap::new(),
             icalls: HashMap::new(),
             out: Out::Stdout(std::io::BufWriter::with_capacity(1 << 16, std::io::stdout())),
+            pending_out: Vec::new(),
             err_output: Box::new(|s| eprint!("{s}")),
             th: main,
             main_th: main,
             debug: Default::default(),
+            native_name: "" as *const str,
         }
     }
 
@@ -94,11 +99,25 @@ impl Runtime {
     }
 
     pub fn write_out(&mut self, s: &str) {
+        self.write_out_bytes(s.as_bytes());
+    }
+
+    /// Write raw output bytes (what a `write(2)` to the console does). A UTF-8 sequence split
+    /// across two writes is held back for a captured sink until its end arrives.
+    pub fn write_out_bytes(&mut self, b: &[u8]) {
         match &mut self.out {
             Out::Stdout(w) => {
-                let _ = w.write_all(s.as_bytes());
+                let _ = w.write_all(b);
             }
-            Out::Custom(f) => f(s),
+            Out::Custom(f) => {
+                self.pending_out.extend_from_slice(b);
+                let keep = incomplete_utf8_tail(&self.pending_out);
+                let end = self.pending_out.len() - keep;
+                if end > 0 {
+                    f(&String::from_utf8_lossy(&self.pending_out[..end]));
+                    self.pending_out.drain(..end);
+                }
+            }
         }
     }
 
@@ -122,16 +141,19 @@ impl Runtime {
             return v.clone();
         }
         let md = self.ts.method(m);
-        let (imp, name) = (md.imp, self.ts.method_name(m));
+        let imp = md.imp;
         let v = match imp {
-            MethodImpl::Internal => {
-                let key = format!("{}::{}{}", self.ts.ty(md.owner).name, md.name, md.sig.short_params());
-                match self.icall_value(&key) {
-                    Some(v) => v,
-                    None => self.missing_native(&name),
+            MethodImpl::Internal => match self.internal_value(m) {
+                Some(v) => v,
+                None => {
+                    let (native, sig_key, _) = self.ts.icall_keys(m);
+                    self.missing_native(&native.unwrap_or(sig_key))
                 }
-            }
-            _ => Value::Func(alloc(NO_TYPE, ObjData::Method(MethodFn { method: m, closure: OnceCell::new() }))),
+            },
+            _ => match self.il_override(m) {
+                Some(v) => v,
+                None => Value::Func(alloc(NO_TYPE, ObjData::Method(MethodFn { method: m, closure: OnceCell::new() }))),
+            },
         };
         self.funcs.insert(m, v.clone());
         v
@@ -139,25 +161,56 @@ impl Runtime {
 
     fn missing_native(&mut self, name: &str) -> Value {
         fn missing(rt: &mut Runtime, _: &[Value]) -> Result<Value, Value> {
-            Err(rt.exc(RtExc::Internal("missing internal call".into())))
+            // SAFETY: set by `call_native` from the function value being called.
+            let name = unsafe { &*rt.native_name };
+            Err(rt.exc(RtExc::Internal(format!("missing internal call {name}"))))
         }
         Value::Func(alloc(NO_TYPE, ObjData::Native(NativeFn { f: missing, name: name.into() })))
     }
 
-    /// The native for the internal-call table entry `key`.
+    /// The native for the override-table entry `key` (`Namespace.Type::name(params)`).
     pub fn icall_value(&mut self, key: &str) -> Option<Value> {
         if let Some(v) = self.icalls.get(key) {
             return Some(v.clone());
         }
-        let f = crate::corelib::lookup(key)?;
+        let f = crate::corelib::lookup(key).or_else(|| crate::corelib::natives::find(key))?;
         let v = Value::Func(alloc(NO_TYPE, ObjData::Native(NativeFn { f, name: key.into() })));
         self.icalls.insert(key.to_string(), v.clone());
         Some(v)
     }
 
+    /// The native that replaces a framework method that has IL (an `[Intrinsic]` placeholder, or
+    /// a method Lumen runs as a Rust kernel).
+    fn il_override(&mut self, m: MethodId) -> Option<Value> {
+        let md = self.ts.method(m);
+        if !self.ts.is_framework(md.asm) {
+            return None;
+        }
+        let (_, sig_key, _) = self.ts.icall_keys(m);
+        let md = self.ts.method(m);
+        let f = crate::corelib::natives::override_for(&self.ts.ty(md.owner).name, &md.name, &sig_key)?;
+        Some(Value::Func(alloc(NO_TYPE, ObjData::Native(NativeFn { f, name: sig_key.as_str().into() }))))
+    }
+
+    /// The native behind an internal call, FCall or P/Invoke of the framework.
+    fn internal_value(&mut self, m: MethodId) -> Option<Value> {
+        let (native, sig_key, bare) = self.ts.icall_keys(m);
+        let cache = native.clone().unwrap_or_else(|| sig_key.clone());
+        if let Some(v) = self.icalls.get(&cache) {
+            return Some(v.clone());
+        }
+        let f = crate::corelib::lookup(&sig_key)
+            .or_else(|| crate::corelib::natives::find_for(native.as_deref(), &sig_key, &bare))?;
+        let v = Value::Func(alloc(NO_TYPE, ObjData::Native(NativeFn { f, name: cache.as_str().into() })));
+        self.icalls.insert(cache, v.clone());
+        Some(v)
+    }
+
     pub(crate) fn build_closure(&mut self, th: &mut VmThread, m: MethodId) -> Result<Closure<Runtime>, Value> {
         let owner = self.ts.method(m).owner;
-        self.ensure_class_init(th, owner)?;
+        if !self.ts.initialises_lazily(owner) {
+            self.ensure_class_init(th, owner)?;
+        }
         match crate::translate::translate(self, m) {
             Ok(p) => {
                 if std::env::var_os("LUMEN_CIL_DISASM").is_some() {
@@ -204,6 +257,13 @@ impl Runtime {
                 return 1;
             }
         };
+        if crate::corelib::bootstrap::wanted() {
+            if let Err(msg) = crate::corelib::bootstrap::startup(self, path) {
+                self.flush();
+                self.err(&format!("Unhandled exception during runtime startup. {msg}\n"));
+                return 134;
+            }
+        }
         match self.run_entry(id) {
             Ok(code) => code,
             Err(msg) => {
@@ -240,13 +300,31 @@ impl Runtime {
         let r = lumen_vm::bytecode::call1(self, unsafe { &mut *th }, f, &args);
         self.flush();
         match r {
-            Ok(v) => Ok(if returns { v.as_i4().unwrap_or(0) } else { 0 }),
+            Ok(v) => Ok(if returns { v.as_i4().unwrap_or(0) } else { crate::corelib::exit_code() }),
             Err(e) => Err(match &e {
                 Value::Str(s) => s.as_str().to_string(),
                 other => format!("{other:?}"),
             }),
         }
     }
+}
+
+/// The length of a trailing, unfinished UTF-8 sequence of `b`.
+fn incomplete_utf8_tail(b: &[u8]) -> usize {
+    for back in 1..=3.min(b.len()) {
+        let c = b[b.len() - back];
+        if c & 0xC0 == 0x80 {
+            continue;
+        }
+        let need = match c {
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            _ => 1,
+        };
+        return if need > back { back } else { 0 };
+    }
+    0
 }
 
 impl Drop for Runtime {

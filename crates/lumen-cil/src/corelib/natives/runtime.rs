@@ -1,0 +1,189 @@
+//! Runtime services CoreLib asks of the VM: `Environment`, `GC`, `Thread`, `Debugger`,
+//! the `SpanHelpers`/`Buffer` memory primitives and the last-P/Invoke-error slot.
+//!
+//! The VM is single-threaded for now (P1-5 owns threads), so thread state is per host thread.
+
+use std::cell::Cell;
+
+use super::super::mem;
+use crate::bind::{Addr, CilCtx};
+use crate::value::Value;
+
+thread_local! {
+    static EXIT_CODE: Cell<i32> = const { Cell::new(0) };
+    static LAST_PINVOKE_ERROR: Cell<i32> = const { Cell::new(0) };
+    static COLLECTIONS: Cell<i32> = const { Cell::new(0) };
+}
+
+/// `Environment.ExitCode`, the status `Main` falls back to when it returns `void`.
+pub fn exit_code() -> i32 {
+    EXIT_CODE.with(Cell::get)
+}
+
+#[lumen_bind::module(name = "runtime")]
+pub mod runtime {
+    use super::*;
+
+    #[op(rename(cil = "System.Environment::get_ExitCode"))]
+    pub fn get_exit_code() -> i32 {
+        exit_code()
+    }
+
+    #[op(rename(cil = "System.Environment::set_ExitCode"))]
+    pub fn set_exit_code(code: i32) {
+        EXIT_CODE.with(|c| c.set(code));
+    }
+
+    #[op(rename(cil = "QCall!Environment_Exit"))]
+    pub fn exit(rt: &mut CilCtx, code: i32) {
+        rt.flush();
+        std::process::exit(code);
+    }
+
+    #[op(rename(cil = "QCall!Environment_GetProcessorCount"))]
+    pub fn processor_count() -> i32 {
+        lumen_os::sysinfo::cpu_count().max(1) as i32
+    }
+
+    #[op(rename(cil = "System.GC::GetMaxGeneration"))]
+    pub fn max_generation() -> i32 {
+        2
+    }
+
+    #[op(rename(cil = "System.GC::GetGenerationInternal"))]
+    pub fn generation_of(_object: Value) -> i32 {
+        0
+    }
+
+    #[op(rename(cil = "System.GC::_CollectionCount"))]
+    pub fn collection_count(_generation: i32, _get_special_gc_count: i32) -> i32 {
+        COLLECTIONS.with(Cell::get)
+    }
+
+    #[op(rename(cil = "QCall!GCInterface_Collect"))]
+    pub fn collect(_generation: i32, _mode: i32, _low_memory: u8) {
+        crate::heap::collect_garbage();
+        COLLECTIONS.with(|c| c.set(c.get() + 1));
+    }
+
+    #[op(rename(cil = "System.GC::GetAllocatedBytesForCurrentThread"))]
+    pub fn allocated_bytes() -> i64 {
+        0
+    }
+
+    #[op(rename(cil = "System.GC::GetTotalAllocatedBytesApproximate"))]
+    pub fn total_allocated_approximate() -> i64 {
+        0
+    }
+
+    #[op(rename(cil = "QCall!GCInterface_GetTotalAllocatedBytesPrecise"))]
+    pub fn total_allocated_precise() -> i64 {
+        0
+    }
+
+    #[op(rename(cil = "QCall!GCInterface_GetTotalMemory"))]
+    pub fn total_memory() -> i64 {
+        0
+    }
+
+    #[op(rename(cil = "QCall!GCInterface_AddMemoryPressure"))]
+    pub fn add_memory_pressure(_bytes: u64) {}
+
+    #[op(rename(cil = "QCall!GCInterface_RemoveMemoryPressure"))]
+    pub fn remove_memory_pressure(_bytes: u64) {}
+
+    #[op(rename(cil = "System.GC::SuppressFinalizeInternal"))]
+    pub fn suppress_finalize(_object: Value) {}
+
+    #[op(rename(cil = "QCall!GCInterface_ReRegisterForFinalize"))]
+    pub fn reregister_for_finalize(_object: Addr) {}
+
+    #[op(rename(cil = "QCall!DebugDebugger_IsManagedDebuggerAttached"))]
+    pub fn debugger_attached() -> i32 {
+        0
+    }
+
+    #[op(rename(cil = "QCall!DebugDebugger_IsLoggingHelper"))]
+    pub fn debugger_logging() -> i32 {
+        0
+    }
+
+    #[op(rename(cil = "QCall!DebugDebugger_Launch"))]
+    pub fn debugger_launch() -> i32 {
+        0
+    }
+
+    #[op(rename(cil = "QCall!DebugDebugger_Break"))]
+    pub fn debugger_break() {}
+
+    #[op(rename(cil = "QCall!DebugDebugger_Log"))]
+    pub fn debugger_log(_level: i32, _category: Addr, _message: Addr) {}
+
+    #[op(rename(cil = "QCall!DebugDebugger_CustomNotification"))]
+    pub fn debugger_notify(_data: Addr) {}
+
+    #[op(rename(cil = "System.Threading.Thread::YieldInternal"))]
+    pub fn yield_thread() -> i32 {
+        0
+    }
+
+    #[op(rename(cil = "QCall!ThreadNative_YieldThread"))]
+    pub fn yield_thread_qcall() -> i32 {
+        0
+    }
+
+    #[op(rename(cil = "QCall!ThreadNative_SpinWait"))]
+    pub fn spin_wait(_iterations: i32) {}
+
+    #[op(rename(cil = "QCall!ThreadNative_GetCurrentOSThreadId"))]
+    pub fn current_thread_id() -> u64 {
+        1
+    }
+
+    #[op(rename(cil = "System.Threading.Thread::get_OptimalMaxSpinWaitsPerSpinIteration"))]
+    pub fn max_spin_waits() -> i32 {
+        1
+    }
+
+    #[op(rename(cil = "QCall!Interlocked_MemoryBarrierProcessWide"))]
+    pub fn process_wide_barrier() {}
+
+    #[op(rename(cil = "System.Runtime.CompilerServices.RuntimeHelpers::TryEnsureSufficientExecutionStack"))]
+    pub fn sufficient_stack(rt: &mut CilCtx) -> bool {
+        rt.thread().depth() < crate::runtime::MAX_DEPTH.saturating_sub(64) as usize
+    }
+
+    #[op(rename(cil = "System.Runtime.InteropServices.Marshal::GetLastPInvokeError"))]
+    pub fn last_pinvoke_error() -> i32 {
+        LAST_PINVOKE_ERROR.with(Cell::get)
+    }
+
+    #[op(rename(cil = "System.Runtime.InteropServices.Marshal::SetLastPInvokeError"))]
+    pub fn set_last_pinvoke_error(e: i32) {
+        LAST_PINVOKE_ERROR.with(|c| c.set(e));
+    }
+
+    #[op(rename(cil = "QCall!memmove"))]
+    pub fn memmove(dst: Addr, src: Addr, len: usize) -> Addr {
+        // SAFETY: the managed caller passes ranges of `len` valid bytes.
+        unsafe { mem::copy(dst.0, src.0, len) };
+        dst
+    }
+
+    #[op(rename(cil = "QCall!memset"))]
+    pub fn memset(dst: Addr, value: i32, len: usize) -> Addr {
+        // SAFETY: the managed caller passes `len` writable bytes.
+        unsafe { mem::fill(dst.0, value as u8, len) };
+        dst
+    }
+
+    #[op(rename(cil = "System.Buffer::BulkMoveWithWriteBarrierInternal"))]
+    pub fn bulk_move(dst: Addr, src: Addr, len: usize) {
+        // SAFETY: the managed caller passes ranges of `len` valid bytes.
+        unsafe { mem::copy(dst.0, src.0, len) };
+    }
+}
+
+pub fn install(table: &mut crate::bind::Table) {
+    crate::bind::install::<runtime::Module>(table);
+}

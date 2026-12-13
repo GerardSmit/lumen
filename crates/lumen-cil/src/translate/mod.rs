@@ -20,7 +20,7 @@ mod stack;
 
 use std::collections::HashMap;
 
-use cildec::{Instruction, OpCode, Operand, TableId};
+use cildec::{Instruction, OpCode, Operand};
 use lumen_vm::bytecode::{Builder, Label, Op};
 
 use crate::extops::{self, conv, AOp, Cond};

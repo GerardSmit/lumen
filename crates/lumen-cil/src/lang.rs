@@ -262,7 +262,10 @@ impl Lang for Runtime {
         let Value::Func(g) = th.slot(call.func).clone() else { unreachable!("call_native on a non-function") };
         // SAFETY: native function objects are immutable.
         let f = match unsafe { &payload(&g).data } {
-            ObjData::Native(n) => n.f,
+            ObjData::Native(n) => {
+                self.native_name = &*n.name as *const str;
+                n.f
+            }
             _ => unreachable!("call_native on a bytecode function"),
         };
         let args: Vec<Value> = th.args(&call).to_vec();

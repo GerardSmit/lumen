@@ -47,7 +47,7 @@ impl Universe {
         if let Some(dir) = main.parent() {
             self.add_search_dir(dir.to_path_buf());
         }
-        if let Some(fw) = framework_dir(main) {
+        if let Some(fw) = crate::corelib::framework::locate(main) {
             self.add_search_dir(fw);
         }
     }
