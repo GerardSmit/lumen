@@ -695,3 +695,137 @@ fn unicode_sets_negation_depends_on_may_contain_strings() {
     assert!(compiles("[^\\q{ab}&&\\d]"));
     assert!(compiles("[^\\d--\\q{ab}]"));
 }
+
+#[test]
+fn first_filter_looks_through_zero_width_prefixes() {
+    assert_eq!(js_find("\\bfoo", "", "a foo"), Some((2, 5)));
+    assert_eq!(js_find("(?=f)foo", "", "xfoo"), Some((1, 4)));
+    assert_eq!(js_find("(?<=a)b", "", "xbab"), Some((3, 4)));
+    assert_eq!(js_find("(?<!a)b", "", "abb"), Some((2, 3)));
+    assert_eq!(js_find("$a|b", "", "ab"), Some((1, 2)));
+    assert_eq!(js_find("(?!a)\\w", "", "ab"), Some((1, 2)));
+    assert_eq!(js_find("^a|b", "m", "x\nab"), Some((2, 3)));
+}
+
+#[test]
+fn js_backreferences_inside_lookbehind() {
+    assert_eq!(js_find("(?<=\\1(a))b", "", "aab"), Some((2, 3)));
+    assert_eq!(js_find("(?<=(a)\\1)b", "", "ab"), Some((1, 2)));
+    assert_eq!(js_find("(?<=([abc])\\1)d", "", "xaad"), Some((3, 4)));
+    assert_eq!(js_find("(?<=(a+))b", "", "aab"), Some((2, 3)));
+    assert_eq!(js_groups("(?<=(a+))b", "", "aab")[1], Some((0, 2)));
+}
+
+fn js_groups(pattern: &str, flags: &str, text: &str) -> Vec<Option<(usize, usize)>> {
+    let flags = js::Flags::parse(flags).unwrap();
+    let re = js::compile(pattern.chars().collect(), &flags).unwrap();
+    groups(&re, text)
+}
+
+#[test]
+fn js_repeat_resets_captures_each_iteration() {
+    assert_eq!(
+        js_groups("(?:(a)|(b))+", "", "ab"),
+        vec![Some((0, 2)), None, Some((1, 2))]
+    );
+    assert_eq!(js_groups("(a*)*", "", "b")[1], None);
+    assert_eq!(js_groups("(a*)+", "", "b")[1], Some((0, 0)));
+    assert_eq!(js_groups("(z)((a+)?(b+)?(c))*", "", "zaacbbbcac")[3], Some((8, 9)));
+}
+
+#[test]
+fn js_empty_iteration_rule() {
+    assert_eq!(js_find("(?:a?)*?b", "", "aab"), Some((0, 3)));
+    assert_eq!(js_find("(?:a*)*b", "", "aaab"), Some((0, 4)));
+    assert_eq!(js_find("(a|)+b", "", "b"), Some((0, 1)));
+}
+
+#[test]
+fn js_ignore_case_special_folds() {
+    assert_eq!(js_find("\u{17f}", "i", "s"), None);
+    assert_eq!(js_find("\u{17f}", "iu", "S"), Some((0, 1)));
+    assert_eq!(js_find("\\w", "iu", "\u{212a}"), Some((0, 1)));
+    assert_eq!(js_find("\\w", "i", "\u{212a}"), None);
+    assert_eq!(js_find("\\W", "iu", "\u{17f}"), None);
+    assert_eq!(js_find("[^\\W]", "iu", "\u{17f}"), Some((0, 1)));
+    assert_eq!(js_find("i", "i", "\u{130}"), None);
+    assert_eq!(js_find("\u{3c3}", "i", "\u{3c2}"), Some((0, 1)));
+    assert_eq!(js_find("\u{df}", "iu", "\u{1e9e}"), Some((0, 1)));
+    assert_eq!(js_find("\u{df}", "i", "\u{1e9e}"), None);
+}
+
+#[test]
+fn js_line_terminators_and_dot() {
+    assert_eq!(js_find(".", "", "\u{2028}a"), Some((1, 2)));
+    assert_eq!(js_find(".", "s", "\u{2028}a"), Some((0, 1)));
+    assert_eq!(js_find("^a", "m", "x\u{2029}a"), Some((2, 3)));
+    assert_eq!(js_find("a$", "m", "a\r"), Some((0, 1)));
+    assert_eq!(js_find("a$", "", "a\n"), None);
+}
+
+#[test]
+fn js_syntax_errors_by_mode() {
+    let bad = |p: &str, f: &str| {
+        js::compile(p.chars().collect(), &js::Flags::parse(f).unwrap()).is_err()
+    };
+    assert!(!bad("a{", ""));
+    assert!(bad("a{", "u"));
+    assert!(!bad("\\c", ""));
+    assert!(bad("\\c", "u"));
+    assert!(!bad("[\\c]", ""));
+    assert!(!bad("\\8", ""));
+    assert!(bad("\\8", "u"));
+    assert!(bad("(?<a>x)(?<a>y)", ""));
+    assert!(!bad("(?<a>x)|(?<a>y)", ""));
+    assert!(bad("a**", ""));
+    assert!(bad("[b-a]", ""));
+    assert!(bad("\\k<a>(?<b>x)", ""));
+    assert!(bad("[a&&&b]", "v"));
+    assert!(bad("[a-\\d]", "u"));
+    assert!(!bad("[a-\\d]", ""));
+}
+
+#[test]
+fn python_inline_modifier_scopes() {
+    let a = Node::Modifier {
+        add: (true, false, false),
+        remove: (false, false, false),
+        inner: Box::new(ch('a')),
+    };
+    let re = py(Node::concat(vec![a, ch('b')]), 0);
+    assert_eq!(find(&re, "Ab"), Some((0, 2)));
+    assert_eq!(find(&re, "aB"), None);
+    let off = Node::Modifier {
+        add: (false, false, false),
+        remove: (true, false, false),
+        inner: Box::new(ch('a')),
+    };
+    let mut o = Options::python();
+    o.ignore_case = true;
+    let re = build(Node::concat(vec![off, ch('b')]), 0, o);
+    assert_eq!(find(&re, "aB"), Some((0, 2)));
+    assert_eq!(find(&re, "AB"), None);
+}
+
+#[test]
+fn python_scoped_line_anchors_ignore_global_multiline() {
+    let re = py(Node::concat(vec![ch('a'), Node::EndLine]), 0);
+    assert_eq!(find(&re, "a\nb"), Some((0, 1)));
+    let re = py(Node::concat(vec![Node::StartLine, ch('b')]), 0);
+    assert_eq!(find(&re, "a\nb"), Some((2, 3)));
+}
+
+#[test]
+fn python_backref_alt_uses_whichever_group_captured() {
+    let node = Node::concat(vec![
+        Node::alt(vec![
+            Node::capture(1, ch('a')),
+            Node::capture(2, ch('b')),
+        ]),
+        Node::BackrefAlt(vec![1, 2]),
+    ]);
+    let re = py(node, 2);
+    assert_eq!(find(&re, "aa"), Some((0, 2)));
+    assert_eq!(find(&re, "bb"), Some((0, 2)));
+    assert_eq!(find(&re, "ab"), None);
+}
