@@ -138,8 +138,8 @@ fn number_arithmetic_fast_paths() {
         assert_eq!(first(&mut toy, &binop(op), &[num(7.0), num(2.0)]), num(want), "{op:?}");
         assert_eq!(first(&mut toy, &kop(kop_, num(2.0)), &[num(7.0)]), num(want), "{kop_:?}");
     }
-    // Lua's floored modulo and floor division.
-    assert_eq!(first(&mut toy, &binop(Op::Mod), &[num(-7.0), num(2.0)]), num(1.0));
+    // The toy's `%` is C's fmod (the dividend's sign); its `//` floors.
+    assert_eq!(first(&mut toy, &binop(Op::Mod), &[num(-7.0), num(2.0)]), num(-1.0));
     assert_eq!(first(&mut toy, &binop(Op::IDiv), &[num(-7.0), num(2.0)]), num(-4.0));
     assert_eq!(first(&mut toy, &unop(Op::Neg), &[num(7.0)]), num(-7.0));
 }

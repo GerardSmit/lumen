@@ -792,6 +792,7 @@ impl Lang for Runtime {
         int_tag: Some(2),
         num_ints: false,
         int_div: Some(IntDivSpec { div: ArithOp::Div, round: IntRound::Trunc }),
+        float_mod: None,
         vector: None,
     });
 

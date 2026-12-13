@@ -148,6 +148,8 @@ pub struct JitSpec {
     pub num_ints: bool,
     /// Integer division native code does inline (with [`JitSpec::int_tag`]).
     pub int_div: Option<IntDivSpec>,
+    /// What `Lang::arith_num` of `Mod` computes, if native code can do it inline.
+    pub float_mod: Option<FloatMod>,
     /// Float vectors held inline in the value, whose arithmetic native code does as SIMD.
     pub vector: Option<VecSpec>,
 }
@@ -196,6 +198,17 @@ impl IntDivSpec {
     pub fn covers(&self, op: Op) -> bool {
         ArithOp::of(op).is_some_and(|a| a == ArithOp::Mod || a == self.div)
     }
+}
+
+/// The float remainder `Lang::arith_num` computes for `Mod` ([`JitSpec::float_mod`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloatMod {
+    /// C `fmod` (JavaScript `%`): the result takes the dividend's sign, a zero divisor, an
+    /// infinite dividend or a NaN gives NaN, and an infinite divisor gives the dividend. Native
+    /// code computes it inline for integral operands within 2^53 and calls the helper otherwise.
+    Fmod,
+    /// `a - floor(a / b) * b` in IEEE arithmetic (Luau `%`), with no special cases.
+    Floored,
 }
 
 /// Inline float vectors ([`JitSpec::vector`]): a value with tag `tag` is four `f32` lanes over its
@@ -988,6 +1001,24 @@ pub(super) const FB_NUM: u8 = 1;
 pub(super) const FB_OTHER: u8 = 2;
 
 impl ProtoJit {
+    /// What a compile of the prototype starts from now, entered with registers `regs` (at loop
+    /// header `header`, if any).
+    fn hints<'a, V>(&self, regs: &'a [V], header: Option<usize>, call_epoch: usize) -> translate::Hints<'a, V> {
+        translate::Hints {
+            regs,
+            header,
+            widen_pcs: self.widen_pcs.borrow().clone(),
+            int_pcs: self.int_pcs.borrow().clone(),
+            num_pcs: self.num_pcs.borrow().clone(),
+            num_regs: self.num_regs.get(),
+            widen_regs: self.widen_regs.get(),
+            exit_pcs: self.exit_pcs.borrow().clone(),
+            speculate: !self.hint.eager.get(),
+            call_epoch,
+            aot: false,
+        }
+    }
+
     /// The JIT state of a prototype of `words` code words.
     pub(super) fn new<L: Lang>(words: usize) -> ProtoJit {
         ProtoJit {
@@ -1466,19 +1497,7 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: 
         return;
     }
     j.compiles.set(j.compiles.get() + 1);
-    let hints = translate::Hints {
-        regs,
-        header,
-        widen_pcs: j.widen_pcs.borrow().clone(),
-        int_pcs: j.int_pcs.borrow().clone(),
-        num_pcs: j.num_pcs.borrow().clone(),
-        num_regs: j.num_regs.get(),
-        widen_regs: j.widen_regs.get(),
-        exit_pcs: j.exit_pcs.borrow().clone(),
-        speculate: !j.hint.eager.get(),
-        call_epoch: lang.jit_call_epoch() as usize,
-        aot: false,
-    };
+    let hints = j.hints(regs, header, lang.jit_call_epoch() as usize);
     let built = match translate::build(p, &hints) {
         Ok(b) => b,
         Err(e) => {

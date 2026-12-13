@@ -654,3 +654,331 @@ fn poll_bits_reach_native_loops() {
         }
     }
 }
+
+fn mod_proto(k: Option<f64>) -> Value {
+    let mut b = Builder::<Toy>::new("mod", 2, false);
+    match k {
+        Some(k) => {
+            let kc = b.konst(num(k));
+            b.abc(Op::ModK, 2, 0, kc as u8);
+        }
+        None => {
+            b.abc(Op::Mod, 2, 0, 1);
+        }
+    }
+    b.abc(Op::Return, 2, 2, 0);
+    func(build(b))
+}
+
+fn same_bits(x: &Result<Vec<Value>, Value>, y: &Result<Vec<Value>, Value>) -> bool {
+    match (x, y) {
+        (Ok(a), Ok(b)) => match (a.as_slice(), b.as_slice()) {
+            ([Value::Num(p)], [Value::Num(q)]) => (p.is_nan() && q.is_nan()) || p.to_bits() == q.to_bits(),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Float `%` in native code is `fmod` to the bit: signed zeros, NaN, infinities, fractions and
+/// operands past 2^53 all agree with the interpreter and with Rust's `%`.
+#[test]
+fn float_mod_matches_fmod_to_the_bit() {
+    let two53 = 9007199254740992.0f64;
+    let vals = [
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        2.0,
+        -2.0,
+        3.0,
+        -3.0,
+        7.0,
+        -7.0,
+        10.0,
+        0.5,
+        -0.5,
+        5.5,
+        -5.5,
+        1e-300,
+        -1e-300,
+        4503599627370497.0,
+        two53 - 1.0,
+        two53,
+        -two53,
+        two53 * 2.0,
+        2f64.powi(63),
+        -2f64.powi(63),
+        2f64.powi(64),
+        1e15 + 0.5,
+        1e300,
+        -1e300,
+        f64::MAX,
+        f64::MIN_POSITIVE,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ];
+    let (mut on, mut off) = (toy(JitMode::Eager), toy(JitMode::Off));
+    let (f_on, f_off) = (mod_proto(None), mod_proto(None));
+    for &a in &vals {
+        for &b in &vals {
+            let args = [num(a), num(b)];
+            let (x, y) = (run_fn(&mut on, f_on.clone(), &args), run_fn(&mut off, f_off.clone(), &args));
+            assert!(same_bits(&x, &y), "{a:?} % {b:?}: {x:?} vs {y:?}");
+            assert!(same_bits(&x, &Ok(vec![num(a % b)])), "{a:?} % {b:?}: {x:?} vs {:?}", a % b);
+        }
+    }
+    assert!(proto_of(&f_on).jit.has_code());
+    for k in [1.0, -1.0, 3.0, -3.0, 0.0, -0.0, 2.5, 360.0, two53, f64::INFINITY, f64::NAN] {
+        let (g_on, g_off) = (mod_proto(Some(k)), mod_proto(Some(k)));
+        for &a in &vals {
+            let args = [num(a), num(0.0)];
+            let (x, y) = (run_fn(&mut on, g_on.clone(), &args), run_fn(&mut off, g_off.clone(), &args));
+            assert!(same_bits(&x, &y), "{a:?} % K {k:?}: {x:?} vs {y:?}");
+            assert!(same_bits(&x, &Ok(vec![num(a % k)])), "{a:?} % K {k:?}: {x:?}");
+        }
+    }
+}
+
+/// `f(n1, text, n2)`: a loop over `n1`, then a loop over `n2` whose register `R7` held `text`
+/// before the loop and takes numbers inside it.
+fn two_loops() -> Value {
+    let mut b = Builder::<Toy>::new("two_loops", 3, false);
+    let one = b.konst(num(1.0));
+    b.load_int(3, 0).unwrap();
+    b.abc(Op::Move, 4, 0, 0);
+    b.load_int(5, 1).unwrap();
+    b.load_int(6, 1).unwrap();
+    let exit1 = b.jump(Op::ForNPrep, 4);
+    let body1 = b.pc();
+    b.abc(Op::Add, 3, 3, 6);
+    b.jump_to(Op::ForNLoop, 4, None, body1).unwrap();
+    b.here(exit1).unwrap();
+    b.abc(Op::Move, 7, 1, 0);
+    b.abc(Op::Move, 8, 2, 0);
+    b.load_int(9, 1).unwrap();
+    b.load_int(10, 1).unwrap();
+    let exit2 = b.jump(Op::ForNPrep, 8);
+    let body2 = b.pc();
+    b.abc(Op::AddK, 7, 10, one as u8);
+    b.abc(Op::Add, 3, 3, 7);
+    b.jump_to(Op::ForNLoop, 8, None, body2).unwrap();
+    b.here(exit2).unwrap();
+    b.abc(Op::Return, 3, 2, 0);
+    func(build(b))
+}
+
+/// A loop entry releases the slots of registers that are unboxed later, once and exactly.
+#[test]
+fn loop_entries_release_the_slots_of_registers_unboxed_later() {
+    let f = two_loops();
+    let text = Rc::new("kept".to_string());
+    let arg = Value::Str(text.clone());
+    let mut off = toy(JitMode::Off);
+    for n1 in [0.0, 7.0] {
+        let args = [num(n1), arg.clone(), num(10_000.0)];
+        let want = run_fn(&mut off, f.clone(), &args);
+        assert!(matches!(want, Ok(_)));
+        for mode in [JitMode::On, JitMode::Eager] {
+            let mut t = toy(mode);
+            assert_eq!(run_fn(&mut t, f.clone(), &args), want, "{mode:?} {n1}");
+        }
+    }
+    assert!(proto_of(&f).jit.has_code());
+    drop(arg);
+    assert_eq!(Rc::strong_count(&text), 1);
+}
+
+/// `throwing_loop` whose handler returns the accumulator and the index the throw left in
+/// registers the native code kept unboxed.
+fn throwing_loop_state() -> Value {
+    let mut b = Builder::<Toy>::new("throwing_loop_state", 2, false);
+    let err = b.konst(native(n_error));
+    let catch = b.jump(Op::PushHandler, 2);
+    b.load_int(3, 0).unwrap();
+    b.abc(Op::Move, 4, 0, 0);
+    b.load_int(5, 1).unwrap();
+    b.load_int(6, 1).unwrap();
+    let done = b.jump(Op::ForNPrep, 4);
+    let body = b.pc();
+    b.abc(Op::Add, 3, 3, 6);
+    let skip = b.cmp_jump(Op::JumpIfEq, 6, 1, true);
+    b.load_k(7, err);
+    b.abc(Op::Move, 8, 3, 0);
+    b.abc(Op::Call, 7, 2, 1);
+    b.here(skip).unwrap();
+    b.jump_to(Op::ForNLoop, 4, None, body).unwrap();
+    b.here(done).unwrap();
+    b.abc(Op::PopHandler, 0, 0, 0);
+    b.abc(Op::Return, 3, 2, 0);
+    b.here(catch).unwrap();
+    b.abc(Op::Move, 7, 3, 0);
+    b.abc(Op::Move, 8, 6, 0);
+    b.abc(Op::Return, 7, 3, 0);
+    func(build(b))
+}
+
+/// The shared helper-status exit writes the live unboxed registers back before the handler
+/// reads them.
+#[test]
+fn status_exits_restore_unboxed_registers() {
+    let f = throwing_loop_state();
+    let mut off = toy(JitMode::Off);
+    for mode in [JitMode::Eager, JitMode::On] {
+        let mut t = toy(mode);
+        for (n, k) in [(10.0, 4.0), (5000.0, 3000.0), (5000.0, -1.0)] {
+            let want = run_fn(&mut off, f.clone(), &[num(n), num(k)]);
+            assert!(want.is_ok());
+            assert_eq!(run_fn(&mut t, f.clone(), &[num(n), num(k)]), want, "{mode:?} {n} {k}");
+        }
+    }
+    assert!(proto_of(&f).jit.has_code());
+}
+
+// ---- checked moves: reads of a register that may hold a hole ---------------------------------
+
+fn hole_fn(_: &mut Toy, _: &mut Thread<Toy>, _: NativeCall) -> Result<NativeRet, Value> {
+    Ok(NativeRet::Return(0))
+}
+
+fn uninitialized() -> Result<Vec<Value>, Value> {
+    Err(s("uninitialized"))
+}
+
+/// The result of `f(args)` interpreted and compiled (eagerly), which must agree.
+fn both(f: &Value, args: &[Value]) -> Result<Vec<Value>, Value> {
+    let want = run_fn(&mut toy(JitMode::Off), f.clone(), args);
+    assert_eq!(run_fn(&mut toy(JitMode::Eager), f.clone(), args), want, "{args:?}");
+    want
+}
+
+/// `f(c)`: `x = <hole>; if c then x = "a" else x = "b" end; return checked(x)`.
+#[test]
+fn checked_read_after_a_store_on_every_path() {
+    let mut b = Builder::<Toy>::new("both_paths", 1, false);
+    let (h, a, bb) = (b.konst(Value::Native(hole_fn)), b.konst(s("a")), b.konst(s("b")));
+    b.load_k(1, h);
+    let els = b.jump(Op::JumpIfNot, 0);
+    b.load_k(1, a);
+    let join = b.jump(Op::Jump, 0);
+    b.here(els).unwrap();
+    b.load_k(1, bb);
+    b.here(join).unwrap();
+    b.ext(EXT_CHECKED, 2, 1, 0);
+    b.abc(Op::Return, 2, 2, 0);
+    let f = func(build(b));
+    assert_eq!(both(&f, &[Value::Bool(true)]), Ok(vec![s("a")]));
+    assert_eq!(both(&f, &[Value::Bool(false)]), Ok(vec![s("b")]));
+}
+
+/// `f(c)`: `x = <hole>; if c then x = "a" end; return checked(x)`: the check stays.
+#[test]
+fn checked_read_after_a_store_on_one_path_keeps_its_check() {
+    let mut b = Builder::<Toy>::new("one_path", 1, false);
+    let (h, a) = (b.konst(Value::Native(hole_fn)), b.konst(s("a")));
+    b.load_k(1, h);
+    let skip = b.jump(Op::JumpIfNot, 0);
+    b.load_k(1, a);
+    b.here(skip).unwrap();
+    b.ext(EXT_CHECKED, 2, 1, 0);
+    b.abc(Op::Return, 2, 2, 0);
+    let f = func(build(b));
+    assert_eq!(both(&f, &[Value::Bool(true)]), Ok(vec![s("a")]));
+    assert_eq!(both(&f, &[Value::Bool(false)]), uninitialized());
+}
+
+/// A hole copied to another register is still a hole there.
+#[test]
+fn a_copied_hole_stays_a_hole() {
+    let mut b = Builder::<Toy>::new("copied", 1, false);
+    let h = b.konst(Value::Native(hole_fn));
+    b.load_k(1, h);
+    b.abc(Op::Move, 2, 1, 0);
+    b.ext(EXT_CHECKED, 3, 2, 0);
+    b.abc(Op::Return, 3, 2, 0);
+    let f = func(build(b));
+    assert_eq!(both(&f, &[Value::Nil]), uninitialized());
+}
+
+/// A store through a copy of an initialized register clears the hole.
+#[test]
+fn a_copied_value_initializes_the_target() {
+    let mut b = Builder::<Toy>::new("copied_init", 1, false);
+    let (h, a) = (b.konst(Value::Native(hole_fn)), b.konst(s("a")));
+    b.load_k(1, h);
+    b.load_k(2, a);
+    b.abc(Op::Move, 1, 2, 0);
+    b.ext(EXT_CHECKED, 3, 1, 0);
+    b.abc(Op::Return, 3, 2, 0);
+    let f = func(build(b));
+    assert_eq!(both(&f, &[Value::Nil]), Ok(vec![s("a")]));
+}
+
+/// `f(n)`: `x = <hole>; x = "s"; i = 0; while i < n do x = checked(x); i = i + 1 end; return x`:
+/// the store before the loop reaches every read, through the backedge and the loop entry.
+#[test]
+fn checked_read_in_a_loop_after_a_store_before_it() {
+    let mut b = Builder::<Toy>::new("loop_init", 1, false);
+    let (h, sv, one) = (b.konst(Value::Native(hole_fn)), b.konst(s("s")), b.konst(num(1.0)));
+    b.load_k(1, h);
+    b.load_k(1, sv);
+    b.load_int(2, 0).unwrap();
+    let head = b.pc();
+    let exit = b.cmp_jump(Op::JumpIfGe, 2, 0, false);
+    b.ext(EXT_CHECKED, 1, 1, 0);
+    b.abc(Op::AddK, 2, 2, one as u8);
+    b.jump_to(Op::JumpBack, 0, None, head).unwrap();
+    b.here(exit).unwrap();
+    b.abc(Op::Return, 1, 2, 0);
+    let f = func(build(b));
+    assert_eq!(both(&f, &[num(0.0)]), Ok(vec![s("s")]));
+    assert_eq!(both(&f, &[num(5000.0)]), Ok(vec![s("s")]));
+}
+
+/// `f(n)`: `x = <hole>; i = 0; while i < n do if i > 0 then y = checked(x) end; x = "s"; i = i + 1 end`:
+/// the first turn skips the read and every later one follows a store, which the analysis cannot
+/// know; the read keeps its check and the loop runs.
+#[test]
+fn checked_read_in_a_loop_that_the_analysis_cannot_prove() {
+    let mut b = Builder::<Toy>::new("loop_late_init", 1, false);
+    let (h, sv, one) = (b.konst(Value::Native(hole_fn)), b.konst(s("s")), b.konst(num(1.0)));
+    b.load_k(1, h);
+    b.load_int(2, 0).unwrap();
+    b.load_int(4, 0).unwrap();
+    let head = b.pc();
+    let exit = b.cmp_jump(Op::JumpIfGe, 2, 0, false);
+    let first = b.cmp_jump(Op::JumpIfLe, 2, 4, false);
+    b.ext(EXT_CHECKED, 3, 1, 0);
+    b.here(first).unwrap();
+    b.load_k(1, sv);
+    b.abc(Op::AddK, 2, 2, one as u8);
+    b.jump_to(Op::JumpBack, 0, None, head).unwrap();
+    b.here(exit).unwrap();
+    b.abc(Op::Return, 1, 2, 0);
+    let f = func(build(b));
+    assert_eq!(both(&f, &[num(0.0)]), Ok(vec![Value::Native(hole_fn)]));
+    assert_eq!(both(&f, &[num(5000.0)]), Ok(vec![s("s")]));
+}
+
+/// `f(n)`: `x = <hole>; i = 0; while i < n do y = checked(x); x = "s"; i = i + 1 end`: read before
+/// the store on the first turn.
+#[test]
+fn checked_read_in_a_loop_before_its_store_throws() {
+    let mut b = Builder::<Toy>::new("loop_read_first", 1, false);
+    let (h, sv, one) = (b.konst(Value::Native(hole_fn)), b.konst(s("s")), b.konst(num(1.0)));
+    b.load_k(1, h);
+    b.load_int(2, 0).unwrap();
+    let head = b.pc();
+    let exit = b.cmp_jump(Op::JumpIfGe, 2, 0, false);
+    b.ext(EXT_CHECKED, 3, 1, 0);
+    b.load_k(1, sv);
+    b.abc(Op::AddK, 2, 2, one as u8);
+    b.jump_to(Op::JumpBack, 0, None, head).unwrap();
+    b.here(exit).unwrap();
+    b.abc(Op::Return, 1, 2, 0);
+    let f = func(build(b));
+    assert_eq!(both(&f, &[num(0.0)]), Ok(vec![Value::Native(hole_fn)]));
+    assert_eq!(both(&f, &[num(3.0)]), uninitialized());
+}

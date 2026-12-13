@@ -553,22 +553,23 @@ impl T<'_> {
             Op::LoadThis => {
                 self.b.abc(V::Move, self.r(d), self.s0 as u8 - 1, 0);
             }
-            Op::UpdateLocal(s, kind) if !self.tdz[s as usize] => {
-                let s = s as u8;
+            Op::UpdateLocal(s16, kind) => {
+                let s = s16 as u8;
                 let dst = self.r(d);
+                let cur = self.read_slot(s16, dst, pc);
                 let (inc, mark) = match kind {
                     UpdKind::PreInc | UpdKind::PostInc | UpdKind::IncDiscard => (V::AddK, Mark::Inc),
                     UpdKind::PreDec | UpdKind::PostDec | UpdKind::DecDiscard => (V::SubK, Mark::Dec),
                 };
                 match kind {
                     UpdKind::PostInc | UpdKind::PostDec => {
-                        self.b.abc(V::SubK, dst, s, K_ZERO);
+                        self.b.abc(V::SubK, dst, cur, K_ZERO);
                         self.mark(Mark::ToNumeric);
                         self.b.abc(inc, s, dst, K_ONE);
                         self.mark(mark);
                     }
                     _ => {
-                        self.b.abc(inc, s, s, K_ONE);
+                        self.b.abc(inc, s, cur, K_ONE);
                         self.mark(mark);
                         if matches!(kind, UpdKind::PreInc | UpdKind::PreDec) {
                             self.b.abc(V::Move, dst, s, 0);
