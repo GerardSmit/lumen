@@ -7,5 +7,8 @@ rustflags = ["-C", "link-arg=/STACK:16777216"]
 
 # The optimizing tier on wasm32 appends each compiled loop to the indirect-function table
 # (see lumen::set_wasm_jit_host), so the table must be growable.
+# simd128 turns on the vector paths of lumen-common's scans, memchr and simdutf8 (every current
+# browser engine has it: Chrome 91, Firefox 89, Safari 16.4). For older engines build without it:
+# `crates/lumen-wasm/build.sh` with `LUMEN_WASM_SIMD=0` (see docs/browser-runtime.md).
 [target.wasm32-unknown-unknown]
-rustflags = ["-C", "link-arg=--growable-table"]
+rustflags = ["-C", "link-arg=--growable-table", "-C", "target-feature=+simd128"]

@@ -1,0 +1,342 @@
+//! The numeric semantics of CIL (ECMA-335 III.1.5, III.3): binary and unary arithmetic, shifts,
+//! conversions and comparisons on `int32`, `int64`, `native int`, `float32` and `float64`
+//! values. The interpreter's extension ops, the slow paths of the core ops and the JIT's helpers
+//! all run these.
+
+use crate::extops::{conv, AOp, Cond};
+use crate::value::{Value, W};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArithError {
+    DivideByZero,
+    Overflow,
+    /// The operand types are not valid for the operation (invalid IL).
+    Invalid,
+}
+
+type R = Result<Value, ArithError>;
+
+#[derive(Clone, Copy)]
+enum Dom {
+    I4,
+    I8,
+    N,
+    R4,
+    R8,
+}
+
+fn domain(a: &Value, b: &Value) -> Option<Dom> {
+    use Value::*;
+    Some(match (a, b) {
+        (I4(_), I4(_)) => Dom::I4,
+        (I8(_), I8(_)) => Dom::I8,
+        (NInt(_), NInt(_)) | (I4(_), NInt(_)) | (NInt(_), I4(_)) => Dom::N,
+        (R4(_), R4(_)) => Dom::R4,
+        (R4(_) | R8(_), R4(_) | R8(_)) => Dom::R8,
+        _ => return None,
+    })
+}
+
+#[inline]
+fn bits(v: &Value) -> i64 {
+    v.as_integer().unwrap_or(0)
+}
+
+/// `op` on two values of one domain.
+pub fn binary(op: AOp, a: &Value, b: &Value) -> R {
+    use AOp::*;
+    if matches!(op, Shl | Shr | ShrUn) {
+        return shift(op, a, b);
+    }
+    let dom = domain(a, b).ok_or(ArithError::Invalid)?;
+    match dom {
+        Dom::I4 => int_op::<32>(op, bits(a), bits(b)).map(|v| Value::i4(v as i32)),
+        Dom::I8 => int_op::<64>(op, bits(a), bits(b)).map(Value::I8),
+        Dom::N => int_op::<64>(op, bits(a), bits(b)).map(Value::NInt),
+        Dom::R4 => {
+            let (x, y) = (a.as_float().unwrap_or(0.0) as f32, b.as_float().unwrap_or(0.0) as f32);
+            float_op(op, x as f64, y as f64, |x, y| (x as f32 % y as f32) as f64).map(|r| Value::r4(r as f32))
+        }
+        Dom::R8 => {
+            let (x, y) = (a.as_float().unwrap_or(0.0), b.as_float().unwrap_or(0.0));
+            float_op(op, x, y, |x, y| x % y).map(Value::R8)
+        }
+    }
+}
+
+fn float_op(op: AOp, x: f64, y: f64, rem: fn(f64, f64) -> f64) -> Result<f64, ArithError> {
+    Ok(match op {
+        AOp::Add => x + y,
+        AOp::Sub => x - y,
+        AOp::Mul => x * y,
+        AOp::Div => x / y,
+        AOp::Rem => rem(x, y),
+        _ => return Err(ArithError::Invalid),
+    })
+}
+
+/// Integer arithmetic on `W`-bit values held sign-extended in an `i64`; the result is
+/// sign-extended likewise.
+fn int_op<const W: u32>(op: AOp, x: i64, y: i64) -> Result<i64, ArithError> {
+    use AOp::*;
+    let wrap = |v: i64| if W == 32 { v as i32 as i64 } else { v };
+    let un = |v: i64| if W == 32 { v as u32 as u64 } else { v as u64 };
+    let min = if W == 32 { i32::MIN as i64 } else { i64::MIN };
+    Ok(match op {
+        Add => wrap(x.wrapping_add(y)),
+        Sub => wrap(x.wrapping_sub(y)),
+        Mul => wrap(x.wrapping_mul(y)),
+        Div => {
+            if y == 0 {
+                return Err(ArithError::DivideByZero);
+            }
+            if x == min && y == -1 {
+                return Err(ArithError::Overflow);
+            }
+            x / y
+        }
+        Rem => {
+            if y == 0 {
+                return Err(ArithError::DivideByZero);
+            }
+            if x == min && y == -1 {
+                return Err(ArithError::Overflow);
+            }
+            x % y
+        }
+        DivUn => {
+            if y == 0 {
+                return Err(ArithError::DivideByZero);
+            }
+            wrap((un(x) / un(y)) as i64)
+        }
+        RemUn => {
+            if y == 0 {
+                return Err(ArithError::DivideByZero);
+            }
+            wrap((un(x) % un(y)) as i64)
+        }
+        And => x & y,
+        Or => x | y,
+        Xor => x ^ y,
+        Neg => wrap(x.wrapping_neg()),
+        Not => !x,
+        AddOvf => {
+            let r = x.checked_add(y).ok_or(ArithError::Overflow)?;
+            if wrap(r) != r {
+                return Err(ArithError::Overflow);
+            }
+            r
+        }
+        SubOvf => {
+            let r = x.checked_sub(y).ok_or(ArithError::Overflow)?;
+            if wrap(r) != r {
+                return Err(ArithError::Overflow);
+            }
+            r
+        }
+        MulOvf => {
+            let r = x.checked_mul(y).ok_or(ArithError::Overflow)?;
+            if wrap(r) != r {
+                return Err(ArithError::Overflow);
+            }
+            r
+        }
+        AddOvfUn => {
+            let r = un(x).checked_add(un(y)).ok_or(ArithError::Overflow)?;
+            if W == 32 && r > u32::MAX as u64 {
+                return Err(ArithError::Overflow);
+            }
+            wrap(r as i64)
+        }
+        SubOvfUn => {
+            let r = un(x).checked_sub(un(y)).ok_or(ArithError::Overflow)?;
+            wrap(r as i64)
+        }
+        MulOvfUn => {
+            let r = un(x).checked_mul(un(y)).ok_or(ArithError::Overflow)?;
+            if W == 32 && r > u32::MAX as u64 {
+                return Err(ArithError::Overflow);
+            }
+            wrap(r as i64)
+        }
+        Shl | Shr | ShrUn => return Err(ArithError::Invalid),
+    })
+}
+
+fn shift(op: AOp, a: &Value, count: &Value) -> R {
+    let n = count.as_integer().ok_or(ArithError::Invalid)?;
+    match a {
+        Value::I4(W(x)) => {
+            let n = (n & 31) as u32;
+            Ok(Value::i4(match op {
+                AOp::Shl => x.wrapping_shl(n),
+                AOp::Shr => x.wrapping_shr(n),
+                _ => ((*x as u32) >> n) as i32,
+            }))
+        }
+        Value::I8(x) | Value::NInt(x) => {
+            let n = (n & 63) as u32;
+            let r = match op {
+                AOp::Shl => x.wrapping_shl(n),
+                AOp::Shr => x.wrapping_shr(n),
+                _ => ((*x as u64) >> n) as i64,
+            };
+            Ok(if matches!(a, Value::I8(_)) { Value::I8(r) } else { Value::NInt(r) })
+        }
+        _ => Err(ArithError::Invalid),
+    }
+}
+
+pub fn unary(op: AOp, a: &Value) -> R {
+    match a {
+        Value::I4(W(x)) => int_op::<32>(op, *x as i64, 0).map(|v| Value::i4(v as i32)),
+        Value::I8(x) => int_op::<64>(op, *x, 0).map(Value::I8),
+        Value::NInt(x) => int_op::<64>(op, *x, 0).map(Value::NInt),
+        Value::R4(W(x)) if op == AOp::Neg => Ok(Value::r4(-*x)),
+        Value::R8(x) if op == AOp::Neg => Ok(Value::R8(-*x)),
+        _ => Err(ArithError::Invalid),
+    }
+}
+
+/// Run an [`ARITH`](crate::extops::ARITH) op.
+pub fn arith(op: AOp, a: &Value, b: &Value) -> R {
+    if op.is_unary() {
+        unary(op, a)
+    } else {
+        binary(op, a, b)
+    }
+}
+
+/// The source as an exact integer (`un`: unsigned interpretation of its width) or a float.
+enum Src {
+    Int(i128),
+    Float(f64),
+}
+
+fn source(v: &Value, un: bool) -> Result<Src, ArithError> {
+    Ok(match v {
+        Value::I4(W(x)) => Src::Int(if un { *x as u32 as i128 } else { *x as i128 }),
+        Value::I8(x) | Value::NInt(x) => Src::Int(if un { *x as u64 as i128 } else { *x as i128 }),
+        Value::R4(W(x)) => Src::Float(*x as f64),
+        Value::R8(x) => Src::Float(*x),
+        _ => return Err(ArithError::Invalid),
+    })
+}
+
+/// The `conv.*` family. `flags` is the aux word of [`CONV`](crate::extops::CONV).
+pub fn convert(flags: u32, v: &Value) -> R {
+    let target = flags & 0xff;
+    let (ovf, un) = (flags & conv::OVF != 0, flags & conv::UN != 0);
+    if target == conv::R4 || target == conv::R8 || target == conv::R_UN {
+        let as_unsigned = un || target == conv::R_UN;
+        let f = match source(v, as_unsigned)? {
+            Src::Int(i) => i as f64,
+            Src::Float(f) => f,
+        };
+        return Ok(match (target, v) {
+            (conv::R4, _) => Value::r4(match source(v, as_unsigned)? {
+                Src::Int(i) => i as f32,
+                Src::Float(f) => f as f32,
+            }),
+            (conv::R_UN, Value::R4(_)) => Value::r4(f as f32),
+            _ => Value::R8(f),
+        });
+    }
+    let (lo, hi): (i128, i128) = match target {
+        conv::I1 => (i8::MIN as i128, i8::MAX as i128),
+        conv::I2 => (i16::MIN as i128, i16::MAX as i128),
+        conv::I4 => (i32::MIN as i128, i32::MAX as i128),
+        conv::U1 => (0, u8::MAX as i128),
+        conv::U2 => (0, u16::MAX as i128),
+        conv::U4 => (0, u32::MAX as i128),
+        conv::I8 | conv::I => (i64::MIN as i128, i64::MAX as i128),
+        conv::U8 | conv::U => (0, u64::MAX as i128),
+        _ => return Err(ArithError::Invalid),
+    };
+    let n: i128 = match source(v, un)? {
+        Src::Int(i) => {
+            if ovf {
+                if i < lo || i > hi {
+                    return Err(ArithError::Overflow);
+                }
+                i
+            } else if matches!(v, Value::I4(_)) && matches!(target, conv::U8 | conv::U) && !un {
+                // `conv.u8` / `conv.u` of an int32 zero-extends the 32-bit pattern.
+                i as i32 as u32 as i128
+            } else {
+                i
+            }
+        }
+        Src::Float(f) => {
+            if ovf {
+                if f.is_nan() || f.trunc() < lo as f64 || f.trunc() > hi as f64 {
+                    return Err(ArithError::Overflow);
+                }
+                f.trunc() as i128
+            } else {
+                match target {
+                    conv::U8 | conv::U => f as u64 as i128,
+                    conv::I8 | conv::I => f as i64 as i128,
+                    conv::U4 => f as u32 as i128,
+                    conv::I4 => f as i32 as i128,
+                    conv::U2 => f as u16 as i128,
+                    conv::I2 => f as i16 as i128,
+                    conv::U1 => f as u8 as i128,
+                    _ => f as i8 as i128,
+                }
+            }
+        }
+    };
+    Ok(match target {
+        conv::I1 => Value::i4(n as i8 as i32),
+        conv::I2 => Value::i4(n as i16 as i32),
+        conv::I4 => Value::i4(n as i32),
+        conv::U1 => Value::i4(n as u8 as i32),
+        conv::U2 => Value::i4(n as u16 as i32),
+        conv::U4 => Value::i4(n as u32 as i32),
+        conv::I8 | conv::U8 => Value::I8(n as i64),
+        _ => Value::NInt(n as i64),
+    })
+}
+
+/// A comparison for `ceq` / `clt` / `cgt` (and the branches that have no core form).
+pub fn compare(c: Cond, a: &Value, b: &Value) -> Result<bool, ArithError> {
+    use std::cmp::Ordering::*;
+    let un = matches!(c, Cond::LtUn | Cond::LeUn | Cond::GtUn | Cond::GeUn);
+    let ord: Option<std::cmp::Ordering> = match (a, b) {
+        (Value::R4(_) | Value::R8(_), Value::R4(_) | Value::R8(_)) => {
+            a.as_float().and_then(|x| b.as_float().and_then(|y| x.partial_cmp(&y)))
+        }
+        (Value::I4(_) | Value::I8(_) | Value::NInt(_), Value::I4(_) | Value::I8(_) | Value::NInt(_)) => {
+            let (x, y) = (bits(a), bits(b));
+            let both32 = matches!((a, b), (Value::I4(_), Value::I4(_)));
+            Some(if un {
+                if both32 {
+                    (x as u32).cmp(&(y as u32))
+                } else {
+                    (x as u64).cmp(&(y as u64))
+                }
+            } else {
+                x.cmp(&y)
+            })
+        }
+        (Value::Ptr(x), Value::Ptr(y)) => Some(x.cmp(y)),
+        _ if a.tag() >= crate::value::T_STR || b.tag() >= crate::value::T_STR || a.is_null() || b.is_null() => {
+            Some(a.identity().cmp(&b.identity()))
+        }
+        _ => return Err(ArithError::Invalid),
+    };
+    let float = matches!(a, Value::R4(_) | Value::R8(_));
+    Ok(match ord {
+        None => matches!(c, Cond::Ne | Cond::LtUn | Cond::LeUn | Cond::GtUn | Cond::GeUn) && float,
+        Some(o) => match c {
+            Cond::Eq => o == Equal,
+            Cond::Ne => o != Equal,
+            Cond::Lt | Cond::LtUn => o == Less,
+            Cond::Le | Cond::LeUn => o != Greater,
+            Cond::Gt | Cond::GtUn => o == Greater,
+            Cond::Ge | Cond::GeUn => o != Less,
+        },
+    })
+}

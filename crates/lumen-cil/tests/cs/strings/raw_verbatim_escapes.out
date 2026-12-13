@@ -1,0 +1,10 @@
+29
+C:\dir\file "x"
+line one
+  indented "quoted"
+line three
+val=5 {braces}
+{"a": 5}
+2 2
+line
+'\A

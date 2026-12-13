@@ -296,6 +296,22 @@ fn sysctl_bytes(name: &str, buf: &mut [u8]) -> Option<usize> {
     (rc == 0).then_some(len)
 }
 
+/// The size of a virtual-memory page in bytes (64 KiB on wasm32, 4 KiB where the OS cannot say).
+pub fn page_size() -> usize {
+    #[cfg(unix)]
+    {
+        // SAFETY: sysconf takes a plain integer.
+        match unsafe { libc::sysconf(libc::_SC_PAGESIZE) } {
+            n if n > 0 => n as usize,
+            _ => 4096,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if cfg!(target_arch = "wasm32") { 65536 } else { 4096 }
+    }
+}
+
 pub fn cpu_count() -> usize {
     crate::sched::current().available_parallelism().get()
 }

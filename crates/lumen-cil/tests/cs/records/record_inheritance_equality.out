@@ -1,0 +1,4 @@
+True False False False False
+Derived { X = 1, Y = 2 } Base { X = 1 }
+True
+Derived { X = 7, Y = 6 }

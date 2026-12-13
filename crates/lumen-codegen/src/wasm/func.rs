@@ -641,7 +641,44 @@ impl Emitter<'_> {
                     And => 0x4e,
                     AndNot => 0x4f,
                     Or => 0x50,
+                    Xor => 0x51,
+                    I32x4Sub => 0xb1,
+                    F64x2Sub => 0xf1,
+                    F64x2Div => 0xf3,
+                    F32x4Add => 0xe4,
+                    F32x4Sub => 0xe5,
+                    F32x4Mul => 0xe6,
+                    F32x4Div => 0xe7,
+                    F32x4Min => 0xe8,
+                    F32x4Max => 0xe9,
+                    F32x4Eq => 0x41,
+                    F32x4Lt => 0x43,
                 });
+            }
+            InstData::Vconst { lo, hi } => {
+                self.op(0xfd);
+                self.u(12);
+                self.code.extend_from_slice(&lo.to_le_bytes());
+                self.code.extend_from_slice(&hi.to_le_bytes());
+            }
+            InstData::Vsplat { lane, arg } => {
+                self.operand(*arg)?;
+                self.op(0xfd);
+                self.u(match lane {
+                    Lane::I32 => 0x11,
+                    Lane::F32 => 0x13,
+                    Lane::F64 => 0x14,
+                });
+            }
+            InstData::Vextract { lane, idx, arg } => {
+                self.operand(*arg)?;
+                self.op(0xfd);
+                self.u(match lane {
+                    Lane::I32 => 0x1b,
+                    Lane::F32 => 0x1f,
+                    Lane::F64 => 0x21,
+                });
+                self.code.push(*idx);
             }
             InstData::Iconst { ty: Type::I32, imm } => {
                 self.op(0x41);

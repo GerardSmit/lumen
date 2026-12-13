@@ -33,7 +33,6 @@ pub mod signal;
 pub mod spawn;
 pub mod sysinfo;
 pub mod syslog;
-pub mod sysnative;
 pub mod thread;
 pub mod time;
 pub mod tty;

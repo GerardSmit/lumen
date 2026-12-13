@@ -390,6 +390,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "cildec"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa8ed235a4fd6644c38c94bf4827ebe5f6f6cc55eddd20db77cf0063d92070c2"
+
+[[package]]
 name = "cipher"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -853,9 +859,9 @@ checksum = "b7ac824320a75a52197e8f2d787f6a38b6718bb6897a35142d749af3c0e8f4fe"
 
 [[package]]
 name = "flate2"
-version = "1.1.10"
+version = "1.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e634e2e0ebac1ee034020da1ca582e17ffe4e0f5e985823721e168928136dcb"
+checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
 dependencies = [
  "crc32fast",
  "miniz_oxide 0.9.1",
@@ -1327,9 +1333,9 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "log"
-version = "0.4.34"
+version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
+checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lumen"
@@ -1378,11 +1384,26 @@ name = "lumen-bind-macros"
 version = "0.1.3"
 
 [[package]]
+name = "lumen-cil"
+version = "0.1.3"
+dependencies = [
+ "cildec",
+ "libm",
+ "lumen-bind",
+ "lumen-common",
+ "lumen-os",
+ "lumen-vm",
+ "memchr",
+ "web-time",
+]
+
+[[package]]
 name = "lumen-cli"
 version = "0.1.3"
 dependencies = [
  "lumen",
  "lumen-aot",
+ "lumen-cil",
  "lumen-codegen",
  "lumen-common",
  "lumen-crypto",
@@ -1453,6 +1474,7 @@ dependencies = [
  "sha2",
  "sha3",
  "shiguredo_mp4",
+ "simdutf8",
  "sm3",
  "subtle",
  "tiny-skia-path",
@@ -2856,9 +2878,9 @@ dependencies = [
 
 [[package]]
 name = "smallvec"
-version = "1.16.2"
+version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9395f0f0eee849a9b707b2f06bb92a6a422090e2123bb2ef8e87a0e61892a8e"
+checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "spin"

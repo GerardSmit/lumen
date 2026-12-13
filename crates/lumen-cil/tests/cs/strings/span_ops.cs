@@ -1,0 +1,14 @@
+ReadOnlySpan<char> s = "  hello world  ";
+var t = s.Trim();
+Console.WriteLine(t.Length + " " + t.ToString());
+Console.WriteLine(t.IndexOf(' ') + " " + t[..5].ToString() + " " + t.Slice(6).ToString());
+Console.WriteLine(t.StartsWith("hello") + " " + t.SequenceEqual("hello world") + " " + t.Contains('w'));
+Span<char> buf = stackalloc char[5];
+"abcde".AsSpan().CopyTo(buf);
+buf.Reverse();
+Console.WriteLine(new string(buf));
+Console.WriteLine(int.Parse("123".AsSpan()) + int.Parse("456".AsSpan(1)));
+var parts = 0; foreach (var r in "a,b,c".AsSpan().Split(',')) parts++;
+Console.WriteLine(parts);
+Console.WriteLine(string.Create(4, 'x', (sp, c) => { for (int i = 0; i < sp.Length; i++) sp[i] = (char)(c + i); }));
+Console.WriteLine(MemoryExtensions.Equals("ABC".AsSpan(), "abc", StringComparison.OrdinalIgnoreCase));

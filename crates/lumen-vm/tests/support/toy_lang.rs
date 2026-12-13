@@ -255,6 +255,7 @@ impl Lang for Toy {
             closure: closure_offset,
         }),
         int_tag: if TOY_INT { Some(9) } else { None },
+        vector: None,
     });
 
     #[inline(always)]

@@ -141,10 +141,17 @@ fn check_types(func: &Function, data: &InstData) -> Result<(), String> {
         }
     };
     match data {
-        InstData::Vzero => Ok(()),
+        InstData::Vzero | InstData::Vconst { .. } => Ok(()),
         InstData::VectorBinary { args, .. } => {
             want(args[0], Type::V128)?;
             want(args[1], Type::V128)
+        }
+        InstData::Vsplat { lane, arg } => want(*arg, lane.ty()),
+        InstData::Vextract { lane, idx, arg } => {
+            if *idx >= lane.count() {
+                return Err(format!("lane {idx} of a {lane:?} vector"));
+            }
+            want(*arg, Type::V128)
         }
         InstData::Iconst { ty: t, imm } => {
             if !t.is_int() {

@@ -1,0 +1,12 @@
+static string G(double d) => d switch { double.NaN => "nan", < 0 => "neg", 0 => "zero", > 0 and <= 1.5 => "low", _ => "high" };
+Console.WriteLine(G(double.NaN) + G(-1) + G(0) + G(-0.0) + G(1.5) + G(2));
+const int Max = 10;
+static string H(int n) => n switch { Max => "max", > Max => "over", < -Max => "under", _ => "ok" };
+Console.WriteLine(H(10) + H(11) + H(-11) + H(0));
+static bool V(char c) => c is 'a' or 'e' or 'i' or 'o' or 'u';
+Console.WriteLine(V('e') + " " + V('z'));
+static string B(bool? b) => b switch { true => "T", false => "F", null => "N" };
+Console.WriteLine(B(true) + B(false) + B(null));
+static string S(string? s) => s switch { null => "null", "" => "empty", "a" or "b" => "ab", _ => "other" };
+Console.WriteLine(S(null) + S("") + S("b") + S("zz"));
+Console.WriteLine(5 is (> 0 and < 10) or 100);

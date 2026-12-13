@@ -1607,6 +1607,20 @@ impl Lower<'_> {
                 let b = self.use_val(args[1]);
                 self.push(MInst::Vector { op: *op, dst, a, b });
             }
+            InstData::Vconst { lo, hi } => {
+                let dst = self.vreg(res[0]);
+                self.push(MInst::VConst { dst, lo: *lo, hi: *hi });
+            }
+            InstData::Vsplat { lane, arg } => {
+                let dst = self.vreg(res[0]);
+                let src = self.use_val(*arg);
+                self.push(MInst::VSplat { lane: *lane, dst, src });
+            }
+            InstData::Vextract { lane, idx, arg } => {
+                let dst = self.vreg(res[0]);
+                let src = self.use_val(*arg);
+                self.push(MInst::VExtract { lane: *lane, idx: *idx, dst, src });
+            }
             InstData::Iconst { .. } | InstData::F32const { .. } | InstData::F64const { .. } => {}
             InstData::SymbolAddr { id } => {
                 let dst = self.vreg(res[0]);

@@ -823,6 +823,59 @@ impl Lower<'_> {
             InstData::VectorBinary { op, args } => {
                 self.vector(*op, args[0], args[1], res[0]);
             }
+            InstData::Vconst { lo, hi } => {
+                let dst = self.vreg(res[0]);
+                self.push(MInst::VConst { dst, lo: *lo, hi: *hi });
+            }
+            InstData::Vsplat { lane, arg } => {
+                let dst = self.vreg(res[0]);
+                let src = self.use_val(*arg);
+                let value = self.fresh(Type::V128);
+                match lane {
+                    Lane::I32 => self.push(MInst::GprToXmm {
+                        size: Size::S32,
+                        dst: value,
+                        src,
+                    }),
+                    _ => self.push(MInst::XmmMov {
+                        double: true,
+                        dst: value,
+                        src,
+                    }),
+                }
+                // PSHUFD broadcasting lane 0 (or lanes 0-1 for F64).
+                let imm = if *lane == Lane::F64 { 0x44 } else { 0 };
+                self.packed(0x70, Some(imm), value, value);
+                self.push(MInst::XmmMov {
+                    double: true,
+                    dst,
+                    src: value,
+                });
+            }
+            InstData::Vextract { lane, idx, arg } => {
+                let dst = self.vreg(res[0]);
+                let src = self.use_val(*arg);
+                let value = self.vector_copy(src);
+                let imm = match lane {
+                    Lane::F64 => [0x44, 0xee][*idx as usize],
+                    _ => *idx * 0x55,
+                };
+                if imm != 0 {
+                    self.packed(0x70, Some(imm), value, value);
+                }
+                match lane {
+                    Lane::I32 => self.push(MInst::XmmToGpr {
+                        size: Size::S32,
+                        dst,
+                        src: value,
+                    }),
+                    _ => self.push(MInst::XmmMov {
+                        double: true,
+                        dst,
+                        src: value,
+                    }),
+                }
+            }
             InstData::Iconst { .. } | InstData::F32const { .. } | InstData::F64const { .. } => {}
             InstData::SymbolAddr { id } => {
                 let dst = self.vreg(res[0]);
@@ -1113,28 +1166,40 @@ impl Lower<'_> {
             F64x2Mul => self.packed(0x59, None, value, b),
             F64x2Eq => self.packed(0xc2, Some(0), value, b),
             F64x2Lt => self.packed(0xc2, Some(1), value, b),
-            F64x2Min | F64x2Max => {
+            F64x2Sub => self.packed(0x5c, None, value, b),
+            F64x2Div => self.packed(0x5e, None, value, b),
+            F32x4Add => self.packed(PACKED_PS | 0x58, None, value, b),
+            F32x4Sub => self.packed(PACKED_PS | 0x5c, None, value, b),
+            F32x4Mul => self.packed(PACKED_PS | 0x59, None, value, b),
+            F32x4Div => self.packed(PACKED_PS | 0x5e, None, value, b),
+            F32x4Eq => self.packed(PACKED_PS | 0xc2, Some(0), value, b),
+            F32x4Lt => self.packed(PACKED_PS | 0xc2, Some(1), value, b),
+            I32x4Sub => self.packed(0xfa, None, value, b),
+            F64x2Min | F64x2Max | F32x4Min | F32x4Max => {
                 // MINPD/MAXPD do not implement the IR's NaN and signed-zero rules.
+                let ps = if matches!(op, F32x4Min | F32x4Max) { PACKED_PS } else { 0 };
+                let min = matches!(op, F64x2Min | F32x4Min);
                 let less = self.vector_copy(a);
-                self.packed(0xc2, Some(1), less, b);
-                value = if op == F64x2Min {
+                self.packed(ps | 0xc2, Some(1), less, b);
+                value = if min {
                     self.vector_select(less, a, b)
                 } else {
                     self.vector_select(less, b, a)
                 };
                 let equal = self.vector_copy(a);
-                self.packed(0xc2, Some(0), equal, b);
+                self.packed(ps | 0xc2, Some(0), equal, b);
                 let zeros = self.vector_copy(a);
-                self.packed(if op == F64x2Min { 0xeb } else { 0xdb }, None, zeros, b);
+                self.packed(if min { 0xeb } else { 0xdb }, None, zeros, b);
                 value = self.vector_select(equal, zeros, value);
                 let unordered = self.vector_copy(a);
-                self.packed(0xc2, Some(3), unordered, b);
+                self.packed(ps | 0xc2, Some(3), unordered, b);
                 let sum = self.vector_copy(a);
-                self.packed(0x58, None, sum, b);
+                self.packed(ps | 0x58, None, sum, b);
                 value = self.vector_select(unordered, sum, value);
             }
             And => self.packed(0xdb, None, value, b),
             Or => self.packed(0xeb, None, value, b),
+            Xor => self.packed(0xef, None, value, b),
             AndNot => {
                 value = self.vector_copy(b);
                 self.packed(0xdf, None, value, a);
