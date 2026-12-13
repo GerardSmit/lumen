@@ -12,11 +12,13 @@ pub mod extops;
 pub mod generics;
 pub mod heap;
 pub mod lang;
+pub mod layout;
 pub mod metadata;
 pub mod runtime;
 pub mod translate;
 pub mod types;
 pub mod value;
+pub mod valuetypes;
 
 pub use runtime::Runtime;
 pub use value::Value;

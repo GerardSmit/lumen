@@ -47,6 +47,9 @@ impl Translator<'_> {
 
     fn prologue(&mut self) -> Result<()> {
         for i in 0..self.locals.len() {
+            if self.local_kinds[i] == Kind::Val {
+                continue;
+            }
             let dst = self.local_reg(i)?;
             let ty = self.locals[i].clone();
             let v = self.rt.ts.default_value(self.asm, &ty);
@@ -61,7 +64,7 @@ impl Translator<'_> {
                 }
             }
         }
-        Ok(())
+        self.prologue_storage()
     }
 
     pub(super) fn finish(mut self, name: &str) -> Result<lumen_vm::bytecode::Proto<Runtime>> {
@@ -80,20 +83,14 @@ impl Translator<'_> {
     }
 
     fn load_arg(&mut self, i: usize) -> Result<()> {
-        let kind = *self.arg_kinds.get(i).ok_or("ldarg out of range")?;
-        let r = self.arg_reg(i)?;
-        self.push_alias(kind, r);
-        Ok(())
+        self.ldarg(i)
     }
 
     fn load_local(&mut self, i: usize) -> Result<()> {
-        let kind = *self.local_kinds.get(i).ok_or("ldloc out of range")?;
-        let r = self.local_reg(i)?;
-        self.push_alias(kind, r);
-        Ok(())
+        self.ldloc(i)
     }
 
-    fn store_to(&mut self, dst: u8, i: usize) -> Result<()> {
+    pub(super) fn store_to(&mut self, dst: u8, i: usize) -> Result<()> {
         let (e, src) = self.pop()?;
         let had_alias = self.spill_aliases_of(dst)?;
         if e.loc == Loc::Slot && !had_alias && !self.leaders[i] {
@@ -187,7 +184,7 @@ impl Translator<'_> {
 
     fn convert(&mut self, flags: u32, to: Kind) -> Result<()> {
         let (e, r) = self.pop()?;
-        if !(e.kind.is_int() || e.kind.is_float()) {
+        if !(e.kind.is_int() || e.kind.is_float() || e.kind == Kind::Ptr) {
             return Err(format!("conversion of {:?}", e.kind));
         }
         let dst = self.push_slot(to)?;
@@ -292,30 +289,12 @@ impl Translator<'_> {
             Ldloc2 => self.load_local(2)?,
             Ldloc3 => self.load_local(3)?,
             LdlocS | Ldloc => self.load_local(var(&ins.operand)?)?,
-            Stloc0 => {
-                let r = self.local_reg(0)?;
-                self.store_to(r, i)?
-            }
-            Stloc1 => {
-                let r = self.local_reg(1)?;
-                self.store_to(r, i)?
-            }
-            Stloc2 => {
-                let r = self.local_reg(2)?;
-                self.store_to(r, i)?
-            }
-            Stloc3 => {
-                let r = self.local_reg(3)?;
-                self.store_to(r, i)?
-            }
-            StlocS | Stloc => {
-                let r = self.local_reg(var(&ins.operand)?)?;
-                self.store_to(r, i)?
-            }
-            StargS | Starg => {
-                let r = self.arg_reg(var(&ins.operand)?)?;
-                self.store_to(r, i)?
-            }
+            Stloc0 => self.stloc(0, i)?,
+            Stloc1 => self.stloc(1, i)?,
+            Stloc2 => self.stloc(2, i)?,
+            Stloc3 => self.stloc(3, i)?,
+            StlocS | Stloc => self.stloc(var(&ins.operand)?, i)?,
+            StargS | Starg => self.starg(var(&ins.operand)?, i)?,
             Ldnull => {
                 let r = self.push_slot(Kind::Ref)?;
                 let s = self.def_start();
@@ -496,11 +475,22 @@ impl Translator<'_> {
             Stsfld => {
                 let Operand::Field(t) = ins.operand else { return Err("bad stsfld operand".into()) };
                 let (f, _) = self.static_field(t)?;
-                let (_e, r) = self.pop()?;
+                let (e, r) = self.pop()?;
+                let r = if e.kind == Kind::Val {
+                    let t = self.slot(self.stack.len() + 1)?;
+                    self.ext2(extops::COPYVAL, t, r, 0, 0);
+                    t
+                } else {
+                    r
+                };
                 self.ext2(extops::STSFLD, r, 0, 0, f.0);
                 self.last_def = None;
             }
-            other => return Err(format!("IL opcode {} is not supported yet", other.name())),
+            other => {
+                if !self.value_insn(i, ins)? {
+                    return Err(format!("IL opcode {} is not supported yet", other.name()));
+                }
+            }
         }
         Ok(())
     }

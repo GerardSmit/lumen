@@ -220,6 +220,8 @@ fn source(v: &Value, un: bool) -> Result<Src, ArithError> {
         Value::I8(x) | Value::NInt(x) => Src::Int(if un { *x as u64 as i128 } else { *x as i128 }),
         Value::R4(W(x)) => Src::Float(*x as f64),
         Value::R8(x) => Src::Float(*x),
+        Value::Ptr(p) => Src::Int(*p as i128),
+        Value::Ref { .. } => Src::Int(crate::valuetypes::pin_address(v).ok_or(ArithError::Invalid)? as i128),
         _ => return Err(ArithError::Invalid),
     })
 }
@@ -322,6 +324,9 @@ pub fn compare(c: Cond, a: &Value, b: &Value) -> Result<bool, ArithError> {
             })
         }
         (Value::Ptr(x), Value::Ptr(y)) => Some(x.cmp(y)),
+        (Value::Ref { idx: i, obj: x }, Value::Ref { idx: j, obj: y }) => {
+            Some((lumen_vm::heap::Gc::as_ptr(x) as usize, *i).cmp(&(lumen_vm::heap::Gc::as_ptr(y) as usize, *j)))
+        }
         _ if a.tag() >= crate::value::T_STR || b.tag() >= crate::value::T_STR || a.is_null() || b.is_null() => {
             Some(a.identity().cmp(&b.identity()))
         }

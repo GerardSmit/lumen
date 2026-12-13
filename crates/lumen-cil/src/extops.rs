@@ -56,6 +56,86 @@ pub const CMP: u8 = EXT_BASE + 5;
 pub const LDSFLD: u8 = EXT_BASE + 6;
 pub const STSFLD: u8 = EXT_BASE + 7;
 
+// ---- P1-2: value types, pointers (176..=191) ----------------------------------------------
+//
+// Every op is two words (the aux word follows). `R(A)`, `R(B)`, `R(C)` are registers.
+
+/// `R(A) = *R(B)` read as the [`ind`] kind `aux`.
+pub const LDIND: u8 = 176;
+/// `*R(A) = R(B)` written as the [`ind`] kind `aux`.
+pub const STIND: u8 = 177;
+/// `R(A) = *R(B)` of the struct type `aux` (a copy).
+pub const LDOBJ: u8 = 178;
+/// `*R(A) = R(B)` of the struct type `aux`.
+pub const STOBJ: u8 = 179;
+/// `*R(A) = *R(B)` of the struct type `aux`.
+pub const CPOBJ: u8 = 180;
+/// Zero `*R(A)` in place; `aux` is the struct type, `u32::MAX` when it is a scalar or reference.
+pub const INITOBJ: u8 = 181;
+/// `R(A) =` a zeroed instance of the struct type `aux`.
+pub const ZERO: u8 = 182;
+/// `R(A) =` an independent copy of the value `R(B)` (a struct is cloned, anything else is moved).
+pub const COPYVAL: u8 = 183;
+/// Copy the struct `R(B)` into the existing struct `R(A)` (the identity of `R(A)` is kept).
+pub const COPYINTO: u8 = 184;
+/// `R(A) = &R(B).field` (`aux` is the `FieldId`).
+pub const LDFLDA: u8 = 185;
+/// `R(A) = R(B).field` through a struct, a managed pointer or an unmanaged one (`aux`: `FieldId`).
+pub const LDFLDV: u8 = 186;
+/// `R(A).field = R(B)`; a non-zero `C` stores a struct with value semantics.
+pub const STFLDV: u8 = 187;
+/// Unmanaged memory: the [`raw`] sub-operation in the low byte of `aux`.
+pub const RAW: u8 = 188;
+/// Pointer arithmetic and reinterpretation: the [`ptr`] sub-operation in the low byte of `aux`.
+pub const PTROP: u8 = 189;
+/// `R(A) = &` static field `aux`.
+pub const LDSFLDA: u8 = 190;
+/// `R(A) = &R(B)[R(C)]`; `aux` is the element type (`u32::MAX` for scalars and references).
+pub const LDELEMA: u8 = 191;
+
+/// Access kinds of [`LDIND`] / [`STIND`]: the width and signedness of the memory operand.
+pub mod ind {
+    pub const I1: u32 = 0;
+    pub const U1: u32 = 1;
+    pub const I2: u32 = 2;
+    pub const U2: u32 = 3;
+    pub const I4: u32 = 4;
+    pub const U4: u32 = 5;
+    pub const I8: u32 = 6;
+    pub const R4: u32 = 7;
+    pub const R8: u32 = 8;
+    /// `native int` / unmanaged pointer.
+    pub const I: u32 = 9;
+    /// An object reference.
+    pub const REF: u32 = 10;
+}
+
+/// Sub-operations of [`RAW`]; the block size or element size is in `aux >> 8`.
+pub mod raw {
+    /// `R(A) =` a zeroed block of `aux >> 8` bytes (the anchor that owns the memory).
+    pub const NEW: u32 = 0;
+    /// `R(A) =` the address of the block in `R(B)`.
+    pub const ADDR: u32 = 1;
+    /// `R(A) =` the address of a new zeroed block of `R(B)` bytes, owned by register `C`.
+    pub const ALLOC: u32 = 2;
+}
+
+/// Sub-operations of [`PTROP`]; the element size is in `aux >> 8`.
+pub mod ptr {
+    /// `R(A) =` a pointer to the cell in `R(B)`.
+    pub const CELL: u32 = 0;
+    /// `R(A) = R(B) + R(C)` elements.
+    pub const ADD: u32 = 1;
+    /// `R(A) = R(B) + R(C)` bytes.
+    pub const ADD_BYTES: u32 = 2;
+    /// `R(A) = R(C) - R(B)` in bytes.
+    pub const BYTE_OFFSET: u32 = 3;
+    /// `R(A) = R(B)` is null.
+    pub const IS_NULL: u32 = 4;
+    /// `R(A) =` whether `R(B)` and `R(C)` are the same location.
+    pub const ARE_SAME: u32 = 5;
+}
+
 /// The debugger's trap (only in debugging twins; `lumen_vm::bytecode::debug::trap_op`).
 pub const TRAP: u8 = 254;
 
@@ -77,6 +157,7 @@ pub mod range {
 pub const fn len(op: u8) -> usize {
     match op {
         ARITH | CONV | CMP | LDSFLD | STSFLD => 2,
+        LDIND..=LDELEMA => 2,
         _ => 1,
     }
 }
@@ -92,6 +173,22 @@ pub const fn name(op: u8) -> Option<&'static str> {
         CMP => "Cmp",
         LDSFLD => "LdSFld",
         STSFLD => "StSFld",
+        LDIND => "LdInd",
+        STIND => "StInd",
+        LDOBJ => "LdObj",
+        STOBJ => "StObj",
+        CPOBJ => "CpObj",
+        INITOBJ => "InitObj",
+        ZERO => "Zero",
+        COPYVAL => "CopyVal",
+        COPYINTO => "CopyInto",
+        LDFLDA => "LdFldA",
+        LDFLDV => "LdFldV",
+        STFLDV => "StFldV",
+        RAW => "Raw",
+        PTROP => "PtrOp",
+        LDSFLDA => "LdSFldA",
+        LDELEMA => "LdElemA",
         TRAP => "Trap",
         _ => return None,
     })

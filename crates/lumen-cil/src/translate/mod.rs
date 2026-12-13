@@ -17,6 +17,7 @@
 //! shifts, bit operations and conversions use the typed extension ops of `extops`.
 
 mod stack;
+mod valuetypes;
 
 use std::collections::HashMap;
 
@@ -31,6 +32,7 @@ use crate::types::CallTarget;
 use crate::types::{FieldId, MethodId};
 use crate::value::Value;
 use stack::{promote, Ent, Kind, Loc};
+use valuetypes::Store;
 
 pub use stack::Kind as StackKind;
 
@@ -79,6 +81,8 @@ struct Translator<'a> {
     max_window: usize,
     returns: bool,
     ret_kind: Option<Kind>,
+    stores: Vec<Store>,
+    next_anchor: usize,
 }
 
 fn kind_of(rt: &mut Runtime, asm: AsmId, t: &SigType) -> Result<Kind> {
@@ -93,7 +97,10 @@ fn kind_of(rt: &mut Runtime, asm: AsmId, t: &SigType) -> Result<Kind> {
         SigType::ByRef(_) | SigType::Ptr(_) | SigType::FnPtr(_) => Kind::Ptr,
         SigType::ValueType(tok) => match rt.ts.enum_underlying(asm, *tok) {
             Some(u) => kind_of(rt, asm, &u)?,
-            None => return Err("value types are not supported yet (P1-2)".into()),
+            None => match rt.ts.value_primitive(asm, *tok) {
+                Some(p) => kind_of(rt, asm, &p)?,
+                None => Kind::Val,
+            },
         },
         SigType::Var(_) | SigType::MVar(_) | SigType::GenericInst { .. } => return Err("generics are not supported yet (P1-4)".into()),
         SigType::Void | SigType::TypedRef => return Err(format!("{t:?} is not a value type of the stack")),
@@ -106,7 +113,8 @@ impl<'a> Translator<'a> {
         let sig = md.sig.clone();
         let mut arg_kinds = Vec::new();
         if sig.has_this {
-            arg_kinds.push(Kind::Ref);
+            let owner = rt.ts.method(mid).owner;
+            arg_kinds.push(if rt.ts.ty(owner).kind == crate::types::TypeKind::Struct { Kind::Ptr } else { Kind::Ref });
         }
         for p in &sig.params {
             arg_kinds.push(kind_of(rt, asm, p)?);
@@ -117,14 +125,15 @@ impl<'a> Translator<'a> {
         }
         let ret_kind = if sig.returns_value() { Some(kind_of(rt, asm, &sig.ret)?) } else { None };
         let nargs = arg_kinds.len();
-        let s = nargs + local_kinds.len();
+        let scan = valuetypes::scan(&body, nargs);
+        let s = nargs + local_kinds.len() + scan.localloc;
         let w = s + body.max_stack as usize + 2;
         if w + 8 > MAX_FRAME {
             return Err(format!("{name}: frame too large ({w} registers); wide frames are not supported yet"));
         }
         let leaders = Self::find_leaders(&body);
         let n = body.insns.len();
-        Ok(Translator {
+        let mut t = Translator {
             rt,
             mid,
             asm,
@@ -147,8 +156,12 @@ impl<'a> Translator<'a> {
             max_window: 0,
             returns: sig.returns_value(),
             ret_kind,
+            stores: Vec::new(),
+            next_anchor: 0,
             body,
-        })
+        };
+        t.stores = t.classify_storage(&scan);
+        Ok(t)
     }
 
     fn find_leaders(body: &IlBody) -> Vec<bool> {

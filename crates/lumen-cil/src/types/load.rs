@@ -227,9 +227,21 @@ impl TypeSystem {
             SigType::IntPtr | SigType::UIntPtr => Value::NInt(0),
             SigType::ValueType(tok) => match self.enum_underlying(asm, *tok) {
                 Some(u) => self.default_value(asm, &u),
-                None => Value::Null,
+                None => match self.struct_of(asm, *tok) {
+                    Some(t) => self.zero_struct(t),
+                    None => self.primitive_default(asm, *tok),
+                },
             },
+            SigType::Ptr(_) | SigType::FnPtr(_) => Value::NInt(0),
             _ => Value::Null,
+        }
+    }
+
+    /// The zero of a `System.Int32`-style struct token (`null` for anything else).
+    fn primitive_default(&mut self, asm: AsmId, tok: Token) -> Value {
+        match self.value_primitive(asm, tok) {
+            Some(p) => self.default_value(asm, &p),
+            None => Value::Null,
         }
     }
 

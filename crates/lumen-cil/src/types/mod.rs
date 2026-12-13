@@ -179,6 +179,8 @@ pub struct TypeSystem {
     by_def: HashMap<DefRef, TypeId>,
     method_by_def: HashMap<(AsmId, u32), MethodId>,
     field_by_def: HashMap<(AsmId, u32), FieldId>,
+    pub(crate) layouts: RefCell<HashMap<TypeId, Rc<crate::layout::Layout>>>,
+    pub(crate) static_holders: RefCell<HashMap<TypeId, lumen_vm::heap::Gc<crate::heap::Obj>>>,
 }
 
 impl TypeSystem {
@@ -191,6 +193,8 @@ impl TypeSystem {
             by_def: HashMap::new(),
             method_by_def: HashMap::new(),
             field_by_def: HashMap::new(),
+            layouts: RefCell::new(HashMap::new()),
+            static_holders: RefCell::new(HashMap::new()),
         }
     }
 

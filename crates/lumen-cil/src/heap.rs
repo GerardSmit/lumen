@@ -39,6 +39,12 @@ pub enum ObjData {
     Method(MethodFn),
     Native(NativeFn),
     Cell(Value),
+    /// Unmanaged memory (`stackalloc`, address-taken blittable locals): zeroed, 8-byte aligned,
+    /// never moved, so its address is the pointer's value.
+    Raw(Box<[u64]>),
+    /// Borrowed value slots owned elsewhere (the statics of a type), so a managed pointer can
+    /// name them. The storage never moves and lives as long as the runtime.
+    Slots(*mut Value, usize),
 }
 
 /// repr(C) with the method table first: the payload address of a managed object (what a
@@ -68,7 +74,7 @@ impl Obj {
 #[inline]
 fn val<V: Visitor<Obj>>(x: &Value, v: &mut V) {
     match x {
-        Value::Obj(g) | Value::Func(g) | Value::Cell(g) => v.strong(g),
+        Value::Obj(g) | Value::Func(g) | Value::Cell(g) | Value::Ref { obj: g, .. } => v.strong(g),
         _ => {}
     }
 }
@@ -88,6 +94,7 @@ unsafe impl GcPayload for Obj {
             }
             ObjData::Native(_) => {}
             ObjData::Cell(x) => val(x, v),
+            ObjData::Raw(_) | ObjData::Slots(..) => {}
         }
         None
     }
@@ -98,6 +105,7 @@ unsafe impl GcPayload for Obj {
             ObjData::Method(m) => drop(m.closure.take()),
             ObjData::Native(_) => {}
             ObjData::Cell(x) => *x = Value::Null,
+            ObjData::Raw(_) | ObjData::Slots(..) => {}
         }
     }
 
@@ -124,6 +132,12 @@ lumen_vm::thread_state! {
 #[inline]
 pub fn alloc(ty: TypeId, data: ObjData) -> Gc<Obj> {
     CilHeap::with(|s| s.heap.alloc_box(Obj::new(ty, data)))
+}
+
+/// An object of `ty` whose method table is `mt`.
+#[inline]
+pub fn alloc_typed(mt: *const MethodTable, ty: TypeId, data: ObjData) -> Gc<Obj> {
+    CilHeap::with(|s| s.heap.alloc_box(Obj::with_mt(mt, ty, data)))
 }
 
 /// A zero-initialised instance of `ty` with `slots` fields holding `defaults`.

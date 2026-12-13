@@ -279,6 +279,33 @@ impl Assembly {
         Ok(SigType::from_cildec(&f.type_))
     }
 
+    /// `(PackingSize, ClassSize)` of a type's `ClassLayout` row.
+    pub fn class_layout(&self, type_rid: u32) -> Option<(u16, u32)> {
+        let r = self.md.tables().class_layout_of(cildec::Rid::new(type_rid)).ok()??;
+        Some((r.packing_size, r.class_size))
+    }
+
+    /// The explicit byte offset of a field (`FieldLayout`).
+    pub fn field_offset(&self, field_rid: u32) -> Option<u32> {
+        self.md.tables().field_layout_of(cildec::Rid::new(field_rid)).ok()?
+    }
+
+    /// The initial data of a field with an RVA (`FieldRVA`), from its start to the end of its section.
+    pub fn field_data(&self, field_rid: u32) -> Option<&'static [u8]> {
+        let rva = self.md.tables().field_rva_of(cildec::Rid::new(field_rid)).ok()??;
+        self.image.rva_rest(rva).ok()
+    }
+
+    /// The layout bits of a `TypeDef` (mask `0x18`: `0` auto, `0x08` sequential, `0x10` explicit).
+    pub fn type_layout_flags(&self, type_rid: u32) -> u32 {
+        self.type_def(type_rid).map(|r| r.flags & 0x18).unwrap_or(0x08)
+    }
+
+    pub fn standalone_sig(&self, token: Token) -> Result<MethodSignature> {
+        let row = self.md.tables().stand_alone_sig(token.rid()).map_err(err("StandAloneSig"))?;
+        self.sig_of_blob(row.signature)
+    }
+
     pub fn member_ref(&self, rid: u32) -> Result<MemberRefInfo> {
         let r: MemberRefRow = self.md.tables().member_ref(rid).map_err(err("MemberRef"))?;
         let sig = self.md.blobs().get(r.signature).map_err(err("MemberRef blob"))?;

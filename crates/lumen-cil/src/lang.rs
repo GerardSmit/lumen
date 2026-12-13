@@ -380,6 +380,7 @@ impl Lang for Runtime {
                 let v = th.slot(a).clone();
                 self.ts.statics_of(owner).borrow_mut()[slot] = v;
             }
+            extops::LDIND..=extops::LDELEMA => self.exec_value_op(th, &i, base)?,
             op => return Err(self.vm_error(VmError::BadOp(op))),
         }
         Ok(ExtFlow::Next)
