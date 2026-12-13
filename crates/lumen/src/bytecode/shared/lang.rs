@@ -457,6 +457,7 @@ impl Lang for JsLang {
         get: field_get,
         words: PackFns::of::<crate::value::JsPack>(),
         num: Some(lumen_vm::bytecode::jit::FieldNum { key: length_key, get: length_get }),
+        set: Some(lumen_vm::bytecode::jit::FieldSet { num: field_set_num, create: field_create }),
     });
 
     fn call_native(&mut self, _: &mut JsThread, _: NativeCall) -> Result<NativeRet, Value> {
@@ -524,6 +525,46 @@ fn field_get(
 ) -> Option<lumen_codegen::Value> {
     let ic = crate::bytecode::jit::layout::prop_ic_of(ic)?;
     Some(crate::bytecode::jit::layout::prop_word(fb, obj, &ic, miss))
+}
+
+/// The site's cache cells (`FieldSet`'s `cells`).
+#[cfg(feature = "jit")]
+fn site_cells<'a>(cells: *const Cell<crate::bytecode::IcState>) -> &'a [Cell<crate::bytecode::IcState>] {
+    // SAFETY: the shared JIT passes a site's first cell; a site owns `IC_WAYS` consecutive cells.
+    unsafe { std::slice::from_raw_parts(cells, lumen_vm::bytecode::IC_WAYS) }
+}
+
+/// `FieldSet::num`: the engine's numeric property store over the site's own-property ways.
+#[cfg(feature = "jit")]
+fn field_set_num(
+    fb: &mut lumen_codegen::FunctionBuilder<'_>,
+    cells: *const Cell<crate::bytecode::IcState>,
+    obj: lumen_codegen::Value,
+    n: lumen_codegen::Value,
+    miss: lumen_codegen::Block,
+) -> bool {
+    let Some(ic) = crate::bytecode::jit::layout::prop_ic_cells(site_cells(cells)).filter(|ic| ic.has_own()) else {
+        return false;
+    };
+    crate::bytecode::jit::layout::prop_set_num(fb, obj, &ic, n, miss);
+    true
+}
+
+/// `FieldSet::create`: the engine's property creation over the site's creation ways.
+#[cfg(feature = "jit")]
+fn field_create(
+    fb: &mut lumen_codegen::FunctionBuilder<'_>,
+    cells: *const Cell<crate::bytecode::IcState>,
+    obj: lumen_codegen::Value,
+    word: lumen_codegen::Value,
+    miss: lumen_codegen::Block,
+) -> bool {
+    let ways = crate::bytecode::jit::layout::create_ways(site_cells(cells).iter());
+    if ways.is_empty() {
+        return false;
+    }
+    crate::bytecode::jit::layout::prop_create(fb, obj, &ways, word, miss);
+    true
 }
 
 #[cfg(feature = "jit")]

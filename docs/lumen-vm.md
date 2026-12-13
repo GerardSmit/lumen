@@ -564,7 +564,7 @@ moved code is the only copy once legacy is deleted. Ordered roughly by v8-v7 pay
 | 11 | Feedback-typed element / property reads feeding unboxed arithmetic (`want_num`, `quick_num`) | yes: `num_reader` lookahead, exit after the read and widening of read and reader on non-numbers |
 | 12 | Dense-array element reads and number writes inline (`layout.rs` `elem_read` / `elem_write`) | yes (`JIT_ELEM`); non-number stores go through the helper |
 | 13 | Shape-guarded property loads from the IC, prototype chains (`prop_read`, `chain_read`) | yes (`JIT_FIELD`, first cache cell) |
-| 14 | Property stores inline, including appends along a transition (`prop_write`, `append_prop`) | no |
+| 14 | Property stores inline, including appends along a transition (`prop_write`, `append_prop`) | yes: numbers over own fields and creations along a transition (`IcFieldSpec::set`, legacy `prop_set_num` / `prop_create`) |
 | 15 | Property and local update ops (`x.p++`, `update_prop`, `update_local`) | partial: locals only (`AddK` marks) |
 | 16 | Binding reads (name / capture caches, name paths, region caches) | partial: global-object names inline (`ExtJit::LeafRead`, `build::glob_entry_ir`); scope bindings and captures through the leaf |
 | 17 | Binding writes (`store_name_inline`, `store_cap`) | no: helper |

@@ -1059,6 +1059,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             Op::GetField if self.get_field_inlines(insn) => self.get_field_inline(pc, insn)?,
             Op::GetField if self.ic_field_inlines(insn) => self.ic_field_get(pc, insn)?,
             Op::SetField if self.set_field_inlines(insn) => self.set_field_inline(pc, insn)?,
+            Op::SetField if self.ic_field_set_inlines(insn) => self.ic_field_set(pc, insn)?,
             Op::GetUpvalCell | Op::SetUpvalCell | Op::NewCell | Op::GetCell | Op::SetCell | Op::NewClosure
             | Op::GetGlobal | Op::SetGlobal | Op::GetIndex | Op::SetIndex | Op::GetField | Op::SetField
             | Op::Method | Op::Len | Op::Concat | Op::PushHandler | Op::PopHandler => {

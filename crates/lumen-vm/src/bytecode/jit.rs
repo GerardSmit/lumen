@@ -326,6 +326,35 @@ pub struct IcFieldSpec<I: 'static> {
     pub words: PackFns,
     /// Fields read as a number computed from the receiver (JS `length`), see [`FieldNum`].
     pub num: Option<FieldNum>,
+    /// `SetField` stores, see [`FieldSet`].
+    pub set: Option<FieldSet<I>>,
+}
+
+/// `SetField` stores a language emits from the site's cache cells (`cells`: the site's
+/// [`IC_WAYS`](crate::bytecode::IC_WAYS) consecutive cells), into `obj` (the address of the
+/// receiver value, any tag). Every guard branches to `miss`, nothing is written before the last,
+/// and an emitter returns `false`, emitting nothing, when the cells hold nothing it can store
+/// through.
+#[derive(Clone, Copy)]
+pub struct FieldSet<I: 'static> {
+    /// `num(fb, cells, obj, n, miss)`: overwrite the existing field with number `n` (`F64`)
+    /// when its old value needs no release.
+    pub num: for<'f> fn(
+        &mut lumen_codegen::FunctionBuilder<'f>,
+        *const std::cell::Cell<I>,
+        lumen_codegen::Value,
+        lumen_codegen::Value,
+        lumen_codegen::Block,
+    ) -> bool,
+    /// `create(fb, cells, obj, word, miss)`: add the field as the cells' creation states
+    /// record, holding `word` (encoding [`IcFieldSpec::words`]; its reference moves in).
+    pub create: for<'f> fn(
+        &mut lumen_codegen::FunctionBuilder<'f>,
+        *const std::cell::Cell<I>,
+        lumen_codegen::Value,
+        lumen_codegen::Value,
+        lumen_codegen::Block,
+    ) -> bool,
 }
 
 /// A `GetField` key whose value the language computes as a number from the receiver's layout
