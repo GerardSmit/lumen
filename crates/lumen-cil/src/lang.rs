@@ -265,6 +265,7 @@ impl Lang for Runtime {
         let f = match unsafe { payload(&g).data() } {
             ObjData::Native(n) => {
                 self.native_name = &*n.name as *const str;
+                crate::crash::note_native(&n.name);
                 if self.trace_natives {
                     eprintln!("native {}", n.name);
                 }
