@@ -10,6 +10,12 @@ impl Translator<'_> {
             self.prologue()?;
         }
         for i in first..end {
+            if self.skip > 0 {
+                self.skip -= 1;
+                self.pc_of[i] = self.b.pc();
+                self.emitted[i] = true;
+                continue;
+            }
             if self.filter.is_none() && self.eh.in_filter(i) {
                 self.pc_of[i] = self.b.pc();
                 self.emitted[i] = true;
@@ -255,7 +261,7 @@ impl Translator<'_> {
         self.cond_jump_truth(target, scratch, true)
     }
 
-    fn call(&mut self, token: cildec::Token) -> Result<()> {
+    pub(super) fn call(&mut self, token: cildec::Token) -> Result<()> {
         let target = self.rt.ts.resolve_callee(self.asm, token)?;
         let (sig, sig_asm, func) = match target {
             CallTarget::Method(m) => {
@@ -267,8 +273,12 @@ impl Translator<'_> {
                 (sig, self.asm, (format!("icall:{key}"), v))
             }
         };
-        let n = sig.arg_count();
         let ret = if sig.returns_value() { Some(kind_of(self.rt, sig_asm, &sig.ret)?) } else { None };
+        self.emit_call(sig.arg_count(), func, ret)
+    }
+
+    /// The call window of a call of `func` with the top `n` stack entries as arguments.
+    pub(super) fn emit_call(&mut self, n: usize, func: (String, Value), ret: Option<Kind>) -> Result<()> {
         let mut args = Vec::with_capacity(n);
         for _ in 0..n {
             args.push(self.pop()?.1);
@@ -291,10 +301,7 @@ impl Translator<'_> {
     }
 
     fn static_field(&mut self, token: cildec::Token) -> Result<(FieldId, Kind)> {
-        if token.table() != Some(TableId::Field) {
-            return Err("fields of other assemblies are not supported yet (P1-1)".into());
-        }
-        let f = self.rt.ts.field_from_def(self.asm, token.rid())?;
+        let f = self.rt.ts.resolve_field_ref(self.asm, token)?;
         let fd = self.rt.ts.field(f);
         if !fd.is_static() {
             return Err("instance fields are not supported yet (P1-1)".into());
@@ -411,7 +418,9 @@ impl Translator<'_> {
             }
             Call => {
                 let Operand::Method(t) = ins.operand else { return Err("bad call operand".into()) };
-                self.call(t)?
+                if !self.p15_call(i, t)? {
+                    self.call(t)?
+                }
             }
             Ret => {
                 if self.returns {
@@ -540,6 +549,7 @@ impl Translator<'_> {
             Endfilter => self.endfilter()?,
             Throw => self.throw()?,
             Rethrow => self.rethrow(i)?,
+            Ldftn | Ldvirtftn | Newobj | Callvirt => self.p15(ins)?,
             other => return Err(format!("IL opcode {} is not supported yet", other.name())),
         }
         Ok(())

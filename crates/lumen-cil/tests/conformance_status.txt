@@ -51,6 +51,8 @@ collections/list_basic.cs skip not implemented yet (P1)
 collections/list_enumeration_modification.cs skip not implemented yet (P1)
 collections/queue_stack.cs skip not implemented yet (P1)
 collections/sorted_dictionary.cs skip not implemented yet (P1)
+corelib/math_fcalls.cs pass
+corelib/runtime_services.cs pass
 delegates/basic.cs skip not implemented yet (P1)
 delegates/begin_invoke_alternatives.cs skip not implemented yet (P1)
 delegates/closures.cs skip not implemented yet (P1)
@@ -61,6 +63,7 @@ delegates/lambda_forms.cs skip not implemented yet (P1)
 delegates/local_functions.cs skip not implemented yet (P1)
 delegates/method_groups_and_instance.cs skip not implemented yet (P1)
 delegates/multicast.cs skip not implemented yet (P1)
+delegates/static_method_groups.cs pass
 ehcore/catch_basic.cs pass
 ehcore/filter_locals.cs pass
 ehcore/finally_order.cs pass

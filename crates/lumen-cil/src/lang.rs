@@ -237,7 +237,7 @@ impl Lang for Runtime {
 
     fn new_closure(&mut self, c: Closure<Self>) -> Value {
         let method = c.proto.data.method;
-        Value::Func(alloc(NO_TYPE, ObjData::Method(MethodFn { method, closure: OnceCell::from(c) })))
+        Value::Func(alloc(NO_TYPE, ObjData::Method(MethodFn { method, closure: OnceCell::from(c), body: false })))
     }
 
     #[inline(always)]
@@ -262,7 +262,10 @@ impl Lang for Runtime {
         let Value::Func(g) = th.slot(call.func).clone() else { unreachable!("call_native on a non-function") };
         // SAFETY: native function objects are immutable.
         let f = match unsafe { &payload(&g).data } {
-            ObjData::Native(n) => n.f,
+            ObjData::Native(n) => {
+                self.native_name = &*n.name as *const str;
+                n.f
+            }
             _ => unreachable!("call_native on a bytecode function"),
         };
         let args: Vec<Value> = th.args(&call).to_vec();
@@ -276,11 +279,20 @@ impl Lang for Runtime {
         let f = th.slot(call.func).clone();
         if let Value::Func(g) = &f {
             // SAFETY: as above.
-            if let ObjData::Method(m) = unsafe { &payload(g).data } {
-                let closure = self.build_closure(th, m.method)?;
-                let _ = m.closure.set(closure);
-                return Ok(CallOther::Retry { nargs: call.nargs });
+            match unsafe { &payload(g).data } {
+                ObjData::Method(m) => {
+                    let closure = self.build_closure(th, m.method, m.body)?;
+                    let _ = m.closure.set(closure);
+                    return Ok(CallOther::Retry { nargs: call.nargs });
+                }
+                _ => {}
             }
+        }
+        if let Value::Obj(g) = &f {
+            return crate::delegates::invoke(self, th, call, g.clone());
+        }
+        if f.is_null() {
+            return Err(self.exc(RtExc::NullReference));
         }
         Err(self.vm_error(VmError::NotCallable(&f)))
     }
@@ -381,6 +393,8 @@ impl Lang for Runtime {
                 self.ts.statics_of(owner).borrow_mut()[slot] = v;
             }
             192..=207 => return self.eh_ext(th, cx),
+            extops::LDFTN | extops::LDVIRTFTN | extops::NEWDELEGATE => crate::delegates::ext(self, th, cx)?,
+            extops::AWAIT | extops::ASYNC_START => return crate::async_rt::ext(self, th, cx),
             op => return Err(self.vm_error(VmError::BadOp(op))),
         }
         Ok(ExtFlow::Next)

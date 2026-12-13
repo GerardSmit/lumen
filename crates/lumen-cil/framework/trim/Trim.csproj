@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The ILLink-trimmed framework for the web build. scripts/cil-trim-framework.ps1 publishes this project
+       self-contained and trimmed; the managed assemblies it keeps are the framework that Lumen-CIL loads
+       with its trimmed option. Profile.cs is the allowed-API profile; assemblies of Ember scripts are added as
+       roots through the ScriptAssemblies property (a semicolon separated list). -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <RuntimeIdentifier Condition="'$(Rid)' == ''">win-x64</RuntimeIdentifier>
+    <RuntimeIdentifier Condition="'$(Rid)' != ''">$(Rid)</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishTrimmed>true</PublishTrimmed>
+    <TrimMode>link</TrimMode>
+    <PublishSingleFile>false</PublishSingleFile>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <PredefinedCulturesOnly>true</PredefinedCulturesOnly>
+    <UseSystemResourceKeys>true</UseSystemResourceKeys>
+    <EventSourceSupport>false</EventSourceSupport>
+    <StartupHookSupport>false</StartupHookSupport>
+    <DebuggerSupport>false</DebuggerSupport>
+    <MetadataUpdaterSupport>false</MetadataUpdaterSupport>
+    <EnableUnsafeBinaryFormatterSerialization>false</EnableUnsafeBinaryFormatterSerialization>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <DebugType>none</DebugType>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <NoWarn>$(NoWarn);IL2026;IL2104;IL3053</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Profile.cs" />
+    <Reference Include="$(ScriptAssemblies)" Condition="'$(ScriptAssemblies)' != ''" />
+    <TrimmerRootAssembly Include="$(ScriptAssemblies)" Condition="'$(ScriptAssemblies)' != ''" />
+  </ItemGroup>
+</Project>
+

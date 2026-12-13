@@ -71,6 +71,14 @@ pub const ENDFINALLY: u8 = 195;
 /// `endfilter` of a filter proto, before its `Return`: copies the filter's registers `0..aux`
 /// (the arguments and locals of the method it belongs to) back into the frame that owns them.
 pub const ENDFILTER: u8 = 196;
+/// P1-5 delegates and async (`224..=239`), documented in `delegates` and `async_rt`.
+pub const LDFTN: u8 = 224;
+pub const LDVIRTFTN: u8 = 225;
+pub const NEWDELEGATE: u8 = 226;
+pub const AWAIT: u8 = 227;
+pub const ASYNC_START: u8 = 228;
+pub const ASYNC_RET: u8 = 229;
+pub const ASYNC_CALL: u8 = 230;
 
 /// The debugger's trap (only in debugging twins; `lumen_vm::bytecode::debug::trap_op`).
 pub const TRAP: u8 = 254;
@@ -93,6 +101,7 @@ pub mod range {
 pub const fn len(op: u8) -> usize {
     match op {
         ARITH | CONV | CMP | LDSFLD | STSFLD | EH_ENTER | ENDFINALLY | ENDFILTER => 2,
+        LDFTN | LDVIRTFTN | NEWDELEGATE | AWAIT | ASYNC_START | ASYNC_RET | ASYNC_CALL => 2,
         _ => 1,
     }
 }
@@ -113,6 +122,13 @@ pub const fn name(op: u8) -> Option<&'static str> {
         EH_ENTER => "EhEnter",
         ENDFINALLY => "EndFinally",
         ENDFILTER => "EndFilter",
+        LDFTN => "LdFtn",
+        LDVIRTFTN => "LdVirtFtn",
+        NEWDELEGATE => "NewDelegate",
+        AWAIT => "Await",
+        ASYNC_START => "AsyncStart",
+        ASYNC_RET => "AsyncRet",
+        ASYNC_CALL => "AsyncCall",
         TRAP => "Trap",
         _ => return None,
     })

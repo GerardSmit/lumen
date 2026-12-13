@@ -740,14 +740,6 @@ impl Runtime {
         }
         format!("Unhandled exception. {}", self.exception_text(e))
     }
-
-    pub(crate) fn managed_override(&mut self, m: MethodId) -> Option<Value> {
-        let md = self.ts.method(m);
-        if &*md.name != "GetStackTrace" || !md.sig.params.is_empty() || &*self.ts.ty(md.owner).name != "System.Exception" {
-            return None;
-        }
-        Some(Value::Func(alloc(NO_TYPE, ObjData::Native(NativeFn { f: exception_get_stack_trace, name: "System.Exception::GetStackTrace".into() }))))
-    }
 }
 
 struct Candidate {
@@ -760,6 +752,14 @@ struct Candidate {
 fn exception_get_stack_trace(rt: &mut Runtime, a: &[Value]) -> R<Value> {
     let frames = rt.trace_frames(&a[0]);
     Ok(Value::string(rt.format_trace(&frames)))
+}
+
+/// The native that replaces the exception method key of CoreLib that has IL.
+pub fn override_for(key: &str) -> Option<NativeEntry> {
+    match key {
+        "System.Exception::GetStackTrace()" => Some(exception_get_stack_trace),
+        _ => None,
+    }
 }
 
 /// Natives for the exception-related internal calls of CoreLib.

@@ -27,12 +27,19 @@ pub type NativeEntry = fn(&mut Runtime, &[Value]) -> Result<Value, Value>;
 pub struct MethodFn {
     pub method: MethodId,
     pub closure: OnceCell<Closure<Runtime>>,
+    /// An async method's own body (as its async callers run it) rather than its Task-returning
+    /// entry (`async_rt`).
+    pub body: bool,
 }
 
 pub struct NativeFn {
     pub f: NativeEntry,
     pub name: Rc<str>,
 }
+
+/// A closure the runtime made itself (an async continuation, a thread start): callable like a
+/// function, with the call's arguments.
+pub type OpFn = dyn Fn(&mut Runtime, &[Value]) -> Result<Value, Value>;
 
 pub enum ObjData {
     Fields(Box<[Value]>),
@@ -41,6 +48,7 @@ pub enum ObjData {
     Cell(Value),
     /// The stack trace an exception carries in its `_stackTrace` field (`exceptions.rs`).
     Trace(Vec<crate::exceptions::TraceFrame>),
+    Op(Rc<OpFn>),
 }
 
 /// repr(C) with the method table first: the payload address of a managed object (what a
@@ -88,7 +96,7 @@ unsafe impl GcPayload for Obj {
                     c.proto.consts.iter().for_each(|x| val(x, v));
                 }
             }
-            ObjData::Native(_) | ObjData::Trace(_) => {}
+            ObjData::Native(_) | ObjData::Trace(_) | ObjData::Op(_) => {}
             ObjData::Cell(x) => val(x, v),
         }
         None
@@ -99,6 +107,7 @@ unsafe impl GcPayload for Obj {
             ObjData::Fields(f) => drop(std::mem::take(f)),
             ObjData::Method(m) => drop(m.closure.take()),
             ObjData::Native(_) => {}
+            ObjData::Op(f) => *f = Rc::new(|_, _| Ok(Value::Null)),
             ObjData::Cell(x) => *x = Value::Null,
             ObjData::Trace(t) => t.clear(),
         }

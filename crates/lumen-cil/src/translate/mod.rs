@@ -86,6 +86,9 @@ struct Translator<'a> {
     ret_kind: Option<Kind>,
     eh: eh::Eh,
     filter: Option<(usize, usize)>,
+    async_body: bool,
+    unhoisted: Vec<u8>,
+    skip: usize,
 }
 
 fn kind_of(rt: &mut Runtime, asm: AsmId, t: &SigType) -> Result<Kind> {
@@ -124,7 +127,17 @@ impl<'a> Translator<'a> {
         for l in &body.locals {
             local_kinds.push(kind_of(rt, asm, l)?);
         }
-        let ret_kind = if sig.returns_value() { Some(kind_of(rt, asm, &sig.ret)?) } else { None };
+        let async_body = crate::async_rt::is_async(rt, mid);
+        let ret_kind = if async_body {
+            match crate::async_rt::body_result(&sig.ret) {
+                Some(t) => Some(kind_of(rt, asm, &t.clone())?),
+                None => None,
+            }
+        } else if sig.returns_value() {
+            Some(kind_of(rt, asm, &sig.ret)?)
+        } else {
+            None
+        };
         let nargs = arg_kinds.len();
         let s = nargs + local_kinds.len();
         let eh = if filter.is_some() { eh::Eh::default() } else { eh::Eh::analyze(rt, asm, &body, s + body.max_stack as usize + 2)? };
@@ -133,6 +146,11 @@ impl<'a> Translator<'a> {
             return Err(format!("{name}: frame too large ({w} registers); wide frames are not supported yet"));
         }
         let leaders = Self::find_leaders(&body);
+        let unhoisted = if async_body {
+            body.locals.iter().enumerate().filter(|(_, t)| matches!(t, SigType::ByRef(_))).map(|(i, _)| (nargs + i) as u8).collect()
+        } else {
+            Vec::new()
+        };
         let n = body.insns.len();
         let nparams = if filter.is_some() { s + 1 } else { nargs };
         let mut label_state = HashMap::new();
@@ -167,10 +185,13 @@ impl<'a> Translator<'a> {
             reachable: true,
             last_def: None,
             max_window: 0,
-            returns: sig.returns_value(),
+            returns: ret_kind.is_some(),
             ret_kind,
             eh,
             filter,
+            async_body,
+            unhoisted,
+            skip: 0,
             body,
         })
     }
@@ -330,3 +351,4 @@ impl<'a> Translator<'a> {
 }
 
 mod ops;
+mod p15;

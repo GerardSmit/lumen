@@ -14,6 +14,8 @@ const TYPE_INTERFACE: u32 = 0x20;
 const FIELD_STATIC: u16 = 0x0010;
 const FIELD_LITERAL: u16 = 0x0040;
 const IMPL_INTERNAL_CALL: u16 = 0x1000;
+const METHOD_PINVOKE_IMPL: u16 = 0x2000;
+const TYPE_BEFORE_FIELD_INIT: u32 = 0x0010_0000;
 
 /// What a call-site token names.
 pub enum Callee {
@@ -153,7 +155,7 @@ impl TypeSystem {
             return Ok(m);
         }
         let id = MethodId(self.methods.len() as u32);
-        let imp = if row.impl_flags & IMPL_INTERNAL_CALL != 0 {
+        let imp = if row.impl_flags & IMPL_INTERNAL_CALL != 0 || row.flags & METHOD_PINVOKE_IMPL != 0 {
             MethodImpl::Internal
         } else if row.rva == 0 {
             MethodImpl::NoBody
@@ -176,6 +178,33 @@ impl TypeSystem {
         Ok(id)
     }
 
+    /// The registry keys of an internal call, most specific first: `module!entry` for a P/Invoke
+    /// or QCall, the signature key `Namespace.Type::name(params)`, and the bare `Namespace.Type::name`.
+    pub fn icall_keys(&self, m: MethodId) -> (Option<String>, String, String) {
+        let md = self.method(m);
+        let native = self.universe.get(md.asm).pinvoke(md.rid).map(|(module, entry)| {
+            let lower = module.to_ascii_lowercase();
+            let module = lower.strip_suffix(".dll").unwrap_or(module);
+            format!("{module}!{entry}")
+        });
+        let bare = format!("{}::{}", self.ty(md.owner).name, md.name);
+        let params: Vec<String> = md.sig.params.iter().map(|p| self.canon(md.asm, p)).collect();
+        (native, format!("{bare}({})", params.join(",")), bare)
+    }
+
+    /// Whether `t` is a framework type with `beforefieldinit`: its `.cctor` runs at the first
+    /// static field access, not at the first call of one of its methods.
+    pub fn initialises_lazily(&self, t: TypeId) -> bool {
+        let Some(def) = self.ty(t).def else { return false };
+        self.is_framework(def.asm) && self.universe.get(def.asm).type_flags(def.rid) & TYPE_BEFORE_FIELD_INIT != 0
+    }
+
+    /// Whether `asm` is part of the shared framework (`System.*`, `Microsoft.*`, `netstandard`).
+    pub fn is_framework(&self, asm: AsmId) -> bool {
+        let name = &self.universe.get(asm).name;
+        name.starts_with("System.") || name.starts_with("Microsoft.") || name == "netstandard" || name == "mscorlib"
+    }
+
     pub fn field_from_def(&mut self, asm: AsmId, rid: u32) -> Result<FieldId> {
         if let Some(&f) = self.field_by_def.get(&(asm, rid)) {
             return Ok(f);
@@ -186,6 +215,27 @@ impl TypeSystem {
             .ok_or_else(|| format!("field {rid} has no owner"))?;
         self.type_from_def(DefRef { asm, rid: owner })?;
         self.field_by_def.get(&(asm, rid)).copied().ok_or_else(|| format!("field {rid} not loaded"))
+    }
+
+    /// The field a `Field` or `MemberRef` token names (a field of another assembly is a `MemberRef`
+    /// whose parent is the declaring type).
+    pub fn resolve_field_ref(&mut self, asm: AsmId, token: Token) -> Result<FieldId> {
+        if token.table() == Some(TableId::Field) {
+            return self.field_from_def(asm, token.rid());
+        }
+        if token.table() != Some(TableId::MemberRef) {
+            return Err(format!("bad field token {:#x}", token.value()));
+        }
+        let a = self.universe.get(asm).clone();
+        let info = a.member_ref(token.rid())?;
+        let type_name = self.token_type_name(asm, info.parent).unwrap_or_default();
+        let d = self
+            .universe
+            .resolve_type(asm, info.parent)
+            .ok_or_else(|| format!("cannot resolve type {type_name} (referenced from {})", a.name))?;
+        let t = self.type_from_def(d)?;
+        let found = self.ty(t).fields.iter().copied().find(|&f| *self.field(f).name == *info.name);
+        found.ok_or_else(|| format!("field not found: {type_name}::{}", info.name))
     }
 
     /// The base type of `t`, loading it (and its assembly) on first use.
@@ -304,7 +354,14 @@ impl TypeSystem {
                             let md = self.method(m);
                             *md.name == *info.name && self.sigs_match(asm, &sig, md.asm, &md.sig)
                         });
-                        found.map(Callee::Method).ok_or_else(|| format!("method not found: {key}"))
+                        found.map(Callee::Method).ok_or_else(|| {
+                            let note = if crate::corelib::framework::selected() == crate::corelib::framework::FrameworkSource::Trimmed {
+                                " (it is not in the trimmed framework)"
+                            } else {
+                                ""
+                            };
+                            format!("method not found: {key}{note}")
+                        })
                     }
                     _ => Err(format!("unsupported member reference parent for {}", info.name)),
                 }
