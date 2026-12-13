@@ -662,7 +662,9 @@ fn mod_proto(k: Option<f64>) -> Value {
             let kc = b.konst(num(k));
             b.abc(Op::ModK, 2, 0, kc as u8);
         }
-        None => b.abc(Op::Mod, 2, 0, 1),
+        None => {
+            b.abc(Op::Mod, 2, 0, 1);
+        }
     }
     b.abc(Op::Return, 2, 2, 0);
     func(build(b))
