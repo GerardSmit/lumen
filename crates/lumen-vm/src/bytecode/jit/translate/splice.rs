@@ -20,6 +20,12 @@ use crate::bytecode::{Lang, Proto};
 const MAX_WORDS: usize = 64;
 const MAX_TOTAL: usize = 192;
 
+/// Splicing is opt-in (`LUMEN_VM_JIT_SPLICE=1`) until it stops costing RayTrace.
+fn splicing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LUMEN_VM_JIT_SPLICE").is_ok_and(|v| v == "1"))
+}
+
 /// A callee to splice in at a call site.
 pub(super) struct Splice<L: Lang> {
     pub q: Rc<Proto<L>>,
@@ -61,7 +67,7 @@ struct Unit<'a, L: Lang> {
 impl<'a, L: Lang> Tr<'a, '_, L> {
     /// The prototype to splice in at the call at `pc`, if the site has one that qualifies.
     pub(super) fn splice_target(&self, pc: usize) -> Option<Splice<L>> {
-        if self.aot || !L::CALL_FEEDBACK || self.outer.is_some() {
+        if self.aot || !L::CALL_FEEDBACK || self.outer.is_some() || !splicing() {
             return None;
         }
         let q = self.p.jit.callee_at::<L>(pc)?;
