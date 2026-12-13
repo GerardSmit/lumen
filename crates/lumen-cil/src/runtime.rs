@@ -245,8 +245,12 @@ impl Runtime {
         if let Some(v) = self.icalls.get(&cache) {
             return Some(v.clone());
         }
+        let md = self.ts.method(m);
+        let short_key = format!("{}::{}{}", self.ts.ty(md.owner).name, md.name, md.sig.short_params());
         let f = crate::corelib::lookup(&sig_key)
-            .or_else(|| crate::corelib::natives::find_for(native.as_deref(), &sig_key, &bare))?;
+            .or_else(|| crate::corelib::natives::find_for(native.as_deref(), &sig_key, &bare))
+            .or_else(|| crate::corelib::natives::find_for(None, &short_key, &bare))
+            .or_else(|| crate::corelib::lookup(&short_key))?;
         let v = Value::Func(alloc(NO_TYPE, ObjData::Native(NativeFn { f, name: cache.as_str().into() })));
         self.icalls.insert(cache, v.clone());
         Some(v)
@@ -272,6 +276,9 @@ impl Runtime {
             }
             Err(e) => {
                 let name = self.ts.method_name(m);
+                if std::env::var_os("LUMEN_CIL_TRACE_ERRORS").is_some() {
+                    eprintln!("cannot run {name}: {e}");
+                }
                 Err(self.exc(RtExc::InvalidProgram(format!("cannot run {name}: {e}"))))
             }
         }

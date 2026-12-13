@@ -259,12 +259,12 @@ impl Host for Cil {
         Err(throw(rt, "System.OverflowException", "big integers have no CIL representation"))
     }
 
-    fn from_str(_: &mut Runtime, s: &str) -> Value {
-        Value::str(s)
+    fn from_str(rt: &mut Runtime, s: &str) -> Value {
+        rt.new_string(s).unwrap_or_else(|e| e)
     }
 
-    fn from_string(_: &mut Runtime, s: String) -> Value {
-        Value::string(s)
+    fn from_string(rt: &mut Runtime, s: String) -> Value {
+        rt.new_string(&s).unwrap_or_else(|e| e)
     }
 
     fn from_bytes(_: &mut Runtime, _: Vec<u8>) -> Value {
