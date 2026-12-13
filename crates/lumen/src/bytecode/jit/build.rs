@@ -51,6 +51,7 @@ use super::helpers::{self, FastArg, Helper, MathFn, StrStatic};
 
 #[path = "call.rs"]
 mod call;
+pub(crate) use call::glob_entry_ir;
 #[path = "inline.rs"]
 mod inline;
 #[path = "inline_fwd.rs"]

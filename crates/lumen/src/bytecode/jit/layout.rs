@@ -899,10 +899,10 @@ pub(crate) fn prop_ic(chunk: &Chunk, cache: u32) -> Option<PropIc> {
 }
 
 /// The [`PropIc`] of a site's cache cells.
-pub(crate) fn prop_ic_of(ways: &[&std::cell::Cell<crate::bytecode::IcState>]) -> Option<PropIc> {
+pub(crate) fn prop_ic_cells(cells: &[std::cell::Cell<crate::bytecode::IcState>]) -> Option<PropIc> {
     let mut ic = PropIc::default();
-    for w in ways {
-        ic.add(&w.get());
+    for c in cells {
+        ic.add(&c.get());
     }
     ic.nonempty()
 }
@@ -1356,7 +1356,7 @@ pub(crate) fn create_ic(chunk: &Chunk, cache: u32) -> Vec<CreateWay> {
     create_ways((0..PROP_IC_WAYS).map_while(|k| chunk.caches.get_allocated(cache as usize + k)))
 }
 
-/// The creation ways among a site's cache cells (see [`CreateWay`]).
+/// The creation ways (see [`CreateWay`]) of a set site's cache cells.
 pub(crate) fn create_ways<'a>(
     cells: impl Iterator<Item = &'a std::cell::Cell<crate::bytecode::IcState>>,
 ) -> Vec<CreateWay> {
@@ -1553,18 +1553,6 @@ pub(crate) fn prop_set_num(
     let droppable = cmp_imm(fb, IntCC::Eq, Type::I32, bad, 0);
     guard(fb, droppable, miss);
     prop_put_num(fb, prop, n);
-}
-
-/// The address of the value word of `v`'s own writable data property through the baked IC
-/// (the guards of [`prop_ref`]).
-pub(crate) fn prop_word_ref(fb: &mut FunctionBuilder, v: IrValue, ic: &PropIc, miss: Block) -> IrValue {
-    let Some(l) = layout() else {
-        always_miss(fb, miss);
-        return fb.iconst(PTR, 0);
-    };
-    let prop = prop_ref_l(fb, l, v, ic, miss);
-    let o = fb.iconst(PTR, l.prop_packed as i64);
-    fb.binary(BinaryOp::Iadd, prop, o)
 }
 
 /// The `Property` of `v`'s own writable data property through the baked IC, with every guard

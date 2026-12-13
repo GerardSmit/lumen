@@ -517,6 +517,10 @@ pub struct NativeCallable {
 pub struct UserCallable {
     pub(crate) func: Rc<Function>,
     pub(crate) env: Env,
+    /// The shared-loop closure a call enters directly, once resolved (null: not yet, or not
+    /// direct). See `bytecode::shared::direct_closure`.
+    #[cfg(feature = "shared-loop")]
+    pub(crate) direct: std::cell::Cell<*const u8>,
 }
 
 #[cfg(feature = "aot-native")]
@@ -552,7 +556,12 @@ impl Callable {
 
     pub(crate) fn user(func: Rc<Function>, env: Env) -> Callable {
         let _mem = crate::memstats::enter_refining(crate::memstats::Cat::Functions);
-        Callable::User(Box::new(UserCallable { func, env }))
+        Callable::User(Box::new(UserCallable {
+            func,
+            env,
+            #[cfg(feature = "shared-loop")]
+            direct: std::cell::Cell::new(std::ptr::null()),
+        }))
     }
 
     pub(crate) fn wrapped_shadow(realm: usize, target: Value) -> Callable {

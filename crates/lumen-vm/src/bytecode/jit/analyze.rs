@@ -137,15 +137,10 @@ pub(crate) fn arith_int<L: Lang>(p: &Proto<L>, spec: &JitSpec, insn: &Insn, kind
     }
 }
 
-/// Whether the read `insn` at `pc` (a `GetIndex` or `GetField`) is taken to produce a number:
-/// it only produced numbers in the interpreter (`Lang::KIND_FEEDBACK`) and neither it nor the
-/// exit after it was widened.
-pub(crate) fn read_typed<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn, widen: &[u32]) -> bool {
-    let next = pc + insn.len as usize;
-    L::KIND_FEEDBACK
-        && p.jit.feedback(next - 1) == super::FB_NUM
-        && widen.binary_search(&(pc as u32)).is_err()
-        && widen.binary_search(&(next as u32)).is_err()
+/// Whether the interpreter saw the read `insn` at `pc` (a `GetIndex` or `GetField`) produce
+/// something other than a number (`Lang::KIND_FEEDBACK`): such a read is not speculated on.
+fn read_mixed<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> bool {
+    L::KIND_FEEDBACK && p.jit.feedback(pc + insn.len as usize - 1) & super::FB_OTHER != 0
 }
 
 /// The integer `v` holds, if the JIT keeps integers unboxed.
@@ -305,7 +300,7 @@ fn flow<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> (Vec<usize>, bool) {
                 (s, false)
             }
             ExtJit::LeafBranch { branch, .. } => (vec![next, branch], false),
-            ExtJit::Int32 { .. } | ExtJit::Equal { .. } | ExtJit::Pass { .. } | ExtJit::Leaf { .. } => (vec![next], false),
+            ExtJit::Int32 { .. } | ExtJit::Equal { .. } | ExtJit::Pass { .. } | ExtJit::Leaf { .. } | ExtJit::LeafRead { .. } => (vec![next], false),
         };
     };
     let target = insn.target(pc);
@@ -457,6 +452,44 @@ fn insn_pc_after(insn: &Insn) -> usize {
     insn.aux2 as usize
 }
 
+/// The pc of the instruction consuming the value a `GetIndex` / `GetField` at `pc` leaves in
+/// `R(A)` as a number: the first later instruction of its straight-line run that reads it
+/// (following moves), when that is arithmetic, a numeric comparison or an int32 extension op. Such a read is speculated to
+/// yield a number (an unboxed `Num` web); native code exits after the read when it does not.
+pub(crate) fn num_reader<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn, n: usize) -> Option<usize> {
+    let mut r = insn.a();
+    let mut q = pc + insn.len as usize;
+    for _ in 0..8 {
+        let i = p.insn(q)?;
+        let reads = uses(p, &i, n).contains(r);
+        match i.op() {
+            Some(Op::Move) if reads => r = i.a(),
+            Some(op) if reads => {
+                return matches!(
+                    op,
+                    Op::Add | Op::Sub | Op::Mul | Op::Div | Op::IDiv | Op::Mod | Op::Pow | Op::AddK | Op::SubK
+                        | Op::MulK | Op::DivK | Op::IDivK | Op::ModK | Op::PowK | Op::Neg | Op::Lt | Op::Le | Op::Gt
+                        | Op::Ge | Op::JumpIfLt | Op::JumpIfLe | Op::JumpIfGt | Op::JumpIfGe
+                )
+                .then_some(q);
+            }
+            Some(op) => {
+                if i.a() == r || op.info().flags & (flags::JUMP | flags::TERM | flags::CALL) != 0 {
+                    return None;
+                }
+            }
+            None => {
+                return match L::jit_ext(&i) {
+                    ExtJit::Int32 { x, y, .. } => (x as usize == r || y as usize == r).then_some(q),
+                    _ => None,
+                };
+            }
+        }
+        q += i.len as usize;
+    }
+    None
+}
+
 /// Registers an instruction reads (of an [`Analysis`]).
 pub(crate) fn uses<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> RegSet {
     use_kill(p, insn, n).0
@@ -486,6 +519,10 @@ fn writes<L: Lang>(
                 ..
             }
             | ExtJit::LeafBranch {
+                writes: Some((first, count)),
+                ..
+            }
+            | ExtJit::LeafRead {
                 writes: Some((first, count)),
                 ..
             } => {
@@ -549,11 +586,15 @@ fn writes<L: Lang>(
             let k = if op == Op::LoadK { insn.du() } else { insn.aux as usize };
             out.push((a, const_kind::<L>(spec, &p.consts[k])));
         }
-        Op::GetIndex | Op::GetField => {
-            let typed = speculate && read_typed(p, pc, insn, widen);
-            out.push((a, if typed { Kind::Num } else { Kind::Boxed }));
+        Op::GetIndex | Op::GetField
+            if speculate
+                && !widened
+                && !read_mixed(p, pc, insn)
+                && num_reader(p, pc, insn, n).is_some_and(|q| widen.binary_search(&(q as u32)).is_err()) =>
+        {
+            out.push((a, Kind::Num))
         }
-        Op::GetUpval | Op::GetUpvalCell | Op::NewCell | Op::GetCell | Op::NewClosure | Op::GetGlobal
+        Op::GetUpval | Op::GetUpvalCell | Op::NewCell | Op::GetCell | Op::NewClosure | Op::GetGlobal | Op::GetIndex | Op::GetField
         | Op::Len | Op::Concat => out.push((a, Kind::Boxed)),
         Op::Method => boxed_range(out, a, a + 2),
         Op::Add | Op::Sub | Op::Mul | Op::Div | Op::IDiv | Op::Mod | Op::Pow | Op::AddK | Op::SubK
