@@ -9,6 +9,7 @@ pub mod class;
 pub mod cli;
 pub mod compile;
 pub mod format;
+pub mod host;
 pub mod lang;
 pub mod lexer;
 pub mod obj;

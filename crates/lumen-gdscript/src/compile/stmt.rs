@@ -6,7 +6,7 @@ use lumen_vm::bytecode::{Label, Op};
 
 use super::expr::{simple_builtin, Name};
 use super::{CResult, Compiler, Line, Local, LoopCtx};
-use crate::ast::{self, BinOp, Expr, ExprKind, Pattern, Stmt, StmtKind};
+use crate::ast::{self, BinOp, Expr, ExprKind, Lit, Pattern, Stmt, StmtKind};
 use crate::lang::ext;
 use crate::ops;
 use crate::types::{self, TypeSpec};
@@ -15,6 +15,7 @@ use crate::value::{vt, Value};
 impl Compiler<'_> {
     pub(super) fn block(&mut self, body: &[Stmt]) -> CResult<()> {
         self.open_scope();
+        let base = self.f().top;
         let mut ok = true;
         let mut returned = false;
         for s in body {
@@ -28,7 +29,7 @@ impl Compiler<'_> {
             if self.stmt(s).is_err() {
                 ok = false;
             }
-            let live = self.live_top();
+            let live = self.live_top().max(base);
             self.f().top = live;
             if matches!(s.kind, StmtKind::Return(_)) {
                 returned = true;
@@ -42,7 +43,7 @@ impl Compiler<'_> {
         }
     }
 
-    fn short_name(&mut self) -> String {
+    pub(super) fn short_name(&mut self) -> String {
         let n = self.f().name.clone();
         n.rsplit('.').next().unwrap_or(&n).to_string()
     }
@@ -51,8 +52,7 @@ impl Compiler<'_> {
     fn live_top(&mut self) -> u8 {
         let f = self.f();
         let base = f.locals.iter().map(|l| l.reg + 1).max().unwrap_or(0);
-        let params = f.nparams;
-        base.max(params)
+        base.max(f.nparams).max(f.pinned)
     }
 
     pub(super) fn open_scope(&mut self) {
@@ -93,6 +93,11 @@ impl Compiler<'_> {
                 let mut ty = self.static_type_of_value(&v);
                 if let Some(t) = &c.ty {
                     if let Some(t) = self.resolve_type(t, self.cur) {
+                        if matches!(t, TypeSpec::Array(_) | TypeSpec::Dict(..)) {
+                            if let Ok(c) = ops::coerce(self.rt, v.clone(), &t, ops::Coerce::Literal) {
+                                v = c;
+                            }
+                        }
                         if let TypeSpec::Builtin(id) = t {
                             if v.type_id() != id && ops::can_convert_strict(v.type_id(), id) {
                                 v = ops::convert_to(self.rt, &v, id).unwrap_or(v);
@@ -181,8 +186,31 @@ impl Compiler<'_> {
                         if void {
                             let t = self.peek_type(e);
                             if !matches!(t, TypeSpec::Void) {
-                                self.error(s.line, "A void function cannot return a value.");
-                                return Err(());
+                                let callee = match &e.kind {
+                                    ExprKind::Call { callee, .. } => match &callee.kind {
+                                        ExprKind::Ident(n) => Some(n.clone()),
+                                        ExprKind::Attr { name, .. } => Some(name.clone()),
+                                        _ => None,
+                                    },
+                                    _ => None,
+                                };
+                                match callee {
+                                    Some(c) if t.is_variant() => {
+                                        let me = self.short_name();
+                                        self.warn(s.line, "UNSAFE_VOID_RETURN", format!("The method \"{me}()\" returns \"void\" but it's trying to return a call to \"{c}()\" that can't be ensured to also be \"void\"."));
+                                        let mark = self.f().top;
+                                        self.expr(e)?;
+                                        self.f().top = mark;
+                                        let r = self.alloc();
+                                        self.f().b.abc(Op::LoadNil, r, 0, 0);
+                                        self.f().b.abc(Op::Return, r, 2, 0);
+                                        return Ok(());
+                                    }
+                                    _ => {
+                                        self.error(s.line, "A void function cannot return a value.");
+                                        return Err(());
+                                    }
+                                }
                             }
                         }
                         let (r, t) = self.expr(e)?;
@@ -237,7 +265,7 @@ impl Compiler<'_> {
                 if let Some(v) = self.const_eval(cond, false) {
                     if ops::truthy(&v) {
                         self.warn(s.line, "ASSERT_ALWAYS_TRUE", "Assert statement is redundant because the expression is always true.".into());
-                    } else {
+                    } else if !matches!(cond.kind, ExprKind::Lit(Lit::Bool(_))) {
                         self.warn(s.line, "ASSERT_ALWAYS_FALSE", "Assert statement will raise an error because the expression is always false.".into());
                     }
                 }
@@ -294,7 +322,7 @@ impl Compiler<'_> {
                 Ok(())
             }
             ExprKind::Ternary { .. } => {
-                self.warn(line, "STANDALONE_TERNARY", "Standalone ternary operator: the return value is being discarded.".into());
+                self.warn(line, "STANDALONE_TERNARY", "Standalone ternary operator (the return value is being discarded).".into());
                 let r = self.alloc();
                 self.expr_to(e, r)?;
                 Ok(())
@@ -418,7 +446,12 @@ impl Compiler<'_> {
                         let t = self.binop_regs(op, c, rb, dst, &TypeSpec::Variant, &tb);
                         Ok((dst, t))
                     }
-                    None => self.expr(&combined),
+                    None => {
+                        self.assign_op = true;
+                        let r = self.expr(&combined);
+                        self.assign_op = false;
+                        r
+                    }
                 }
             }
         }
@@ -824,6 +857,7 @@ impl Compiler<'_> {
         let _ = line;
         let subj = self.alloc();
         self.expr_to(subject, subj)?;
+        let pinned = std::mem::replace(&mut self.f().pinned, subj + 1);
         let mut ends = Vec::new();
         let mut res = Ok(());
         let mut wildcard_seen = false;
@@ -879,6 +913,7 @@ impl Compiler<'_> {
         for l in ends {
             self.f().b.here(l).map_err(|_| ())?;
         }
+        self.f().pinned = pinned;
         res
     }
 

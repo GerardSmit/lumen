@@ -98,7 +98,7 @@ pub mod packed_methods {
         let mut xs = values(&p.0);
         xs.push(value);
         rebuild(rt, &p.0, &xs)?;
-        Ok(true)
+        Ok(false)
     }
     #[op]
     pub fn append(rt: &mut GdCtx, p: PackedArg, value: Value) -> R<bool> {

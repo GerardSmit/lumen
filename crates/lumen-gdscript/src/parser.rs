@@ -330,7 +330,7 @@ impl Parser {
                         }
                         "abstract" => {
                             // `@abstract` before `class_name` / `extends` or a function.
-                            if self.is_kw(Kw::Func) || self.is_kw(Kw::Static) {
+                            if self.is_kw(Kw::Func) || self.is_kw(Kw::Static) || self.is_kw(Kw::Class) {
                                 self.pending_annotations.push(a);
                                 break;
                             }
@@ -2048,7 +2048,7 @@ impl Parser {
                 self.bump();
                 self.bump();
                 let v = self.expr_after("Expected expression as dictionary value.")?;
-                items.push((Expr::new(ExprKind::Lit(Lit::Str(n.into())), line, col), v));
+                items.push((Expr::new(ExprKind::Lit(Lit::StrName(n.into())), line, col), v));
             } else {
                 let k = self.expr()?;
                 self.check_error()?;

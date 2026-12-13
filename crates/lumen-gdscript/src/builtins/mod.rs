@@ -151,11 +151,6 @@ pub fn global_constant(name: &str) -> Option<Value> {
         "NAN" => Value::Float(f64::NAN),
         "TYPE_MAX" => Value::Int(vt::MAX),
         "OK" => Value::Int(0),
-        "FAILED" => Value::Int(1),
-        "ERR_UNAVAILABLE" => Value::Int(2),
-        "ERR_INVALID_PARAMETER" => Value::Int(31),
-        "ERR_INVALID_DATA" => Value::Int(30),
-        "ERR_DOES_NOT_EXIST" => Value::Int(33),
         "CONNECT_DEFERRED" => Value::Int(1),
         "CONNECT_PERSIST" => Value::Int(2),
         "CONNECT_ONE_SHOT" => Value::Int(4),
@@ -172,23 +167,18 @@ pub fn global_constant(name: &str) -> Option<Value> {
         "METHOD_FLAG_OBJECT_CORE" => Value::Int(64),
         "METHOD_FLAG_VIRTUAL_REQUIRED" => Value::Int(128),
         "METHOD_FLAGS_DEFAULT" => Value::Int(1),
-        "SIDE_LEFT" => Value::Int(0),
-        "SIDE_TOP" => Value::Int(1),
-        "SIDE_RIGHT" => Value::Int(2),
-        "SIDE_BOTTOM" => Value::Int(3),
+        "CLOCKWISE" => Value::Int(0),
+        "COUNTERCLOCKWISE" => Value::Int(1),
         "HORIZONTAL" => Value::Int(0),
         "VERTICAL" => Value::Int(1),
-        "OP_EQUAL" => Value::Int(0),
-        "OP_NOT_EQUAL" => Value::Int(1),
-        "OP_LESS" => Value::Int(2),
-        "OP_LESS_EQUAL" => Value::Int(3),
-        "OP_GREATER" => Value::Int(4),
-        "OP_GREATER_EQUAL" => Value::Int(5),
-        "OP_ADD" => Value::Int(6),
-        "OP_SUBTRACT" => Value::Int(7),
-        "OP_MULTIPLY" => Value::Int(8),
-        "OP_DIVIDE" => Value::Int(9),
         n => {
+            for (prefix, names) in ENUM_TABLES {
+                if let Some(rest) = n.strip_prefix(prefix) {
+                    if let Some(i) = names.iter().position(|x| *x == rest) {
+                        return Some(Value::Int(i as i64));
+                    }
+                }
+            }
             if let Some(t) = n.strip_prefix("TYPE_") {
                 let i = vt::NAMES.iter().position(|x| type_const_name(x) == t)?;
                 return Some(Value::Int(i as i64));
@@ -236,8 +226,8 @@ pub const PROPERTY_HINTS: &[&str] = &[
     "LAYERS_3D_RENDER", "LAYERS_3D_PHYSICS", "LAYERS_3D_NAVIGATION", "FILE", "DIR", "GLOBAL_FILE", "GLOBAL_DIR", "RESOURCE_TYPE", "MULTILINE_TEXT",
     "EXPRESSION", "PLACEHOLDER_TEXT", "COLOR_NO_ALPHA", "OBJECT_ID", "TYPE_STRING", "NODE_PATH_TO_EDITED_NODE", "OBJECT_TOO_BIG",
     "NODE_PATH_VALID_TYPES", "SAVE_FILE", "GLOBAL_SAVE_FILE", "INT_IS_OBJECTID", "INT_IS_POINTER", "ARRAY_TYPE", "LOCALE_ID", "LOCALIZABLE_STRING",
-    "NODE_TYPE", "HIDE_QUATERNION_EDIT", "PASSWORD", "LAYERS_AVOIDANCE", "DICTIONARY_TYPE", "TOOL_BUTTON", "ONESHOT", "GROUP_ENABLE", "INPUT_NAME",
-    "FILE_PATH", "MAX",
+    "NODE_TYPE", "HIDE_QUATERNION_EDIT", "PASSWORD", "LAYERS_AVOIDANCE", "DICTIONARY_TYPE", "TOOL_BUTTON", "ONESHOT", "NO_NODEPATH", "GROUP_ENABLE",
+    "INPUT_NAME", "FILE_PATH", "AUDIO_BUS", "MAX",
 ];
 
 fn property_usage(n: &str) -> Option<i64> {
@@ -384,7 +374,7 @@ pub fn class_native(rt: &mut Runtime, g: &Gc<Obj>, name: &str) -> Option<Value> 
     }
     if let Some(h) = &k.host {
         if let Some(f) = h.statics.get(name) {
-            return Some(f.clone());
+            return Some(rt.native(name, drop_receiver, vec![f.clone()]));
         }
     }
     if let Some(f) = static_builtin(rt, &k.name, name) {
@@ -395,6 +385,12 @@ pub fn class_native(rt: &mut Runtime, g: &Gc<Obj>, name: &str) -> Option<Value> 
         return script_native(rt, name);
     }
     None
+}
+
+/// A static function called as a method of its class: the class (argument 0) is dropped.
+fn drop_receiver(rt: &mut Runtime, args: &[Value]) -> R<Value> {
+    let ups = rt.callee_upvals();
+    rt.call_fn(&ups[0], args.get(1..).unwrap_or(&[]))
 }
 
 fn class_new(rt: &mut Runtime, args: &[Value]) -> R<Value> {
@@ -571,4 +567,75 @@ pub fn can_cast(from: i64, to: i64) -> bool {
 
 pub fn convert_any(rt: &mut Runtime, v: &Value, to: i64) -> R<Value> {
     ops::convert_to(rt, v, to)
+}
+
+/// `@GlobalScope` enums whose values count up from 0: (constant prefix, value names).
+const ENUM_TABLES: &[(&str, &[&str])] = &[
+    ("SIDE_", &["LEFT", "TOP", "RIGHT", "BOTTOM"]),
+    ("CORNER_", &["TOP_LEFT", "TOP_RIGHT", "BOTTOM_RIGHT", "BOTTOM_LEFT"]),
+    ("HORIZONTAL_ALIGNMENT_", &["LEFT", "CENTER", "RIGHT", "FILL"]),
+    ("VERTICAL_ALIGNMENT_", &["TOP", "CENTER", "BOTTOM", "FILL"]),
+    ("EULER_ORDER_", &["XYZ", "XZY", "YXZ", "YZX", "ZXY", "ZYX"]),
+    (
+        "OP_",
+        &[
+            "EQUAL", "NOT_EQUAL", "LESS", "LESS_EQUAL", "GREATER", "GREATER_EQUAL", "ADD", "SUBTRACT", "MULTIPLY", "DIVIDE", "NEGATE", "POSITIVE", "MODULE",
+            "POWER", "SHIFT_LEFT", "SHIFT_RIGHT", "BIT_AND", "BIT_OR", "BIT_XOR", "BIT_NEGATE", "AND", "OR", "XOR", "NOT", "IN", "MAX",
+        ],
+    ),
+    (
+        "",
+        &[
+            "OK", "FAILED", "ERR_UNAVAILABLE", "ERR_UNCONFIGURED", "ERR_UNAUTHORIZED", "ERR_PARAMETER_RANGE_ERROR", "ERR_OUT_OF_MEMORY", "ERR_FILE_NOT_FOUND",
+            "ERR_FILE_BAD_DRIVE", "ERR_FILE_BAD_PATH", "ERR_FILE_NO_PERMISSION", "ERR_FILE_ALREADY_IN_USE", "ERR_FILE_CANT_OPEN", "ERR_FILE_CANT_WRITE",
+            "ERR_FILE_CANT_READ", "ERR_FILE_UNRECOGNIZED", "ERR_FILE_CORRUPT", "ERR_FILE_MISSING_DEPENDENCIES", "ERR_FILE_EOF", "ERR_CANT_OPEN", "ERR_CANT_CREATE",
+            "ERR_QUERY_FAILED", "ERR_ALREADY_IN_USE", "ERR_LOCKED", "ERR_TIMEOUT", "ERR_CANT_CONNECT", "ERR_CANT_RESOLVE", "ERR_CONNECTION_ERROR",
+            "ERR_CANT_ACQUIRE_RESOURCE", "ERR_CANT_FORK", "ERR_INVALID_DATA", "ERR_INVALID_PARAMETER", "ERR_ALREADY_EXISTS", "ERR_DOES_NOT_EXIST",
+            "ERR_DATABASE_CANT_READ", "ERR_DATABASE_CANT_WRITE", "ERR_COMPILATION_FAILED", "ERR_METHOD_NOT_FOUND", "ERR_LINK_FAILED", "ERR_SCRIPT_FAILED",
+            "ERR_CYCLIC_LINK", "ERR_INVALID_DECLARATION", "ERR_DUPLICATE_SYMBOL", "ERR_PARSE_ERROR", "ERR_BUSY", "ERR_SKIP", "ERR_HELP", "ERR_BUG",
+            "ERR_PRINTER_ON_FIRE",
+        ],
+    ),
+];
+
+/// Names of `@GlobalScope` enum types (their values are plain `int`s here).
+pub fn is_global_enum(name: &str) -> bool {
+    matches!(
+        name,
+        "Side"
+            | "Corner"
+            | "Orientation"
+            | "ClockDirection"
+            | "HorizontalAlignment"
+            | "VerticalAlignment"
+            | "InlineAlignment"
+            | "EulerOrder"
+            | "Key"
+            | "KeyModifierMask"
+            | "KeyLocation"
+            | "MouseButton"
+            | "MouseButtonMask"
+            | "JoyButton"
+            | "JoyAxis"
+            | "MIDIMessage"
+            | "Error"
+            | "PropertyHint"
+            | "PropertyUsageFlags"
+            | "MethodFlags"
+    )
+}
+
+/// The Callable for a global utility function value (`var f = absf`).
+pub fn utility_callable(name: &str, f: Value) -> Value {
+    const GDSCRIPT: &[&str] = &[
+        "Color8", "assert", "char", "convert", "dict_to_inst", "get_stack", "inst_to_dict", "is_instance_of", "len", "load",
+        "ord", "preload", "print_debug", "print_stack", "range", "type_exists",
+    ];
+    match &f {
+        Value::Func(_) => {
+            let scope = if GDSCRIPT.contains(&name) { "@GDScript" } else { "@GlobalScope" };
+            ops::new_callable(CallableObj::Native { func: f, this: None, name: format!("{scope}::{name}").as_str().into() })
+        }
+        _ => f,
+    }
 }

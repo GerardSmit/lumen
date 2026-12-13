@@ -79,7 +79,7 @@ pub fn compile_script(rt: &mut Runtime, path: &str, src: &str) -> Result<Loaded,
     let parsed = parser::parse(src).map_err(|e| LoadError { kind: ErrorKind::Parser, errors: vec![(e.line, e.msg)] })?;
     let mut c = Compiler::new(rt, path, parsed.ignored.clone());
     c.warnings = parsed.warnings.clone();
-    if src.trim().is_empty() {
+    if src.lines().all(|l| { let l = l.trim(); l.is_empty() || l.starts_with('#') }) {
         c.warn(1, "EMPTY_FILE", "Empty script file.".into());
     }
     let class = c.compile_main(Rc::new(parsed.class));
@@ -219,6 +219,8 @@ struct FnState {
     b: Builder<Runtime>,
     /// Registers below the locals: `self`, the parameters and the hidden argument count.
     nparams: u8,
+    /// Registers below this hold temporaries that outlive statements (a `match` subject).
+    pinned: u8,
     locals: Vec<Local>,
     scopes: Vec<usize>,
     top: u8,
@@ -242,6 +244,8 @@ struct FnState {
 
 pub struct Compiler<'r> {
     rt: &'r mut Runtime,
+    /// The binary expression being compiled is a compound assignment (`a += b`).
+    assign_op: bool,
     path: Rc<str>,
     errors: Vec<(Line, String)>,
     warnings: Vec<Warning>,
@@ -261,6 +265,7 @@ impl<'r> Compiler<'r> {
         let file_name: Rc<str> = path.rsplit('/').next().unwrap_or(&path).into();
         Compiler {
             rt,
+            assign_op: false,
             path: path.into(),
             errors: Vec::new(),
             warnings: Vec::new(),
@@ -277,8 +282,7 @@ impl<'r> Compiler<'r> {
     }
 
     fn warn(&mut self, line: Line, code: &'static str, msg: String) {
-        let lc = code.to_ascii_lowercase();
-        if self.ignored.iter().any(|(c, a, b)| *c == lc && line >= *a && line <= *b) {
+        if self.ignored.iter().any(|(c, a, b)| c.eq_ignore_ascii_case(code) && line >= *a && line <= *b) {
             return;
         }
         if self.warnings.iter().any(|w| w.line == line && w.code == code && w.msg == msg) {
@@ -304,7 +308,43 @@ impl<'r> Compiler<'r> {
         if !self.errors.is_empty() {
             return None;
         }
+        self.link_inherited();
         Some(self.classes[id].obj.clone())
+    }
+
+    /// Inherited methods were copied from the bases before their bodies were compiled: point
+    /// them at the compiled functions (bases first).
+    fn link_inherited(&mut self) {
+        let objs: Vec<Gc<Obj>> = self.classes.iter().map(|c| c.obj.clone()).collect();
+        let depth = |g: &Gc<Obj>| {
+            let mut d = 0;
+            // SAFETY: as above.
+            let mut c = unsafe { class_ref(g) }.base.clone();
+            while let Some(b) = c {
+                d += 1;
+                c = unsafe { class_ref(&b) }.base.clone();
+            }
+            d
+        };
+        let mut order: Vec<usize> = (0..objs.len()).collect();
+        order.sort_by_key(|&i| depth(&objs[i]));
+        for i in order {
+            // SAFETY: as above.
+            let Some(base) = unsafe { class_ref(&objs[i]) }.base.clone() else { continue };
+            let inherited = unsafe { class_ref(&base) }.methods.clone();
+            let own: std::collections::HashSet<Rc<str>> =
+                self.classes[i].ast.members.iter().filter_map(|m| match m { Member::Func(f) => f.name.clone(), _ => None }).collect();
+            let mut o = objs[i].borrow_mut();
+            if let ObjKind::Class(k) = &mut o.kind {
+                for (n, m) in k.methods.iter_mut() {
+                    if !own.contains(n) {
+                        if let Some(b) = inherited.get(n) {
+                            *m = b.clone();
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Create the class object and record the names of its members (recursively for inner
@@ -347,6 +387,9 @@ impl<'r> Compiler<'r> {
                     let prefix: Rc<str> = format!("{}{}.", self.classes[id].prefix, iname).into();
                     let iid = self.declare_class(inner.clone(), iname.clone(), Some(id), prefix, false);
                     let io = self.classes[iid].obj.clone();
+                    if let ObjKind::Class(k) = &mut self.classes[id].obj.borrow_mut().kind {
+                        k.constants.insert(iname.clone(), Value::Class(io.clone()));
+                    }
                     self.classes[id].consts.insert(iname.clone(), ConstState::Done(Value::Class(io.clone()), TypeSpec::Meta(io)));
                     self.classes[id].declared.insert(iname, inner.line);
                 }
@@ -694,11 +737,11 @@ impl<'r> Compiler<'r> {
             self.untyped_warning(v.line, "Variable", &v.name);
         }
         for a in &v.annotations {
-            if &*a.name == "@onready" && !self.is_node_class(&obj) {
+            if &*a.name == "onready" && !self.is_node_class(&obj) {
                 self.error(a.line, "\"@onready\" can only be used in classes that inherit \"Node\".");
             }
-            if a.name.starts_with("@export") && v.is_static {
-                self.error(a.line, format!("Annotation \"{}\" cannot be applied to a static variable.", a.name));
+            if a.name.starts_with("export") && v.is_static {
+                self.error(a.line, format!("Annotation \"@{}\" cannot be applied to a static variable.", a.name));
             }
         }
         let mut o = obj.borrow_mut();
@@ -841,6 +884,11 @@ impl<'r> Compiler<'r> {
                     Some(mut v) => {
                         let st = self.static_type_of_value(&v);
                         if let Some(t) = &declared {
+                            if matches!(t, TypeSpec::Array(_) | TypeSpec::Dict(..)) {
+                                if let Ok(c) = crate::ops::coerce(self.rt, v.clone(), t, crate::ops::Coerce::Literal) {
+                                    v = c;
+                                }
+                            }
                             if !t.is_variant() && !crate::ops::type_matches(self.rt, &v, t) {
                                 if let TypeSpec::Builtin(id2) = t {
                                     if crate::ops::can_convert_strict(v.type_id(), *id2) {
@@ -942,6 +990,12 @@ impl<'r> Compiler<'r> {
                 }
                 return Some(TypeSpec::Builtin(i));
             }
+        }
+        if (t.path.len() == 1 && crate::builtins::is_global_enum(first))
+            || (t.path.len() == 2 && first == "Variant" && matches!(&*t.path[1], "Type" | "Operator"))
+            || (t.path.len() == 2 && &*t.path[1] == "Axis" && first.starts_with("Vector"))
+        {
+            return Some(types::INT);
         }
         // Scoped names: local constants, class members along the outer chain, globals.
         let mut cur = self.lookup_type_root(first, id)?;
@@ -1138,6 +1192,7 @@ impl<'r> Compiler<'r> {
         FnState {
             b,
             nparams,
+            pinned: 0,
             locals: Vec::new(),
             scopes: vec![0],
             top: nparams,
@@ -1168,7 +1223,7 @@ impl<'r> Compiler<'r> {
         self.handler_prologue();
         for v in vars {
             let Some(init) = &v.value else { continue };
-            if v.annotations.iter().any(|a| &*a.name == "@onready") {
+            if v.annotations.iter().any(|a| &*a.name == "onready") {
                 continue;
             }
             self.f().b.line(v.line);
@@ -1394,8 +1449,9 @@ impl<'r> Compiler<'r> {
                 self.f().b.line(p.line);
                 let dt = self.expr_to(d, reg)?;
                 self.check_assign(p.line, &dt, &ty, Some(d));
-                if !ty.is_variant() && !types::assignable(&dt, &ty) {
-                    self.emit_coerce(reg, &ty, false);
+                let literal = matches!(d.kind, ExprKind::Array(_) | ExprKind::Dict(_));
+                if !ty.is_variant() && (literal || !types::assignable(&dt, &ty)) {
+                    self.emit_coerce(reg, &ty, literal);
                 }
                 let done = self.f().b.jump(Op::Jump, 0);
                 self.f().b.here(skip).map_err(|_| ())?;
@@ -1481,7 +1537,12 @@ impl<'r> Compiler<'r> {
             locals: debug_locals,
         };
         match b.finish(data) {
-            Ok(p) => Some(p),
+            Ok(p) => {
+                if std::env::var_os("LUMEN_GD_DISASM").is_some() {
+                    eprintln!("{}", p.disassemble());
+                }
+                Some(p)
+            }
             Err(e) => {
                 self.error(f.map_or(1, |f| f.line), format!("internal compiler error: {e}"));
                 None
@@ -1490,6 +1551,12 @@ impl<'r> Compiler<'r> {
     }
 
     // ---- helpers ---------------------------------------------------------------------------------
+
+    /// The class of the code being compiled (a function's class, or the class whose members
+    /// are being resolved).
+    fn cur_class(&self) -> usize {
+        self.funcs.last().map_or(self.cur, |f| f.class)
+    }
 
     fn f(&mut self) -> &mut FnState {
         self.funcs.last_mut().expect("no function")
@@ -1540,7 +1607,7 @@ impl<'r> Compiler<'r> {
     fn check_shadow(&mut self, name: &str, line: Line, what: &str) {
         let _ = what;
         let cur = self.cur;
-        if self.classes[cur].declared.contains_key(name) && !self.f().is_lambda {
+        if self.classes[cur].declared.contains_key(name) && (what == "parameter" || !self.f().is_lambda) {
             let kind = self.member_kind(cur, name);
             let mline = self.classes[cur].declared[name];
             self.warn(
@@ -1597,7 +1664,7 @@ impl<'r> Compiler<'r> {
 }
 
 fn what_word(w: &str) -> &str {
-    w
+    if w == "parameter" { "function parameter" } else { w }
 }
 
 pub fn path_display(p: &str) -> String {
@@ -1637,7 +1704,7 @@ fn enum_expr(e: &ast::EnumDecl) -> Expr {
     let mut prev: Option<Expr> = None;
     for (name, val, l) in &e.values {
         let v = match val {
-            Some(v) => v.clone(),
+            Some(v) => subst_idents(v, &entries),
             None => match &prev {
                 None => Expr::new(ExprKind::Lit(ast::Lit::Int(0)), *l, 0),
                 Some(p) => Expr::new(ExprKind::Binary(ast::BinOp::Add, Box::new(p.clone()), Box::new(Expr::new(ExprKind::Lit(ast::Lit::Int(1)), *l, 0))), *l, 0),
@@ -1647,6 +1714,22 @@ fn enum_expr(e: &ast::EnumDecl) -> Expr {
         entries.push((Expr::new(ExprKind::Lit(ast::Lit::Str(name.clone())), *l, 0), v));
     }
     Expr::new(ExprKind::Call { callee: Box::new(Expr::new(ExprKind::Ident("@enum".into()), line, 0)), args: vec![Expr::new(ExprKind::Dict(entries), line, 0)] }, line, 0)
+}
+
+/// `e` with references to earlier members of the same enum replaced by their values.
+fn subst_idents(e: &Expr, earlier: &[(Expr, Expr)]) -> Expr {
+    let sub = |x: &Expr| Box::new(subst_idents(x, earlier));
+    let kind = match &e.kind {
+        ExprKind::Ident(n) => {
+            let found = earlier.iter().rev().find(|(k, _)| matches!(&k.kind, ExprKind::Lit(ast::Lit::Str(s)) if s == n));
+            return found.map_or_else(|| e.clone(), |(_, v)| v.clone());
+        }
+        ExprKind::Binary(op, a, b) => ExprKind::Binary(*op, sub(a), sub(b)),
+        ExprKind::Unary(op, a) => ExprKind::Unary(*op, sub(a)),
+        ExprKind::Ternary { cond, then, other } => ExprKind::Ternary { cond: sub(cond), then: sub(then), other: sub(other) },
+        _ => return e.clone(),
+    };
+    Expr::new(kind, e.line, e.col)
 }
 
 pub fn signature_text(m: &MethodInfo) -> String {

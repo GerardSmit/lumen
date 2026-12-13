@@ -1663,14 +1663,7 @@ impl Lang for Runtime {
             ext::MKCALLABLE => {
                 let name = cx.proto.consts[aux() as usize].clone();
                 let f = th.slot(b).clone();
-                let v = match &f {
-                    Value::Func(_) => ops::new_callable(CallableObj::Native {
-                        func: f,
-                        this: None,
-                        name: format!("@GlobalScope::{}", name.as_text().unwrap_or("")).as_str().into(),
-                    }),
-                    _ => f,
-                };
+                let v = crate::builtins::utility_callable(name.as_text().unwrap_or(""), f);
                 th.set_slot(a, v);
             }
             op => return Err(self.vm_error(VmError::BadOp(op))),

@@ -263,7 +263,7 @@ pub fn deep_eq(a: &Value, b: &Value) -> bool {
                 return true;
             }
             let (xs, ys) = (with_array(x, |a| a.items.clone()), with_array(y, |a| a.items.clone()));
-            xs.len() == ys.len() && xs.iter().zip(&ys).all(|(p, q)| variant_eq(p, q))
+            xs.len() == ys.len() && xs.iter().zip(&ys).all(|(p, q)| elem_eq(p, q))
         }
         (Value::Dict(x), Value::Dict(y)) => {
             if Gc::ptr_eq(x, y) {
@@ -889,6 +889,7 @@ pub fn can_convert_strict(from: i64, to: i64) -> bool {
         NODE_PATH => matches!(from, STRING),
         ARRAY => packed(from),
         t if packed(t) => from == ARRAY,
+        COLOR => matches!(from, STRING | INT),
         _ => crate::bind::host_can_convert(from, to),
     }
 }
@@ -1041,5 +1042,13 @@ impl Coerce {
     fn typed_container_msg(self, from: &str, to: &str) -> String {
         format!("Trying to assign an array of type \"{from}\" to a variable of type \"{to}\".")
             .replace("an array of type \"Dictionary", "a dictionary of type \"Dictionary")
+    }
+}
+
+/// Element equality inside containers: like `==`, but a String never equals a StringName.
+fn elem_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Str(_), Value::StrName(_)) | (Value::StrName(_), Value::Str(_)) => false,
+        _ => variant_eq(a, b),
     }
 }

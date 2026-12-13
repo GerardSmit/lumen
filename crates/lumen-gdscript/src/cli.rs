@@ -79,6 +79,7 @@ fn declared_class_name(src: &str) -> Option<String> {
 
 /// Point the runtime's loader at `root` (as `res://`) and register its global classes.
 pub fn setup_project(rt: &mut Runtime, root: &Path) {
+    crate::host::install(rt);
     let root = root.to_path_buf();
     for rel in scripts_below(&root) {
         if let Ok(src) = std::fs::read_to_string(root.join(&rel)) {
@@ -145,7 +146,9 @@ pub fn godot_test(root: &Path, rel: &str) -> String {
     rt.scripts.insert(key, loaded.class.clone());
     rt.had_error = false;
     compile::run_static_init(&mut rt, &loaded.class);
-    run_test_function(&mut rt, &loaded.class);
+    if !rel.contains(".norun.") {
+        run_test_function(&mut rt, &loaded.class);
+    }
     rt.flush_raw();
     let status = if rt.had_error { "GDTEST_RUNTIME_ERROR" } else { "GDTEST_OK" };
     let body = buf.borrow().clone();

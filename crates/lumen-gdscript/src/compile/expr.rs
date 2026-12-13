@@ -553,9 +553,12 @@ impl Compiler<'_> {
         if let Some(v) = self.const_eval(whole, false) {
             return Ok(self.load_value(v, dst));
         }
+        let scalar = |v: Option<Value>| v.is_some_and(|v| !matches!(v, Value::Array(_) | Value::Dict(_)));
+        let constant = scalar(self.const_eval(a, false)) && scalar(self.const_eval(b, false));
+        let assign = std::mem::take(&mut self.assign_op);
         let (ra, ta) = self.expr(a)?;
         let (rb, tb) = self.expr(b)?;
-        self.check_operands(op, &ta, &tb, line);
+        self.check_operands(op, &ta, &tb, line, constant, assign);
         let core = match op {
             BinOp::Add => Some(Op::Add),
             BinOp::Sub => Some(Op::Sub),
@@ -600,8 +603,12 @@ impl Compiler<'_> {
         Ok(binop_type(op, &ta, &tb))
     }
 
-    fn check_operands(&mut self, op: BinOp, ta: &TypeSpec, tb: &TypeSpec, line: Line) {
+    fn check_operands(&mut self, op: BinOp, ta: &TypeSpec, tb: &TypeSpec, line: Line, constant: bool, assign: bool) {
         let (Some(a), Some(b)) = (simple_builtin(ta), simple_builtin(tb)) else { return };
+        let host = |t: i64| (vt::VECTOR2..vt::STRING_NAME).contains(&t) && t != vt::STRING;
+        if host(a) || host(b) {
+            return;
+        }
         let bad = match op {
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Pow => {
                 let num = |t: i64| t == vt::INT || t == vt::FLOAT;
@@ -612,7 +619,14 @@ impl Compiler<'_> {
             _ => false,
         };
         if bad {
-            self.error(line, format!("Invalid operands to operator {}, {} and {}.", op.text(), ta.name(), tb.name()));
+            let msg = if assign {
+                format!("Invalid operands \"{}\" and \"{}\" for assignment operator.", ta.name(), tb.name())
+            } else if constant {
+                format!("Invalid operands to operator {}, {} and {}.", op.text(), ta.name(), tb.name())
+            } else {
+                format!("Invalid operands \"{}\" and \"{}\" for \"{}\" operator.", ta.name(), tb.name(), op.text())
+            };
+            self.error(line, msg);
         }
     }
 
@@ -904,11 +918,10 @@ impl Compiler<'_> {
     pub(super) fn static_class(&mut self, e: &Expr) -> Option<Gc<Obj>> {
         match &e.kind {
             ExprKind::Ident(n) => {
-                let f = self.f();
-                if f.locals.iter().any(|l| &*l.name == n.as_ref() && l.constant.is_none()) {
+                if self.funcs.last().is_some_and(|f| f.locals.iter().any(|l| &*l.name == n.as_ref() && l.constant.is_none())) {
                     return None;
                 }
-                let cid = self.f().class;
+                let cid = self.cur_class();
                 match self.member_name(cid, n, e.line)? {
                     Name::Const(Value::Class(c), _) => Some(c),
                     _ => None,
@@ -923,7 +936,9 @@ impl Compiler<'_> {
     }
 
     fn super_call(&mut self, name: Option<&str>, args: Option<&[Expr]>, dst: u8, line: Line) -> CResult<TypeSpec> {
-        let mname = name.unwrap_or("_init");
+        let cur = self.short_name();
+        let mname = name.unwrap_or(&cur).to_string();
+        let mname = mname.as_str();
         let cid = self.f().class;
         let base = unsafe { class_ref(&self.classes[cid].obj) }.base.clone();
         let exists = base.as_ref().is_some_and(|b| {
@@ -932,7 +947,7 @@ impl Compiler<'_> {
             k.methods.contains_key(mname) || k.natives.contains_key(mname)
         });
         if !exists {
-            if name.is_none() || mname == "_init" {
+            if mname == "_init" {
                 self.error(line, "Cannot call the parent class' virtual function \"_init()\" because it hasn't been defined.");
             } else {
                 self.error(line, format!("Function \"{mname}()\" not found in base {}.", base.as_ref().map_or("?".into(), class_display_bare)));
@@ -970,7 +985,9 @@ impl Compiler<'_> {
 
     fn attr(&mut self, obj: &Expr, name: &str, dst: u8, line: Line) -> CResult<TypeSpec> {
         if let Some(v) = self.const_eval(&Expr::new(ExprKind::Attr { e: Box::new(obj.clone()), name: name.into() }, line, 0), false) {
-            return Ok(self.load_value(v, dst));
+            let q = if matches!(v, Value::Int(_)) { self.enum_of(obj) } else { None };
+            let t = self.load_value(v, dst);
+            return Ok(q.map_or(t, TypeSpec::Enum));
         }
         if let Some(c) = self.static_class(obj) {
             // SAFETY: as above.
@@ -1227,6 +1244,10 @@ impl Compiler<'_> {
                 let cid = if self.funcs.is_empty() { self.cur } else { self.f().class };
                 match self.member_name(cid, n, e.line)? {
                     Name::Const(v, _) => Some(v),
+                    Name::Global(g) => {
+                        let f = self.rt.get_global(&g)?;
+                        Some(crate::builtins::utility_callable(&g, f))
+                    }
                     _ => None,
                 }
             }
@@ -1352,10 +1373,13 @@ impl Compiler<'_> {
             ExprKind::As { e: x, ty } => {
                 let v = self.const_eval(x, report)?;
                 let t = self.resolve_type_quiet(ty, self.cur)?;
-                if matches!(t, TypeSpec::Enum(_)) && matches!(v, Value::Int(_)) {
-                    return Some(v);
+                match &t {
+                    TypeSpec::Enum(_) if matches!(v, Value::Int(_)) => Some(v),
+                    TypeSpec::Builtin(id) if v.type_id() == *id => Some(v),
+                    TypeSpec::Builtin(id) if ops::can_convert_strict(v.type_id(), *id) => ops::convert_to(self.rt, &v, *id).ok(),
+                    TypeSpec::Array(_) | TypeSpec::Dict(..) => ops::coerce(self.rt, v, &t, ops::Coerce::Literal).ok(),
+                    _ => None,
                 }
-                None
             }
             _ => None,
         }
@@ -1471,6 +1495,9 @@ impl Compiler<'_> {
             },
             ExprKind::Attr { e: obj, name } => {
                 if let Some(v) = self.const_eval(e, false) {
+                    if let (Value::Int(_), Some(q)) = (&v, self.enum_of(obj)) {
+                        return TypeSpec::Enum(q);
+                    }
                     return self.static_type_of_value(&v);
                 }
                 let t = self.peek_type(obj);
@@ -1495,5 +1522,52 @@ impl Compiler<'_> {
     #[allow(dead_code)]
     fn const_known(&self, cid: usize, name: &str) -> bool {
         matches!(self.classes[cid].consts.get(name), Some(ConstState::Done(..)))
+    }
+}
+
+impl Compiler<'_> {
+    /// The qualified name of the named enum an expression denotes (`MyEnum`, `Inner.MyEnum`).
+    pub(super) fn enum_of(&mut self, e: &Expr) -> Option<Rc<str>> {
+        let mut path = Vec::new();
+        let mut cur = e;
+        loop {
+            match &cur.kind {
+                ExprKind::Ident(n) => {
+                    path.push(n.clone());
+                    break;
+                }
+                ExprKind::Attr { e: o, name } => {
+                    path.push(name.clone());
+                    cur = o;
+                }
+                _ => return None,
+            }
+        }
+        path.reverse();
+        if self.funcs.last().is_some_and(|f| f.locals.iter().any(|l| l.name == path[0] && !l.is_const)) {
+            return None;
+        }
+        let cid = self.cur_class();
+        let mut t = self.lookup_type_root(&path[0], cid)?;
+        for n in &path[1..] {
+            t = match &t {
+                TypeSpec::Meta(c) => {
+                    let id = self.classes.iter().position(|k| Gc::ptr_eq(&k.obj, c))?;
+                    if let Some(q) = self.classes[id].enums.get(n.as_ref()).cloned() {
+                        TypeSpec::Enum(q)
+                    } else {
+                        match self.class_const(id, n) {
+                            Some(Value::Class(k)) => TypeSpec::Meta(k),
+                            _ => return None,
+                        }
+                    }
+                }
+                _ => return None,
+            };
+        }
+        match t {
+            TypeSpec::Enum(q) => Some(q),
+            _ => None,
+        }
     }
 }
