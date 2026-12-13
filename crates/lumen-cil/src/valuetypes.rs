@@ -271,7 +271,7 @@ pub unsafe fn zero_value(dst: usize, size: usize, refs: &[u32]) {
     crate::corelib::mem::fill(dst, 0, size);
 }
 
-fn address(v: &Value) -> Option<usize> {
+pub(crate) fn address(v: &Value) -> Option<usize> {
     match v {
         Value::Ptr(p) => Some(*p),
         Value::NInt(n) | Value::I8(n) => Some(*n as usize),

@@ -182,14 +182,32 @@ impl Translator<'_> {
 
     fn cond_jump_truth(&mut self, target: usize, reg: u8, when_true: bool) -> Result<()> {
         self.note_target(target);
+        if self.label_known(target) {
+            let skip = self.b.jump(if when_true { Op::JumpIfNot } else { Op::JumpIf }, reg);
+            return self.jump_back_over(skip, target);
+        }
         let l = self.b.jump(if when_true { Op::JumpIf } else { Op::JumpIfNot }, reg);
         self.jump_to_index(l, target)
     }
 
     fn cmp_jump(&mut self, target: usize, op: Op, a: u8, b: u8) -> Result<()> {
         self.note_target(target);
+        if self.label_known(target) {
+            let skip = self.b.cmp_jump(op, a, b, true);
+            return self.jump_back_over(skip, target);
+        }
         let l = self.b.cmp_jump(op, a, b, false);
         self.jump_to_index(l, target)
+    }
+
+    /// A conditional branch to `target`, which is already emitted (a loop): `skip` jumps over a
+    /// `JumpBack` to it when the condition fails, so the loop ticks its tier counter and the
+    /// JIT gets a loop header to enter at.
+    fn jump_back_over(&mut self, skip: Label, target: usize) -> Result<()> {
+        let l = self.b.jump(Op::JumpBack, 0);
+        self.jump_to_index(l, target)?;
+        let here = self.b.pc();
+        self.b.patch(skip, here).map_err(|e| e.to_string())
     }
 
     fn binary_kinds(&mut self) -> Result<(Ent, u8, Ent, u8)> {
@@ -246,13 +264,10 @@ impl Translator<'_> {
         Ok(())
     }
 
-    fn compare_value(&mut self, op: Option<Op>, cond: Cond) -> Result<()> {
+    fn compare_value(&mut self, cond: Cond) -> Result<()> {
         let (_ea, ra, _eb, rb) = self.binary_kinds()?;
         let dst = self.push_slot(Kind::I4)?;
-        match op {
-            Some(op) => self.abc(op, dst, ra, rb),
-            None => self.ext2(extops::CMP, dst, ra, rb, cond as u32),
-        }
+        self.ext2(extops::CMP, dst, ra, rb, cond as u32);
         Ok(())
     }
 
@@ -475,11 +490,11 @@ impl Translator<'_> {
                 }
                 self.last_def = None;
             }
-            Ceq => self.compare_value(Some(Op::Eq), Cond::Eq)?,
-            Clt => self.compare_value(Some(Op::Lt), Cond::Lt)?,
-            Cgt => self.compare_value(Some(Op::Gt), Cond::Gt)?,
-            CltUn => self.compare_value(None, Cond::LtUn)?,
-            CgtUn => self.compare_value(None, Cond::GtUn)?,
+            Ceq => self.compare_value(Cond::Eq)?,
+            Clt => self.compare_value(Cond::Lt)?,
+            Cgt => self.compare_value(Cond::Gt)?,
+            CltUn => self.compare_value(Cond::LtUn)?,
+            CgtUn => self.compare_value(Cond::GtUn)?,
             Add => self.arith(AOp::Add)?,
             Sub => self.arith(AOp::Sub)?,
             Mul => self.arith(AOp::Mul)?,

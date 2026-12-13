@@ -337,6 +337,24 @@ pub fn convert(flags: u32, v: &Value) -> R {
     })
 }
 
+/// [`compare`] of two `int32` values.
+#[inline(always)]
+pub fn compare_i4(c: Cond, x: i32, y: i32) -> bool {
+    let (ux, uy) = (x as u32, y as u32);
+    match c {
+        Cond::Eq => x == y,
+        Cond::Ne => x != y,
+        Cond::Lt => x < y,
+        Cond::LtUn => ux < uy,
+        Cond::Le => x <= y,
+        Cond::LeUn => ux <= uy,
+        Cond::Gt => x > y,
+        Cond::GtUn => ux > uy,
+        Cond::Ge => x >= y,
+        Cond::GeUn => ux >= uy,
+    }
+}
+
 /// A comparison for `ceq` / `clt` / `cgt` (and the branches that have no core form).
 pub fn compare(c: Cond, a: &Value, b: &Value) -> Result<bool, ArithError> {
     use std::cmp::Ordering::*;

@@ -429,7 +429,7 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
     all equal (`unit`), tags never equal to another tag (`distinct`). `JumpIfEq` /
     `JumpIfNe` of two boxed registers test such pairs inline after the number path
     (`Tr::equal_by_tags`, sharing `equal_payloads` with `ExtJit::Equal`); other pairs take
-    `h_cmp`.
+    `h_cmp`. In languages with an integer tag this runs after the integer and number tests.
   - *Checked moves (TDZ).* A language marks a read that may hit a hole (JS: a `let` read before
     its initialization) as `ExtJit::Move { dst, src, deny }`. `analyze::checked_moves_proven` runs a
     forward may-hold-a-hole dataflow over the native-reachable code: the registers some checked
@@ -444,6 +444,15 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
     on one, so the loop body sees them as initialized. The contract: only constants and extension
     ops produce a denied tag, and an extension op writes one only into a register its checked
     moves read.
+  - *32-bit integers.* `Lang::JIT_I32: Option<u8>` names a tag of trivial values holding an
+    `i32` at the payload offset (C#'s `int32`, next to its `int64` integer tag). They stay
+    boxed, and native code works on their slots: truthiness and compare-and-jumps of two boxed
+    registers test the tag and compare the `i32`s inline (before the integer and number paths),
+    `ExtJit::ToNum` converts them, and `ExtJit::I32 { op: I32Op, dst, x, y, leaf }` computes
+    wrapping `+ - *`, bit operations, shifts (count modulo 32), signed and unsigned quotients
+    and remainders (a zero divisor or `MIN / -1` takes the slow path) and compares (1 / 0) of
+    two such registers, writing the result's tag and sign-extended payload. Any other operands
+    run the optional leaf, then the op's helper.
   - *Fast returns and the top.* A fast return leaves `Thread::top` just above its results,
     as the interpreter's return does. A native call in the callee had left it above the
     caller's extent, which sent the caller's own return through the interpreter.

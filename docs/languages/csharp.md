@@ -61,9 +61,10 @@ window. The stack is tracked with exact IL types; `ldarg` / `ldloc` push aliases
 `ldloc; ldloc; add; stloc` is one instruction (an `stloc` retargets the defining instruction). Everything is
 materialised at joins, so all paths agree. Backward-branch targets get an empty stack (ECMA-335 III.1.7.5).
 
-- `int64` and `float64` `+ - *` (and `/` on floats), all signed compares and compare-and-branch use core ops
+- `int64` and `float64` `+ - *` (and `/` on floats) and the signed compare-and-branches use core ops
   (`HAS_INT`: `arith_int` wraps; `Lang::compare_fast` knows every numeric pairing). These are the JIT's `Int` and
-  `Num` kinds when the JIT is turned on.
+  `Num` kinds. `ceq` / `clt` / `cgt` are `CMP` ops: their result is an `int32` 0 / 1, while the core compares
+  would give the VM's boolean in native code.
 - `int32` `+ - *` are single-word ops (`ADD_I4`, ...). Everything else (`native int`, `float32`, division and
   remainder, unsigned and checked forms, bit ops, shifts, conversions, unsigned and unordered compares) is
   `ARITH` / `CONV` / `CMP` with a sub-op in the aux word, dispatching on the operands' tags. `ext_fast` runs
@@ -73,8 +74,8 @@ materialised at joins, so all paths agree. Backward-branch targets get an empty 
   `dup`, `nop`, `ldstr`, `ldnull`, `ldsfld` / `stsfld` with `.cctor` triggering.
 - Not yet (clear error naming the opcode): everything in P1 (objects, arrays, value types, byrefs, exceptions,
   generics, delegates). Methods needing more than ~240 registers fail translation (wide frames: `MoveFrom` /
-  `MoveTo`). Conditional backward branches are plain compare-and-jumps, so they do not tick the tier counter
-  (only `JumpBack` does); the JIT work reshapes loops into the counted form.
+  `MoveTo`). A conditional backward branch is a negated compare-and-jump over a `JumpBack`, so every loop
+  ticks the tier counter and has a header the JIT enters at (OSR).
 - Debugger locals: every argument and local is registered with `Builder::local` (`arg0`, `local0`, ...); the
   line table carries IL offsets.
 
@@ -175,8 +176,36 @@ All of it is in `exceptions.rs` (runtime) and `translate/eh.rs` (translator); th
   pointers, so they land with P1-2's pointer model) and `typeof(T)` / `default(T)` folding with dead-branch
   removal (lands with P1-4's specialisation). Neither is started; P0 only keeps the value model and type system
   compatible (opaque handles, no layout assumptions beyond `string` and arrays).
-- JIT: `Lang::JIT` is `None`. The tags are laid out for it (`R8` number, `I8` integer); the work is `JitSpec`,
-  `jit_ext` lowering for the `int32` ops and the loop shape above (P2).
+- JIT: see "JIT" below.
+
+## JIT
+
+The shared `lumen-vm` JIT compiles hot methods (`LUMEN_VM_JIT=0|eager|background` as for every language on the
+loop). `src/jit.rs` holds the spec and the extension-op lowering:
+
+- **Values.** `R8` is the number tag and `I8` the integer tag, so `double` and `long` locals live unboxed in machine
+  registers (integer `+ - *` deopt on overflow and the interpreter wraps). `I4` is the `Lang::JIT_I32` tag: `int`
+  values stay in their slots and native code tests, compares and computes them there (`ExtJit::I32` for `ADD_I4`,
+  `SUB_I4`, `MUL_I4` and the `ARITH` / `CMP` forms of an `int32` pair). References and method values are counted
+  inline (`RcSpec` over the `GcBox` strong count); `JIT_EQ` compares references by identity.
+- **Calls.** Method values keep their closure behind the object's data pointer, so `JIT_RESOLVE` (`Lang::callee`)
+  finds it and calls between translated methods are direct native calls. A method not translated yet resolves to
+  nothing and goes through `call_other` as in the interpreter.
+- **Extension ops.** `conv.r8` is `ExtJit::ToNum`. Field, element, length and pointer accesses, other conversions,
+  checked and `native int` / `float32` arithmetic run a leaf (`ext_fast` and the pointer forms of
+  `exec_value_op`: no allocation, no exception) before the full helper, which throws what the leaf declined.
+  Allocation, casts, boxing, statics (a `.cctor` may run), virtual lookup, delegates and struct copies are helper
+  calls; writes are exact (`LDVIRT` writes the receiver register too, a `MDELEM` store writes nothing). Exception
+  ops (`throw`, the catch stubs, `endfinally`), async suspension and the debugger's trap leave native code;
+  `jit_ext_reads` names the registers of every op whose operands are fixed.
+- **Hints.** `int64` / `float64` parameters get parameter guards (`Proto::set_param_guards`), and a method marked
+  `[MethodImpl(MethodImplOptions.AggressiveOptimization)]` gets native code at its first entry
+  (`Proto::request_native`), as CoreCLR skips tiering for it.
+- **Not inline yet.** Field and element accesses are leaf calls rather than IR; `float32` arithmetic and
+  conversions between `int32` and `int64` run leaves; `endfinally` exits native code, so a loop with a `finally`
+  per iteration stays interpreted.
+- **Tests and benchmarks.** `tests/jit.rs` runs programs with `LUMEN_VM_JIT=eager` against the interpreter;
+  `cargo bench -p lumen-cil --bench jit --profile fast` times `benches/cs/*.cs` interpreted and compiled.
 
 ## Value types and pointers (P1-2)
 

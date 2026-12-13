@@ -12,9 +12,12 @@
 //! W = S+max_stack+2        call window: callee at W, arguments at W+1.., results from W
 //! ```
 //!
-//! Types are exact. `int64` and `float64` `+ - *` and every comparison use the core ops (the JIT's
-//! `Int` / `Num` kinds); `int32` and `native int` arithmetic, unsigned and checked forms,
-//! shifts, bit operations and conversions use the typed extension ops of `extops`.
+//! Types are exact. `int64` and `float64` `+ - *` and the signed compare-and-branches use the core
+//! ops (the JIT's `Int` / `Num` kinds); `int32` and `native int` arithmetic, unsigned and checked
+//! forms, shifts, bit operations, conversions and the compares that produce a value (`ceq`,
+//! `clt`, `cgt`: an `int32` 0 / 1, not the VM's boolean) use the typed extension ops of `extops`.
+//! A conditional branch backwards is a forward branch over a `JumpBack`, so every loop has the
+//! header the tier counters and the JIT's loop entries key on.
 
 mod eh;
 mod generic;
@@ -82,7 +85,9 @@ pub fn translate_in(rt: &mut Runtime, method: MethodId, args: GenericArgs) -> Re
             continue;
         }
         let filters = t.build_filters(&name)?;
-        return t.finish(&name, filters);
+        let p = t.finish(&name, filters)?;
+        crate::jit::prepare(rt, method, &p);
+        return Ok(p);
     }
 }
 

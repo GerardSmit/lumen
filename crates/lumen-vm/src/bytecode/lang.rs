@@ -674,6 +674,12 @@ pub trait Lang: Sized + 'static {
     /// Equality tests native code decides inline (see [`EqSpec`]); `None` leaves every test of
     /// values that are not both numbers to the helper.
     const JIT_EQ: Option<EqSpec> = None;
+    /// The tag of the language's 32-bit integers, if it has one besides `JitSpec::int_tag`:
+    /// values of it are trivial, with an `i32` at the payload offset (the other payload bytes
+    /// mean nothing); `Lang::truthy` of one is whether it is nonzero, and `Lang::compare_fast`
+    /// of two compares them as signed integers. Native code then tests and compares such boxed
+    /// values inline, converts them in `ExtJit::ToNum`, and runs `ExtJit::I32`.
+    const JIT_I32: Option<u8> = None;
     /// The tables native code indexes inline (see [`TableSpec`]); `None` runs every table op
     /// through its helper.
     const JIT_TABLE: Option<TableSpec> = None;

@@ -72,7 +72,7 @@ lumen-cli compile app.gd --tier mc --exe  # standalone executable
 | Luau | yes | yes |
 | GDScript | yes | yes |
 | Python | yes (code objects) | no |
-| JavaScript, shared loop | legacy chunk images (below) | legacy native images (below) |
+| JavaScript, shared loop | chunk bundle with prototype images | the bundle with machine code per unit (below) |
 
 **Bytecode images.** `lumen_vm::bytecode::image` serializes a prototype tree: code words,
 line table, inline-cache slot count, frame shape, debug names, constants and the
@@ -96,9 +96,22 @@ version, and images from another Lumen version are refused.
 - Python's shared loop translates code objects into prototypes when they first run, so a
   Python image keeps the module's code object tree (instructions, line table, names, frame
   shape) instead; constants other than code objects use the `marshal` encoding.
-- JavaScript keeps the format-6 chunk images of the legacy compiler (the shared loop
-  translates those chunks at run time as well); they move to the shared codec when the
-  JavaScript compiler emits prototypes directly.
+- JavaScript keeps its bundle container (format 6: units, AST, kept text, the chunk
+  store), because the shared loop runs the compiler's chunks: extension instructions name
+  JS ops by pc and a chunk's function templates are the unit's AST nodes. Each chunk entry
+  of a unit's bytecode section ends with its shared-loop prototype: the image fingerprint
+  and the `lumen_vm::bytecode::image` encoding of the translated prototype, with JS's
+  `ImageCodec` (`shared::image`: the primitive constants, including BigInts and the
+  translator's `Empty`, and the translation tables of `translate::Data`). Loading attaches
+  the decoded prototype to the chunk instead of translating it; an absent or foreign image
+  (another build, a writer without the shared loop) falls back to translating. With
+  `LUMEN_JS_LOOP=shared`, `compile --tier mc` writes the same bundle with machine code
+  stored after each unit's bytecode section (`PrecompileBundle::set_shared_native`): the
+  functions the unit's chunks translate to, compiled by `jit::aot` into a format-7 native
+  container (language JavaScript) that follows the section's own length. Loading a unit
+  with such an image on the shared loop decodes all its chunks and installs the code before
+  anything runs; the legacy loop ignores it. Output keeps the `.lmc` extension; `run` tells
+  it from a legacy native image by its container format.
 
 **Native images.** The shared JIT's own translator compiles each prototype ahead of time
 (`translate::Hints::aot`, `lumen_vm::bytecode::jit::aot`). In that mode the code embeds no

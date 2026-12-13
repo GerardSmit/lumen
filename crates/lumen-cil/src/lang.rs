@@ -5,14 +5,14 @@
 //! `native int`, `float32`, unsigned and checked forms, goes through the typed extension ops
 //! (`extops`), which `ext_fast` runs on the registers directly.
 //!
-//! The JIT is off in P0 (`JIT = None`); the value tags are laid out for it (`R8` is the number
-//! tag, `I8` the integer tag, `int32` ops are `ARITH`-shaped ops that `jit_ext` can lower to
-//! `ExtJit::Int32`-style helpers), see `docs/languages/csharp.md`.
+//! The shared JIT compiles hot methods: `R8` is its number tag, `I8` its integer tag and `I4`
+//! its 32-bit integer tag (`JIT_I32`); `crate::jit` holds the spec and the extension-op lowering.
 
 use std::cell::{Cell, OnceCell};
 
+use lumen_vm::bytecode::jit::{EqSpec, ExtJit, JitSpec};
 use lumen_vm::bytecode::{
-    ArithOp, CallOther, Callee, Closure, CmpOp, ExtCtx, ExtFlow, Insn, Lang, NativeCall, NativeRet, Site, VmError,
+    ArithOp, CallOther, Callee, Closure, CmpOp, ExtCtx, ExtFlow, Insn, Lang, NativeCall, NativeRet, Proto, Site, VmError,
 };
 use lumen_vm::exec::IcSlot;
 
@@ -82,6 +82,19 @@ impl Lang for Runtime {
 
     const HAS_INT: bool = true;
 
+    const JIT: Option<JitSpec> = Some(crate::jit::SPEC);
+    const JIT_EQ: Option<EqSpec> = Some(crate::jit::EQ);
+    const JIT_I32: Option<u8> = Some(crate::value::T_I4);
+    const JIT_RESOLVE: Option<unsafe extern "C" fn(*const u8) -> *const u8> = Some(crate::jit::resolve_direct);
+
+    fn jit_ext(i: &Insn) -> ExtJit {
+        crate::jit::lower(i)
+    }
+
+    fn jit_ext_reads(_p: &Proto<Self>, i: &Insn) -> Option<[(u8, u8); 2]> {
+        crate::jit::reads(i)
+    }
+
     #[inline(always)]
     fn num(v: &Value) -> Option<f64> {
         match v {
@@ -135,6 +148,9 @@ impl Lang for Runtime {
             ArithOp::Add => Some(Value::I8(a.wrapping_add(b))),
             ArithOp::Sub => Some(Value::I8(a.wrapping_sub(b))),
             ArithOp::Mul => Some(Value::I8(a.wrapping_mul(b))),
+            // A zero divisor and `MIN / -1` take the slow path, which throws.
+            ArithOp::Div => a.checked_div(b).map(Value::I8),
+            ArithOp::Mod => a.checked_rem(b).map(Value::I8),
             _ => None,
         }
     }
@@ -334,9 +350,13 @@ impl Lang for Runtime {
             },
             extops::CMP => {
                 let Some(c) = Cond::from_u32(i.aux) else { return false };
-                match arith::compare(c, r(i.b()), r(i.c())) {
-                    Ok(b) => Value::bool(b),
-                    Err(_) => return false,
+                if let (Value::I4(W(x)), Value::I4(W(y))) = (r(i.b()), r(i.c())) {
+                    Value::bool(arith::compare_i4(c, *x, *y))
+                } else {
+                    match arith::compare(c, r(i.b()), r(i.c())) {
+                        Ok(b) => Value::bool(b),
+                        Err(_) => return false,
+                    }
                 }
             }
             extops::LDFLD => {
