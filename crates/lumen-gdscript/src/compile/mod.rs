@@ -9,6 +9,7 @@
 
 mod expr;
 mod stmt;
+mod usage;
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -307,7 +308,26 @@ impl<'r> Compiler<'r> {
             return None;
         }
         self.link_inherited();
+        self.warn_unused_members();
         Some(self.classes[id].obj.clone())
+    }
+
+    fn warn_unused_members(&mut self) {
+        for i in 0..self.classes.len() {
+            let ast = self.classes[i].ast.clone();
+            let used = usage::names_used(&ast);
+            for m in &ast.members {
+                match m {
+                    Member::Var(v) if v.name.starts_with('_') && !used.contains(&v.name) => {
+                        self.warn(v.line, "UNUSED_PRIVATE_CLASS_VARIABLE", format!("The class variable \"{}\" is declared but never used in the class.", v.name));
+                    }
+                    Member::Signal(s) if !used.contains(&s.name) => {
+                        self.warn(s.line, "UNUSED_SIGNAL", format!("The signal \"{}\" is declared but never explicitly used in the class.", s.name));
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// Inherited methods were copied from the bases before their bodies were compiled: point

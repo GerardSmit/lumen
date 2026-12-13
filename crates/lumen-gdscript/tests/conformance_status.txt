@@ -202,8 +202,8 @@ analyzer/warnings/untyped_declaration.gd fail got: line 2: got "<end>", expected
 analyzer/warnings/unused_argument.gd pass
 analyzer/warnings/unused_constant.gd pass
 analyzer/warnings/unused_identifiers_attribute_collision.gd pass
-analyzer/warnings/unused_private_class_variable.gd fail got: line 2: got "<end>", expected "~~ WARNING at line 3: (UNUSED_PRIVATE_CLASS_VARIABLE) The class variable \"_a\" is declared but never used in the class."
-analyzer/warnings/unused_signal.gd fail got: line 2: got "<end>", expected "~~ WARNING at line 11: (UNUSED_SIGNAL) The signal \"used_with_dynamic_name\" is declared but never explicitly used in the class."
+analyzer/warnings/unused_private_class_variable.gd pass
+analyzer/warnings/unused_signal.gd pass
 analyzer/warnings/unused_variable.gd pass
 analyzer/warnings/unused_variable_assigned.gd fail got: line 2: got "<end>", expected "~~ WARNING at line 4: (UNUSED_PARAMETER) The parameter \"param\" is never used in the function \"param_test()\". If this is intended, prefix it with an underscore: \"_param\"."
 analyzer/warnings/unused_variable_pattern_guard.gd pass
@@ -366,7 +366,7 @@ parser/features/unicode_identifiers.gd pass
 parser/features/unnamed_enums_outer_conflicts.gd pass
 parser/features/variable_declaration.gd pass
 parser/features/vector_inf.gd pass
-parser/features/warning_ignore_regions.gd fail got: line 2: got "~~ WARNING at line 13: (UNUSED_VARIABLE) The local variable \"a\" is declared but never used in the block. If this is intended, prefix it with an underscore: \"_a\".", expected "~~ WARNING at line 3: (UNUSED_PRIVATE_CLASS_VARIABLE) The class variable \"_a\" is declared but never used in the class."
+parser/features/warning_ignore_regions.gd pass
 parser/features/while.gd pass
 parser/warnings/assert_always_true.gd pass
 parser/warnings/confusable_identifier.gd skip needs Godot engine classes
@@ -419,7 +419,7 @@ runtime/features/assign_member_with_operation.gd skip needs Godot engine classes
 runtime/features/assign_operator.gd pass
 runtime/features/await_on_void.gd pass
 runtime/features/await_signal_with_parameters.gd pass
-runtime/features/await_with_overwritten_coroutine.gd fail got: line 2: got "false", expected "~~ WARNING at line 21: (REDUNDANT_AWAIT) \"await\" keyword is unnecessary because the expression isn't a coroutine nor a signal."
+runtime/features/await_with_overwritten_coroutine.gd fail got: line 2: got "~~ WARNING at line 2: (UNUSED_SIGNAL) The signal \"release_bool\" is declared but never explicitly used in the class.", expected "~~ WARNING at line 21: (REDUNDANT_AWAIT) \"await\" keyword is unnecessary because the expression isn't a coroutine nor a signal."
 runtime/features/await_without_coroutine.gd pass
 runtime/features/builtin_method_as_callable.gd fail got: line 1: got "GDTEST_RUNTIME_ERROR", expected "GDTEST_OK"
 runtime/features/call_native_static_base_method_runtime.gd skip needs Godot engine classes
