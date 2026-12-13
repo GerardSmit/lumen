@@ -106,8 +106,8 @@ generics/static_abstract_factory.cs skip not implemented yet (P1)
 generics/static_per_instantiation.cs skip not implemented yet (P1)
 interfaces/basic.cs skip not implemented yet (P1)
 interfaces/default_methods.cs skip not implemented yet (P1)
-interfaces/diamond_default.cs skip not implemented yet (P1)
-interfaces/explicit_impl.cs skip not implemented yet (P1)
+interfaces/diamond_default.cs pass
+interfaces/explicit_impl.cs pass
 interfaces/icomparable_sort.cs skip not implemented yet (P1)
 interfaces/idisposable_pattern.cs skip not implemented yet (P1)
 interfaces/ienumerable_custom.cs skip not implemented yet (P1)
@@ -139,7 +139,7 @@ objects/ctor_order.cs skip not implemented yet (P1)
 objects/finalizer_dispose.cs skip not implemented yet (P1)
 objects/generic_base_and_curiously_recurring.cs skip not implemented yet (P1)
 objects/inheritance_protected_base_calls.cs skip not implemented yet (P1)
-objects/new_slot_hiding.cs skip not implemented yet (P1)
+objects/new_slot_hiding.cs pass
 objects/null_handling.cs skip not implemented yet (P1)
 objects/object_initializers_and_this.cs skip not implemented yet (P1)
 objects/object_methods.cs skip not implemented yet (P1)
@@ -148,7 +148,7 @@ objects/properties.cs skip not implemented yet (P1)
 objects/sealed_override_tostring_formatting.cs skip not implemented yet (P1)
 objects/static_vs_instance.cs skip not implemented yet (P1)
 objects/type_tests.cs skip not implemented yet (P1)
-objects/virtual_dispatch.cs skip not implemented yet (P1)
+objects/virtual_dispatch.cs pass
 p0/arith_bitops.cs pass
 p0/arith_checked_ops.cs pass
 p0/arith_comparisons.cs pass
