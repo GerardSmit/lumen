@@ -168,7 +168,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.binary(BinaryOp::Iadd, self.frame, o)
     }
 
-    fn slot_addr(&mut self, r: usize) -> V {
+    pub(super) fn slot_addr(&mut self, r: usize) -> V {
         let s = self.slots();
         let o = self.fb.iconst(PTR, Self::roff(r) as i64);
         self.fb.binary(BinaryOp::Iadd, s, o)
@@ -635,6 +635,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.switch_to_block(join);
         Ok(())
     }
+
 }
 
 const _: () = assert!(VS == 16);

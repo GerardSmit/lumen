@@ -4,58 +4,17 @@ use lumen_vm::bytecode::{ExtCtx, ExtFlow};
 
 use super::lang::{JsLang, JsThread};
 use super::translate::{ext, BIT_KINDS};
-use crate::bytecode::{call_error, ctor_plan, run_vm, Op, VmStep};
+use crate::bytecode::{ctor_plan, run_vm, Op, VmStep};
 use crate::interpreter::frames::SITE_PC;
 use crate::value::Value;
 
 pub(super) fn run(l: &mut JsLang, th: &mut JsThread, cx: ExtCtx<'_, JsLang>) -> Result<ExtFlow<Value>, Value> {
     let data = &cx.proto.data;
     let chunk = data.chunk();
-    let jpc = cx.insn.aux as usize;
     let (a, b, c) = (cx.insn.a(), cx.insn.b(), cx.insn.c());
     let base = cx.base;
     match cx.insn.opcode() {
-        ext::CALL => {
-            l.0.cur_site = SITE_PC | jpc as u32;
-            let regs = th.slots_mut(base + a, b + 1 + c);
-            let this = if c == 1 {
-                std::mem::take(&mut regs[0])
-            } else {
-                Value::Undefined
-            };
-            let callee = regs[c].clone();
-            match l.0.call(callee, this, &regs[c + 1..]) {
-                Ok(v) => {
-                    for r in &mut regs[1..] {
-                        *r = Value::Undefined;
-                    }
-                    regs[0] = v;
-                    Ok(ExtFlow::Next)
-                }
-                Err(e) => {
-                    let e = call_error(&mut l.0, chunk, jpc, &regs[c], e);
-                    Err(l.abrupt(e))
-                }
-            }
-        }
-        ext::NEW => {
-            l.0.cur_site = SITE_PC | jpc as u32;
-            let regs = th.slots_mut(base + a, b + 1);
-            let r = match ctor_plan::construct_with_plan(&mut l.0, &regs[0], &regs[0], &regs[1..]) {
-                Some(r) => r,
-                None => l.0.construct(regs[0].clone(), &regs[1..]),
-            };
-            match r {
-                Ok(v) => {
-                    for r in &mut regs[1..] {
-                        *r = Value::Undefined;
-                    }
-                    regs[0] = v;
-                    Ok(ExtFlow::Next)
-                }
-                Err(e) => Err(l.abrupt(e)),
-            }
-        }
+        ext::NEW_PREP => new_prep(l, th, &cx),
         ext::LOAD_LOCAL => {
             let v = th.slot(base + b).clone();
             if matches!(v, Value::Empty) {
@@ -98,6 +57,41 @@ pub(super) fn run(l: &mut JsLang, th: &mut JsThread, cx: ExtCtx<'_, JsLang>) -> 
         }
         ext::LOAD_NAME | ext::LOAD_NAME_CALL | ext::STORE_NAME => names(l, th, &cx),
         _ => generic(l, th, &cx),
+    }
+}
+
+/// `ext::NEW_PREP`: set up a direct construct, or construct here and skip the call.
+fn new_prep(l: &mut JsLang, th: &mut JsThread, cx: &ExtCtx<'_, JsLang>) -> Result<ExtFlow<Value>, Value> {
+    let (a, argc) = (cx.base + cx.insn.a(), cx.insn.b());
+    l.0.cur_site = SITE_PC | cx.insn.aux;
+    let callee = th.slot(a).clone();
+    let r = ctor_plan::construct_with_plan(&mut l.0, &callee, &callee, &th.slots_mut(a + 1, argc)[..]);
+    let r = match r {
+        Some(r) => r,
+        None => match super::direct_instance(&mut l.0, &callee) {
+            Ok(Some(inst)) => {
+                let regs = th.slots_mut(a, argc + 2);
+                for k in (0..=argc).rev() {
+                    regs[k + 1] = std::mem::take(&mut regs[k]);
+                }
+                regs[0] = Value::Obj(inst);
+                l.0.vm_shared.construct_next = true;
+                return Ok(ExtFlow::Next);
+            }
+            Ok(None) => l.0.construct(callee, &th.slots_mut(a + 1, argc)[..]),
+            Err(e) => Err(e),
+        },
+    };
+    match r {
+        Ok(v) => {
+            let regs = th.slots_mut(a, argc + 1);
+            for r in &mut regs[1..] {
+                *r = Value::Undefined;
+            }
+            regs[0] = v;
+            Ok(ExtFlow::Jump(cx.insn.aux2 as usize))
+        }
+        Err(e) => Err(l.abrupt(e)),
     }
 }
 

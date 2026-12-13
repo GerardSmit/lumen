@@ -2,9 +2,9 @@
 
 use std::cell::Cell;
 
-use lumen_vm::bytecode::jit::{ExtJit, Int32Op, JitMode, JitSpec, RcSpec, Truth};
+use lumen_vm::bytecode::jit::{CallSpec, ExtJit, Int32Op, JitMode, JitSpec, RcSpec, Truth};
 use lumen_vm::bytecode::{
-    ArithOp, Callee, CmpOp, ExtCtx, ExtFlow, Insn, Lang, NativeCall, NativeRet, Thread, VmError,
+    ArithOp, CallOther, Callee, CmpOp, ExtCtx, ExtFlow, FrameEntry, Insn, Lang, NativeCall, NativeRet, Thread, VmError,
 };
 
 use super::translate::{ext, Data, Mark};
@@ -128,7 +128,11 @@ impl Lang for JsLang {
             sticky: true,
         }),
         cell: None,
-        call: None,
+        call: Some(CallSpec {
+            tag: 8,
+            kind: None,
+            closure: || 0,
+        }),
         int_tag: None,
     });
 
@@ -149,8 +153,12 @@ impl Lang for JsLang {
         let writes = match insn.opcode() {
             ext::OP => range(a, c as u16),
             ext::OP_SLOTS => range(0, a as u16 + c as u16),
-            ext::CALL => range(a, b as u16 + 1 + c as u16),
-            ext::NEW => range(a, b as u16 + 1),
+            ext::NEW_PREP => {
+                return ExtJit::Call {
+                    writes: range(a, b as u16 + 2),
+                    branch: Some(insn.aux2 as usize),
+                }
+            }
             ext::LOAD_LOCAL | ext::LOOSE_EQ | ext::LOOSE_NE | ext::LOAD_NAME => range(a, 1),
             ext::LOAD_NAME_CALL => range(a, 2),
             ext::STORE_NAME => range(a, 1),
@@ -357,16 +365,64 @@ impl Lang for JsLang {
         Value::Undefined
     }
 
-    fn callee(_: &Value) -> Callee<'_, Self> {
+    #[inline]
+    fn callee(v: &Value) -> Callee<'_, Self> {
+        if let Value::Obj(o) = v {
+            if let Some(c) = super::direct_closure(o) {
+                return Callee::Closure(c);
+            }
+        }
         Callee::Other
     }
+
+    fn call_other(&mut self, th: &mut JsThread, call: NativeCall) -> Result<CallOther, Value> {
+        let callee = th.slot(call.func).clone();
+        let this = th.slot(call.func - 1).clone();
+        let site = th.frames().next().and_then(|f| Some((f.proto.data.call_site(f.pc.checked_sub(1)?)?, f.proto.data.chunk)));
+        if let Some((jpc, _)) = site {
+            self.0.cur_site = crate::interpreter::frames::SITE_PC | jpc as u32;
+        }
+        match self.0.call(callee.clone(), this, th.args(&call)) {
+            Ok(v) => {
+                th.push(v);
+                Ok(CallOther::Return(1))
+            }
+            Err(e) => {
+                let e = match site {
+                    // SAFETY: the chunk owns the running prototype.
+                    Some((jpc, chunk)) => crate::bytecode::call_error(&mut self.0, unsafe { &*chunk }, jpc, &callee, e),
+                    None => e,
+                };
+                Err(self.abrupt(e))
+            }
+        }
+    }
+
+    const FRAME_HOOKS: bool = true;
+
+    #[inline]
+    fn frame_enter(&mut self, th: &mut JsThread, at: FrameEntry) -> Result<(), Value> {
+        let r = super::enter_direct(&mut self.0, th, at);
+        self.lift(r)
+    }
+
+    #[inline]
+    fn frame_leave(&mut self, th: &mut JsThread, ret: Option<(usize, usize)>) {
+        super::leave_direct(&mut self.0, th, ret);
+    }
+
+    const JIT_RESOLVE: Option<unsafe extern "C" fn(*const u8) -> *const u8> = Some(resolve_direct);
 
     fn call_native(&mut self, _: &mut JsThread, _: NativeCall) -> Result<NativeRet, Value> {
         Err(self.vm_error(VmError::BadOp(lumen_vm::bytecode::Op::Call as u8)))
     }
 
-    fn ext_len(_: u8, _: u32) -> usize {
-        2
+    fn ext_len(op: u8, _: u32) -> usize {
+        if op == ext::NEW_PREP {
+            3
+        } else {
+            2
+        }
     }
 
     fn ext(&mut self, th: &mut JsThread, cx: ExtCtx<'_, Self>) -> Result<ExtFlow<Value>, Value> {
@@ -393,6 +449,14 @@ impl Lang for JsLang {
     fn safepoint(&mut self, _: &mut JsThread) -> Result<(), Value> {
         let r = self.0.gc_check();
         self.lift(r)
+    }
+}
+
+/// `Lang::JIT_RESOLVE`: the closure native code calls directly for the value at `v`.
+unsafe extern "C" fn resolve_direct(v: *const u8) -> *const u8 {
+    match &*(v as *const Value) {
+        Value::Obj(o) => super::direct_closure(o).map_or(std::ptr::null(), |c| c as *const _ as *const u8),
+        _ => std::ptr::null(),
     }
 }
 

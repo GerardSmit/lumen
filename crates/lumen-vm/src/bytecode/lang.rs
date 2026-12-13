@@ -56,6 +56,17 @@ pub enum CallOther {
     Retry { nargs: usize },
 }
 
+/// [`Lang::frame_enter`]: the call a frame was pushed for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameEntry {
+    /// The slot of the function value.
+    pub func: usize,
+    /// The frame's register 0.
+    pub base: usize,
+    /// Arguments passed (at `base..`; missing parameters already hold the empty value).
+    pub nargs: usize,
+}
+
 /// [`Lang::callee`]: what kind of function a value is.
 pub enum Callee<'a, L: Lang> {
     /// A bytecode function: the loop pushes a frame and keeps running in it.
@@ -435,6 +446,25 @@ pub trait Lang: Sized + 'static {
         Err(self.vm_error(VmError::NotCallable(&f)))
     }
 
+    /// The language keeps state per frame ([`Lang::frame_enter`] / [`Lang::frame_leave`]: a
+    /// receiver, an activation environment, the engine's own call bookkeeping). Such a
+    /// language does not emit `TailCall`.
+    const FRAME_HOOKS: bool = false;
+    /// A frame was pushed for a call of a closure (only with [`Lang::FRAME_HOOKS`]), before
+    /// its first instruction runs. The hook may write the frame's registers
+    /// ([`Thread::window_mut`]). On an error the frame is popped without
+    /// [`Lang::frame_leave`] and the error is thrown at the call.
+    fn frame_enter(&mut self, th: &mut Thread<Self>, at: FrameEntry) -> Result<(), Self::Value> {
+        let _ = (th, at);
+        Ok(())
+    }
+    /// The innermost frame is about to be popped (only with [`Lang::FRAME_HOOKS`]): it
+    /// returns the `n` values at slot `src` (`ret`, which the hook may rewrite in place), or it
+    /// is unwound (`None`).
+    fn frame_leave(&mut self, th: &mut Thread<Self>, ret: Option<(usize, usize)>) {
+        let _ = (th, ret);
+    }
+
     // ---- generic for --------------------------------------------------------------------
 
     /// The generic `for` prologue on slots `a..a + 3` (Python: `iter()`, Luau: `__iter` and
@@ -513,6 +543,11 @@ pub trait Lang: Sized + 'static {
     /// The tables native code indexes inline (see [`TableSpec`]); `None` runs every table op
     /// through its helper.
     const JIT_TABLE: Option<TableSpec> = None;
+    /// The closure native code calls directly for the value at the address (a function value
+    /// of `JitSpec::call`'s tag), or null for "make the call through the interpreter's
+    /// semantics": for languages whose closures sit at no fixed offset from the handle. It
+    /// must agree with [`Lang::callee`]. `None` uses `CallSpec::closure`.
+    const JIT_RESOLVE: Option<unsafe extern "C" fn(*const u8) -> *const u8> = None;
     /// Whether and when prototypes compile; read at frame entries, so keep it cheap.
     #[inline(always)]
     fn jit_mode(&self) -> JitMode {

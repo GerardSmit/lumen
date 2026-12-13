@@ -273,6 +273,18 @@ impl<L: Lang> Thread<L> {
         self.stack[i] = v;
     }
 
+    /// Slots `lo..hi` whatever the floor: the registers of a frame a frame hook
+    /// ([`Lang::frame_enter`] / [`Lang::frame_leave`]) works on.
+    pub fn window_mut(&mut self, lo: usize, hi: usize) -> &mut [L::Value] {
+        self.ensure(hi);
+        &mut self.stack[lo..hi]
+    }
+
+    /// The function value of the innermost frame's call and its register 0.
+    pub fn frame_func_base(&self) -> Option<(usize, usize)> {
+        self.frames.last().map(|f| (f.func as usize, f.base as usize))
+    }
+
     /// Slots `i..i + n` at or above the floor, in place (an extension op working on its
     /// frame's registers). Grows the stack to cover them.
     pub fn slots_mut(&mut self, i: usize, n: usize) -> &mut [L::Value] {
@@ -357,8 +369,12 @@ impl<L: Lang> Thread<L> {
         }
     }
 
-    /// Pop the innermost frame, clearing its window and handlers (unwinding).
-    pub(super) fn pop_frame(&mut self) -> Frame<L> {
+    /// Pop the innermost frame, clearing its window and handlers (unwinding), after the
+    /// language's [`Lang::frame_leave`].
+    pub(super) fn pop_frame(&mut self, lang: &mut L) -> Frame<L> {
+        if L::FRAME_HOOKS {
+            lang.frame_leave(self, None);
+        }
         let f = self.frames.pop().expect("frame");
         self.handlers.truncate(f.handlers as usize);
         let hi = (f.extent as usize).max(self.top.min(self.stack.len()));
@@ -556,7 +572,7 @@ pub(super) fn call_at<L: Lang>(
                     match out {
                         Outcome::Return(src, n) => {
                             // SAFETY: the callee frame is innermost; its results are in the stack.
-                            let (f, count) = unsafe { pop_return(th, src, n) };
+                            let (f, count) = unsafe { pop_return(lang, th, src, n) };
                             th.top = f.func as usize + count;
                             return Ok(());
                         }

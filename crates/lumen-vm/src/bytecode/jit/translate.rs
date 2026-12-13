@@ -1058,7 +1058,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 }
             }
             Op::Return => {
-                if b != 0 && b - 1 <= MAX_FAST_RETS && !self.p.vararg && self.p.max_stack as usize <= MAX_FAST_CLEAR {
+                if !L::FRAME_HOOKS && b != 0 && b - 1 <= MAX_FAST_RETS && !self.p.vararg && self.p.max_stack as usize <= MAX_FAST_CLEAR {
                     self.fast_return(pc, a, b - 1);
                 } else {
                     self.exit(pc, EXIT_RETURN);
@@ -1484,15 +1484,28 @@ impl<L: Lang> Tr<'_, '_, L> {
         let t = self.tag(a);
         let is_fn = self.is_tag(t, cs.tag);
         self.guard_or(is_fn, slow);
-        let s = self.slots();
-        let h = self.fb.load(PTR_MEM, s, Self::roff(a) + PAYLOAD);
-        if let Some((koff, kv)) = cs.kind {
-            let k = self.fb.load(MemKind::I32U8, h, koff());
-            let ok = self.is_tag(k, kv);
-            self.guard_or(ok, slow);
-        }
-        let co = self.ptrc((cs.closure)() as i64);
-        let cl = self.fb.binary(BinaryOp::Iadd, h, co);
+        let cl = match L::JIT_RESOLVE {
+            Some(resolve) => {
+                let sa = self.slot_addr(a);
+                let f = self.helper(resolve as usize, &[PTR], Some(PTR));
+                let cl = self.fb.call_fn(f, &[sa])[0];
+                let z = self.ptrc(0);
+                let some = self.fb.icmp(IntCC::Ne, cl, z);
+                self.guard_or(some, slow);
+                cl
+            }
+            None => {
+                let s = self.slots();
+                let h = self.fb.load(PTR_MEM, s, Self::roff(a) + PAYLOAD);
+                if let Some((koff, kv)) = cs.kind {
+                    let k = self.fb.load(MemKind::I32U8, h, koff());
+                    let ok = self.is_tag(k, kv);
+                    self.guard_or(ok, slow);
+                }
+                let co = self.ptrc((cs.closure)() as i64);
+                self.fb.binary(BinaryOp::Iadd, h, co)
+            }
+        };
         let rcw = self.fb.load(PTR_MEM, cl, cl_proto);
         let ro = self.ptrc(rc_value as i64);
         let p = self.fb.binary(BinaryOp::Iadd, rcw, ro);
@@ -1500,10 +1513,13 @@ impl<L: Lang> Tr<'_, '_, L> {
         let z = self.ptrc(0);
         let has = self.fb.icmp(IntCC::Ne, entry, z);
         self.guard_or(has, slow);
-        let np = self.fb.load(MemKind::I32U8, p, p_nparams);
-        let na = self.i32c(nargs as i64);
-        let enough = self.fb.icmp(IntCC::Ule, np, na);
-        self.guard_or(enough, slow);
+        if !L::FRAME_HOOKS {
+            // A frame hook's entry helper fills missing parameters.
+            let np = self.fb.load(MemKind::I32U8, p, p_nparams);
+            let na = self.i32c(nargs as i64);
+            let enough = self.fb.icmp(IntCC::Ule, np, na);
+            self.guard_or(enough, slow);
+        }
 
         // Room: depth, frame buffer, slab, register stack.
         let flen = self.fb.load(MemKind::I64, th, t_flen);
@@ -1568,6 +1584,27 @@ impl<L: Lang> Tr<'_, '_, L> {
         let up = self.fb.load(PTR_MEM, cl, cl_upvals);
         self.fb.store(PTR_MEM, jf, up, jf_upvals);
         self.fb.store(MemKind::I64, jf, one, jf_raised);
+        if L::FRAME_HOOKS {
+            let f = self.helper(
+                helpers::h_enter::<L> as helpers::HEnter<L> as usize,
+                &[PTR, PTR, Type::I32],
+                Some(Type::I32),
+            );
+            let na = self.i32c(nargs as i64);
+            let st = self.fb.call_fn(f, &[self.frame, jf, na])[0];
+            let zero = self.i32c(0);
+            let ok = self.fb.icmp(IntCC::Eq, st, zero);
+            let entered = self.fb.create_block();
+            let refused = self.fb.create_block();
+            self.fb.brif(ok, entered, &[], refused, &[]);
+            self.fb.switch_to_block(refused);
+            self.fb.mark_cold();
+            self.fb.store(PTR_MEM, th, jf, t_jtop);
+            self.reload();
+            self.status(st, pc);
+            self.fb.jump(join, &[]);
+            self.fb.switch_to_block(entered);
+        }
 
         let sig = self.fb.func.import_signature(Signature::new(vec![PTR], vec![Type::I64]));
         let word = self.fb.call_indirect(sig, entry, &[jf])[0];

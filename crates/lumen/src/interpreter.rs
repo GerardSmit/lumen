@@ -1700,6 +1700,8 @@ impl Interp {
         if self.realms.is_empty() {
             let main = self.snapshot_realm();
             self.realms.insert(Gc::as_ptr(&main.global) as usize, main);
+            #[cfg(feature = "shared-loop")]
+            crate::bytecode::shared::realms_changed(self.realms.len());
         }
         let saved = self.snapshot_realm();
         let saved_iter = self.iterator_sym.clone();
@@ -1788,6 +1790,8 @@ impl Interp {
         let realm_state = self.snapshot_realm();
         let ptr = Gc::as_ptr(&global) as usize;
         self.realms.insert(ptr, realm_state);
+        #[cfg(feature = "shared-loop")]
+        crate::bytecode::shared::realms_changed(self.realms.len());
         self.restore_realm(&saved);
         Value::Obj(global)
     }

@@ -25,7 +25,7 @@ mod thread;
 
 pub use insn::{decode, Insn, Insns};
 pub use lang::{
-    CallOther, Callee, ExtCtx, ExtFlow, ForPart, IterStep, Lang, NativeCall, NativeRet, Site, VmError,
+    CallOther, Callee, ExtCtx, ExtFlow, ForPart, FrameEntry, IterStep, Lang, NativeCall, NativeRet, Site, VmError,
 };
 pub use op::{flags, ArithOp, Aux, CmpOp, Format, Op, OpInfo, CAPTURE_REG, CAPTURE_UPVAL, CMP_NEGATE, EXT_BASE};
 pub use proto::{Builder, Closure, Label, Proto, VerifyError, IC_WAYS};

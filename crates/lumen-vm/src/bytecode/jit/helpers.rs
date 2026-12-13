@@ -99,16 +99,39 @@ pub(super) unsafe extern "C" fn h_drop<L: Lang>(f: *mut Frame<L>, r: u32) {
 /// Finish the return of the innermost frame, which exited with `word` (`EXIT_RETURN`) after a
 /// direct call from native code: its results placed as the caller wants them, the frame popped.
 pub(super) unsafe extern "C" fn h_finish<L: Lang>(f: *mut Frame<L>, word: u64) {
-    let (_, th) = parts(f);
+    let (lang, th) = parts(f);
     let fr = *th.frames.last().unwrap_unchecked();
     let p = fr.proto();
     let w = p.code[crate::exec::tier::exit_pc(word)];
     let src = fr.base as usize + a_of(w);
     let b = b_of(w);
     let n = if b != 0 { b - 1 } else { th.top.saturating_sub(src) };
-    let (fr, count) = pop_return(th, src, n);
+    let (fr, count) = pop_return(lang, th, src, n);
     if fr.want < 0 {
         th.top = fr.func as usize + count;
+    }
+}
+
+/// A direct call from native code pushed the callee's frame (innermost) with `nargs`
+/// arguments: fill its missing parameters and run `Lang::frame_enter`, pointing the callee's
+/// native frame `jf` at its registers. On an error the callee's frame is popped and the error
+/// is the caller's (`STATUS_THROW`).
+pub(super) unsafe extern "C" fn h_enter<L: Lang>(f: *mut Frame<L>, jf: *mut Frame<L>, nargs: u32) -> u32 {
+    let (lang, th) = parts(f);
+    let fr = *th.frames.last().unwrap_unchecked();
+    let (base, nargs) = (fr.base as usize, nargs as usize);
+    let np = fr.proto().nparams as usize;
+    if nargs < np {
+        for v in th.window_mut(base + nargs, base + np) {
+            *v = Default::default();
+        }
+    }
+    match crate::bytecode::run::frame_enter(lang, th, fr.func as usize, base, nargs) {
+        Ok(()) => {
+            (*jf).slots = th.stack.as_mut_ptr().add(base);
+            STATUS_OK
+        }
+        Err(e) => fail(f, th, e),
     }
 }
 
@@ -412,3 +435,6 @@ pub(super) unsafe extern "C" fn h_drop_words<L: Lang>(w0: u64, w1: u64) {
 
 /// `h_drop_words`.
 pub(super) type HDropWords = unsafe extern "C" fn(u64, u64);
+
+/// `h_enter`.
+pub(super) type HEnter<L> = unsafe extern "C" fn(*mut Frame<L>, *mut Frame<L>, u32) -> u32;
