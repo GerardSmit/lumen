@@ -5,9 +5,8 @@
 # Needs the wasm32-unknown-unknown target and a wasm-bindgen CLI matching the pinned
 # `wasm-bindgen` crate version (0.2.127). Run from anywhere; the cargo wrapper in the monorepo
 # root is used when present.
-#   LUMEN_WASM_FEATURES=shared-loop,gdscript,luau,python ./build.sh node
-#                                  extra features (JS on the shared lumen-vm loop, GDScript,
-#                                  Luau, Python)
+#   LUMEN_WASM_FEATURES=gdscript,luau,python ./build.sh node
+#                                  extra features (GDScript, Luau, Python)
 #   LUMEN_WASM_SIMD=0 ./build.sh   without wasm simd128 (engines older than Safari 16.4 /
 #                                  Chrome 91 / Firefox 89); scalar code paths, same API
 set -euo pipefail

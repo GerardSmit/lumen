@@ -40,8 +40,6 @@ py = ["dep:lumen-py", "lumen-dap/python"]
 luau = ["dep:lumen-luau", "lumen-dap/luau"]
 gdscript = ["dep:lumen-gdscript"]
 cil = ["dep:lumen-cil"]
-# JavaScript on the shared register loop and JIT (`LUMEN_JS_LOOP=shared`), with its AOT images.
-shared-loop = ["lumen/shared-loop"]
 default = ["js", "py", "luau", "gdscript", "cil", "typed", "crypto-openssl", "crypto-apple", "crypto-cng", "crypto-rustcrypto"]
 # `lumen typed` analysis modes (the engine's typed-tier checker); `--strip` works without it.
 typed = ["lumen/typed"]

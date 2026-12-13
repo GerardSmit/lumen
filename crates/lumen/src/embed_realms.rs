@@ -539,7 +539,7 @@ impl Interp {
                     snapshot.host_managed = previous.host_managed;
                 }
                 self.realms.insert(key, snapshot);
-                #[cfg(feature = "shared-loop")]
+                #[cfg(feature = "compiler")]
                 crate::bytecode::shared::realms_changed(self.realms.len());
             }
         }
@@ -656,10 +656,10 @@ impl Interp {
         target.host_managed = false;
         target.collectable = false;
         self.realms.insert(previous.key, old);
-        #[cfg(feature = "shared-loop")]
+        #[cfg(feature = "compiler")]
         crate::bytecode::shared::realms_changed(self.realms.len());
         self.realms.insert(realm.key, target.snapshot_clone());
-        #[cfg(feature = "shared-loop")]
+        #[cfg(feature = "compiler")]
         crate::bytecode::shared::realms_changed(self.realms.len());
         self.restore_realm(&target);
         Ok(previous)
@@ -700,7 +700,7 @@ impl Interp {
                 snapshot.host_managed = previous.host_managed;
             }
             self.realms.insert(current_key, snapshot);
-            #[cfg(feature = "shared-loop")]
+            #[cfg(feature = "compiler")]
             crate::bytecode::shared::realms_changed(self.realms.len());
         }
 

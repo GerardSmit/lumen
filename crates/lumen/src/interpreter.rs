@@ -971,7 +971,7 @@ pub struct Interp {
     /// boxed so taking and returning one moves a pointer rather than the record.
     pub(crate) vm_frame_one: lumen_vm::exec::Pool<Box<crate::bytecode::InlineFrame>, 64>,
     /// JS on the shared loop (`bytecode::shared`).
-    #[cfg(feature = "shared-loop")]
+    #[cfg(feature = "compiler")]
     pub(crate) vm_shared: crate::bytecode::shared::State,
     /// Megamorphic stub cache: a global open-addressed table keyed by (receiver shape, site name
     /// pointer) holding the last derived [`crate::bytecode::IcState`] for that pair. Probed when
@@ -1700,7 +1700,7 @@ impl Interp {
         if self.realms.is_empty() {
             let main = self.snapshot_realm();
             self.realms.insert(Gc::as_ptr(&main.global) as usize, main);
-            #[cfg(feature = "shared-loop")]
+            #[cfg(feature = "compiler")]
             crate::bytecode::shared::realms_changed(self.realms.len());
         }
         let saved = self.snapshot_realm();
@@ -1790,7 +1790,7 @@ impl Interp {
         let realm_state = self.snapshot_realm();
         let ptr = Gc::as_ptr(&global) as usize;
         self.realms.insert(ptr, realm_state);
-        #[cfg(feature = "shared-loop")]
+        #[cfg(feature = "compiler")]
         crate::bytecode::shared::realms_changed(self.realms.len());
         self.restore_realm(&saved);
         Value::Obj(global)
@@ -2153,7 +2153,7 @@ impl Interp {
             vm_pool: lumen_vm::exec::FramePool::new(),
             vm_frame_pool: lumen_vm::exec::Pool::new(),
             vm_frame_one: lumen_vm::exec::Pool::new(),
-            #[cfg(feature = "shared-loop")]
+            #[cfg(feature = "compiler")]
             vm_shared: Default::default(),
             stub_cache: std::cell::RefCell::new(
                 vec![std::cell::Cell::new(StubEntry::default()); STUB_CACHE_MIN].into_boxed_slice(),

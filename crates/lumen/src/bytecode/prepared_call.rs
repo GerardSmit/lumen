@@ -331,12 +331,12 @@ fn call_compiled_prepared(
     let mut pc = 0usize;
     // Function code runs without the driver; the driver takes over when there is none or it
     // exited part-way (at `pc`, which is then past 0: the entry is not counted twice).
-    #[cfg(feature = "shared-loop")]
+    #[cfg(feature = "compiler")]
     let shared = super::shared_closure(chunk);
-    #[cfg(not(feature = "shared-loop"))]
+    #[cfg(not(feature = "compiler"))]
     let shared: Option<()> = None;
     let r = match shared {
-        #[cfg(feature = "shared-loop")]
+        #[cfg(feature = "compiler")]
         Some(sc) => super::shared::run_frame(i, chunk, sc, &c.env, slots, this_val.clone()).map(VmStep::Done),
         _ => match super::jit::run_entered(i, chunk, &c.env, slots, &mut c.stack, &mut pc, &this_val)
     {

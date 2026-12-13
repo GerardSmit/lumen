@@ -54,8 +54,8 @@ pub struct Spec {
     pub uncompressed_source: bool,
     /// Write a conservative module reachability report alongside host-tool output.
     pub trim_modules: bool,
-    /// Store machine code for the shared loop's JIT after every unit's bytecode (needs the
-    /// `shared-loop` feature of `lumen`; see `PrecompileBundle::set_shared_native`).
+    /// Store machine code for the shared loop's JIT after every unit's bytecode (see
+    /// `PrecompileBundle::set_shared_native`).
     pub shared_native: bool,
 }
 

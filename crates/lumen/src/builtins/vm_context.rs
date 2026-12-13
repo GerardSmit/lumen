@@ -327,7 +327,7 @@ impl Interp {
         let mut state = self.snapshot_realm();
         state.collectable = true;
         self.realms.insert(gptr, state);
-        #[cfg(feature = "shared-loop")]
+        #[cfg(feature = "compiler")]
         crate::bytecode::shared::realms_changed(self.realms.len());
         self.restore_realm(&saved);
         Ok(proxy)

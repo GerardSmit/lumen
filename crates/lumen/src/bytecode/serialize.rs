@@ -582,7 +582,7 @@ fn enc_chunk(
         inline_cbs: _, // runtime state; rescanned from the ops
         #[cfg(feature = "compiler")]
             feedback_key: _,
-        #[cfg(feature = "shared-loop")]
+        #[cfg(feature = "compiler")]
         shared: _,
     } = chunk;
     if !classes.is_empty() {
@@ -862,7 +862,7 @@ fn dec_chunk(
         inline_cbs: Default::default(),
         #[cfg(feature = "compiler")]
         feedback_key: Default::default(),
-        #[cfg(feature = "shared-loop")]
+        #[cfg(feature = "compiler")]
         shared: Default::default(),
     })
 }
@@ -896,12 +896,12 @@ fn is_run_once(f: &Function) -> bool {
     f.parsed_body().is_some_and(|body| opens_run_once(&body))
 }
 
-#[cfg(feature = "shared-loop")]
+#[cfg(feature = "compiler")]
 fn chunk_trailer(chunk: &Chunk) -> Vec<u8> {
     super::shared::image::trailer(chunk)
 }
 
-#[cfg(not(feature = "shared-loop"))]
+#[cfg(not(feature = "compiler"))]
 fn chunk_trailer(_: &Chunk) -> Vec<u8> {
     Vec::new()
 }
@@ -1078,7 +1078,7 @@ pub(crate) struct LazyUnit {
     /// `(start, len)` u32 LE, [`NO_ENTRY`], [`REFUSED`], or the chunk's range within `section`.
     entries_at: usize,
     /// The section's own length; a native image follows it, if there is one.
-    #[cfg_attr(not(feature = "shared-loop"), allow(dead_code))]
+    #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
     base_len: usize,
 }
 
@@ -1095,7 +1095,7 @@ impl LazyUnit {
     }
 
     /// The native image stored after the section, if any.
-    #[cfg(feature = "shared-loop")]
+    #[cfg(feature = "compiler")]
     fn tail(&self) -> Option<lumen_common::bytes::Bytes> {
         if self.base_len >= self.section.len() {
             return None;
@@ -1140,11 +1140,11 @@ impl LazyUnit {
 pub(crate) fn validate_unit(ast: &Rc<crate::snapshot::SplitUnit>) -> R<()> {
     if let Some(unit) = ast.chunks() {
         for idx in 0..ast.fn_count() {
-            #[cfg(feature = "shared-loop")]
+            #[cfg(feature = "compiler")]
             if let Some((chunk, trailer)) = unit.chunk(ast, idx)? {
                 super::shared::image::validate(&Rc::new(chunk), trailer)?;
             }
-            #[cfg(not(feature = "shared-loop"))]
+            #[cfg(not(feature = "compiler"))]
             unit.chunk(ast, idx)?;
         }
     }
@@ -1153,7 +1153,7 @@ pub(crate) fn validate_unit(ast: &Rc<crate::snapshot::SplitUnit>) -> R<()> {
 
 /// Every function of `ast` that has a chunk in its attached section, decoded (not attached to
 /// the functions), with its function index. A chunk gets the prototype of its trailer.
-#[cfg(feature = "shared-loop")]
+#[cfg(feature = "compiler")]
 pub(crate) fn unit_chunks(ast: &Rc<crate::snapshot::SplitUnit>) -> R<Vec<(usize, Rc<Chunk>)>> {
     let Some(unit) = ast.chunks() else {
         return Ok(Vec::new());
@@ -1170,7 +1170,7 @@ pub(crate) fn unit_chunks(ast: &Rc<crate::snapshot::SplitUnit>) -> R<Vec<(usize,
 }
 
 /// The native image stored after `ast`'s attached bytecode section, if there is one.
-#[cfg(feature = "shared-loop")]
+#[cfg(feature = "compiler")]
 pub(crate) fn native_tail(ast: &Rc<crate::snapshot::SplitUnit>) -> Option<lumen_common::bytes::Bytes> {
     ast.chunks()?.tail()
 }
@@ -1268,11 +1268,9 @@ pub(crate) fn take_precompiled(func: &Function) -> Option<Rc<Chunk>> {
     let (chunk, trailer) = unit.chunk(&ast, idx).ok()??;
     ATTACHED.fetch_add(1, Relaxed);
     let chunk = super::jit::track_chunk(Rc::new(chunk));
-    #[cfg(feature = "shared-loop")]
-    if super::shared::enabled() {
-        let _ = super::shared::image::attach(&chunk, trailer);
-    }
-    #[cfg(not(feature = "shared-loop"))]
+    #[cfg(feature = "compiler")]
+    let _ = super::shared::image::attach(&chunk, trailer);
+    #[cfg(not(feature = "compiler"))]
     let _ = trailer;
     Some(chunk)
 }

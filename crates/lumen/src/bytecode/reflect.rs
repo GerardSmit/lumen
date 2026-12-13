@@ -78,7 +78,7 @@ pub(crate) fn enabled_addr() -> usize {
 pub(crate) fn note_source(src: &str) {
     if !enabled() && may_reflect(src) {
         ENABLED.store(true, Ordering::Relaxed);
-        #[cfg(feature = "shared-loop")]
+        #[cfg(feature = "compiler")]
         super::shared::invalidate_direct();
     }
 }
@@ -288,7 +288,7 @@ pub(crate) fn read_arguments(i: &mut Interp, this: &Value) -> Value {
     // From now on activations record what a read needs.
     if !enabled() {
         ENABLED.store(true, Ordering::Relaxed);
-        #[cfg(feature = "shared-loop")]
+        #[cfg(feature = "compiler")]
         super::shared::invalidate_direct();
     }
     let p = Gc::as_ptr(&f) as usize;

@@ -519,7 +519,6 @@ pub struct UserCallable {
     pub(crate) env: Env,
     /// The shared-loop closure a call enters directly, once resolved (null: not yet, or not
     /// direct). See `bytecode::shared::direct_closure`.
-    #[cfg(feature = "shared-loop")]
     pub(crate) direct: std::cell::Cell<*const u8>,
 }
 
@@ -559,7 +558,6 @@ impl Callable {
         Callable::User(Box::new(UserCallable {
             func,
             env,
-            #[cfg(feature = "shared-loop")]
             direct: std::cell::Cell::new(std::ptr::null()),
         }))
     }

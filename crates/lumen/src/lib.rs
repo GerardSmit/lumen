@@ -156,27 +156,6 @@ pub fn set_tail_calls(on: bool) {
     TAIL_CALLS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Run JS on the shared register loop and JIT of `lumen_vm::bytecode` (`Some(true)`), on the JS
-/// interpreter (`Some(false)`), or as `LUMEN_JS_LOOP` says (`None`), for every function compiled
-/// from now on. For embedders without a process environment (wasm32).
-#[cfg(feature = "shared-loop")]
-pub fn set_js_shared_loop(on: Option<bool>) {
-    bytecode::shared::set_enabled(on);
-}
-
-/// Whether JS runs on the shared register loop in this process (`LUMEN_JS_LOOP=shared` or
-/// [`set_js_shared_loop`]); always false without the `shared-loop` feature.
-pub fn js_shared_loop() -> bool {
-    #[cfg(feature = "shared-loop")]
-    {
-        bytecode::shared::enabled()
-    }
-    #[cfg(not(feature = "shared-loop"))]
-    {
-        false
-    }
-}
-
 /// Set the process-wide local time zone (V8 keeps one per process too): the zone of `Date`'s
 /// local-time methods and `toString`, the default `Intl.DateTimeFormat` time zone and
 /// `Temporal.Now.timeZoneId`. `name` is an IANA zone (`"Europe/Paris"`; POSIX `TZ` spellings such
@@ -644,9 +623,9 @@ impl Drop for Engine {
 }
 
 impl Engine {
-    /// The debugger slot of JS on the shared loop (`LUMEN_JS_LOOP=shared`): `debugger;`
-    /// statements stop in the debugger attached here.
-    #[cfg(feature = "shared-loop")]
+    /// The debugger slot of JS on the shared loop: `debugger;` statements stop in the debugger
+    /// attached here.
+    #[cfg(feature = "compiler")]
     pub fn js_debug_slot(&mut self) -> &mut lumen_vm::bytecode::debug::DebugSlot<bytecode::JsLang> {
         &mut self.interp.vm_shared.debug
     }

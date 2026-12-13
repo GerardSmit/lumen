@@ -1,9 +1,8 @@
 // JIT on vs off under Node for the wasm build (see ../build.sh; build with
-// `LUMEN_WASM_FEATURES=shared-loop,gdscript ./build.sh node`):
+// `LUMEN_WASM_FEATURES=gdscript,luau,python ./build.sh node`):
 //   node bench-node.mjs [pkg-node-dir] [--log]
-// Runs each benchmark on the legacy JS engine (its own tiers), JS on the shared lumen-vm loop and,
-// when built in, GDScript on lumen-vm; checks results agree between the tiers and that the JIT
-// instantiated wasm modules.
+// Runs each benchmark with the lumen-vm JIT off and on for JS and, when built in, GDScript, Luau
+// and Python; checks results agree between the tiers and that the JIT instantiated wasm modules.
 
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
@@ -77,9 +76,8 @@ function row(engine, name, off, on) {
     speedup: (off[0] / on[0]).toFixed(2) + 'x', modules: on[2], result: same ? String(on[1]).slice(0, 24) : `MISMATCH ${off[1]} / ${on[1]}` });
 }
 
-function jsRun(src, jit) {
+function jsRun(src) {
   const s = new w.Session();
-  s.setJit(jit);
   const before = w.jitStats().modules;
   const [ms, r] = time(() => s.eval(src));
   if (!r.ok) throw new Error(r.error);
@@ -88,18 +86,9 @@ function jsRun(src, jit) {
 
 for (const [name, src] of Object.entries(js)) {
   w.setVmJit('off');
-  row('js (legacy loop)', name, jsRun(src, false), jsRun(src, true));
-}
-
-if (w.setJsSharedLoop) {
-  w.setJsSharedLoop(true);
-  for (const [name, src] of Object.entries(js)) {
-    w.setVmJit('off');
-    const off = jsRun(src, false);
-    w.setVmJit('on');
-    row('js (shared loop)', name, off, jsRun(src, false));
-  }
-  w.setJsSharedLoop(false);
+  const off = jsRun(src);
+  w.setVmJit('on');
+  row('js', name, off, jsRun(src));
 }
 
 if (w.GdSession) {
