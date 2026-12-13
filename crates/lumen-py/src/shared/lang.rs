@@ -123,9 +123,10 @@ impl Lang for Interp {
     const JIT_RESOLVE: Option<unsafe extern "C" fn(*const u8) -> *const u8> = Some(resolve_direct);
     const JIT_FRAME_VISIBLE: bool = true;
 
-    /// Off unless `LUMEN_VM_JIT` asks for it: native loops poll safepoints, but attribute,
-    /// call and allocation-heavy code goes through extension-op helpers that cost more from
-    /// native code than interpreted, so most Python code still runs slower compiled.
+    /// Off unless `LUMEN_VM_JIT` asks for it: attribute, method and native-call sites run
+    /// through helpers that write every register back first (`JIT_FRAME_VISIBLE`), which costs
+    /// more than the interpreter's inline caches, so attribute- and call-heavy code runs slower
+    /// compiled. Python objects have no IR field emitter (`JIT_FIELD`) yet.
     fn jit_mode(&self) -> JitMode {
         static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *SET.get_or_init(|| std::env::var_os("LUMEN_VM_JIT").is_some()) {
