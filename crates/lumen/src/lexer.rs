@@ -50,6 +50,8 @@ enum Prev {
     /// A literal, or the `Eof`/`Skim` stand-ins: an operand has ended.
     Operand,
     Ident,
+    /// `async` at the start of a statement: `async function` there is a declaration.
+    AsyncStmt,
     Await,
     Yield,
     Kw(Keyword),
@@ -86,7 +88,7 @@ impl Prev {
     fn regex_allowed(self, start_div: bool, br: &Brackets) -> bool {
         match self {
             Prev::Start => !start_div,
-            Prev::Operand | Prev::Ident => false,
+            Prev::Operand | Prev::Ident | Prev::AsyncStmt => false,
             // `await`/`yield` are contextual: when they are keywords (module top level, async or
             // generator bodies) they prefix an expression, so a following `/` starts a regex. They
             // are identifiers here since the lexer lacks that context; allow the regex form —
@@ -109,7 +111,7 @@ impl Prev {
     /// declaration, whose body's closing `}` ends a statement).
     fn at_statement_start(self, br: &Brackets) -> bool {
         match self {
-            Prev::Start => true,
+            Prev::Start | Prev::AsyncStmt => true,
             Prev::Punct(Punct::Semi | Punct::LBrace) => true,
             Prev::Punct(Punct::RBrace) => br.last_close_block,
             Prev::Kw(k) => matches!(
@@ -131,7 +133,10 @@ impl Prev {
         match self {
             Prev::Start => true,
             Prev::Punct(p) => matches!(p, Punct::Semi | Punct::LBrace | Punct::RBrace | Punct::Arrow),
-            Prev::Kw(k) => matches!(k, Keyword::Else | Keyword::Do | Keyword::Try | Keyword::Finally),
+            Prev::Kw(k) => matches!(
+                k,
+                Keyword::Else | Keyword::Do | Keyword::Try | Keyword::Finally | Keyword::Catch
+            ),
             _ => false,
         }
     }
@@ -173,6 +178,8 @@ struct Brackets {
     /// division.
     last_close_block: bool,
     last_close_control: bool,
+    /// The token list is a template substitution: its start is an expression, not a statement.
+    expr_start: bool,
 }
 
 /// Where [`Brackets`] stood, to rewind to.
@@ -208,13 +215,17 @@ impl Brackets {
         self.last_close_control = self.parens.pop().unwrap_or(false);
     }
 
+    fn statement_position(&self, prev: Prev) -> bool {
+        prev.at_statement_start(self) && !(prev == Prev::Start && self.expr_start)
+    }
+
     fn function_keyword(&mut self, prev: Prev) {
-        let is_expr = !prev.at_statement_start(self);
+        let is_expr = !self.statement_position(prev);
         self.pending_fn.push(is_expr);
     }
 
     fn class_keyword(&mut self, prev: Prev) {
-        self.pending_class = Some(prev.at_statement_start(self));
+        self.pending_class = Some(self.statement_position(prev));
     }
 
     /// Classify an opening `{` (about to be pushed): does the matching `}` end at statement
@@ -230,6 +241,7 @@ impl Brackets {
                 // control block / method (statement position).
                 self.pending_fn.pop().map_or(true, |is_expr| !is_expr)
             }
+            None if prev == Prev::Start && self.expr_start => false,
             None => prev.block_follows(),
         };
         self.braces.push(ends_stmt);
@@ -579,12 +591,40 @@ impl<'a> Lexer<'a> {
         if self.ts && prev == Prev::Punct(Punct::Bang) {
             return !self.bang_is_postfix();
         }
+        if prev == Prev::Punct(Punct::Inc) || prev == Prev::Punct(Punct::Dec) {
+            let postfix = self.tok_back(0).is_some_and(|t| !t.nl_before())
+                && self.tok_back(1).is_some()
+                && !self.prev(1).regex_allowed(self.start_div, &self.br);
+            if postfix {
+                return false;
+            }
+        }
         prev.regex_allowed(self.start_div, &self.br)
     }
 
     /// The class of the token `k` places before the last one pushed.
     fn prev(&self, k: usize) -> Prev {
-        self.tok_back(k).map_or(Prev::Start, |t| Prev::of(&t.kind))
+        let Some(token) = self.tok_back(k) else {
+            return Prev::Start;
+        };
+        let class = Prev::of(&token.kind);
+        let after_dot = || {
+            matches!(
+                self.tok_back(k + 1).map(|t| &t.kind),
+                Some(Tok::Punct(Punct::Dot | Punct::OptChain))
+            )
+        };
+        match class {
+            Prev::Kw(_) | Prev::Await | Prev::Yield if after_dot() => Prev::Ident,
+            Prev::Ident if matches!(&token.kind, Tok::Ident(w) if w == "async") => {
+                if self.prev(k + 1).at_statement_start(&self.br) && !after_dot() {
+                    Prev::AsyncStmt
+                } else {
+                    Prev::Ident
+                }
+            }
+            _ => class,
+        }
     }
 
     /// Certain declarations end at a line break before a JSX expression. In those cases
@@ -655,11 +695,15 @@ impl<'a> Lexer<'a> {
             }
             Tok::Keyword(Keyword::Function) => {
                 let prev = self.prev(0);
-                self.br.function_keyword(prev);
+                if !matches!(prev, Prev::Punct(Punct::Dot | Punct::OptChain)) {
+                    self.br.function_keyword(prev);
+                }
             }
             Tok::Keyword(Keyword::Class) => {
                 let prev = self.prev(0);
-                self.br.class_keyword(prev);
+                if !matches!(prev, Prev::Punct(Punct::Dot | Punct::OptChain)) {
+                    self.br.class_keyword(prev);
+                }
             }
             Tok::Punct(Punct::LBrace) => {
                 let prev = self.prev(0);
@@ -847,20 +891,38 @@ impl<'a> Lexer<'a> {
                         Some(kw) => {
                             match kw {
                                 Keyword::Function => {
-                                    self.br.function_keyword(prev);
+                                    if !matches!(prev, Prev::Punct(Punct::Dot | Punct::OptChain)) {
+                                        self.br.function_keyword(prev);
+                                    }
                                     next_head = u8::from(!matches!(
                                         prev,
                                         Prev::Punct(Punct::Dot | Punct::OptChain)
                                     ));
                                 }
-                                Keyword::Class => self.br.class_keyword(prev),
+                                Keyword::Class
+                                    if !matches!(prev, Prev::Punct(Punct::Dot | Punct::OptChain)) =>
+                                {
+                                    self.br.class_keyword(prev)
+                                }
                                 _ => {}
                             }
-                            Prev::Kw(kw)
+                            if matches!(prev, Prev::Punct(Punct::Dot | Punct::OptChain)) {
+                                Prev::Ident
+                            } else {
+                                Prev::Kw(kw)
+                            }
                         }
                         None => {
                             next_head = if matches!(head, 1 | 2) { 3 } else { 0 };
-                            if end - pos == 5 { Prev::of_ident(word) } else { Prev::Ident }
+                            if matches!(prev, Prev::Punct(Punct::Dot | Punct::OptChain)) {
+                                Prev::Ident
+                            } else if word == "async" && prev.at_statement_start(&self.br) {
+                                Prev::AsyncStmt
+                            } else if end - pos == 5 {
+                                Prev::of_ident(word)
+                            } else {
+                                Prev::Ident
+                            }
                         }
                     };
                     pos = end;
@@ -1245,6 +1307,9 @@ impl<'a> Lexer<'a> {
         if self.peek() == Some('#') {
             s.push('#');
             self.bump();
+            if !self.peek().is_some_and(|c| is_ident_start(c) || c == '\\') {
+                return Err(self.err("invalid or unexpected token '#'"));
+            }
         }
         // `\uXXXX` / `\u{...}` escapes may appear in an identifier; track that so an escaped reserved
         // word stays an Identifier (a keyword written with an escape is not the keyword).
@@ -1534,7 +1599,13 @@ impl<'a> Lexer<'a> {
         }
         let saved = (
             std::mem::replace(&mut self.out, TokVec::with_capacity(16)),
-            std::mem::take(&mut self.br),
+            std::mem::replace(
+                &mut self.br,
+                Brackets {
+                    expr_start: true,
+                    ..Brackets::default()
+                },
+            ),
             std::mem::take(&mut self.start_div),
             std::mem::take(&mut self.fn_paren_stack),
             std::mem::take(&mut self.fn_brace_stack),
@@ -1898,10 +1969,15 @@ impl<'a> Lexer<'a> {
         }
         // Legacy octal (`010`) / non-octal-decimal (`08`): a leading-zero integer with no fraction,
         // exponent, or `n` suffix. Octal value in sloppy mode; the parser rejects it in strict.
-        if self.bytes[start] == b'0'
-            && self.pos - start > 1
-            && !matches!(self.peek(), Some('.' | 'e' | 'E' | 'n' | '_'))
-        {
+        let octal_only = self.src[start..self.pos]
+            .chars()
+            .all(|c| matches!(c, '0'..='7' | '_'));
+        let legacy_end = if octal_only {
+            self.peek() != Some('n')
+        } else {
+            !matches!(self.peek(), Some('.' | 'e' | 'E' | 'n'))
+        };
+        if self.bytes[start] == b'0' && self.pos - start > 1 && legacy_end {
             // A leading-zero integer (legacy octal / non-octal decimal) admits no separators.
             if self.src[start..self.pos].contains('_') {
                 return Err(self.err("numeric separator not allowed in legacy literal"));
@@ -1960,6 +2036,9 @@ impl<'a> Lexer<'a> {
         };
         let n: f64 = parsed.map_err(|_| self.err("invalid numeric literal"))?;
         self.push(Tok::Num(Num::new(n)));
+        if self.bytes[start] == b'0' && self.bytes.get(start + 1).is_some_and(u8::is_ascii_digit) {
+            self.mark_legacy_octal();
+        }
         Ok(())
     }
 
