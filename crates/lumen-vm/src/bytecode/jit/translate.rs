@@ -126,6 +126,9 @@ struct Tr<'a, 'f, L: Lang> {
     blocks: Vec<Option<Block>>,
     /// Exit blocks by the unboxed registers they write back.
     tails: Vec<(Vec<(u8, Kind)>, Block)>,
+    /// Shared helper-status exits by the same signature: they take the status and the exit pc
+    /// and pick the exit kind once for every call site.
+    status_tails: Vec<(Vec<(u8, Kind)>, Block)>,
     externs: Vec<u64>,
     funcs: Vec<(usize, FuncRef)>,
     guarded: Vec<u32>,
@@ -225,6 +228,7 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
         kv: vec![Kind::Boxed; n],
         blocks: vec![None; nblocks],
         tails: Vec::new(),
+        status_tails: Vec::new(),
         externs: Vec::new(),
         funcs: Vec::new(),
         guarded: Vec::new(),
@@ -238,14 +242,32 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
         syms: Vec::new(),
     };
     tr.reload();
-    let entries = tr.entries();
+    // A loop that leaves native code on every iteration (a generator's `yield`) would pay an
+    // entry and an exit per iteration: it gets no entry and stays interpreted when resumed.
+    // So does a loop whose code kept leaving it at a pc that nothing can widen.
+    let mut loops = Vec::new();
+    let osr: Vec<u32> = tr
+        .an
+        .headers
+        .iter()
+        .map(|&h| {
+            let back = analyze::loop_back(&tr.an, h).unwrap_or(h);
+            let exits = h_exit_pcs.iter().any(|&x| (h..=back).contains(&(x as usize)));
+            if exits || analyze::exits_each_iteration(p, &tr.an, h) {
+                return u32::MAX;
+            }
+            loops.push((h as u32, back as u32));
+            h as u32
+        })
+        .collect();
+    let enter: Vec<bool> = osr.iter().map(|&h| h != u32::MAX).collect();
+    let entries = tr.entries(&enter);
     tr.body()?;
     tr.finish_tail();
     let Tr {
         externs,
         mut guarded,
         mut read_guards,
-        an,
         lay,
         fb,
         cells,
@@ -259,23 +281,6 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
     guarded.dedup();
     read_guards.sort_unstable();
     read_guards.dedup();
-    // A loop that leaves native code on every iteration (a generator's `yield`) would pay an
-    // entry and an exit per iteration: it gets no entry and stays interpreted when resumed.
-    // So does a loop whose code kept leaving it at a pc that nothing can widen.
-    let mut loops = Vec::new();
-    let osr = an
-        .headers
-        .iter()
-        .map(|&h| {
-            let back = analyze::loop_back(&an, h).unwrap_or(h);
-            let exits = h_exit_pcs.iter().any(|&x| (h..=back).contains(&(x as usize)));
-            if exits || analyze::exits_each_iteration(p, &an, h) {
-                return u32::MAX;
-            }
-            loops.push((h as u32, back as u32));
-            h as u32
-        })
-        .collect();
     Ok((
         func,
         Rest {
@@ -466,12 +471,6 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.tails.push((sig, b));
         b
     }
-    /// Exit before the current instruction with word `w`.
-    fn exit_word(&mut self, w: V) {
-        let sig = self.an.sig_in(self.cur);
-        let t = self.exit_tail(sig);
-        self.fb.jump(t, &[w]);
-    }
     /// Exit at `pc`: the current instruction's, or the next one's after it completed.
     fn exit(&mut self, pc: usize, kind: u64) {
         let w = self.i64c(exit(pc, kind) as i64);
@@ -480,8 +479,37 @@ impl<L: Lang> Tr<'_, '_, L> {
         let t = self.exit_tail(sig);
         self.fb.jump(t, &[w]);
     }
+    /// The shared status exit writing back the unboxed registers `sig`.
+    fn status_tail(&mut self, sig: Vec<(u8, Kind)>) -> Block {
+        if let Some((_, b)) = self.status_tails.iter().find(|(s, _)| *s == sig) {
+            return *b;
+        }
+        let b = self.fb.create_block();
+        self.fb.append_block_param(b, Type::I32);
+        self.fb.append_block_param(b, Type::I64);
+        self.status_tails.push((sig, b));
+        b
+    }
     /// The exit blocks: write their registers back, return the word.
     fn finish_tail(&mut self) {
+        for (sig, t) in std::mem::take(&mut self.status_tails) {
+            self.fb.switch_to_block(t);
+            self.fb.mark_cold();
+            let st = self.fb.block_params(t)[0];
+            let at = self.fb.block_params(t)[1];
+            let one = self.i32c(1);
+            let thrown = self.fb.icmp(IntCC::Eq, st, one);
+            let tk = self.i64c(EXIT_THROW as i64);
+            let rk = self.i64c(EXIT_RESUME as i64);
+            let kind = self.fb.select(thrown, tk, rk);
+            let three = self.i32c(STATUS_SUSPEND as i64);
+            let suspended = self.fb.icmp(IntCC::Eq, st, three);
+            let sk = self.i64c(EXIT_SUSPEND as i64);
+            let kind = self.fb.select(suspended, sk, kind);
+            let w = self.fb.binary(BinaryOp::Bor, at, kind);
+            let tail = self.exit_tail(sig);
+            self.fb.jump(tail, &[w]);
+        }
         for (sig, t) in std::mem::take(&mut self.tails) {
             self.fb.switch_to_block(t);
             self.fb.mark_cold();
@@ -540,16 +568,10 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.brif(ok, cont, &[], bad, &[]);
         self.fb.switch_to_block(bad);
         self.fb.mark_cold();
-        let one = self.i32c(1);
-        let thrown = self.fb.icmp(IntCC::Eq, st, one);
-        let tw = self.i64c(exit(pc, EXIT_THROW) as i64);
-        let rw = self.i64c(exit(pc, EXIT_RESUME) as i64);
-        let w = self.fb.select(thrown, tw, rw);
-        let three = self.i32c(STATUS_SUSPEND as i64);
-        let suspended = self.fb.icmp(IntCC::Eq, st, three);
-        let sw = self.i64c(exit(pc, EXIT_SUSPEND) as i64);
-        let w = self.fb.select(suspended, sw, w);
-        self.exit_word(w);
+        let sig = self.an.sig_in(self.cur);
+        let tail = self.status_tail(sig);
+        let at = self.i64c(exit(pc, EXIT_RESUME) as i64);
+        self.fb.jump(tail, &[st, at]);
         self.fb.switch_to_block(cont);
     }
     /// Throw when `st == 2` (the condition helpers).
@@ -798,6 +820,29 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.switch_to_block(cont);
     }
 
+    /// Release what the slots of `regs` hold and make them nil, one helper call per 64
+    /// registers (an entry runs once per resume: no inline release per register).
+    fn drop_slots_at_entry(&mut self, regs: &[usize]) {
+        let f = self.helper(
+            helpers::h_drop_mask::<L> as helpers::HDropMask<L> as usize,
+            &[PTR, Type::I32, Type::I64],
+            None,
+        );
+        for w in 0..4usize {
+            let mask = regs.iter().filter(|&&r| r / 64 == w).fold(0u64, |m, &r| m | 1u64 << (r % 64));
+            if mask != 0 {
+                let base = self.i32c((w * 64) as i64);
+                let bits = self.i64c(mask as i64);
+                self.fb.call_fn(f, &[self.frame, base, bits]);
+            }
+        }
+        self.reload();
+        let nil = self.spec.nil_tag;
+        for &r in regs {
+            self.store_tag(r, nil);
+        }
+    }
+
     /// Copy the value at `src` into boxed register `dst` (a clone): inline for trivial values
     /// and shared handles, else `fallback` (a helper running the op at `pc`).
     fn move_boxed(&mut self, dst: usize, src: Src, pc: usize, fallback: Fallback) {
@@ -1028,15 +1073,30 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// The entry dispatch on `frame.resume` and one entry block per entry: guard the unboxed
     /// registers live there, release whatever non-trivial value the slots of the others hold.
-    fn entries(&mut self) -> Vec<Vec<(u8, Kind)>> {
+    ///
+    /// `enter[i]` is whether loop header `i` gets an entry; the others dispatch to one block
+    /// that fails the entry.
+    fn entries(&mut self, enter: &[bool]) -> Vec<Vec<(u8, Kind)>> {
         let pcs: Vec<usize> = std::iter::once(0).chain(self.an.headers.iter().copied()).collect();
-        let blocks: Vec<Block> = pcs.iter().map(|_| self.fb.create_block()).collect();
+        let has_entry: Vec<bool> = std::iter::once(true).chain(enter.iter().copied()).collect();
+        let nope = if has_entry.iter().all(|&l| l) { None } else { Some(self.fb.create_block()) };
+        let mut blocks: Vec<Block> = Vec::with_capacity(pcs.len());
+        for &l in &has_entry {
+            blocks.push(match nope {
+                Some(n) if !l => n,
+                _ => self.fb.create_block(),
+            });
+        }
         let resume = self.fb.load(MemKind::I64, self.frame, off::RESUME);
         let idx = self.fb.convert(ConvOp::Wrap, Type::I32, resume);
         let targets: Vec<(Block, Vec<V>)> = blocks.iter().map(|&b| (b, Vec::new())).collect();
         self.fb.br_table(idx, &targets, (blocks[0], &[]));
         let mut info = Vec::new();
         for (e, (&pc, &b)) in pcs.iter().zip(&blocks).enumerate() {
+            if !has_entry[e] {
+                info.push(Vec::new());
+                continue;
+            }
             self.fb.switch_to_block(b);
             if e == 0 {
                 self.param_guards();
@@ -1079,11 +1139,18 @@ impl<L: Lang> Tr<'_, '_, L> {
                         }
                     };
                     self.fb.def_var(var, v);
-                } else if self.an.entry_drop[e].contains(r) {
+                }
+            }
+            let drops: Vec<usize> = self.an.entry_drop[e].iter().filter(|&r| r < self.n()).collect();
+            if e == 0 {
+                // Every call of the function passes here: the release stays inline.
+                for &r in &drops {
                     self.drop_reg(r);
                     let nil = self.spec.nil_tag;
                     self.store_tag(r, nil);
                 }
+            } else if !drops.is_empty() {
+                self.drop_slots_at_entry(&drops);
             }
             self.goto(pc);
             self.fb.switch_to_block(fail);
@@ -1091,6 +1158,12 @@ impl<L: Lang> Tr<'_, '_, L> {
             let w = self.i64c(exit(pc, EXIT_ENTRY_FAIL) as i64);
             self.fb.ret(&[w]);
             info.push(regs);
+        }
+        if let Some(n) = nope {
+            self.fb.switch_to_block(n);
+            self.fb.mark_cold();
+            let w = self.i64c(exit(0, EXIT_ENTRY_FAIL) as i64);
+            self.fb.ret(&[w]);
         }
         info
     }
