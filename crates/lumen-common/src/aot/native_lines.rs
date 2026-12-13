@@ -1,5 +1,4 @@
 //! Optional on-device source locations for a native image.
-//! Stripped images omit this section and keep a hash-bound host sidecar instead.
 
 use super::native_data::FunctionEntry;
 

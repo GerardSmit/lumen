@@ -14,8 +14,7 @@ cargo run -p lumen-codegen --example jitdis -- <dir>/0.bin <dir>/0.wasm
 `<n>.bin` is the unlinked x86-64 code (helper calls show as `mov r11,0; call r11`), `<n>.wasm`
 is the same optimized IR through the wasm backend. On a 64-bit host the IR uses I64 pointers,
 so the wasm dump has an `i32.wrap_i64` per address that a wasm32 build does not have. Python
-needs `LUMEN_VM_JIT=eager` for the loop functions. (When this audit was written, JS needed
-`LUMEN_JS_LOOP=shared` on a `--features lumen/shared-loop` build; it always runs shared now.)
+needs `LUMEN_VM_JIT=eager` for the loop functions.
 
 ## How code reaches wasm32
 

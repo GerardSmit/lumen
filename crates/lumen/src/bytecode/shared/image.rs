@@ -22,8 +22,7 @@ use lumen_vm::bytecode::{Closure, Proto};
 
 use super::translate::{self, Data};
 use super::JsLang;
-use crate::bigint::JsBigInt;
-use crate::bytecode::{serialize, Chunk};
+use crate::bytecode::{prim_const, serialize, Chunk};
 use crate::interpreter::Interp;
 use crate::snapshot::SplitUnit;
 use crate::value::Value;
@@ -32,14 +31,51 @@ use crate::value::Value;
 /// images made before it wrong.
 const TRANSLATION: u64 = 1;
 
-const K_UNDEFINED: u8 = 0;
-const K_EMPTY: u8 = 1;
-const K_NULL: u8 = 2;
-const K_FALSE: u8 = 3;
-const K_TRUE: u8 = 4;
-const K_NUM: u8 = 5;
-const K_STR: u8 = 6;
-const K_BIGINT: u8 = 7;
+const CONST_TAGS: prim_const::Tags = prim_const::Tags {
+    undefined: 0,
+    empty: Some(1),
+    null: 2,
+    false_: 3,
+    true_: 4,
+    num: 5,
+    str: 6,
+    bigint: 7,
+};
+
+/// Strings are length-prefixed UTF-8, numbers are the little-endian bits.
+struct ConstSink<'a>(&'a mut Writer);
+
+impl prim_const::Sink for ConstSink<'_> {
+    fn tag(&mut self, tag: u8) {
+        self.0.u8(tag);
+    }
+    fn num(&mut self, n: f64) {
+        self.0.f64(n);
+    }
+    fn str(&mut self, s: &str) {
+        self.0.str(s);
+    }
+    fn sign(&mut self, negative: bool) {
+        self.0.bool(negative);
+    }
+}
+
+struct ConstSource<'a, 'b>(&'a mut Reader<'b>);
+
+impl prim_const::Source for ConstSource<'_, '_> {
+    fn tag(&mut self) -> Result<u8, String> {
+        Ok(self.0.u8()?)
+    }
+    fn num(&mut self) -> Result<f64, String> {
+        Ok(self.0.f64()?)
+    }
+    fn str(&mut self) -> Result<&str, String> {
+        Ok(self.0.str()?)
+    }
+    fn sign(&mut self) -> Result<bool, String> {
+        Ok(self.0.bool()?)
+    }
+}
 
 /// The JS half of the image encoding: constants (the primitive literals of a chunk and the
 /// translator's own) and [`Data`]. `chunk` is the chunk a decoded prototype belongs to.
@@ -57,47 +93,11 @@ impl ImageCodec<JsLang> for JsCodec {
     }
 
     fn encode_const(&mut self, w: &mut Writer, v: &Value) -> Result<(), String> {
-        match v {
-            Value::Undefined => w.u8(K_UNDEFINED),
-            Value::Empty => w.u8(K_EMPTY),
-            Value::Null => w.u8(K_NULL),
-            Value::Bool(false) => w.u8(K_FALSE),
-            Value::Bool(true) => w.u8(K_TRUE),
-            Value::Num(n) => {
-                w.u8(K_NUM);
-                w.f64(*n);
-            }
-            Value::Str(s) => {
-                w.u8(K_STR);
-                w.str(s.as_str());
-            }
-            Value::BigInt(b) => {
-                w.u8(K_BIGINT);
-                w.bool(b.is_negative());
-                let magnitude = if b.is_negative() { b.neg() } else { b.clone() };
-                w.str(&magnitude.to_string_radix(16));
-            }
-            Value::Sym(_) | Value::Obj(_) => return Err("constant is not a primitive literal".into()),
-        }
-        Ok(())
+        prim_const::encode(&mut ConstSink(w), &CONST_TAGS, v)
     }
 
     fn decode_const(&mut self, r: &mut Reader<'_>) -> Result<Value, String> {
-        Ok(match r.u8()? {
-            K_UNDEFINED => Value::Undefined,
-            K_EMPTY => Value::Empty,
-            K_NULL => Value::Null,
-            K_FALSE => Value::Bool(false),
-            K_TRUE => Value::Bool(true),
-            K_NUM => Value::Num(r.f64()?),
-            K_STR => Value::Str(r.str()?.into()),
-            K_BIGINT => {
-                let negative = r.bool()?;
-                let magnitude = JsBigInt::parse_radix(r.str()?, 16).ok_or("bad bigint constant")?;
-                Value::BigInt(if negative { magnitude.neg() } else { magnitude })
-            }
-            _ => return Err("unknown constant kind".into()),
-        })
+        prim_const::decode(&mut ConstSource(r), &CONST_TAGS)
     }
 
     fn encode_data(&mut self, w: &mut Writer, d: &Data) -> Result<(), String> {
