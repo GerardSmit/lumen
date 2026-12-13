@@ -25,6 +25,8 @@ use serde_json::{json, Value as Json};
 
 #[cfg(feature = "luau")]
 pub mod luau;
+#[cfg(feature = "python")]
+pub mod python;
 
 // ---- framing --------------------------------------------------------------------------------
 

@@ -8,12 +8,12 @@ that run on the shared bytecode loop. One debugger core in `lumen-vm` serves eve
 ## Running the adapter
 
 ```
-lumen-cli dap [--lang luau] [--tcp host:port]
+lumen-cli dap [--lang luau|py] [--tcp host:port]
 ```
 
 The adapter speaks DAP on stdin/stdout. With `--tcp` it waits for one client on that address
 instead (handy when the client launches nothing itself). `--lang` picks the language; Luau is
-the default and, for now, the only language with a full adapter.
+the default; Python (`py`) has an adapter too.
 
 ## VS Code
 
@@ -79,16 +79,16 @@ Program output arrives as `output` events (the Debug Console), not on the adapte
 
 | Feature                              | Luau | JS (shared loop)        | Python   |
 |--------------------------------------|------|-------------------------|----------|
-| Line breakpoints                     | yes  | core only, no adapter   | planned  |
-| Conditions and hit counts            | yes  | -                       | planned  |
+| Line breakpoints                     | yes  | core only, no adapter   | yes      |
+| Conditions and hit counts            | yes  | -                       | yes      |
 | `debugger;` statement                | -    | stops in the debugger   | -        |
-| Step in / over / out                 | yes  | core only (no twins yet)| planned  |
-| Pause a running script               | yes  | -                       | planned  |
-| Call stack                           | yes  | core (`debug_frames`)   | planned  |
-| Locals, upvalues, table children     | yes  | locals                  | planned  |
-| Evaluate (watch, hover, console)     | yes, full Luau expressions | - | planned |
-| Set variable                         | yes  | -                       | planned  |
-| Exception breakpoints (all/uncaught) | yes  | -                       | planned  |
+| Step in / over / out                 | yes  | core only (no twins yet)| yes      |
+| Pause a running script               | yes  | -                       | untested |
+| Call stack                           | yes  | core (`debug_frames`)   | shared frames |
+| Locals, upvalues, table children     | yes  | locals                  | locals, cells |
+| Evaluate (watch, hover, console)     | yes, full Luau expressions | - | `eval` over the locals |
+| Set variable                         | yes  | -                       | untested |
+| Exception breakpoints (all/uncaught) | yes  | -                       | untested |
 | Attach to a running process          | no   | no                      | no       |
 
 Requests: `initialize`, `launch`, `setBreakpoints`, `setExceptionBreakpoints`,
@@ -113,8 +113,14 @@ wait for that, and there is no DAP adapter for JS yet.
 
 ## Python
 
-`sys.settrace` and debugging are designed onto the same core (see "Python `sys.settrace` on
-the same mechanism" in [lumen-vm.md](lumen-vm.md)); the adapter is not written yet.
+`lumen-cli dap --lang py` runs the program on the shared loop (it sets `LUMEN_PY_LOOP=shared`;
+the build needs `lumen-py`'s `shared-loop` feature, which `lumen-dap/python` turns on). The
+adapter is `crates/lumen-dap/src/python.rs`. Conditions and watches are Python expressions
+evaluated with `eval` over the frame's locals. Code registers with the debugger on its first
+call, so a breakpoint in a function that has not run yet shows as unverified until then. Code
+that stays on the legacy interpreter (more than 250 registers) is invisible to the debugger.
+`sys.settrace` and the debugger share the same trap op and twins (see "Python `sys.settrace`
+on the same mechanism" in [lumen-vm.md](lumen-vm.md)).
 
 ## Adding a language
 

@@ -278,7 +278,7 @@ impl Interp {
         // the working directory without resolving links.
         let cwd = self.platform.borrow_mut().getcwd();
         let filename = match cwd {
-            Ok(cwd) if !path.starts_with('/') => format!("{}/{}", cwd.trim_end_matches('/'), path),
+            Ok(cwd) if !path.starts_with('/') && !std::path::Path::new(path).is_absolute() => format!("{}/{}", cwd.trim_end_matches('/'), path),
             _ => path.to_string(),
         };
         if self.argv.is_empty() {

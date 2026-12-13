@@ -118,9 +118,9 @@ impl Lang for Interp {
         int_tag: Some(5),
     });
 
-    /// Off unless `LUMEN_VM_JIT` asks for it: native loops do not poll safepoints yet (GIL
-    /// hand-off, signals, interrupts), and extension ops called from native code cost more
-    /// than interpreted ones, which makes most Python loops slower.
+    /// Off unless `LUMEN_VM_JIT` asks for it: native loops poll safepoints, but attribute,
+    /// call and allocation-heavy code goes through extension-op helpers that cost more from
+    /// native code than interpreted, so most Python code still runs slower compiled.
     fn jit_mode(&self) -> JitMode {
         static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *SET.get_or_init(|| std::env::var_os("LUMEN_VM_JIT").is_some()) {
@@ -131,7 +131,7 @@ impl Lang for Interp {
     }
 
     fn ext_target_aux(insn: &Insn) -> Option<usize> {
-        matches!(insn.opcode(), FOR_ITER | WITH_EXCEPT_END).then_some(1)
+        matches!(insn.opcode(), FOR_ITER | WITH_EXCEPT_END | YIELD_FROM | END_ASYNC_FOR).then_some(1)
     }
 
     fn jit_ext(insn: &Insn) -> ExtJit {
@@ -143,16 +143,23 @@ impl Lang for Interp {
             }
             DISCARD | DEL_FAST | UNARY_POS | UNARY_INVERT | IS | IS_NOT | IN | NOT_IN | GET_ITER | LOAD_DEREF
             | LOAD_ASSERTION_ERROR => one(a),
+            _ if ((BIN_BASE..BIN_BASE + 13).contains(&op) && super::leaf::is_bits(op - BIN_BASE))
+                || ((INPLACE_BASE..INPLACE_BASE + 13).contains(&op) && super::leaf::is_bits(op - INPLACE_BASE)) =>
+            {
+                ExtJit::Leaf { writes: Some((a, 1)), leaf: super::leaf::int_bits_leaf }
+            }
             _ if (BIN_BASE..INPLACE_BASE + 16).contains(&op) => one(a),
-            FOR_ITER => ExtJit::Call {
+            FOR_ITER => ExtJit::LeafBranch {
                 writes: Some((a.min(b), a.abs_diff(b) + 1)),
-                branch: Some(insn.aux as usize),
+                leaf: super::leaf::for_iter_leaf,
+                branch: insn.aux as usize,
             },
             BUILD_TUPLE | BUILD_LIST | BUILD_SET | BUILD_STRING | BUILD_SLICE => ExtJit::Call {
                 writes: Some((a, b.max(1))),
                 branch: None,
             },
-            WITH_EXCEPT_END => ExtJit::Call { writes: Some((0, 255)), branch: Some(insn.aux as usize) },
+            WITH_EXCEPT_END | END_ASYNC_FOR => ExtJit::Call { writes: Some((0, 255)), branch: Some(insn.aux as usize) },
+            YIELD | YIELD_FROM | super::trace::TRACE => ExtJit::Deopt,
             _ => ExtJit::Call { writes: Some((0, 255)), branch: None },
         }
     }
@@ -234,7 +241,10 @@ impl Lang for Interp {
             None => (false, None),
         };
         if !inplace {
-            return self.binary_op(binop(op), &a, &b).map_err(err);
+            let r = self.binary_op(binop(op), &a, &b).map_err(err);
+            drop((a, b));
+            self.clear_dead(th);
+            return r;
         }
         // `local += x`: the local's own reference is released first, so a uniquely held `str`
         // grows in place (the legacy loop's `str_append_in_place`).
@@ -245,11 +255,17 @@ impl Lang for Interp {
                 return self.str_append_owned(a, &b).map_err(err);
             }
         }
-        self.inplace_op(binop(op), a, &b).map_err(err)
+        let r = self.inplace_op(binop(op), a, &b).map_err(err);
+        drop(b);
+        self.clear_dead(th);
+        r
     }
 
-    fn neg_slow(&mut self, _th: &mut Th, a: Value) -> Result<Value, Value> {
-        self.unary_op(UnOp::Neg, &a).map_err(err)
+    fn neg_slow(&mut self, th: &mut Th, a: Value) -> Result<Value, Value> {
+        let r = self.unary_op(UnOp::Neg, &a).map_err(err);
+        drop(a);
+        self.clear_dead(th);
+        r
     }
 
     #[inline(always)]
@@ -282,8 +298,11 @@ impl Lang for Interp {
         }
     }
 
-    fn compare_slow(&mut self, _th: &mut Th, op: CmpOp, a: Value, b: Value) -> Result<Value, Value> {
-        self.compare_op(pycmp(op), &a, &b).map_err(err)
+    fn compare_slow(&mut self, th: &mut Th, op: CmpOp, a: Value, b: Value) -> Result<Value, Value> {
+        let r = self.compare_op(pycmp(op), &a, &b).map_err(err);
+        drop((a, b));
+        self.clear_dead(th);
+        r
     }
 
     #[inline(always)]
@@ -309,8 +328,11 @@ impl Lang for Interp {
         }
     }
 
-    fn truthy_slow(&mut self, _th: &mut Th, v: Value) -> Result<bool, Value> {
-        self.truthy(&v).map_err(err)
+    fn truthy_slow(&mut self, th: &mut Th, v: Value) -> Result<bool, Value> {
+        let r = self.truthy(&v).map_err(err);
+        drop(v);
+        self.clear_dead(th);
+        r
     }
 
     fn len_slow(&mut self, _th: &mut Th, v: Value) -> Result<Value, Value> {
@@ -335,8 +357,11 @@ impl Lang for Interp {
         }
     }
 
-    fn get_index_slow(&mut self, _th: &mut Th, obj: Value, key: Value) -> Result<Value, Value> {
-        self.getitem(&obj, &key).map_err(err)
+    fn get_index_slow(&mut self, th: &mut Th, obj: Value, key: Value) -> Result<Value, Value> {
+        let r = self.getitem(&obj, &key).map_err(err);
+        drop((obj, key));
+        self.clear_dead(th);
+        r
     }
 
     #[inline(always)]
@@ -348,6 +373,7 @@ impl Lang for Interp {
                     let old = std::mem::replace(&mut l[j], val.clone());
                     drop(l);
                     drop(old);
+                    self.drain_pending();
                     return true;
                 }
             }
@@ -355,20 +381,27 @@ impl Lang for Interp {
         false
     }
 
-    fn set_index_slow(&mut self, _th: &mut Th, obj: Value, key: Value, val: Value) -> Result<(), Value> {
+    fn set_index_slow(&mut self, th: &mut Th, obj: Value, key: Value, val: Value) -> Result<(), Value> {
         self.setitem(&obj, key, val).map_err(err)?;
+        drop(obj);
+        self.clear_dead(th);
         self.drain_pending();
         Ok(())
     }
 
-    fn get_field_slow(&mut self, _th: &mut Th, obj: Value, name: &Value, _ic: &Cell<PyIc>) -> Result<Value, Value> {
+    fn get_field_slow(&mut self, th: &mut Th, obj: Value, name: &Value, _ic: &Cell<PyIc>) -> Result<Value, Value> {
         let Value::Obj(n) = name else { unreachable!("attribute names are str constants") };
-        self.get_attr(&obj, n).map_err(err)
+        let r = self.get_attr(&obj, n).map_err(err);
+        drop(obj);
+        self.clear_dead(th);
+        r
     }
 
-    fn set_field_slow(&mut self, _th: &mut Th, obj: Value, name: &Value, val: Value, _ic: &Cell<PyIc>) -> Result<(), Value> {
+    fn set_field_slow(&mut self, th: &mut Th, obj: Value, name: &Value, val: Value, _ic: &Cell<PyIc>) -> Result<(), Value> {
         let Value::Obj(n) = name else { unreachable!("attribute names are str constants") };
         self.set_attr(&obj, n, val).map_err(err)?;
+        drop(obj);
+        self.clear_dead(th);
         self.drain_pending();
         Ok(())
     }
@@ -438,26 +471,31 @@ impl Lang for Interp {
         Value::None
     }
 
+    /// A frame moved onto its debugging twin holds the twin closure in an opaque object.
+    fn new_closure_in(&mut self, _parent: &Closure<Self>, c: Closure<Self>) -> Value {
+        crate::builtins::native::new_opaque(&self.types.object.clone(), c)
+    }
+
     #[inline(always)]
     fn callee(v: &Value) -> Callee<'_, Self> {
         let Value::Obj(o) = v else { return Callee::Other };
         match &o.kind {
             Kind::Function(f) => {
-                if let Some(c) = f.shared.ready() {
-                    if !monitored() {
-                        return Callee::Closure(c);
-                    }
+                if super::debugged() && !f.code.borrow().shared.seen.get() {
                     return Callee::Other;
                 }
-                if monitored() {
-                    return Callee::Other;
-                }
-                match f.shared.closure(f) {
+                let c = if monitored() { f.shared.traced_direct(f) } else { f.shared.direct(f) };
+                match c {
                     Some(c) => Callee::Closure(c),
                     None => Callee::Other,
                 }
             }
             Kind::Native(_) => Callee::Native,
+            // SAFETY: the box behind the cell lives as long as `v`; nothing replaces it.
+            Kind::Opaque(cell) => match unsafe { &*cell.as_ptr() }.downcast_ref::<Closure<Interp>>() {
+                Some(c) => Callee::Closure(c),
+                None => Callee::Other,
+            },
             _ => Callee::Other,
         }
     }
@@ -468,6 +506,9 @@ impl Lang for Interp {
         let Kind::Native(nd) = &fo.kind else { unreachable!("call_native on a non-native") };
         let args: Vec<Value> = th.slots_mut(call.first(), call.nargs).iter_mut().map(std::mem::take).collect();
         self.drain_pending();
+        if self.mon.active {
+            return self.native_monitored(th, &f, args, |it, a| (nd.f)(it, a, &[])).map(|_| NativeRet::Return(1));
+        }
         let v = (nd.f)(self, &args, &[]).map_err(err)?;
         th.push(v);
         self.after_native_call().map_err(err)?;
@@ -480,7 +521,7 @@ impl Lang for Interp {
             if let Kind::Method(m, this) = &fo.kind {
                 if let Value::Obj(mo) = m {
                     if let Kind::Function(mf) = &mo.kind {
-                        if !monitored() && mf.shared.closure(mf).is_some() {
+                        if mf.shared.direct(mf).is_some() {
                             // A bound method of a shared function: call the function with the
                             // instance as argument 0.
                             let first = call.first();
@@ -498,6 +539,10 @@ impl Lang for Interp {
         }
         let args: Vec<Value> = th.slots_mut(call.first(), call.nargs).iter_mut().map(std::mem::take).collect();
         self.drain_pending();
+        if self.mon.active {
+            let g = f.clone();
+            return self.native_monitored(th, &f, args, move |it, a| it.call(&g, a.to_vec(), Vec::new())).map(|_| CallOther::Return(1));
+        }
         let v = self.call(&f, args, Vec::new()).map_err(err)?;
         th.push(v);
         self.after_native_call().map_err(err)?;
@@ -536,7 +581,12 @@ impl Lang for Interp {
     }
 
     fn ext(&mut self, th: &mut Th, cx: ExtCtx<'_, Self>) -> Result<ExtFlow<Value>, Value> {
-        self.run_ext(th, cx)
+        let dead = if cx.proto.data.dead.is_empty() { None } else { cx.proto.data.dead_at(cx.pc) };
+        let r = self.run_ext(th, cx);
+        if let (Some(regs), Ok(_)) = (dead, &r) {
+            self.clear_regs(th, regs);
+        }
+        r
     }
 
     fn vm_error(&mut self, e: VmError<'_, Value>) -> Value {
@@ -564,6 +614,9 @@ impl Lang for Interp {
             let e = e.clone();
             self.link_context(&e);
             if std::mem::replace(&mut self.no_tb, false) {
+                if at.proto.data.twin {
+                    self.shared_raise(&at, &e, true);
+                }
                 return;
             }
         }
@@ -582,10 +635,77 @@ impl Lang for Interp {
         if let Kind::Exception(d) = &e.kind {
             d.borrow_mut().tb.push(entry);
         }
+        if at.proto.data.twin {
+            let e = e.clone();
+            self.shared_raise(&at, &e, false);
+        }
+    }
+
+    const DEBUG_TRAP: Option<u32> = Some(super::trace::TRAP_WORD);
+
+    fn twin_data(p: &lumen_vm::bytecode::Proto<Self>, map: &[usize]) -> PyProto {
+        super::trace::twin_data(p, map)
+    }
+
+    fn debug_trap_at(p: &lumen_vm::bytecode::Proto<Self>, pc: usize) -> bool {
+        super::trace::trap_at(p, pc)
+    }
+
+    #[inline(always)]
+    fn debug_slot(&mut self) -> Option<&mut lumen_vm::bytecode::debug::DebugSlot<Self>> {
+        Some(&mut self.sh.debug)
+    }
+
+    fn debug_repr(&mut self, v: &Value) -> String {
+        if matches!(v, Value::Unbound) {
+            return String::from("<unbound>");
+        }
+        self.repr_of(v).unwrap_or_else(|_| String::from("?"))
+    }
+
+    const UNWIND_HOOK: bool = true;
+
+    fn frame_unwind(&mut self, th: &mut Th, exc: &Value) {
+        if th.frames().next().is_some_and(|f| f.proto.data.twin) {
+            self.shared_unwind(th, exc);
+        }
     }
 
     fn safepoint(&mut self, _th: &mut Th) -> Result<(), Value> {
         self.preempt();
         self.poll().map_err(err)
+    }
+}
+
+impl Interp {
+    /// Clear the stack registers the instruction in progress consumes for good
+    /// ([`PyProto::dead`]), so what they held is dropped where CPython drops it.
+    fn clear_dead(&mut self, th: &mut Th) {
+        let Some(f) = th.frames().next() else { return };
+        if f.proto.data.dead.is_empty() {
+            return;
+        }
+        let start = f.proto.insn_start(f.pc.saturating_sub(1));
+        if let Some(regs) = f.proto.data.dead_at(start) {
+            self.clear_regs(th, regs);
+        }
+    }
+
+    fn clear_regs(&mut self, th: &mut Th, regs: [u8; 3]) {
+        let mut any = false;
+        for r in regs {
+            if r == 255 {
+                continue;
+            }
+            if let Some(s) = th.frame_reg_mut(0, r as usize) {
+                if matches!(s, Value::Obj(_)) {
+                    drop(std::mem::take(s));
+                    any = true;
+                }
+            }
+        }
+        if any {
+            self.drain_pending();
+        }
     }
 }

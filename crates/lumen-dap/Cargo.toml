@@ -18,8 +18,10 @@ workspace = true
 [dependencies]
 lumen-vm = { path = "../lumen-vm" }
 lumen-luau = { path = "../lumen-luau", optional = true }
+lumen-py = { path = "../lumen-py", optional = true }
 serde_json = "1"
 
 [features]
 default = ["luau"]
 luau = ["dep:lumen-luau"]
+python = ["dep:lumen-py", "lumen-py/shared-loop"]

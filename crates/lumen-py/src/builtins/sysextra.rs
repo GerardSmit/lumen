@@ -551,6 +551,9 @@ pub struct FrameObj {
     trace: Option<Value>,
     trace_lines: bool,
     trace_opcodes: bool,
+    /// A traced shared frame this object reads and writes while it runs.
+    #[cfg(feature = "shared-loop")]
+    sh: Option<crate::shared::trace::ShRef>,
 }
 
 fn frame_line(fr: &Frame) -> i64 {
@@ -590,11 +593,22 @@ impl FrameObj {
             trace: f.trace.clone(),
             trace_lines: f.trace_lines,
             trace_opcodes: f.trace_opcodes,
+            #[cfg(feature = "shared-loop")]
+            sh: None,
         }
     }
 
     /// Reads the frame this object stands for, wherever it currently lives.
     fn peek<X>(&self, it: &Interp, f: impl FnOnce(&Frame) -> X) -> Option<X> {
+        #[cfg(feature = "shared-loop")]
+        if let Some(r) = self.sh {
+            if it.traced_live(r) {
+                if let Some(snap) = it.traced_snapshot(r.key) {
+                    return Some(f(&snap));
+                }
+            }
+            return self.dead.as_deref().map(f);
+        }
         if let Some(fr) = it.frames.iter().rev().find(|fr| fr.serial == self.serial) {
             return Some(f(fr));
         }
@@ -614,6 +628,17 @@ impl FrameObj {
 
     fn poke<X>(&mut self, it: &mut Interp, f: impl FnOnce(&mut Frame) -> X) -> Option<X> {
         let serial = self.serial;
+        #[cfg(feature = "shared-loop")]
+        if let Some(r) = self.sh {
+            if it.traced_live(r) {
+                if let Some(mut snap) = it.traced_snapshot(r.key) {
+                    let x = f(&mut snap);
+                    it.traced_write_back(r, &snap);
+                    return Some(x);
+                }
+            }
+            return self.dead.as_deref_mut().map(f);
+        }
         if let Some(fr) = it.frames.iter_mut().rev().find(|fr| fr.serial == serial) {
             return Some(f(fr));
         }
@@ -658,6 +683,10 @@ impl Interp {
         };
         if let Ok(mut st) = gd.state.try_borrow_mut() {
             if let Some(f) = st.frame_mut() {
+                #[cfg(feature = "shared-loop")]
+                if f.sh.is_some() {
+                    return self.shared_gen_frame_object(g, Some(f)).unwrap_or(Value::None);
+                }
                 if let Some(o) = &f.fobj {
                     return Value::Obj(o.clone());
                 }
@@ -677,6 +706,9 @@ impl Interp {
         });
         match running {
             Some(d) => self.frame_object(d),
+            #[cfg(feature = "shared-loop")]
+            None => self.shared_gen_frame_object(g, None).unwrap_or(Value::None),
+            #[cfg(not(feature = "shared-loop"))]
             None => Value::None,
         }
     }
@@ -717,9 +749,34 @@ impl Interp {
             trace: None,
             trace_lines: true,
             trace_opcodes: false,
+            #[cfg(feature = "shared-loop")]
+            sh: None,
         };
         new_opaque(&self.types.frame, data)
     }
+}
+
+/// A live frame object over traced shared frame `r` (`snap`: its state now).
+#[cfg(feature = "shared-loop")]
+pub fn live_shared_frame(it: &mut Interp, snap: Frame, r: crate::shared::trace::ShRef) -> Value {
+    let mut data = FrameObj::of(&snap);
+    data.serial = 0;
+    data.sh = Some(r);
+    new_opaque(&it.types.frame.clone(), data)
+}
+
+/// Traced shared frame object `fo` lost its frame: it keeps `snap`.
+#[cfg(feature = "shared-loop")]
+pub fn bury_shared_frame(fo: &Obj, snap: Option<Frame>) {
+    with_opaque::<FrameObj, _>(&Value::Obj(fo.clone()), move |d| {
+        d.sh = None;
+        if let Some(fr) = snap {
+            d.line = frame_line(&fr) as u32;
+            d.lasti = fr.pc.saturating_sub(1) as u32;
+            d.trace = fr.trace.clone();
+            d.dead = Some(Box::new(fr));
+        }
+    });
 }
 
 /// Moves a frame that left the stack into its frame object (`back` is the frame below it).
@@ -793,6 +850,13 @@ impl FrameObj {
         let Value::Int(line) = value else {
             return Err(it.value_error("lineno must be an integer"));
         };
+        #[cfg(feature = "shared-loop")]
+        if let Some(r) = self.sh {
+            if it.traced_live(r) {
+                return it.traced_set_lineno(r, *line);
+            }
+            return Err(it.value_error("f_lineno can only be set by a trace function"));
+        }
         let at = self.running_at(it);
         crate::jump::set_lineno(it, at, *line)
     }
@@ -804,6 +868,12 @@ impl FrameObj {
 
     #[getter]
     fn f_back(&self, it: &mut Interp) -> Value {
+        #[cfg(feature = "shared-loop")]
+        if let Some(r) = self.sh {
+            if it.traced_live(r) {
+                return it.traced_back(r.key);
+            }
+        }
         if let Some(d) = self.running_at(it) {
             return it.legacy_back(d);
         }

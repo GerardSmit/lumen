@@ -90,7 +90,15 @@ fn dap_main(args: &[String]) -> i32 {
                 None => lumen_dap::serve_stdio(adapter),
             }
         }
-        _ => die(2, &format!("lumen-cli dap: no debug adapter for '{lang}' (luau)")),
+        #[cfg(feature = "py")]
+        Some(lang::Lang::Py) => {
+            let adapter = lumen_dap::python::Python::new();
+            match &tcp {
+                Some(addr) => lumen_dap::serve_tcp(adapter, addr),
+                None => lumen_dap::serve_stdio(adapter),
+            }
+        }
+        _ => die(2, &format!("lumen-cli dap: no debug adapter for '{lang}' (luau, py)")),
     };
     match r {
         Ok(()) => 0,

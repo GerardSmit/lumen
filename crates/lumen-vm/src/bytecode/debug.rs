@@ -497,7 +497,7 @@ fn twin_of<L: Lang>(p: &Proto<L>) -> Option<Rc<Twin<L>>> {
     let built = super::instrument::instrument(
         p,
         trap_word,
-        |pc, i| p.is_line_start(pc) || matches!(i.op(), Some(Op::Return | Op::TailCall)),
+        |pc, i| p.is_line_start(pc) || matches!(i.op(), Some(Op::Return | Op::TailCall)) || L::debug_trap_at(p, pc),
         |map| {
             map_out = map.to_vec();
             L::twin_data(p, map)
@@ -514,6 +514,11 @@ fn twin_of<L: Lang>(p: &Proto<L>) -> Option<Rc<Twin<L>>> {
     }
     *p.debug.twin.borrow_mut() = Some(t.clone());
     Some(t)
+}
+
+/// `p`'s debugging twin, built on first use (a language running its own tracer on it).
+pub fn twin<L: Lang>(p: &Proto<L>) -> Option<Rc<Twin<L>>> {
+    twin_of(p)
 }
 
 /// Frame entries of `p` switch to its twin.
