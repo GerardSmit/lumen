@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use cildec::{TableId, Token};
 
-use super::{MethodTable, FieldDesc, FieldId, InitState, MethodDesc, MethodId, MethodImpl, Prim, TypeDesc, TypeId, TypeKind, TypeSystem};
+use super::{FieldDesc, FieldId, InitState, MethodDesc, MethodId, MethodImpl, MethodTable, Prim, Store, TypeDesc, TypeId, TypeKind, TypeSystem};
 use crate::metadata::assembly::Result;
 use crate::metadata::{AsmId, DefRef, MethodSignature, SigType};
 use crate::value::Value;
@@ -14,12 +14,23 @@ const TYPE_INTERFACE: u32 = 0x20;
 const FIELD_STATIC: u16 = 0x0010;
 const FIELD_LITERAL: u16 = 0x0040;
 const IMPL_INTERNAL_CALL: u16 = 0x1000;
+const METHOD_PINVOKE_IMPL: u16 = 0x2000;
 
 /// What a call-site token names.
 pub enum Callee {
     Method(MethodId),
     /// A method implemented by the runtime, keyed `Namespace.Type::name(params)`.
     Icall { key: String, sig: Rc<MethodSignature> },
+    /// A method of an array type (`newobj`, `Get`, `Set`, `Address` of a multi-dimensional array).
+    ArrayMethod { array: TypeId, op: ArrayOp, sig: Rc<MethodSignature> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArrayOp {
+    Ctor,
+    Get,
+    Set,
+    Address,
 }
 
 impl TypeSystem {
@@ -38,28 +49,13 @@ impl TypeSystem {
             TypeKind::Struct | TypeKind::Enum => crate::types::method_table::flags::CATEGORY_VALUE_TYPE,
             _ => 0,
         };
-        self.types.push(TypeDesc {
-            mt: MethodTable::new(id.0, mt_flags, crate::types::method_table::MIN_OBJECT_SIZE),
-            id,
-            kind,
-            name,
-            def: Some(d),
-            extends,
-            base: Cell::new(None),
-            interfaces: Vec::new(),
-            element: None,
-            generic_def: None,
-            generic_args: Vec::new(),
-            generic_params: 0,
-            methods: Vec::new(),
-            fields: Vec::new(),
-            instance_slots: 0,
-            vtable: Vec::new(),
-            interface_map: Vec::new(),
-            statics: RefCell::new(Vec::new()),
-            cctor: None,
-            init: Cell::new(InitState::Done),
-        });
+        let prim = if asm.name == super::layout::CORELIB { super::layout::prim_of_name(&name) } else { None };
+        let mut td = TypeDesc::blank(id, kind, name, mt_flags);
+        td.def = Some(d);
+        td.extends = extends;
+        td.obj.prim.set(prim);
+        td.obj.before_field_init = asm.before_field_init(d.rid);
+        self.types.push(td);
         self.by_def.insert(d, id);
 
         let methods: Vec<MethodId> = asm.type_methods(d.rid).map(|rid| self.method_from_def(d.asm, rid)).collect::<Result<_>>()?;
@@ -88,6 +84,8 @@ impl TypeSystem {
                 flags: f.flags,
                 ty: asm.field_type(rid)?,
                 slot,
+                offset: 0,
+                store: Store::Ref,
             });
             self.field_by_def.insert((d.asm, rid), fid);
             fields.push(fid);
@@ -153,7 +151,7 @@ impl TypeSystem {
             return Ok(m);
         }
         let id = MethodId(self.methods.len() as u32);
-        let imp = if row.impl_flags & IMPL_INTERNAL_CALL != 0 {
+        let imp = if row.impl_flags & IMPL_INTERNAL_CALL != 0 || row.flags & METHOD_PINVOKE_IMPL != 0 {
             MethodImpl::Internal
         } else if row.rva == 0 {
             MethodImpl::NoBody
@@ -176,6 +174,40 @@ impl TypeSystem {
         Ok(id)
     }
 
+    /// The registry keys of an internal call, most specific first: `module!entry` for a P/Invoke
+    /// or QCall, the signature key `Namespace.Type::name(params)`, and the bare `Namespace.Type::name`.
+    pub fn icall_keys(&self, m: MethodId) -> (Option<String>, String, String) {
+        let md = self.method(m);
+        let native = self.universe.get(md.asm).pinvoke(md.rid).map(|(module, entry)| {
+            let lower = module.to_ascii_lowercase();
+            let module = lower.strip_suffix(".dll").unwrap_or(module);
+            format!("{module}!{entry}")
+        });
+        let bare = format!("{}::{}", self.ty(md.owner).name, md.name);
+        let params: Vec<String> = md.sig.params.iter().map(|p| self.canon(md.asm, p)).collect();
+        (native, format!("{bare}({})", params.join(",")), bare)
+    }
+
+    /// Whether `t` has `beforefieldinit`: its `.cctor` runs at the first static field access, not
+    /// at the first call of one of its methods.
+    pub fn initialises_lazily(&self, t: TypeId) -> bool {
+        self.ty(t).obj.before_field_init
+    }
+
+    fn trimmed_note(&self) -> &'static str {
+        if crate::corelib::framework::selected() == crate::corelib::framework::FrameworkSource::Trimmed {
+            " (it is not in the trimmed framework)"
+        } else {
+            ""
+        }
+    }
+
+    /// Whether `asm` is part of the shared framework (`System.*`, `Microsoft.*`, `netstandard`).
+    pub fn is_framework(&self, asm: AsmId) -> bool {
+        let name = &self.universe.get(asm).name;
+        name.starts_with("System.") || name.starts_with("Microsoft.") || name == "netstandard" || name == "mscorlib"
+    }
+
     pub fn field_from_def(&mut self, asm: AsmId, rid: u32) -> Result<FieldId> {
         if let Some(&f) = self.field_by_def.get(&(asm, rid)) {
             return Ok(f);
@@ -186,6 +218,33 @@ impl TypeSystem {
             .ok_or_else(|| format!("field {rid} has no owner"))?;
         self.type_from_def(DefRef { asm, rid: owner })?;
         self.field_by_def.get(&(asm, rid)).copied().ok_or_else(|| format!("field {rid} not loaded"))
+    }
+
+    /// The field a `Field` or `MemberRef` token names (a field of another assembly is a `MemberRef`
+    /// whose parent is the declaring type).
+    pub fn resolve_field_ref(&mut self, asm: AsmId, token: Token) -> Result<FieldId> {
+        if token.table() == Some(TableId::Field) {
+            return self.field_from_def(asm, token.rid());
+        }
+        if token.table() != Some(TableId::MemberRef) {
+            return Err(format!("bad field token {:#x}", token.value()));
+        }
+        let a = self.universe.get(asm).clone();
+        let info = a.member_ref(token.rid())?;
+        let type_name = self.token_type_name(asm, info.parent).unwrap_or_default();
+        let d = self
+            .universe
+            .resolve_type(asm, info.parent)
+            .ok_or_else(|| format!("cannot resolve type {type_name} (referenced from {})", a.name))?;
+        let t = self.type_from_def(d)?;
+        let mut cur = Some(t);
+        while let Some(c) = cur {
+            if let Some(&f) = self.ty(c).fields.iter().find(|&&f| *self.field(f).name == *info.name) {
+                return Ok(f);
+            }
+            cur = self.base_of(c);
+        }
+        Err(format!("field not found: {type_name}::{}", info.name))
     }
 
     /// The base type of `t`, loading it (and its assembly) on first use.
@@ -227,21 +286,9 @@ impl TypeSystem {
             SigType::IntPtr | SigType::UIntPtr => Value::NInt(0),
             SigType::ValueType(tok) => match self.enum_underlying(asm, *tok) {
                 Some(u) => self.default_value(asm, &u),
-                None => match self.struct_of(asm, *tok) {
-                    Some(t) => self.zero_struct(t),
-                    None => self.primitive_default(asm, *tok),
-                },
+                None => Value::Null,
             },
-            SigType::Ptr(_) | SigType::FnPtr(_) => Value::NInt(0),
             _ => Value::Null,
-        }
-    }
-
-    /// The zero of a `System.Int32`-style struct token (`null` for anything else).
-    fn primitive_default(&mut self, asm: AsmId, tok: Token) -> Value {
-        match self.value_primitive(asm, tok) {
-            Some(p) => self.default_value(asm, &p),
-            None => Value::Null,
         }
     }
 
@@ -284,7 +331,7 @@ impl TypeSystem {
         }
     }
 
-    fn sigs_match(&self, a_asm: AsmId, a: &MethodSignature, b_asm: AsmId, b: &MethodSignature) -> bool {
+    pub(super) fn sigs_match(&self, a_asm: AsmId, a: &MethodSignature, b_asm: AsmId, b: &MethodSignature) -> bool {
         a.has_this == b.has_this
             && a.params.len() == b.params.len()
             && a.generic_arity == b.generic_arity
@@ -311,12 +358,29 @@ impl TypeSystem {
                             .universe
                             .resolve_type(asm, info.parent)
                             .ok_or_else(|| format!("cannot resolve type {type_name} (referenced from {})", a.name))?;
-                        let t = self.type_from_def(d)?;
-                        let found = self.ty(t).methods.clone().into_iter().find(|&m| {
-                            let md = self.method(m);
-                            *md.name == *info.name && self.sigs_match(asm, &sig, md.asm, &md.sig)
-                        });
-                        found.map(Callee::Method).ok_or_else(|| format!("method not found: {key}"))
+                        let mut cur = Some(self.type_from_def(d)?);
+                        while let Some(t) = cur {
+                            let found = self.ty(t).methods.clone().into_iter().find(|&m| {
+                                let md = self.method(m);
+                                *md.name == *info.name && self.sigs_match(asm, &sig, md.asm, &md.sig)
+                            });
+                            if let Some(m) = found {
+                                return Ok(Callee::Method(m));
+                            }
+                            cur = self.base_of(t);
+                        }
+                        Err(format!("method not found: {key}{}", self.trimmed_note()))
+                    }
+                    Some(TableId::TypeSpec) => {
+                        let array = self.array_parent(asm, info.parent).ok_or_else(|| format!("unsupported member reference parent for {}", info.name))?;
+                        let op = match &*info.name {
+                            ".ctor" => ArrayOp::Ctor,
+                            "Get" => ArrayOp::Get,
+                            "Set" => ArrayOp::Set,
+                            "Address" => ArrayOp::Address,
+                            other => return Err(format!("unsupported array method {other}")),
+                        };
+                        Ok(Callee::ArrayMethod { array, op, sig })
                     }
                     _ => Err(format!("unsupported member reference parent for {}", info.name)),
                 }

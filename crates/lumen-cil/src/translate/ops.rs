@@ -52,8 +52,9 @@ impl Translator<'_> {
     }
 
     fn prologue(&mut self) -> Result<()> {
+        self.prologue_storage()?;
         for i in 0..self.locals.len() {
-            if self.local_kinds[i] == Kind::Val {
+            if self.homes[self.nargs + i] != Home::Reg || self.local_kinds[i] == Kind::Val {
                 continue;
             }
             let dst = self.local_reg(i)?;
@@ -70,7 +71,7 @@ impl Translator<'_> {
                 }
             }
         }
-        self.prologue_storage()
+        Ok(())
     }
 
     pub(super) fn finish(mut self, name: &str) -> Result<lumen_vm::bytecode::Proto<Runtime>> {
@@ -83,6 +84,7 @@ impl Translator<'_> {
             let r = self.local_reg(i)?;
             self.b.local(&format!("local{i}"), r, 0, end, false);
         }
+        self.frame_patches()?;
         self.b.reserve((self.w + 2 + self.max_window).min(255) as u8);
         let mid = self.mid;
         self.b.finish(CilProto { method: mid }).map_err(|e| format!("{name}: {e}"))
@@ -226,22 +228,6 @@ impl Translator<'_> {
         self.cond_jump_truth(target, scratch, true)
     }
 
-    pub(super) fn call(&mut self, token: cildec::Token) -> Result<()> {
-        let target = self.rt.ts.resolve_callee(self.asm, token)?;
-        let (sig, sig_asm, func) = match target {
-            CallTarget::Method(m) => {
-                let md = self.rt.ts.method(m);
-                (md.sig.clone(), md.asm, (format!("fn:{}", m.0), self.rt.method_value(m)))
-            }
-            CallTarget::Icall { key, sig } => {
-                let v = self.rt.icall_value(&key).ok_or_else(|| format!("missing internal call {key}"))?;
-                (sig, self.asm, (format!("icall:{key}"), v))
-            }
-        };
-        let ret = if sig.returns_value() { Some(kind_of(self.rt, sig_asm, &sig.ret)?) } else { None };
-        self.emit_call(sig.arg_count(), func, ret)
-    }
-
     /// The call window of a call of `func` with the top `n` stack entries as arguments.
     pub(super) fn emit_call(&mut self, n: usize, func: (String, Value), ret: Option<Kind>) -> Result<()> {
         let mut args = Vec::with_capacity(n);
@@ -266,10 +252,7 @@ impl Translator<'_> {
     }
 
     fn static_field(&mut self, token: cildec::Token) -> Result<(FieldId, Kind)> {
-        if token.table() != Some(TableId::Field) {
-            return Err("fields of other assemblies are not supported yet (P1-1)".into());
-        }
-        let f = self.rt.ts.field_from_def(self.asm, token.rid())?;
+        let f = self.rt.ts.resolve_field_ref(self.asm, token)?;
         let fd = self.rt.ts.field(f);
         if !fd.is_static() {
             return Err("instance fields are not supported yet (P1-1)".into());
@@ -349,8 +332,9 @@ impl Translator<'_> {
                 let Operand::String(t) = ins.operand else { return Err("bad ldstr operand".into()) };
                 let asm = self.rt.ts.universe.get(self.asm).clone();
                 let s = asm.user_string(t);
+                let v = self.rt.intern(&s).map_err(|_| "System.String is not available".to_string())?;
                 let r = self.push_slot(Kind::Ref)?;
-                self.load_const(r, format!("str:{s}"), Value::string(s));
+                self.load_const(r, format!("str:{s}"), v);
             }
             Dup => {
                 let top = *self.stack.last().ok_or("dup on an empty stack")?;
@@ -369,7 +353,7 @@ impl Translator<'_> {
             Call => {
                 let Operand::Method(t) = ins.operand else { return Err("bad call operand".into()) };
                 if !self.p15_call(i, t)? {
-                    self.call(t)?
+                    self.call_site(t, super::objects::CallMode::Call)?
                 }
             }
             Ret => {
@@ -378,8 +362,11 @@ impl Translator<'_> {
                     if Some(e.kind) != self.ret_kind && !(e.kind == Kind::Ref && self.ret_kind == Some(Kind::Ref)) {
                         return Err(format!("return of {:?} from a method returning {:?}", e.kind, self.ret_kind));
                     }
+                    let r = if e.kind == Kind::Val { self.return_struct(r)? } else { r };
+                    self.frame_end();
                     self.b.abc(Op::Return, r, 2, 0);
                 } else {
+                    self.frame_end();
                     self.b.abc(Op::Return, 0, 1, 0);
                 }
                 self.stack.clear();
@@ -479,29 +466,28 @@ impl Translator<'_> {
             ConvOvfIUn => self.convert(conv::I | conv::OVF | conv::UN, Kind::NI)?,
             ConvOvfUUn => self.convert(conv::U | conv::OVF | conv::UN, Kind::NI)?,
             Ldsfld => {
+                if self.value_insn(i, ins)? {
+                    return Ok(());
+                }
                 let Operand::Field(t) = ins.operand else { return Err("bad ldsfld operand".into()) };
                 let (f, kind) = self.static_field(t)?;
                 let r = self.push_slot(kind)?;
                 self.ext2(extops::LDSFLD, r, 0, 0, f.0);
             }
             Stsfld => {
+                if self.value_insn(i, ins)? {
+                    return Ok(());
+                }
                 let Operand::Field(t) = ins.operand else { return Err("bad stsfld operand".into()) };
                 let (f, _) = self.static_field(t)?;
-                let (e, r) = self.pop()?;
-                let r = if e.kind == Kind::Val {
-                    let t = self.slot(self.stack.len() + 1)?;
-                    self.ext2(extops::COPYVAL, t, r, 0, 0);
-                    t
-                } else {
-                    r
-                };
+                let (_e, r) = self.pop()?;
                 self.ext2(extops::STSFLD, r, 0, 0, f.0);
                 self.last_def = None;
             }
             Newobj if self.value_insn(i, ins)? => {}
-            Ldftn | Ldvirtftn | Newobj | Callvirt => self.p15(ins)?,
+            Ldftn | Ldvirtftn | Newobj | Callvirt if self.p15(ins)? => {}
             other => {
-                if !self.value_insn(i, ins)? {
+                if !self.value_insn(i, ins)? && !self.object_insn(i, ins)? {
                     return Err(format!("IL opcode {} is not supported yet", other.name()));
                 }
             }

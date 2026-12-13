@@ -56,6 +56,92 @@ pub const CMP: u8 = EXT_BASE + 5;
 pub const LDSFLD: u8 = EXT_BASE + 6;
 pub const STSFLD: u8 = EXT_BASE + 7;
 
+/// P1-1 objects (`160..=175`). Operands are registers; `aux` is the second word.
+///
+/// | op | words | semantics |
+/// |---|---|---|
+/// | [`NEWOBJ`] `A` | 2 | `R(A) =` a zeroed instance of type `aux` (the constructor is a separate call) |
+/// | [`LDFLD`] `A B` | 2 | `R(A) =` field of object `R(B)` (or of the value `R(B)` points at, see [`field_aux`]) |
+/// | [`STFLD`] `A B` | 2 | field of `R(A)` `= R(B)` |
+/// | [`LDVIRT`] `A B` | 2 | `R(A) =` the method that virtual method `aux` runs on `R(B)`; a value-type target gets `R(A+1)` rewritten to a pointer to the boxed value |
+/// | [`CASTCLASS`] `A B` | 2 | `R(A) = R(B)` when it is null or an instance of type `aux`, else `InvalidCastException` |
+/// | [`ISINST`] `A B` | 2 | `R(A) = R(B)` when it is an instance of type `aux`, else null |
+/// | [`NEWARR`] `A B` | 2 | `R(A) =` a zeroed array of type `aux` with `R(B)` elements |
+/// | [`LDELEM`] `A B C` | 2 | `R(A) = R(B)[R(C)]`; `aux` is the element [`Store`](crate::types::Store) |
+/// | [`STELEM`] `A B C` | 2 | `R(A)[R(B)] = R(C)`; `aux` is the store, [`ELEM_CHECKED`] for `stelem.ref` |
+/// | [`LDLEN`] `A B` | 1 | `R(A) =` length of `R(B)` as `native int` |
+/// | [`BOX`] `A B` | 2 | `R(A) =` a box of type `aux` holding `R(B)` |
+/// | [`UNBOX`] `A B` | 2 | `R(A) =` the value of type `aux` in box `R(B)` |
+/// | [`NULLCHK`] `A` | 1 | `NullReferenceException` when `R(A)` is null |
+/// | [`NEWMDARR`] `A B` | 2 | `R(A) =` a zeroed multi-dimensional array of type `aux` with the lengths in `R(B)..` |
+/// | [`MDELEM`] `A B C` | 2 | element of array `R(B)` at the indices in `R(C)..`; `aux` is `rank | store << 8 | `[`MD_SET`]; a set stores `R(A)` |
+/// | [`INITARR`] `A` | 2 | copy the data of RVA field `aux` into array `R(A)` |
+pub const NEWOBJ: u8 = 160;
+pub const LDFLD: u8 = 161;
+pub const STFLD: u8 = 162;
+pub const LDVIRT: u8 = 163;
+pub const CASTCLASS: u8 = 164;
+pub const ISINST: u8 = 165;
+pub const NEWARR: u8 = 166;
+pub const LDELEM: u8 = 167;
+pub const STELEM: u8 = 168;
+pub const LDLEN: u8 = 169;
+pub const BOX: u8 = 170;
+pub const UNBOX: u8 = 171;
+pub const NULLCHK: u8 = 172;
+pub const NEWMDARR: u8 = 173;
+pub const MDELEM: u8 = 174;
+pub const INITARR: u8 = 175;
+
+/// `STELEM` aux flag: check the stored object against the array's element type.
+pub const ELEM_CHECKED: u32 = 1 << 8;
+/// `MDELEM` aux flag: a store rather than a load.
+pub const MD_SET: u32 = 1 << 16;
+/// `MDELEM` aux flag: the address of the element rather than its value.
+pub const MD_ADDR: u32 = 1 << 17;
+
+/// P1-2 value types and pointers (`176..=191`). Structs live inline at their CoreCLR offsets;
+/// a struct value on the stack is a `Ptr` to its bytes. Operands are registers.
+///
+/// | op | words | semantics |
+/// |---|---|---|
+/// | [`FRAME`] `A` | 2 | `R(A) =` the frame's storage anchor: a block on the thread's frame stack (or an object with [`FRAME_HEAP`]) of block type `aux`, zeroed |
+/// | [`FRAME_END`] `A` | 2 | release the frame stack down to the anchor `R(A)`, releasing the references of block type `aux` |
+/// | [`LEA`] `A B` | 2 | `R(A) =` pointer to byte `aux` of the block anchored by `R(B)` |
+/// | [`COPY`] `A B` | 2 | copy the struct of type `aux` at `R(B)` to `R(A)`, counting and releasing the references |
+/// | [`ZERO`] `A` | 2 | zero the struct of type `aux` at `R(A)` |
+/// | [`LDIND`] `A B` | 2 | `R(A) =` the value at pointer `R(B)`, stored as [`Store`](crate::types::Store) `aux` |
+/// | [`STIND`] `A B` | 2 | the value at pointer `R(A)` `= R(B)` stored as `aux` |
+/// | [`ADDR`] `A B` | 2 | `R(A) =` pointer to the field `aux` ([`field_aux`](crate::objects::field_aux)) of `R(B)` |
+/// | [`LDELEMA`] `A B C` | 2 | `R(A) =` pointer to element `R(C)` of array `R(B)` |
+/// | [`BOXV`] `A B` | 2 | `R(A) =` a box of struct type `aux` holding the struct at `R(B)` |
+/// | [`UNBOXV`] `A B` | 2 | `R(A) =` pointer to the value in box `R(B)` when it is of type `aux` |
+/// | [`RETV`] `A B` | 2 | `R(A) =` pointer to the return buffer holding a copy of the struct of type `aux` at `R(B)` |
+/// | [`TAKE`] `A B` | 2 | move the struct of type `aux` out of the return buffer `R(B)` into `R(A)` |
+/// | [`LDSFLDA`] `A` | 2 | `R(A) =` pointer to the struct held by static field `aux` |
+/// | [`LOCALLOC`] `A B` | 2 | `R(A) =` pointer to `R(B)` zeroed bytes released with the frame |
+/// | [`FNPTR`] `A B` | 2 | `R(A) =` the function a function pointer `R(B)` names |
+pub const FRAME: u8 = 176;
+pub const FRAME_END: u8 = 177;
+pub const LEA: u8 = 178;
+pub const COPY: u8 = 179;
+pub const ZERO: u8 = 180;
+pub const LDIND: u8 = 181;
+pub const STIND: u8 = 182;
+pub const ADDR: u8 = 183;
+pub const LDELEMA: u8 = 184;
+pub const BOXV: u8 = 185;
+pub const UNBOXV: u8 = 186;
+pub const RETV: u8 = 187;
+pub const TAKE: u8 = 188;
+pub const LDSFLDA: u8 = 189;
+pub const LOCALLOC: u8 = 190;
+pub const FNPTR: u8 = 191;
+
+/// `FRAME` aux flag: the block is an object (kept alive by the anchor) rather than frame-stack
+/// memory, for bodies that are suspended and resumed out of order.
+pub const FRAME_HEAP: u32 = 1 << 31;
+
 /// P1-5 delegates and async (`224..=239`), documented in `delegates` and `async_rt`.
 pub const LDFTN: u8 = 224;
 pub const LDVIRTFTN: u8 = 225;
@@ -64,88 +150,6 @@ pub const AWAIT: u8 = 227;
 pub const ASYNC_START: u8 = 228;
 pub const ASYNC_RET: u8 = 229;
 pub const ASYNC_CALL: u8 = 230;
-
-// ---- P1-2: value types, pointers (176..=191) ----------------------------------------------
-//
-// Every op is two words (the aux word follows). `R(A)`, `R(B)`, `R(C)` are registers.
-
-/// `R(A) = *R(B)` read as the [`ind`] kind `aux`.
-pub const LDIND: u8 = 176;
-/// `*R(A) = R(B)` written as the [`ind`] kind `aux`.
-pub const STIND: u8 = 177;
-/// `R(A) = *R(B)` of the struct type `aux` (a copy).
-pub const LDOBJ: u8 = 178;
-/// `*R(A) = R(B)` of the struct type `aux`.
-pub const STOBJ: u8 = 179;
-/// `*R(A) = *R(B)` of the struct type `aux`.
-pub const CPOBJ: u8 = 180;
-/// Zero `*R(A)` in place; `aux` is the struct type, `u32::MAX` when it is a scalar or reference.
-pub const INITOBJ: u8 = 181;
-/// `R(A) =` a zeroed instance of the struct type `aux`.
-pub const ZERO: u8 = 182;
-/// `R(A) =` an independent copy of the value `R(B)` (a struct is cloned, anything else is moved).
-pub const COPYVAL: u8 = 183;
-/// Copy the struct `R(B)` into the existing struct `R(A)` (the identity of `R(A)` is kept).
-pub const COPYINTO: u8 = 184;
-/// `R(A) = &R(B).field` (`aux` is the `FieldId`).
-pub const LDFLDA: u8 = 185;
-/// `R(A) = R(B).field` through a struct, a managed pointer or an unmanaged one (`aux`: `FieldId`).
-pub const LDFLDV: u8 = 186;
-/// `R(A).field = R(B)`; a non-zero `C` stores a struct with value semantics.
-pub const STFLDV: u8 = 187;
-/// Unmanaged memory: the [`raw`] sub-operation in the low byte of `aux`.
-pub const RAW: u8 = 188;
-/// Pointer arithmetic and reinterpretation: the [`ptr`] sub-operation in the low byte of `aux`.
-pub const PTROP: u8 = 189;
-/// `R(A) = &` static field `aux`.
-pub const LDSFLDA: u8 = 190;
-/// `R(A) = &R(B)[R(C)]`; `aux` is the element type (`u32::MAX` for scalars and references).
-pub const LDELEMA: u8 = 191;
-
-/// Access kinds of [`LDIND`] / [`STIND`]: the width and signedness of the memory operand.
-pub mod ind {
-    pub const I1: u32 = 0;
-    pub const U1: u32 = 1;
-    pub const I2: u32 = 2;
-    pub const U2: u32 = 3;
-    pub const I4: u32 = 4;
-    pub const U4: u32 = 5;
-    pub const I8: u32 = 6;
-    pub const R4: u32 = 7;
-    pub const R8: u32 = 8;
-    /// `native int` / unmanaged pointer.
-    pub const I: u32 = 9;
-    /// An object reference.
-    pub const REF: u32 = 10;
-}
-
-/// Sub-operations of [`RAW`]; the block size or element size is in `aux >> 8`.
-pub mod raw {
-    /// `R(A) =` a zeroed block of `aux >> 8` bytes (the anchor that owns the memory).
-    pub const NEW: u32 = 0;
-    /// `R(A) =` the address of the block in `R(B)`.
-    pub const ADDR: u32 = 1;
-    /// `R(A) =` the address of a new zeroed block of `R(B)` bytes, owned by register `C`.
-    pub const ALLOC: u32 = 2;
-}
-
-/// Sub-operations of [`PTROP`]; the element size is in `aux >> 8`.
-pub mod ptr {
-    /// `R(A) =` a pointer to the cell in `R(B)`.
-    pub const CELL: u32 = 0;
-    /// `R(A) = R(B) + R(C)` elements.
-    pub const ADD: u32 = 1;
-    /// `R(A) = R(B) + R(C)` bytes.
-    pub const ADD_BYTES: u32 = 2;
-    /// `R(A) = R(C) - R(B)` in bytes.
-    pub const BYTE_OFFSET: u32 = 3;
-    /// `R(A) = R(B)` is null.
-    pub const IS_NULL: u32 = 4;
-    /// `R(A) =` whether `R(B)` and `R(C)` are the same location.
-    pub const ARE_SAME: u32 = 5;
-    /// `R(A) =` the function value of the tagged function pointer in `R(B)` (`calli`).
-    pub const FUNC: u32 = 6;
-}
 
 /// The debugger's trap (only in debugging twins; `lumen_vm::bytecode::debug::trap_op`).
 pub const TRAP: u8 = 254;
@@ -168,8 +172,9 @@ pub mod range {
 pub const fn len(op: u8) -> usize {
     match op {
         ARITH | CONV | CMP | LDSFLD | STSFLD => 2,
+        NEWOBJ | LDFLD | STFLD | LDVIRT | CASTCLASS | ISINST | NEWARR | LDELEM | STELEM | BOX | UNBOX | NEWMDARR | MDELEM | INITARR => 2,
+        FRAME..=FNPTR => 2,
         LDFTN | LDVIRTFTN | NEWDELEGATE | AWAIT | ASYNC_START | ASYNC_RET | ASYNC_CALL => 2,
-        LDIND..=LDELEMA => 2,
         _ => 1,
     }
 }
@@ -185,6 +190,38 @@ pub const fn name(op: u8) -> Option<&'static str> {
         CMP => "Cmp",
         LDSFLD => "LdSFld",
         STSFLD => "StSFld",
+        NEWOBJ => "NewObj",
+        LDFLD => "LdFld",
+        STFLD => "StFld",
+        LDVIRT => "LdVirt",
+        CASTCLASS => "CastClass",
+        ISINST => "IsInst",
+        NEWARR => "NewArr",
+        LDELEM => "LdElem",
+        STELEM => "StElem",
+        LDLEN => "LdLen",
+        BOX => "Box",
+        UNBOX => "Unbox",
+        NULLCHK => "NullChk",
+        NEWMDARR => "NewMdArr",
+        MDELEM => "MdElem",
+        INITARR => "InitArr",
+        FRAME => "Frame",
+        FRAME_END => "FrameEnd",
+        LEA => "Lea",
+        COPY => "Copy",
+        ZERO => "Zero",
+        LDIND => "LdInd",
+        STIND => "StInd",
+        ADDR => "Addr",
+        LDELEMA => "LdElemA",
+        BOXV => "BoxV",
+        UNBOXV => "UnboxV",
+        RETV => "RetV",
+        TAKE => "Take",
+        LDSFLDA => "LdSFldA",
+        LOCALLOC => "LocAlloc",
+        FNPTR => "FnPtr",
         LDFTN => "LdFtn",
         LDVIRTFTN => "LdVirtFtn",
         NEWDELEGATE => "NewDelegate",
@@ -192,22 +229,6 @@ pub const fn name(op: u8) -> Option<&'static str> {
         ASYNC_START => "AsyncStart",
         ASYNC_RET => "AsyncRet",
         ASYNC_CALL => "AsyncCall",
-        LDIND => "LdInd",
-        STIND => "StInd",
-        LDOBJ => "LdObj",
-        STOBJ => "StObj",
-        CPOBJ => "CpObj",
-        INITOBJ => "InitObj",
-        ZERO => "Zero",
-        COPYVAL => "CopyVal",
-        COPYINTO => "CopyInto",
-        LDFLDA => "LdFldA",
-        LDFLDV => "LdFldV",
-        STFLDV => "StFldV",
-        RAW => "Raw",
-        PTROP => "PtrOp",
-        LDSFLDA => "LdSFldA",
-        LDELEMA => "LdElemA",
         TRAP => "Trap",
         _ => return None,
     })

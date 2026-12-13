@@ -48,6 +48,9 @@ pub fn binary(op: AOp, a: &Value, b: &Value) -> R {
     if matches!(op, Shl | Shr | ShrUn) {
         return shift(op, a, b);
     }
+    if let Some(r) = pointer_op(op, a, b) {
+        return r;
+    }
     let dom = domain(a, b).ok_or(ArithError::Invalid)?;
     match dom {
         Dom::I4 => int_op::<32>(op, bits(a), bits(b)).map(|v| Value::i4(v as i32)),
@@ -61,6 +64,31 @@ pub fn binary(op: AOp, a: &Value, b: &Value) -> R {
             let (x, y) = (a.as_float().unwrap_or(0.0), b.as_float().unwrap_or(0.0));
             float_op(op, x, y, |x, y| x % y).map(Value::R8)
         }
+    }
+}
+
+/// `ptr + n`, `n + ptr`, `ptr - n` (a pointer) and `ptr - ptr` (a `native int`).
+fn pointer_op(op: AOp, a: &Value, b: &Value) -> Option<R> {
+    let n = |v: &Value| match v {
+        Value::I4(W(x)) => Some(*x as i64),
+        Value::NInt(x) | Value::I8(x) => Some(*x),
+        _ => None,
+    };
+    let add = |p: usize, k: i64| Some(Ok(Value::Ptr(p.wrapping_add(k as usize))));
+    match (op, a, b) {
+        (AOp::Add | AOp::AddOvfUn, Value::Ptr(p), k) => add(*p, n(k)?),
+        (AOp::Add | AOp::AddOvfUn, k, Value::Ptr(p)) => add(*p, n(k)?),
+        (AOp::Sub | AOp::SubOvfUn, Value::Ptr(p), Value::Ptr(q)) => Some(Ok(Value::NInt((*p as i64).wrapping_sub(*q as i64)))),
+        (AOp::Sub | AOp::SubOvfUn, Value::Ptr(p), k) => add(*p, n(k)?.wrapping_neg()),
+        (AOp::And | AOp::Or | AOp::Xor, Value::Ptr(p), k) => {
+            let (x, y) = (*p as i64, n(k)?);
+            Some(Ok(Value::NInt(match op {
+                AOp::And => x & y,
+                AOp::Or => x | y,
+                _ => x ^ y,
+            })))
+        }
+        _ => None,
     }
 }
 
@@ -221,7 +249,7 @@ fn source(v: &Value, un: bool) -> Result<Src, ArithError> {
         Value::R4(W(x)) => Src::Float(*x as f64),
         Value::R8(x) => Src::Float(*x),
         Value::Ptr(p) => Src::Int(*p as i128),
-        Value::Ref { .. } => Src::Int(crate::valuetypes::pin_address(v).ok_or(ArithError::Invalid)? as i128),
+
         _ => return Err(ArithError::Invalid),
     })
 }
@@ -324,9 +352,8 @@ pub fn compare(c: Cond, a: &Value, b: &Value) -> Result<bool, ArithError> {
             })
         }
         (Value::Ptr(x), Value::Ptr(y)) => Some(x.cmp(y)),
-        (Value::Ref { idx: i, obj: x }, Value::Ref { idx: j, obj: y }) => {
-            Some((lumen_vm::heap::Gc::as_ptr(x) as usize, *i).cmp(&(lumen_vm::heap::Gc::as_ptr(y) as usize, *j)))
-        }
+        (Value::Ptr(x), Value::NInt(y) | Value::I8(y)) => Some(x.cmp(&(*y as usize))),
+        (Value::NInt(x) | Value::I8(x), Value::Ptr(y)) => Some((*x as usize).cmp(y)),
         _ if a.tag() >= crate::value::T_STR || b.tag() >= crate::value::T_STR || a.is_null() || b.is_null() => {
             Some(a.identity().cmp(&b.identity()))
         }

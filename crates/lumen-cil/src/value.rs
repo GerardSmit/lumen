@@ -47,10 +47,6 @@ pub enum Value {
     Func(Gc<Obj>) = 10,
     /// A captured-and-assigned local (internal).
     Cell(Gc<Obj>) = 11,
-    /// A managed pointer to value slot `idx` of a heap object (a field, a cell, a static, an
-    /// array element). The object stays alive through the pointer. A pointer to a whole
-    /// struct is the struct's own `Obj`; an unmanaged address is a `NInt`.
-    Ref { idx: u32, obj: Gc<Obj> } = 12,
 }
 
 // SAFETY: 16 bytes, tag at 0, number payloads at 8 (the narrow ones through `W`), `bool` at
@@ -73,7 +69,6 @@ pub const T_STR: u8 = 8;
 pub const T_OBJ: u8 = 9;
 pub const T_FUNC: u8 = 10;
 pub const T_CELL: u8 = 11;
-pub const T_REF: u8 = 12;
 
 impl Value {
     #[inline(always)]
@@ -142,7 +137,7 @@ impl Value {
     pub fn identity(&self) -> usize {
         match self {
             Value::Str(s) => s.as_ptr() as usize,
-            Value::Obj(g) | Value::Func(g) | Value::Cell(g) | Value::Ref { obj: g, .. } => Gc::as_ptr(g) as usize,
+            Value::Obj(g) | Value::Func(g) | Value::Cell(g) => Gc::as_ptr(g) as usize,
             Value::Ptr(p) => *p,
             _ => 0,
         }
@@ -163,7 +158,6 @@ impl Value {
             Value::Obj(_) => "object",
             Value::Func(_) => "method",
             Value::Cell(_) => "cell",
-            Value::Ref { .. } => "managed pointer",
         }
     }
 }

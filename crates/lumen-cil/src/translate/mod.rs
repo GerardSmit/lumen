@@ -32,7 +32,7 @@ use crate::types::CallTarget;
 use crate::types::{FieldId, MethodId};
 use crate::value::Value;
 use stack::{promote, Ent, Kind, Loc};
-use valuetypes::Store;
+use valuetypes::Home;
 
 pub use stack::Kind as StackKind;
 
@@ -52,9 +52,16 @@ pub fn translate(rt: &mut Runtime, method: MethodId) -> Result<lumen_vm::bytecod
     if !body.handlers.is_empty() {
         return Err(format!("{name}: exception handling is not supported yet (P1-3)"));
     }
-    let mut t = Translator::new(rt, method, asm_id, body, &name)?;
-    t.run()?;
-    t.finish(&name)
+    let mut force_frame = false;
+    loop {
+        let body = IlBody::decode(&asm, rid)?.ok_or_else(|| format!("{name} has no IL body"))?;
+        let mut t = Translator::new(rt, method, asm_id, body, &name, force_frame)?;
+        match t.run() {
+            Err(e) if e.contains(valuetypes::NEEDS_FRAME) && !force_frame => force_frame = true,
+            Err(e) => return Err(e),
+            Ok(()) => return t.finish(&name),
+        }
+    }
 }
 
 struct Translator<'a> {
@@ -84,8 +91,14 @@ struct Translator<'a> {
     async_body: bool,
     unhoisted: Vec<u8>,
     skip: usize,
-    stores: Vec<Store>,
-    next_anchor: usize,
+    homes: Vec<Home>,
+    has_frame: bool,
+    anchor: u8,
+    block_size: u32,
+    block_refs: Vec<u32>,
+    frame_pc: Option<usize>,
+    frame_end_pcs: Vec<usize>,
+    ret_ty: Option<crate::types::TypeId>,
 }
 
 fn kind_of(rt: &mut Runtime, asm: AsmId, t: &SigType) -> Result<Kind> {
@@ -98,20 +111,20 @@ fn kind_of(rt: &mut Runtime, asm: AsmId, t: &SigType) -> Result<Kind> {
         SigType::String | SigType::Object | SigType::Class(_) | SigType::Array(..) | SigType::SzArray(_) => Kind::Ref,
         SigType::GenericInst { value_type: false, .. } => Kind::Ref,
         SigType::ByRef(_) | SigType::Ptr(_) | SigType::FnPtr(_) => Kind::Ptr,
-        SigType::ValueType(tok) => match rt.ts.enum_underlying(asm, *tok) {
-            Some(u) => kind_of(rt, asm, &u)?,
-            None => match rt.ts.value_primitive(asm, *tok) {
-                Some(p) => kind_of(rt, asm, &p)?,
+        SigType::ValueType(tok) => {
+            let t = rt.ts.type_of_token(asm, *tok)?;
+            match rt.ts.prim_of_type(t) {
+                Some(p) => valuetypes::kind_of_prim(p),
                 None => Kind::Val,
-            },
-        },
+            }
+        }
         SigType::Var(_) | SigType::MVar(_) | SigType::GenericInst { .. } => return Err("generics are not supported yet (P1-4)".into()),
         SigType::Void | SigType::TypedRef => return Err(format!("{t:?} is not a value type of the stack")),
     })
 }
 
 impl<'a> Translator<'a> {
-    fn new(rt: &'a mut Runtime, mid: MethodId, asm: AsmId, body: IlBody, name: &str) -> Result<Self> {
+    fn new(rt: &'a mut Runtime, mid: MethodId, asm: AsmId, body: IlBody, name: &str, force_frame: bool) -> Result<Self> {
         let md = rt.ts.method(mid);
         let sig = md.sig.clone();
         let mut arg_kinds = Vec::new();
@@ -139,7 +152,8 @@ impl<'a> Translator<'a> {
         };
         let nargs = arg_kinds.len();
         let scan = valuetypes::scan(&body, nargs);
-        let s = nargs + local_kinds.len() + scan.localloc;
+        let anchor = nargs + local_kinds.len();
+        let s = anchor + 1;
         let w = s + body.max_stack as usize + 2;
         if w + 8 > MAX_FRAME {
             return Err(format!("{name}: frame too large ({w} registers); wide frames are not supported yet"));
@@ -177,13 +191,22 @@ impl<'a> Translator<'a> {
             async_body,
             unhoisted,
             skip: 0,
-            stores: Vec::new(),
-            next_anchor: 0,
+            homes: Vec::new(),
+            has_frame: false,
+            anchor: anchor as u8,
+            block_size: 0,
+            block_refs: Vec::new(),
+            frame_pc: None,
+            frame_end_pcs: Vec::new(),
+            ret_ty: None,
             body,
         };
-        t.stores = t.classify_storage(&scan);
-        let ref_like = t.ref_like_locals();
-        t.unhoisted.extend(ref_like);
+        t.setup_homes(&scan, force_frame)?;
+        if !t.async_body && t.ret_kind == Some(Kind::Val) {
+            let asm = t.asm;
+            let ret = t.rt.ts.method(mid).sig.ret.clone();
+            t.ret_ty = Some(t.struct_type_of(asm, &ret)?);
+        }
         Ok(t)
     }
 
@@ -341,5 +364,6 @@ impl<'a> Translator<'a> {
     }
 }
 
+mod objects;
 mod ops;
 mod p15;

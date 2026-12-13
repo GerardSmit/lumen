@@ -2,10 +2,42 @@
 //!
 //! CoreLib implements most of `Math` in IL and leaves these 24 functions per width to the runtime
 //! (Mono: `[MethodImpl(InternalCall)]`, CoreCLR: JIT intrinsics that fall back to the C runtime).
-//! They go through `libm`, so a game script gets the same bits on every host, unlike a call into the
-//! host's C library; specials follow C99 (`pow(1, NaN) == 1`, `atan2(±0, -0) == ±π`), as .NET Core
-//! 3.0 and later do. `fmod` is what the IL `rem` opcode computes on floats.
+//! They go through the platform C library on native hosts (as CoreCLR does, so a reference run
+//! agrees bit for bit) and through `libm` on wasm; specials follow C99 (`pow(1, NaN) == 1`,
+//! `atan2(±0, -0) == ±π`), as .NET Core 3.0 and later do. `fmod` is what the IL `rem` opcode computes on floats.
 
+/// The transcendental kernels. Native hosts call the platform's C library through `std`, which is
+/// what CoreCLR itself calls, so results agree with a reference run bit for bit; wasm has no C
+/// library and uses `libm`.
+#[cfg(not(target_family = "wasm"))]
+mod imp {
+    macro_rules! std_fns {
+        ($($n:ident $nf:ident $m:ident;)*) => {$(
+            #[inline] pub fn $n(x: f64) -> f64 { x.$m() }
+            #[inline] pub fn $nf(x: f32) -> f32 { x.$m() }
+        )*};
+    }
+    std_fns! {
+        acos acosf acos; acosh acoshf acosh; asin asinf asin; asinh asinhf asinh; atan atanf atan; atanh atanhf atanh;
+        cbrt cbrtf cbrt; cos cosf cos; cosh coshf cosh; exp expf exp; log logf ln; log10 log10f log10; log2 log2f log2;
+        sin sinf sin; sinh sinhf sinh; tan tanf tan; tanh tanhf tanh; rint rintf round_ties_even;
+    }
+    #[inline] pub fn atan2(y: f64, x: f64) -> f64 { y.atan2(x) }
+    #[inline] pub fn atan2f(y: f32, x: f32) -> f32 { y.atan2(x) }
+    #[inline] pub fn pow(x: f64, y: f64) -> f64 { x.powf(y) }
+    #[inline] pub fn powf(x: f32, y: f32) -> f32 { x.powf(y) }
+    #[inline] pub fn fma(x: f64, y: f64, z: f64) -> f64 { x.mul_add(y, z) }
+    #[inline] pub fn fmaf(x: f32, y: f32, z: f32) -> f32 { x.mul_add(y, z) }
+}
+
+#[cfg(target_family = "wasm")]
+mod imp {
+    pub use libm::{
+        acos, acosf, acosh, acoshf, asin, asinf, asinh, asinhf, atan, atan2, atan2f, atanf, atanh, atanhf, cbrt, cbrtf, cos, cosf,
+        cosh, coshf, exp, expf, fma, fmaf, log, log10, log10f, log2, log2f, logf, pow, powf, rint, rintf, sin, sinf, sinh, sinhf,
+        tan, tanf, tanh, tanhf,
+    };
+}
 macro_rules! unary {
     ($($doc:literal $name:ident $namef:ident $f:expr, $ff:expr;)*) => {$(
         #[doc = $doc]
@@ -18,63 +50,63 @@ macro_rules! unary {
 }
 
 unary! {
-    "`Math.Acos` / `MathF.Acos`." acos acosf libm::acos, libm::acosf;
-    "`Math.Acosh` / `MathF.Acosh`." acosh acoshf libm::acosh, libm::acoshf;
-    "`Math.Asin` / `MathF.Asin`." asin asinf libm::asin, libm::asinf;
-    "`Math.Asinh` / `MathF.Asinh`." asinh asinhf libm::asinh, libm::asinhf;
-    "`Math.Atan` / `MathF.Atan`." atan atanf libm::atan, libm::atanf;
-    "`Math.Atanh` / `MathF.Atanh`." atanh atanhf libm::atanh, libm::atanhf;
-    "`Math.Cbrt` / `MathF.Cbrt`." cbrt cbrtf libm::cbrt, libm::cbrtf;
+    "`Math.Acos` / `MathF.Acos`." acos acosf imp::acos, imp::acosf;
+    "`Math.Acosh` / `MathF.Acosh`." acosh acoshf imp::acosh, imp::acoshf;
+    "`Math.Asin` / `MathF.Asin`." asin asinf imp::asin, imp::asinf;
+    "`Math.Asinh` / `MathF.Asinh`." asinh asinhf imp::asinh, imp::asinhf;
+    "`Math.Atan` / `MathF.Atan`." atan atanf imp::atan, imp::atanf;
+    "`Math.Atanh` / `MathF.Atanh`." atanh atanhf imp::atanh, imp::atanhf;
+    "`Math.Cbrt` / `MathF.Cbrt`." cbrt cbrtf imp::cbrt, imp::cbrtf;
     "`Math.Ceiling` / `MathF.Ceiling`." ceil ceilf f64::ceil, f32::ceil;
-    "`Math.Cos` / `MathF.Cos`." cos cosf libm::cos, libm::cosf;
-    "`Math.Cosh` / `MathF.Cosh`." cosh coshf libm::cosh, libm::coshf;
-    "`Math.Exp` / `MathF.Exp`." exp expf libm::exp, libm::expf;
+    "`Math.Cos` / `MathF.Cos`." cos cosf imp::cos, imp::cosf;
+    "`Math.Cosh` / `MathF.Cosh`." cosh coshf imp::cosh, imp::coshf;
+    "`Math.Exp` / `MathF.Exp`." exp expf imp::exp, imp::expf;
     "`Math.Floor` / `MathF.Floor`." floor floorf f64::floor, f32::floor;
-    "`Math.Log` / `MathF.Log`." log logf libm::log, libm::logf;
-    "`Math.Log10` / `MathF.Log10`." log10 log10f libm::log10, libm::log10f;
-    "`Math.Log2` / `MathF.Log2`." log2 log2f libm::log2, libm::log2f;
-    "`Math.Sin` / `MathF.Sin`." sin sinf libm::sin, libm::sinf;
-    "`Math.Sinh` / `MathF.Sinh`." sinh sinhf libm::sinh, libm::sinhf;
+    "`Math.Log` / `MathF.Log`." log logf imp::log, imp::logf;
+    "`Math.Log10` / `MathF.Log10`." log10 log10f imp::log10, imp::log10f;
+    "`Math.Log2` / `MathF.Log2`." log2 log2f imp::log2, imp::log2f;
+    "`Math.Sin` / `MathF.Sin`." sin sinf imp::sin, imp::sinf;
+    "`Math.Sinh` / `MathF.Sinh`." sinh sinhf imp::sinh, imp::sinhf;
     "`Math.Sqrt` / `MathF.Sqrt`." sqrt sqrtf f64::sqrt, f32::sqrt;
-    "`Math.Tan` / `MathF.Tan`." tan tanf libm::tan, libm::tanf;
-    "`Math.Tanh` / `MathF.Tanh`." tanh tanhf libm::tanh, libm::tanhf;
-    "`Math.Round(double)` with `MidpointRounding.ToEven` (C `rint`)." rint rintf libm::rint, libm::rintf;
+    "`Math.Tan` / `MathF.Tan`." tan tanf imp::tan, imp::tanf;
+    "`Math.Tanh` / `MathF.Tanh`." tanh tanhf imp::tanh, imp::tanhf;
+    "`Math.Round(double)` with `MidpointRounding.ToEven` (C `rint`)." rint rintf imp::rint, imp::rintf;
 }
 
 /// `Math.Atan2(y, x)`.
 #[inline]
 pub fn atan2(y: f64, x: f64) -> f64 {
-    libm::atan2(y, x)
+    imp::atan2(y, x)
 }
 
 /// `MathF.Atan2(y, x)`.
 #[inline]
 pub fn atan2f(y: f32, x: f32) -> f32 {
-    libm::atan2f(y, x)
+    imp::atan2f(y, x)
 }
 
 /// `Math.Pow(x, y)`.
 #[inline]
 pub fn pow(x: f64, y: f64) -> f64 {
-    libm::pow(x, y)
+    imp::pow(x, y)
 }
 
 /// `MathF.Pow(x, y)`.
 #[inline]
 pub fn powf(x: f32, y: f32) -> f32 {
-    libm::powf(x, y)
+    imp::powf(x, y)
 }
 
 /// `Math.FusedMultiplyAdd(x, y, z)`: `x * y + z` with a single rounding.
 #[inline]
 pub fn fma(x: f64, y: f64, z: f64) -> f64 {
-    libm::fma(x, y, z)
+    imp::fma(x, y, z)
 }
 
 /// `MathF.FusedMultiplyAdd(x, y, z)`.
 #[inline]
 pub fn fmaf(x: f32, y: f32, z: f32) -> f32 {
-    libm::fmaf(x, y, z)
+    imp::fmaf(x, y, z)
 }
 
 /// The IL `rem` opcode on floats and `Math.IEEERemainder`'s truncating cousin: C `fmod`.
@@ -110,13 +142,13 @@ pub fn modff(x: f32) -> (f32, f32) {
 /// `Math.SinCos`.
 #[inline]
 pub fn sincos(x: f64) -> (f64, f64) {
-    libm::sincos(x)
+    (imp::sin(x), imp::cos(x))
 }
 
 /// `MathF.SinCos`.
 #[inline]
 pub fn sincosf(x: f32) -> (f32, f32) {
-    libm::sincosf(x)
+    (imp::sinf(x), imp::cosf(x))
 }
 
 #[cfg(test)]

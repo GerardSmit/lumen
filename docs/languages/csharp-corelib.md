@@ -122,10 +122,11 @@ Methods on `MethodTable` that are FCalls and so are Rust natives over the same r
 - `MethodDesc` (`{ u16 flags3, u8 chunkIndex, u8 flags4, u16 slot, u16 flags, nint codeData }`) and `MethodDescChunk`
   (`{ MethodTable*, next, size, count, flags }` just before the first `MethodDesc`): `MethodDesc.MethodTable` is
   `chunk->MethodTable` where the chunk is found by arithmetic from the `MethodDesc` and `chunkIndex`. Read by
-  `RuntimeMethodHandle`, `MulticastDelegate`, `ThrowHelpers`, `InitHelpers`, delegate stubs. A `RuntimeMethodHandle`
+  `RuntimeMethodHandle`, `Delegate`, `ThrowHelpers`, `InitHelpers`, delegate stubs. A `RuntimeMethodHandle`
   is a `MethodDesc*`, so Lumen must lay method records out as chunks, or replace the three managed readers.
-- Also by name through the VM: `Delegate` (`_target`, `_methodBase`, `_methodPtr`, `_methodPtrAux`) and
-  `MulticastDelegate` (`_invocationList`, `_invocationCount`); `Exception` (14 fields: `_message`, `_data`,
+- Also by name through the VM: `Delegate` (since .NET 11 a single class: `MulticastDelegate` is gone and
+  the old `_invocationList` / `_invocationCount` live in `_helperObject`, `_target`, `_methodPtr`, `_methodPtrAux`
+  and `_extraData`); `Exception` (14 fields: `_message`, `_data`,
   `_innerException`, `_stackTrace`, `_stackTraceString`, `_remoteStackTraceString`, `_HResult`, `_xptrs`, `_xcode`,
   `_source`, `_helpURL`, `_exceptionMethod`, `_ipForWatsonBuckets`, `_watsonBuckets`); `Thread` (`_startHelper`,
   `_executionContext`, `_name`, `_priority`, `_isDead`, `_isThreadPool`); `RuntimeType` (`m_handle`, `m_cache`,
@@ -145,7 +146,7 @@ Methods on `MethodTable` that are FCalls and so are Rust natives over the same r
 | `Object` | `GetType`, `MemberwiseClone` (`ContainsGCPointers`), `GetRawObjectDataSize` | `GetMethodTable`, `BaseSize`, `ComponentSize` |
 | `Unsafe` tricks | `Unsafe.As<RawData>`, `Unsafe.As<RawArrayData>`, `Unsafe.As<byte, T>`, `Unsafe.AddByteOffset(ref RawData.Data, ...)`, `Unsafe.AsPointer(ref obj)` in `GetMethodTable`, `Unsafe.Subtract` on `MethodTableAuxiliaryData` | byte-addressable object memory |
 | `Stream` | `HasOverriddenBeginEndRead/Write` | `AuxiliaryData` stream flags (`HasCheckedStreamOverride`, ...) |
-| Delegates (`Delegate.CoreCLR`, `MulticastDelegate.CoreCLR`) | `GetMulticastInvoke`, `Construct`, `AdjustTarget`, `InitializeVirtualCallStub` | `HasTypeEquivalence`, `MethodDesc*` from `_methodPtrAux`, `GetMethodDesc` |
+| Delegates (`Delegate.CoreCLR`, unified in .NET 11) | `GetMulticastInvoke`, `Construct`, `AdjustTarget`, `InitializeVirtualCallStub` | `HasTypeEquivalence`, `MethodDesc*` from `_methodPtrAux`, `GetMethodDesc` |
 | GC (`GC.CoreCLR`, `Marshal.CoreCLR`, `GCHandle`) | `SuppressFinalize` (`HasFinalizer`), `GetAllocatedBytes`, `Marshal.SizeOf` (`ContainsGCPointers`), `GCHandle.Alloc` (`ObjectHasComponentSize`) | `Flags` |
 
 ### 2.5 The minimum, and the cuts that shrink it
@@ -174,7 +175,7 @@ With cut 1 the layout that ordinary CoreLib code still reads is:
   `HasFinalizer`, generics mask), `ElementType` (arrays only), `AuxiliaryData` flags (the three `ValueType` and
   `Stream` bits; one `u32`), plus the five FCalls of 2.2.
 - `TypeHandle` as a tagged pointer; `TypeDesc` for pointer, byref and function-pointer types.
-- the named fields of `Delegate`, `MulticastDelegate`, `Exception`, `Thread`, `RuntimeType`, `WeakReference`.
+- the named fields of `Delegate` (`_helperObject`, `_target`, `_methodPtr`, `_methodPtrAux`, `_extraData`), `Exception`, `Thread`, `RuntimeType`, `WeakReference`.
 
 That is about a third of the full contract. The
 object memory itself must be byte-addressable for blittable data because `Unsafe.As`, `RawData` and
@@ -299,9 +300,7 @@ a missing-method error naming it.
 
 The language-neutral natives live in `crates/lumen-cil/src/corelib/` as thin adapters over the shared cores
 (`lumen-common`, `lumen-os`, `libm`, `web-time`); `lumen-common` and `lumen-os` only gained a neutral
-`lumen_os::sysinfo::page_size`. The files are not wired into a crate yet because `lumen-cil` has no `Cargo.toml`
-until the foundation lands; they need the dependencies above and `pub mod math; span; hash; text; sysnative;`
-in `corelib/mod.rs`. They are tested through a scratch crate that includes them by path (21 tests pass).
+`lumen_os::sysinfo::page_size`. They are wired into the crate and tested there; section 9 has the status.
 
 | Module | What | Still applies to CoreCLR? |
 |---|---|---|
@@ -332,3 +331,29 @@ collections, `StringBuilder`, `Convert`/`BitConverter`/`BinaryPrimitives`, `Rand
 - Wiring (foundation agent): resolve `ICALLS` keys to natives; fetch script pinning the package version;
   `AppContext.Setup` with the invariant switch before `Main`; re-run the generator on .NET 12.
 - Performance: `Vector128<float>`/`Vector4` register type; the replacement table.
+
+## 9. Loading and the internal-call layer (status)
+
+- **Framework.** `corelib::framework` picks the directory: the installed shared framework, `--framework DIR`
+  or `LUMEN_CIL_FRAMEWORK` (for the pinned Unix image), or `--trimmed` (the ILLink-trimmed framework built by
+  `scripts/cil-trim-framework.ps1` from `crates/lumen-cil/framework/trim`: 11 assemblies, 2.27 MB for the
+  allowed-API profile; a call outside it fails with `method not found: <key> (it is not in the trimmed
+  framework)`). A reference to a facade (`System.Runtime`, `netstandard`) that is not on disk, or a forwarder
+  ILLink removed, resolves into `System.Private.CoreLib`.
+- **Resolution.** Framework calls resolve to CoreLib IL. A framework method that is an `InternalCall` or a
+  P/Invoke (`ImplMap`: QCall, `libSystem.Native`, `kernel32`, `ucrtbase`, `bcrypt`) finds its native by
+  `module!entry`, then `Namespace.Type::name(params)`, then `Namespace.Type::name`. `Runtime::replaced_value`
+  is the one place a native replaces a method that has IL: `[Intrinsic]` placeholders (ISA `IsSupported`,
+  `Vector*.IsHardwareAccelerated` and `IsKnownConstant` fold to false; `RuntimeHelpers.GetMethodTable`) and the
+  `override <key>` entries. The P0 `Console` table (`corelib::legacy`) stays an override until CoreLib's
+  `Console` runs; `LUMEN_CIL_REAL_CONSOLE=1` turns it off and runs the managed start-up.
+- **Natives** are `lumen_bind` ops with `rename(cil = "<key>")` in `corelib/natives/` (`math`, `sys`, `win`,
+  `runtime`, `intrinsics`) through the CIL host in `bind.rs`. `lumen-cil --icalls` lists every internal call of
+  the loaded CoreLib as `ok` or `MISSING` (849 in the Windows 11.0.1 image).
+- **Start-up.** `corelib::bootstrap` hands CoreLib its runtime properties (`System.Globalization.Invariant` and
+  `PredefinedCulturesOnly` always `true`, the base directory, the `runtimeconfig.json` properties) through
+  `AppContext.Setup`, and the command line through `Environment.InitializeCommandLineArgs`. In .NET 11
+  `AppContext.Setup` takes a fourth parameter after `(char**, char**, int)`; that call is wired but has not run
+  against the object model yet.
+- **Single-thread queue.** `Thread.Yield`, `SpinWait` and `Sleep` (QCall and `kernel32`) run queued work
+  (`Runtime::run_queue_item`) while they wait.

@@ -1,809 +1,420 @@
 //! Value types and pointers at run time (P1-2).
 //!
-//! # Structs
+//! A struct is its bytes at the CoreCLR field offsets (`types::layout`), wherever it lives: inside
+//! an object, an array element, a box or the storage of a frame. A struct value on the evaluation
+//! stack is a `Ptr` to those bytes, and every store of it copies them ([`copy_value`]), counting the
+//! references inside. A managed pointer is the raw address, so `ldflda`, `ldelema`, `ldloca` and
+//! the unmanaged pointers of `unsafe` code are the same thing.
 //!
-//! A struct value is a heap object of the struct's type holding one value slot per instance field
-//! (`ObjData::Fields`; a nested struct is a nested object). The evaluation stack treats struct
-//! values as immutable shared handles: every *store* into storage (`stloc`, `starg`, `stfld`,
-//! `stsfld`, `stelem`, `stobj`, `box`) copies, and a callee copies an argument it can modify
-//! (`ldarga` / `starg`) when it starts. A struct that is stored somewhere therefore owns its
-//! object, which is what makes a pointer to it (the object itself, see below) stable.
+//! A frame's struct locals, address-taken locals and temporaries are one zeroed block, the
+//! *frame block*, taken from a per-runtime stack of chunks when the method starts (`FRAME`) and
+//! given back when it returns (`FRAME_END`), so vector math on small structs allocates nothing.
+//! Bodies that are suspended and resumed out of order (async) keep their block in an object
+//! instead (`FRAME_HEAP`).
 //!
-//! # Pointers
-//!
-//! - `Ref { idx, obj }`: a managed pointer to value slot `idx` of `obj`: a field, an array
-//!   element, a cell (an address-taken reference local), a static. The pointer keeps `obj` alive.
-//! - `Obj(g)`: a managed pointer to the struct object `g` itself (`ldloca` of a struct local).
-//!   Every struct operation also accepts a `Ref` whose slot holds the struct, which is how a
-//!   pointer to a struct element of an array or a struct field is represented.
-//! - `NInt(addr)`: an unmanaged address into unmanaged memory (`ObjData::Raw` blocks owned by an
-//!   anchor register: `stackalloc`, address-taken blittable locals, pinned data).
-//!
-//! Reading or writing a scalar through a `Ref` goes through the slot's little-endian image, so
-//! reinterpreting stores (`Unsafe.As<float, int>`, a byte written into an `int` slot) behave as
-//! they do in CoreCLR.
+//! A struct returned from a method travels through the return buffer: `RETV` copies it there
+//! (counting its references), `TAKE` moves it into the caller's temporary.
 
-use std::ptr;
+use lumen_vm::bytecode::{Insn, Lang};
 
-use lumen_vm::heap::Gc;
-
-use lumen_vm::bytecode::Insn;
-
-use crate::extops::{self, ind};
-use crate::heap::{alloc, payload, Obj, ObjData, NO_TYPE};
-use crate::layout::Loc;
-use crate::metadata::AsmId;
-use crate::metadata::SigType;
+use crate::extops::{self, FRAME_HEAP};
+use crate::heap::{alloc_object, payload, release_word, retain_word, ObjData};
+use crate::objects::{field_parts, load, obj_of, store};
 use crate::runtime::{RtExc, Runtime, VmThread};
-use crate::types::{FieldId, TypeId, TypeKind, TypeSystem};
-use crate::value::{Value, W};
+use crate::types::{FieldId, Store, TypeId};
+use crate::value::Value;
 
-#[derive(Debug)]
-pub enum PtrError {
-    Null,
-    Invalid(&'static str),
+type R<T> = Result<T, Value>;
+
+const CHUNK: usize = 1 << 18;
+const MAX_CHUNKS: usize = 256;
+const FRAME_HEADER: usize = 16;
+
+/// Run-time state of the value-type support.
+#[derive(Default)]
+pub struct State {
+    chunks: Vec<Box<[u128]>>,
+    cur: usize,
+    off: usize,
+    retbuf: Vec<u64>,
 }
 
-pub type PResult<T> = Result<T, PtrError>;
-
-#[inline(always)]
-fn obj_mut(g: &Gc<Obj>) -> &mut Obj {
-    // SAFETY: the heap is single threaded and no reference into the payload outlives one call.
-    unsafe { &mut *(**g).as_ptr() }
+fn zeroed_chunk(bytes: usize) -> Box<[u128]> {
+    vec![0u128; bytes.div_ceil(16)].into_boxed_slice()
 }
 
-/// Whether `g` is a struct value (or a boxed struct).
-#[inline]
-pub fn is_struct(g: &Gc<Obj>) -> bool {
-    // SAFETY: only the kind of the payload is read.
-    matches!(unsafe { payload(g) }.data, ObjData::Struct(_))
-}
+impl State {
+    /// `size` zeroed bytes after a `header` of bytes; the address of the first body byte.
+    fn alloc(&mut self, size: usize, header: usize) -> Option<usize> {
+        let need = header + size;
+        if self.chunks.is_empty() {
+            self.chunks.push(zeroed_chunk(CHUNK));
+        }
+        let (saved_cur, saved_off) = (self.cur, self.off);
+        let mut start = (self.off + 15) & !15;
+        if start + need > self.chunks[self.cur].len() * 16 {
+            if self.cur + 1 >= MAX_CHUNKS {
+                return None;
+            }
+            self.cur += 1;
+            start = 0;
+            match self.chunks.get(self.cur) {
+                Some(c) if c.len() * 16 >= need => {}
+                Some(_) => self.chunks[self.cur] = zeroed_chunk(need.max(CHUNK)),
+                None => self.chunks.push(zeroed_chunk(need.max(CHUNK))),
+            }
+        }
+        let base = self.chunks[self.cur].as_ptr() as usize + start;
+        self.off = start + need;
+        // SAFETY: the chunk holds `start + need` bytes and is not moved while a frame uses it.
+        unsafe {
+            std::ptr::write_bytes((base + header) as *mut u8, 0, size);
+            if header >= 8 {
+                (base as *mut u32).write(saved_cur as u32);
+                ((base + 4) as *mut u32).write(saved_off as u32);
+            }
+        }
+        Some(base + header)
+    }
 
-/// The address of slot `idx` of `g`, when the object stores value slots.
-pub fn slot_ptr(g: &Gc<Obj>, idx: usize) -> Option<*mut Value> {
-    match &mut obj_mut(g).data {
-        ObjData::Struct(f) | ObjData::Fields(f) => f.get_mut(idx).map(|p| p as *mut Value),
-        ObjData::Cell(v) => (idx == 0).then_some(v as *mut Value),
-        // SAFETY: `idx` is in range and the borrowed storage outlives every object.
-        ObjData::Slots(p, n) => (idx < *n).then(|| unsafe { p.add(idx) }),
-        _ => None,
+    /// Give back the frame block whose body is at `body`, and everything allocated after it.
+    ///
+    /// # Safety
+    /// `body` came from `alloc` with a frame header.
+    unsafe fn release(&mut self, body: usize) {
+        let base = body - FRAME_HEADER;
+        self.cur = (base as *const u32).read() as usize;
+        self.off = ((base + 4) as *const u32).read() as usize;
     }
 }
 
-// ---- struct values ---------------------------------------------------------------------------
+// ---- copying ------------------------------------------------------------------------------------
 
-pub fn new_struct(t: TypeId, slots: Vec<Value>) -> Value {
-    Value::Obj(alloc(t, ObjData::Struct(slots.into_boxed_slice())))
-}
-
-impl TypeSystem {
-    /// The instance fields of `t` in slot order, with the assembly their types belong to.
-    pub fn instance_fields(&self, t: TypeId) -> Vec<(AsmId, SigType)> {
-        let mut v: Vec<_> = self.ty(t).fields.iter().map(|&f| self.field(f)).filter(|f| !f.is_static()).collect();
-        v.sort_by_key(|f| f.slot);
-        v.into_iter().map(|f| (f.asm, f.ty.clone())).collect()
-    }
-
-    /// A zeroed instance of struct `t`.
-    pub fn zero_struct(&mut self, t: TypeId) -> Value {
-        let slots = self.instance_fields(t).into_iter().map(|(a, ty)| self.default_value(a, &ty)).collect();
-        new_struct(t, slots)
-    }
-
-    /// The struct type a `ValueType` signature token names (`None` for enums and primitives).
-    pub fn struct_of(&mut self, asm: AsmId, tok: cildec::Token) -> Option<TypeId> {
-        let d = self.universe.resolve_type(asm, tok)?;
-        let t = self.type_from_def(d).ok()?;
-        (self.ty(t).kind == TypeKind::Struct && self.primitive_of_name(t).is_none()).then_some(t)
-    }
-
-    /// The primitive a `ValueType` token such as `System.Int32` stands for.
-    pub fn value_primitive(&mut self, asm: AsmId, tok: cildec::Token) -> Option<SigType> {
-        let d = self.universe.resolve_type(asm, tok)?;
-        let t = self.type_from_def(d).ok()?;
-        self.primitive_of_name(t)
-    }
-
-    /// The primitive a CoreLib struct such as `System.Int32` stands for.
-    pub fn primitive_of_name(&self, t: TypeId) -> Option<SigType> {
-        Some(match &*self.ty(t).name {
-            "System.Boolean" => SigType::Bool,
-            "System.Char" => SigType::Char,
-            "System.SByte" => SigType::I1,
-            "System.Byte" => SigType::U1,
-            "System.Int16" => SigType::I2,
-            "System.UInt16" => SigType::U2,
-            "System.Int32" => SigType::I4,
-            "System.UInt32" => SigType::U4,
-            "System.Int64" => SigType::I8,
-            "System.UInt64" => SigType::U8,
-            "System.Single" => SigType::R4,
-            "System.Double" => SigType::R8,
-            "System.IntPtr" => SigType::IntPtr,
-            "System.UIntPtr" => SigType::UIntPtr,
-            _ => return None,
-        })
-    }
-}
-
-/// A value that can be stored without sharing: a struct is cloned, anything else is returned.
-pub fn own(v: &Value) -> Value {
-    match v {
-        Value::Obj(g) if is_struct(g) => Value::Obj(clone_struct(g)),
-        _ => v.clone(),
-    }
-}
-
-pub fn clone_struct(g: &Gc<Obj>) -> Gc<Obj> {
-    let o = obj_mut(g);
-    let data = match &o.data {
-        ObjData::Struct(f) => ObjData::Struct(f.iter().map(own).collect()),
-        _ => ObjData::Struct(Box::new([])),
-    };
-    alloc(o.ty, data)
-}
-
-/// `*dst = *src` for two structs of one type, keeping the identity of `dst` and of the structs
-/// nested in it.
-pub fn copy_into(dst: &Gc<Obj>, src: &Gc<Obj>) {
-    if Gc::ptr_eq(dst, src) {
+/// Copy `size` bytes of a struct from `src` to `dst`; the references at `refs` (offsets from the
+/// start of the struct) of the new contents are counted and those of the old contents released.
+///
+/// # Safety
+/// Both addresses hold a struct of that size and reference layout.
+pub unsafe fn copy_value(dst: usize, src: usize, size: usize, refs: &[u32]) {
+    if refs.is_empty() {
+        crate::corelib::mem::copy(dst, src, size);
         return;
     }
-    let (ObjData::Struct(d), ObjData::Struct(s)) =(&mut obj_mut(dst).data, &obj_mut(src).data) else { return };
-    for (d, s) in d.iter_mut().zip(s.iter()) {
-        assign(d, s);
-    }
-}
-
-/// Store `v` into a slot with value semantics: a struct is copied into the struct already there.
-pub fn assign(slot: &mut Value, v: &Value) {
-    match (&*slot, v) {
-        (Value::Obj(d), Value::Obj(s)) if is_struct(d) && is_struct(s) => copy_into(&d.clone(), s),
-        _ => *slot = own(v),
-    }
-}
-
-fn zero_like(v: &Value) -> Value {
-    match v {
-        Value::I4(_) => Value::i4(0),
-        Value::I8(_) => Value::I8(0),
-        Value::R4(_) => Value::r4(0.0),
-        Value::R8(_) => Value::R8(0.0),
-        Value::NInt(_) => Value::NInt(0),
-        Value::Ptr(_) => Value::Ptr(0),
-        _ => Value::Null,
-    }
-}
-
-pub fn zero_in_place(g: &Gc<Obj>) {
-    if let ObjData::Struct(f) = &mut obj_mut(g).data {
-        for s in f.iter_mut() {
-            match s {
-                Value::Obj(n) if is_struct(n) => zero_in_place(&n.clone()),
-                s => *s = zero_like(s),
-            }
-        }
-    }
-}
-
-// ---- the little-endian image of a scalar slot ------------------------------------------------
-
-fn image(v: &Value) -> Option<([u8; 8], usize)> {
-    Some(match v {
-        Value::I4(W(x)) => (widen(x.to_le_bytes()), 4),
-        Value::R4(W(x)) => (widen(x.to_bits().to_le_bytes()), 4),
-        Value::I8(x) | Value::NInt(x) => (x.to_le_bytes(), 8),
-        Value::R8(x) => (x.to_bits().to_le_bytes(), 8),
-        Value::Ptr(p) => ((*p as u64).to_le_bytes(), 8),
-        _ => return None,
-    })
-}
-
-fn widen(b: [u8; 4]) -> [u8; 8] {
-    [b[0], b[1], b[2], b[3], 0, 0, 0, 0]
-}
-
-fn from_image(template: &Value, b: [u8; 8]) -> Value {
-    let lo = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-    let all = u64::from_le_bytes(b);
-    match template {
-        Value::I4(_) => Value::i4(lo as i32),
-        Value::R4(_) => Value::r4(f32::from_bits(lo)),
-        Value::I8(_) => Value::I8(all as i64),
-        Value::NInt(_) => Value::NInt(all as i64),
-        Value::R8(_) => Value::R8(f64::from_bits(all)),
-        Value::Ptr(_) => Value::Ptr(all as usize),
-        _ => Value::Null,
-    }
-}
-
-/// Bytes of the memory operand of an [`ind`] kind.
-pub fn ind_size(kind: u32) -> usize {
-    match kind {
-        ind::I1 | ind::U1 => 1,
-        ind::I2 | ind::U2 => 2,
-        ind::I4 | ind::U4 | ind::R4 => 4,
-        _ => 8,
-    }
-}
-
-fn decode(kind: u32, b: [u8; 8]) -> Value {
-    match kind {
-        ind::I1 => Value::i4(b[0] as i8 as i32),
-        ind::U1 => Value::i4(b[0] as i32),
-        ind::I2 => Value::i4(i16::from_le_bytes([b[0], b[1]]) as i32),
-        ind::U2 => Value::i4(u16::from_le_bytes([b[0], b[1]]) as i32),
-        ind::I4 | ind::U4 => Value::i4(i32::from_le_bytes([b[0], b[1], b[2], b[3]])),
-        ind::R4 => Value::r4(f32::from_bits(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))),
-        ind::R8 => Value::R8(f64::from_bits(u64::from_le_bytes(b))),
-        ind::I => Value::NInt(i64::from_le_bytes(b)),
-        _ => Value::I8(i64::from_le_bytes(b)),
-    }
-}
-
-fn encode(kind: u32, v: &Value) -> PResult<[u8; 8]> {
-    let bad = PtrError::Invalid("a store of an operand of the wrong type");
-    Ok(match kind {
-        ind::R4 => widen(((v.as_float().ok_or(bad)?) as f32).to_bits().to_le_bytes()),
-        ind::R8 => v.as_float().ok_or(bad)?.to_bits().to_le_bytes(),
-        _ => match v {
-            Value::Ptr(p) => (*p as u64).to_le_bytes(),
-            _ => v.as_integer().ok_or(bad)?.to_le_bytes(),
-        },
-    })
-}
-
-fn read_slot(kind: u32, slot: &Value) -> PResult<Value> {
-    if kind == ind::REF {
-        return match slot {
-            Value::Null | Value::Str(_) | Value::Obj(_) | Value::Func(_) | Value::Ref { .. } => Ok(slot.clone()),
-            _ => Err(PtrError::Invalid("a reference read from a scalar location")),
-        };
-    }
-    let (img, w) = image(slot).ok_or(PtrError::Invalid("a scalar read from a reference location"))?;
-    if ind_size(kind) > w {
-        return Err(PtrError::Invalid("a read wider than its location"));
-    }
-    Ok(decode(kind, img))
-}
-
-fn write_slot(kind: u32, slot: &mut Value, v: &Value) -> PResult<()> {
-    if kind == ind::REF {
-        *slot = v.clone();
-        return Ok(());
-    }
-    let bytes = encode(kind, v)?;
-    let n = ind_size(kind);
-    match image(slot) {
-        Some((mut img, w)) => {
-            if n > w {
-                return Err(PtrError::Invalid("a write wider than its location"));
-            }
-            img[..n].copy_from_slice(&bytes[..n]);
-            *slot = from_image(slot, img);
-        }
-        None => *slot = decode(kind, bytes),
-    }
-    Ok(())
-}
-
-// ---- unmanaged memory ------------------------------------------------------------------------
-
-/// A zeroed unmanaged block of `bytes` bytes and its address.
-pub fn alloc_raw(bytes: usize) -> (Value, usize) {
-    let words = bytes.div_ceil(8).max(1);
-    let block: Box<[u64]> = vec![0u64; words].into_boxed_slice();
-    let addr = block.as_ptr() as usize;
-    (Value::Obj(alloc(NO_TYPE, ObjData::Raw(block))), addr)
-}
-
-/// The address of the block an anchor owns.
-pub fn raw_addr(anchor: &Value) -> Option<usize> {
-    match anchor {
-        Value::Obj(g) => match &obj_mut(g).data {
-            ObjData::Raw(b) => Some(b.as_ptr() as usize),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// The unmanaged address of a managed pointer (`conv.u` of a `ref`): possible only for memory that
-/// is unmanaged already.
-pub fn pin_address(v: &Value) -> Option<usize> {
-    match v {
-        Value::NInt(a) => Some(*a as usize),
-        Value::Ptr(a) => Some(*a),
-        Value::Ref { idx, obj } => match &obj_mut(obj).data {
-            ObjData::Raw(b) => Some(b.as_ptr() as usize + *idx as usize),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// # Safety
-/// `addr` is readable for the size of `kind`.
-unsafe fn raw_read(kind: u32, addr: usize) -> Value {
-    let mut b = [0u8; 8];
-    ptr::copy_nonoverlapping(addr as *const u8, b.as_mut_ptr(), ind_size(kind));
-    decode(kind, b)
-}
-
-/// # Safety
-/// `addr` is writable for the size of `kind`.
-unsafe fn raw_write(kind: u32, addr: usize, v: &Value) -> PResult<()> {
-    let b = encode(kind, v)?;
-    ptr::copy_nonoverlapping(b.as_ptr(), addr as *mut u8, ind_size(kind));
-    Ok(())
-}
-
-// ---- places ----------------------------------------------------------------------------------
-
-/// What a pointer designates.
-pub enum Place {
-    Slot(*mut Value),
-    Struct(Gc<Obj>),
-    Raw(usize),
-}
-
-pub fn place(v: &Value) -> PResult<Place> {
-    match v {
-        Value::Ref { idx, obj } => slot_ptr(obj, *idx as usize).map(Place::Slot).ok_or(PtrError::Invalid("a pointer into an object without value slots")),
-        Value::Obj(g) => Ok(Place::Struct(g.clone())),
-        Value::NInt(a) if *a != 0 => Ok(Place::Raw(*a as usize)),
-        Value::Ptr(a) if *a != 0 => Ok(Place::Raw(*a)),
-        Value::Null | Value::NInt(_) | Value::Ptr(_) => Err(PtrError::Null),
-        _ => Err(PtrError::Invalid("not a pointer")),
-    }
-}
-
-pub fn ldind(kind: u32, p: &Value) -> PResult<Value> {
-    match place(p)? {
-        // SAFETY: the pointer designates a live slot or the caller's own unmanaged memory.
-        Place::Slot(s) => read_slot(kind, unsafe { &*s }),
-        Place::Struct(g) => match slot_ptr(&g, 0) {
-            Some(s) => read_slot(kind, unsafe { &*s }),
-            None => Err(PtrError::Invalid("a scalar read through a pointer to a struct")),
-        },
-        Place::Raw(a) => {
-            if kind == ind::REF {
-                return Err(PtrError::Invalid("an object reference cannot live in unmanaged memory"));
-            }
-            Ok(unsafe { raw_read(kind, a) })
-        }
-    }
-}
-
-pub fn stind(kind: u32, p: &Value, v: &Value) -> PResult<()> {
-    match place(p)? {
-        Place::Slot(s) => write_slot(kind, unsafe { &mut *s }, v),
-        Place::Struct(g) => match slot_ptr(&g, 0) {
-            Some(s) => write_slot(kind, unsafe { &mut *s }, v),
-            None => Err(PtrError::Invalid("a scalar write through a pointer to a struct")),
-        },
-        Place::Raw(a) => {
-            if kind == ind::REF {
-                return Err(PtrError::Invalid("an object reference cannot live in unmanaged memory"));
-            }
-            unsafe { raw_write(kind, a, v) }
-        }
-    }
-}
-
-// ---- structs through pointers ----------------------------------------------------------------
-
-fn read_loc(ts: &mut TypeSystem, loc: Loc, addr: usize) -> PResult<Value> {
-    match loc {
-        Loc::Scalar(k) => Ok(unsafe { raw_read(k, addr) }),
-        Loc::Struct(t) => read_struct(ts, t, addr),
-        Loc::Ref => Err(PtrError::Invalid("a reference field in unmanaged memory")),
-    }
-}
-
-/// A struct of type `t` read from unmanaged memory (`t` must be blittable).
-pub fn read_struct(ts: &mut TypeSystem, t: TypeId, addr: usize) -> PResult<Value> {
-    let l = ts.layout_of(t).map_err(|_| PtrError::Invalid("a struct without a layout"))?;
-    if !l.blittable {
-        return Err(PtrError::Invalid("a struct with references in unmanaged memory"));
-    }
-    let mut slots = Vec::with_capacity(l.fields.len());
-    for f in &l.fields {
-        slots.push(read_loc(ts, f.loc, addr + f.offset as usize)?);
-    }
-    Ok(new_struct(t, slots))
-}
-
-fn write_loc(ts: &mut TypeSystem, loc: Loc, addr: usize, v: &Value) -> PResult<()> {
-    match loc {
-        Loc::Scalar(k) => unsafe { raw_write(k, addr, v) },
-        Loc::Struct(t) => write_struct(ts, t, addr, v),
-        Loc::Ref => Err(PtrError::Invalid("a reference field in unmanaged memory")),
-    }
-}
-
-pub fn write_struct(ts: &mut TypeSystem, t: TypeId, addr: usize, v: &Value) -> PResult<()> {
-    let l = ts.layout_of(t).map_err(|_| PtrError::Invalid("a struct without a layout"))?;
-    let Value::Obj(g) = v else { return Err(PtrError::Invalid("a struct operand is not a struct")) };
-    let ObjData::Struct(slots) = &obj_mut(g).data else { return Err(PtrError::Invalid("a struct operand is not a struct")) };
-    for (f, s) in l.fields.iter().zip(slots.iter()) {
-        write_loc(ts, f.loc, addr + f.offset as usize, s)?;
-    }
-    Ok(())
-}
-
-pub fn ldobj(ts: &mut TypeSystem, p: &Value, t: TypeId) -> PResult<Value> {
-    match place(p)? {
-        Place::Struct(g) => Ok(Value::Obj(clone_struct(&g))),
-        Place::Slot(s) => Ok(own(unsafe { &*s })),
-        Place::Raw(a) => read_struct(ts, t, a),
-    }
-}
-
-pub fn stobj(ts: &mut TypeSystem, p: &Value, v: &Value, t: TypeId) -> PResult<()> {
-    match place(p)? {
-        Place::Struct(g) => match v {
-            Value::Obj(s) => {
-                copy_into(&g, s);
-                Ok(())
-            }
-            _ => Err(PtrError::Invalid("a struct operand is not a struct")),
-        },
-        Place::Slot(s) => {
-            assign(unsafe { &mut *s }, v);
-            Ok(())
-        }
-        Place::Raw(a) => write_struct(ts, t, a, v),
-    }
-}
-
-pub fn initobj(ts: &mut TypeSystem, p: &Value, t: Option<TypeId>) -> PResult<()> {
-    match place(p)? {
-        Place::Struct(g) => zero_in_place(&g),
-        Place::Slot(s) => {
-            let s = unsafe { &mut *s };
-            match s {
-                Value::Obj(g) if is_struct(g) => zero_in_place(&g.clone()),
-                s => *s = zero_like(s),
-            }
-        }
-        Place::Raw(a) => {
-            let t = t.ok_or(PtrError::Invalid("initobj of unmanaged memory needs a type"))?;
-            let size = ts.layout_of(t).map_err(|_| PtrError::Invalid("a struct without a layout"))?.size;
-            unsafe { ptr::write_bytes(a as *mut u8, 0, size as usize) };
-        }
-    }
-    Ok(())
-}
-
-// ---- fields through pointers -----------------------------------------------------------------
-
-struct FieldInfo {
-    owner: TypeId,
-    slot: usize,
-}
-
-fn field_info(ts: &TypeSystem, f: FieldId) -> FieldInfo {
-    let fd = ts.field(f);
-    FieldInfo { owner: fd.owner, slot: fd.slot as usize }
-}
-
-fn raw_field(ts: &mut TypeSystem, fi: &FieldInfo) -> PResult<crate::layout::FieldLoc> {
-    let l = ts.layout_of(fi.owner).map_err(|_| PtrError::Invalid("a struct without a layout"))?;
-    l.fields.get(fi.slot).copied().ok_or(PtrError::Invalid("field outside its layout"))
-}
-
-fn raw_base(v: &Value) -> Option<PResult<usize>> {
-    let a = match v {
-        Value::NInt(a) => *a as usize,
-        Value::Ptr(a) => *a,
-        _ => return None,
+    let mut small = [0usize; 8];
+    let mut big;
+    let olds: &mut [usize] = if refs.len() <= small.len() {
+        &mut small[..refs.len()]
+    } else {
+        big = vec![0usize; refs.len()];
+        &mut big
     };
-    Some(if a == 0 { Err(PtrError::Null) } else { Ok(a) })
-}
-
-/// The object whose slots a field access through `base` addresses.
-fn holder_of(base: &Value) -> PResult<Gc<Obj>> {
-    match base {
-        Value::Obj(g) => Ok(g.clone()),
-        Value::Ref { idx, obj } => match slot_ptr(obj, *idx as usize) {
-            // SAFETY: slot pointers come from live objects.
-            Some(s) => match unsafe { &*s } {
-                Value::Obj(g) => Ok(g.clone()),
-                _ => Ok(obj.clone()),
-            },
-            None => Err(PtrError::Invalid("a field of an object without value slots")),
-        },
-        Value::Null => Err(PtrError::Null),
-        _ => Err(PtrError::Invalid("a field of a value that is not an object")),
+    for (k, &o) in refs.iter().enumerate() {
+        olds[k] = crate::corelib::mem::read::<usize>(dst + o as usize);
     }
-}
-
-pub fn ldflda(ts: &mut TypeSystem, base: &Value, f: FieldId) -> PResult<Value> {
-    let fi = field_info(ts, f);
-    if let Some(a) = raw_base(base) {
-        let loc = raw_field(ts, &fi)?;
-        return Ok(Value::NInt((a? + loc.offset as usize) as i64));
-    }
-    Ok(Value::Ref { idx: fi.slot as u32, obj: holder_of(base)? })
-}
-
-pub fn ldfld(ts: &mut TypeSystem, base: &Value, f: FieldId) -> PResult<Value> {
-    let fi = field_info(ts, f);
-    if let Some(a) = raw_base(base) {
-        let loc = raw_field(ts, &fi)?;
-        return read_loc(ts, loc.loc, a? + loc.offset as usize);
-    }
-    let g = holder_of(base)?;
-    match slot_ptr(&g, fi.slot) {
-        // SAFETY: the slot belongs to the live object `g`.
-        Some(s) => Ok(unsafe { (*s).clone() }),
-        None => Err(PtrError::Invalid("a field of an object without value slots")),
-    }
-}
-
-pub fn stfld(ts: &mut TypeSystem, base: &Value, f: FieldId, v: &Value, value_semantics: bool) -> PResult<()> {
-    let fi = field_info(ts, f);
-    if let Some(a) = raw_base(base) {
-        let loc = raw_field(ts, &fi)?;
-        return write_loc(ts, loc.loc, a? + loc.offset as usize, v);
-    }
-    let g = holder_of(base)?;
-    match slot_ptr(&g, fi.slot) {
-        Some(s) => {
-            // SAFETY: the slot belongs to the live object `g`.
-            let s = unsafe { &mut *s };
-            if value_semantics {
-                assign(s, v);
-            } else {
-                *s = v.clone();
-            }
-            Ok(())
+    crate::corelib::mem::copy(dst, src, size);
+    for (k, &o) in refs.iter().enumerate() {
+        let new = crate::corelib::mem::read::<usize>(dst + o as usize);
+        if new != 0 {
+            retain_word(new);
         }
-        None => Err(PtrError::Invalid("a field of an object without value slots")),
-    }
-}
-// ---- pointer arithmetic ----------------------------------------------------------------------
-
-/// `p + n` elements of `size` bytes.
-pub fn ptr_add(p: &Value, n: i64, size: usize) -> PResult<Value> {
-    match p {
-        Value::Ref { idx, obj } => {
-            let i = (*idx as i64).checked_add(n).filter(|i| (0..=u32::MAX as i64).contains(i)).ok_or(PtrError::Invalid("pointer arithmetic left its object"))?;
-            Ok(Value::Ref { idx: i as u32, obj: obj.clone() })
+        if olds[k] != 0 {
+            release_word(olds[k]);
         }
-        Value::NInt(a) => Ok(Value::NInt(a.wrapping_add(n.wrapping_mul(size as i64)))),
-        Value::Ptr(a) => Ok(Value::NInt((*a as i64).wrapping_add(n.wrapping_mul(size as i64)))),
-        Value::Obj(_) => {
-            if n == 0 {
-                Ok(p.clone())
-            } else {
-                Err(PtrError::Invalid("pointer arithmetic on a pointer to a local"))
-            }
+    }
+}
+
+/// Zero a struct, releasing its references.
+///
+/// # Safety
+/// `dst` holds a struct of that size and reference layout.
+pub unsafe fn zero_value(dst: usize, size: usize, refs: &[u32]) {
+    for &o in refs {
+        let w = crate::corelib::mem::read::<usize>(dst + o as usize);
+        if w != 0 {
+            crate::corelib::mem::write::<usize>(dst + o as usize, 0);
+            release_word(w);
         }
-        Value::Null if n == 0 => Ok(Value::Null),
-        _ => Err(PtrError::Invalid("pointer arithmetic on a value that is not a pointer")),
+    }
+    crate::corelib::mem::fill(dst, 0, size);
+}
+
+fn address(v: &Value) -> Option<usize> {
+    match v {
+        Value::Ptr(p) => Some(*p),
+        Value::NInt(n) | Value::I8(n) => Some(*n as usize),
+        _ => None,
     }
 }
-
-pub fn ptr_add_bytes(p: &Value, n: i64, elem: usize) -> PResult<Value> {
-    match p {
-        Value::Ref { .. } => {
-            if elem == 0 || n % elem as i64 != 0 {
-                return Err(PtrError::Invalid("a byte offset that is not a whole number of elements"));
-            }
-            ptr_add(p, n / elem as i64, elem)
-        }
-        _ => ptr_add(p, n, 1),
-    }
-}
-
-/// `target - origin` in bytes.
-pub fn byte_offset(origin: &Value, target: &Value, elem: usize) -> PResult<i64> {
-    match (origin, target) {
-        (Value::Ref { idx: a, obj: x }, Value::Ref { idx: b, obj: y }) if Gc::ptr_eq(x, y) => Ok((*b as i64 - *a as i64) * elem as i64),
-        _ => match (pin_address(origin), pin_address(target)) {
-            (Some(a), Some(b)) => Ok(b as i64 - a as i64),
-            _ => Err(PtrError::Invalid("the offset between pointers into different objects")),
-        },
-    }
-}
-
-pub fn are_same(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Ref { idx: i, obj: x }, Value::Ref { idx: j, obj: y }) => i == j && Gc::ptr_eq(x, y),
-        (Value::Obj(x), Value::Obj(y)) => Gc::ptr_eq(x, y),
-        (Value::Obj(x), Value::Ref { idx, obj }) | (Value::Ref { idx, obj }, Value::Obj(x)) => match slot_ptr(obj, *idx as usize) {
-            Some(s) => matches!(unsafe { &*s }, Value::Obj(y) if Gc::ptr_eq(x, y)),
-            None => false,
-        },
-        _ => match (a.as_integer(), b.as_integer()) {
-            (Some(x), Some(y)) => x == y,
-            _ => matches!((a, b), (Value::Null, Value::Null)),
-        },
-    }
-}
-
-pub fn is_null(v: &Value) -> bool {
-    matches!(v, Value::Null | Value::NInt(0) | Value::Ptr(0))
-}
-
-// ---- the extension ops -----------------------------------------------------------------------
 
 impl Runtime {
-    fn ptr_exc(&mut self, e: PtrError) -> Value {
-        match e {
-            PtrError::Null => self.exc(RtExc::NullReference),
-            PtrError::Invalid(m) => self.exc(RtExc::InvalidProgram(m.into())),
+    fn target(&mut self, v: &Value) -> R<usize> {
+        match address(v) {
+            Some(p) if p != 0 => Ok(p),
+            Some(_) => Err(self.exc(RtExc::NullReference)),
+            None if v.is_null() => Err(self.exc(RtExc::NullReference)),
+            None => self.bad_program(format!("a {} is not a pointer", v.kind_name())),
         }
     }
 
-    fn static_holder(&mut self, owner: TypeId) -> Gc<Obj> {
-        if let Some(g) = self.ts.static_holders.borrow().get(&owner) {
-            return g.clone();
-        }
-        let (p, n) = {
-            let mut st = self.ts.ty(owner).statics.borrow_mut();
-            (st.as_mut_ptr(), st.len())
-        };
-        let g = alloc(NO_TYPE, ObjData::Slots(p, n));
-        self.ts.static_holders.borrow_mut().insert(owner, g.clone());
-        g
+    fn struct_facts(&self, t: TypeId) -> (usize, Vec<u32>) {
+        let td = self.ts.ty(t);
+        (td.obj.size.get() as usize, td.mt.ref_offsets().to_vec())
     }
 
-    /// Run one of the value-type and pointer extension ops (176..=191); `base` is the frame base.
-    pub(crate) fn exec_value_op(&mut self, th: &mut VmThread, i: &Insn, base: usize) -> Result<(), Value> {
+    pub(crate) fn exec_value_op(&mut self, th: &mut VmThread, i: Insn, base: usize) -> R<()> {
         let (a, b, c) = (base + i.a(), base + i.b(), base + i.c());
-        let aux = i.aux;
         match i.opcode() {
+            extops::FRAME => {
+                let t = TypeId(i.aux & !FRAME_HEAP);
+                let (size, _) = self.struct_facts(t);
+                let anchor = if i.aux & FRAME_HEAP != 0 {
+                    Value::Obj(alloc_object(&self.ts.ty(t).mt))
+                } else {
+                    match self.vt.alloc(size, FRAME_HEADER) {
+                        Some(p) => Value::Ptr(p),
+                        None => return Err(self.exc(RtExc::StackOverflow)),
+                    }
+                };
+                th.set_slot(a, anchor);
+            }
+            extops::FRAME_END => {
+                if let Value::Ptr(body) = *th.slot(a) {
+                    let (size, refs) = self.struct_facts(TypeId(i.aux & !FRAME_HEAP));
+                    // SAFETY: the block of this frame is still allocated; its references are released once.
+                    unsafe {
+                        for &o in &refs {
+                            let w = crate::corelib::mem::read::<usize>(body + o as usize);
+                            if w != 0 {
+                                crate::corelib::mem::write::<usize>(body + o as usize, 0);
+                                release_word(w);
+                            }
+                        }
+                        let _ = size;
+                        self.vt.release(body);
+                    }
+                }
+            }
+            extops::LEA => {
+                let p = match th.slot(b) {
+                    Value::Ptr(p) => *p,
+                    // SAFETY: the anchor object is alive in its register.
+                    Value::Obj(g) => unsafe { payload(g) }.body() as usize,
+                    _ => return self.bad_program("a frame block anchor is missing"),
+                };
+                th.set_slot(a, Value::Ptr(p + i.aux as usize));
+            }
+            extops::COPY => {
+                let (dst, src) = (self.target(&th.slot(a).clone())?, self.target(&th.slot(b).clone())?);
+                let (size, refs) = self.struct_facts(TypeId(i.aux));
+                // SAFETY: both pointers address structs of the type.
+                unsafe { copy_value(dst, src, size, &refs) };
+            }
+            extops::ZERO => {
+                let dst = self.target(&th.slot(a).clone())?;
+                let (size, refs) = self.struct_facts(TypeId(i.aux));
+                // SAFETY: the pointer addresses a struct of the type.
+                unsafe { zero_value(dst, size, &refs) };
+            }
             extops::LDIND => {
-                let v = ldind(aux, th.slot(b)).map_err(|e| self.ptr_exc(e))?;
+                let p = self.target(&th.slot(b).clone())?;
+                // SAFETY: the pointer addresses a value of the storage kind.
+                let v = unsafe { load(p as *const u8, Store::from_u8(i.aux as u8)) };
                 th.set_slot(a, v);
             }
             extops::STIND => {
-                stind(aux, th.slot(a), th.slot(b)).map_err(|e| self.ptr_exc(e))?;
+                let p = self.target(&th.slot(a).clone())?;
+                let v = th.slot(b).clone();
+                // SAFETY: as above.
+                unsafe { store(p as *mut u8, Store::from_u8(i.aux as u8), &v) };
             }
-            extops::LDOBJ => {
-                let v = ldobj(&mut self.ts, th.slot(b), TypeId(aux)).map_err(|e| self.ptr_exc(e))?;
-                th.set_slot(a, v);
-            }
-            extops::STOBJ => {
-                stobj(&mut self.ts, th.slot(a), th.slot(b), TypeId(aux)).map_err(|e| self.ptr_exc(e))?;
-            }
-            extops::CPOBJ => {
-                let t = TypeId(aux);
-                let v = ldobj(&mut self.ts, th.slot(b), t).map_err(|e| self.ptr_exc(e))?;
-                stobj(&mut self.ts, th.slot(a), &v, t).map_err(|e| self.ptr_exc(e))?;
-            }
-            extops::INITOBJ => {
-                let t = (aux != u32::MAX).then_some(TypeId(aux));
-                initobj(&mut self.ts, th.slot(a), t).map_err(|e| self.ptr_exc(e))?;
-            }
-            extops::ZERO => {
-                let v = self.ts.zero_struct(TypeId(aux));
-                th.set_slot(a, v);
-            }
-            extops::COPYVAL => {
-                let v = own(th.slot(b));
-                th.set_slot(a, v);
-            }
-            extops::COPYINTO => {
-                if let (Value::Obj(d), Value::Obj(s)) = (th.slot(a), th.slot(b)) {
-                    copy_into(d, s);
-                } else {
-                    return Err(self.exc(RtExc::InvalidProgram("a struct copy between values that are not structs".into())));
-                }
-            }
-            extops::LDFLDA => {
-                let v = ldflda(&mut self.ts, th.slot(b), FieldId(aux)).map_err(|e| self.ptr_exc(e))?;
-                th.set_slot(a, v);
-            }
-            extops::LDFLDV => {
-                let v = ldfld(&mut self.ts, th.slot(b), FieldId(aux)).map_err(|e| self.ptr_exc(e))?;
-                th.set_slot(a, v);
-            }
-            extops::STFLDV => {
-                let value_semantics = i.c() != 0;
-                stfld(&mut self.ts, th.slot(a), FieldId(aux), th.slot(b), value_semantics).map_err(|e| self.ptr_exc(e))?;
-            }
-            extops::RAW => match aux & 0xff {
-                extops::raw::NEW => {
-                    let (anchor, _) = alloc_raw((aux >> 8) as usize);
-                    th.set_slot(a, anchor);
-                }
-                extops::raw::ADDR => {
-                    let addr = raw_addr(th.slot(b)).ok_or_else(|| self.exc(RtExc::InvalidProgram("the address of a block that is not unmanaged memory".into())))?;
-                    th.set_slot(a, Value::NInt(addr as i64));
-                }
-                _ => {
-                    let size = th.slot(b).as_integer().filter(|&n| (0..=(1 << 31)).contains(&n)).ok_or_else(|| self.exc(RtExc::Overflow))?;
-                    let (anchor, addr) = alloc_raw(size as usize);
-                    th.set_slot(c, anchor);
-                    th.set_slot(a, Value::NInt(addr as i64));
-                }
-            },
-            extops::PTROP => {
-                let size = (aux >> 8) as usize;
-                match aux & 0xff {
-                    extops::ptr::CELL => match th.slot(b) {
-                        Value::Cell(g) => {
-                            let v = Value::Ref { idx: 0, obj: g.clone() };
-                            th.set_slot(a, v);
+            extops::ADDR => {
+                let (off, _, from_ptr) = field_parts(i.aux);
+                let v = th.slot(b).clone();
+                let p = match &v {
+                    Value::Obj(g) if !from_ptr => {
+                        // SAFETY: the field is inside the live object's body.
+                        let o = unsafe { payload(g) };
+                        if !o.is_managed() {
+                            return self.bad_program("the address of a field of a function value");
                         }
-                        _ => return Err(self.exc(RtExc::InvalidProgram("the address of a local that is not in a cell".into()))),
-                    },
-                    extops::ptr::ADD | extops::ptr::ADD_BYTES => {
-                        let n = th.slot(c).as_integer().ok_or_else(|| self.exc(RtExc::InvalidProgram("a pointer offset that is not an integer".into())))?;
-                        let r = if aux & 0xff == extops::ptr::ADD { ptr_add(th.slot(b), n, size) } else { ptr_add_bytes(th.slot(b), n, size) };
-                        let v = r.map_err(|e| self.ptr_exc(e))?;
-                        th.set_slot(a, v);
+                        o.at(off) as usize
                     }
-                    extops::ptr::BYTE_OFFSET => {
-                        let n = byte_offset(th.slot(b), th.slot(c), size).map_err(|e| self.ptr_exc(e))?;
-                        th.set_slot(a, Value::NInt(n));
+                    other => self.target(other)? + off,
+                };
+                th.set_slot(a, Value::Ptr(p));
+            }
+            extops::LDELEMA => {
+                let idx = th.slot(c).as_integer().unwrap_or(-1);
+                let arr = th.slot(b).clone();
+                let Some(o) = obj_of(&arr).filter(|o| o.is_managed()) else { return self.null_ref() };
+                if idx < 0 || idx as usize >= o.len() {
+                    return Err(self.index_error());
+                }
+                let p = o.body() as usize + idx as usize * o.method_table().component_size();
+                th.set_slot(a, Value::Ptr(p));
+            }
+            extops::BOXV => {
+                let src = self.target(&th.slot(b).clone())?;
+                let t = TypeId(i.aux);
+                let (size, refs) = self.struct_facts(t);
+                let g = alloc_object(&self.ts.ty(t).mt);
+                // SAFETY: the box has room for the struct; `src` holds one.
+                unsafe { copy_value(payload(&g).body() as usize, src, size, &refs) };
+                th.set_slot(a, Value::Obj(g));
+            }
+            extops::UNBOXV => {
+                let v = th.slot(b).clone();
+                if v.is_null() {
+                    return self.null_ref();
+                }
+                let t = TypeId(i.aux);
+                if self.type_of_value(&v) != Some(t) {
+                    return Err(self.cast_failure(&v, t));
+                }
+                let o = obj_of(&v).expect("a managed box");
+                th.set_slot(a, Value::Ptr(o.body() as usize));
+            }
+            extops::RETV => {
+                let src = self.target(&th.slot(b).clone())?;
+                let (size, refs) = self.struct_facts(TypeId(i.aux));
+                let words = size.div_ceil(8).max(1);
+                if self.vt.retbuf.len() < words {
+                    self.vt.retbuf.resize(words, 0);
+                }
+                let dst = self.vt.retbuf.as_mut_ptr() as usize;
+                // SAFETY: the buffer holds `size` bytes; its old contents are borrowed, so only
+                // the new references are counted.
+                unsafe {
+                    crate::corelib::mem::copy(dst, src, size);
+                    for &o in &refs {
+                        let w = crate::corelib::mem::read::<usize>(dst + o as usize);
+                        if w != 0 {
+                            retain_word(w);
+                        }
                     }
-                    extops::ptr::IS_NULL => {
-                        let r = is_null(th.slot(b));
-                        th.set_slot(a, Value::bool(r));
+                }
+                th.set_slot(a, Value::Ptr(dst));
+            }
+            extops::TAKE => {
+                let (dst, src) = (self.target(&th.slot(a).clone())?, self.target(&th.slot(b).clone())?);
+                let (size, refs) = self.struct_facts(TypeId(i.aux));
+                // SAFETY: `src` holds a struct whose references the buffer owns; they move to `dst`.
+                unsafe {
+                    for &o in &refs {
+                        let w = crate::corelib::mem::read::<usize>(dst + o as usize);
+                        if w != 0 {
+                            release_word(w);
+                        }
                     }
-                    extops::ptr::FUNC => {
-                        let p = th.slot(b).as_integer().and_then(crate::delegates::FnPtr::decode).ok_or_else(|| self.exc(RtExc::InvalidProgram("calli through a value that is not a function pointer".into())))?;
-                        let f = crate::delegates::func_of(self, p)?;
-                        th.set_slot(a, f);
-                    }
-                    _ => {
-                        let r = are_same(th.slot(b), th.slot(c));
-                        th.set_slot(a, Value::bool(r));
-                    }
+                    crate::corelib::mem::copy(dst, src, size);
                 }
             }
             extops::LDSFLDA => {
-                let (owner, slot) = {
-                    let fd = self.ts.field(FieldId(aux));
-                    (fd.owner, fd.slot)
+                let f = FieldId(i.aux);
+                let (owner, slot, asm, ty) = {
+                    let fd = self.ts.field(f);
+                    (fd.owner, fd.slot as usize, fd.asm, fd.ty.clone())
                 };
                 self.ensure_class_init(th, owner)?;
-                let obj = self.static_holder(owner);
-                th.set_slot(a, Value::Ref { idx: slot, obj });
+                let existing = self.ts.statics_of(owner).borrow()[slot].clone();
+                if let Value::Cell(g) = &existing {
+                    // SAFETY: a static's cell stays in the statics table.
+                    let p = match unsafe { payload(g) }.data() {
+                        ObjData::Cell(v) => v as *const Value as usize + 8,
+                        _ => return self.bad_program("a static cell is not a cell"),
+                    };
+                    th.set_slot(a, Value::Ptr(p));
+                    return Ok(());
+                }
+                let is_struct = match &ty {
+                    crate::metadata::SigType::ValueType(_) => match self.ts.type_of_sig(asm, &ty) {
+                        Ok(t) => self.ts.prim_of_type(t).is_none(),
+                        Err(_) => false,
+                    },
+                    _ => false,
+                };
+                if !is_struct {
+                    let scalar = matches!(existing, Value::I4(_) | Value::I8(_) | Value::R4(_) | Value::R8(_) | Value::NInt(_) | Value::Ptr(_));
+                    if !scalar {
+                        return self.bad_program("the address of a static field that is not a number");
+                    }
+                    let cell = Value::Cell(crate::heap::alloc(crate::heap::NO_TYPE, ObjData::Cell(existing)));
+                    self.ts.statics_of(owner).borrow_mut()[slot] = cell.clone();
+                    let Value::Cell(g) = &cell else { unreachable!() };
+                    // SAFETY: the cell was just stored in the statics table.
+                    let p = match unsafe { payload(g) }.data() {
+                        ObjData::Cell(v) => v as *const Value as usize + 8,
+                        _ => unreachable!(),
+                    };
+                    th.set_slot(a, Value::Ptr(p));
+                    return Ok(());
+                }
+                let holder = match existing {
+                    Value::Obj(_) => existing,
+                    _ => {
+                        let t = self.ts.type_of_sig(asm, &ty);
+                        let t = self.lift(t)?;
+                        let r = self.ts.ensure_layout(t);
+                        self.lift(r)?;
+                        let g = Value::Obj(alloc_object(&self.ts.ty(t).mt));
+                        self.ts.statics_of(owner).borrow_mut()[slot] = g.clone();
+                        g
+                    }
+                };
+                let o = obj_of(&holder).expect("a static holder");
+                th.set_slot(a, Value::Ptr(o.body() as usize));
             }
-            op => return Err(self.exc(RtExc::InvalidProgram(format!("extension opcode {op} is not implemented")))),
+            extops::LOCALLOC => {
+                let n = th.slot(b).as_integer().unwrap_or(0);
+                if !(0..=i32::MAX as i64).contains(&n) {
+                    return Err(self.exc(RtExc::Overflow));
+                }
+                match self.vt.alloc(n as usize, 0) {
+                    Some(p) => th.set_slot(a, Value::NInt(p as i64)),
+                    None => return Err(self.exc(RtExc::StackOverflow)),
+                }
+            }
+            extops::FNPTR => {
+                let v = th.slot(b).as_integer().unwrap_or(0);
+                let Some(p) = crate::delegates::FnPtr::decode(v) else { return self.null_ref() };
+                let f = crate::delegates::func_of(self, p)?;
+                th.set_slot(a, f);
+            }
+            op => return Err(self.vm_error(lumen_vm::bytecode::VmError::BadOp(op))),
         }
         Ok(())
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn slot_images_overlay() {
-        let mut slot = Value::i4(0x1122_3344);
-        write_slot(ind::U1, &mut slot, &Value::i4(0xAB)).unwrap();
-        assert_eq!(slot.as_i4(), Some(0x1122_33AB));
-        assert_eq!(read_slot(ind::I1, &slot).unwrap().as_i4(), Some(0xABu8 as i8 as i32));
-        assert_eq!(read_slot(ind::U2, &slot).unwrap().as_i4(), Some(0x33AB));
+    fn frames_nest_and_release() {
+        let mut s = State::default();
+        let a = s.alloc(40, FRAME_HEADER).unwrap();
+        let b = s.alloc(24, FRAME_HEADER).unwrap();
+        assert!(b > a);
+        let l = s.alloc(100, 0).unwrap();
+        assert!(l > b);
+        // SAFETY: `b` and `a` came from `alloc` with frame headers, released innermost first.
+        unsafe {
+            s.release(b);
+            let b2 = s.alloc(24, FRAME_HEADER).unwrap();
+            assert_eq!(b2, b);
+            s.release(a);
+        }
+        assert_eq!(s.alloc(40, FRAME_HEADER).unwrap(), a);
     }
 
     #[test]
-    fn float_int_reinterpretation() {
-        let mut slot = Value::r4(1.0);
-        assert_eq!(read_slot(ind::I4, &slot).unwrap().as_i4(), Some(0x3f80_0000));
-        write_slot(ind::I4, &mut slot, &Value::i4(0x4000_0000)).unwrap();
-        assert!(matches!(slot, Value::R4(W(f)) if f == 2.0));
-        assert!(read_slot(ind::I8, &slot).is_err());
-    }
-
-    #[test]
-    fn raw_blocks_read_and_write() {
-        let (anchor, addr) = alloc_raw(16);
-        assert_eq!(raw_addr(&anchor), Some(addr));
-        let p = Value::NInt(addr as i64);
-        stind(ind::I4, &p, &Value::i4(-5)).unwrap();
-        let p4 = ptr_add(&p, 1, 4).unwrap();
-        stind(ind::U1, &p4, &Value::i4(0x1ff)).unwrap();
-        assert_eq!(ldind(ind::I4, &p).unwrap().as_i4(), Some(-5));
-        assert_eq!(ldind(ind::I4, &p4).unwrap().as_i4(), Some(0xff));
-        assert_eq!(ldind(ind::I8, &p).unwrap().as_integer(), Some((0xffi64 << 32) | 0xffff_fffb));
-        assert!(matches!(ldind(ind::I4, &Value::NInt(0)), Err(PtrError::Null)));
+    fn large_blocks_get_their_own_chunk() {
+        let mut s = State::default();
+        let big = s.alloc(CHUNK * 2, FRAME_HEADER).unwrap();
+        // SAFETY: the block is `CHUNK * 2` zeroed bytes.
+        unsafe { assert_eq!(*((big + CHUNK * 2 - 1) as *const u8), 0) };
+        unsafe { s.release(big) };
+        assert_eq!(s.cur, 0);
     }
 }
