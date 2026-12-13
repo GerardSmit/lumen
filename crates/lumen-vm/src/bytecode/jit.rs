@@ -656,6 +656,9 @@ pub struct ExtStore {
     ) -> Option<lumen_codegen::Value>,
     /// How accesses through `slot`'s address are flagged.
     pub flags: lumen_codegen::ir::MemFlags,
+    /// Tried when the inline store misses or there is none, before the helper (see
+    /// [`ExtLeaf`]): the whole op, or nothing.
+    pub leaf: Option<ExtLeaf>,
 }
 
 impl std::fmt::Debug for ExtStore {

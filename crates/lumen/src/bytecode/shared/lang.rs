@@ -745,6 +745,7 @@ fn store_jit(reg: u8) -> ExtJit {
         let store = lumen_vm::bytecode::jit::ExtStore {
             slot: binding_store,
             flags: crate::bytecode::jit::layout::binding_flags(),
+            leaf: Some(super::ext::store_leaf),
         };
         ExtJit::Store { reg, store }
     }

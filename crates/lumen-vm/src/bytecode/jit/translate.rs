@@ -2522,18 +2522,18 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     /// An [`ExtJit::Store`]: `R(a)` moved over the value the language addresses
-    /// ([`Tr::value_store`], then the register released); else the helper.
+    /// ([`Tr::value_store`], then the register released); else the store's leaf, else the helper.
     fn ext_store(&mut self, pc: usize, insn: &Insn, a: usize, store: super::ExtStore) -> Result<(), String> {
         let writes = Some((a as u8, 1));
         if a >= self.n() || self.aot {
-            return self.ext_call(pc, insn, writes, None);
+            return self.ext_store_slow(pc, insn, writes, store);
         }
         self.boxed(a)?;
         self.sync(a);
         let slow = self.fb.create_block();
         let proto = self.p as *const Proto<L> as *const u8;
         let Some(at) = (store.slot)(&mut self.fb, self.lang, proto, pc, slow) else {
-            return self.ext_call(pc, insn, writes, None);
+            return self.ext_store_slow(pc, insn, writes, store);
         };
         let join = self.fb.create_block();
         self.value_store(a, at, store.flags, slow)?;
@@ -2542,13 +2542,21 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.jump(join, &[]);
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
-        self.ext_call(pc, insn, writes, None)?;
+        self.ext_store_slow(pc, insn, writes, store)?;
         if !self.fb.is_filled() {
             self.fb.jump(join, &[]);
         }
         self.fb.switch_to_block(join);
         Ok(())
     }
+
+    fn ext_store_slow(&mut self, pc: usize, insn: &Insn, writes: Option<(u8, u8)>, store: super::ExtStore) -> Result<(), String> {
+        match store.leaf {
+            Some(leaf) => self.ext_leaf_branch(pc, insn, writes, leaf, None),
+            None => self.ext_call(pc, insn, writes, None),
+        }
+    }
+
     /// A clone of the VM value at `at` (loaded with flags `fl`, borrowed) into boxed `R(a)`,
     /// then to `join`: trivial values and counted handles; anything else to `slow`.
     pub(super) fn value_to(&mut self, a: usize, at: V, fl: MemFlags, slow: Block, join: Block) {

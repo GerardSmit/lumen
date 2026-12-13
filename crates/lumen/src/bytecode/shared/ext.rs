@@ -195,6 +195,27 @@ pub(super) unsafe extern "C" fn new_leaf(lang: *mut u8, proto: *const u8, pc: u3
     0
 }
 
+/// `ExtStore::leaf` of `ext::STORE_NAME`: a free-name write that hits the chunk's name cache (a
+/// live mutable binding, or a writable data property of the global object); anything else
+/// declines with the value still in its register.
+pub(super) unsafe extern "C" fn store_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
+    let l = &*(lang as *const JsLang);
+    let p = &*(proto as *const lumen_vm::bytecode::Proto<JsLang>);
+    let (w, jpc) = (p.code[pc as usize], p.code[pc as usize + 1] as usize);
+    let chunk = p.data.chunk();
+    let Op::StoreNameCached(_, c) = chunk.ops[jpc] else { return 1 };
+    let Some(f) = l.0.vm_shared.frames.last() else { return 1 };
+    let env: &crate::interpreter::Env = &f.env;
+    let slot = (regs as *mut Value).add(lumen_vm::bytecode::insn::a_of(w));
+    match chunk.store_name_hit(&l.0, env, c, std::mem::take(&mut *slot)) {
+        Ok(()) => 0,
+        Err(v) => {
+            *slot = v;
+            1
+        }
+    }
+}
+
 /// Binding reads and writes by name or capture (`ext::LOAD_NAME`, `LOAD_NAME_CALL`,
 /// `STORE_NAME`), through the chunk's name and capture caches.
 fn names(l: &mut JsLang, th: &mut JsThread, cx: &ExtCtx<'_, JsLang>) -> Result<ExtFlow<Value>, Value> {
