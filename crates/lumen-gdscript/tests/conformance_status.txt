@@ -191,7 +191,7 @@ analyzer/warnings/onready_with_cast.gd skip needs Godot engine classes
 analyzer/warnings/onready_with_export.gd fail got: line 2: got "warn", expected "~~ WARNING at line 3: (ONREADY_WITH_EXPORT) \"@onready\" will set the default value after \"@export\" takes effect and will override it."
 analyzer/warnings/overriding_native_method.gd fail got: line 2: got "warn", expected "~~ WARNING at line 4: (NATIVE_METHOD_OVERRIDE) The method \"get()\" overrides a method from native class \"Object\". This won't be called by the engine and may not work as expected."
 analyzer/warnings/redundant_await.gd fail got: line 4: got "~~ WARNING at line 45: (REDUNDANT_AWAIT) \"await\" keyword is unnecessary because the expression isn't a coroutine nor a signal.", expected "~~ WARNING at line 32: (REDUNDANT_AWAIT) \"await\" keyword is unnecessary because the expression isn't a coroutine nor a signal."
-analyzer/warnings/shadowed_constant.gd fail got: line 3: got "<end>", expected "~~ WARNING at line 8: (UNUSED_LOCAL_CONSTANT) The local constant \"TEST\" is declared but never used in the block. If this is intended, prefix it with an underscore: \"_TEST\"."
+analyzer/warnings/shadowed_constant.gd pass
 analyzer/warnings/shadowed_global_identifier.gd pass
 analyzer/warnings/shadowed_variable_class.gd pass
 analyzer/warnings/shadowed_variable_function.gd pass
@@ -200,13 +200,13 @@ analyzer/warnings/unsafe_call_argument.gd skip needs Godot engine classes
 analyzer/warnings/unsafe_cast.gd skip needs Godot engine classes
 analyzer/warnings/untyped_declaration.gd fail got: line 2: got "<end>", expected "~~ WARNING at line 6: (UNTYPED_DECLARATION) Parameter \"_arg\" has no static type."
 analyzer/warnings/unused_argument.gd pass
-analyzer/warnings/unused_constant.gd fail got: line 2: got "<end>", expected "~~ WARNING at line 2: (UNUSED_LOCAL_CONSTANT) The local constant \"UNUSED\" is declared but never used in the block. If this is intended, prefix it with an underscore: \"_UNUSED\"."
-analyzer/warnings/unused_identifiers_attribute_collision.gd fail got: line 3: got "~~ WARNING at line 15: (UNUSED_PARAMETER) The parameter \"member\" is never used in the function \"test_parameter()\". If this is intended, prefix it with an underscore: \"_member\".", expected "~~ WARNING at line 12: (UNUSED_LOCAL_CONSTANT) The local constant \"member\" is declared but never used in the block. If this is intended, prefix it with an underscore: \"_member\"."
+analyzer/warnings/unused_constant.gd pass
+analyzer/warnings/unused_identifiers_attribute_collision.gd pass
 analyzer/warnings/unused_private_class_variable.gd fail got: line 2: got "<end>", expected "~~ WARNING at line 3: (UNUSED_PRIVATE_CLASS_VARIABLE) The class variable \"_a\" is declared but never used in the class."
 analyzer/warnings/unused_signal.gd fail got: line 2: got "<end>", expected "~~ WARNING at line 11: (UNUSED_SIGNAL) The signal \"used_with_dynamic_name\" is declared but never explicitly used in the class."
 analyzer/warnings/unused_variable.gd pass
 analyzer/warnings/unused_variable_assigned.gd fail got: line 2: got "<end>", expected "~~ WARNING at line 4: (UNUSED_PARAMETER) The parameter \"param\" is never used in the function \"param_test()\". If this is intended, prefix it with an underscore: \"_param\"."
-analyzer/warnings/unused_variable_pattern_guard.gd fail got: line 2: got "<end>", expected "~~ WARNING at line 3: (UNUSED_VARIABLE) The local variable \"bind\" is declared but never used in the block. If this is intended, prefix it with an underscore: \"_bind\"."
+analyzer/warnings/unused_variable_pattern_guard.gd pass
 parser/errors/annotation_deprecated.gd pass
 parser/errors/annotation_experimental.gd pass
 parser/errors/annotation_extra_comma.gd pass
@@ -323,7 +323,7 @@ parser/features/lambda_ends_with_new_line.gd pass
 parser/features/lambda_named_callable.gd pass
 parser/features/match.gd pass
 parser/features/match_array.gd pass
-parser/features/match_bind_unused.gd fail got: line 2: got "value", expected "~~ WARNING at line 9: (UNUSED_VARIABLE) The local variable \"value\" is declared but never used in the block. If this is intended, prefix it with an underscore: \"_value\"."
+parser/features/match_bind_unused.gd pass
 parser/features/match_dictionary.gd pass
 parser/features/match_multiple_patterns_with_array.gd pass
 parser/features/match_multiple_variable_binds_in_pattern.gd pass

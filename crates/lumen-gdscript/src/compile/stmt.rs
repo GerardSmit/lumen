@@ -65,12 +65,13 @@ impl Compiler<'_> {
         let n = f.scopes.pop().unwrap_or(0);
         let gone: Vec<Local> = f.locals.drain(n..).collect();
         for l in gone {
-            if !l.used && !l.name.starts_with('_') && !l.is_const && l.reg != 0 {
-                let what = if l.constant.is_some() || l.is_const { "local constant" } else { "local variable" };
-                let _ = what;
-                if l.line > 0 && !self.f().is_lambda {
-                    self.warn(l.line, "UNUSED_VARIABLE", format!("The local variable \"{}\" is declared but never used in the block. If this is intended, prefix it with an underscore: \"_{}\".", l.name, l.name));
-                }
+            if l.used || l.name.starts_with('_') || l.line == 0 || self.f().is_lambda {
+                continue;
+            }
+            if l.is_const || l.constant.is_some() {
+                self.warn(l.line, "UNUSED_LOCAL_CONSTANT", format!("The local constant \"{}\" is declared but never used in the block. If this is intended, prefix it with an underscore: \"_{}\".", l.name, l.name));
+            } else if l.reg != 0 {
+                self.warn(l.line, "UNUSED_VARIABLE", format!("The local variable \"{}\" is declared but never used in the block. If this is intended, prefix it with an underscore: \"_{}\".", l.name, l.name));
             }
         }
         let top = self.live_top();
@@ -875,7 +876,6 @@ impl Compiler<'_> {
             for (name, l) in &binds {
                 let r = self.alloc();
                 self.new_local(name.clone(), r, TypeSpec::Variant, *l);
-                self.f().locals.last_mut().unwrap().used = true;
             }
             for p in &br.patterns {
                 if matches!(p, Pattern::Wildcard | Pattern::Bind(..)) && br.guard.is_none() {
