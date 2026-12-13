@@ -49,6 +49,7 @@ struct Unit<'a, L: Lang> {
     kv: Vec<Kind>,
     blocks: Vec<Option<Block>>,
     tails: Vec<(Vec<(u8, Kind)>, Block)>,
+    status_tails: Vec<(Vec<(u8, Kind)>, Block)>,
     guarded: Vec<u32>,
     read_guards: Vec<(u32, u32, u32)>,
     typed: Option<(usize, Block)>,
@@ -115,6 +116,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             kv: vec![Kind::Boxed; n],
             blocks,
             tails: Vec::new(),
+            status_tails: Vec::new(),
             guarded: Vec::new(),
             read_guards: Vec::new(),
             typed: None,
@@ -155,6 +157,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         swap(&mut self.kv, &mut u.kv);
         swap(&mut self.blocks, &mut u.blocks);
         swap(&mut self.tails, &mut u.tails);
+        swap(&mut self.status_tails, &mut u.status_tails);
         swap(&mut self.guarded, &mut u.guarded);
         swap(&mut self.read_guards, &mut u.read_guards);
         swap(&mut self.typed, &mut u.typed);
