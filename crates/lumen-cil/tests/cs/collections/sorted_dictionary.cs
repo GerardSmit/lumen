@@ -1,0 +1,10 @@
+var d = new SortedDictionary<string, int> { ["pear"] = 3, ["apple"] = 1, ["fig"] = 2 };
+Console.WriteLine(string.Join(",", d.Select(kv => kv.Key + kv.Value)));
+d["banana"] = 9; d.Remove("fig");
+Console.WriteLine(string.Join(",", d.Keys) + " " + d.Count);
+var sl = new SortedList<int, string> { [5] = "e", [1] = "a", [3] = "c" };
+Console.WriteLine(string.Join(",", sl.Values) + " " + sl.IndexOfKey(3) + " " + sl.Keys[2]);
+var ss = new SortedSet<int> { 5, 1, 9, 3, 1 };
+Console.WriteLine(string.Join(",", ss) + " " + ss.Min + " " + ss.Max + " " + string.Join(",", ss.GetViewBetween(2, 6)));
+var desc = new SortedDictionary<int, string>(Comparer<int>.Create((a, b) => b.CompareTo(a))) { [1] = "x", [2] = "y", [3] = "z" };
+Console.WriteLine(string.Join("", desc.Values));

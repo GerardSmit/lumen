@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>preview</LangVersion>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <Optimize>true</Optimize>
+    <DebugType>none</DebugType>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <UseAppHost>false</UseAppHost>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <NoWarn>$(NoWarn);CS0219;CS0162;CS0168;CS0169;CS0649;CS8600;CS8601;CS8602;CS8603;CS8604;CS8618;CS8625;CS1998;CS0183;CS0184;CS8073;CS0675;CS0652;CS0464;CS8509;CS8524;IDE0059;CS0252;CS0253;CS0642;CA2014;CS9191</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(Src)" />
+  </ItemGroup>
+</Project>

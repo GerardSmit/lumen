@@ -1,0 +1,14 @@
+var sb = new System.Text.StringBuilder();
+sb.Append("a").Append(1).Append('c').Append(2.5).Append(true).AppendLine("!");
+sb.AppendFormat("{0}-{1}", 1, 2).Append("end");
+Console.WriteLine(sb.ToString().Replace("\n", "\\n").Replace("\r", ""));
+Console.WriteLine(sb.Length);
+sb.Clear(); sb.Append("hello world");
+sb.Insert(0, ">>").Replace("world", "there").Remove(2, 1);
+Console.WriteLine(sb + " " + sb[2] + " " + sb.Length);
+sb.Length = 4;
+Console.WriteLine(sb);
+var big = new System.Text.StringBuilder();
+for (int i = 0; i < 1000; i++) big.Append(i % 10);
+Console.WriteLine(big.Length + " " + big.ToString(0, 12));
+Console.WriteLine(new System.Text.StringBuilder("abc", 100).Capacity >= 3);

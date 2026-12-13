@@ -1,0 +1,16 @@
+Func<int, int> a = x => x + 1;
+Func<int, int> b = (x) => { return x + 2; };
+Func<int, int, int> c = (x, y) => x * y;
+Func<int, int> d = (int x) => x - 1;
+Action e = () => { };
+Func<int, int> sq = static x => x * x;
+var opt = (int x, int y = 5) => x + y;
+Console.WriteLine(a(1) + " " + b(1) + " " + c(3, 4) + " " + d(1) + " " + sq(5) + " " + opt(1, 5) + " " + opt(1, 2));
+var inferred = (int x) => x * 2;
+Console.WriteLine(inferred(4) + " " + inferred.GetType().Name);
+var disc = (int _, int _) => 7;
+Console.WriteLine(disc(1, 2));
+Func<int, Func<int, int>> curry = x => y => x + y;
+Console.WriteLine(curry(3)(4));
+Func<int, int> fact = null!; fact = n => n <= 1 ? 1 : n * fact(n - 1);
+Console.WriteLine(fact(10));
