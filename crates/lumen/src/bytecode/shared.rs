@@ -52,18 +52,33 @@ fn log_bails() -> bool {
 /// and for a frame entered by a direct call (see [`enter_direct`]) the engine state it saved.
 pub(crate) struct Frame {
     chunk: *const Chunk,
-    /// Owned when `env_owned`; else the callee's own environment, which the function object in
+    /// Owned when `F_OWNED`; else the callee's own environment, which the function object in
     /// the frame's callee slot keeps alive for the call.
     env: std::mem::ManuallyDrop<Env>,
-    env_owned: bool,
-    direct: bool,
-    construct: bool,
-    saved_ctor: bool,
-    saved_strict: bool,
-    saved_tco: bool,
-    saved_field_init: bool,
-    saved_agb: bool,
+    /// `F_*`.
+    bits: u8,
     saved_nt: Option<Value>,
+}
+
+/// [`Frame::bits`]: the environment is owned, the frame was entered by a direct call, it is a
+/// `[[Construct]]`, and the engine flags the entry saved (`constructing`, `strict`, `tco_ok`,
+/// `in_field_init_code`, `in_async_gen_body`).
+const F_OWNED: u8 = 1 << 0;
+const F_DIRECT: u8 = 1 << 1;
+const F_CONSTRUCT: u8 = 1 << 2;
+const F_CTOR: u8 = 1 << 3;
+const F_STRICT: u8 = 1 << 4;
+const F_TCO: u8 = 1 << 5;
+const F_FIELD_INIT: u8 = 1 << 6;
+const F_AGB: u8 = 1 << 7;
+
+#[inline(always)]
+fn bit(on: bool, b: u8) -> u8 {
+    if on {
+        b
+    } else {
+        0
+    }
 }
 
 impl Frame {
@@ -71,14 +86,7 @@ impl Frame {
         Frame {
             chunk: chunk as *const Chunk,
             env: std::mem::ManuallyDrop::new(env),
-            env_owned: true,
-            direct: false,
-            construct: false,
-            saved_ctor: false,
-            saved_strict: false,
-            saved_tco: false,
-            saved_field_init: false,
-            saved_agb: false,
+            bits: F_OWNED,
             saved_nt: None,
         }
     }
@@ -86,7 +94,7 @@ impl Frame {
 
 impl Drop for Frame {
     fn drop(&mut self) {
-        if self.env_owned {
+        if self.bits & F_OWNED != 0 {
             // SAFETY: an owned environment is dropped once, here.
             unsafe { std::mem::ManuallyDrop::drop(&mut self.env) };
         }
@@ -424,14 +432,14 @@ pub(crate) fn enter_direct(i: &mut Interp, th: &mut JsThread, at: FrameEntry) ->
     i.vm_shared.push_frame(Frame {
         chunk: chunk as *const Chunk,
         env: std::mem::ManuallyDrop::new(env),
-        env_owned: true,
-        direct: true,
-        construct,
-        saved_ctor,
-        saved_strict,
-        saved_tco,
-        saved_field_init,
-        saved_agb,
+        bits: F_OWNED
+            | F_DIRECT
+            | bit(construct, F_CONSTRUCT)
+            | bit(saved_ctor, F_CTOR)
+            | bit(saved_strict, F_STRICT)
+            | bit(saved_tco, F_TCO)
+            | bit(saved_field_init, F_FIELD_INIT)
+            | bit(saved_agb, F_AGB),
         saved_nt,
     });
     Ok(())
@@ -509,14 +517,12 @@ fn enter_plain(
     i.vm_shared.push_frame(Frame {
         chunk: chunk as *const Chunk,
         env,
-        env_owned: false,
-        direct: true,
-        construct: false,
-        saved_ctor,
-        saved_strict,
-        saved_tco,
-        saved_field_init,
-        saved_agb,
+        bits: F_DIRECT
+            | bit(saved_ctor, F_CTOR)
+            | bit(saved_strict, F_STRICT)
+            | bit(saved_tco, F_TCO)
+            | bit(saved_field_init, F_FIELD_INIT)
+            | bit(saved_agb, F_AGB),
         saved_nt,
     });
     Ok(())
@@ -526,11 +532,11 @@ fn enter_plain(
 /// [`enter_direct`] (`bytecode::leave_frame`'s); a `[[Construct]]` frame returning a
 /// non-object returns its instance.
 pub(crate) fn leave_direct(i: &mut Interp, th: &mut JsThread, ret: Option<(usize, usize)>) {
-    if !i.vm_shared.frames.last().is_some_and(|f| f.direct) {
+    if !i.vm_shared.frames.last().is_some_and(|f| f.bits & F_DIRECT != 0) {
         return;
     }
-    let mut f = i.vm_shared.pop_frame().expect("a direct frame");
-    if f.construct {
+    let f = i.vm_shared.pop_frame().expect("a direct frame");
+    if f.bits & F_CONSTRUCT != 0 {
         if let (Some((src, n)), Some((func, base))) = (ret, th.frame_func_base()) {
             // SAFETY: the frame's chunk outlives it.
             let ns = unsafe { (*f.chunk).n_slots };
@@ -553,14 +559,14 @@ pub(crate) fn leave_direct(i: &mut Interp, th: &mut JsThread, ret: Option<(usize
 /// Put back the engine state direct frame `f` (popped) saved when it was entered.
 #[inline(always)]
 fn leave_state(i: &mut Interp, mut f: Frame) {
-    i.strict = f.saved_strict;
-    i.tco_ok = f.saved_tco;
-    i.in_field_init_code = f.saved_field_init;
-    i.in_async_gen_body = f.saved_agb;
-    let n = i.fn_frames.len() - 1;
-    i.cur_site = i.fn_frames[n].caller_site;
-    i.fn_frames.truncate(n);
-    i.constructing = f.saved_ctor;
+    let b = f.bits;
+    i.strict = b & F_STRICT != 0;
+    i.tco_ok = b & F_TCO != 0;
+    i.in_field_init_code = b & F_FIELD_INIT != 0;
+    i.in_async_gen_body = b & F_AGB != 0;
+    let top = i.fn_frames.pop().expect("the frame's call record");
+    i.cur_site = top.caller_site;
+    i.constructing = b & F_CTOR != 0;
     if let Some(nt) = f.saved_nt.take() {
         i.new_target = nt;
     }
@@ -575,6 +581,17 @@ const SITE_ARROW: u64 = 1 << 34;
 /// An ordinary call (not a construct) of a callee whose entry builds nothing: its body may run
 /// in place of the call (`FrameLeaves::inline`).
 pub(super) const SITE_INLINE: u64 = 1 << 35;
+/// The site is a `new`: only there can a `[[Construct]]` be pending.
+const SITE_NEW: u64 = 1 << 36;
+/// The callee reads `this`.
+const SITE_THIS: u64 = 1 << 37;
+/// The callee's `arguments` / rest parameter is virtual (`Chunk::virt_base`).
+const SITE_VIRT: u64 = 1 << 38;
+/// Where a `SITE_FAST` word holds the callee's parameter and slot counts (each below
+/// `1 << SITE_COUNT_BITS`).
+const SITE_PARAMS_SHIFT: u32 = 40;
+const SITE_SLOTS_SHIFT: u32 = 52;
+const SITE_COUNT_BITS: u32 = 12;
 
 /// `Lang::jit_bind`: what [`enter_fast`] needs for calls of function `callee` from the `Call`
 /// at `pc` of `caller`: `[environment, function, site | flags, chunk]`. Without `SITE_FAST`
@@ -591,12 +608,23 @@ pub(super) fn bind_site(i: &Interp, callee: &Value, caller: &lumen_vm::bytecode:
     let simple = chunk.activation_layout.is_none()
         && (chunk.virt_base.is_some() || (chunk.arguments_slot.is_none() && chunk.rest_slot.is_none()))
         && chunk.var_force_resets.is_empty()
-        && !i.class_info.contains_key(&fn_ptr);
+        && !i.class_info.contains_key(&fn_ptr)
+        && chunk.n_params < (1 << SITE_COUNT_BITS)
+        && chunk.n_slots < (1 << SITE_COUNT_BITS);
     let mut w = site as u64;
     if simple {
-        w |= SITE_FAST;
+        w |= SITE_FAST | (chunk.n_params as u64) << SITE_PARAMS_SHIFT | (chunk.n_slots as u64) << SITE_SLOTS_SHIFT;
     }
     let plain_call = caller.data.call_site(pc).is_some_and(|p| !matches!(caller.data.chunk().ops[p], super::Op::New(_)));
+    if !plain_call {
+        w |= SITE_NEW;
+    }
+    if chunk.uses_this() {
+        w |= SITE_THIS;
+    }
+    if chunk.virt_base.is_some() {
+        w |= SITE_VIRT;
+    }
     if simple && plain_call && chunk.virt_base.is_none() {
         w |= SITE_INLINE;
     }
@@ -623,13 +651,15 @@ pub(super) unsafe extern "C" fn enter_fast(lang: *mut u8, words: *const u64, reg
     if w & SITE_FAST == 0 {
         return 1;
     }
-    let chunk = &*(chunkp as *const Chunk);
+    let chunk = chunkp as *const Chunk;
     let nargs = nargs as usize;
+    let count = (1usize << SITE_COUNT_BITS) - 1;
+    let (np, ns) = ((w >> SITE_PARAMS_SHIFT) as usize & count, (w >> SITE_SLOTS_SHIFT) as usize & count);
     // Virtual `arguments` / rest: the count when every argument is in its slot.
-    if chunk.virt_base.is_some() && nargs > chunk.n_params {
+    if w & SITE_VIRT != 0 && nargs > np {
         return 1;
     }
-    let construct = i.vm_shared.construct_next;
+    let construct = w & SITE_NEW != 0 && i.vm_shared.construct_next;
     #[cfg(feature = "profiler")]
     if i.call_trace.is_some() {
         return 1;
@@ -666,45 +696,41 @@ pub(super) unsafe extern "C" fn enter_fast(lang: *mut u8, words: *const u64, reg
     });
     i.cur_site = NO_SITE;
     let this_in = std::mem::take(&mut *regs.sub(2));
-    let this_val = if chunk.uses_this() {
-        i.bind_compiled_this_flags(strict, chunk, this_in, construct)
-    } else {
+    let this_val = if w & SITE_THIS == 0 {
         drop(this_in);
         Value::Undefined
+    } else if strict || construct || matches!(this_in, Value::Obj(_)) {
+        this_in
+    } else {
+        i.bind_compiled_this_flags(false, &*chunk, this_in, false)
     };
-    let saved_strict = std::mem::replace(&mut i.strict, strict);
-    let saved_tco = std::mem::replace(&mut i.tco_ok, strict && !construct);
-    let saved_field_init = i.in_field_init_code;
-    let saved_agb = i.in_async_gen_body;
+    let bits = F_DIRECT
+        | bit(construct, F_CONSTRUCT)
+        | bit(saved_ctor, F_CTOR)
+        | bit(i.strict, F_STRICT)
+        | bit(i.tco_ok, F_TCO)
+        | bit(i.in_field_init_code, F_FIELD_INIT)
+        | bit(i.in_async_gen_body, F_AGB);
+    i.strict = strict;
+    i.tco_ok = strict && !construct;
     if !arrow {
         i.in_field_init_code = false;
         i.in_async_gen_body = false;
     }
-    let (np, ns) = (chunk.n_params, chunk.n_slots);
     for k in np.min(nargs)..nargs.max(ns) {
         *regs.add(k) = Value::Undefined;
     }
-    if let Some(base) = chunk.virt_base {
+    if w & SITE_VIRT != 0 {
+        let chunk = &*chunk;
+        let base = chunk.virt_base.expect("a virtual site");
         let s = chunk.arguments_slot.or(chunk.rest_slot).expect("virtual object slot");
         *regs.add(s as usize) = Value::Num(nargs.saturating_sub(base as usize) as f64);
     }
     *regs.add(ns) = this_val;
     // SAFETY: the function in the callee slot owns the environment for the whole call; the
-    // frame borrows it (`env_owned` false).
+    // frame borrows it (no `F_OWNED`).
     let env = std::mem::ManuallyDrop::new(Env::from_raw(envp as *const std::cell::RefCell<crate::interpreter::Scope>));
-    i.vm_shared.push_frame(Frame {
-        chunk: chunk as *const Chunk,
-        env,
-        env_owned: false,
-        direct: true,
-        construct,
-        saved_ctor,
-        saved_strict,
-        saved_tco,
-        saved_field_init,
-        saved_agb,
-        saved_nt,
-    });
+    i.vm_shared.push_frame(Frame { chunk, env, bits, saved_nt });
     0
 }
 
@@ -721,8 +747,8 @@ pub(super) unsafe extern "C" fn leave_fast(lang: *mut u8, regs: *mut u8, ret: *m
         return 1;
     }
     let (construct, chunk) = match i.vm_shared.frames.last() {
-        Some(f) if !f.direct => return 0,
-        Some(f) => (f.construct, f.chunk),
+        Some(f) if f.bits & F_DIRECT == 0 => return 0,
+        Some(f) => (f.bits & F_CONSTRUCT != 0, f.chunk),
         None => return 1,
     };
     if construct {
