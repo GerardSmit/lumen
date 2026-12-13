@@ -17,6 +17,11 @@ object = { version = "=0.36.7", default-features = false, features = ["write", "
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[dev-dependencies]
+# `examples/jitdis.rs`: disassembles machine-code and wasm dumps.
+iced-x86 = { version = "1", default-features = false, features = ["std", "decoder", "intel"] }
+wasmprinter = "0.2"
+
 [features]
 standalone-object = ["dep:object"]
 

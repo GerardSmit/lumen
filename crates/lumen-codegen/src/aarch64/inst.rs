@@ -97,6 +97,22 @@ pub enum MInst {
         a: VReg,
         b: VReg,
     },
+    VConst {
+        dst: VReg,
+        lo: u64,
+        hi: u64,
+    },
+    VSplat {
+        lane: crate::ir::Lane,
+        dst: VReg,
+        src: VReg,
+    },
+    VExtract {
+        lane: crate::ir::Lane,
+        idx: u8,
+        dst: VReg,
+        src: VReg,
+    },
     /// Function entry: parameters arrive in fixed registers or incoming stack slots
     /// (`[fp + 16 + offset]`, `bytes` wide).
     Args {
@@ -378,7 +394,11 @@ impl MachInst for MInst {
                 out.push(Operand::def_any(*dst));
             }
             MovImm { dst, .. } => out.push(Operand::def_any(*dst)),
-            VZero { dst } | FConst { dst, .. } | CSet { dst, .. } | SymbolAddr { dst, .. } => {
+            VZero { dst }
+            | VConst { dst, .. }
+            | FConst { dst, .. }
+            | CSet { dst, .. }
+            | SymbolAddr { dst, .. } => {
                 out.push(Operand::def_reg(*dst))
             }
             Vector { dst, a, b, .. } | Rrr { dst, a, b, .. } | FAlu { dst, a, b, .. } => {
@@ -402,6 +422,8 @@ impl MachInst for MInst {
             | FToJsInt32 { dst, src: a }
             | Bitfield { dst, src: a, .. }
             | GprToFpr { dst, src: a, .. }
+            | VSplat { dst, src: a, .. }
+            | VExtract { dst, src: a, .. }
             | FprToGpr { dst, src: a, .. } => {
                 out.push(Operand::use_reg(*a));
                 out.push(Operand::def_reg(*dst));

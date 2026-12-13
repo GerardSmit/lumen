@@ -23,6 +23,7 @@ fn optimize_impl(func: &mut Function, unroll: bool) {
     // The CFG is reused while no pass changes a branch; removing unreachable blocks keeps it valid.
     let mut cfg = None;
     remove_unreachable(func);
+    invert_negated_branches(func);
     simplify_params(func);
     narrow_params(func);
     gvn_cached(func, &mut cfg);
@@ -63,6 +64,49 @@ fn optimize_impl(func: &mut Function, unroll: bool) {
         "{}",
         crate::verify::verify(func).unwrap_err()
     );
+}
+
+/// `brif (b ^ 1), T, E` on a 0/1 value `b` becomes `brif b, E, T`, so backends can branch on
+/// the flags that produced `b` (a compare, an overflow flag) instead of materializing it. The
+/// edge set is unchanged; only the successor order is.
+pub fn invert_negated_branches(func: &mut Function) -> bool {
+    let is_bool = |func: &Function, v: Value| match func.values[func.resolve(v).index()].def {
+        ValueDef::Result(i, n) => match func.inst(i) {
+            InstData::IntCmp { .. } | InstData::FloatCmp { .. } => n == 0,
+            InstData::Unary {
+                op: UnaryOp::Eqz, ..
+            } => n == 0,
+            InstData::CheckedBinary { .. } => n == 1,
+            _ => false,
+        },
+        _ => false,
+    };
+    let mut changed = false;
+    for &b in &func.layout {
+        let Some(t) = func.terminator(b) else { continue };
+        let InstData::Brif { cond, .. } = *func.inst(t) else { continue };
+        let ValueDef::Result(x, 0) = func.values[func.resolve(cond).index()].def else {
+            continue;
+        };
+        let InstData::Binary {
+            op: BinaryOp::Bxor,
+            args: [l, r],
+        } = *func.inst(x)
+        else {
+            continue;
+        };
+        let inner = match (const_of(func, l), const_of(func, r)) {
+            (_, Some(1)) if is_bool(func, l) => l,
+            (Some(1), _) if is_bool(func, r) => r,
+            _ => continue,
+        };
+        if let InstData::Brif { cond, then, else_ } = &mut func.insts[t.index()] {
+            *cond = inner;
+            std::mem::swap(then, else_);
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Drop blocks the entry cannot reach; whether any went.
@@ -933,8 +977,13 @@ fn is_foldable_trapping(data: &InstData) -> bool {
     matches!(data, InstData::Binary { .. } | InstData::Convert { .. })
 }
 
-/// Remove pure instructions and block parameters whose values are never used.
+/// Remove pure instructions, loads that cannot trap, and block parameters whose values are
+/// never used.
 pub fn dce(func: &mut Function) {
+    let removable = |func: &Function, i: Inst| {
+        func.inst(i).is_pure()
+            || matches!(func.inst(i), InstData::Load { .. }) && func.mem_flags(i).notrap
+    };
     let mut live = vec![false; func.values.len()];
     let mut work = Vec::new();
     let mark = |v: Value, live: &mut Vec<bool>, work: &mut Vec<Value>| {
@@ -948,7 +997,7 @@ pub fn dce(func: &mut Function) {
     for &b in &func.layout {
         for &inst in &func.blocks[b.index()].insts {
             let d = func.inst(inst);
-            if d.is_pure() {
+            if removable(func, inst) {
                 continue;
             }
             // Effects and control flow: operands are live, except branch arguments, which
@@ -986,7 +1035,7 @@ pub fn dce(func: &mut Function) {
         let b = func.layout[bi];
         let insts = std::mem::take(&mut func.blocks[b.index()].insts);
         let mut insts = insts;
-        insts.retain(|&i| !func.inst(i).is_pure() || func.results(i).iter().any(|r| live[r.index()]));
+        insts.retain(|&i| !removable(func, i) || func.results(i).iter().any(|r| live[r.index()]));
         func.blocks[b.index()].insts = insts;
         if b == entry {
             continue;

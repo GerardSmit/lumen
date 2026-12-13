@@ -82,12 +82,12 @@ pub fn hex_encode_sep(bytes: &[u8], sep: Option<char>, per: i64) -> String {
 }
 
 fn hex_encode_with(bytes: &[u8], digits: &[u8; 16]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(digits[(b >> 4) as usize] as char);
-        out.push(digits[(b & 15) as usize] as char);
+    let mut out = vec![0; bytes.len() * 2];
+    for (&b, d) in bytes.iter().zip(out.chunks_exact_mut(2)) {
+        d.copy_from_slice(&[digits[(b >> 4) as usize], digits[(b & 15) as usize]]);
     }
-    out
+    // Hex digits are ASCII.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 /// The value of one hex digit, or `None`.
@@ -133,38 +133,34 @@ pub fn hex_decode_strict(s: &[u8]) -> Result<Vec<u8>, DecodeError> {
 #[inline]
 pub fn base64_encode(bytes: &[u8], url: bool, pad: bool) -> String {
     let alpha = if url { B64_URL } else { B64_STD };
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    let mut put = |i: u32| out.push(alpha[i as usize & 63] as char);
+    let digit = |i: u32| alpha[i as usize & 63];
+    let mut out = vec![0; bytes.len() / 3 * 4];
+    out.reserve(4);
     let mut chunks = bytes.chunks_exact(3);
-    for c in &mut chunks {
+    for (c, d) in (&mut chunks).zip(out.chunks_exact_mut(4)) {
         let n = (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32;
-        put(n >> 18);
-        put(n >> 12);
-        put(n >> 6);
-        put(n);
+        d.copy_from_slice(&[digit(n >> 18), digit(n >> 12), digit(n >> 6), digit(n)]);
     }
     let rest = chunks.remainder();
     match rest.len() {
         1 => {
             let n = (rest[0] as u32) << 16;
-            put(n >> 18);
-            put(n >> 12);
+            out.extend_from_slice(&[digit(n >> 18), digit(n >> 12)]);
             if pad {
-                out.push_str("==");
+                out.extend_from_slice(b"==");
             }
         }
         2 => {
             let n = (rest[0] as u32) << 16 | (rest[1] as u32) << 8;
-            put(n >> 18);
-            put(n >> 12);
-            put(n >> 6);
+            out.extend_from_slice(&[digit(n >> 18), digit(n >> 12), digit(n >> 6)]);
             if pad {
-                out.push('=');
+                out.push(b'=');
             }
         }
         _ => {}
     }
-    out
+    // The alphabets and padding are ASCII.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 const fn unb64_table(alpha: &[u8; 64], other: Option<&[u8; 64]>) -> [u8; 256] {

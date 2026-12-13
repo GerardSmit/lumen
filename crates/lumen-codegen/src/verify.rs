@@ -141,10 +141,17 @@ fn check_types(func: &Function, data: &InstData) -> Result<(), String> {
         }
     };
     match data {
-        InstData::Vzero => Ok(()),
+        InstData::Vzero | InstData::Vconst { .. } => Ok(()),
         InstData::VectorBinary { args, .. } => {
             want(args[0], Type::V128)?;
             want(args[1], Type::V128)
+        }
+        InstData::Vsplat { lane, arg } => want(*arg, lane.ty()),
+        InstData::Vextract { lane, idx, arg } => {
+            if *idx >= lane.count() {
+                return Err(format!("lane {idx} of a {lane:?} vector"));
+            }
+            want(*arg, Type::V128)
         }
         InstData::Iconst { ty: t, imm } => {
             if !t.is_int() {
@@ -184,9 +191,13 @@ fn check_types(func: &Function, data: &InstData) -> Result<(), String> {
                 Err(format!("{op:?} on {t:?}"))
             }
         }
-        InstData::CheckedBinary { args, .. } => {
-            want(args[0], Type::I32)?;
-            want(args[1], Type::I32)
+        InstData::CheckedBinary { op, args } => {
+            let t = ty(args[0]);
+            want(args[1], t)?;
+            match (t, op) {
+                (Type::I32, _) | (Type::I64, CheckedOp::IaddOv | CheckedOp::IsubOv) => Ok(()),
+                _ => Err(format!("checked {op:?} on {t:?}")),
+            }
         }
         InstData::IntCmp { args, .. } => {
             want(args[1], ty(args[0]))?;
