@@ -4,12 +4,12 @@
 use std::collections::HashMap;
 
 use super::{FieldId, MethodId, TypeId, TypeSystem};
-use crate::value::Value;
 
 impl TypeSystem {
-    /// The default values of every instance field of `ty` (base fields first, declaration
-    /// order), and the index of each by name.
-    pub fn instance_fields_by_name(&mut self, ty: TypeId) -> (Vec<Value>, HashMap<String, usize>) {
+    /// The access word ([`field_aux`](crate::objects::field_aux)) of every instance field of
+    /// `ty` by name; a derived field hides a base one of the same name.
+    pub fn instance_field_auxes(&mut self, ty: TypeId) -> Result<HashMap<String, u32>, String> {
+        self.ensure_layout(ty)?;
         let mut chain = vec![ty];
         let mut cur = ty;
         while let Some(b) = self.base_of(cur) {
@@ -17,7 +17,6 @@ impl TypeSystem {
             cur = b;
         }
         chain.reverse();
-        let mut defaults = Vec::new();
         let mut named = HashMap::new();
         for t in chain {
             for f in self.ty(t).fields.clone() {
@@ -25,15 +24,12 @@ impl TypeSystem {
                 if fd.is_static() || fd.is_literal() {
                     continue;
                 }
-                let (name, asm, sig) = (fd.name.to_string(), fd.asm, fd.ty.clone());
-                named.insert(name, defaults.len());
-                let d = self.default_value(asm, &sig);
-                defaults.push(d);
+                let aux = crate::objects::field_aux(8 + fd.offset, fd.store, false).ok_or("field offset out of range")?;
+                named.insert(fd.name.to_string(), aux);
             }
         }
-        (defaults, named)
+        Ok(named)
     }
-
     /// The type `namespace.name` of the framework core library (or of any loaded assembly).
     pub fn type_named(&mut self, namespace: &str, name: &str) -> Option<TypeId> {
         for core in ["System.Private.CoreLib", "System.Runtime"] {

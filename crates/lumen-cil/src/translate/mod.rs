@@ -326,5 +326,6 @@ impl<'a> Translator<'a> {
     }
 }
 
+mod objects;
 mod ops;
 mod p15;

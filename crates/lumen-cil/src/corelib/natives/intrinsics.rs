@@ -56,8 +56,7 @@ pub mod intrinsics {
         match &obj {
             Value::Obj(g) => {
                 // SAFETY: `obj` keeps the object alive and nothing borrows it mutably.
-                let ty = unsafe { payload(g).ty };
-                Addr(&*rt.ts.ty(ty).mt as *const MethodTable as usize)
+                Addr(unsafe { payload(g).mt } as usize)
             }
             Value::Str(_) => Addr(method_table_of(rt, "System", "String").unwrap_or(0)),
             _ => Addr(0),
@@ -65,13 +64,13 @@ pub mod intrinsics {
     }
 
     #[op(rename(cil = "override System.Runtime.CompilerServices.RuntimeHelpers::ObjectHasComponentSize(object)"))]
-    pub fn object_has_component_size(rt: &mut CilCtx, obj: Value) -> bool {
+    pub fn object_has_component_size(_rt: &mut CilCtx, obj: Value) -> bool {
         match &obj {
             Value::Str(_) => true,
             Value::Obj(g) => {
                 // SAFETY: as above.
-                let ty = unsafe { payload(g).ty };
-                rt.ts.ty(ty).mt.flags & crate::types::method_table::flags::HAS_COMPONENT_SIZE != 0
+                let o = unsafe { payload(g) };
+                o.is_managed() && o.method_table().flags & crate::types::method_table::flags::HAS_COMPONENT_SIZE != 0
             }
             _ => false,
         }

@@ -21,6 +21,25 @@ pub unsafe fn read<T: Copy>(addr: usize) -> T {
     (addr as *const T).read_unaligned()
 }
 
+/// The stack value of kind `st` stored at `addr` (the typed form of [`read`], shared with object
+/// fields and array elements).
+///
+/// # Safety
+/// `addr` holds a stored value of that kind.
+#[inline]
+pub unsafe fn load(addr: usize, st: crate::types::Store) -> crate::value::Value {
+    crate::objects::load(addr as *const u8, st)
+}
+
+/// Store `v` at `addr` as kind `st`; a reference store counts the new target and releases the old.
+///
+/// # Safety
+/// `addr` is a writable location of that kind.
+#[inline]
+pub unsafe fn store(addr: usize, st: crate::types::Store, v: &crate::value::Value) {
+    crate::objects::store(addr as *mut u8, st, v)
+}
+
 /// `memmove`.
 ///
 /// # Safety

@@ -62,7 +62,39 @@ pub struct MethodTable {
     pub interface_map: *const *const MethodTable,
     /// `0x40`: Lumen's side data (not part of CoreCLR's record): the owning `TypeId`.
     pub type_id: u32,
-    pub _reserved: u32,
+    /// `0x44`: what an object of this type looks like in memory ([`Shape`]).
+    pub shape: Shape,
+    /// `0x45`: rank of a multi-dimensional array.
+    pub rank: u8,
+    /// `0x46`: bytes from the reference to the first field, element or char.
+    pub data_off: u8,
+    pub _pad: u8,
+    /// `0x48`: the references inside the body, for the collector ([`RefMap`]).
+    pub refs: *const RefMap,
+}
+
+/// The memory shape of the instances of a type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Shape {
+    /// A class instance: fields from `ref + 8`.
+    Object = 0,
+    /// A boxed value type: the value from `ref + 8`.
+    Boxed = 1,
+    /// `[MT][u32 length][u32 padding][elements]`.
+    SzArray = 2,
+    /// `[MT][u32 length][u32 padding][rank * u32 length][rank * i32 lower bound][elements]`.
+    MdArray = 3,
+    /// `[MT][i32 length][u16 chars..][u16 NUL]`.
+    String = 4,
+    /// Not a managed instance (function and cell objects); the record is never read.
+    None = 5,
+}
+
+/// Where the object references are in a body, relative to its start: the fields of an object or
+/// boxed value, or one element of an array (whose references are repeated per element).
+pub struct RefMap {
+    pub offsets: Box<[u32]>,
 }
 
 const _: () = {
@@ -73,6 +105,7 @@ const _: () = {
     assert!(std::mem::offset_of!(MethodTable, element_type) == 0x30);
     assert!(std::mem::offset_of!(MethodTable, interface_map) == 0x38);
     assert!(std::mem::offset_of!(MethodTable, type_id) == 0x40);
+    assert!(std::mem::offset_of!(MethodTable, refs) == 0x48);
 };
 
 /// Size of an object header: the method table word (the sync block word precedes the reference
@@ -97,7 +130,35 @@ impl MethodTable {
             element_type: std::ptr::null(),
             interface_map: std::ptr::null(),
             type_id,
-            _reserved: 0,
+            shape: Shape::Object,
+            rank: 0,
+            data_off: 8,
+            _pad: 0,
+            refs: std::ptr::null(),
         })
+    }
+
+    /// `ComponentSize` (arrays and strings).
+    #[inline]
+    pub fn component_size(&self) -> usize {
+        if self.flags & flags::HAS_COMPONENT_SIZE != 0 {
+            (self.flags & 0xffff) as usize
+        } else {
+            0
+        }
+    }
+
+    pub fn set_refs(&mut self, offsets: Vec<u32>) {
+        self.refs = if offsets.is_empty() { std::ptr::null() } else { Box::leak(Box::new(RefMap { offsets: offsets.into_boxed_slice() })) };
+    }
+
+    #[inline]
+    pub fn ref_offsets(&self) -> &[u32] {
+        if self.refs.is_null() {
+            &[]
+        } else {
+            // SAFETY: `refs` is leaked by `set_refs` and never freed.
+            unsafe { &(*self.refs).offsets }
+        }
     }
 }

@@ -41,6 +41,7 @@ pub struct Assembly {
     by_name: OnceCell<HashMap<(&'static str, &'static str), u32>>,
     nested: OnceCell<(HashMap<u32, u32>, HashMap<(u32, &'static str), u32>)>,
     forwarders: OnceCell<HashMap<(&'static str, &'static str), Token>>,
+    pub(super) objects: OnceCell<super::objects::ObjIndex>,
 }
 
 /// A `TypeRef` row, decoded.
@@ -77,6 +78,7 @@ impl Assembly {
             by_name: OnceCell::new(),
             nested: OnceCell::new(),
             forwarders: OnceCell::new(),
+            objects: OnceCell::new(),
         })
     }
 

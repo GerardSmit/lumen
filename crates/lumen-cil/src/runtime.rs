@@ -29,6 +29,14 @@ pub enum RtExc {
     InvalidProgram(String),
     StackOverflow,
     Internal(String),
+    /// `castclass` / `unbox.any` on an object of another type; the message names both types.
+    InvalidCast(String),
+    IndexOutOfRange,
+    /// `stelem.ref` of an object the array's element type does not accept.
+    ArrayTypeMismatch,
+    OutOfMemory,
+    /// The `.cctor` of the named type threw (or threw earlier).
+    TypeInitialization(String),
 }
 
 impl RtExc {
@@ -40,6 +48,11 @@ impl RtExc {
             RtExc::InvalidProgram(_) => "System.InvalidProgramException",
             RtExc::StackOverflow => "System.StackOverflowException",
             RtExc::Internal(_) => "System.ExecutionEngineException",
+            RtExc::InvalidCast(_) => "System.InvalidCastException",
+            RtExc::IndexOutOfRange => "System.IndexOutOfRangeException",
+            RtExc::ArrayTypeMismatch => "System.ArrayTypeMismatchException",
+            RtExc::OutOfMemory => "System.OutOfMemoryException",
+            RtExc::TypeInitialization(_) => "System.TypeInitializationException",
         }
     }
 
@@ -48,8 +61,12 @@ impl RtExc {
             RtExc::DivideByZero => "Attempted to divide by zero.".into(),
             RtExc::Overflow => "Arithmetic operation resulted in an overflow.".into(),
             RtExc::NullReference => "Object reference not set to an instance of an object.".into(),
-            RtExc::InvalidProgram(m) | RtExc::Internal(m) => m.clone(),
+            RtExc::InvalidProgram(m) | RtExc::Internal(m) | RtExc::InvalidCast(m) => m.clone(),
             RtExc::StackOverflow => "Stack overflow.".into(),
+            RtExc::IndexOutOfRange => "Index was outside the bounds of the array.".into(),
+            RtExc::ArrayTypeMismatch => "Attempted to access an element as a type incompatible with the array.".into(),
+            RtExc::OutOfMemory => "Array dimensions exceeded supported range.".into(),
+            RtExc::TypeInitialization(t) => format!("The type initializer for '{t}' threw an exception."),
         }
     }
 }
@@ -61,7 +78,8 @@ enum Out {
 
 pub struct Runtime {
     pub ts: TypeSystem,
-    funcs: HashMap<MethodId, Value>,
+    pub objs: crate::objects::ObjRt,
+    funcs: Vec<Option<Value>>,
     icalls: HashMap<String, Value>,
     out: Out,
     pending_out: Vec<u8>,
@@ -83,7 +101,8 @@ impl Runtime {
         let main = Box::into_raw(main);
         Runtime {
             ts: TypeSystem::new(universe),
-            funcs: HashMap::new(),
+            objs: Default::default(),
+            funcs: Vec::new(),
             icalls: HashMap::new(),
             out: Out::Stdout(std::io::BufWriter::with_capacity(1 << 16, std::io::stdout())),
             pending_out: Vec::new(),
@@ -141,7 +160,7 @@ impl Runtime {
     /// The callable value of a method (created on first use; a managed method translates when
     /// first called).
     pub fn method_value(&mut self, m: MethodId) -> Value {
-        if let Some(v) = self.funcs.get(&m) {
+        if let Some(Some(v)) = self.funcs.get(m.0 as usize) {
             return v.clone();
         }
         let md = self.ts.method(m);
@@ -159,7 +178,10 @@ impl Runtime {
                 None => Value::Func(alloc(NO_TYPE, ObjData::Method(MethodFn { method: m, closure: OnceCell::new(), body: false }))),
             },
         };
-        self.funcs.insert(m, v.clone());
+        if self.funcs.len() <= m.0 as usize {
+            self.funcs.resize(m.0 as usize + 1, None);
+        }
+        self.funcs[m.0 as usize] = Some(v.clone());
         v
     }
 
@@ -174,7 +196,7 @@ impl Runtime {
         }
         let md = self.ts.method(m);
         let key = format!("{}::{}{}", self.ts.ty(md.owner).name, md.name, md.sig.short_params());
-        let f = crate::delegates::replacement(&key)?;
+        let f = crate::delegates::replacement(&key).or_else(|| crate::corelib::replacement(&key))?;
         Some(Value::Func(alloc(NO_TYPE, ObjData::Native(NativeFn { f, name: key.into() }))))
     }
 
@@ -207,7 +229,8 @@ impl Runtime {
         }
         let (_, sig_key, _) = self.ts.icall_keys(m);
         let md = self.ts.method(m);
-        let f = crate::corelib::natives::override_for(&self.ts.ty(md.owner).name, &md.name, &sig_key)?;
+        let short_key = format!("{}::{}{}", self.ts.ty(md.owner).name, md.name, md.sig.short_params());
+        let f = crate::corelib::natives::override_for(&self.ts.ty(md.owner).name, &md.name, &sig_key).or_else(|| crate::corelib::lookup(&short_key))?;
         Some(Value::Func(alloc(NO_TYPE, ObjData::Native(NativeFn { f, name: sig_key.as_str().into() }))))
     }
 
@@ -226,8 +249,9 @@ impl Runtime {
     }
 
     pub(crate) fn build_closure(&mut self, th: &mut VmThread, m: MethodId, body: bool) -> Result<Closure<Runtime>, Value> {
-        let owner = self.ts.method(m).owner;
-        if !self.ts.initialises_lazily(owner) {
+        let md = self.ts.method(m);
+        let owner = md.owner;
+        if (md.is_static() || md.is_ctor()) && !self.ts.initialises_lazily(owner) {
             self.ensure_class_init(th, owner)?;
         }
         let built = if !body && crate::async_rt::is_async(self, m) { crate::async_rt::thunk(self, m) } else { crate::translate::translate(self, m) };
@@ -251,8 +275,13 @@ impl Runtime {
     /// thread) is used as it stands, as the CLI specifies for re-entrant accesses.
     pub fn ensure_class_init(&mut self, th: &mut VmThread, t: TypeId) -> Result<(), Value> {
         let ty = self.ts.ty(t);
-        if ty.init.get() != InitState::Pending {
-            return Ok(());
+        match ty.init.get() {
+            InitState::Pending => {}
+            InitState::Failed => {
+                let name = ty.name.to_string();
+                return Err(self.exc(RtExc::TypeInitialization(name)));
+            }
+            _ => return Ok(()),
         }
         let Some(cctor) = ty.cctor else {
             ty.init.set(InitState::Done);
@@ -261,8 +290,17 @@ impl Runtime {
         ty.init.set(InitState::Running);
         let f = self.method_value(cctor);
         let r = lumen_vm::bytecode::call1(self, th, f, &[]);
-        self.ts.ty(t).init.set(InitState::Done);
-        r.map(|_| ())
+        self.ts.ty(t).init.set(if r.is_ok() { InitState::Done } else { InitState::Failed });
+        match r {
+            Ok(_) => Ok(()),
+            Err(inner) => {
+                let name = self.ts.ty(t).name.to_string();
+                if std::env::var_os("LUMEN_CIL_DEBUG").is_some() {
+                    eprintln!("[cctor of {name} failed: {inner:?}]");
+                }
+                Err(self.exc(RtExc::TypeInitialization(name)))
+            }
+        }
     }
 
     // ---- entry point --------------------------------------------------------------------------

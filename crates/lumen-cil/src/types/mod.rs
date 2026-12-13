@@ -19,11 +19,14 @@
 //! normal call path and is invoked by static-field ops and the first call into a type.
 
 mod byname;
+mod dispatch;
+mod layout;
 mod load;
 pub mod method_table;
+pub use layout::{FieldLay, ObjInfo, ObjState, Store, CORELIB};
 pub use method_table::MethodTable;
 
-pub use load::Callee as CallTarget;
+pub use load::{ArrayOp, Callee as CallTarget};
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -83,6 +86,8 @@ pub enum InitState {
     Pending,
     /// Running (re-entrant accesses on the same thread see the partially initialised statics).
     Running,
+    /// The `.cctor` threw: every later access throws `TypeInitializationException`.
+    Failed,
 }
 
 pub struct TypeDesc {
@@ -109,6 +114,37 @@ pub struct TypeDesc {
     pub init: Cell<InitState>,
     /// The CoreCLR-layout record every object of this type points at (stable address).
     pub mt: Box<MethodTable>,
+    /// Layout, dispatch and casting state (P1-1).
+    pub obj: ObjInfo,
+}
+
+impl TypeDesc {
+    /// A descriptor with no members yet.
+    pub fn blank(id: TypeId, kind: TypeKind, name: Rc<str>, mt_flags: u32) -> TypeDesc {
+        TypeDesc {
+            mt: MethodTable::new(id.0, mt_flags, method_table::MIN_OBJECT_SIZE),
+            id,
+            kind,
+            name,
+            def: None,
+            extends: None,
+            base: Cell::new(None),
+            interfaces: Vec::new(),
+            element: None,
+            generic_def: None,
+            generic_args: Vec::new(),
+            generic_params: 0,
+            methods: Vec::new(),
+            fields: Vec::new(),
+            instance_slots: 0,
+            vtable: Vec::new(),
+            interface_map: Vec::new(),
+            statics: RefCell::new(Vec::new()),
+            cctor: None,
+            init: Cell::new(InitState::Done),
+            obj: ObjInfo::default(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,6 +197,11 @@ pub struct FieldDesc {
     pub ty: SigType,
     /// Index into the owner's `statics` (static field) or the object's slots (instance field).
     pub slot: u32,
+    /// Byte offset of an instance field from the first field of its object (`reference + 8`
+    /// for a class, the start of the value for a struct); set when the owner is laid out.
+    pub offset: u32,
+    /// How the field is stored (instance fields, after layout).
+    pub store: Store,
 }
 
 impl FieldDesc {
@@ -180,6 +221,15 @@ pub struct TypeSystem {
     by_def: HashMap<DefRef, TypeId>,
     method_by_def: HashMap<(AsmId, u32), MethodId>,
     field_by_def: HashMap<(AsmId, u32), FieldId>,
+    pub obj: ObjState,
+}
+
+impl Drop for TypeSystem {
+    fn drop(&mut self) {
+        // Objects of the thread's heap may outlive the runtime and read their method tables
+        // when they die, so the descriptors are never freed.
+        std::mem::forget(std::mem::take(&mut self.types));
+    }
 }
 
 impl TypeSystem {
@@ -192,6 +242,7 @@ impl TypeSystem {
             by_def: HashMap::new(),
             method_by_def: HashMap::new(),
             field_by_def: HashMap::new(),
+            obj: ObjState::default(),
         }
     }
 

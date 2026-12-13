@@ -13,6 +13,7 @@
 
 pub mod assembly;
 pub mod il;
+pub mod objects;
 pub mod resolve;
 pub mod sig;
 

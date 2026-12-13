@@ -19,9 +19,10 @@ use lumen_vm::exec::IcSlot;
 use crate::arith::{self, ArithError};
 use crate::extops::{self, AOp, Cond};
 use crate::heap::{alloc, payload, MethodFn, ObjData, NO_TYPE};
+use crate::objects;
 use crate::runtime::{RtExc, Runtime, VmThread};
 use crate::translate::CilProto;
-use crate::types::FieldId;
+use crate::types::{FieldId, Store};
 use crate::value::{Value, W};
 
 type R<T> = Result<T, Value>;
@@ -219,7 +220,7 @@ impl Lang for Runtime {
     fn cell_get(cell: &Value) -> Value {
         match cell {
             // SAFETY: cells are borrowed mutably only by `cell_set`.
-            Value::Cell(g) => match unsafe { &payload(g).data } {
+            Value::Cell(g) => match unsafe { payload(g).data() } {
                 ObjData::Cell(v) => v.clone(),
                 _ => Value::Null,
             },
@@ -229,7 +230,7 @@ impl Lang for Runtime {
 
     fn cell_set(cell: &Value, v: Value) {
         if let Value::Cell(g) = cell {
-            if let ObjData::Cell(x) = &mut g.borrow_mut().data {
+            if let ObjData::Cell(x) = g.borrow_mut().data_mut() {
                 *x = v;
             }
         }
@@ -244,7 +245,7 @@ impl Lang for Runtime {
     fn callee(v: &Value) -> Callee<'_, Self> {
         if let Value::Func(g) = v {
             // SAFETY: a function object never changes kind; `v` keeps it alive.
-            match unsafe { &payload(g).data } {
+            match unsafe { payload(g).data() } {
                 ObjData::Method(m) => match m.closure.get() {
                     Some(c) => Callee::Closure(c),
                     None => Callee::Other,
@@ -261,7 +262,7 @@ impl Lang for Runtime {
         self.set_th(th);
         let Value::Func(g) = th.slot(call.func).clone() else { unreachable!("call_native on a non-function") };
         // SAFETY: native function objects are immutable.
-        let f = match unsafe { &payload(&g).data } {
+        let f = match unsafe { payload(&g).data() } {
             ObjData::Native(n) => {
                 self.native_name = &*n.name as *const str;
                 n.f
@@ -279,13 +280,10 @@ impl Lang for Runtime {
         let f = th.slot(call.func).clone();
         if let Value::Func(g) = &f {
             // SAFETY: as above.
-            match unsafe { &payload(g).data } {
-                ObjData::Method(m) => {
-                    let closure = self.build_closure(th, m.method, m.body)?;
-                    let _ = m.closure.set(closure);
-                    return Ok(CallOther::Retry { nargs: call.nargs });
-                }
-                _ => {}
+            if let ObjData::Method(m) = unsafe { payload(g).data() } {
+                let closure = self.build_closure(th, m.method, m.body)?;
+                let _ = m.closure.set(closure);
+                return Ok(CallOther::Retry { nargs: call.nargs });
             }
         }
         if let Value::Obj(g) = &f {
@@ -336,6 +334,66 @@ impl Lang for Runtime {
                     Ok(b) => Value::bool(b),
                     Err(_) => return false,
                 }
+            }
+            extops::LDFLD => {
+                let (off, st, from_ptr) = objects::field_parts(i.aux);
+                match r(i.b()) {
+                    Value::Obj(g) if !from_ptr => {
+                        let o = payload(g);
+                        if !o.is_managed() || st == Store::Struct {
+                            return false;
+                        }
+                        objects::load(o.at(off), st)
+                    }
+                    Value::Ptr(p) if from_ptr && *p != 0 && st != Store::Struct => objects::load((*p + off) as *const u8, st),
+                    _ => return false,
+                }
+            }
+            extops::STFLD => {
+                let (off, st, from_ptr) = objects::field_parts(i.aux);
+                if st == Store::Struct {
+                    return false;
+                }
+                match r(i.a()) {
+                    Value::Obj(g) if !from_ptr => {
+                        let o = payload(g);
+                        if !o.is_managed() {
+                            return false;
+                        }
+                        objects::store(o.at(off), st, r(i.b()));
+                    }
+                    Value::Ptr(p) if from_ptr && *p != 0 => objects::store((*p + off) as *mut u8, st, r(i.b())),
+                    _ => return false,
+                }
+                return true;
+            }
+            extops::NULLCHK => return !matches!(r(i.a()), Value::Null | Value::Ptr(0)),
+            extops::LDLEN => match r(i.b()) {
+                Value::Obj(g) if payload(g).is_managed() => Value::NInt(payload(g).len() as i64),
+                _ => return false,
+            },
+            extops::LDELEM => {
+                let st = Store::from_u8(i.aux as u8);
+                let (Value::Obj(g), Some(idx)) = (r(i.b()), r(i.c()).as_integer()) else { return false };
+                let o = payload(g);
+                if !o.is_managed() || st == Store::Struct || idx < 0 || idx as usize >= o.len() {
+                    return false;
+                }
+                objects::load_elem(o, st, idx as usize)
+            }
+            extops::STELEM => {
+                let st = Store::from_u8(i.aux as u8);
+                let (Value::Obj(g), Some(idx)) = (r(i.a()), r(i.b()).as_integer()) else { return false };
+                let o = payload(g);
+                if !o.is_managed() || st == Store::Struct || idx < 0 || idx as usize >= o.len() {
+                    return false;
+                }
+                let v = r(i.c());
+                if i.aux & extops::ELEM_CHECKED != 0 && !v.is_null() {
+                    return false;
+                }
+                objects::store(o.body().add(idx as usize * st.size()), st, v);
+                return true;
             }
             _ => return false,
         };
@@ -392,6 +450,7 @@ impl Lang for Runtime {
                 let v = th.slot(a).clone();
                 self.ts.statics_of(owner).borrow_mut()[slot] = v;
             }
+            op if (extops::range::OBJECTS.0..=extops::range::OBJECTS.1).contains(&op) => self.ext_op(th, i, base)?,
             extops::LDFTN | extops::LDVIRTFTN | extops::NEWDELEGATE => crate::delegates::ext(self, th, cx)?,
             extops::AWAIT | extops::ASYNC_START => return crate::async_rt::ext(self, th, cx),
             op => return Err(self.vm_error(VmError::BadOp(op))),
