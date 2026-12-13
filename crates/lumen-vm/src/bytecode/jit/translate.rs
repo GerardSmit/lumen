@@ -525,8 +525,13 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// Add one reference to the handle at `base + o` (an rc tag's payload).
     fn rc_inc(&mut self, base: V, o: i32) {
-        let rc = self.spec.rc.expect("rc spec");
         let ptr = self.fb.load(PTR_MEM, base, o + PAYLOAD);
+        self.rc_inc_ptr(ptr);
+    }
+
+    /// Add one reference to the counted object at `ptr`.
+    fn rc_inc_ptr(&mut self, ptr: V) {
+        let rc = self.spec.rc.expect("rc spec");
         let (mk, ty) = if rc.wide { (MemKind::I64, Type::I64) } else { (MemKind::I32, Type::I32) };
         let n = self.fb.load(mk, ptr, rc.offset);
         let one = self.fb.iconst(ty, 1);
@@ -1012,6 +1017,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 }
                 self.fb.switch_to_block(join);
             }
+            Op::GetIndex | Op::GetField if self.def_kind(a) == Kind::Num => self.typed_read(pc, insn)?,
             Op::GetIndex if self.get_index_inlines(insn) => self.get_index_inline(pc, insn)?,
             Op::SetIndex if self.set_index_inlines(insn) => self.set_index_inline(pc, insn)?,
             Op::GetIndex if self.get_index_elem_inlines(insn) => self.get_index_elem(pc, insn)?,

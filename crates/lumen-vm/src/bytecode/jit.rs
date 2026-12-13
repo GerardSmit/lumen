@@ -627,9 +627,39 @@ pub struct ProtoJit {
     /// directly, so it is kept until the prototype dies (at most `MAX_COMPILES` per prototype).
     old: RefCell<Vec<Rc<Native>>>,
     hint: hint::Hint,
+    /// `Lang::KIND_FEEDBACK`: per code word, the kinds ([`FB_NUM`] / [`FB_OTHER`]) the
+    /// instruction ending there produced in the interpreter.
+    fb: Box<[Cell<u8>]>,
 }
 
+/// Feedback bits: the instruction produced a number / a value of another kind.
+pub(super) const FB_NUM: u8 = 1;
+pub(super) const FB_OTHER: u8 = 2;
+
 impl ProtoJit {
+    /// The JIT state of a prototype of `words` code words.
+    pub(super) fn new<L: Lang>(words: usize) -> ProtoJit {
+        ProtoJit {
+            fb: if L::KIND_FEEDBACK { vec![Cell::new(0); words].into() } else { Box::default() },
+            ..ProtoJit::default()
+        }
+    }
+
+    /// The kind feedback of the instruction whose last word is at `last`.
+    #[inline(always)]
+    pub(super) fn feedback(&self, last: usize) -> u8 {
+        self.fb.get(last).map_or(0, Cell::get)
+    }
+
+    /// Record that the instruction whose last word is at `last` produced `v`.
+    #[inline(always)]
+    pub(super) fn note_kind<L: Lang>(&self, last: usize, v: &L::Value) {
+        let (Some(spec), Some(c)) = (L::JIT, self.fb.get(last)) else { return };
+        // SAFETY: every value starts with its tag byte (the layout contract).
+        let tag = unsafe { *(v as *const L::Value as *const u8) };
+        c.set(c.get() | if tag == spec.num_tag { FB_NUM } else { FB_OTHER });
+    }
+
     /// Whether native code is installed.
     pub fn has_code(&self) -> bool {
         self.native.borrow().is_some()

@@ -145,6 +145,7 @@ impl Lang for JsLang {
     }
 
     const CALL_RECEIVER: bool = true;
+    const KIND_FEEDBACK: bool = true;
 
     fn jit_ext_reads(p: &lumen_vm::bytecode::Proto<Self>, insn: &Insn) -> Option<[(u8, u8); 2]> {
         const NONE: (u8, u8) = (0, 0);

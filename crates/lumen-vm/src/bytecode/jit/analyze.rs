@@ -137,6 +137,17 @@ pub(crate) fn arith_int<L: Lang>(p: &Proto<L>, spec: &JitSpec, insn: &Insn, kind
     }
 }
 
+/// Whether the read `insn` at `pc` (a `GetIndex` or `GetField`) is taken to produce a number:
+/// it only produced numbers in the interpreter (`Lang::KIND_FEEDBACK`) and neither it nor the
+/// exit after it was widened.
+pub(crate) fn read_typed<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn, widen: &[u32]) -> bool {
+    let next = pc + insn.len as usize;
+    L::KIND_FEEDBACK
+        && p.jit.feedback(next - 1) == super::FB_NUM
+        && widen.binary_search(&(pc as u32)).is_err()
+        && widen.binary_search(&(next as u32)).is_err()
+}
+
 /// The integer `v` holds, if the JIT keeps integers unboxed.
 pub(crate) fn int_const<L: Lang>(spec: &JitSpec, v: &L::Value) -> Option<i64> {
     if L::HAS_INT && spec.int_tag.is_some() {
@@ -533,8 +544,12 @@ fn writes<L: Lang>(
             let k = if op == Op::LoadK { insn.du() } else { insn.aux as usize };
             out.push((a, const_kind::<L>(spec, &p.consts[k])));
         }
+        Op::GetIndex | Op::GetField => {
+            let typed = speculate && read_typed(p, pc, insn, widen);
+            out.push((a, if typed { Kind::Num } else { Kind::Boxed }));
+        }
         Op::GetUpval | Op::GetUpvalCell | Op::NewCell | Op::GetCell | Op::NewClosure | Op::GetGlobal
-        | Op::GetIndex | Op::GetField | Op::Len | Op::Concat => out.push((a, Kind::Boxed)),
+        | Op::Len | Op::Concat => out.push((a, Kind::Boxed)),
         Op::Method => boxed_range(out, a, a + 2),
         Op::Add | Op::Sub | Op::Mul | Op::Div | Op::IDiv | Op::Mod | Op::Pow | Op::AddK | Op::SubK
         | Op::MulK | Op::DivK | Op::IDivK | Op::ModK | Op::PowK | Op::Neg => {

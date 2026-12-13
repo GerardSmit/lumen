@@ -601,6 +601,10 @@ pub trait Lang: Sized + 'static {
     /// semantics": for languages whose closures sit at no fixed offset from the handle. It
     /// must agree with [`Lang::callee`]. `None` uses `CallSpec::closure`.
     const JIT_RESOLVE: Option<unsafe extern "C" fn(*const u8) -> *const u8> = None;
+    /// The interpreter records, per `GetIndex` / `GetField`, whether the values read were
+    /// numbers; native code then keeps the result of a read that only produced numbers
+    /// unboxed, behind a guard that exits to the interpreter (needs [`Lang::JIT`]).
+    const KIND_FEEDBACK: bool = false;
     /// The fast forms of the frame hooks native code calls at direct calls and returns (see
     /// [`FrameLeaves`]); `None` runs `frame_enter` / `frame_leave` through helpers.
     const JIT_FRAME: Option<FrameLeaves> = None;
