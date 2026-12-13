@@ -599,7 +599,8 @@ pub enum Int64Op {
 pub struct ExtStore {
     /// `slot(fb, lang, proto, pc, miss)`: the address of the VM value the op overwrites, every
     /// guard branching to `miss` and nothing written; `None`, emitting nothing, when the op has
-    /// nothing to inline. Native code stores there only over a value that needs no release.
+    /// nothing to inline. Native code releases the old value inline, taking the helper instead when
+    /// that would drop it.
     pub slot: for<'f> fn(
         &mut lumen_codegen::FunctionBuilder<'f>,
         lumen_codegen::Value,

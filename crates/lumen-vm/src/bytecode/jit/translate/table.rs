@@ -1186,7 +1186,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// `GetField a, b, k` through the language's emitter: the value it finds copied into `R(a)`.
     pub(super) fn slot_field_get(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
         let fs = L::JIT_SLOT_FIELD.ok_or("no slot field spec")?;
-        let rc = self.spec.rc.ok_or("no rc spec")?;
+        self.spec.rc.ok_or("no rc spec")?;
         let (a, b) = (insn.a(), insn.b());
         let cells = self.p.ic(insn.ic()) as *const std::cell::Cell<L::Ic>;
         let name = &self.p.consts[insn.k()] as *const L::Value as *const u8;
@@ -1199,24 +1199,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             return self.generic(pc, insn);
         };
         let join = self.fb.create_block();
-        let vt = self.fb.load(MemKind::I32U8, at, 0);
-        let copy = self.fb.create_block();
-        let other = self.fb.create_block();
-        let triv = self.in_mask(self.spec.trivial, vt);
-        self.fb.brif(triv, copy, &[], other, &[]);
-        self.fb.switch_to_block(other);
-        let is_rc = self.in_mask(rc.tags, vt);
-        self.guard_or(is_rc, slow);
-        self.rc_inc(at, 0);
-        self.fb.jump(copy, &[]);
-        self.fb.switch_to_block(copy);
-        let w0 = self.fb.load(MemKind::I64, at, 0);
-        let w1 = self.fb.load(MemKind::I64, at, 8);
-        self.drop_reg(a);
-        let s = self.slots();
-        self.fb.store(MemKind::I64, s, w0, Self::roff(a));
-        self.fb.store(MemKind::I64, s, w1, Self::roff(a) + 8);
-        self.fb.jump(join, &[]);
+        self.value_to(a, at, MemFlags::DEFAULT, slow, join);
 
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
@@ -1233,7 +1216,6 @@ impl<L: Lang> Tr<'_, '_, L> {
     pub(super) fn slot_field_set(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
         let fs = L::JIT_SLOT_FIELD.ok_or("no slot field spec")?;
         let set = fs.set.ok_or("no slot field store")?;
-        let rc = self.spec.rc.ok_or("no rc spec")?;
         let (a, b) = (insn.a(), insn.b());
         let cells = self.p.ic(insn.ic()) as *const std::cell::Cell<L::Ic>;
         let name = &self.p.consts[insn.k()] as *const L::Value as *const u8;
@@ -1245,8 +1227,27 @@ impl<L: Lang> Tr<'_, '_, L> {
             return self.generic(pc, insn);
         };
         let join = self.fb.create_block();
-        let o0 = self.fb.load(MemKind::I64, at, 0);
-        let o1 = self.fb.load(MemKind::I64, at, 8);
+        self.value_store(a, at, MemFlags::DEFAULT, slow)?;
+        self.fb.jump(join, &[]);
+
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        self.generic(pc, insn)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
+        Ok(())
+    }
+
+    /// A clone of `R(a)` stored over the VM value at `at` (accessed with flags `fl`), whose
+    /// release is a decrement; to `slow`, nothing written, when it would drop the old value or
+    /// either value is neither trivial nor a counted handle.
+    pub(super) fn value_store(&mut self, a: usize, at: V, fl: MemFlags, slow: Block) -> Result<(), String> {
+        let rc = self.spec.rc.ok_or("no rc spec")?;
+        let done = self.fb.create_block();
+        let o0 = self.fb.load_with(MemKind::I64, at, 0, fl);
+        let o1 = self.fb.load_with(MemKind::I64, at, 8, fl);
         let m = self.i64c(0xff);
         let ot = self.fb.binary(BinaryOp::Band, o0, m);
         let ot = self.fb.convert(ConvOp::Wrap, Type::I32, ot);
@@ -1278,21 +1279,21 @@ impl<L: Lang> Tr<'_, '_, L> {
         match (self.var(a), self.kind(a)) {
             (Some(var), Kind::Num) => {
                 let v = self.fb.use_var(var);
-                self.fb.store(MemKind::F64, at, v, PAYLOAD);
+                self.fb.store_with(MemKind::F64, at, v, PAYLOAD, fl);
                 let t = self.i32c(self.spec.num_tag as i64);
-                self.fb.store(MemKind::I32U8, at, t, 0);
+                self.fb.store_with(MemKind::I32U8, at, t, 0, fl);
             }
             (Some(var), Kind::Int) => {
                 let v = self.fb.use_var(var);
-                self.fb.store(MemKind::I64, at, v, PAYLOAD);
+                self.fb.store_with(MemKind::I64, at, v, PAYLOAD, fl);
                 let t = self.i32c(self.int_tag() as i64);
-                self.fb.store(MemKind::I32U8, at, t, 0);
+                self.fb.store_with(MemKind::I32U8, at, t, 0, fl);
             }
             (Some(var), Kind::Bool) => {
                 let v = self.fb.use_var(var);
-                self.fb.store(MemKind::I32U8, at, v, BOOL);
+                self.fb.store_with(MemKind::I32U8, at, v, BOOL, fl);
                 let t = self.i32c(<L::Value as VmValue>::BOOL_TAG as i64);
-                self.fb.store(MemKind::I32U8, at, t, 0);
+                self.fb.store_with(MemKind::I32U8, at, t, 0, fl);
             }
             (None, _) => {
                 let t = self.tag(a);
@@ -1313,30 +1314,24 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let s = self.slots();
                 let w0 = self.fb.load(MemKind::I64, s, Self::roff(a));
                 let w1 = self.fb.load(MemKind::I64, s, Self::roff(a) + 8);
-                self.fb.store(MemKind::I64, at, w0, 0);
-                self.fb.store(MemKind::I64, at, w1, 8);
+                self.fb.store_with(MemKind::I64, at, w0, 0, fl);
+                self.fb.store_with(MemKind::I64, at, w1, 8, fl);
             }
             _ => return Err(format!("register {a}: no inline field store")),
         }
         let dec = self.fb.create_block();
-        self.fb.brif(was_rc, dec, &[], join, &[]);
+        self.fb.brif(was_rc, dec, &[], done, &[]);
         self.fb.switch_to_block(dec);
         let optr = if PTR == Type::I64 { o1 } else { self.fb.convert(ConvOp::Wrap, PTR, o1) };
         let n = self.fb.load_with(mk, optr, rc.offset, MemFlags::new(RC_CLASS));
         let one = self.fb.iconst(ty, 1);
         let n1 = self.fb.binary(BinaryOp::Isub, n, one);
         self.fb.store_with(mk, optr, n1, rc.offset, MemFlags::new(RC_CLASS));
-        self.fb.jump(join, &[]);
-
-        self.fb.switch_to_block(slow);
-        self.fb.mark_cold();
-        self.generic(pc, insn)?;
-        if !self.fb.is_filled() {
-            self.fb.jump(join, &[]);
-        }
-        self.fb.switch_to_block(join);
+        self.fb.jump(done, &[]);
+        self.fb.switch_to_block(done);
         Ok(())
     }
+
 }
 
 const _: () = assert!(VS == 16);

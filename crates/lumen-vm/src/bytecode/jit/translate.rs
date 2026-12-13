@@ -2003,8 +2003,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         Ok(())
     }
 
-    /// An [`ExtJit::Store`]: `R(a)` moved over the value the language addresses when that
-    /// needs no release and `R(a)` holds a trivial value or a counted handle; else the helper.
+    /// An [`ExtJit::Store`]: `R(a)` moved over the value the language addresses
+    /// ([`Tr::value_store`], then the register released); else the helper.
     fn ext_store(&mut self, pc: usize, insn: &Insn, a: usize, store: super::ExtStore) -> Result<(), String> {
         let writes = Some((a as u8, 1));
         if a >= self.n() {
@@ -2018,17 +2018,8 @@ impl<L: Lang> Tr<'_, '_, L> {
             return self.ext_call(pc, insn, writes, None);
         };
         let join = self.fb.create_block();
-        let old = self.fb.load_with(MemKind::I32U8, at, 0, store.flags);
-        let plain = self.in_mask(self.spec.trivial, old);
-        self.guard_or(plain, slow);
-        let t = self.tag(a);
-        let movable = self.in_mask(self.spec.trivial | self.spec.rc.map_or(0, |rc| rc.tags), t);
-        self.guard_or(movable, slow);
-        let s = self.slots();
-        let w0 = self.fb.load(MemKind::I64, s, Self::roff(a));
-        let w1 = self.fb.load(MemKind::I64, s, Self::roff(a) + 8);
-        self.fb.store_with(MemKind::I64, at, w0, 0, store.flags);
-        self.fb.store_with(MemKind::I64, at, w1, 8, store.flags);
+        self.value_store(a, at, store.flags, slow)?;
+        self.drop_reg(a);
         self.store_tag(a, self.spec.nil_tag);
         self.fb.jump(join, &[]);
         self.fb.switch_to_block(slow);
@@ -2042,7 +2033,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
     /// A clone of the VM value at `at` (loaded with flags `fl`, borrowed) into boxed `R(a)`,
     /// then to `join`: trivial values and counted handles; anything else to `slow`.
-    fn value_to(&mut self, a: usize, at: V, fl: MemFlags, slow: Block, join: Block) {
+    pub(super) fn value_to(&mut self, a: usize, at: V, fl: MemFlags, slow: Block, join: Block) {
         let t = self.fb.load_with(MemKind::I32U8, at, 0, fl);
         let triv = self.in_mask(self.spec.trivial, t);
         let copy = self.fb.create_block();
@@ -2062,9 +2053,10 @@ impl<L: Lang> Tr<'_, '_, L> {
             None => self.fb.jump(slow, &[]),
         }
         self.fb.switch_to_block(copy);
-        self.drop_reg(a);
+        // Read before the release, which may free what holds the value.
         let w0 = self.fb.load_with(MemKind::I64, at, 0, fl);
         let w1 = self.fb.load_with(MemKind::I64, at, 8, fl);
+        self.drop_reg(a);
         let s = self.slots();
         self.fb.store(MemKind::I64, s, w0, Self::roff(a));
         self.fb.store(MemKind::I64, s, w1, Self::roff(a) + 8);
