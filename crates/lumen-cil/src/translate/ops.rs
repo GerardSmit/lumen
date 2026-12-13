@@ -261,22 +261,6 @@ impl Translator<'_> {
         self.cond_jump_truth(target, scratch, true)
     }
 
-    pub(super) fn call(&mut self, token: cildec::Token) -> Result<()> {
-        let target = self.rt.ts.resolve_callee(self.asm, token)?;
-        let (sig, sig_asm, func) = match target {
-            CallTarget::Method(m) => {
-                let md = self.rt.ts.method(m);
-                (md.sig.clone(), md.asm, (format!("fn:{}", m.0), self.rt.method_value(m)))
-            }
-            CallTarget::Icall { key, sig } => {
-                let v = self.rt.icall_value(&key).ok_or_else(|| format!("missing internal call {key}"))?;
-                (sig, self.asm, (format!("icall:{key}"), v))
-            }
-        };
-        let ret = if sig.returns_value() { Some(kind_of(self.rt, sig_asm, &sig.ret)?) } else { None };
-        self.emit_call(sig.arg_count(), func, ret)
-    }
-
     /// The call window of a call of `func` with the top `n` stack entries as arguments.
     pub(super) fn emit_call(&mut self, n: usize, func: (String, Value), ret: Option<Kind>) -> Result<()> {
         let mut args = Vec::with_capacity(n);
@@ -399,8 +383,9 @@ impl Translator<'_> {
                 let Operand::String(t) = ins.operand else { return Err("bad ldstr operand".into()) };
                 let asm = self.rt.ts.universe.get(self.asm).clone();
                 let s = asm.user_string(t);
+                let v = self.rt.intern(&s).map_err(|_| "System.String is not available".to_string())?;
                 let r = self.push_slot(Kind::Ref)?;
-                self.load_const(r, format!("str:{s}"), Value::string(s));
+                self.load_const(r, format!("str:{s}"), v);
             }
             Dup => {
                 let top = *self.stack.last().ok_or("dup on an empty stack")?;
@@ -419,7 +404,7 @@ impl Translator<'_> {
             Call => {
                 let Operand::Method(t) = ins.operand else { return Err("bad call operand".into()) };
                 if !self.p15_call(i, t)? {
-                    self.call(t)?
+                    self.call_site(t, super::objects::CallMode::Call)?
                 }
             }
             Ret => {
@@ -549,8 +534,12 @@ impl Translator<'_> {
             Endfilter => self.endfilter()?,
             Throw => self.throw()?,
             Rethrow => self.rethrow(i)?,
-            Ldftn | Ldvirtftn | Newobj | Callvirt => self.p15(ins)?,
-            other => return Err(format!("IL opcode {} is not supported yet", other.name())),
+            Ldftn | Ldvirtftn | Newobj | Callvirt if self.p15(ins)? => {}
+            other => {
+                if !self.object_insn(i, ins)? {
+                    return Err(format!("IL opcode {} is not supported yet", other.name()));
+                }
+            }
         }
         Ok(())
     }

@@ -13,6 +13,7 @@ pub mod generics;
 pub mod heap;
 pub mod lang;
 pub mod metadata;
+pub mod objects;
 pub mod runtime;
 pub mod translate;
 pub mod types;

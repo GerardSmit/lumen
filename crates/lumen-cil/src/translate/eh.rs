@@ -243,6 +243,7 @@ impl Translator<'_> {
     pub(super) fn throw(&mut self) -> Result<()> {
         let (_e, r) = self.pop()?;
         self.b.ext(extops::THROW, r, 0, 0);
+        self.b.abc(Op::Return, 0, 1, 0);
         self.last_def = None;
         self.stack.clear();
         self.reachable = false;
@@ -259,6 +260,7 @@ impl Translator<'_> {
             .ok_or("rethrow outside a catch block")?;
         let reg = region.exc_reg;
         self.b.ext(extops::RETHROW, reg, 0, 0);
+        self.b.abc(Op::Return, 0, 1, 0);
         self.last_def = None;
         self.stack.clear();
         self.reachable = false;

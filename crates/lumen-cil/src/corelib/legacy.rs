@@ -51,7 +51,7 @@ pub fn lookup(key: &str) -> Option<NativeEntry> {
 fn text(v: &Value) -> String {
     match v {
         Value::Str(s) => s.as_str().to_string(),
-        _ => String::new(),
+        v => crate::objects::text_of(v).unwrap_or_default(),
     }
 }
 

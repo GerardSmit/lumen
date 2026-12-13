@@ -134,12 +134,13 @@ impl Translator<'_> {
     }
 
     /// `ldftn`, `ldvirtftn`, `newobj` of a delegate and `callvirt` of its `Invoke`.
-    pub(super) fn p15(&mut self, ins: &Instruction) -> Result<()> {
+    pub(super) fn p15(&mut self, ins: &Instruction) -> Result<bool> {
         let Operand::Method(t) = ins.operand else { return Err("bad method operand".into()) };
         match ins.opcode {
             OpCode::Ldftn => {
                 let (tag, payload) = match self.rt.ts.resolve_callee(self.asm, t)? {
                     Callee::Method(m) => (delegates::LDFTN_METHOD, m.0),
+                    Callee::ArrayMethod { .. } => return Err("ldftn of an array method".into()),
                     Callee::Icall { key, .. } => {
                         let v = self.rt.icall_value(&key).ok_or_else(|| format!("missing internal call {key}"))?;
                         match self.rt.native_fnptr(v) {
@@ -153,42 +154,40 @@ impl Translator<'_> {
                 self.b.ext(extops::LDFTN, r, tag, 0);
                 self.b.aux(payload);
                 self.def_end(s, r);
-                Ok(())
+                Ok(true)
             }
             OpCode::Ldvirtftn => {
                 let Callee::Method(m) = self.rt.ts.resolve_callee(self.asm, t)? else { return Err("ldvirtftn of an internal call".into()) };
                 let (_e, obj) = self.pop()?;
                 let r = self.push_slot(Kind::NI)?;
                 self.ext2(extops::LDVIRTFTN, r, obj, 0, m.0);
-                Ok(())
+                Ok(true)
             }
             OpCode::Newobj => {
-                let Callee::Method(m) = self.rt.ts.resolve_callee(self.asm, t)? else { return Err("newobj of an internal call is not supported yet (P1-1)".into()) };
+                let Callee::Method(m) = self.rt.ts.resolve_callee(self.asm, t)? else { return Ok(false) };
                 let md = self.rt.ts.method(m);
                 let owner = md.owner;
                 if !md.is_ctor() || !self.rt.is_delegate_type(owner) {
-                    return Err(format!("newobj of {} is not supported yet (P1-1)", self.rt.ts.method_name(m)));
+                    return Ok(false);
                 }
                 let (_p, ptr) = self.pop()?;
                 let (_o, target) = self.pop()?;
                 let r = self.push_slot(Kind::Ref)?;
                 self.ext2(extops::NEWDELEGATE, r, target, ptr, owner.0);
-                Ok(())
+                Ok(true)
             }
             OpCode::Callvirt => {
-                let Callee::Method(m) = self.rt.ts.resolve_callee(self.asm, t)? else { return Err("callvirt of an internal call is not supported yet (P1-1)".into()) };
+                let Callee::Method(m) = self.rt.ts.resolve_callee(self.asm, t)? else { return Ok(false) };
                 let md = self.rt.ts.method(m);
-                if !self.rt.is_delegate_type(md.owner) {
-                    return Err(format!("callvirt {} is not supported yet (P1-1)", self.rt.ts.method_name(m)));
-                }
-                if &*md.name != "Invoke" {
-                    return self.call(t);
+                if !self.rt.is_delegate_type(md.owner) || &*md.name != "Invoke" {
+                    return Ok(false);
                 }
                 let (sig, sig_asm) = (md.sig.clone(), md.asm);
                 let ret = if sig.returns_value() { Some(kind_of(self.rt, sig_asm, &sig.ret)?) } else { None };
-                self.emit_invoke(sig.arg_count(), ret)
+                self.emit_invoke(sig.arg_count(), ret)?;
+                Ok(true)
             }
-            other => Err(format!("IL opcode {} is not supported yet", other.name())),
+            _ => Ok(false),
         }
     }
 

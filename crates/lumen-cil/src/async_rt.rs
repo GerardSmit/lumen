@@ -68,7 +68,7 @@ use std::rc::Rc;
 use lumen_vm::bytecode::{Builder, ExtCtx, ExtFlow, Op, Proto};
 use lumen_vm::exec::{Coroutine, Resume, Suspend};
 
-use crate::heap::{alloc, alloc_instance, payload, MethodFn, NativeFn, ObjData, NO_TYPE};
+use crate::heap::{alloc, payload, MethodFn, NativeFn, ObjData, NO_TYPE};
 use crate::metadata::{AsmId, SigType};
 use crate::runtime::{RtExc, Runtime, VmThread};
 use crate::translate::CilProto;
@@ -295,7 +295,7 @@ fn resume(rt: &mut Runtime, op: &Rc<AsyncOp>, signal: Resume<Value>) -> R<()> {
 /// Translate a method value that has not run yet: a coroutine starts on a built closure.
 fn ensure_built(rt: &mut Runtime, f: &Value) -> R<()> {
     if let Value::Func(g) = f {
-        if let ObjData::Method(m) = unsafe { &payload(g).data } {
+        if let ObjData::Method(m) = unsafe { payload(g).data() } {
             if m.closure.get().is_none() {
                 let th = rt.th;
                 // SAFETY: `th` is the thread the caller runs on; the translation nests on it.
@@ -408,20 +408,17 @@ pub struct CoreTasks;
 
 fn type_of(rt: &mut Runtime, v: &Value) -> R<TypeId> {
     match v {
-        Value::Obj(g) => Ok(unsafe { payload(g).ty }),
+        Value::Obj(g) => Ok(unsafe { payload(g).type_id() }),
         _ => Err(rt.exc(RtExc::NullReference)),
     }
 }
 
 fn field(rt: &mut Runtime, v: &Value, name: &str) -> R<Value> {
     let ty = type_of(rt, v)?;
-    let (_, names) = rt.ts.instance_fields_by_name(ty);
+    let names = rt.ts.instance_field_auxes(ty).map_err(|e| rt.exc(RtExc::InvalidProgram(e)))?;
     let i = *names.get(name).ok_or_else(|| rt.exc(RtExc::InvalidProgram(format!("{} has no field {name}", rt.ts.ty(ty).name))))?;
     let Value::Obj(g) = v else { return Ok(Value::Null) };
-    Ok(match unsafe { &payload(g).data } {
-        ObjData::Fields(f) => f.get(i).cloned().unwrap_or_default(),
-        _ => Value::Null,
-    })
+    Ok(crate::objects::read_field(g, i))
 }
 
 fn call_named(rt: &mut Runtime, ty: TypeId, name: &str, params: usize, args: &[Value]) -> R<Value> {
@@ -456,8 +453,7 @@ impl CoreTasks {
     }
     fn new_task(rt: &mut Runtime, shape: &Shape) -> R<Value> {
         let ty = Self::task_type(rt, shape)?;
-        let (defaults, _) = rt.ts.instance_fields_by_name(ty);
-        let t = Value::Obj(alloc_instance(ty, defaults));
+        let t = rt.new_object(ty)?;
         call_named(rt, ty, ".ctor", 0, std::slice::from_ref(&t))?;
         Ok(t)
     }
@@ -525,7 +521,7 @@ impl Tasks for CoreTasks {
 
 fn op_trampoline(rt: &mut Runtime, a: &[Value]) -> R<Value> {
     if let Value::Obj(g) = &a[0] {
-        if let ObjData::Op(f) = unsafe { &payload(g).data } {
+        if let ObjData::Op(f) = unsafe { payload(g).data() } {
             let f = f.clone();
             return f(rt, &a[1..]);
         }

@@ -24,9 +24,9 @@
 //! can cross a delegate call. A multicast delegate runs its list in a native loop; the result is
 //! the last one's.
 //!
-//! CoreLib keeps the invocation list as a `Wrapper[]` (an array of structs). Until the object and
-//! value-type areas provide those, the list is an internal object holding the delegates in order
-//! (`ObjData::Fields` of an untyped object) and the CoreLib members that read it
+//! CoreLib keeps the invocation list as a `Wrapper[]` (an array of structs). Until the
+//! value-type area provides those, the list is an `object[]` holding the delegates in order
+//! and the CoreLib members that read it
 //! (`CombineImpl`, `RemoveImpl`, `Equals`, `HasSingleTarget`, `Target`, `TryGetAt`) are replaced by
 //! natives ([`replacement`]). `GetInvocationList` and `GetHashCode` of a multicast delegate still
 //! run CoreLib code and need the real array.
@@ -42,7 +42,9 @@ use std::rc::Rc;
 use lumen_vm::bytecode::{CallOther, NativeCall};
 use lumen_vm::heap::Gc;
 
-use crate::heap::{alloc, alloc_instance, payload, NativeEntry, Obj, ObjData, NO_TYPE};
+use crate::heap::{alloc, payload, NativeEntry, Obj, ObjData, NO_TYPE};
+use crate::objects::{load_elem, read_field, write_field};
+use crate::types::Store;
 use crate::runtime::{RtExc, Runtime, VmThread};
 use crate::types::{MethodId, MethodImpl, TypeId, TypeKind};
 use crate::value::Value;
@@ -103,12 +105,11 @@ impl FnPtr {
 
 /// Where each delegate field lives in an instance of one delegate type.
 pub struct Layout {
-    pub defaults: Vec<Value>,
-    pub target: usize,
-    pub method_ptr: usize,
-    pub method_ptr_aux: usize,
-    pub list: usize,
-    pub count: usize,
+    pub target: u32,
+    pub method_ptr: u32,
+    pub method_ptr_aux: u32,
+    pub list: u32,
+    pub count: u32,
 }
 
 #[derive(Default)]
@@ -140,7 +141,7 @@ impl Runtime {
         if let Some(l) = self.dl.layouts.get(&ty) {
             return Ok(l.clone());
         }
-        let (defaults, named) = self.ts.instance_fields_by_name(ty);
+        let named = self.ts.instance_field_auxes(ty)?;
         let slot = |n: &str| {
             named.get(n).copied().ok_or_else(|| {
                 let mut have: Vec<&String> = named.keys().collect();
@@ -154,7 +155,6 @@ impl Runtime {
             method_ptr_aux: slot("_methodPtrAux")?,
             list: slot("_helperObject")?,
             count: slot("_extraData")?,
-            defaults,
         });
         self.dl.layouts.insert(ty, l.clone());
         Ok(l)
@@ -165,20 +165,12 @@ impl Runtime {
     }
 }
 
-fn field_of(g: &Gc<Obj>, i: usize) -> Value {
-    // SAFETY: instance fields are only written through `set_field`, never while borrowed.
-    match unsafe { &payload(g).data } {
-        ObjData::Fields(f) => f.get(i).cloned().unwrap_or_default(),
-        _ => Value::Null,
-    }
+fn field_of(g: &Gc<Obj>, i: u32) -> Value {
+    read_field(g, i)
 }
 
-fn set_field(g: &Gc<Obj>, i: usize, v: Value) {
-    if let ObjData::Fields(f) = &mut g.borrow_mut().data {
-        if let Some(s) = f.get_mut(i) {
-            *s = v;
-        }
-    }
+fn set_field(g: &Gc<Obj>, i: u32, v: Value) {
+    write_field(g, i, &v)
 }
 
 fn ptr_of(v: &Value) -> i64 {
@@ -191,7 +183,10 @@ fn ptr_of(v: &Value) -> i64 {
 /// A delegate object of type `ty`.
 fn raw_delegate(rt: &mut Runtime, ty: TypeId) -> R<(Gc<Obj>, Rc<Layout>)> {
     let l = rt.delegate_layout(ty).map_err(|e| rt.delegate_fail(e))?;
-    Ok((alloc_instance(ty, l.defaults.clone()), l))
+    match rt.new_object(ty)? {
+        Value::Obj(g) => Ok((g, l)),
+        _ => Err(rt.exc(RtExc::NullReference)),
+    }
 }
 
 /// `new D(target, ptr)`: the delegate `newobj` builds from the `object` and function pointer on
@@ -265,16 +260,17 @@ pub fn virtual_target(rt: &mut Runtime, ty: TypeId, m: MethodId) -> MethodId {
 /// The delegates of a multicast delegate's invocation list, or the delegate itself.
 fn invocation_items(rt: &mut Runtime, d: &Value) -> Vec<Value> {
     let Value::Obj(g) = d else { return Vec::new() };
-    let ty = unsafe { payload(g).ty };
+    let ty = unsafe { payload(g).type_id() };
     let Ok(l) = rt.delegate_layout(ty) else { return vec![d.clone()] };
     if FnPtr::decode(ptr_of(&field_of(g, l.method_ptr))) != Some(FnPtr::Multicast) {
         return vec![d.clone()];
     }
     match field_of(g, l.list) {
-        Value::Obj(list) => match unsafe { &payload(&list).data } {
-            ObjData::Fields(items) => items.to_vec(),
-            _ => Vec::new(),
-        },
+        Value::Obj(list) => {
+            // SAFETY: the list is the `object[]` `multicast_of` built.
+            let o = unsafe { payload(&list) };
+            (0..o.len()).map(|i| unsafe { load_elem(o, Store::Ref, i) }).collect()
+        }
         _ => Vec::new(),
     }
 }
@@ -286,19 +282,20 @@ fn multicast_of(rt: &mut Runtime, like: &Value, items: Vec<Value>) -> R<Value> {
         _ => {}
     }
     let Value::Obj(src) = like else { return Err(rt.exc(RtExc::NullReference)) };
-    let ty = unsafe { payload(src).ty };
+    let ty = unsafe { payload(src).type_id() };
     let (d, l) = raw_delegate(rt, ty)?;
+    let list = rt.new_object_array(&items)?;
     set_field(&d, l.method_ptr, FnPtr::Multicast.value());
     set_field(&d, l.method_ptr_aux, FnPtr::Invoke.value());
     set_field(&d, l.count, Value::NInt(items.len() as i64));
-    set_field(&d, l.list, Value::Obj(alloc(NO_TYPE, ObjData::Fields(items.into_boxed_slice()))));
+    set_field(&d, l.list, list);
     Ok(Value::Obj(d))
 }
 
 /// Whether two single-cast delegates call the same method on the same target.
 fn same_call(rt: &mut Runtime, a: &Value, b: &Value) -> bool {
     let (Value::Obj(x), Value::Obj(y)) = (a, b) else { return false };
-    let (tx, ty) = unsafe { (payload(x).ty, payload(y).ty) };
+    let (tx, ty) = unsafe { (payload(x).type_id(), payload(y).type_id()) };
     if tx != ty {
         return false;
     }
@@ -350,7 +347,7 @@ fn multicast_equals(rt: &mut Runtime, a: &[Value]) -> R<Value> {
 
 fn single_target(rt: &mut Runtime, d: &Value) -> Value {
     let Value::Obj(g) = d else { return Value::Null };
-    let ty = unsafe { payload(g).ty };
+    let ty = unsafe { payload(g).type_id() };
     let Ok(l) = rt.delegate_layout(ty) else { return Value::Null };
     if ptr_of(&field_of(g, l.method_ptr_aux)) == 0 {
         field_of(g, l.target)
@@ -382,7 +379,7 @@ fn not_supported(rt: &mut Runtime, _: &[Value]) -> R<Value> {
 
 fn runtime_ctor(rt: &mut Runtime, a: &[Value]) -> R<Value> {
     let Value::Obj(this) = &a[0] else { return Err(rt.exc(RtExc::NullReference)) };
-    let ty = unsafe { payload(this).ty };
+    let ty = unsafe { payload(this).type_id() };
     let target = a.get(1).cloned().unwrap_or_default();
     let ptr = ptr_of(a.get(2).unwrap_or(&Value::Null));
     let built = new_delegate(rt, ty, target, ptr)?;
@@ -433,7 +430,7 @@ fn invoke_native(rt: &mut Runtime, a: &[Value]) -> R<Value> {
 /// `callvirt D::Invoke` (and any call of a delegate object): rewrite the call window to call the
 /// delegate's method, or run a multicast list.
 pub fn invoke(rt: &mut Runtime, th: &mut VmThread, call: NativeCall, d: Gc<Obj>) -> R<CallOther> {
-    let ty = unsafe { payload(&d).ty };
+    let ty = unsafe { payload(&d).type_id() };
     if ty == NO_TYPE {
         return invoke_op(rt, th, call, &d);
     }
@@ -473,7 +470,7 @@ pub fn invoke(rt: &mut Runtime, th: &mut VmThread, call: NativeCall, d: Gc<Obj>)
 /// A call of an `ObjData::Op` object: a closure the runtime itself made, called with the window's
 /// arguments.
 fn invoke_op(rt: &mut Runtime, th: &mut VmThread, call: NativeCall, d: &Gc<Obj>) -> R<CallOther> {
-    let f = match unsafe { &payload(d).data } {
+    let f = match unsafe { payload(d).data() } {
         ObjData::Op(f) => f.clone(),
         _ => return Err(rt.exc(RtExc::InvalidProgram("a value of type object is not callable".into()))),
     };
@@ -495,7 +492,7 @@ pub fn ext(rt: &mut Runtime, th: &mut VmThread, cx: lumen_vm::bytecode::ExtCtx<'
         },
         extops::LDVIRTFTN => match th.slot(base + i.b()).clone() {
             Value::Obj(g) => {
-                let ty = unsafe { payload(&g).ty };
+                let ty = unsafe { payload(&g).type_id() };
                 FnPtr::Method(virtual_target(rt, ty, MethodId(i.aux))).value()
             }
             Value::Null => return Err(rt.exc(RtExc::NullReference)),
@@ -550,7 +547,7 @@ mod tests {
     }
 
     fn n_closed(rt: &mut Runtime, a: &[Value]) -> R<Value> {
-        rt.write_out(&format!("closed over {:?} with {}\n", a[0], a.len() - 1));
+        rt.write_out(&format!("closed over {:?} with {}\n", crate::objects::text_of(&a[0]), a.len() - 1));
         Ok(Value::Null)
     }
 
@@ -588,10 +585,10 @@ mod tests {
         assert_eq!(call(&mut rt, &d, &[Value::i4(3), Value::i4(4)]).unwrap().as_i4(), Some(7));
 
         let closed = native(&mut rt, n_closed);
-        let target = Value::str("self");
+        let target = rt.intern("self").unwrap();
         let d = new_delegate(&mut rt, action, target, closed).unwrap();
         call(&mut rt, &d, &[Value::i4(1), Value::i4(2)]).unwrap();
-        assert_eq!(&*out.borrow(), "closed over \"self\" with 2\n");
+        assert_eq!(&*out.borrow(), "closed over Some(\"self\") with 2\n");
 
         let err = call(&mut rt, &Value::Null, &[]).unwrap_err();
         assert!(rt.exception_text(&err).contains("NullReference"));
@@ -638,8 +635,7 @@ mod tests {
         let ctor = rt.ts.method_named(action, ".ctor", 2).expect("Action..ctor");
         let begin = rt.ts.method_named(action, "BeginInvoke", 2).expect("Action.BeginInvoke");
         let (ctor_fn, begin_fn) = (rt.method_value(ctor), rt.method_value(begin));
-        let (defaults, _) = rt.ts.instance_fields_by_name(action);
-        let this = Value::Obj(alloc_instance(action, defaults));
+        let this = rt.new_object(action).unwrap();
         let one = native(&mut rt, n_one);
         call(&mut rt, &ctor_fn, &[this.clone(), Value::Null, Value::NInt(one)]).unwrap();
         call(&mut rt, &this, &[]).unwrap();

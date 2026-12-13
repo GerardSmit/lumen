@@ -20,6 +20,7 @@ mod legacy;
 pub mod math;
 pub mod mem;
 pub mod natives;
+pub mod objects;
 pub mod span;
 pub mod sysnative;
 pub mod text;
@@ -42,5 +43,11 @@ pub fn set_legacy_console(on: bool) {
 /// overrides it. Methods the framework implements as internal calls are not here: they resolve
 /// through [`natives`].
 pub fn lookup(key: &str) -> Option<NativeEntry> {
-    if legacy_console() { legacy::lookup(key) } else { None }.or_else(|| crate::exceptions::lookup(key))
+    legacy_console().then(|| legacy::lookup(key)).flatten().or_else(|| objects::lookup(key)).or_else(|| crate::exceptions::lookup(key))
+}
+
+/// The native that replaces the virtual framework method `key`; it is reached only through a
+/// vtable or an interface map, never bound at a call site.
+pub fn replacement(key: &str) -> Option<NativeEntry> {
+    objects::replacement(key)
 }

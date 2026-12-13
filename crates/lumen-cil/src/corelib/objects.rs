@@ -1,0 +1,284 @@
+//! Natives of the object model: the parts of `System.Object`, `System.String`, `System.Array`,
+//! `System.Type` and `System.ValueType` whose managed bodies need runtime support (type objects,
+//! identity hash codes, the string and array layouts). They run on the layouts of `heap.rs`, so
+//! the rest of CoreLib's managed code can use them unchanged.
+//!
+//! [`lookup`] is the table for non-virtual and static methods (what call sites and CoreLib IL
+//! reach by name); [`replacement`] is for virtual methods, which are only reached through a
+//! vtable and so must not be bound at the call site.
+
+use crate::heap::NativeEntry;
+use crate::objects::{chars_of, obj_of};
+use crate::runtime::{RtExc, Runtime};
+use crate::types::method_table::Shape;
+use crate::types::TypeKind;
+use crate::value::Value;
+
+type R = Result<Value, Value>;
+
+fn str_arg(rt: &mut Runtime, v: &Value) -> Result<Vec<u16>, Value> {
+    match chars_of(v) {
+        Some(c) => Ok(c.to_vec()),
+        None => rt.null_ref(),
+    }
+}
+
+fn int_arg(v: &Value) -> i64 {
+    v.as_integer().unwrap_or(0)
+}
+
+fn concat(rt: &mut Runtime, parts: &[Value]) -> R {
+    let mut out: Vec<u16> = Vec::new();
+    for p in parts {
+        if let Some(c) = chars_of(p) {
+            out.extend_from_slice(c);
+        }
+    }
+    rt.new_string_u16(&out)
+}
+
+fn substring(rt: &mut Runtime, s: &Value, start: i64, len: Option<i64>) -> R {
+    let c = str_arg(rt, s)?;
+    let n = c.len() as i64;
+    let len = len.unwrap_or(n - start);
+    if start < 0 || len < 0 || start > n || start + len > n {
+        return Err(rt.exc(RtExc::Internal(format!("System.ArgumentOutOfRangeException: Index and length must refer to a location within the string."))));
+    }
+    if start == 0 && len == n {
+        return Ok(s.clone());
+    }
+    rt.new_string_u16(&c[start as usize..(start + len) as usize])
+}
+
+fn bool_(b: bool) -> R {
+    Ok(Value::bool(b))
+}
+
+fn str_eq(a: &Value, b: &Value) -> bool {
+    match (chars_of(a), chars_of(b)) {
+        (Some(x), Some(y)) => x == y,
+        (None, None) => a.is_null() && b.is_null(),
+        _ => false,
+    }
+}
+
+fn array_obj<'a>(rt: &mut Runtime, v: &'a Value) -> Result<&'a crate::heap::Obj, Value> {
+    match obj_of(v).filter(|o| o.is_managed()) {
+        Some(o) => Ok(o),
+        None => Err(rt.exc(RtExc::NullReference)),
+    }
+}
+
+pub(crate) fn md_dim(o: &crate::heap::Obj, dim: usize) -> Option<(u32, i32)> {
+    let rank = o.method_table().rank as usize;
+    if dim >= rank {
+        return None;
+    }
+    // SAFETY: a multi-dimensional array stores `rank` lengths then `rank` lower bounds at +16.
+    unsafe {
+        let h = (o.ref_addr() + 16) as *const u32;
+        Some((*h.add(dim), *(h.add(rank + dim) as *const i32)))
+    }
+}
+
+fn type_name_of(rt: &mut Runtime, t: &Value) -> Result<crate::types::TypeId, Value> {
+    match rt.type_of_type_object(t) {
+        Some(t) => Ok(t),
+        None => rt.bad_program("not a runtime type"),
+    }
+}
+
+/// The natives for non-virtual and static members.
+pub fn lookup(key: &str) -> Option<NativeEntry> {
+    Some(match key {
+        "System.String::get_Length()" => |_, a| Ok(Value::i4(obj_of(&a[0]).map_or(0, |o| o.len()) as i32)),
+        "System.String::get_Chars(i4)" => |rt, a| {
+            let c = str_arg(rt, &a[0])?;
+            match c.get(int_arg(&a[1]) as usize).filter(|_| int_arg(&a[1]) >= 0) {
+                Some(&ch) => Ok(Value::i4(ch as i32)),
+                None => Err(rt.exc(RtExc::IndexOutOfRange)),
+            }
+        },
+        "System.String::FastAllocateString(i4)" => |rt, a| rt.new_string_zeroed(int_arg(&a[0]) as usize),
+        "System.String::Concat(string,string)" => |rt, a| concat(rt, a),
+        "System.String::Concat(string,string,string)" => |rt, a| concat(rt, a),
+        "System.String::Concat(string,string,string,string)" => |rt, a| concat(rt, a),
+        "System.String::op_Equality(string,string)" | "System.String::Equals(string,string)" => |_, a| bool_(str_eq(&a[0], &a[1])),
+        "System.String::op_Inequality(string,string)" => |_, a| bool_(!str_eq(&a[0], &a[1])),
+        "System.String::Equals(string)" => |rt, a| {
+            if a[0].is_null() {
+                return rt.null_ref();
+            }
+            bool_(str_eq(&a[0], &a[1]))
+        },
+        "System.String::IsNullOrEmpty(string)" => |_, a| bool_(chars_of(&a[0]).map_or(true, |c| c.is_empty())),
+        "System.String::Substring(i4)" => |rt, a| substring(rt, &a[0], int_arg(&a[1]), None),
+        "System.String::Substring(i4,i4)" => |rt, a| substring(rt, &a[0], int_arg(&a[1]), Some(int_arg(&a[2]))),
+        "System.String::Intern(string)" => |rt, a| {
+            let c = str_arg(rt, &a[0])?;
+            rt.intern_u16(&c)
+        },
+        "System.Object::GetType()" => |rt, a| {
+            let Some(t) = rt.type_of_value(&a[0]) else { return rt.null_ref() };
+            rt.type_object(t)
+        },
+        "System.Object::MemberwiseClone()" => |rt, a| rt.clone_object(&a[0]),
+        "System.Runtime.CompilerServices.RuntimeHelpers::GetHashCode(object)" => |_, a| Ok(Value::i4(obj_of(&a[0]).map_or(0, |o| o.hash_code()))),
+        "System.Array::get_Length()" => |rt, a| Ok(Value::i4(array_obj(rt, &a[0])?.len() as i32)),
+        "System.Array::get_LongLength()" => |rt, a| Ok(Value::I8(array_obj(rt, &a[0])?.len() as i64)),
+        "System.Array::get_Rank()" => |rt, a| {
+            let o = array_obj(rt, &a[0])?;
+            Ok(Value::i4(if o.method_table().shape == Shape::MdArray { o.method_table().rank as i32 } else { 1 }))
+        },
+        "System.Array::GetLength(i4)" => |rt, a| {
+            let o = array_obj(rt, &a[0])?;
+            let d = int_arg(&a[1]) as usize;
+            if o.method_table().shape == Shape::SzArray {
+                return if d == 0 { Ok(Value::i4(o.len() as i32)) } else { Err(rt.exc(RtExc::IndexOutOfRange)) };
+            }
+            match md_dim(o, d) {
+                Some((n, _)) => Ok(Value::i4(n as i32)),
+                None => Err(rt.exc(RtExc::IndexOutOfRange)),
+            }
+        },
+        "System.Array::GetLowerBound(i4)" => |rt, a| {
+            let o = array_obj(rt, &a[0])?;
+            let d = int_arg(&a[1]) as usize;
+            if o.method_table().shape == Shape::SzArray {
+                return if d == 0 { Ok(Value::i4(0)) } else { Err(rt.exc(RtExc::IndexOutOfRange)) };
+            }
+            match md_dim(o, d) {
+                Some((_, lb)) => Ok(Value::i4(lb)),
+                None => Err(rt.exc(RtExc::IndexOutOfRange)),
+            }
+        },
+        "System.Array::GetUpperBound(i4)" => |rt, a| {
+            let o = array_obj(rt, &a[0])?;
+            let d = int_arg(&a[1]) as usize;
+            if o.method_table().shape == Shape::SzArray {
+                return if d == 0 { Ok(Value::i4(o.len() as i32 - 1)) } else { Err(rt.exc(RtExc::IndexOutOfRange)) };
+            }
+            match md_dim(o, d) {
+                Some((n, lb)) => Ok(Value::i4(lb + n as i32 - 1)),
+                None => Err(rt.exc(RtExc::IndexOutOfRange)),
+            }
+        },
+        "System.Console::WriteLine(object)" => |rt, a| {
+            let s = if a[0].is_null() { String::new() } else { rt.to_string_of(&a[0])? };
+            rt.write_out(&s);
+            rt.write_out("\n");
+            Ok(Value::Null)
+        },
+        "System.Console::Write(object)" => |rt, a| {
+            let s = if a[0].is_null() { String::new() } else { rt.to_string_of(&a[0])? };
+            rt.write_out(&s);
+            Ok(Value::Null)
+        },
+        _ => return None,
+    })
+}
+
+/// The natives that replace virtual methods of the base library.
+pub fn replacement(key: &str) -> Option<NativeEntry> {
+    Some(match key {
+        "System.Object::ToString()" => |rt, a| {
+            let Some(t) = rt.type_of_value(&a[0]) else { return rt.null_ref() };
+            let name = rt.ts.ty(t).name.to_string();
+            rt.new_string(&name)
+        },
+        "System.Object::GetHashCode()" => |_, a| Ok(Value::i4(obj_of(&a[0]).map_or(0, |o| o.hash_code()))),
+        "System.ValueType::Equals(object)" => |rt, a| {
+            let (Some(x), Some(y)) = (obj_of(&a[0]).filter(|o| o.is_managed()), obj_of(&a[1]).filter(|o| o.is_managed())) else {
+                return bool_(false);
+            };
+            let _ = rt;
+            if x.type_id() != y.type_id() {
+                return bool_(false);
+            }
+            let n = x.body_size();
+            // SAFETY: both bodies have `n` bytes.
+            bool_(unsafe { std::slice::from_raw_parts(x.body(), n) == std::slice::from_raw_parts(y.body(), n) })
+        },
+        "System.ValueType::GetHashCode()" => |_, a| {
+            let h = obj_of(&a[0]).filter(|o| o.is_managed()).map_or(0, |o| {
+                // SAFETY: the body has `body_size` bytes.
+                let b = unsafe { std::slice::from_raw_parts(o.body(), o.body_size()) };
+                b.iter().fold(0x811c_9dc5u32, |h, &x| (h ^ x as u32).wrapping_mul(0x0100_0193))
+            });
+            Ok(Value::i4(h as i32))
+        },
+        "System.String::GetHashCode()" => |rt, a| {
+            let c = str_arg(rt, &a[0])?;
+            let h = c.iter().fold(5381u32, |h, &x| h.wrapping_mul(33) ^ x as u32);
+            Ok(Value::i4(h as i32))
+        },
+        "System.String::Equals(object)" => |_, a| bool_(chars_of(&a[1]).is_some() && str_eq(&a[0], &a[1])),
+        "System.String::ToString()" => |_, a| Ok(a[0].clone()),
+        "System.RuntimeType::get_Name()" => |rt, a| {
+            let t = type_name_of(rt, &a[0])?;
+            let full = rt.ts.ty(t).name.to_string();
+            let short = full.rsplit(['.', '+']).next().unwrap_or(&full).to_string();
+            rt.new_string(&short)
+        },
+        "System.RuntimeType::get_FullName()" | "System.RuntimeType::ToString()" => |rt, a| {
+            let t = type_name_of(rt, &a[0])?;
+            let full = rt.ts.ty(t).name.to_string();
+            rt.new_string(&full)
+        },
+        "System.RuntimeType::get_Namespace()" => |rt, a| {
+            let t = type_name_of(rt, &a[0])?;
+            let full = rt.ts.ty(t).name.to_string();
+            let outer = full.split('+').next().unwrap_or(&full);
+            match outer.rsplit_once('.') {
+                Some((ns, _)) => rt.new_string(ns),
+                None => Ok(Value::Null),
+            }
+        },
+        "System.RuntimeType::get_IsEnum()" => |rt, a| {
+            let t = type_name_of(rt, &a[0])?;
+            bool_(rt.ts.ty(t).kind == TypeKind::Enum)
+        },
+        "System.RuntimeType::get_IsValueType()" => |rt, a| {
+            let t = type_name_of(rt, &a[0])?;
+            bool_(rt.ts.is_value_type(t))
+        },
+        "System.RuntimeType::get_IsInterface()" => |rt, a| {
+            let t = type_name_of(rt, &a[0])?;
+            bool_(rt.ts.ty(t).kind == TypeKind::Interface)
+        },
+        "System.RuntimeType::get_IsArray()" => |rt, a| {
+            let t = type_name_of(rt, &a[0])?;
+            bool_(matches!(rt.ts.ty(t).kind, TypeKind::SzArray | TypeKind::Array { .. }))
+        },
+        "System.RuntimeType::get_IsClass()" => |rt, a| {
+            let t = type_name_of(rt, &a[0])?;
+            bool_(matches!(rt.ts.ty(t).kind, TypeKind::Class | TypeKind::Delegate | TypeKind::SzArray | TypeKind::Array { .. }))
+        },
+        "System.RuntimeType::get_BaseType()" => |rt, a| {
+            let t = type_name_of(rt, &a[0])?;
+            match rt.ts.base_of(t) {
+                Some(b) => rt.type_object(b),
+                None => Ok(Value::Null),
+            }
+        },
+        "System.RuntimeType::GetElementType()" => |rt, a| {
+            let t = type_name_of(rt, &a[0])?;
+            match rt.ts.ty(t).element {
+                Some(e) => rt.type_object(e),
+                None => Ok(Value::Null),
+            }
+        },
+        "System.RuntimeType::IsAssignableFrom(?)" => |rt, a| {
+            let t = type_name_of(rt, &a[0])?;
+            let Some(from) = rt.type_of_type_object(&a[1]) else { return bool_(false) };
+            bool_(rt.ts.is_assignable(from, t))
+        },
+        "System.RuntimeType::IsInstanceOfType(object)" => |rt, a| {
+            let t = type_name_of(rt, &a[0])?;
+            bool_(rt.is_instance(&a[1], t))
+        },
+        "System.RuntimeType::Equals(object)" => |_, a| bool_(a[0].identity() == a[1].identity()),
+        "System.RuntimeType::GetHashCode()" => |_, a| Ok(Value::i4(obj_of(&a[0]).map_or(0, |o| o.hash_code()))),
+        _ => return None,
+    })
+}

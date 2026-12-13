@@ -38,13 +38,20 @@ use std::rc::Rc;
 use lumen_vm::bytecode::{call1, ExtCtx, ExtFlow, Proto, Site};
 
 use crate::extops;
-use crate::heap::{alloc, payload, NativeEntry, NativeFn, Obj, ObjData, NO_TYPE};
+use crate::heap::{alloc, payload, NativeEntry, Obj, ObjData, NO_TYPE};
 use crate::metadata::SigType;
 use crate::runtime::{RtExc, Runtime, VmThread};
 use crate::types::{MethodId, TypeId};
 use crate::value::Value;
 
 type R<T> = Result<T, Value>;
+
+fn text_value(v: &Value) -> Option<String> {
+    match v {
+        Value::Str(s) => Some(s.as_str().to_string()),
+        _ => crate::objects::text_of(v),
+    }
+}
 
 pub enum EhKind {
     Catch(TypeId),
@@ -92,9 +99,10 @@ enum Target {
 #[derive(Clone, Copy)]
 struct ExcLayout {
     ty: TypeId,
-    message: usize,
-    hresult: usize,
-    stack_trace: usize,
+    message: u32,
+    hresult: u32,
+    stack_trace: u32,
+    inner: u32,
 }
 
 #[derive(Default)]
@@ -115,8 +123,7 @@ thread_local! {
 pub fn catchable(exc: &Value) -> bool {
     match exc {
         Value::Obj(g) => {
-            // SAFETY: only the type handle is read.
-            let ty = unsafe { payload(g) }.ty;
+            let ty = unsafe { payload(g) }.type_id();
             STACK_OVERFLOW.with(|c| c.get() != ty.0)
         }
         _ => true,
@@ -200,59 +207,14 @@ impl Runtime {
         found
     }
 
-    /// Instance slots declared by the ancestors of `t`: where `t`'s own fields start.
-    fn slot_base(&mut self, t: TypeId) -> usize {
-        let mut n = 0;
-        let mut cur = self.ts.base_of(t);
-        while let Some(c) = cur {
-            n += self.ts.ty(c).instance_slots as usize;
-            cur = self.ts.base_of(c);
-        }
-        n
+    fn field_slot(&mut self, t: TypeId, name: &str) -> Option<u32> {
+        self.ts.instance_field_auxes(t).ok()?.get(name).copied()
     }
 
-    fn field_slot(&mut self, t: TypeId, name: &str) -> Option<usize> {
-        let mut cur = Some(t);
-        while let Some(c) = cur {
-            for f in self.ts.ty(c).fields.clone() {
-                let fd = self.ts.field(f);
-                if !fd.is_static() && &*fd.name == name {
-                    let slot = fd.slot as usize;
-                    return Some(self.slot_base(c) + slot);
-                }
-            }
-            cur = self.ts.base_of(c);
-        }
-        None
+    /// A zero-initialised instance of `t`.
+    fn alloc_object(&mut self, t: TypeId) -> Option<Value> {
+        self.new_object(t).ok()
     }
-
-    fn instance_defaults(&mut self, t: TypeId) -> Vec<Value> {
-        let mut chain = vec![t];
-        while let Some(b) = self.ts.base_of(*chain.last().unwrap_or(&t)) {
-            chain.push(b);
-        }
-        let mut out = Vec::new();
-        for c in chain.into_iter().rev() {
-            for f in self.ts.ty(c).fields.clone() {
-                let fd = self.ts.field(f);
-                if fd.is_static() || fd.is_literal() {
-                    continue;
-                }
-                let (asm, ty) = (fd.asm, fd.ty.clone());
-                out.push(self.ts.default_value(asm, &ty));
-            }
-        }
-        out
-    }
-
-    /// A zero-initialised instance of `t`; the one place the exception module allocates objects.
-    fn alloc_object(&mut self, t: TypeId) -> Value {
-        let defaults = self.instance_defaults(t);
-        let mt: *const crate::types::MethodTable = &*self.ts.ty(t).mt;
-        let g = crate::heap::CilHeap::with(|s| s.heap.alloc_box(Obj::with_mt(mt, t, ObjData::Fields(defaults.into_boxed_slice()))));
-        Value::Obj(g)
-    }
-
     fn exc_layout(&mut self) -> Option<ExcLayout> {
         if let Some(l) = self.eh.layout {
             return Some(l);
@@ -263,71 +225,41 @@ impl Runtime {
             message: self.field_slot(ty, "_message")?,
             hresult: self.field_slot(ty, "_HResult")?,
             stack_trace: self.field_slot(ty, "_stackTrace")?,
+            inner: self.field_slot(ty, "_innerException")?,
         };
         self.eh.layout = Some(l);
         Some(l)
     }
 
-    fn get_slot(v: &Value, slot: usize) -> Value {
+    fn get_slot(v: &Value, aux: u32) -> Value {
         match v {
-            // SAFETY: instance objects are only mutated through `set_slot`, never while read.
-            Value::Obj(g) => match unsafe { &payload(g).data } {
-                ObjData::Fields(f) => f.get(slot).cloned().unwrap_or_default(),
-                _ => Value::Null,
-            },
+            Value::Obj(g) => crate::objects::read_field(g, aux),
             _ => Value::Null,
         }
     }
 
-    fn set_slot(v: &Value, slot: usize, x: Value) {
+    fn set_slot(v: &Value, aux: u32, x: Value) {
         if let Value::Obj(g) = v {
-            if let ObjData::Fields(f) = &mut g.borrow_mut().data {
-                if let Some(s) = f.get_mut(slot) {
-                    *s = x;
-                }
-            }
+            crate::objects::write_field(g, aux, &x);
         }
     }
 
     fn obj_type(v: &Value) -> Option<TypeId> {
         match v {
             // SAFETY: only the type handle is read.
-            Value::Obj(g) => Some(unsafe { payload(g) }.ty).filter(|&t| t != NO_TYPE),
+            Value::Obj(g) => Some(unsafe { payload(g) }.type_id()).filter(|&t| t != NO_TYPE),
             _ => None,
         }
     }
-
-    pub(crate) fn is_subclass(&mut self, ty: TypeId, of: TypeId) -> bool {
-        let mut cur = Some(ty);
-        while let Some(c) = cur {
-            if c == of {
-                return true;
-            }
-            cur = self.ts.base_of(c);
-        }
-        false
-    }
-
-    /// Whether `v` is an instance of the class `t` (`isinst` for catch clauses).
-    pub(crate) fn is_instance(&mut self, v: &Value, t: TypeId) -> bool {
-        if let Some(ty) = Self::obj_type(v) {
-            return self.is_subclass(ty, t);
-        }
-        match v {
-            Value::Null => false,
-            Value::Str(_) => matches!(&*self.ts.ty(t).name, "System.String" | "System.Object"),
-            _ => &*self.ts.ty(t).name == "System.Object",
-        }
-    }
-
     // ---- exception objects --------------------------------------------------------------------
 
     /// A new `type_name` exception with `message`.
     pub(crate) fn new_exception(&mut self, type_name: &str, message: &str) -> Option<Value> {
         let t = self.corelib_type(type_name)?;
         let l = self.exc_layout()?;
-        let v = self.alloc_object(t);
-        Self::set_slot(&v, l.message, Value::str(message));
+        let v = self.alloc_object(t)?;
+        let m = self.new_string(message).ok()?;
+        Self::set_slot(&v, l.message, m);
         Self::set_slot(&v, l.hresult, Value::i4(hresult(type_name)));
         Some(v)
     }
@@ -359,16 +291,15 @@ impl Runtime {
         let wrapped = (|| {
             let tie_ty = self.corelib_type("System.TypeInitializationException")?;
             let v = self.new_exception("System.TypeInitializationException", &format!("The type initializer for '{full}' threw an exception."))?;
-            let exc_ty = self.exc_layout()?.ty;
-            let inner_slot = self.field_slot(exc_ty, "_innerException")?;
+            let inner_slot = self.exc_layout()?.inner;
             let name_slot = self.field_slot(tie_ty, "_typeName")?;
             Self::set_slot(&v, inner_slot, inner.clone());
-            Self::set_slot(&v, name_slot, Value::string(full));
+            let name = self.new_string(&full).ok()?;
+            Self::set_slot(&v, name_slot, name);
             Some(v)
         })()
         .unwrap_or(inner);
         self.eh.failed_init.insert(t, wrapped.clone());
-        self.ts.ty(t).init.set(crate::types::InitState::Pending);
         wrapped
     }
 
@@ -378,13 +309,13 @@ impl Runtime {
         let Value::Obj(g) = exc else { return None };
         let l = self.exc_layout()?;
         let ty = Self::obj_type(exc)?;
-        if !self.is_subclass(ty, l.ty) {
+        if !self.ts.is_assignable(ty, l.ty) {
             return None;
         }
         let cur = Self::get_slot(exc, l.stack_trace);
         if let Value::Obj(t) = &cur {
             // SAFETY: the kind of an object never changes.
-            if matches!(unsafe { &payload(t).data }, ObjData::Trace(_)) {
+            if unsafe { payload(t) }.is_managed() == false && matches!(unsafe { payload(t).data() }, ObjData::Trace(_)) {
                 return Some(t.clone());
             }
         }
@@ -399,7 +330,7 @@ impl Runtime {
 
     fn push_trace(&mut self, exc: &Value, f: TraceFrame) {
         if let Some(t) = self.trace_object(exc, true) {
-            if let ObjData::Trace(v) = &mut t.borrow_mut().data {
+            if let ObjData::Trace(v) = t.borrow_mut().data_mut() {
                 v.push(f);
             }
         }
@@ -416,7 +347,7 @@ impl Runtime {
     pub(crate) fn trace_frames(&mut self, exc: &Value) -> Vec<TraceFrame> {
         match self.trace_object(exc, false) {
             // SAFETY: the kind of an object never changes.
-            Some(t) => match unsafe { &payload(&t).data } {
+            Some(t) => match unsafe { payload(&t).data() } {
                 ObjData::Trace(v) => v.clone(),
                 _ => Vec::new(),
             },
@@ -626,30 +557,17 @@ impl Runtime {
         if self.eh.continuing.is_some_and(|id| id == exc.identity()) {
             return None;
         }
-        let caught = self.candidates(th, None).iter().any(|cand| {
-            cand.proto.data.eh.regions[cand.region].clauses.iter().any(|c| match &c.kind {
-                EhKind::Catch(t) => {
-                    let t = *t;
-                    self.is_instance_ro(exc, t)
-                }
-                EhKind::Filter { .. } => true,
-                _ => false,
-            })
-        });
-        Some(!caught)
-    }
-
-    fn is_instance_ro(&self, v: &Value, t: TypeId) -> bool {
-        let Some(mut cur) = Self::obj_type(v) else { return !v.is_null() && &*self.ts.ty(t).name == "System.Object" };
-        loop {
-            if cur == t {
-                return true;
-            }
-            match self.ts.ty(cur).base.get() {
-                Some(b) => cur = b,
-                None => return false,
+        let mut caught = false;
+        for cand in self.candidates(th, None) {
+            for c in &cand.proto.data.eh.regions[cand.region].clauses {
+                caught |= match &c.kind {
+                    EhKind::Catch(t) => self.is_instance(exc, *t),
+                    EhKind::Filter { .. } => true,
+                    _ => false,
+                };
             }
         }
+        Some(!caught)
     }
 
     // ---- unhandled exceptions -----------------------------------------------------------------
@@ -680,18 +598,15 @@ impl Runtime {
         let th = self.th;
         // SAFETY: the thread that ran the throw is idle while the report is built.
         let r = call1(self, unsafe { &mut *th }, f, std::slice::from_ref(v));
-        match r {
-            Ok(Value::Str(s)) => Some(s.as_str().to_string()),
-            _ => None,
-        }
+        r.ok().and_then(|s| text_value(&s))
     }
 
     /// `Type: message` of an exception object without running managed code.
     fn exception_summary(&mut self, v: &Value) -> String {
         let name = Self::obj_type(v).map(|t| self.ts.ty(t).name.to_string()).unwrap_or_default();
-        let message = match self.exc_layout().map(|l| Self::get_slot(v, l.message)) {
-            Some(Value::Str(s)) => s.as_str().to_string(),
-            _ => format!("Exception of type '{name}' was thrown."),
+        let message = match self.exc_layout().and_then(|l| text_value(&Self::get_slot(v, l.message))) {
+            Some(s) => s,
+            None => format!("Exception of type '{name}' was thrown."),
         };
         format!("{name}: {message}")
     }
@@ -700,7 +615,7 @@ impl Runtime {
     pub fn debug_text(&mut self, v: &Value) -> String {
         let Some(ty) = Self::obj_type(v) else { return format!("{v:?}") };
         match self.exc_layout() {
-            Some(l) if self.is_subclass(ty, l.ty) => self.exception_summary(v),
+            Some(l) if self.ts.is_assignable(ty, l.ty) => self.exception_summary(v),
             _ => self.ts.ty(ty).name.to_string(),
         }
     }
@@ -751,20 +666,14 @@ struct Candidate {
 
 fn exception_get_stack_trace(rt: &mut Runtime, a: &[Value]) -> R<Value> {
     let frames = rt.trace_frames(&a[0]);
-    Ok(Value::string(rt.format_trace(&frames)))
-}
-
-/// The native that replaces the exception method key of CoreLib that has IL.
-pub fn override_for(key: &str) -> Option<NativeEntry> {
-    match key {
-        "System.Exception::GetStackTrace()" => Some(exception_get_stack_trace),
-        _ => None,
-    }
+    let text = rt.format_trace(&frames);
+    rt.new_string(&text)
 }
 
 /// Natives for the exception-related internal calls of CoreLib.
 pub fn lookup(key: &str) -> Option<NativeEntry> {
     Some(match key {
+        "System.Exception::GetStackTrace()" => exception_get_stack_trace,
         "System.Exception::GetExceptionCount()" => |_, _| Ok(Value::i4(0)),
         "System.Exception::PrepareForForeignExceptionRaise()" => |_, _| Ok(Value::Null),
         "System.Exception::IsImmutableAgileException(?)" => |_, _| Ok(Value::i4(0)),
