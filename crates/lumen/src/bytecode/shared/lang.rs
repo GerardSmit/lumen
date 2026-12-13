@@ -176,9 +176,10 @@ impl Lang for JsLang {
             ext::OP_LEAF => return ExtJit::Leaf { writes: range(a, b.max(c) as u16), leaf: super::ext::op_leaf },
             ext::OP_SLOTS => range(0, a as u16 + c as u16),
             ext::APPLY_PREP => {
-                return ExtJit::Call {
+                return ExtJit::LeafBranch {
                     writes: Some((a, 255 - a)),
-                    branch: Some(insn.aux2 as usize),
+                    leaf: super::ext::apply_leaf,
+                    branch: insn.aux2 as usize,
                 }
             }
             ext::NEW_PREP => {

@@ -109,19 +109,8 @@ fn apply_prep(l: &mut JsLang, th: &mut JsThread, cx: &ExtCtx<'_, JsLang>) -> Res
     let (at, base) = (cx.insn.a(), cx.insn.c());
     let w = chunk.n_params - base;
     let regs = th.slots_mut(cx.base, cx.proto.max_stack as usize);
-    if let (true, Value::Num(n)) =
-        (crate::bytecode::is_apply_intrinsic(&regs[at + 1]) && regs[at].is_callable(), &regs[s as usize])
-    {
-        let n = *n as usize;
-        if n <= w {
-            regs.swap(at, at + 2);
-            regs.swap(at + 1, at + 2);
-            for k in 0..w {
-                regs[at + 2 + k] = if k < n { regs[base + k].clone() } else { Value::Undefined };
-            }
-            regs[at + 2 + w] = Value::Num(n as f64);
-            return Ok(ExtFlow::Next);
-        }
+    if apply_forward(regs, at, s as usize, base, w) {
+        return Ok(ExtFlow::Next);
     }
     l.0.cur_site = SITE_PC | jpc as u32;
     let fat = [std::mem::take(&mut regs[at]), std::mem::take(&mut regs[at + 1]), std::mem::take(&mut regs[at + 2])];
@@ -135,6 +124,36 @@ fn apply_prep(l: &mut JsLang, th: &mut JsThread, cx: &ExtCtx<'_, JsLang>) -> Res
             Err(l.abrupt(e))
         }
     }
+}
+
+/// The plain case of [`apply_prep`]: `[f, apply, t]` at `regs[at..]` with the virtual
+/// arguments object's count in `regs[s]` becomes `[t, f, args.., count]` (`w` argument
+/// registers, the arguments from `regs[base..]`). Whether it was that case.
+fn apply_forward(regs: &mut [Value], at: usize, s: usize, base: usize, w: usize) -> bool {
+    let Value::Num(n) = regs[s] else { return false };
+    let n = n as usize;
+    if n > w || !crate::bytecode::is_apply_intrinsic(&regs[at + 1]) || !regs[at].is_callable() {
+        return false;
+    }
+    regs.swap(at, at + 2);
+    regs.swap(at + 1, at + 2);
+    for k in 0..w {
+        regs[at + 2 + k] = if k < n { regs[base + k].clone() } else { Value::Undefined };
+    }
+    regs[at + 2 + w] = Value::Num(n as f64);
+    true
+}
+
+/// `ExtJit::LeafBranch` of `ext::APPLY_PREP`: the plain case of [`apply_prep`], which runs
+/// nothing; anything else declines.
+pub(super) unsafe extern "C" fn apply_leaf(_lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
+    let p = &*(proto as *const lumen_vm::bytecode::Proto<JsLang>);
+    let w = p.code[pc as usize];
+    let (at, base) = (lumen_vm::bytecode::insn::a_of(w), lumen_vm::bytecode::insn::c_of(w));
+    let chunk = p.data.chunk();
+    let Op::ApplyArgs(s, _) = chunk.ops[p.code[pc as usize + 1] as usize] else { return 1 };
+    let regs = std::slice::from_raw_parts_mut(regs as *mut Value, p.max_stack as usize);
+    u32::from(!apply_forward(regs, at, s as usize, base, chunk.n_params - base))
 }
 
 /// `ExtJit::LeafBranch` of `ext::NEW_PREP`: [`new_prep`] when no collector poll is due and
