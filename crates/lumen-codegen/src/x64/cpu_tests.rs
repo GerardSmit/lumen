@@ -1,23 +1,9 @@
 use super::*;
-use crate::{BinaryOp, CheckedOp, ConvOp, FunctionBuilder, MemKind, VectorOp};
-
-const OPS: [VectorOp; 15] = [
-    VectorOp::I32x4Add,
-    VectorOp::I32x4Mul,
-    VectorOp::I32x4Min,
-    VectorOp::I32x4Max,
-    VectorOp::I32x4Eq,
-    VectorOp::I32x4Lt,
-    VectorOp::F64x2Add,
-    VectorOp::F64x2Mul,
-    VectorOp::F64x2Min,
-    VectorOp::F64x2Max,
-    VectorOp::F64x2Eq,
-    VectorOp::F64x2Lt,
-    VectorOp::And,
-    VectorOp::AndNot,
-    VectorOp::Or,
-];
+use crate::tests::{
+    lane_ops_expected, lane_ops_function, lane_ops_inputs, same_lanes, vector_op_function,
+    vector_pairs, VECTOR_OPS,
+};
+use crate::{BinaryOp, CheckedOp, ConvOp, FunctionBuilder, MemKind};
 
 unsafe fn invoke(code: *const u8, abi: Abi, args: [u64; 3]) -> u64 {
     if abi.win64 {
@@ -33,59 +19,19 @@ unsafe fn invoke(code: *const u8, abi: Abi, args: [u64; 3]) -> u64 {
 
 #[test]
 fn vectors_match_ir_on_both_abis_with_baseline_and_host_features() {
-    let pairs = [
-        (
-            0x80000000_7fffffff_ffffffff_12345678u128,
-            0xffffffff_00000001_87654321_7fffffffu128,
-        ),
-        (0, u128::MAX),
-        (u128::MAX, u128::MAX),
-        (
-            (-0.0f64).to_bits() as u128 | (0.0f64.to_bits() as u128) << 64,
-            0.0f64.to_bits() as u128 | ((-0.0f64).to_bits() as u128) << 64,
-        ),
-        (
-            (f64::NAN.to_bits() as u128) << 64 | 1.25f64.to_bits() as u128,
-            2.0f64.to_bits() as u128 | (f64::INFINITY.to_bits() as u128) << 64,
-        ),
-        (
-            (f64::NEG_INFINITY.to_bits() as u128) << 64 | f64::MIN_POSITIVE.to_bits() as u128,
-            f64::INFINITY.to_bits() as u128 | (1u128) << 64,
-        ),
-        (
-            0x7ff0000000000001u128 | (3.0f64.to_bits() as u128) << 64,
-            4.0f64.to_bits() as u128 | (0x7ff8000000000001u128) << 64,
-        ),
-    ];
+    let mut pairs = vector_pairs();
+    pairs.push((
+        (f64::NEG_INFINITY.to_bits() as u128) << 64 | f64::MIN_POSITIVE.to_bits() as u128,
+        f64::INFINITY.to_bits() as u128 | (1u128) << 64,
+    ));
     for abi in [regs::win64(), regs::sysv()] {
         for features in [Features::default(), Features::host()] {
-            for op in OPS {
-                let mut f = Function::new(
-                    "vector",
-                    Signature::new(vec![Type::I64; 3], vec![Type::I64]),
-                );
-                let mut b = FunctionBuilder::new(&mut f);
-                let entry = b.create_entry_block();
-                let p = b.block_params(entry).to_vec();
-                let a = b.load(MemKind::V128, p[0], 0);
-                let c = b.load(MemKind::V128, p[1], 0);
-                let r = b.vector_binary(op, a, c);
-                b.store(MemKind::V128, p[2], r, 0);
-                let zero = b.iconst(Type::I64, 0);
-                b.ret(&[zero]);
-                b.finish();
-                crate::verify::verify(&f).unwrap();
-                let compiled = compile(
-                    &f,
-                    &Config {
-                        abi,
-                        features,
-                        traps: None,
-                    },
-                )
-                .unwrap();
+            for op in VECTOR_OPS {
+                let f = vector_op_function(op);
+                let config = Config { abi, features, traps: None };
+                let compiled = compile(&f, &config).unwrap();
                 let memory = crate::jitmem::ExecMemory::new(&compiled.code).unwrap();
-                for (a, c) in pairs {
+                for &(a, c) in &pairs {
                     for offset in 0..16 {
                         let mut left = [0; 32];
                         let mut right = [0; 32];
@@ -106,26 +52,7 @@ fn vectors_match_ir_on_both_abis_with_baseline_and_host_features() {
                         let actual =
                             u128::from_le_bytes(out[offset..offset + 16].try_into().unwrap());
                         let expected = crate::eval::vector(op, a, c);
-                        if matches!(
-                            op,
-                            VectorOp::F64x2Add
-                                | VectorOp::F64x2Mul
-                                | VectorOp::F64x2Min
-                                | VectorOp::F64x2Max
-                        ) {
-                            for shift in [0, 64] {
-                                let x = (actual >> shift) as u64;
-                                let y = (expected >> shift) as u64;
-                                assert!(
-                                    x == y
-                                        || (f64::from_bits(x).is_nan()
-                                            && f64::from_bits(y).is_nan()),
-                                    "{op:?}: {x:x} != {y:x}"
-                                );
-                            }
-                        } else {
-                            assert_eq!(actual, expected, "{op:?}");
-                        }
+                        assert!(same_lanes(op, actual, expected), "{op:?}: {actual:x} != {expected:x}");
                         assert!(out[..offset]
                             .iter()
                             .chain(&out[offset + 16..])
@@ -133,6 +60,29 @@ fn vectors_match_ir_on_both_abis_with_baseline_and_host_features() {
                     }
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn lane_ops_match_ir() {
+    let f = lane_ops_function();
+    let (v, scalars) = lane_ops_inputs();
+    let expected = lane_ops_expected(v, &scalars);
+    for abi in [regs::win64(), regs::sysv()] {
+        for features in [Features::default(), Features::host()] {
+            let compiled = compile(&f, &Config { abi, features, traps: None }).unwrap();
+            let memory = crate::jitmem::ExecMemory::new(&compiled.code).unwrap();
+            let input = v.to_le_bytes();
+            let mut out = vec![0xa5u8; 256];
+            unsafe {
+                invoke(
+                    memory.as_ptr(),
+                    abi,
+                    [input.as_ptr() as u64, scalars.as_ptr() as u64, out.as_mut_ptr() as u64],
+                );
+            }
+            assert_eq!(out, expected);
         }
     }
 }

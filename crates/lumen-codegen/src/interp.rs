@@ -66,6 +66,16 @@ pub fn run(func: &Function, env: &mut dyn Env, args: &[u64]) -> Result<Vec<u64>,
             match d {
                 InstData::Prefetch { .. } => {}
                 InstData::Vzero => vals[results[0].index()] = 0,
+                InstData::Vconst { lo, hi } => {
+                    vals[results[0].index()] = *lo as u128 | (*hi as u128) << 64
+                }
+                InstData::Vsplat { lane, arg } => {
+                    vals[results[0].index()] = eval::vsplat(*lane, get(&vals, *arg) as u64)
+                }
+                InstData::Vextract { lane, idx, arg } => {
+                    let bits = eval::vextract(*lane, *idx, get(&vals, *arg));
+                    vals[results[0].index()] = eval::norm(lane.ty(), bits) as u128;
+                }
                 InstData::VectorBinary { op, args } => {
                     vals[results[0].index()] =
                         eval::vector(*op, get(&vals, args[0]), get(&vals, args[1]));

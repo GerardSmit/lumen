@@ -206,9 +206,14 @@ pub struct CallInfo {
     pub clobbers: RegSet,
 }
 
+/// [`MInst::Packed`] opcode flag: the `0F xx` form without the `66` prefix (single-precision
+/// `...ps` instructions).
+pub const PACKED_PS: u16 = 0x4000;
+
 #[derive(Clone, Debug)]
 pub enum MInst {
-    /// Packed SSE2/SSE4.1 operation. `dst` is the first input and result.
+    /// Packed SSE2/SSE4.1 operation. `dst` is the first input and result. Opcodes above 0xff
+    /// are `66 0F 38 xx`, except with [`PACKED_PS`] set: `0F xx`.
     Packed {
         opcode: u16,
         imm: Option<u8>,
@@ -363,6 +368,12 @@ pub enum MInst {
         double: bool,
         dst: VReg,
         bits: u64,
+    },
+    /// A 128-bit constant (`lo` = bytes 0..8).
+    VConst {
+        dst: VReg,
+        lo: u64,
+        hi: u64,
     },
     /// `dst = dst op src`
     XmmAlu {
@@ -591,7 +602,7 @@ impl MachInst for MInst {
                 amode_uses(addr, out);
                 out.push(Operand::def_reg(*dst));
             }
-            Setcc { dst, .. } | XmmConst { dst, .. } | SymbolAddr { dst, .. } => {
+            Setcc { dst, .. } | XmmConst { dst, .. } | VConst { dst, .. } | SymbolAddr { dst, .. } => {
                 out.push(Operand::def_reg(*dst))
             }
             Cmov { dst, src, .. } => {
