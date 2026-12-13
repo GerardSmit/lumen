@@ -791,6 +791,41 @@ fn loop_entries_release_the_slots_of_registers_unboxed_later() {
     assert_eq!(Rc::strong_count(&text), 1);
 }
 
+/// `f(text)`: copies `text` into registers 1..=6 (`clear` then sets them to nil), returns 7.
+fn many_live_strings(clear: bool) -> Value {
+    let mut b = Builder::<Toy>::new("many_live_strings", 1, false);
+    for r in 1..=6 {
+        b.abc(Op::Move, r, 0, 0);
+    }
+    if clear {
+        b.abc(Op::LoadNil, 1, 5, 0);
+    }
+    b.load_int(7, 7).unwrap();
+    b.abc(Op::Return, 7, 2, 0);
+    func(build(b))
+}
+
+/// Returning, or clearing a range, with many registers holding counted values releases all
+/// of them.
+#[test]
+fn many_counted_registers_are_released_together() {
+    for clear in [false, true] {
+        let f = many_live_strings(clear);
+        let text = Rc::new("kept".to_string());
+        let arg = Value::Str(text.clone());
+        let want = run_fn(&mut toy(JitMode::Off), f.clone(), &[arg.clone()]);
+        assert!(matches!(want, Ok(_)));
+        for mode in [JitMode::On, JitMode::Eager] {
+            let mut t = toy(mode);
+            assert_eq!(run_fn(&mut t, f.clone(), &[arg.clone()]), want, "{mode:?} {clear}");
+        }
+        assert!(proto_of(&f).jit.has_code());
+        drop(arg);
+        drop(want);
+        assert_eq!(Rc::strong_count(&text), 1, "{clear}");
+    }
+}
+
 /// `throwing_loop` whose handler returns the accumulator and the index the throw left in
 /// registers the native code kept unboxed.
 fn throwing_loop_state() -> Value {
