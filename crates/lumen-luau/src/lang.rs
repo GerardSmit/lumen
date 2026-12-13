@@ -18,7 +18,7 @@ use lumen_vm::bytecode::{
     IterStep, Lang, NativeCall, NativeRet, Op, Proto, Site, VmError,
 };
 use lumen_vm::bytecode::jit::{
-    vec_layout, ArraySpec, CallSpec, CellSpec, ExtJit, FieldSpec, JitSpec, LenSpec, PackFns, RcSpec, TableSpec, Truth, Width, Zero,
+    vec_layout, ArraySpec, CallSpec, CellSpec, ExtJit, FieldSpec, JitMode, JitSpec, LenSpec, PackFns, RcSpec, TableSpec, Truth, Width, Zero,
 };
 use lumen_vm::exec::{IcSlot, Suspend};
 use lumen_vm::heap::{Gc, GcBox};
@@ -1113,6 +1113,23 @@ impl Lang for Runtime {
     #[inline(always)]
     fn gc_step(&mut self) {
         self.gc_check();
+    }
+
+    const SAFEPOINTS: bool = true;
+
+    fn safepoint(&mut self, th: &mut VmThread) -> Result<(), Value> {
+        self.th = th;
+        let r = self.poll_limits();
+        self.lr(r)
+    }
+
+    // Native code does not reach the safepoints, so a runtime with limits stays interpreted.
+    fn jit_mode(&self) -> JitMode {
+        if self.has_limits() {
+            JitMode::Off
+        } else {
+            JitMode::from_env()
+        }
     }
 
     fn concat(&mut self, th: &mut VmThread, first: usize, n: usize) -> Result<Value, Value> {

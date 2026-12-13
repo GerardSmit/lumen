@@ -98,7 +98,7 @@ fn write_vector(b: &BufArg, offset: i32, v: Vec3, n: usize) -> LResult<()> {
 pub mod buffer {
     use super::*;
 
-    #[op]
+    #[op(coerce)]
     pub fn create(size: i32) -> LResult<Value> {
         if size < 0 {
             return Err(LuauError::rt("invalid argument #1 to 'create' (size)"));
@@ -109,7 +109,7 @@ pub mod buffer {
         Ok(new_buffer(ByteStore::zeroed(size as usize)))
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn fromstring(s: &[u8]) -> LResult<Value> {
         if s.len() > MAX_BUFFER_SIZE {
             return Err(LuauError::rt("memory allocation error: block too big"));
@@ -117,103 +117,103 @@ pub mod buffer {
         Ok(new_buffer(ByteStore::new(s.to_vec())))
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn tostring(b: BufArg) -> ByteStr {
         ByteStr::from(store(&b.0).to_vec())
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn len(b: BufArg) -> f64 {
         store(&b.0).len() as f64
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn readi8(b: BufArg, offset: i32) -> LResult<f64> {
         read(&b, offset, ElemKind::I8, 1)
     }
-    #[op]
+    #[op(coerce)]
     pub fn readu8(b: BufArg, offset: i32) -> LResult<f64> {
         read(&b, offset, ElemKind::U8, 1)
     }
-    #[op]
+    #[op(coerce)]
     pub fn readi16(b: BufArg, offset: i32) -> LResult<f64> {
         read(&b, offset, ElemKind::I16, 2)
     }
-    #[op]
+    #[op(coerce)]
     pub fn readu16(b: BufArg, offset: i32) -> LResult<f64> {
         read(&b, offset, ElemKind::U16, 2)
     }
-    #[op]
+    #[op(coerce)]
     pub fn readi32(b: BufArg, offset: i32) -> LResult<f64> {
         read(&b, offset, ElemKind::I32, 4)
     }
-    #[op]
+    #[op(coerce)]
     pub fn readu32(b: BufArg, offset: i32) -> LResult<f64> {
         read(&b, offset, ElemKind::U32, 4)
     }
-    #[op]
+    #[op(coerce)]
     pub fn readf32(b: BufArg, offset: i32) -> LResult<f64> {
         read(&b, offset, ElemKind::F32, 4)
     }
-    #[op]
+    #[op(coerce)]
     pub fn readf64(b: BufArg, offset: i32) -> LResult<f64> {
         read(&b, offset, ElemKind::F64, 8)
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn writei8(b: BufArg, offset: i32, value: u32) -> LResult<()> {
         write_int(&b, offset, value, ElemKind::I8, 1)
     }
-    #[op]
+    #[op(coerce)]
     pub fn writeu8(b: BufArg, offset: i32, value: u32) -> LResult<()> {
         write_int(&b, offset, value, ElemKind::U8, 1)
     }
-    #[op]
+    #[op(coerce)]
     pub fn writei16(b: BufArg, offset: i32, value: u32) -> LResult<()> {
         write_int(&b, offset, value, ElemKind::I16, 2)
     }
-    #[op]
+    #[op(coerce)]
     pub fn writeu16(b: BufArg, offset: i32, value: u32) -> LResult<()> {
         write_int(&b, offset, value, ElemKind::U16, 2)
     }
-    #[op]
+    #[op(coerce)]
     pub fn writei32(b: BufArg, offset: i32, value: u32) -> LResult<()> {
         write_int(&b, offset, value, ElemKind::I32, 4)
     }
-    #[op]
+    #[op(coerce)]
     pub fn writeu32(b: BufArg, offset: i32, value: u32) -> LResult<()> {
         write_int(&b, offset, value, ElemKind::U32, 4)
     }
-    #[op]
+    #[op(coerce)]
     pub fn writef32(b: BufArg, offset: i32, value: f64) -> LResult<()> {
         write_float(&b, offset, value, ElemKind::F32, 4)
     }
-    #[op]
+    #[op(coerce)]
     pub fn writef64(b: BufArg, offset: i32, value: f64) -> LResult<()> {
         write_float(&b, offset, value, ElemKind::F64, 8)
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn readvectorf32x2(b: BufArg, offset: i32) -> LResult<Vec3> {
         read_vector(&b, offset, 2)
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn readvectorf32x3(b: BufArg, offset: i32) -> LResult<Vec3> {
         read_vector(&b, offset, 3)
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn writevectorf32x2(b: BufArg, offset: i32, v: Vec3) -> LResult<()> {
         write_vector(&b, offset, v, 2)
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn writevectorf32x3(b: BufArg, offset: i32, v: Vec3) -> LResult<()> {
         write_vector(&b, offset, v, 3)
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn readstring(b: BufArg, offset: i32, count: i32) -> LResult<ByteStr> {
         if count < 0 {
             return Err(LuauError::rt("invalid argument #3 to 'readstring' (size)"));
@@ -225,7 +225,7 @@ pub mod buffer {
         Ok(ByteStr::from(out))
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn writestring(b: BufArg, offset: i32, value: &[u8], count: Option<i32>) -> LResult<()> {
         let count = count.unwrap_or(value.len() as i32);
         if count < 0 {
@@ -240,7 +240,7 @@ pub mod buffer {
         Ok(())
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn copy(target: BufArg, toffset: i32, source: BufArg, soffset: Option<i32>, count: Option<i32>) -> LResult<()> {
         let t = store(&target.0);
         let s = store(&source.0);
@@ -257,7 +257,7 @@ pub mod buffer {
         Ok(())
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn fill(b: BufArg, offset: i32, value: u32, count: Option<i32>) -> LResult<()> {
         let s = store(&b.0);
         let size = count.unwrap_or((s.len() as i32).wrapping_sub(offset));
@@ -269,7 +269,7 @@ pub mod buffer {
         Ok(())
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn readbits(b: BufArg, bitoffset: f64, bitcount: i32) -> LResult<u32> {
         let s = store(&b.0);
         let (start, end, sub) = bits_range(s.len(), bitoffset, bitcount)?;
@@ -280,7 +280,7 @@ pub mod buffer {
         Ok(((data >> sub) & mask) as u32)
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn writebits(b: BufArg, bitoffset: f64, bitcount: i32, value: u32) -> LResult<()> {
         let s = store(&b.0);
         let (start, end, sub) = bits_range(s.len(), bitoffset, bitcount)?;

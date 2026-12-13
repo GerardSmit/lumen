@@ -62,35 +62,35 @@ fn mask(w: u32) -> u32 {
 pub mod bit32 {
     use super::*;
 
-    #[op]
+    #[op(coerce)]
     pub fn band(#[varargs] args: &[Value]) -> LResult<u32> {
         fold(args, "band", u32::MAX, |a, b| a & b)
     }
-    #[op]
+    #[op(coerce)]
     pub fn btest(#[varargs] args: &[Value]) -> LResult<bool> {
         fold(args, "btest", u32::MAX, |a, b| a & b).map(|r| r != 0)
     }
-    #[op]
+    #[op(coerce)]
     pub fn bor(#[varargs] args: &[Value]) -> LResult<u32> {
         fold(args, "bor", 0, |a, b| a | b)
     }
-    #[op]
+    #[op(coerce)]
     pub fn bxor(#[varargs] args: &[Value]) -> LResult<u32> {
         fold(args, "bxor", 0, |a, b| a ^ b)
     }
-    #[op]
+    #[op(coerce)]
     pub fn bnot(x: u32) -> u32 {
         !x
     }
-    #[op]
+    #[op(coerce)]
     pub fn lshift(x: u32, disp: i32) -> u32 {
         shift(x, disp)
     }
-    #[op]
+    #[op(coerce)]
     pub fn rshift(x: u32, disp: i32) -> u32 {
         shift(x, disp.wrapping_neg())
     }
-    #[op]
+    #[op(coerce)]
     pub fn arshift(x: u32, disp: i32) -> u32 {
         if disp < 0 || x & 0x8000_0000 == 0 {
             shift(x, disp.wrapping_neg())
@@ -100,34 +100,34 @@ pub mod bit32 {
             ((x as i32) >> disp) as u32
         }
     }
-    #[op]
+    #[op(coerce)]
     pub fn lrotate(x: u32, disp: i32) -> u32 {
         x.rotate_left((disp & 31) as u32)
     }
-    #[op]
+    #[op(coerce)]
     pub fn rrotate(x: u32, disp: i32) -> u32 {
         x.rotate_left((disp.wrapping_neg() & 31) as u32)
     }
-    #[op]
+    #[op(coerce)]
     pub fn extract(n: u32, field: i32, #[default(1)] width: i32) -> LResult<u32> {
         let (f, w) = field_args(field, width, 2)?;
         Ok((n >> f) & mask(w))
     }
-    #[op]
+    #[op(coerce)]
     pub fn replace(n: u32, v: u32, field: i32, #[default(1)] width: i32) -> LResult<u32> {
         let (f, w) = field_args(field, width, 3)?;
         let m = mask(w);
         Ok((n & !(m << f)) | ((v & m) << f))
     }
-    #[op]
+    #[op(coerce)]
     pub fn countlz(n: u32) -> u32 {
         n.leading_zeros()
     }
-    #[op]
+    #[op(coerce)]
     pub fn countrz(n: u32) -> u32 {
         n.trailing_zeros()
     }
-    #[op]
+    #[op(coerce)]
     pub fn byteswap(n: u32) -> u32 {
         n.swap_bytes()
     }

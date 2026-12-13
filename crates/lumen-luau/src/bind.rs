@@ -110,6 +110,7 @@ impl<'s> Cx<'s> {
 
 /// Run the native `N`.
 fn call<N: Native<Luau>>(rt: &mut Runtime, args: &[Value], out: &mut Vec<Value>) -> LResult<()> {
+    rt.poll_limits()?;
     let recv = N::DESC.role.has_receiver();
     let (this, args) = if recv {
         (args.first().unwrap_or(&ABSENT.0), args.get(1..).unwrap_or(&[]))
@@ -314,9 +315,7 @@ fn class_instance<'c, 's, T: Class>(cx: &'c Cx<'s>, v: &'c Value, at: Slot, muta
         let ObjKind::Userdata(u) = &mut r.kind else {
             return Err(cx.type_error(v, at, T::DESC.name_for(Luau::NAME)));
         };
-        let p: *mut T = u
-            .data
-            .downcast_mut::<T>()
+        let p: *mut T = lumen_bind::class_view_mut::<T>(&mut *u.data)
             .ok_or_else(|| cx.type_error(v, at, T::DESC.name_for(Luau::NAME)))?;
         cx.guard(r);
         Ok(p)
@@ -325,9 +324,7 @@ fn class_instance<'c, 's, T: Class>(cx: &'c Cx<'s>, v: &'c Value, at: Slot, muta
         let ObjKind::Userdata(u) = &r.kind else {
             return Err(cx.type_error(v, at, T::DESC.name_for(Luau::NAME)));
         };
-        let p = u
-            .data
-            .downcast_ref::<T>()
+        let p = lumen_bind::class_view::<T>(&*u.data)
             .ok_or_else(|| cx.type_error(v, at, T::DESC.name_for(Luau::NAME)))? as *const T
             as *mut T;
         cx.guard(r);
@@ -337,6 +334,7 @@ fn class_instance<'c, 's, T: Class>(cx: &'c Cx<'s>, v: &'c Value, at: Slot, muta
 
 impl Host for Luau {
     const NAME: &'static str = "luau";
+    type Tag = lumen_bind::hosts::Luau;
     type Value = Value;
     type Error = LuauError;
     type Ctx = Runtime;
@@ -391,16 +389,24 @@ impl Host for Luau {
     }
     fn to_int(cx: &Cx<'_>, v: &Value, at: Slot, kind: IntKind) -> LResult<i128> {
         let d = to_number(v).ok_or_else(|| cx.type_error(v, at, "number"))?;
-        if d.is_nan() {
-            return Ok(0);
+        if cx.desc.has(lumen_bind::flags::COERCE) {
+            // Luau's own conversions (`luaL_checkinteger` / `luaL_checkunsigned`).
+            if d.is_nan() {
+                return Ok(0);
+            }
+            let t = d.trunc();
+            if !kind.signed && kind.bits <= 32 {
+                // `luai_num2unsigned`: through a 64-bit integer, wrapping.
+                return Ok(((t as i64) as u64 & ((1u64 << kind.bits) - 1)) as i128);
+            }
+            // Out of range saturates (C leaves it undefined; Luau's fast paths and arm64 saturate).
+            return Ok((t as i128).clamp(kind.min(), kind.max()));
         }
-        let t = d.trunc();
-        if !kind.signed && kind.bits <= 32 {
-            // `luai_num2unsigned`: through a 64-bit integer, wrapping.
-            return Ok(((t as i64) as u64 & ((1u64 << kind.bits) - 1)) as i128);
+        let n = exact_int(d).map_err(|msg| cx.arg_error(at, msg))?;
+        if n < kind.min() || n > kind.max() {
+            return Err(cx.arg_error(at, "number out of range"));
         }
-        // Out of range saturates (C leaves it undefined; Luau's fast paths and arm64 saturate).
-        Ok((t as i128).clamp(kind.min(), kind.max()))
+        Ok(n)
     }
     fn to_index(cx: &Cx<'_>, v: &Value, at: Slot) -> LResult<Index> {
         let d = to_number(v).ok_or_else(|| cx.type_error(v, at, "number"))?;
@@ -419,7 +425,8 @@ impl Host for Luau {
         }))
     }
     fn to_bigint(cx: &Cx<'_>, v: &Value, at: Slot) -> LResult<BigInt> {
-        Err(cx.type_error(v, at, "integer"))
+        let d = to_number(v).ok_or_else(|| cx.type_error(v, at, "number"))?;
+        exact_int(d).map(BigInt::from_i128).map_err(|msg| cx.arg_error(at, msg))
     }
     fn to_bool(_: &Cx<'_>, v: &Value, _: Slot) -> LResult<bool> {
         Ok(v.truthy())
@@ -428,14 +435,29 @@ impl Host for Luau {
         matches!(v, Value::Bool(true))
     }
     fn to_str<'c>(cx: &'c Cx<'_>, v: &'c Value, at: Slot) -> LResult<&'c str> {
-        let b = Self::to_bytes(cx, v, at)?;
+        let b = match v {
+            Value::Str(s) => s.as_bytes(),
+            Value::Num(n) => cx.keep(Box::new(crate::number::num_to_string(*n))).as_bytes(),
+            _ => return Err(cx.type_error(v, at, "string")),
+        };
         std::str::from_utf8(b).map_err(|_| cx.arg_error(at, "string is not valid UTF-8"))
     }
+    /// A string (numbers convert, as `luaL_checklstring` does) or, unless the native is
+    /// `coerce` (Luau's own library), a buffer.
     fn to_bytes<'c>(cx: &'c Cx<'_>, v: &'c Value, at: Slot) -> LResult<&'c [u8]> {
         match v {
             Value::Str(s) => Ok(s.as_bytes()),
             Value::Num(n) => Ok(cx.keep(Box::new(crate::number::num_to_string(*n))).as_bytes()),
-            _ => Err(cx.type_error(v, at, "string")),
+            Value::Buffer(g) if !cx.desc.has(lumen_bind::flags::COERCE) => {
+                let o = g.borrow();
+                let ObjKind::Buffer(b) = &o.kind else { unreachable!() };
+                let (p, n) = (b.store.as_ptr(), b.store.len());
+                // SAFETY: the buffer object is held by the argument for the call; Luau buffers
+                // never resize.
+                Ok(unsafe { std::slice::from_raw_parts(p, n) })
+            }
+            _ if cx.desc.has(lumen_bind::flags::COERCE) => Err(cx.type_error(v, at, "string")),
+            _ => Err(cx.type_error(v, at, "string or buffer")),
         }
     }
     fn to_bytes_mut<'c>(cx: &'c Cx<'_>, v: &'c Value, at: Slot) -> LResult<&'c mut [u8]> {
@@ -485,11 +507,17 @@ impl Host for Luau {
     fn from_f64(_: &mut Runtime, x: f64) -> Value {
         Value::Num(x)
     }
-    fn from_int(_: &mut Runtime, n: i128) -> LResult<Value> {
+    fn from_int(rt: &mut Runtime, n: i128) -> LResult<Value> {
+        if n.unsigned_abs() > MAX_EXACT as u128 {
+            return Err(Self::error(rt, NativeError::overflow("integer result is out of the exact range of a Luau number")));
+        }
         Ok(Value::Num(n as f64))
     }
-    fn from_bigint(_: &mut Runtime, n: BigInt) -> Value {
-        Value::Num(n.to_f64())
+    fn from_bigint(rt: &mut Runtime, n: BigInt) -> LResult<Value> {
+        match n.to_i64() {
+            Some(k) => Self::from_int(rt, k as i128),
+            None => Err(Self::error(rt, NativeError::overflow("integer result is out of the exact range of a Luau number"))),
+        }
     }
     fn from_str(_: &mut Runtime, s: &str) -> Value {
         Value::str(s)
@@ -514,57 +542,44 @@ impl Host for Luau {
     fn iter_step(_: &mut Runtime, item: Option<Value>) -> LResult<Value> {
         Ok(item.unwrap_or(Value::Nil))
     }
-    fn error(_: &mut Runtime, e: NativeError) -> LuauError {
-        LuauError::rt(e.message.as_ref())
+    fn error(rt: &mut Runtime, e: NativeError) -> LuauError {
+        native_error(rt, e)
     }
 
     fn class_object<T: Methods<Self>>(ctx: &mut Runtime) -> LResult<Value> {
-        use lumen_bind::Role;
-        let mut members = Vec::new();
-        T::members(&mut members);
-        let mut methods = Table::new();
-        let mut mt = Table::new();
-        let mut getitem = None;
-        for m in members.iter().filter(|m| m.desc.exposed_to(Self::NAME)) {
-            let name = m.desc.fixed_name(Self::NAME).unwrap_or(m.desc.name);
-            let f = new_native(name, m.entry, Vec::new());
-            match m.desc.role {
-                Role::Constructor => methods.set_str("new", f),
-                Role::Setter => methods.set_str(&format!("set_{name}"), f),
-                Role::Proto("getitem") => getitem = getitem.or(Some(f)),
-                Role::Proto(p) => {
-                    let event = match p {
-                        "repr" | "str" => "__tostring",
-                        "len" => "__len",
-                        "eq" => "__eq",
-                        "lt" => "__lt",
-                        "le" => "__le",
-                        "call" => "__call",
-                        "setitem" => "__newindex",
-                        "add" => "__add",
-                        "sub" => "__sub",
-                        "mul" => "__mul",
-                        "truediv" => "__div",
-                        "floordiv" => "__idiv",
-                        "mod" => "__mod",
-                        "pow" => "__pow",
-                        "neg" => "__unm",
-                        _ => continue,
-                    };
-                    if mt.get_str(event.as_bytes()).is_nil() {
-                        mt.set_str(event, f);
-                    }
-                }
-                _ => methods.set_str(name, f),
+        if let Some(mt) = ctx.class_meta.get(&TypeId::of::<T>()) {
+            if let Value::Table(m) = table(mt).get_str(b"__lumen_class") {
+                return Ok(Value::Table(m));
             }
         }
-        let methods = new_table(methods);
-        let index = match getitem {
-            Some(g) => new_native("__index", <Self as Host>::entry::<class_index::Op>(), vec![methods.clone(), g]),
-            None => methods.clone(),
+        T::base_class(ctx)?;
+        lumen_bind::register_class::<T>();
+        let mut members = Vec::new();
+        T::base_members(&mut members);
+        // A subclass builds its own instances.
+        members.retain(|m| m.desc.role != lumen_bind::Role::Constructor);
+        T::members(&mut members);
+        let parts = ClassParts::collect(&members);
+        let methods = parts.methods;
+        let mut mt = Table::new();
+        let getitem = parts.protos.get("getitem").cloned();
+        let index = if parts.getters.is_empty() && getitem.is_none() {
+            methods.clone()
+        } else {
+            new_native("__index", class_index, vec![methods.clone(), table_or_nil(parts.getters), getitem.unwrap_or_default()])
         };
         mt.set_str("__index", index);
+        let setitem = parts.protos.get("setitem").cloned();
+        if !parts.setters.is_empty() || setitem.is_some() {
+            let name = Value::str(T::DESC.name_for(Self::NAME));
+            mt.set_str(
+                "__newindex",
+                new_native("__newindex", class_newindex, vec![table_or_nil(parts.setters), setitem.unwrap_or_default(), name]),
+            );
+        }
+        install_protocols::<T>(&mut mt, &parts.protos);
         mt.set_str("__type", Value::str(T::DESC.name_for(Self::NAME)));
+        mt.set_str("__lumen_class", methods.clone());
         let mt = alloc(ObjKind::Table(mt));
         ctx.class_meta.insert(TypeId::of::<T>(), mt);
         Ok(methods)
@@ -594,16 +609,230 @@ impl Host for Luau {
         Ok(m)
     }
 }
+fn table_or_nil(t: Table) -> Value {
+    if t.is_empty() {
+        Value::Nil
+    } else {
+        new_table(t)
+    }
+}
 
-/// `__index` of a class with a `#[proto(getitem)]`: the methods first, then the item getter.
-#[lumen_bind::op(name = "__index")]
-fn class_index(rt: &mut crate::runtime::LuauCtx, this: Value, key: Value) -> LResult<Value> {
+/// A class's members sorted by how Luau exposes them; a later member of the same name (the
+/// subclass's) replaces an earlier one (the base's).
+struct ClassParts {
+    methods: Value,
+    getters: Table,
+    setters: Table,
+    protos: std::collections::HashMap<&'static str, Value>,
+}
+
+/// The protocols with a Luau mechanism (metamethods, `__index` / `__newindex`); every other
+/// protocol is a method under its Rust name.
+const LUAU_PROTOCOLS: &[&str] = &[
+    "repr", "str", "len", "eq", "ne", "lt", "le", "gt", "ge", "call", "getitem", "setitem", "iter",
+    "add", "radd", "sub", "rsub", "mul", "rmul", "truediv", "rtruediv", "floordiv", "rfloordiv",
+    "mod", "rmod", "pow", "rpow", "neg",
+];
+
+impl ClassParts {
+    fn collect(members: &[lumen_bind::FnItem<Luau>]) -> ClassParts {
+        use lumen_bind::Role;
+        let mut methods = Table::new();
+        let mut getters = Table::new();
+        let mut setters = Table::new();
+        let mut protos = std::collections::HashMap::new();
+        for m in members.iter().filter(|m| m.desc.exposed_to(Luau::NAME)) {
+            let name = m.desc.fixed_name(Luau::NAME).unwrap_or(m.desc.name);
+            match m.desc.role {
+                Role::Constructor => methods.set_str("new", new_native(name, m.entry, Vec::new())),
+                Role::Getter => getters.set_str(name, new_native(name, m.entry, Vec::new())),
+                Role::Setter => {
+                    let prop = match m.desc.fixed_name(Luau::NAME) {
+                        Some(n) => n,
+                        None => lumen_bind::setter_property(name),
+                    };
+                    setters.set_str(prop, new_native(name, m.entry, Vec::new()))
+                }
+                Role::Proto("next") => {
+                    let f = new_native(name, m.entry, Vec::new());
+                    methods.set_str("next", f.clone());
+                    protos.insert("next", f);
+                }
+                Role::Proto(p) if LUAU_PROTOCOLS.contains(&p) => {
+                    protos.insert(p, new_native(name, m.entry, Vec::new()));
+                }
+                _ => methods.set_str(name, new_native(name, m.entry, Vec::new())),
+            }
+        }
+        ClassParts { methods: new_table(methods), getters, setters, protos }
+    }
+}
+
+fn install_protocols<T: Class>(mt: &mut Table, protos: &std::collections::HashMap<&'static str, Value>) {
+    let get = |p: &str| protos.get(p).cloned();
+    if let Some(f) = get("str").or_else(|| get("repr")) {
+        mt.set_str("__tostring", f);
+        mt.set_str("__concat", new_native("__concat", concat, Vec::new()));
+    }
+    if let Some(f) = get("len") {
+        mt.set_str("__len", f);
+    }
+    if let Some(f) = get("call") {
+        mt.set_str("__call", f);
+    }
+    if get("iter").is_some() || get("next").is_some() {
+        mt.set_str("__iter", new_native("__iter", class_iter, vec![get("iter").unwrap_or_default()]));
+    }
+    if let Some(f) = get("neg") {
+        mt.set_str("__unm", f);
+    }
+    let binary: &[(&str, &str, &str, bool)] = &[
+        ("__add", "add", "radd", false),
+        ("__sub", "sub", "rsub", false),
+        ("__mul", "mul", "rmul", false),
+        ("__div", "truediv", "rtruediv", false),
+        ("__idiv", "floordiv", "rfloordiv", false),
+        ("__mod", "mod", "rmod", false),
+        ("__pow", "pow", "rpow", false),
+        // `a > b` is `b < a`: `gt` / `ge` serve a class value on the right.
+        ("__lt", "lt", "gt", false),
+        ("__le", "le", "ge", false),
+        ("__eq", "eq", "eq", false),
+    ];
+    for &(event, fwd, refl, negate) in binary {
+        let (f, r) = (get(fwd), get(refl));
+        if f.is_some() || r.is_some() {
+            mt.set_str(event, binop_native::<T>(event, f, r, negate));
+        }
+    }
+    if get("eq").is_none() {
+        if let Some(ne) = get("ne") {
+            mt.set_str("__eq", binop_native::<T>("__eq", Some(ne.clone()), Some(ne), true));
+        }
+    }
+}
+
+fn binop_native<T: Class>(event: &'static str, fwd: Option<Value>, refl: Option<Value>, negate: bool) -> Value {
+    new_native(
+        event,
+        binop::<T>,
+        vec![fwd.unwrap_or_default(), refl.unwrap_or_default(), Value::Bool(negate), Value::str(event)],
+    )
+}
+
+fn is_instance<T: Class>(v: &Value) -> bool {
+    let Value::Userdata(g) = v else { return false };
+    let Ok(o) = g.try_borrow() else { return true };
+    matches!(&o.kind, ObjKind::Userdata(u) if lumen_bind::class_view::<T>(&*u.data).is_some())
+}
+
+/// A binary metamethod: the class value may be either operand. On the left it runs the
+/// protocol (`mul`), on the right the reflected one (`rmul`), as Python dispatches them.
+fn binop<T: Class>(rt: &mut Runtime, args: &[Value], out: &mut Vec<Value>) -> LResult<()> {
     let ups = rt.callee_upvals();
+    let a = args.first().cloned().unwrap_or_default();
+    let b = args.get(1).cloned().unwrap_or_default();
+    let r = if !ups[0].is_nil() && is_instance::<T>(&a) {
+        rt.call(&ups[0], &[a, b])?
+    } else if !ups[1].is_nil() && is_instance::<T>(&b) {
+        rt.call(&ups[1], &[b, a])?
+    } else {
+        let event = match &ups[3] {
+            Value::Str(s) => String::from_utf8_lossy(&s.as_bytes()[2..]).into_owned(),
+            _ => String::new(),
+        };
+        let what = if matches!(event.as_str(), "lt" | "le") { "compare" } else { "perform arithmetic on" };
+        let (ta, tb) = (type_name(rt, &a), type_name(rt, &b));
+        return Err(LuauError::rt(format!("attempt to {what} {ta} and {tb} ({event})")));
+    };
+    let v = r.into_iter().next().unwrap_or_default();
+    out.push(if matches!(ups[2], Value::Bool(true)) { Value::Bool(!v.truthy()) } else { v });
+    Ok(())
+}
+
+/// `__concat` of a class with `str` / `repr`: both operands through `tostring`.
+fn concat(rt: &mut Runtime, args: &[Value], out: &mut Vec<Value>) -> LResult<()> {
+    let a = crate::ops::tostring(rt, args.first().unwrap_or(&Value::Nil))?;
+    let b = crate::ops::tostring(rt, args.get(1).unwrap_or(&Value::Nil))?;
+    out.push(Value::Str(lumen_vm::string::ByteStr::join(&a, &b)));
+    Ok(())
+}
+
+/// `__iter`: `iter` (or the value itself, for an iterator) gives the iterator; each step calls
+/// its `next`, and `nil` ends the loop.
+fn class_iter(rt: &mut Runtime, args: &[Value], out: &mut Vec<Value>) -> LResult<()> {
+    let ups = rt.callee_upvals();
+    let this = args.first().cloned().unwrap_or_default();
+    let it = if ups[0].is_nil() {
+        this
+    } else {
+        rt.call(&ups[0], &[this])?.into_iter().next().unwrap_or_default()
+    };
+    out.push(new_native("next", iter_step, Vec::new()));
+    out.push(it);
+    out.push(Value::Nil);
+    Ok(())
+}
+
+fn iter_step(rt: &mut Runtime, args: &[Value], out: &mut Vec<Value>) -> LResult<()> {
+    let it = args.first().cloned().unwrap_or_default();
+    let next = crate::ops::index(rt, &it, &Value::str("next"))?;
+    let item = rt.call(&next, &[it])?.into_iter().next().unwrap_or_default();
+    out.push(item);
+    Ok(())
+}
+
+/// `__index` of a class with getters or a `getitem`: methods, then getters (properties), then
+/// the item getter.
+fn class_index(rt: &mut Runtime, args: &[Value], out: &mut Vec<Value>) -> LResult<()> {
+    let ups = rt.callee_upvals();
+    let this = args.first().cloned().unwrap_or_default();
+    let key = args.get(1).cloned().unwrap_or_default();
     let found = crate::ops::index(rt, &ups[0], &key)?;
     if !found.is_nil() {
-        return Ok(found);
+        out.push(found);
+        return Ok(());
     }
-    Ok(rt.call(&ups[1], &[this, key])?.into_iter().next().unwrap_or_default())
+    if let (Value::Table(g), Value::Str(_)) = (&ups[1], &key) {
+        let getter = table(g).get(&key);
+        if !getter.is_nil() {
+            out.push(rt.call(&getter, &[this])?.into_iter().next().unwrap_or_default());
+            return Ok(());
+        }
+    }
+    if !ups[2].is_nil() {
+        out.push(rt.call(&ups[2], &[this, key])?.into_iter().next().unwrap_or_default());
+        return Ok(());
+    }
+    out.push(Value::Nil);
+    Ok(())
+}
+
+/// `__newindex` of a class with setters or a `setitem`.
+fn class_newindex(rt: &mut Runtime, args: &[Value], out: &mut Vec<Value>) -> LResult<()> {
+    let ups = rt.callee_upvals();
+    let this = args.first().cloned().unwrap_or_default();
+    let key = args.get(1).cloned().unwrap_or_default();
+    let value = args.get(2).cloned().unwrap_or_default();
+    if let (Value::Table(g), Value::Str(_)) = (&ups[0], &key) {
+        let setter = table(g).get(&key);
+        if !setter.is_nil() {
+            rt.call(&setter, &[this, value])?;
+            return Ok(());
+        }
+    }
+    if !ups[1].is_nil() {
+        rt.call(&ups[1], &[this, key, value])?;
+        return Ok(());
+    }
+    let _ = out;
+    let k = crate::ops::tostring(rt, &key)?;
+    let class = crate::ops::tostring(rt, &ups[2])?;
+    Err(LuauError::rt(format!(
+        "'{}' is not a settable property of {}",
+        String::from_utf8_lossy(k.as_bytes()),
+        String::from_utf8_lossy(class.as_bytes())
+    )))
 }
 
 /// Install module `M` as the global `name` (or merge its functions into the globals when
@@ -611,7 +840,10 @@ fn class_index(rt: &mut crate::runtime::LuauCtx, this: Value, key: Value) -> LRe
 pub fn install_module<M: Module<Luau>>(rt: &mut Runtime, name: Option<&str>) -> LResult<Value> {
     let m = Luau::module_object::<M>(rt)?;
     match name {
-        Some(n) => rt.set_global(n, m.clone()),
+        Some(n) => {
+            rt.set_global(n, m.clone());
+            crate::obj::table_mut(&native_table(rt)).set_str(n, m.clone());
+        }
         None => {
             if let Value::Table(g) = &m {
                 for (k, v) in table(g).entries() {
@@ -621,4 +853,189 @@ pub fn install_module<M: Module<Luau>>(rt: &mut Runtime, name: Option<&str>) -> 
         }
     }
     Ok(m)
+}
+
+/// Register module `M` for `require("<its Luau name>")` without a global; returns the module.
+pub fn register_module<M: Module<Luau>>(rt: &mut Runtime) -> LResult<Value> {
+    let m = Luau::module_object::<M>(rt)?;
+    crate::obj::table_mut(&native_table(rt)).set_str(M::DESC.name_for(Luau::NAME), m.clone());
+    Ok(m)
+}
+
+fn native_table(rt: &mut Runtime) -> Gc<Obj> {
+    const KEY: &[u8] = b"_NATIVE_MODULES";
+    let found = table(&rt.registry).get_str(KEY);
+    let g = match found {
+        Value::Table(g) => g,
+        _ => {
+            let t = new_table(Table::new());
+            crate::obj::table_mut(&rt.registry).set_str("_NATIVE_MODULES", t.clone());
+            t.as_table().cloned().expect("a table")
+        }
+    };
+    g
+}
+
+/// A native module registered with [`register_module`] or [`install_module`] under `name`.
+pub fn native_module(rt: &Runtime, name: &str) -> Option<Value> {
+    let Value::Table(g) = table(&rt.registry).get_str(b"_NATIVE_MODULES") else {
+        return None;
+    };
+    let m = table(&g).get_str(name.as_bytes());
+    (!m.is_nil()).then_some(m)
+}
+
+impl lumen_bind::CallHost for Luau {
+    fn check_callable(cx: &Cx<'_>, v: &Value, at: Slot) -> LResult<()> {
+        let callable = match v {
+            Value::Function(_) => true,
+            _ => !crate::ops::get_tm(cx.rt(), v, crate::table::Tm::Call).is_nil(),
+        };
+        if callable {
+            Ok(())
+        } else {
+            Err(cx.type_error(v, at, "function"))
+        }
+    }
+
+    fn call_value(rt: &mut Runtime, f: &Value, args: Vec<Value>) -> LResult<Value> {
+        Ok(rt.call(f, &args)?.into_iter().next().unwrap_or_default())
+    }
+
+    fn to_data(rt: &mut Runtime, v: &Value) -> LResult<lumen_bind::Data> {
+        use lumen_bind::Data;
+        Ok(match v {
+            Value::Nil => Data::None,
+            Value::Bool(b) => Data::Bool(*b),
+            Value::Num(n) => Data::Float(*n),
+            Value::Str(s) => match std::str::from_utf8(s.as_bytes()) {
+                Ok(s) => Data::Str(s.to_owned()),
+                Err(_) => Data::Bytes(s.as_bytes().to_vec()),
+            },
+            Value::Buffer(g) => match &g.borrow().kind {
+                ObjKind::Buffer(b) => Data::Bytes(b.store.to_vec()),
+                _ => Data::None,
+            },
+            Value::Table(g) => {
+                let items: Vec<Value> = {
+                    let t = table(g);
+                    (1..=t.len() as i64).map(|i| t.get_int(i)).collect()
+                };
+                let mut out = Vec::with_capacity(items.len());
+                for item in &items {
+                    out.push(Self::to_data(rt, item)?);
+                }
+                Data::List(out)
+            }
+            _ => {
+                let t = type_name(rt, v);
+                return Err(LuauError::rt(format!("callback result of type {t} has no neutral value")));
+            }
+        })
+    }
+}
+
+impl lumen_bind::StateHost for Luau {
+    fn with_state<T: 'static, X>(cx: &Cx<'_>, f: impl FnOnce(&mut lumen_bind::State<T>) -> X) -> LResult<X> {
+        Self::with_ctx(cx, |rt| match rt.state.get_mut(&TypeId::of::<T>()).and_then(|b| b.downcast_mut::<T>()) {
+            Some(t) => Ok(f(lumen_bind::State::from_mut(t))),
+            None => Err(LuauError::rt(format!(
+                "no host state of type {} is installed",
+                std::any::type_name::<T>()
+            ))),
+        })
+    }
+}
+
+/// `#[op(async)]`: lumen-luau has no scheduler or worker threads, so the work runs when the
+/// native is called and the call returns its result.
+impl lumen_bind::SpawnHost for Luau {
+    fn spawn_blocking<X: IntoRet<Self> + Send + 'static>(
+        cx: &Cx<'_>,
+        work: impl FnOnce() -> X + Send + 'static,
+    ) -> LResult<Value> {
+        let r = work();
+        Self::with_ctx(cx, |rt| r.into_ret(rt))
+    }
+
+    fn async_ret(_: &Cx<'_>, r: LResult<Value>) -> LResult<Value> {
+        r
+    }
+}
+
+/// The largest integer every `f64` below it represents exactly (2^53).
+const MAX_EXACT: i64 = 1 << 53;
+
+/// `d` as an integer, when it is one and lies within the exact range of a Luau number (the
+/// argument error otherwise).
+fn exact_int(d: f64) -> Result<i128, &'static str> {
+    if d.fract() != 0.0 || d.is_nan() {
+        return Err("number has no integer representation");
+    }
+    if d.abs() > MAX_EXACT as f64 {
+        return Err("number out of range");
+    }
+    Ok(d as i128)
+}
+
+/// The neutral name of an error kind (`error.kind` of a native error in Luau).
+fn kind_name(k: lumen_bind::ErrorKind) -> &'static str {
+    use lumen_bind::ErrorKind as K;
+    match k {
+        K::Type => "type",
+        K::Value => "value",
+        K::Overflow => "overflow",
+        K::Index => "index",
+        K::Key => "key",
+        K::ZeroDivision => "zero_division",
+        K::Runtime => "runtime",
+        K::Buffer => "buffer",
+        K::Memory => "memory",
+        K::Os(_) => "os",
+        K::NotImplemented => "not_implemented",
+        K::Named(n) => n,
+    }
+}
+
+/// A [`NativeError`] as a Luau error value: a table with `message`, `kind`, `code` (from
+/// `with_code`), `errno` (OS errors) and the error's properties, whose `tostring` is the message.
+pub fn native_error(rt: &mut Runtime, e: NativeError) -> LuauError {
+    let mut t = Table::new();
+    t.set_str("message", Value::str(e.message.as_ref()));
+    t.set_str("kind", Value::str(kind_name(e.kind)));
+    if let Some(code) = &e.code {
+        t.set_str("code", Value::str(code.as_ref()));
+    }
+    if let lumen_bind::ErrorKind::Os(n) = e.kind {
+        t.set_str("errno", Value::Num(n as f64));
+    }
+    for (name, data) in e.props {
+        if let Ok(v) = <lumen_bind::Data as IntoRet<Luau>>::into_ret(data, rt) {
+            t.set_str(&name, v);
+        }
+    }
+    t.meta = Some(error_meta(rt));
+    LuauError::thrown(new_table(t))
+}
+
+fn error_meta(rt: &mut Runtime) -> Gc<Obj> {
+    const KEY: &[u8] = b"lumen_bind.error";
+    let found = table(&rt.registry).get_str(KEY);
+    if let Value::Table(m) = found {
+        return m;
+    }
+    let mut mt = Table::new();
+    mt.set_str("__tostring", new_native("__tostring", error_tostring, Vec::new()));
+    let m = alloc(ObjKind::Table(mt));
+    crate::obj::table_mut(&rt.registry).set_str("lumen_bind.error", Value::Table(m.clone()));
+    m
+}
+
+fn error_tostring(_: &mut Runtime, args: &[Value], out: &mut Vec<Value>) -> LResult<()> {
+    let msg = match args.first() {
+        Some(Value::Table(g)) => table(g).get_str(b"message"),
+        _ => Value::Nil,
+    };
+    out.push(msg);
+    Ok(())
 }

@@ -41,7 +41,16 @@ pub fn type_object<T: Methods<PyHost>>(it: &mut Interp) -> Obj {
     }
     let c = T::DESC;
     let module = c.module.unwrap_or("builtins");
-    let base = c.hint(HOST, "base").and_then(|path| python_base(it, path));
+    let base = match c.hint(HOST, "base") {
+        Some(path) => python_base(it, path),
+        None => match T::base_class(it) {
+            Ok(Some(Value::Obj(t))) => Some(t),
+            _ => None,
+        },
+    };
+    if let Some(t) = it.native_types.get(&TypeId::of::<T>()) {
+        return t.clone();
+    }
     let ty = new_type(it, module, c.name_for(HOST), base.as_ref(), Layout::Other);
     crate::heap::register::<T>();
     it.native_types.insert(TypeId::of::<T>(), ty.clone());
@@ -355,7 +364,7 @@ pub fn is_instance<T: Class>(it: &Interp, v: &Value) -> bool {
         return false;
     };
     match cell.try_borrow() {
-        Ok(b) => b.is::<T>(),
+        Ok(b) => lumen_bind::class_view::<T>(&**b).is_some(),
         Err(_) => match (it.native_types.get(&TypeId::of::<T>()), v) {
             (Some(t), Value::Obj(o)) => it.is_subtype(&it.type_of_obj(o), t),
             _ => false,
@@ -430,7 +439,7 @@ impl<T: Class> Py<T> {
     /// Shared borrow; `RuntimeError` when the object is borrowed mutably (re-entrancy).
     pub fn borrow(&self, it: &mut Interp) -> R<Ref<'_, T>> {
         match self.cell().try_borrow() {
-            Ok(b) => Ok(Ref::map(b, |b| b.downcast_ref::<T>().expect("Py<T> type"))),
+            Ok(b) => Ok(Ref::map(b, |b| lumen_bind::class_view::<T>(&**b).expect("Py<T> type"))),
             Err(_) => Err(reentrant::<T>(it)),
         }
     }
@@ -439,7 +448,7 @@ impl<T: Class> Py<T> {
     pub fn borrow_mut(&self, it: &mut Interp) -> R<RefMut<'_, T>> {
         match self.cell().try_borrow_mut() {
             Ok(b) => Ok(RefMut::map(b, |b| {
-                b.downcast_mut::<T>().expect("Py<T> type")
+                lumen_bind::class_view_mut::<T>(&mut **b).expect("Py<T> type")
             })),
             Err(_) => Err(reentrant::<T>(it)),
         }

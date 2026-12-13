@@ -51,36 +51,36 @@ pub fn wrapped(rt: &mut LuauCtx, #[varargs] args: &[Value]) -> LResult<Multi> {
 pub mod coroutine {
     use super::*;
 
-    #[op]
+    #[op(coerce)]
     pub fn create(f: FuncArg) -> Value {
         lang::new_coroutine(f.0)
     }
 
-    #[op(name = "yield")]
+    #[op(coerce, name = "yield")]
     pub fn yield_(rt: &mut LuauCtx, #[varargs] args: &[Value]) -> Multi {
         rt.request_yield();
         Multi(args.to_vec())
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn status(rt: &mut LuauCtx, co: Value) -> LResult<&'static str> {
         let co = thread_arg(co, "status")?;
         Ok(lang::co_status_name(rt, &co))
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn wrap(f: FuncArg) -> Value {
         let co = lang::new_coroutine(f.0);
         new_native("wrap", <crate::bind::Luau as lumen_bind::Host>::entry::<super::wrapped::Op>(), vec![co])
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn isyieldable(rt: &mut LuauCtx) -> bool {
         let th = rt.thread();
         th.yieldable() && th.nest() == 1 && !rt.in_nested_native()
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn running(rt: &mut LuauCtx) -> Value {
         match (rt.co_stack.last(), &rt.main_co) {
             (Some(g), Some(m)) if Gc::ptr_eq(g, m) => Value::Nil,
@@ -90,7 +90,7 @@ pub mod coroutine {
     }
 
     /// Register `f` to run when the coroutine finishes, fails or is closed (`lua_addfinalizer`).
-    #[op]
+    #[op(coerce)]
     pub fn finally(rt: &mut LuauCtx, co: Value, f: Option<Value>) -> LResult<()> {
         let co = thread_arg(co, "finally")?;
         let Some(f) = f.filter(|f| !f.is_nil()) else {

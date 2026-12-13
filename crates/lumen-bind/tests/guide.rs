@@ -2,10 +2,10 @@
 //! checks it), so every declaration and script shown there is compiled and run here against the
 //! JS, Python and Luau hosts.
 
-use lumen::embed::{js_name, Ctx, JsFunction, JsHost, OpError, Promise, State, SyncFn, Value};
+use lumen::embed::{js_name, Ctx, JsHost, OpError, SyncFn, Value};
 use lumen::{Completion, Engine};
-use lumen_bind::{BigInt, FnItem, Index, Methods, NativeError, NativeResult, ParamKind};
-use lumen_luau::bind::{install_module, FuncArg, Multi};
+use lumen_bind::{BigInt, Callback, Data, FnItem, Index, Methods, NativeError, NativeResult, ParamKind, State};
+use lumen_luau::bind::{install_module, Multi};
 use lumen_luau::{LResult, LuauCtx, Runtime};
 use lumen_py::bind::args::py_name;
 use lumen_py::Interp;
@@ -109,7 +109,7 @@ fn quick_start_luau() {
 assert(geometry.clamp(5, 0, 3) == 3)
 assert(geometry.clamp(5) == 1)
 local ok, err = pcall(function() return geometry.clamp(1, 3, 2) end)
-assert(not ok and string.find(err, "lo must not exceed hi", 1, true))
+assert(not ok and tostring(err) == "lo must not exceed hi")
 "#,
     );
 }
@@ -275,14 +275,17 @@ assert(params.fill(buf, 7) == 3 and buffer.readu8(buf, 2) == 7)
 local q, r = params.divmod(7, 2)
 assert(q == 3 and r == 1)
 local ok, err = pcall(params.divmod, 1, 0)
-assert(not ok and err == "division by zero")
+assert(not ok and tostring(err) == "division by zero" and err.kind == "zero_division")
 local ok2, err2 = pcall(params.hypot, "a", 1)
 assert(err2 == "invalid argument #1 to 'hypot' (number expected, got string)")
 local ok3, err3 = pcall(params.hypot, 1)
 assert(err3 == "missing argument #2 to 'hypot' (number expected)")
 assert(params.hypot(3, 4, "extra arguments are ignored") == 5)
-local ok4, err4 = pcall(params.byte_sum, buffer.create(3))
-assert(not ok4 and err4 == "invalid argument #1 to 'byte_sum' (string expected, got buffer)")
+local bytes = buffer.create(3)
+buffer.writeu8(bytes, 0, 5)
+assert(params.byte_sum(bytes) == 5)
+local ok4, err4 = pcall(params.byte_sum, {})
+assert(not ok4 and err4 == "invalid argument #1 to 'byte_sum' (string or buffer expected, got table)")
 local ok5, err5 = pcall(params.fill, "abc", 7)
 assert(not ok5 and err5 == "invalid argument #1 to 'fill' (buffer expected, got string)")
 "#,
@@ -322,6 +325,11 @@ pub mod errors {
     #[op]
     pub fn parse(text: &str) -> Result<i32, String> {
         text.trim().parse::<i32>().map_err(|e| format!("cannot parse {text:?}: {e}"))
+    }
+
+    #[op]
+    pub fn missing() -> Result<(), std::io::Error> {
+        Err(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"))
     }
 }
 
@@ -377,6 +385,16 @@ try:
     errors.parse("x")
 except RuntimeError as e:
     assert str(e).startswith("cannot parse")
+try:
+    errors.with_code()
+except ValueError as e:
+    assert e.code == "ERR_OUT_OF_RANGE"
+try:
+    errors.missing()
+except FileNotFoundError as e:
+    assert e.errno == 2 and e.code == "ENOENT"
+else:
+    raise AssertionError
 "#,
     );
 }
@@ -390,12 +408,18 @@ fn errors_luau() {
         r#"
 for _, kind in {"type", "value", "key", "os", "named"} do
     local ok, err = pcall(errors.fail, kind)
-    assert(not ok and type(err) == "string")
+    assert(not ok and type(err) == "table" and err.kind == (kind == "named" and "SyntaxError" or kind))
 end
 local _, err = pcall(errors.fail, "value")
-assert(err == "bad value")
+assert(tostring(err) == "bad value" and err.message == "bad value")
+local _, os_err = pcall(errors.fail, "os")
+assert(os_err.errno == 2 and tostring(os_err) == "no such file")
+local _, coded = pcall(errors.with_code)
+assert(coded.code == "ERR_OUT_OF_RANGE" and coded.kind == "value")
+local _, missing = pcall(errors.missing)
+assert(missing.kind == "os" and missing.code == "ENOENT")
 local _, from_luau = pcall(function() errors.fail("value") end)
-assert(string.find(from_luau, "guide:%d+: bad value"))
+assert(tostring(from_luau) == "bad value")
 "#,
     );
 }
@@ -492,8 +516,8 @@ assert(new shapes.Point(1).distTo(new shapes.Point(4, 4)) === 5);
 assert(shapes.Point.origin().x === 0);
 assert(shapes.UNIT === 1);
 assert(shapes.Point.length === 1);
-assert(Object.getOwnPropertyNames(shapes.Point.prototype).join() === "constructor,scale,distTo,x,length");
-assert(String(p) === "[object Point]");
+assert(Object.getOwnPropertyNames(shapes.Point.prototype).join() === "constructor,scale,distTo,toString,add,eq,x,length");
+assert(String(p) === "Point(12, 8)" && p.add(p).eq(new shapes.Point(24, 16)));
 try { shapes.Point(1); assert(false); } catch (e) { assert(e instanceof TypeError); }
 try { shapes.Point.prototype.scale.call({}, 2); assert(false); } catch (e) {
     assert(e.message === "Point.scale: illegal invocation (receiver is not a Point)");
@@ -544,19 +568,19 @@ fn classes_luau() {
         r#"
 local Point = shapes.Point
 local p = Point.new(3, 4)
-assert(p:x() == 3)
-p:set_x(6)
+assert(p.x == 3)
+p.x = 6
 p:scale(2)
-assert(p:x() == 12 and p[2] == 8 and #p == 2)
+assert(p.x == 12 and p[2] == 8 and #p == 2)
 assert(Point.new(1):dist_to(Point.new(4, 4)) == 5)
-assert(Point.origin():x() == 0)
+assert(Point.origin().x == 0)
 assert(shapes.UNIT == 1)
 assert(tostring(p) == "Point(12, 8)")
 assert(tostring(p + p) == "Point(24, 16)")
 assert(p == Point.new(12, 8))
 assert(typeof(p) == "Point" and type(p) == "userdata")
 local ok, err = pcall(function() return p[3] end)
-assert(not ok and string.find(err, "Point index out of range", 1, true))
+assert(not ok and tostring(err) == "Point index out of range" and err.kind == "index")
 local ok2, err2 = pcall(function() return Point.scale({}, 2) end)
 assert(string.find(err2, "invalid argument #1 to 'scale' (Point expected, got table)", 1, true))
 "#,
@@ -599,9 +623,19 @@ pub mod units {
             Meters(self.0 * k)
         }
 
+        #[proto(rmul)]
+        fn rmul(&self, k: f64) -> Meters {
+            Meters(k * self.0)
+        }
+
         #[proto(neg)]
         fn neg(&self) -> Meters {
             Meters(-self.0)
+        }
+
+        #[proto(eq)]
+        fn eq(&self, other: &Meters) -> bool {
+            self.0 == other.0
         }
 
         #[proto(lt)]
@@ -618,6 +652,21 @@ pub mod units {
         fn call(&self, k: f64) -> f64 {
             self.0 * k
         }
+
+        #[proto(float)]
+        fn float(&self) -> f64 {
+            self.0
+        }
+
+        #[proto(repr)]
+        fn repr(&self) -> String {
+            format!("{} m", self.0)
+        }
+
+        #[proto(hash)]
+        fn hash(&self) -> i64 {
+            self.0 as i64
+        }
     }
 }
 
@@ -631,15 +680,12 @@ fn operators_python() {
 from units import Meters
 a, b = Meters(2), Meters(3)
 assert (a + b).value == 5.0 and (b - a).value == 1.0
-assert (a * 4).value == 8.0 and (-a).value == -2.0
-assert a < b and a <= b and not b < a
+assert (a * 4).value == 8.0 and (4 * a).value == 8.0 and (-a).value == -2.0
+assert a == Meters(2) and a != b
+assert a < b and a <= b and not b < a and b > a
 assert a(10) == 20.0
-try:
-    2 * a
-except TypeError:
-    pass
-else:
-    raise AssertionError
+assert float(a) == 2.0 and repr(a) == "2 m"
+assert hash(a) == hash(Meters(2))
 "#,
     );
 }
@@ -652,12 +698,15 @@ fn operators_luau() {
         &mut rt,
         r#"
 local a, b = units.Meters.new(2), units.Meters.new(3)
-assert((a + b):value() == 5 and (b - a):value() == 1)
-assert((a * 4):value() == 8 and (-a):value() == -2)
-assert(a < b and a <= b and not (b < a))
+assert((a + b).value == 5 and (b - a).value == 1)
+assert((a * 4).value == 8 and (4 * a).value == 8 and (-a).value == -2)
+assert(a == units.Meters.new(2) and a ~= b)
+assert(a < b and a <= b and not (b < a) and b > a)
 assert(a(10) == 20)
-local ok = pcall(function() return 2 * a end)
-assert(not ok)
+assert(tostring(a) == "2 m" and a .. "!" == "2 m!")
+assert(a:float() == 2 and a:hash() == units.Meters.new(2):hash())
+local ok, err = pcall(function() return a + 1 end)
+assert(not ok and string.find(err, "invalid argument #2 to 'add' (Meters expected, got number)", 1, true))
 "#,
     );
 }
@@ -669,10 +718,12 @@ fn operators_js() {
     run_js(
         &mut engine,
         r#"
-const a = new units.Meters(2);
-assert(a.value === 2);
-assert(typeof a.add === "undefined" && typeof a.__add__ === "undefined");
-assert(String(a + a) === "[object Meters][object Meters]");
+const a = new units.Meters(2), b = new units.Meters(3);
+assert(a.add(b).value === 5 && b.sub(a).value === 1 && a.mul(4).value === 8);
+assert(a.eq(new units.Meters(2)) && a.lt(b) && a.neg().value === -2 && a.call(10) === 20);
+assert(a < b && a * 4 === 8 && a + 1 === 3);
+assert(String(a) === "2 m" && `${a}` === "2 m");
+assert(typeof a.hash() === "number");
 "#,
     );
 }
@@ -864,13 +915,17 @@ fn types_luau() {
     run_luau(
         &mut rt,
         r#"
-local a, b, c, d = kinds.ints(2 ^ 32 + 5, -1, 2 ^ 31, 300)
-assert(a == 2147483647 and b == 4294967295 and c == 2 ^ 31 and d == 44)
-local _, _, c2 = kinds.ints(1, 1, 1.5, 1)
-assert(c2 == 1)
-local ok, err = pcall(kinds.big, 5)
-assert(not ok and err == "invalid argument #1 to 'big' (integer expected, got number)")
-assert(kinds.max_i64() == 2 ^ 63)
+local a, b, c, d = kinds.ints(-5, 4294967295, 2 ^ 53, 255)
+assert(a == -5 and b == 4294967295 and c == 2 ^ 53 and d == 255)
+for _, bad in {{2 ^ 31, 1, 1, 1}, {1, -1, 1, 1}, {1, 1, 2 ^ 53 + 2, 1}, {1, 1, 1, 300}} do
+    local ok, err = pcall(kinds.ints, unpack(bad))
+    assert(not ok and string.find(err, "(number out of range)", 1, true))
+end
+local ok, err = pcall(kinds.ints, 1, 1, 1.5, 1)
+assert(not ok and err == "invalid argument #3 to 'ints' (number has no integer representation)")
+assert(kinds.big(5) == 5)
+local ok2, err2 = pcall(kinds.max_i64)
+assert(not ok2 and err2.kind == "overflow")
 assert(kinds.flag(0) == true and kinds.flag(nil) == false)
 assert(kinds.joined(1, "b", "c") == "1bc")
 assert(kinds.bytes() == "\1\2\3")
@@ -878,24 +933,21 @@ assert(kinds.bytes() == "\1\2\3")
     );
 }
 
-// ---- host-specific natives ----------------------------------------------------------------------
+// ---- callbacks, host state, async and host-specific natives -------------------------------------
 
 #[derive(Default)]
 pub struct Calls(pub u32);
 
 #[lumen_bind::module(name = "extras")]
-pub mod js_extras {
+pub mod extras {
     use super::*;
 
+    /// `f(f(x))` with a script function of any host.
     #[op]
-    pub fn call_twice(ctx: &mut Ctx, f: JsFunction, x: f64) -> Result<Value, OpError> {
-        let once = f.call(ctx, Value::Undefined, &[Value::Num(x)])?;
-        f.call(ctx, Value::Undefined, &[once])
-    }
-
-    #[op]
-    pub fn map_sync(ctx: &mut Ctx, f: SyncFn<'_>, x: f64) -> Result<Value, OpError> {
-        f.call(ctx, Value::Undefined, &[Value::Num(x)])
+    pub fn call_twice(f: Callback<'_>, x: f64) -> NativeResult<f64> {
+        let once = f.call(&[Data::Float(x)])?;
+        let twice = f.call(&[once])?;
+        twice.as_f64().ok_or_else(|| NativeError::type_error("f must return a number"))
     }
 
     #[op]
@@ -904,34 +956,22 @@ pub mod js_extras {
         calls.0
     }
 
-    #[op]
-    pub fn later(x: f64) -> Promise<f64> {
-        Promise::resolved(x * 2.0)
-    }
-}
-
-#[lumen_bind::module(name = "extras")]
-pub mod py_extras {
-    use lumen_py::bind::{Interp, Value, R};
-
-    #[op]
-    pub fn call_twice(it: &mut Interp, f: &Value, x: f64) -> R<Value> {
-        let once = it.call(f, vec![Value::Float(x)], vec![])?;
-        it.call(f, vec![once], vec![])
-    }
-}
-
-#[lumen_bind::module(name = "extras")]
-pub mod luau_extras {
-    use super::*;
-
-    #[op]
-    pub fn call_twice(rt: &mut LuauCtx, f: FuncArg, x: f64) -> LResult<Multi> {
-        let once = rt.call(&f.0, &[lumen_luau::Value::Num(x)])?;
-        Ok(Multi(rt.call(&f.0, &once)?))
+    #[op(async)]
+    pub fn later(x: f64) -> f64 {
+        x * 2.0
     }
 
-    #[op]
+    #[op(only(js))]
+    pub fn map_sync(ctx: &mut Ctx, f: SyncFn<'_>, x: f64) -> Result<Value, OpError> {
+        f.call(ctx, Value::Undefined, &[Value::Num(x)])
+    }
+
+    #[op(only(py))]
+    pub fn py_call(it: &mut Interp, f: &lumen_py::bind::Value, x: f64) -> lumen_py::bind::R<lumen_py::bind::Value> {
+        it.call(f, vec![lumen_py::bind::Value::Float(x)], vec![])
+    }
+
+    #[op(only(luau))]
     pub fn pause(rt: &mut LuauCtx, v: f64) -> Multi {
         rt.yield_with(Box::new(|_, resumed| Ok(resumed.to_vec())));
         Multi(vec![lumen_luau::Value::Num(v)])
@@ -942,51 +982,86 @@ pub mod luau_extras {
 fn host_specific_js() {
     let mut engine = new_js();
     engine.ctx().op_state().put(Calls::default());
-    assert!(engine.define_module::<js_extras::Module>().is_ok());
+    assert!(engine.define_module::<extras::Module>().is_ok());
     run_js(
         &mut engine,
         r#"
 assert(extras.call_twice(x => x * 3, 2) === 18);
+try { extras.call_twice(() => { throw new SyntaxError("boom"); }, 1); assert(false); } catch (e) {
+    assert(e instanceof SyntaxError && e.message === "boom");
+}
 assert(extras.map_sync(x => x + 1, 1) === 2);
 assert(extras.count() === 1 && extras.count() === 2);
-globalThis.seen = 0;
-extras.later(21).then(v => { globalThis.seen = v; });
+assert(extras.later(21) instanceof Promise);
+assert(extras.py_call === undefined && extras.pause === undefined);
 "#,
     );
-    run_js(&mut engine, "assert(seen === 42);");
 }
 
 #[test]
 fn host_specific_python() {
     let mut it = Interp::new();
-    assert!(lumen_py::bind::module_object::<py_extras::Module>(&mut it).is_ok());
-    run_py(&mut it, "import extras\nassert extras.call_twice(lambda x: x * 3, 2) == 18.0\n");
+    it.put_state(Calls::default());
+    assert!(lumen_py::bind::module_object::<extras::Module>(&mut it).is_ok());
+    run_py(
+        &mut it,
+        r#"
+import extras
+assert extras.call_twice(lambda x: x * 3, 2) == 18.0
+def boom(x):
+    raise KeyError("boom")
+try:
+    extras.call_twice(boom, 1)
+except KeyError as e:
+    assert e.args == ("boom",)
+else:
+    raise AssertionError
+assert extras.py_call(lambda x: x + 1, 1) == 2.0
+assert extras.count() == 1 and extras.count() == 2
+async def main():
+    return await extras.later(21)
+co = main()
+try:
+    co.send(None)
+except StopIteration as e:
+    assert e.value == 42.0
+else:
+    raise AssertionError
+assert not hasattr(extras, "map_sync") and not hasattr(extras, "pause")
+"#,
+    );
 }
 
 #[test]
 fn host_specific_luau() {
     let mut rt = Runtime::new();
-    install_module::<luau_extras::Module>(&mut rt, Some("extras")).unwrap();
+    rt.put_state(Calls::default());
+    install_module::<extras::Module>(&mut rt, Some("extras")).unwrap();
     run_luau(
         &mut rt,
         r#"
 assert(extras.call_twice(function(x) return x * 3 end, 2) == 18)
+local ok, err = pcall(extras.call_twice, function() error("boom", 0) end, 1)
+assert(not ok and err == "boom")
+assert(extras.count() == 1 and extras.count() == 2)
+assert(extras.later(21) == 42)
 local co = coroutine.create(function()
     local a, b = extras.pause(5)
     return a, b
 end)
-local ok, yielded = coroutine.resume(co)
-assert(ok and yielded == 5)
-local ok2, a, b = coroutine.resume(co, "x", "y")
-assert(ok2 and a == "x" and b == "y" and coroutine.status(co) == "dead")
+local ok2, yielded = coroutine.resume(co)
+assert(ok2 and yielded == 5)
+local ok3, a, b = coroutine.resume(co, "x", "y")
+assert(ok3 and a == "x" and b == "y" and coroutine.status(co) == "dead")
+assert(extras.map_sync == nil and extras.py_call == nil)
 "#,
     );
 }
 
-// ---- inheritance and accessors: where the hosts differ ------------------------------------------
+// ---- inheritance and accessors ------------------------------------------------------------------
 
-#[lumen_bind::module(name = "gaps")]
-pub mod gaps {
+#[lumen_bind::module(name = "family")]
+pub mod family {
     use super::*;
 
     #[class]
@@ -1004,9 +1079,19 @@ pub mod gaps {
         fn base_n(&self) -> f64 {
             self.n
         }
+
+        #[getter]
+        fn n(&self) -> f64 {
+            self.n
+        }
+
+        #[setter]
+        fn set_n(&mut self, n: f64) {
+            self.n = n;
+        }
     }
 
-    #[class(extends = Base, hint(py(base = "gaps.Base")))]
+    #[class(extends = Base)]
     pub struct Derived {
         base: Base,
         m: f64,
@@ -1024,83 +1109,63 @@ pub mod gaps {
         }
     }
 
-    #[class]
-    pub struct Cell {
-        value: f64,
-    }
-
-    #[methods]
-    impl Cell {
-        #[constructor]
-        fn new() -> Cell {
-            Cell { value: 0.0 }
-        }
-
-        #[getter]
-        fn value(&self) -> f64 {
-            self.value
-        }
-
-        #[setter]
-        fn set_value(&mut self, value: f64) {
-            self.value = value;
-        }
+    #[op]
+    pub fn total(b: &Base) -> f64 {
+        b.n
     }
 }
 
 #[test]
-fn gaps_js() {
+fn inheritance_js() {
     let mut engine = new_js();
-    assert!(engine.define_module::<gaps::Module>().is_ok());
+    assert!(engine.define_module::<family::Module>().is_ok());
     run_js(
         &mut engine,
         r#"
-const d = new gaps.Derived(1, 2);
-assert(d instanceof gaps.Base && d.baseN() + d.derivedM() === 3);
-const c = new gaps.Cell();
-c.value = 5;
-assert(c.value === 5);
+const d = new family.Derived(1, 2);
+assert(d instanceof family.Base && d instanceof family.Derived);
+assert(d.baseN() + d.derivedM() === 3);
+assert(family.Base.prototype.baseN.call(d) === 1);
+d.n = 5;
+assert(d.n === 5 && family.total(d) === 5);
 "#,
     );
 }
 
 #[test]
-fn gaps_python() {
+fn inheritance_python() {
     let mut it = Interp::new();
-    assert!(lumen_py::bind::module_object::<gaps::Module>(&mut it).is_ok());
+    assert!(lumen_py::bind::module_object::<family::Module>(&mut it).is_ok());
     run_py(
         &mut it,
         r#"
-import gaps
-d = gaps.Derived(1, 2)
-assert isinstance(d, gaps.Base) and d.derived_m() == 2.0
-try:
-    d.base_n()
-except TypeError as e:
-    assert str(e) == "descriptor 'base_n' for 'gaps.Base' objects doesn't apply to a 'Derived' object"
-else:
-    raise AssertionError
-c = gaps.Cell()
-c.value = 5
-assert c.value == 5.0
+import family
+d = family.Derived(1, 2)
+assert isinstance(d, family.Base) and issubclass(family.Derived, family.Base)
+assert d.base_n() + d.derived_m() == 3.0
+assert family.Base.base_n(d) == 1.0
+d.n = 5
+assert d.n == 5.0 and family.total(d) == 5.0
 "#,
     );
 }
 
 #[test]
-fn gaps_luau() {
+fn inheritance_luau() {
     let mut rt = Runtime::new();
-    install_module::<gaps::Module>(&mut rt, Some("gaps")).unwrap();
+    install_module::<family::Module>(&mut rt, Some("family")).unwrap();
     run_luau(
         &mut rt,
         r#"
-local d = gaps.Derived.new(1, 2)
-assert(d:derived_m() == 2)
-assert(not pcall(function() return d:base_n() end))
-local c = gaps.Cell.new()
-c:set_set_value(5)
-assert(c:value() == 5)
-assert(not pcall(function() return c:set_value(6) end))
+local d = family.Derived.new(1, 2)
+assert(typeof(d) == "Derived")
+assert(d:base_n() + d:derived_m() == 3)
+assert(family.Base.base_n(d) == 1)
+d.n = 5
+assert(d.n == 5 and family.total(d) == 5)
+assert(d.set_n == nil)
+local ok, err = pcall(function() d.missing = 1 end)
+assert(not ok and string.find(err, "'missing' is not a settable property of Derived", 1, true))
 "#,
     );
 }

@@ -118,6 +118,7 @@ fn instance<'c, T: Class>(cx: &'c Cx<'_>, v: &'c V, mutable: bool) -> Result<*mu
 
 impl Host for Mock {
     const NAME: &'static str = "mock";
+    type Tag = lumen_bind::hosts::Other;
     type Value = V;
     type Error = String;
     type Ctx = MockCtx;
@@ -263,8 +264,8 @@ impl Host for Mock {
     fn from_int(_: &mut MockCtx, n: i128) -> Result<V, String> {
         Ok(V::Int(n))
     }
-    fn from_bigint(_: &mut MockCtx, _: BigInt) -> V {
-        V::Nil
+    fn from_bigint(_: &mut MockCtx, _: BigInt) -> Result<V, String> {
+        Ok(V::Nil)
     }
     fn from_str(_: &mut MockCtx, s: &str) -> V {
         V::Str(s.into())

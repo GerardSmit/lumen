@@ -1,10 +1,11 @@
 //! The Luau examples of `docs/embedding.md`. The guide quotes this file verbatim
 //! (`crates/lumen-bind/tests/docs_sync.rs` checks it).
 
-use lumen_luau::bind::install_module;
+use lumen_luau::bind::{install_module, register_module};
 use lumen_luau::lang::{co_status, new_coroutine, resume};
 use lumen_luau::obj::{new_table, table, table_mut, CoStatus};
 use lumen_luau::table::Table;
+use lumen_common::limits::InterruptHandle;
 use lumen_luau::{Runtime, Value};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -142,14 +143,15 @@ fn natives_declared_with_lumen_bind() {
         install_module::<host::Module>(&mut rt, Some("host")).unwrap();
         let chunk = rt
             .load(
-                b"local ok, err = pcall(host.checked_sqrt, -1)\nreturn host.double(21), ok, err",
+                b"local ok, err = pcall(host.checked_sqrt, -1)\nreturn host.double(21), ok, err.kind, tostring(err)",
                 "=native",
             )
             .unwrap();
         let results = rt.run_main(chunk, &[]).unwrap();
         assert!(matches!(results[0], Value::Num(n) if n == 42.0));
         assert!(matches!(results[1], Value::Bool(false)));
-        assert!(matches!(&results[2], Value::Str(s) if s.as_bytes() == b"math domain error"));
+        assert!(matches!(&results[2], Value::Str(s) if s.as_bytes() == b"value"));
+        assert!(matches!(&results[3], Value::Str(s) if s.as_bytes() == b"math domain error"));
     });
 }
 
@@ -231,5 +233,49 @@ fn limits() {
         let results = rt.run_main(chunk, &[]).unwrap();
         assert!(matches!(results[0], Value::Bool(false)));
         assert!(matches!(&results[1], Value::Str(s) if s.as_bytes().ends_with(b"stack overflow")));
+    });
+}
+
+#[test]
+fn require_a_native_module() {
+    on_big_stack(|| {
+        let mut rt = Runtime::new();
+        register_module::<host::Module>(&mut rt).unwrap();
+        let chunk = rt
+            .load(b"local host = require('host') return host.double(4), _G.host == nil", "=req")
+            .unwrap();
+        let results = rt.run_main(chunk, &[]).unwrap();
+        assert!(matches!(results[0], Value::Num(n) if n == 8.0));
+        assert!(matches!(results[1], Value::Bool(true)));
+    });
+}
+
+#[test]
+fn stop_a_script_from_another_thread() {
+    on_big_stack(|| {
+        let mut rt = Runtime::new();
+        let stop = InterruptHandle::new();
+        rt.set_interrupt(stop.clone());
+        let watchdog = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            stop.interrupt();
+        });
+        let chunk = rt.load(b"while true do end", "=spin").unwrap();
+        let failure = rt.run_main(chunk, &[]).unwrap_err();
+        watchdog.join().unwrap();
+        assert_eq!(failure.message(), lumen_luau::runtime::INTERRUPTED);
+    });
+}
+
+#[test]
+fn heap_limit() {
+    on_big_stack(|| {
+        let mut rt = Runtime::new();
+        rt.set_heap_limit(64 << 20);
+        let chunk = rt
+            .load(b"local keep = {} while true do keep[#keep + 1] = {} end", "=grow")
+            .unwrap();
+        let failure = rt.run_main(chunk, &[]).unwrap_err();
+        assert_eq!(failure.message(), "not enough memory");
     });
 }

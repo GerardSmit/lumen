@@ -101,7 +101,7 @@ pub mod utf8 {
         Ok(())
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn char(#[varargs] codes: &[Value]) -> LResult<ByteStr> {
         let mut out = Vec::new();
         for (i, v) in codes.iter().enumerate() {
@@ -123,7 +123,7 @@ pub mod utf8 {
         Ok(ByteStr::from(out))
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn len(s: &[u8], #[default(1)] i: i32, #[default(-1)] j: i32) -> LResult<Multi> {
         let l = s.len() as i64;
         let mut posi = posrelat(i as i64, s.len());
@@ -146,7 +146,7 @@ pub mod utf8 {
         Ok(Multi(vec![Value::Num(n as f64)]))
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn codepoint(s: &[u8], #[default(1)] i: i32, j: Option<i32>) -> LResult<Multi> {
         let posi = posrelat(i as i64, s.len());
         let pose = posrelat(j.unwrap_or(i) as i64, s.len());
@@ -166,7 +166,7 @@ pub mod utf8 {
         Ok(Multi(out))
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn offset(s: &[u8], n: i32, i: Option<i32>) -> LResult<Value> {
         let len = s.len() as i64;
         let mut n = n as i64;
@@ -210,7 +210,7 @@ pub mod utf8 {
         Ok(if n == 0 { Value::Num((posi + 1) as f64) } else { Value::Nil })
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn codes(s: ByteStrArg) -> Multi {
         Multi(vec![
             new_native("codes", codes_step, Vec::new()),

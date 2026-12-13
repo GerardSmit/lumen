@@ -139,16 +139,17 @@ fn classes_with_receivers() {
     check(&ok(rt, "type", std::slice::from_ref(&c)), &[s("userdata")]);
     let add = ops::index(rt, &c, &s("add")).unwrap();
     check(&rt.call(&add, &[c.clone(), n(2.0)]).unwrap(), &[n(7.0)]);
-    let value = ops::index(rt, &c, &s("value")).unwrap();
-    check(&rt.call(&value, std::slice::from_ref(&c)).unwrap(), &[n(7.0)]);
+    // a getter is a property
+    let value = |rt: &mut lumen_luau::Runtime, v: &Value| vec![ops::index(rt, v, &s("value")).unwrap()];
+    check(&value(rt, &c), &[n(7.0)]);
     check(&ok(rt, "tostring", std::slice::from_ref(&c)), &[s("Counter(7)")]);
     let d = ok1(rt, "demo.Counter.new", &[]);
-    check(&rt.call(&value, std::slice::from_ref(&d)).unwrap(), &[n(0.0)]);
+    check(&value(rt, &d), &[n(0.0)]);
     let merge = ops::index(rt, &c, &s("merge")).unwrap();
     rt.call(&merge, &[d.clone(), c.clone()]).unwrap();
-    check(&rt.call(&value, std::slice::from_ref(&d)).unwrap(), &[n(7.0)]);
+    check(&value(rt, &d), &[n(7.0)]);
     let z = ok1(rt, "demo.Counter.zero", &[]);
-    check(&rt.call(&value, &[z]).unwrap(), &[n(0.0)]);
+    check(&value(rt, &z), &[n(0.0)]);
 
     // the receiver is argument #1, so a method's own arguments count from #2
     assert_eq!(

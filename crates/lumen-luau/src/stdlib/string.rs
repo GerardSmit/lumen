@@ -239,12 +239,12 @@ pub fn format(rt: &mut Runtime, fmt: &[u8], args: &[Value]) -> LResult<ByteStr> 
 pub mod string {
     use super::*;
 
-    #[op]
+    #[op(coerce)]
     pub fn len(s: &[u8]) -> f64 {
         s.len() as f64
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn sub(s: ByteStrArg, i: Index, #[default(Index(-1))] j: Index) -> ByteStr {
         let s = s.0;
         let n = s.len();
@@ -257,24 +257,24 @@ pub mod string {
         }
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn upper(s: &[u8]) -> ByteStr {
         ByteStr::from(s.to_ascii_uppercase())
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn lower(s: &[u8]) -> ByteStr {
         ByteStr::from(s.to_ascii_lowercase())
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn reverse(s: &[u8]) -> ByteStr {
         let mut v = s.to_vec();
         v.reverse();
         ByteStr::from(v)
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn rep(s: &[u8], n: i32) -> LResult<ByteStr> {
         if n <= 0 || s.is_empty() {
             return Ok(ByteStr::from(""));
@@ -285,7 +285,7 @@ pub mod string {
         Ok(ByteStr::from(s.repeat(n as usize)))
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn byte(s: &[u8], #[default(Index(0))] i: Index, j: Option<Index>) -> Multi {
         let n = s.len();
         let start = i.resolve(n).max(0) as usize;
@@ -296,7 +296,7 @@ pub mod string {
         Multi(s[start..end].iter().map(|&b| Value::Num(b as f64)).collect())
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn char(#[varargs] codes: &[Value]) -> LResult<ByteStr> {
         let mut out = Vec::with_capacity(codes.len());
         for (k, v) in codes.iter().enumerate() {
@@ -319,17 +319,17 @@ pub mod string {
         Ok(ByteStr::from(out))
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn find(s: ByteStrArg, p: &[u8], #[default(Index(0))] init: Index, plain: bool) -> LResult<Multi> {
         find_aux(s.0, p, init, plain, true)
     }
 
-    #[op(name = "match")]
+    #[op(coerce, name = "match")]
     pub fn match_(s: ByteStrArg, p: &[u8], #[default(Index(0))] init: Index) -> LResult<Multi> {
         find_aux(s.0, p, init, false, false)
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn gmatch(s: ByteStrArg, p: ByteStrArg) -> Value {
         new_native(
             "gmatch",
@@ -338,7 +338,7 @@ pub mod string {
         )
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn gsub(rt: &mut LuauCtx, s: ByteStrArg, p: &[u8], repl: Value, n: Option<i32>) -> LResult<Multi> {
         let src = s.0;
         let repl = match &repl {
@@ -382,12 +382,12 @@ pub mod string {
         Ok(Multi(vec![Value::str(out), Value::Num(count as f64)]))
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn format(rt: &mut LuauCtx, fmt: &[u8], #[varargs] args: &[Value]) -> LResult<ByteStr> {
         super::format(rt, fmt, args)
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn split(s: ByteStrArg, sep: Option<ByteStrArg>) -> Value {
         let s = s.0;
         let sep = sep.map_or_else(|| ByteStr::from(","), |a| a.0);
@@ -413,17 +413,17 @@ pub mod string {
         new_table(Table::from_array(parts))
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn pack(fmt: &[u8], #[varargs] args: &[Value]) -> LResult<ByteStr> {
         crate::stdlib::pack::pack(fmt, args).map(ByteStr::from)
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn packsize(fmt: &[u8]) -> LResult<f64> {
         crate::stdlib::pack::packsize(fmt)
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn unpack(fmt: &[u8], data: &[u8], #[default(Index(0))] pos: Index) -> LResult<Multi> {
         crate::stdlib::pack::unpack(fmt, data, pos).map(Multi)
     }

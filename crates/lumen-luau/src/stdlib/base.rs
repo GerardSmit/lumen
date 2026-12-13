@@ -28,7 +28,7 @@ pub fn inext(t: TableArg, i: i32) -> LResult<Multi> {
 pub mod base {
     use super::*;
 
-    #[op]
+    #[op(coerce)]
     pub fn print(rt: &mut LuauCtx, #[varargs] args: &[Value]) -> LResult<()> {
         let mut line = Vec::new();
         for (i, a) in args.iter().enumerate() {
@@ -42,22 +42,22 @@ pub mod base {
         Ok(())
     }
 
-    #[op(name = "type")]
+    #[op(coerce, name = "type")]
     pub fn type_(v: AnyArg) -> &'static str {
         v.0.type_name()
     }
 
-    #[op(name = "typeof")]
+    #[op(coerce, name = "typeof")]
     pub fn typeof_(rt: &mut LuauCtx, v: AnyArg) -> String {
         ops::type_name(rt, &v.0)
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn tostring(rt: &mut LuauCtx, v: AnyArg) -> LResult<ByteStr> {
         ops::tostring(rt, &v.0)
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn tonumber(v: AnyArg, #[default(10)] base: i32) -> LResult<Value> {
         if base == 10 {
             return Ok(ops::to_number(&v.0).map_or(Value::Nil, Value::Num));
@@ -78,23 +78,23 @@ pub mod base {
         Ok(str_to_number_base(&s, base as u32).map_or(Value::Nil, Value::Num))
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn rawget(t: TableArg, k: AnyArg) -> Value {
         table(&t.0).get(&k.0)
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn rawset(t: TableArg, k: AnyArg, v: AnyArg) -> LResult<Value> {
         ops::raw_set(&t.0, k.0, v.0)?;
         Ok(Value::Table(t.0))
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn rawequal(a: AnyArg, b: AnyArg) -> bool {
         a.0.raw_eq(&b.0)
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn rawlen(v: Value) -> LResult<f64> {
         match &v {
             Value::Table(g) => Ok(table(g).len() as f64),
@@ -103,7 +103,7 @@ pub mod base {
         }
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn setmetatable(t: TableArg, mt: Value) -> LResult<Value> {
         let mt = match mt {
             Value::Nil => None,
@@ -130,7 +130,7 @@ pub mod base {
         Ok(Value::Table(t.0))
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn getmetatable(rt: &mut LuauCtx, v: AnyArg) -> Value {
         match ops::metatable(rt, &v.0) {
             None => Value::Nil,
@@ -145,7 +145,7 @@ pub mod base {
         }
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn assert(v: AnyArg, #[varargs] rest: &[Value]) -> LResult<Multi> {
         if !v.0.truthy() {
             return Err(match rest.first() {
@@ -163,7 +163,7 @@ pub mod base {
         Ok(Multi(out))
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn error(rt: &mut LuauCtx, msg: Value, #[default(1)] level: i32) -> LResult<()> {
         let msg = match msg {
             Value::Str(s) if level > 0 => {
@@ -175,7 +175,7 @@ pub mod base {
         Err(LuauError::thrown(msg))
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn next(t: TableArg, k: Option<Value>) -> LResult<Multi> {
         let k = k.unwrap_or(Value::Nil);
         match table(&t.0).next(&k) {
@@ -185,19 +185,19 @@ pub mod base {
         }
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn pairs(rt: &mut LuauCtx, t: TableArg) -> Multi {
         let next = table(&rt.registry).get_str(b"next");
         Multi(vec![next, Value::Table(t.0), Value::Nil])
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn ipairs(rt: &mut LuauCtx, t: TableArg) -> Multi {
         let inext = table(&rt.registry).get_str(b"inext");
         Multi(vec![inext, Value::Table(t.0), Value::Num(0.0)])
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn select(n: Value, #[varargs] rest: &[Value]) -> LResult<Multi> {
         if let Value::Str(s) = &n {
             if s.first() == Some(&b'#') {
@@ -221,12 +221,12 @@ pub mod base {
         Ok(Multi(rest[(i as usize - 1).min(rest.len())..].to_vec()))
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn unpack(rt: &mut LuauCtx, t: TableArg, i: Option<i32>, j: Option<i32>) -> LResult<Multi> {
         crate::stdlib::table::unpack_range(rt, &t.0, i, j)
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn newproxy(v: Value) -> LResult<Value> {
         let needs_mt = match v {
             Value::Nil => false,
@@ -245,7 +245,7 @@ pub mod base {
         Ok(new_userdata(UTAG_PROXY, mt, Box::new(())))
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn gcinfo(rt: &mut LuauCtx) -> f64 {
         (rt.heap_bytes() / 1024) as f64
     }

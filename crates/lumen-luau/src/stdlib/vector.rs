@@ -85,7 +85,7 @@ pub mod vector {
     #[constant(name = "one")]
     pub const ONE: Vec3 = Vec3::new(1.0, 1.0, 1.0);
 
-    #[op]
+    #[op(coerce)]
     pub fn create(x: f64, y: f64, #[varargs] rest: &[Value]) -> LResult<Vec3> {
         let z = match rest.first() {
             None => 0.0,
@@ -99,28 +99,28 @@ pub mod vector {
         Ok(Vec3::new(x as f32, y as f32, z as f32))
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn magnitude(v: Vec3) -> f64 {
         (v.x * v.x + v.y * v.y + v.z * v.z).sqrt() as f64
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn normalize(v: Vec3) -> Vec3 {
         let inv = 1.0 / (v.x * v.x + v.y * v.y + v.z * v.z).sqrt();
         v.map(|c| c * inv)
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn cross(a: Vec3, b: Vec3) -> Vec3 {
         Vec3::from_array(super::cross(a, b))
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn dot(a: Vec3, b: Vec3) -> f64 {
         (a.x * b.x + a.y * b.y + a.z * b.z) as f64
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn angle(a: Vec3, b: Vec3, axis: Option<Vec3>) -> f64 {
         let c = super::cross(a, b);
         let sin_a = ((c[0] * c[0] + c[1] * c[1] + c[2] * c[2]) as f64).sqrt();
@@ -134,27 +134,27 @@ pub mod vector {
         angle
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn floor(v: Vec3) -> Vec3 {
         v.map(f32::floor)
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn ceil(v: Vec3) -> Vec3 {
         v.map(f32::ceil)
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn abs(v: Vec3) -> Vec3 {
         v.map(f32::abs)
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn sign(v: Vec3) -> Vec3 {
         v.map(super::sign)
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn clamp(v: Vec3, min: Vec3, max: Vec3) -> LResult<Vec3> {
         for (a, b, c) in [(min.x, max.x, 'x'), (min.y, max.y, 'y'), (min.z, max.z, 'z')] {
             if a.partial_cmp(&b).is_none_or(|o| o.is_gt()) {
@@ -170,17 +170,17 @@ pub mod vector {
         ))
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn max(v: Vec3, #[varargs] rest: &[Value]) -> LResult<Vec3> {
         fold(v, rest, "max", |b, r| b > r)
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn min(v: Vec3, #[varargs] rest: &[Value]) -> LResult<Vec3> {
         fold(v, rest, "min", |b, r| b < r)
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn lerp(a: Vec3, b: Vec3, t: f64) -> Vec3 {
         let t = t as f32;
         a.zip(b, |a, b| if t == 1.0 { b } else { a + (b - a) * t })

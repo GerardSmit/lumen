@@ -23,6 +23,7 @@
 pub mod args;
 mod class;
 mod convert;
+mod hosted;
 pub mod path;
 
 pub use crate::object::{Obj, Value, R};
@@ -300,6 +301,7 @@ fn needs_kwonly(d: &FnDesc, n: usize) -> bool {
 
 impl Host for PyHost {
     const NAME: &'static str = "py";
+    type Tag = lumen_bind::hosts::Py;
     type Value = Value;
     type Error = Obj;
     type Ctx = Interp;
@@ -543,7 +545,7 @@ impl Host for PyHost {
     #[inline(always)]
     fn class_ref<'c, T: Class>(cx: &'c PyCx<'_>, v: &'c Value, at: Slot) -> Result<&'c T, Obj> {
         if let Some(Ok(r)) = opaque_cell(v).map(|c| c.try_borrow()) {
-            if let Some(x) = r.downcast_ref::<T>() {
+            if let Some(x) = lumen_bind::class_view::<T>(&**r) {
                 let p: *const T = x;
                 // SAFETY: see `Guard`; the boxed value does not move while borrowed.
                 cx.hold(Guard::Ref(unsafe {
@@ -558,7 +560,7 @@ impl Host for PyHost {
     #[inline(always)]
     fn class_mut<'c, T: Class>(cx: &'c PyCx<'_>, v: &'c Value, at: Slot) -> Result<&'c mut T, Obj> {
         if let Some(Ok(mut r)) = opaque_cell(v).map(|c| c.try_borrow_mut()) {
-            if let Some(x) = r.downcast_mut::<T>() {
+            if let Some(x) = lumen_bind::class_view_mut::<T>(&mut **r) {
                 let p: *mut T = x;
                 // SAFETY: see `Guard`; the boxed value does not move while borrowed.
                 cx.hold(Guard::Mut(unsafe {
@@ -602,8 +604,8 @@ impl Host for PyHost {
         })
     }
 
-    fn from_bigint(_: &mut Interp, n: BigInt) -> Value {
-        Value::big(n)
+    fn from_bigint(_: &mut Interp, n: BigInt) -> Result<Value, Obj> {
+        Ok(Value::big(n))
     }
 
     fn from_str(_: &mut Interp, s: &str) -> Value {

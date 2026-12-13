@@ -46,7 +46,7 @@ Native<H>  Methods<H>  Module<H>               thunks generic over `H: Host`
   `Option`, `Vec`, tuples, `Index`, `#[class]` types, `NativeError`) convert in every host. A
   host's own value types (a JS `Value`, a Python `Obj`, a Luau `Value`) convert for that host
   only, so a declaration that uses one is a declaration for that host. See
-  [host-specific natives](#host-specific-natives).
+  [host-specific natives](#callbacks-state-async-and-host-specific-natives).
 
 The repository rule follows from this: a native is a typed declaration, never hand-written argument
 parsing and never a per-language registration table. If the code you need exists for one language
@@ -126,7 +126,7 @@ From Luau:
 assert(geometry.clamp(5, 0, 3) == 3)
 assert(geometry.clamp(5) == 1)
 local ok, err = pcall(function() return geometry.clamp(1, 3, 2) end)
-assert(not ok and string.find(err, "lo must not exceed hi", 1, true))
+assert(not ok and tostring(err) == "lo must not exceed hi")
 ```
 
 The same `geometry::Module` can be registered on all three hosts in one process, even on one
@@ -146,9 +146,10 @@ A `#[module(name = "..")]` on an inline `mod` collects every `#[op]`, `#[class]`
 | Python | `lumen_py::bind::install_module::<M>(&mut interp, &module)` | The items added to an existing module. |
 | Luau | `lumen_luau::bind::install_module::<M>(&mut rt, Some("<name>"))` | A global table `<name>`. |
 | Luau | `install_module::<M>(&mut rt, None)` | The functions merged into the globals, as the base library is. |
+| Luau | `lumen_luau::bind::register_module::<M>(&mut rt)` | No global: `require("<name>")` returns the module. |
 
-Luau's `require` loads files relative to `Runtime::script_dir`; a host module is not
-`require`-able, only a global. A JS module is an object, not an ES module specifier; wiring it to
+Luau's `require` returns a native module registered under that name (`register_module`, or
+`install_module` with a name) before it looks for a file relative to `Runtime::script_dir`. A JS module is an object, not an ES module specifier; wiring it to
 `import` is the job of the loader you use.
 
 A single op can be installed without a module: `#[op] fn clamp` generates `clamp::Op` and
@@ -325,14 +326,17 @@ assert(params.fill(buf, 7) == 3 and buffer.readu8(buf, 2) == 7)
 local q, r = params.divmod(7, 2)
 assert(q == 3 and r == 1)
 local ok, err = pcall(params.divmod, 1, 0)
-assert(not ok and err == "division by zero")
+assert(not ok and tostring(err) == "division by zero" and err.kind == "zero_division")
 local ok2, err2 = pcall(params.hypot, "a", 1)
 assert(err2 == "invalid argument #1 to 'hypot' (number expected, got string)")
 local ok3, err3 = pcall(params.hypot, 1)
 assert(err3 == "missing argument #2 to 'hypot' (number expected)")
 assert(params.hypot(3, 4, "extra arguments are ignored") == 5)
-local ok4, err4 = pcall(params.byte_sum, buffer.create(3))
-assert(not ok4 and err4 == "invalid argument #1 to 'byte_sum' (string expected, got buffer)")
+local bytes = buffer.create(3)
+buffer.writeu8(bytes, 0, 5)
+assert(params.byte_sum(bytes) == 5)
+local ok4, err4 = pcall(params.byte_sum, {})
+assert(not ok4 and err4 == "invalid argument #1 to 'byte_sum' (string or buffer expected, got table)")
 local ok5, err5 = pcall(params.fill, "abc", 7)
 assert(not ok5 and err5 == "invalid argument #1 to 'fill' (buffer expected, got string)")
 ```
@@ -351,8 +355,10 @@ Some parameters are not script arguments:
   `lumen_py::Interp` in Python, `lumen_luau::LuauCtx` in Luau. Taking it ties the declaration
   to that host and lets the native run script code.
 - `This<T>` is the receiver as a host value, for a receiver that is not borrowed as `&self` or `&mut self`.
-- `&State<T>` and `&mut State<T>` are typed per-engine state, on hosts that implement
-  `StateHost` (JS today).
+- `&State<T>` and `&mut State<T>` are typed per-engine state the embedder installed (every host
+  implements `StateHost`; see [State](#state)).
+- `Callback<'_>` is a script function the native calls while it runs (see
+  [Callbacks](#callbacks)); it is a script argument, not injected.
 
 ### Results and errors
 
@@ -368,26 +374,31 @@ A result is any type that converts for the host: the neutral types, `()` (nothin
 runtime error with that message), `std::io::Error`, or a host error type. `NativeError` has a kind,
 a message, an optional `code` and extra properties. Each host maps the kind:
 
-| Constructor (kind) | JS | Python | Luau |
+| Constructor (kind) | JS | Python | Luau `err.kind` |
 |---|---|---|---|
-| `type_error` | `TypeError` | `TypeError` | string |
-| `value_error` | `RangeError` | `ValueError` | string |
-| `overflow` | `RangeError` | `OverflowError` | string |
-| `index_error` | `RangeError` | `IndexError` | string |
-| `key_error` | `Error` | `KeyError` | string |
-| `zero_division` | `RangeError` | `ZeroDivisionError` | string |
-| `runtime`, `String`, `&str` | `Error` | `RuntimeError` | string |
-| `buffer_error` | `TypeError` | `BufferError` | string |
-| `memory` | `RangeError` | `MemoryError` | string |
-| `not_implemented` | `Error` | `NotImplementedError` | string |
-| `os(errno, msg)` | `Error` | `OSError` or a subclass by errno (`FileNotFoundError` for 2), with `errno` | string |
-| `named("SyntaxError", msg)` | that class, when the realm has it | `RuntimeError` | string |
+| `type_error` | `TypeError` | `TypeError` | `"type"` |
+| `value_error` | `RangeError` | `ValueError` | `"value"` |
+| `overflow` | `RangeError` | `OverflowError` | `"overflow"` |
+| `index_error` | `RangeError` | `IndexError` | `"index"` |
+| `key_error` | `Error` | `KeyError` | `"key"` |
+| `zero_division` | `RangeError` | `ZeroDivisionError` | `"zero_division"` |
+| `runtime`, `String`, `&str` | `Error` | `RuntimeError` | `"runtime"` |
+| `buffer_error` | `TypeError` | `BufferError` | `"buffer"` |
+| `memory` | `RangeError` | `MemoryError` | `"memory"` |
+| `not_implemented` | `Error` | `NotImplementedError` | `"not_implemented"` |
+| `os(errno, msg)` | `Error` | `OSError` or a subclass by errno (`FileNotFoundError` for 2), with `errno` | `"os"`, with `errno` |
+| `named("SyntaxError", msg)` | that class, when the realm has it | `RuntimeError` | the class name (`"SyntaxError"`) |
 
-`with_code("ERR_..")` sets `err.code` in JS and is ignored by Python and Luau; `with_prop` sets own
-properties in JS and attributes in Python. A `std::io::Error` carries its errno and a POSIX code
-(`ENOENT`) when it has them. In Luau the error value is the message string; the kind is not
-kept. A native called from Luau code gets the usual `chunk:line:` prefix, and a native called
-directly by `pcall` does not.
+`with_code("ERR_..")` sets `err.code` in all three hosts (an own property in JS, an attribute of
+the exception in Python, a field in Luau); `with_prop` sets further properties the same way. A
+`std::io::Error` carries its errno and a POSIX code (`ENOENT`) when it has them; one without an OS
+errno (built with `io::Error::new`) still gets the errno of its code in Python
+(`FileNotFoundError`, `errno` 2), and a plain `OSError` when it has neither.
+
+In Luau a native error is a table with `message`, `kind`, `code`, `errno` (OS errors) and the
+error's properties, whose `tostring` is the message text, so `tostring(err)` reads exactly what
+the other hosts' messages say. Being a table, it gets no `chunk:line:` prefix. Argument errors
+(`invalid argument #1 to ..`) stay strings, as `luaL_argerror`'s are.
 
 `E` may also be the host's own error: `OpError` in JS (any error class, or a thrown value passed
 through), `Obj` in Python (an exception already raised; the alias `R<T>` is `Result<T, Obj>`),
@@ -428,6 +439,11 @@ pub mod errors {
     #[op]
     pub fn parse(text: &str) -> Result<i32, String> {
         text.trim().parse::<i32>().map_err(|e| format!("cannot parse {text:?}: {e}"))
+    }
+
+    #[op]
+    pub fn missing() -> Result<(), std::io::Error> {
+        Err(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"))
     }
 }
 ```
@@ -476,6 +492,16 @@ try:
     errors.parse("x")
 except RuntimeError as e:
     assert str(e).startswith("cannot parse")
+try:
+    errors.with_code()
+except ValueError as e:
+    assert e.code == "ERR_OUT_OF_RANGE"
+try:
+    errors.missing()
+except FileNotFoundError as e:
+    assert e.errno == 2 and e.code == "ENOENT"
+else:
+    raise AssertionError
 ```
 
 Luau:
@@ -484,12 +510,18 @@ Luau:
 ```lua
 for _, kind in {"type", "value", "key", "os", "named"} do
     local ok, err = pcall(errors.fail, kind)
-    assert(not ok and type(err) == "string")
+    assert(not ok and type(err) == "table" and err.kind == (kind == "named" and "SyntaxError" or kind))
 end
 local _, err = pcall(errors.fail, "value")
-assert(err == "bad value")
+assert(tostring(err) == "bad value" and err.message == "bad value")
+local _, os_err = pcall(errors.fail, "os")
+assert(os_err.errno == 2 and tostring(os_err) == "no such file")
+local _, coded = pcall(errors.with_code)
+assert(coded.code == "ERR_OUT_OF_RANGE" and coded.kind == "value")
+local _, missing = pcall(errors.missing)
+assert(missing.kind == "os" and missing.code == "ENOENT")
 local _, from_luau = pcall(function() errors.fail("value") end)
-assert(string.find(from_luau, "guide:%d+: bad value"))
+assert(tostring(from_luau) == "bad value")
 ```
 
 ## Types
@@ -500,20 +532,21 @@ host decides how strict the conversion is:
 | Rust type | JS | Python | Luau |
 |---|---|---|---|
 | `f64`, `f32` | Number only (`TypeError` otherwise) | `float` or anything with `__float__` / `__index__` | number, or a string that parses as one |
-| `i8`..`i32`, `u8`..`u32` | Number, wrapped modulo 2^n like ToInt32 / ToUint32 | exact `int`; `OverflowError` out of range | number truncated; unsigned wraps through `i64`, signed saturates |
-| `i64`, `u64`, `isize`, `usize` | a safe integer (`RangeError` otherwise); a result above 2^53 is a `RangeError` | exact `int` | a number (precision above 2^53 is lost) |
-| `BigInt` | BigInt, or an integral Number; results are BigInt | `int` | argument: not supported (`integer expected`); result: a number |
+| `i8`..`i32`, `u8`..`u32` | Number, wrapped modulo 2^n like ToInt32 / ToUint32 (Web IDL) | exact `int`; `OverflowError` out of range | exact integral number; `number out of range` / `number has no integer representation` otherwise |
+| `i64`, `u64`, `isize`, `usize` | a safe integer or a BigInt in range (`RangeError` otherwise); a result above 2^53 is a `RangeError` | exact `int`; `OverflowError` out of range | an integral number up to 2^53 in magnitude and in range (argument error otherwise); a result beyond 2^53 is an `overflow` error |
+| `BigInt` | BigInt, or an integral Number; results are BigInt | `int` | an integral number up to 2^53; a result beyond it is an `overflow` error |
 | `bool` | `true` / `false` only (`TypeError`), unless `coerce` | truthiness | truthiness (only `nil` and `false` are false) |
-| `&str`, `String`, `Cow<str>` | string only | `str` only | string, or a number converted to text; must be UTF-8 |
-| `&[u8]`, `Vec<u8>` | `ArrayBuffer`, typed array or `DataView` | any buffer-protocol object | a string (a `buffer` is rejected) |
-| `&mut [u8]` | writable `ArrayBuffer`, typed array or `DataView` | writable buffer (`bytearray`, writable `memoryview`) | a `buffer` (a string is rejected) |
+| `&str`, `String`, `Cow<str>` | string only, unless `coerce` | `str` only | string, or a number converted to text; must be UTF-8 |
+| `&[u8]`, `Vec<u8>` | `ArrayBuffer`, typed array or `DataView` | any buffer-protocol object | a string (numbers convert) or a `buffer` |
+| `&mut [u8]` | writable `ArrayBuffer`, typed array or `DataView` | writable buffer (`bytearray`, writable `memoryview`) | a `buffer` (a string is immutable) |
 | `Vec<u8>` result | `Uint8Array` | `bytes` | string |
 | `Vec<T>` argument | an `Array` | any iterable | a table (the array part) |
 | `Vec<T>` result | `Array` | `list` | table |
 | `Option<T>` | `undefined` or `null` is `None` | `None` | `nil` |
 | `(A, B)` | array | tuple | multiple values |
-| `#[class]` `&T`, `&mut T` | an instance | an instance | an instance |
+| `#[class]` `&T`, `&mut T` | an instance (of `T` or a subclass) | an instance (of `T` or a subclass) | an instance (of `T` or a subclass) |
 | `Index` | 0-based, negative from the end | 0-based, negative from the end | 1-based, negative from the end |
+| `Callback<'_>` | a function | any callable | a function, or a value with `__call` |
 
 Byte slices are zero-copy views of the script's buffer, valid for the call. A native that runs
 script code while holding one (it took `&mut Ctx`) gets host-specific protection: JS detaches the
@@ -522,8 +555,10 @@ be resized (`BufferError`). A `#[class]` borrow is exclusive for `&mut`: using t
 again while it is borrowed (a callback that touches the same object) is an error, never
 aliasing (`object is already in use` in Luau).
 
-A `#[op(coerce)]` asks the host for its lenient conversions instead of type errors. Today only JS
-has an effect: `ToNumber`, `ToString` and `ToBoolean`.
+A `#[op(coerce)]` asks the host for its lenient conversions instead of type errors: in JS
+`ToNumber`, `ToString` and `ToBoolean`; in Luau the conversions of Luau's own C library
+(`luaL_checkinteger` truncates, `luaL_checkunsigned` wraps, out of range saturates, and `&[u8]`
+takes only strings), which the standard library natives declare. Python has no lenient mode.
 
 The conversions above, one host at a time:
 
@@ -615,13 +650,17 @@ Luau:
 
 <!-- from: crates/lumen-bind/tests/guide.rs -->
 ```lua
-local a, b, c, d = kinds.ints(2 ^ 32 + 5, -1, 2 ^ 31, 300)
-assert(a == 2147483647 and b == 4294967295 and c == 2 ^ 31 and d == 44)
-local _, _, c2 = kinds.ints(1, 1, 1.5, 1)
-assert(c2 == 1)
-local ok, err = pcall(kinds.big, 5)
-assert(not ok and err == "invalid argument #1 to 'big' (integer expected, got number)")
-assert(kinds.max_i64() == 2 ^ 63)
+local a, b, c, d = kinds.ints(-5, 4294967295, 2 ^ 53, 255)
+assert(a == -5 and b == 4294967295 and c == 2 ^ 53 and d == 255)
+for _, bad in {{2 ^ 31, 1, 1, 1}, {1, -1, 1, 1}, {1, 1, 2 ^ 53 + 2, 1}, {1, 1, 1, 300}} do
+    local ok, err = pcall(kinds.ints, unpack(bad))
+    assert(not ok and string.find(err, "(number out of range)", 1, true))
+end
+local ok, err = pcall(kinds.ints, 1, 1, 1.5, 1)
+assert(not ok and err == "invalid argument #3 to 'ints' (number has no integer representation)")
+assert(kinds.big(5) == 5)
+local ok2, err2 = pcall(kinds.max_i64)
+assert(not ok2 and err2.kind == "overflow")
 assert(kinds.flag(0) == true and kinds.flag(nil) == false)
 assert(kinds.joined(1, "b", "c") == "1bc")
 assert(kinds.bytes() == "\1\2\3")
@@ -766,22 +805,23 @@ Python class reports), `generic`, `extends = Base` and `hint(..)`.
 | Rust member | JS | Python | Luau |
 |---|---|---|---|
 | `#[constructor] fn new(x, y = 0.0)` | `new shapes.Point(x, y)`; `Point.length` is 1 | `Point(x, y)`; `__text_signature__` is `(x, y=0.0, /)` | `shapes.Point.new(x, y)` |
-| `#[getter] fn x` | property `p.x` | property `p.x` | method `p:x()` |
-| `#[setter(name = "x")] fn set_x` | `p.x = v` | `p.x = v` | method `p:set_x(v)` |
+| `#[getter] fn x` | property `p.x` | property `p.x` | property `p.x` |
+| `#[setter(name = "x")] fn set_x` | `p.x = v` | `p.x = v` | `p.x = v` |
 | `fn scale(&mut self, k)` | `p.scale(k)` | `p.scale(k)` | `p:scale(k)` |
 | `fn dist_to(&self, other)` | `p.distTo(q)` | `p.dist_to(q)` | `p:dist_to(q)` |
 | static `fn origin()` | `Point.origin()` | `Point.origin()` | `Point.origin()` |
-| `#[proto(repr)]` | not installed (`String(p)` is `[object Point]`) | `repr(p)` | `tostring(p)` |
+| `#[proto(repr)]` | `String(p)` (`toString`, when there is no `str`) | `repr(p)` | `tostring(p)` |
 | `#[proto(len)]` | `p.length` | `len(p)` | `#p` |
 | `#[proto(getitem)]` with an `Index` | `p[0]` | `p[0]` | `p[1]` |
-| `#[proto(add)]` | not installed | `p + q` | `p + q` |
-| `#[proto(eq)]` | not installed | `p == q` | `p == q` |
+| `#[proto(add)]` | method `p.add(q)` | `p + q` | `p + q` |
+| `#[proto(eq)]` | method `p.eq(q)` | `p == q` | `p == q` |
 
 JS member names are camelCased (`dist_to` is `distTo`); Python and Luau keep the Rust name. A
-getter in JS and Python is a property. In Luau a getter is a method (`p:x()`) and a setter is a
-method named `set_` plus the Rust function name: the unnamed `fn set_x` becomes `set_set_x`, so
-give it `#[setter(name = "x")]` to get `set_x`. Luau instances are userdata whose `typeof` is the
-class name.
+getter is a property in every host, and a setter assigns the property named after the Rust
+function without its `set_` prefix (`fn set_x` sets `x`). In Luau the class metatable's `__index`
+looks up methods first, then getters, then `getitem`; `__newindex` calls the setter, then
+`setitem`, and otherwise fails with `'x' is not a settable property of Point`. Luau instances are
+userdata whose `typeof` is the class name.
 
 JS:
 
@@ -796,8 +836,8 @@ assert(new shapes.Point(1).distTo(new shapes.Point(4, 4)) === 5);
 assert(shapes.Point.origin().x === 0);
 assert(shapes.UNIT === 1);
 assert(shapes.Point.length === 1);
-assert(Object.getOwnPropertyNames(shapes.Point.prototype).join() === "constructor,scale,distTo,x,length");
-assert(String(p) === "[object Point]");
+assert(Object.getOwnPropertyNames(shapes.Point.prototype).join() === "constructor,scale,distTo,toString,add,eq,x,length");
+assert(String(p) === "Point(12, 8)" && p.add(p).eq(new shapes.Point(24, 16)));
 try { shapes.Point(1); assert(false); } catch (e) { assert(e instanceof TypeError); }
 try { shapes.Point.prototype.scale.call({}, 2); assert(false); } catch (e) {
     assert(e.message === "Point.scale: illegal invocation (receiver is not a Point)");
@@ -838,19 +878,19 @@ Luau:
 ```lua
 local Point = shapes.Point
 local p = Point.new(3, 4)
-assert(p:x() == 3)
-p:set_x(6)
+assert(p.x == 3)
+p.x = 6
 p:scale(2)
-assert(p:x() == 12 and p[2] == 8 and #p == 2)
+assert(p.x == 12 and p[2] == 8 and #p == 2)
 assert(Point.new(1):dist_to(Point.new(4, 4)) == 5)
-assert(Point.origin():x() == 0)
+assert(Point.origin().x == 0)
 assert(shapes.UNIT == 1)
 assert(tostring(p) == "Point(12, 8)")
 assert(tostring(p + p) == "Point(24, 16)")
 assert(p == Point.new(12, 8))
 assert(typeof(p) == "Point" and type(p) == "userdata")
 local ok, err = pcall(function() return p[3] end)
-assert(not ok and string.find(err, "Point index out of range", 1, true))
+assert(not ok and tostring(err) == "Point index out of range" and err.kind == "index")
 local ok2, err2 = pcall(function() return Point.scale({}, 2) end)
 assert(string.find(err2, "invalid argument #1 to 'scale' (Point expected, got table)", 1, true))
 ```
@@ -863,27 +903,35 @@ A method called on the wrong receiver fails with the host's own message
 ### Protocol hooks
 
 `#[proto(name)]` declares a method that implements a neutral protocol. The names are in
-`lumen_bind::PROTOCOLS` (the macro rejects any other). Each host maps the ones it has:
+`lumen_bind::PROTOCOLS` (the macro rejects any other). Each host maps every protocol to its closest
+native mechanism, and a protocol with no mechanism becomes an ordinary method under its derived
+name, so nothing is dropped:
 
 | Protocol | JS | Python | Luau |
 |---|---|---|---|
 | `len` | `length` accessor | `__len__` | `__len` |
-| `getitem` | indexed read `p[i]` | `__getitem__` | `__index` (consulted after the methods) |
-| `setitem` | indexed write `p[i] = v` | `__setitem__` | `__newindex` |
-| `iter`, `next` | `[Symbol.iterator]`, `next` | `__iter__`, `__next__` | not mapped |
-| `str` | `toString` | `__str__` | `__tostring` |
-| `repr` | not installed | `__repr__` | `__tostring` |
-| `eq` | not installed | `__eq__` | `__eq` |
-| `lt`, `le` | not installed | `__lt__`, `__le__` | `__lt`, `__le` |
-| `add`, `sub`, `mul`, `mod`, `pow` | not installed | `__add__`, `__sub__`, `__mul__`, `__mod__`, `__pow__` | `__add`, `__sub`, `__mul`, `__mod`, `__pow` |
-| `truediv`, `floordiv` | not installed | `__truediv__`, `__floordiv__` | `__div`, `__idiv` |
-| `neg` | not installed | `__neg__` | `__unm` |
-| `call` | not installed | `__call__` | `__call` |
-| every other name (`init`, `delitem`, `contains`, `reversed`, `hash`, `bool`, `ne`, `gt`, `ge`, `r*` and `i*` operators, bit operators, `copy`, `enter`, `exit`, `await`, ...) | not installed | the matching dunder (`__name__`) | not mapped |
+| `getitem` | indexed read `p[i]` (with `len`; otherwise a method) | `__getitem__` | `__index`, after methods and getters |
+| `setitem` | indexed write `p[i] = v` (with `getitem` and `len`) | `__setitem__` | `__newindex`, after setters |
+| `iter`, `next` | `[Symbol.iterator]`, `next` | `__iter__`, `__next__` | `__iter` (generalized `for`), stepping `next` until `nil` |
+| `str` | `toString` | `__str__` | `__tostring`, and `__concat` through `tostring` |
+| `repr` | `[Symbol.for("nodejs.util.inspect.custom")]`, and `toString` when there is no `str` | `__repr__` | `__tostring` when there is no `str` |
+| `float`, `int`, `index` | `valueOf` (the first declared), so `a < b`, `a * 2` and `a + 1` use the number | `__float__`, `__int__`, `__index__` | method |
+| `eq`, `ne` | method | `__eq__`, `__ne__` | `__eq` (`ne` alone: `__eq` is its negation) |
+| `lt`, `le`, `gt`, `ge` | method | `__lt__`, `__le__`, `__gt__`, `__ge__` | `__lt`, `__le`; `gt` / `ge` serve the class value on the right |
+| `add`, `sub`, `mul`, `truediv`, `floordiv`, `mod`, `pow` | method | `__add__`, ... | `__add`, `__sub`, `__mul`, `__div`, `__idiv`, `__mod`, `__pow` |
+| `radd`, `rsub`, `rmul`, `rtruediv`, `rfloordiv`, `rmod`, `rpow` | method | `__radd__`, ... | the same metamethod, when the class value is the right operand |
+| `neg` | method | `__neg__` | `__unm` |
+| `call` | method `call` | `__call__` | `__call` |
+| `aiter` | `[Symbol.asyncIterator]` | `__aiter__` | method |
+| `exit` | `[Symbol.dispose]` and a method | `__exit__` | method |
+| every other name (`init`, `delitem`, `contains`, `reversed`, `hash`, `bool`, `i*` operators, bit operators, `copy`, `enter`, `await`, ...) | method | the matching dunder (`__name__`) | method |
 
-Luau metamethods receive the operands in source order, so `a * 2` calls `a`'s `__mul` with `2`, but
-`2 * a` calls it with `self` as the number and fails the receiver check. Python has the reflected
-protocols (`rmul`) for that. A protocol a host does not map is silently left out.
+JS has no operator overloading, no truthiness hook and no callable objects, so those protocols are
+methods there (`a.add(b)`, `a.call(10)`); `valueOf` is the one place arithmetic reaches a JS
+native. Luau metamethods receive the operands in source order: a binary metamethod runs the
+protocol when the class value is on the left (`a * 2` calls `mul`) and the reflected one when it
+is on the right (`2 * a` calls `rmul`), as Python dispatches them, and fails with Luau's arithmetic
+error when neither applies.
 
 <!-- from: crates/lumen-bind/tests/guide.rs -->
 ```rust
@@ -921,9 +969,19 @@ pub mod units {
             Meters(self.0 * k)
         }
 
+        #[proto(rmul)]
+        fn rmul(&self, k: f64) -> Meters {
+            Meters(k * self.0)
+        }
+
         #[proto(neg)]
         fn neg(&self) -> Meters {
             Meters(-self.0)
+        }
+
+        #[proto(eq)]
+        fn eq(&self, other: &Meters) -> bool {
+            self.0 == other.0
         }
 
         #[proto(lt)]
@@ -940,6 +998,21 @@ pub mod units {
         fn call(&self, k: f64) -> f64 {
             self.0 * k
         }
+
+        #[proto(float)]
+        fn float(&self) -> f64 {
+            self.0
+        }
+
+        #[proto(repr)]
+        fn repr(&self) -> String {
+            format!("{} m", self.0)
+        }
+
+        #[proto(hash)]
+        fn hash(&self) -> i64 {
+            self.0 as i64
+        }
     }
 }
 ```
@@ -951,15 +1024,12 @@ Python:
 from units import Meters
 a, b = Meters(2), Meters(3)
 assert (a + b).value == 5.0 and (b - a).value == 1.0
-assert (a * 4).value == 8.0 and (-a).value == -2.0
-assert a < b and a <= b and not b < a
+assert (a * 4).value == 8.0 and (4 * a).value == 8.0 and (-a).value == -2.0
+assert a == Meters(2) and a != b
+assert a < b and a <= b and not b < a and b > a
 assert a(10) == 20.0
-try:
-    2 * a
-except TypeError:
-    pass
-else:
-    raise AssertionError
+assert float(a) == 2.0 and repr(a) == "2 m"
+assert hash(a) == hash(Meters(2))
 ```
 
 Luau:
@@ -967,39 +1037,51 @@ Luau:
 <!-- from: crates/lumen-bind/tests/guide.rs -->
 ```lua
 local a, b = units.Meters.new(2), units.Meters.new(3)
-assert((a + b):value() == 5 and (b - a):value() == 1)
-assert((a * 4):value() == 8 and (-a):value() == -2)
-assert(a < b and a <= b and not (b < a))
+assert((a + b).value == 5 and (b - a).value == 1)
+assert((a * 4).value == 8 and (4 * a).value == 8 and (-a).value == -2)
+assert(a == units.Meters.new(2) and a ~= b)
+assert(a < b and a <= b and not (b < a) and b > a)
 assert(a(10) == 20)
-local ok = pcall(function() return 2 * a end)
-assert(not ok)
+assert(tostring(a) == "2 m" and a .. "!" == "2 m!")
+assert(a:float() == 2 and a:hash() == units.Meters.new(2):hash())
+local ok, err = pcall(function() return a + 1 end)
+assert(not ok and string.find(err, "invalid argument #2 to 'add' (Meters expected, got number)", 1, true))
 ```
 
 JS:
 
 <!-- from: crates/lumen-bind/tests/guide.rs -->
 ```js
-const a = new units.Meters(2);
-assert(a.value === 2);
-assert(typeof a.add === "undefined" && typeof a.__add__ === "undefined");
-assert(String(a + a) === "[object Meters][object Meters]");
+const a = new units.Meters(2), b = new units.Meters(3);
+assert(a.add(b).value === 5 && b.sub(a).value === 1 && a.mul(4).value === 8);
+assert(a.eq(new units.Meters(2)) && a.lt(b) && a.neg().value === -2 && a.call(10) === 20);
+assert(a < b && a * 4 === 8 && a + 1 === 3);
+assert(String(a) === "2 m" && `${a}` === "2 m");
+assert(typeof a.hash() === "number");
 ```
 
 ### Inheritance
 
 `#[class(extends = Base)]` makes the class a subclass of another `#[class]`. The struct holds the
-base instance in a field named `base`, and receivers of the base's methods accept the subclass.
+base instance in a field named `base`. Every host gives the subclass the base's methods, getters
+and setters, treats an instance of the subclass as an instance of the base (`instanceof`,
+`isinstance`, and a `&Base` parameter accepts it), and lets the base's methods take a subclass
+receiver:
 
-- **JS** links the constructors and prototypes: `instanceof` and inherited methods work.
-- **Python** does not read `extends`. `hint(py(base = "module.Class"))` names a Python base class,
-  which makes `isinstance` true, but the base's native methods still reject the subclass
-  instance.
-- **Luau** does not read `extends`: the derived class has only its own members.
+- **JS** links the constructors and prototypes.
+- **Python** makes the base's type object the subclass's base (`issubclass`, the MRO);
+  `hint(py(base = "module.Class"))` still names a Python base class instead, for a native class
+  that extends a class written in Python.
+- **Luau** installs the base's members, outermost first, under the subclass's own; the base's
+  constructor is not inherited. `typeof` is the subclass's name.
+
+Hosts that store instances type-erased find the base part through `Class::view`, which
+`extends` generates; `lumen_bind::class_view::<T>` / `class_view_mut::<T>` do it for any host.
 
 <!-- from: crates/lumen-bind/tests/guide.rs -->
 ```rust
-#[lumen_bind::module(name = "gaps")]
-pub mod gaps {
+#[lumen_bind::module(name = "family")]
+pub mod family {
     use super::*;
 
     #[class]
@@ -1017,9 +1099,19 @@ pub mod gaps {
         fn base_n(&self) -> f64 {
             self.n
         }
+
+        #[getter]
+        fn n(&self) -> f64 {
+            self.n
+        }
+
+        #[setter]
+        fn set_n(&mut self, n: f64) {
+            self.n = n;
+        }
     }
 
-    #[class(extends = Base, hint(py(base = "gaps.Base")))]
+    #[class(extends = Base)]
     pub struct Derived {
         base: Base,
         m: f64,
@@ -1037,27 +1129,9 @@ pub mod gaps {
         }
     }
 
-    #[class]
-    pub struct Cell {
-        value: f64,
-    }
-
-    #[methods]
-    impl Cell {
-        #[constructor]
-        fn new() -> Cell {
-            Cell { value: 0.0 }
-        }
-
-        #[getter]
-        fn value(&self) -> f64 {
-            self.value
-        }
-
-        #[setter]
-        fn set_value(&mut self, value: f64) {
-            self.value = value;
-        }
+    #[op]
+    pub fn total(b: &Base) -> f64 {
+        b.n
     }
 }
 ```
@@ -1066,42 +1140,40 @@ JS:
 
 <!-- from: crates/lumen-bind/tests/guide.rs -->
 ```js
-const d = new gaps.Derived(1, 2);
-assert(d instanceof gaps.Base && d.baseN() + d.derivedM() === 3);
-const c = new gaps.Cell();
-c.value = 5;
-assert(c.value === 5);
+const d = new family.Derived(1, 2);
+assert(d instanceof family.Base && d instanceof family.Derived);
+assert(d.baseN() + d.derivedM() === 3);
+assert(family.Base.prototype.baseN.call(d) === 1);
+d.n = 5;
+assert(d.n === 5 && family.total(d) === 5);
 ```
 
 Python:
 
 <!-- from: crates/lumen-bind/tests/guide.rs -->
 ```python
-import gaps
-d = gaps.Derived(1, 2)
-assert isinstance(d, gaps.Base) and d.derived_m() == 2.0
-try:
-    d.base_n()
-except TypeError as e:
-    assert str(e) == "descriptor 'base_n' for 'gaps.Base' objects doesn't apply to a 'Derived' object"
-else:
-    raise AssertionError
-c = gaps.Cell()
-c.value = 5
-assert c.value == 5.0
+import family
+d = family.Derived(1, 2)
+assert isinstance(d, family.Base) and issubclass(family.Derived, family.Base)
+assert d.base_n() + d.derived_m() == 3.0
+assert family.Base.base_n(d) == 1.0
+d.n = 5
+assert d.n == 5.0 and family.total(d) == 5.0
 ```
 
 Luau:
 
 <!-- from: crates/lumen-bind/tests/guide.rs -->
 ```lua
-local d = gaps.Derived.new(1, 2)
-assert(d:derived_m() == 2)
-assert(not pcall(function() return d:base_n() end))
-local c = gaps.Cell.new()
-c:set_set_value(5)
-assert(c:value() == 5)
-assert(not pcall(function() return c:set_value(6) end))
+local d = family.Derived.new(1, 2)
+assert(typeof(d) == "Derived")
+assert(d:base_n() + d:derived_m() == 3)
+assert(family.Base.base_n(d) == 1)
+d.n = 5
+assert(d.n == 5 and family.total(d) == 5)
+assert(d.set_n == nil)
+local ok, err = pcall(function() d.missing = 1 end)
+assert(not ok and string.find(err, "'missing' is not a settable property of Derived", 1, true))
 ```
 
 ## Modules, constants and init
@@ -1127,8 +1199,8 @@ use them rarely.
 |---|---|---|
 | `name = ".."` | op, class, member, module | This name verbatim in every host, no case conversion. |
 | `rename(js = "..", py = "..", luau = "..")` | same | A name for one host (over `name`). |
-| `only(js, py)` | op, class, member | Expose to these hosts only. |
-| `skip(luau)` | op, class, member | Hide from these hosts. A `skip` class stays usable as a value type. |
+| `only(js, py)` | op, class, member | Expose to these hosts only (an op or member is not compiled for the others). |
+| `skip(luau)` | op, class, member | Hide from these hosts (as above). A `skip` class stays usable as a value type. |
 | `hint(py(key = "..", flag))` | op, class, member | Opaque data for one host; the macro checks only the shape. |
 
 The names the options use are the hosts' `NAME` constants: `js`, `py`, `luau`.
@@ -1206,9 +1278,14 @@ assert(optouts.not_in_python() == "js or luau")
 assert(optouts.plus == nil)
 ```
 
-`only` and `skip` hide a declaration from a host; they do not change what the module needs to
-compile there. An op that uses another host's types cannot be in a module you register on this
-host, whatever `only` says (see below).
+On an op or a member, `only` and `skip` remove the declaration from the other hosts' expansion,
+as `#[cfg]` would: its trait bounds are never required there, so one module can mix natives that
+use different hosts' types ([host-specific natives](#callbacks-state-async-and-host-specific-natives)). Each host has a
+type-level tag (`Host::Tag`: `lumen_bind::hosts::{Js, Py, Luau}`, `Other` for a host lumen-bind
+does not know by name) that the generated registration dispatches on; a host name other than
+`js`, `py` or `luau` in `only`/`skip` is a compile error. On a class they only hide it from the
+module listing: the class stays registered as a value type (iterator classes use this). Gate a
+class's host-specific members instead.
 
 The Python host reads these hints (`crates/lumen-py/src/bind/args.rs`, `class.rs`):
 
@@ -1224,30 +1301,23 @@ Web IDL descriptors), `symbol_for = "key"` on a method or getter (registered sym
 `iterator` on a class. The full list with the semantics is in the rustdoc of
 `crates/lumen-bind/src/lib.rs`. Luau reads no hints.
 
-## Host-specific natives
+## Callbacks, state, async and host-specific natives
 
-A declaration that takes a host's value type, context or error type compiles for that host only.
-Because a module registers all its items on every host it is installed on, put host-specific
-natives in their own `#[module]`. The three modules below have the same name and each does the
-same thing in its host's terms:
-
-JS (`lumen::embed`):
+One module can hold neutral natives and natives for one host side by side: `only(..)` keeps a
+host-specific op out of the other hosts entirely ([opt-outs](#opt-outs-names-and-hints)).
 
 <!-- from: crates/lumen-bind/tests/guide.rs -->
 ```rust
 #[lumen_bind::module(name = "extras")]
-pub mod js_extras {
+pub mod extras {
     use super::*;
 
+    /// `f(f(x))` with a script function of any host.
     #[op]
-    pub fn call_twice(ctx: &mut Ctx, f: JsFunction, x: f64) -> Result<Value, OpError> {
-        let once = f.call(ctx, Value::Undefined, &[Value::Num(x)])?;
-        f.call(ctx, Value::Undefined, &[once])
-    }
-
-    #[op]
-    pub fn map_sync(ctx: &mut Ctx, f: SyncFn<'_>, x: f64) -> Result<Value, OpError> {
-        f.call(ctx, Value::Undefined, &[Value::Num(x)])
+    pub fn call_twice(f: Callback<'_>, x: f64) -> NativeResult<f64> {
+        let once = f.call(&[Data::Float(x)])?;
+        let twice = f.call(&[once])?;
+        twice.as_f64().ok_or_else(|| NativeError::type_error("f must return a number"))
     }
 
     #[op]
@@ -1256,107 +1326,116 @@ pub mod js_extras {
         calls.0
     }
 
-    #[op]
-    pub fn later(x: f64) -> Promise<f64> {
-        Promise::resolved(x * 2.0)
-    }
-}
-```
-
-Python (`lumen_py::bind`):
-
-<!-- from: crates/lumen-bind/tests/guide.rs -->
-```rust
-#[lumen_bind::module(name = "extras")]
-pub mod py_extras {
-    use lumen_py::bind::{Interp, Value, R};
-
-    #[op]
-    pub fn call_twice(it: &mut Interp, f: &Value, x: f64) -> R<Value> {
-        let once = it.call(f, vec![Value::Float(x)], vec![])?;
-        it.call(f, vec![once], vec![])
-    }
-}
-```
-
-Luau (`lumen_luau`):
-
-<!-- from: crates/lumen-bind/tests/guide.rs -->
-```rust
-#[lumen_bind::module(name = "extras")]
-pub mod luau_extras {
-    use super::*;
-
-    #[op]
-    pub fn call_twice(rt: &mut LuauCtx, f: FuncArg, x: f64) -> LResult<Multi> {
-        let once = rt.call(&f.0, &[lumen_luau::Value::Num(x)])?;
-        Ok(Multi(rt.call(&f.0, &once)?))
+    #[op(async)]
+    pub fn later(x: f64) -> f64 {
+        x * 2.0
     }
 
-    #[op]
+    #[op(only(js))]
+    pub fn map_sync(ctx: &mut Ctx, f: SyncFn<'_>, x: f64) -> Result<Value, OpError> {
+        f.call(ctx, Value::Undefined, &[Value::Num(x)])
+    }
+
+    #[op(only(py))]
+    pub fn py_call(it: &mut Interp, f: &lumen_py::bind::Value, x: f64) -> lumen_py::bind::R<lumen_py::bind::Value> {
+        it.call(f, vec![lumen_py::bind::Value::Float(x)], vec![])
+    }
+
+    #[op(only(luau))]
     pub fn pause(rt: &mut LuauCtx, v: f64) -> Multi {
         rt.yield_with(Box::new(|_, resumed| Ok(resumed.to_vec())));
         Multi(vec![lumen_luau::Value::Num(v)])
     }
 }
+
 ```
 
 ### Callbacks
 
-There is no neutral function type: a callback is the host's value. JS uses `JsFunction` (callable
-later, owns the function) or `SyncFn<'_>` (a callback the op calls only while it runs and never
-stores; see [sync-callbacks.md](sync-callbacks.md)); Python takes `&Value` and calls
-`Interp::call`; Luau takes `FuncArg` (or any `Value`) and calls `Runtime::call`. Errors the callback
-raises are the host's errors, propagated with `?`.
+`lumen_bind::Callback<'_>` is a script function as a parameter: a JS function, a Python callable,
+a Luau function (or a value with `__call`). `f.call(&[Data])` calls it synchronously with neutral
+arguments and returns its first result as `Data` (`as_f64()` reads a number). An error the script
+raises comes back as the `Err` of `call`; returned from the native (`?`), it is rethrown as the
+original error, not a converted one (the `SyntaxError`, `KeyError` and `"boom"` below). A native
+taking a `Callback` must not also take `&mut Ctx`, since the call needs the context. Hosts provide
+it by implementing `lumen_bind::CallHost` (`check_callable`, `call_value`, `to_data`).
+
+For what `Data` cannot carry, take the host's own function type: `JsFunction` (callable later,
+owns the function) or `SyncFn<'_>` (see [sync-callbacks.md](sync-callbacks.md)) in JS, `&Value`
+with `Interp::call` in Python, `FuncArg` with `Runtime::call` in Luau.
 
 ### State
 
-`&mut State<T>` gives a native typed per-engine state the embedder installed
-(`engine.ctx().op_state().put(T::default())` in JS); it is an error when none was installed. Only JS
-implements `StateHost`. Python keeps native state with `Interp::native_state::<T>()`; in Luau use an
-upvalue of the native (`Runtime::callee_upvals`) or the registry.
+`&State<T>` / `&mut State<T>` gives a native typed per-engine state the embedder installed; it is
+an error when none was:
+
+| Host | Install |
+|---|---|
+| JS | `engine.ctx().op_state().put(value)` |
+| Python | `interp.put_state(value)` |
+| Luau | `rt.put_state(value)` |
 
 ### Natives that suspend
 
-- **JS** returns `Promise<T>` (`Promise::resolved`, `rejected`, `ready`, or `Promise::pending(&deferred)`
-  with a `Deferred` the host settles later). `#[op(async)]` runs the body on the host's worker
-  pool, and its arguments and result cross threads (`SendError` for errors); the macro rejects
-  `SyncFn` on it. Without an event loop the work runs inline. Only JS implements `SpawnHost`. See
-  [embedding.md](embedding.md) for the loop.
-- **Python** has no suspension in `lumen-bind`. A native blocks, or returns a `NativeIter` that
-  the VM steps (`hint(py(native_iter))`).
-- **Luau** natives can yield. `Runtime::yield_with(continuation)` suspends the running coroutine
-  when the native returns, yielding the native's results, and the continuation turns the resume
-  values into the call's results. A native that must call a function which may yield wraps itself
-  with `lumen_luau::yieldable::yieldable` and asks for the call with `continue_with(Next::Call { .. })`
-  (`crates/lumen-luau/src/yieldable.rs`; worked examples in `crates/lumen-luau/src/host/cfuncs.rs`).
-  Scripts reach the yield through `coroutine.resume`; a script run by `run_main` is itself a
-  coroutine.
+`#[op(async)]` takes owned arguments and returns its result through each host's asynchronous
+value:
+
+- **JS** runs the body on the host's worker pool and returns a promise; its arguments and result
+  cross threads (`SendError` for errors), and the macro rejects `SyncFn` on it. Without an event
+  loop the work runs inline. A native can also return `Promise<T>` itself (`Promise::resolved`,
+  `rejected`, `ready`, or `Promise::pending(&deferred)` with a `Deferred` the host settles later).
+- **Python** returns an awaitable (`await extras.later(21)` in a coroutine). The interpreter has no
+  worker threads, so the body runs when the native is called and the awaitable delivers its result
+  or raises its error when awaited. A native can also return a `NativeIter` that the VM steps
+  (`hint(py(native_iter))`).
+- **Luau** has no scheduler, so an async native runs when called and returns its result. A native
+  that should suspend the coroutine yields: `Runtime::yield_with(continuation)` suspends the running
+  coroutine when the native returns, yielding the native's results, and the continuation turns the
+  resume values into the call's results (`pause` above). A native that must call a function which
+  may yield wraps itself with `lumen_luau::yieldable::yieldable` and asks for the call with
+  `continue_with(Next::Call { .. })` (`crates/lumen-luau/src/yieldable.rs`; worked examples in
+  `crates/lumen-luau/src/host/cfuncs.rs`).
 
 JS:
 
 <!-- from: crates/lumen-bind/tests/guide.rs -->
 ```js
 assert(extras.call_twice(x => x * 3, 2) === 18);
+try { extras.call_twice(() => { throw new SyntaxError("boom"); }, 1); assert(false); } catch (e) {
+    assert(e instanceof SyntaxError && e.message === "boom");
+}
 assert(extras.map_sync(x => x + 1, 1) === 2);
 assert(extras.count() === 1 && extras.count() === 2);
-globalThis.seen = 0;
-extras.later(21).then(v => { globalThis.seen = v; });
+assert(extras.later(21) instanceof Promise);
+assert(extras.py_call === undefined && extras.pause === undefined);
 ```
 
 Python:
 
 <!-- from: crates/lumen-bind/tests/guide.rs -->
 ```python
-assert(extras.call_twice(function(x) return x * 3 end, 2) == 18)
-local co = coroutine.create(function()
-    local a, b = extras.pause(5)
-    return a, b
-end)
-local ok, yielded = coroutine.resume(co)
-assert(ok and yielded == 5)
-local ok2, a, b = coroutine.resume(co, "x", "y")
-assert(ok2 and a == "x" and b == "y" and coroutine.status(co) == "dead")
+import extras
+assert extras.call_twice(lambda x: x * 3, 2) == 18.0
+def boom(x):
+    raise KeyError("boom")
+try:
+    extras.call_twice(boom, 1)
+except KeyError as e:
+    assert e.args == ("boom",)
+else:
+    raise AssertionError
+assert extras.py_call(lambda x: x + 1, 1) == 2.0
+assert extras.count() == 1 and extras.count() == 2
+async def main():
+    return await extras.later(21)
+co = main()
+try:
+    co.send(None)
+except StopIteration as e:
+    assert e.value == 42.0
+else:
+    raise AssertionError
+assert not hasattr(extras, "map_sync") and not hasattr(extras, "pause")
 ```
 
 Luau:
@@ -1364,14 +1443,19 @@ Luau:
 <!-- from: crates/lumen-bind/tests/guide.rs -->
 ```lua
 assert(extras.call_twice(function(x) return x * 3 end, 2) == 18)
+local ok, err = pcall(extras.call_twice, function() error("boom", 0) end, 1)
+assert(not ok and err == "boom")
+assert(extras.count() == 1 and extras.count() == 2)
+assert(extras.later(21) == 42)
 local co = coroutine.create(function()
     local a, b = extras.pause(5)
     return a, b
 end)
-local ok, yielded = coroutine.resume(co)
-assert(ok and yielded == 5)
-local ok2, a, b = coroutine.resume(co, "x", "y")
-assert(ok2 and a == "x" and b == "y" and coroutine.status(co) == "dead")
+local ok2, yielded = coroutine.resume(co)
+assert(ok2 and yielded == 5)
+local ok3, a, b = coroutine.resume(co, "x", "y")
+assert(ok3 and a == "x" and b == "y" and coroutine.status(co) == "dead")
+assert(extras.map_sync == nil and extras.py_call == nil)
 ```
 
 ## Derived names and arities
@@ -1387,7 +1471,7 @@ For the `geometry` and `shapes` modules above:
 | Free function name | Rust name | Rust name | Rust name |
 | Method `dist_to` | `distTo` | `dist_to` | `dist_to` |
 | Constructor | `new Point(..)` | `Point(..)` (`__new__`) | `Point.new(..)` |
-| Setter `set_x` | property `x` | property `x` | `set_set_x` |
+| Setter `set_x` | property `x` | property `x` | property `x` |
 | Class name | `Point` | `Point`, `__module__` `shapes` | `typeof(p)` is `Point` |
 
 The first two rows are the signatures the test `each_host_derives_its_own_names` checks:
@@ -1500,33 +1584,36 @@ fn call<N: Native<Mock>>(
 
 ## Where the hosts differ
 
-What is true today; each item is exercised by `guide.rs` unless noted.
+A native declared once behaves the same in every host apart from these differences, each a
+language idiom or a missing mechanism; `guide.rs` exercises them.
 
-- **Host types and `only`/`skip`.** A module cannot carry a declaration that uses another host's
-  types when you register it on this host. `only`/`skip` do not lift that: they hide an item, they
-  do not remove its trait bounds. Use one module per host for host-specific natives.
-- **Callbacks.** No neutral function type. `SyncFn`, `State<T>`, `#[op(async)]`, records
-  (`RecordHost`, `View<T>`), class constants, `#[init]` with a JS context and lazy globals exist for
-  JS only.
-- **Operators.** JS installs only `len`, `getitem`, `setitem`, `iter`, `next` and `str`
-  protocols; operators, comparisons, `repr` and `call` are Python and Luau. Luau maps a subset of
-  Python's protocols and ignores the rest without a message.
-- **`extends`.** JS only. Python's `hint(py(base))` gives `isinstance` but not the base's methods.
-  Luau has no inheritance for native classes.
-- **Luau accessors.** Getters are methods, and a setter is `set_` plus the Rust function name
-  (`set_set_x` for `fn set_x`), where JS and Python strip `set_` and use properties.
-- **Keywords.** Luau and JS ignore `#[kw]` and `#[kwonly]` and pass positionally; Luau and JS ignore
-  extra arguments, Python rejects them.
-- **Buffers.** Luau `&[u8]` takes a string and rejects a `buffer`; `&mut [u8]` takes a `buffer`
-  and rejects a string. JS and Python take their buffer types for both.
-- **Integers.** JS rejects an `i64` outside the safe range in both directions; Luau converts
-  through `f64`; Python is exact. Luau has no BigInt argument.
-- **Booleans and strings.** JS is strict for `bool` and `String`; Python and Luau use truthiness
-  for `bool`, and Luau turns numbers into strings for `&str`. `#[op(coerce)]` changes only JS.
-- **Errors.** Luau keeps only the message. `with_code` is JS only. A `std::io::Error` without an
-  OS error number becomes `OSError` with errno 0 in Python, not a subclass.
-- **Sequences.** A `Vec<T>` argument is a real `Array` in JS, any iterable in Python and a table
-  in Luau.
+- **Keywords.** Luau and JS have no keyword arguments: `#[kw]` and `#[kwonly]` parameters are
+  positional, and extra arguments are ignored, as functions in those languages ignore them. Python
+  binds keywords and rejects extra arguments, as CPython does.
+- **Operators.** JS has no operator overloading, truthiness hook or callable objects: those
+  protocols are ordinary methods there, and `float` / `int` / `index` become `valueOf`
+  ([protocol hooks](#protocol-hooks)). Python and Luau map them to operators.
+- **Small integers in JS.** `i8`..`u32` wrap modulo 2^n (ToInt32 / ToUint32), which is how Web IDL
+  converts `long` and friends and what hundreds of Web and Node natives rely on. Every other
+  integer conversion is exact in every host: `i64`/`u64` and `BigInt` are range-checked in JS
+  (safe integers or a BigInt; `RangeError`), Python raises `OverflowError`, and Luau accepts
+  integral numbers up to 2^53 only and raises an argument error (`number out of range`,
+  `number has no integer representation`) or an `overflow` error for a result it cannot hold.
+  Nothing wraps or saturates silently outside `#[op(coerce)]`, which keeps the C-library
+  conversions of Luau's standard library.
+- **`bool`.** Each host converts the way its own native APIs do: JS is strict (`true`/`false`,
+  as Node's `validateBoolean`; `coerce` gives `ToBoolean`, as Web IDL `boolean`), Python uses
+  truthiness (`PyArg_ParseTuple`'s `p`), Luau uses truthiness (`lua_toboolean`).
+- **Strings.** Luau converts a number argument to text for `&str` / `&[u8]`, as
+  `luaL_checkstring` does; JS (without `coerce`) and Python require a string.
+- **Sequences.** A `Vec<T>` argument is an `Array` in JS, any iterable in Python and a table in
+  Luau.
+- **Errors.** JS and Python raise their exception classes; Luau, which has no classes, raises a
+  table carrying `kind`, `message`, `code` and `errno`, whose `tostring` is the message.
+- **Async.** Only JS runs `#[op(async)]` off the script thread; Python returns an awaitable and
+  Luau a plain result, both computed when the native is called.
+- **Records.** `RecordHost` and `View<T>` (struct and typed-array arguments), class constants,
+  `#[init]` with a JS context and lazy globals are JS only.
 
 ## Testing a declaration
 
