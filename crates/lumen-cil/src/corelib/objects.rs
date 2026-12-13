@@ -95,9 +95,78 @@ fn type_name_of(rt: &mut Runtime, t: &Value) -> Result<crate::types::TypeId, Val
     }
 }
 
+/// The name CoreCLR reports for `t`: ``Namespace.List`1`` for a generic type, the same with the
+/// type arguments in brackets for an instantiation (`with_args`, as `ToString` prints them).
+pub(crate) fn clr_name(rt: &Runtime, t: crate::types::TypeId, with_args: bool) -> String {
+    clr_name_in(rt, t, with_args, false)
+}
+
+/// `Type.FullName`: the arguments of an instantiation are bracketed and assembly-qualified.
+fn clr_full_name(rt: &Runtime, t: crate::types::TypeId) -> String {
+    clr_name_in(rt, t, true, true)
+}
+
+fn clr_name_in(rt: &Runtime, t: crate::types::TypeId, with_args: bool, qualified: bool) -> String {
+    let d = rt.ts.ty(t);
+    if let Some(def) = d.generic_def {
+        let mut s = rt.ts.ty(def).name.to_string();
+        if with_args {
+            let args: Vec<String> = d
+                .generic_args
+                .iter()
+                .map(|&a| {
+                    let n = clr_name_in(rt, a, true, qualified);
+                    if qualified {
+                        format!("[{n}, {}]", assembly_of(rt, a))
+                    } else {
+                        n
+                    }
+                })
+                .collect();
+            s = format!("{s}[{}]", args.join(","));
+        }
+        return s;
+    }
+    if with_args && d.generic_params > 0 {
+        let names: Vec<String> = rt.ts.generic_param_infos(t).iter().map(|p| p.name.to_string()).collect();
+        return format!("{}[{}]", d.name, names.join(","));
+    }
+    match (d.kind, d.element) {
+        (TypeKind::SzArray, Some(e)) => format!("{}[]", clr_name_in(rt, e, with_args, qualified)),
+        (TypeKind::Array { rank }, Some(e)) => format!("{}[{}]", clr_name_in(rt, e, with_args, qualified), ",".repeat(rank.saturating_sub(1) as usize)),
+        (TypeKind::ByRef, Some(e)) => format!("{}&", clr_name_in(rt, e, with_args, qualified)),
+        (TypeKind::Pointer, Some(e)) => format!("{}*", clr_name_in(rt, e, with_args, qualified)),
+        _ => d.name.to_string(),
+    }
+}
+
+/// The display name of the assembly that declares `t` (an array's or instantiation's element or
+/// definition).
+fn assembly_of(rt: &Runtime, t: crate::types::TypeId) -> String {
+    let mut cur = t;
+    while let Some(e) = rt.ts.ty(cur).element {
+        cur = e;
+    }
+    let d = rt.ts.ty(cur);
+    match d.generic_def.map_or(d.def, |g| rt.ts.ty(g).def) {
+        Some(def) => rt.ts.universe.get(def.asm).display_name(),
+        None => String::new(),
+    }
+}
+
+/// The part of a full name after the namespace and any enclosing type; a bracketed argument
+/// list or array suffix stays with it.
+pub(crate) fn simple_name(full: &str) -> &str {
+    let head_end = full.find('[').unwrap_or(full.len());
+    let start = full[..head_end].rfind(['.', '+']).map_or(0, |i| i + 1);
+    &full[start..]
+}
+
 /// The natives for non-virtual and static members.
 pub fn lookup(key: &str) -> Option<NativeEntry> {
     Some(match key {
+        "System.Array::Copy(?,?,i4)" | "System.Array::Copy(?,?,i8)" => |rt, a| array_copy(rt, &a[0], 0, &a[1], 0, &a[2]),
+        "System.Array::Copy(?,i4,?,i4,i4)" | "System.Array::Copy(?,i8,?,i8,i8)" => |rt, a| array_copy(rt, &a[0], int_arg(&a[1]), &a[2], int_arg(&a[3]), &a[4]),
         "System.String::get_Length()" => |_, a| Ok(Value::i4(obj_of(&a[0]).map_or(0, |o| o.len()) as i32)),
         "System.String::get_Chars(i4)" => |rt, a| {
             let c = str_arg(rt, &a[0])?;
@@ -175,7 +244,7 @@ pub fn lookup(key: &str) -> Option<NativeEntry> {
             rt.type_object(t)
         },
         "System.Object::MemberwiseClone()" => |rt, a| rt.clone_object(&a[0]),
-        "System.Runtime.CompilerServices.RuntimeHelpers::TryGetHashCode(object)" | "System.Runtime.CompilerServices.RuntimeHelpers::GetHashCode(object)" =>|_, a| Ok(Value::i4(obj_of(&a[0]).map_or(0, |o| o.hash_code()))),
+        "System.Runtime.CompilerServices.RuntimeHelpers::TryGetHashCode(object)" | "System.Runtime.CompilerServices.RuntimeHelpers::GetHashCode(object)" => |_, a| Ok(Value::i4(obj_of(&a[0]).map_or(0, |o| o.hash_code()))),
         "System.Array::get_Length()" => |rt, a| Ok(Value::i4(array_obj(rt, &a[0])?.len() as i32)),
         "System.Array::get_LongLength()" => |rt, a| Ok(Value::I8(array_obj(rt, &a[0])?.len() as i64)),
         "System.Array::get_Rank()" => |rt, a| {
@@ -268,18 +337,23 @@ pub fn replacement(key: &str) -> Option<NativeEntry> {
         "System.String::ToString()" => |_, a| Ok(a[0].clone()),
         "System.RuntimeType::get_Name()" => |rt, a| {
             let t = type_name_of(rt, &a[0])?;
-            let full = rt.ts.ty(t).name.to_string();
-            let short = full.rsplit(['.', '+']).next().unwrap_or(&full).to_string();
+            let full = clr_name(rt, t, false);
+            let short = simple_name(&full).to_string();
             rt.new_string(&short)
         },
-        "System.RuntimeType::get_FullName()" | "System.RuntimeType::ToString()" => |rt, a| {
+        "System.RuntimeType::get_FullName()" => |rt, a| {
             let t = type_name_of(rt, &a[0])?;
-            let full = rt.ts.ty(t).name.to_string();
+            let full = clr_full_name(rt, t);
+            rt.new_string(&full)
+        },
+        "System.RuntimeType::ToString()" => |rt, a| {
+            let t = type_name_of(rt, &a[0])?;
+            let full = clr_name(rt, t, true);
             rt.new_string(&full)
         },
         "System.RuntimeType::get_Namespace()" => |rt, a| {
             let t = type_name_of(rt, &a[0])?;
-            let full = rt.ts.ty(t).name.to_string();
+            let full = clr_name(rt, t, false);
             let outer = full.split('+').next().unwrap_or(&full);
             match outer.rsplit_once('.') {
                 Some((ns, _)) => rt.new_string(ns),
@@ -333,4 +407,76 @@ pub fn replacement(key: &str) -> Option<NativeEntry> {
         "System.RuntimeType::GetHashCode()" => |_, a| Ok(Value::i4(obj_of(&a[0]).map_or(0, |o| o.hash_code()))),
         _ => return None,
     })
+}
+
+fn arg_error(rt: &mut Runtime, ty: &str, message: &str) -> Value {
+    rt.exc(RtExc::Other { type_name: ty.into(), message: message.into() })
+}
+
+/// `Array.Copy` of one-dimensional arrays: references moved are counted, and a copy between
+/// arrays of different reference types checks each element.
+fn array_copy(rt: &mut Runtime, src: &Value, src_index: i64, dst: &Value, dst_index: i64, len: &Value) -> Result<Value, Value> {
+    let len = len.as_integer().unwrap_or(0);
+    let (Some(so), Some(dobj)) = (obj_of(src).filter(|o| o.is_managed()), obj_of(dst).filter(|o| o.is_managed())) else {
+        let which = if src.is_null() { "sourceArray" } else { "destinationArray" };
+        return Err(arg_error(rt, "System.ArgumentNullException", &format!("Value cannot be null. (Parameter '{which}')")));
+    };
+    let (smt, dmt) = (so.method_table(), dobj.method_table());
+    if !matches!(smt.shape, Shape::SzArray | Shape::MdArray) || !matches!(dmt.shape, Shape::SzArray | Shape::MdArray) {
+        return Err(arg_error(rt, "System.ArgumentException", "The object must be an array."));
+    }
+    if smt.rank != dmt.rank {
+        return Err(arg_error(rt, "System.RankException", "Source and destination arrays must have the same number of dimensions."));
+    }
+    if len < 0 {
+        return Err(arg_error(rt, "System.ArgumentOutOfRangeException", "Non-negative number required. (Parameter 'length')"));
+    }
+    if src_index < 0 {
+        return Err(arg_error(rt, "System.ArgumentOutOfRangeException", "Number was less than the array's lower bound in the first dimension. (Parameter 'sourceIndex')"));
+    }
+    if dst_index < 0 {
+        return Err(arg_error(rt, "System.ArgumentOutOfRangeException", "Number was less than the array's lower bound in the first dimension. (Parameter 'destinationIndex')"));
+    }
+    if src_index + len > so.len() as i64 {
+        return Err(arg_error(rt, "System.ArgumentException", "Source array was not long enough. Check the source index, length, and the array's lower bounds. (Parameter 'sourceArray')"));
+    }
+    if dst_index + len > dobj.len() as i64 {
+        return Err(arg_error(rt, "System.ArgumentException", "Destination array was not long enough. Check the destination index and length, and the array's lower bounds. (Parameter 'destinationArray')"));
+    }
+    let (n, si, di) = (len as usize, src_index as usize, dst_index as usize);
+    let (ssz, dsz) = (smt.component_size(), dmt.component_size());
+    // SAFETY: the ranges were checked against both lengths.
+    let (sp, dp) = unsafe { (so.body().add(si * ssz) as usize, dobj.body().add(di * dsz) as usize) };
+    let (st, dt) = (so.type_id(), dobj.type_id());
+    if std::ptr::eq(smt, dmt) {
+        let refs = smt.ref_offsets().to_vec();
+        // SAFETY: same element layout, both ranges valid.
+        unsafe { crate::valuetypes::copy_elements(dp, sp, n, ssz, &refs) };
+        return Ok(Value::Null);
+    }
+    let (es, ed) = (rt.ts.ty(st).element, rt.ts.ty(dt).element);
+    let (Some(es), Some(ed)) = (es, ed) else { return rt.bad_program("Array.Copy of arrays without element types") };
+    let bitwise = rt.ts.is_value_type(es) && rt.ts.is_value_type(ed) && ssz == dsz && smt.ref_offsets().is_empty() && dmt.ref_offsets().is_empty();
+    if bitwise {
+        // SAFETY: both ranges were checked and hold plain bytes of the same width (an enum and its underlying type).
+        unsafe { crate::corelib::mem::copy(dp, sp, n * ssz) };
+        return Ok(Value::Null);
+    }
+    if rt.ts.is_value_type(es) || rt.ts.is_value_type(ed) {
+        return rt.bad_program(format!("Array.Copy between {} and {} is not supported", rt.ts.ty(st).name, rt.ts.ty(dt).name));
+    }
+    let checked = !rt.ts.is_assignable(es, ed);
+    let forward = dp < sp || dp >= sp + n * 8;
+    for k in 0..n {
+        let e = if forward { k } else { n - 1 - k };
+        // SAFETY: `e < n`, both ranges hold references.
+        unsafe {
+            let v = crate::objects::load((sp + e * 8) as *const u8, crate::types::Store::Ref);
+            if checked && !v.is_null() && !rt.is_instance(&v, ed) {
+                return Err(rt.exc(RtExc::ArrayTypeMismatch));
+            }
+            crate::objects::store((dp + e * 8) as *mut u8, crate::types::Store::Ref, &v);
+        }
+    }
+    Ok(Value::Null)
 }

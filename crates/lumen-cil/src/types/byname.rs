@@ -42,6 +42,19 @@ impl TypeSystem {
         None
     }
 
+    /// Whether type `t` (or its generic definition) carries a custom attribute whose type is
+    /// named `attribute` (`System.FlagsAttribute`).
+    pub fn type_has_attribute(&self, t: TypeId, attribute: &str) -> bool {
+        let Some(def) = self.ty(t).generic_def.map_or(self.ty(t).def, |d| self.ty(d).def) else { return false };
+        let asm = self.universe.get(def.asm);
+        asm.attribute_constructors(cildec::Token::new(cildec::TableId::TypeDef, def.rid)).into_iter().any(|ctor| {
+            if ctor.table() != Some(cildec::TableId::MemberRef) {
+                return false;
+            }
+            asm.member_ref(ctor.rid()).ok().and_then(|info| self.token_type_name(def.asm, info.parent)).is_some_and(|n| n == attribute)
+        })
+    }
+
     /// A method of `ty` or its bases named `name` taking `params` parameters (`this` excluded).
     pub fn method_named(&mut self, ty: TypeId, name: &str, params: usize) -> Option<MethodId> {
         let mut cur = Some(ty);

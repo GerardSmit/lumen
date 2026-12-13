@@ -1,0 +1,14 @@
+using System;
+using System.Linq;
+using System.Text;
+Console.WriteLine(string.Format("{0}-{1}", 5, "x"));
+Console.WriteLine(string.Format("{0}-{1}", 7L, 'c'));
+var sb = new StringBuilder();
+sb.AppendFormat("{0}:{1}", 1, 2);
+Console.WriteLine(sb.ToString());
+object o = 42;
+Console.WriteLine(o.ToString());
+IFormattable f = 42;
+Console.WriteLine(f.ToString(null, null));
+var e = Enumerable.Range(1, 3).Where(v => v > 1).Select(v => v * 2);
+Console.WriteLine(string.Join(",", e));

@@ -23,6 +23,7 @@ impl Drop for GNode {
 }
 
 unsafe impl GcPayload for GNode {
+    type HandleAlign = ();
     const SCRATCH_OFFSET: usize = std::mem::offset_of!(GNode, scratch);
 
     fn trace<V: Visitor<Self>>(&self, from: usize, _limit: usize, v: &mut V) -> Option<usize> {

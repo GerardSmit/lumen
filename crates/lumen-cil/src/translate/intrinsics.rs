@@ -12,6 +12,7 @@ use crate::objects::field_aux;
 const UNSAFE: &str = "System.Runtime.CompilerServices.Unsafe";
 const MARSHAL: &str = "System.Runtime.InteropServices.MemoryMarshal";
 const INTERLOCKED: &str = "System.Threading.Interlocked";
+const BUFFER: &str = "System.Buffer";
 const HELPERS: &str = "System.Runtime.CompilerServices.RuntimeHelpers";
 
 impl Translator<'_> {
@@ -23,6 +24,13 @@ impl Translator<'_> {
             }
             Cls::Scalar(st) => (st.size() as u32, st == Store::Ref),
         })
+    }
+
+    /// Whether the method being translated is a static `System.Array.Copy*` that takes the source
+    /// array first.
+    fn in_array_copy(&self) -> bool {
+        let md = self.rt.ts.method(self.mid);
+        md.is_static() && md.name.starts_with("Copy") && &*self.rt.ts.ty(md.owner).name == "System.Array" && md.sig.params.len() >= 3
     }
 
     fn push_const_i4(&mut self, v: i32) -> Result<()> {
@@ -49,7 +57,7 @@ impl Translator<'_> {
         Ok(())
     }
 
-    fn compare_top(&mut self, c: Cond) -> Result<()> {
+    pub(super) fn compare_top(&mut self, c: Cond) -> Result<()> {
         let (_ey, y) = self.pop()?;
         let (_ex, x) = self.pop()?;
         let dst = self.push_slot(Kind::I4)?;
@@ -76,10 +84,71 @@ impl Translator<'_> {
                 };
                 self.push_const_i4(bitwise as i32)?;
             }
+            ("System.Buffer", "Memmove") if targs.len() == 1 => {
+                if !self.size_and_refs(targs[0])?.1 {
+                    return Ok(false);
+                }
+                let desc = match self.class_of_type(targs[0])? {
+                    Cls::Struct(t) => t,
+                    Cls::Scalar(st) => {
+                        let refs: &[u32] = if st == Store::Ref { &[0] } else { &[] };
+                        self.rt.ts.frame_type(st.size() as u32, refs)
+                    }
+                };
+                let (_en, n) = self.pop()?;
+                let (_es, src) = self.pop()?;
+                let (_ed, dst) = self.pop()?;
+                self.ext2(extops::COPY, dst, src, n, extops::ELEMS | desc.0);
+                self.last_def = None;
+            }
             (MARSHAL, "GetArrayDataReference") if targs.len() == 1 => {
-                let (_e, arr) = self.pop()?;
+                let (e, arr) = self.pop()?;
+                self.pin(e, arr);
                 let dst = self.push_slot(Kind::Ptr)?;
                 self.ext2(extops::ADDR, dst, arr, 0, field_aux(16, Store::NInt, false).ok_or("array data offset")?);
+            }
+            (BUFFER, "Memmove") if targs.len() == 1 => {
+                let (_, refs) = self.size_and_refs(targs[0])?;
+                if !refs {
+                    return Ok(false);
+                }
+                let func = self.rt.icall_value("System.Buffer::MemmoveRefs").ok_or("Buffer.MemmoveRefs")?;
+                let mut args = Vec::with_capacity(3);
+                for _ in 0..3 {
+                    args.push(self.pop()?.1);
+                }
+                args.reverse();
+                self.max_window = self.max_window.max(6);
+                let w = self.reg(self.w)?;
+                for (j, r) in args.iter().enumerate() {
+                    let slot = self.reg(self.w + 1 + j)?;
+                    self.b.abc(Op::Move, slot, *r, 0);
+                }
+                let id = self.reg(self.w + 4)?;
+                self.load_const(id, format!("i4:{}", targs[0].0), Value::i4(targs[0].0 as i32));
+                self.load_const(w, "fn:buffer_memmove_refs".to_string(), func);
+                self.b.abc(Op::Call, w, 5, 1);
+                self.last_def = None;
+            }
+            (BUFFER, "BulkMoveWithWriteBarrier") if self.in_array_copy() => {
+                let func = self.rt.icall_value("System.Array::BulkMoveRefs").ok_or("Array.BulkMoveRefs")?;
+                let mut args = Vec::with_capacity(3);
+                for _ in 0..3 {
+                    args.push(self.pop()?.1);
+                }
+                args.reverse();
+                self.max_window = self.max_window.max(6);
+                let w = self.reg(self.w)?;
+                for (j, r) in args.iter().enumerate() {
+                    let slot = self.reg(self.w + 1 + j)?;
+                    self.b.abc(Op::Move, slot, *r, 0);
+                }
+                let array = self.reg(self.w + 4)?;
+                let src_array = self.arg_reg(0)?;
+                self.b.abc(Op::Move, array, src_array, 0);
+                self.load_const(w, "fn:array_bulk_move_refs".to_string(), func);
+                self.b.abc(Op::Call, w, 5, 1);
+                self.last_def = None;
             }
             (INTERLOCKED, "CompareExchange" | "Exchange" | "Increment" | "Decrement" | "Add") => return self.interlocked(m, &name, &targs),
             (UNSAFE, _) => return self.unsafe_intrinsic(&name, &targs),

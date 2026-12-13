@@ -231,26 +231,53 @@ pub mod runtime {
         dst
     }
 
+    /// `Buffer.Memmove<T>` over a `T` that holds references (the translator passes `T`'s type
+    /// id): the moved references are counted and the overwritten ones released.
+    #[op(rename(cil = "System.Buffer::MemmoveRefs"))]
+    pub fn memmove_refs(rt: &mut CilCtx, dst: Addr, src: Addr, count: usize, ty: i32) {
+        move_elements(rt, dst.0, src.0, count, crate::types::TypeId(ty as u32));
+    }
+
+    /// `Array.Copy` between arrays whose elements hold references: `bytes` of elements of
+    /// `array`'s element type move from `src` to `dst`.
+    #[op(rename(cil = "System.Array::BulkMoveRefs"))]
+    pub fn array_move_refs(rt: &mut CilCtx, dst: Addr, src: Addr, bytes: usize, array: Value) {
+        let Some(elem) = rt.type_of_value(&array).and_then(|t| rt.ts.ty(t).element) else { return };
+        let size = element_size(rt, elem);
+        move_elements(rt, dst.0, src.0, bytes / size, elem);
+    }
+
+    fn element_size(rt: &CilCtx, t: crate::types::TypeId) -> usize {
+        match rt.ts.ty(t).kind {
+            crate::types::TypeKind::Struct => rt.ts.ty(t).obj.size.get() as usize,
+            _ => 8,
+        }
+    }
+
+    fn move_elements(rt: &CilCtx, dst: usize, src: usize, count: usize, t: crate::types::TypeId) {
+        let td = rt.ts.ty(t);
+        let (size, refs): (usize, Vec<u32>) = match td.kind {
+            crate::types::TypeKind::Struct => (td.obj.size.get() as usize, td.mt.ref_offsets().to_vec()),
+            _ => (8, vec![0]),
+        };
+        if dst == src || count == 0 {
+            return;
+        }
+        let backward = dst > src && dst < src + count * size;
+        for k in 0..count {
+            let i = if backward { count - 1 - k } else { k };
+            // SAFETY: the managed caller passes `count` elements of `T` at both addresses.
+            unsafe { crate::valuetypes::copy_value(dst + i * size, src + i * size, size, &refs) };
+        }
+    }
+
     #[op(rename(cil = "System.Buffer::BulkMoveWithWriteBarrierInternal"))]
     pub fn bulk_move(dst: Addr, src: Addr, len: usize) {
-        // SAFETY: the managed caller passes ranges of `len` valid bytes of object references: each
-        // reference gained is retained and each overwritten one released, so counts stay exact.
-        unsafe {
-            let words = len / std::mem::size_of::<usize>();
-            for k in 0..words {
-                let w = mem::read::<usize>(src.0 + k * 8);
-                if w != 0 {
-                    crate::heap::retain_word(w);
-                }
-            }
-            for k in 0..words {
-                let w = mem::read::<usize>(dst.0 + k * 8);
-                if w != 0 {
-                    crate::heap::release_word(w);
-                }
-            }
-            mem::copy(dst.0, src.0, len);
-        }
+        // The range has no element type here, so integer words cannot be told from references. The
+        // typed callers (`Buffer.Memmove<T>` as a translator intrinsic, `Array.Copy` as a native)
+        // count references from the element's GC map before they get here; this is the bare move.
+        // SAFETY: the managed caller passes ranges of `len` valid bytes.
+        unsafe { mem::copy(dst.0, src.0, len) };
     }
 }
 

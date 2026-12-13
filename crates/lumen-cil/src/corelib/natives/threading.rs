@@ -374,6 +374,11 @@ pub mod threading {
         gc_handle_alloc(v, 0)
     }
 
+    #[op(rename(cil = "QCall!QCall_GetGCHandleForTypeHandle"))]
+    pub fn gc_handle_for_type_handle(handle: Addr, _kind: i32) -> isize {
+        let _ = handle;
+        gc_handle_alloc(Value::Null, 0)
+    }
     #[op(rename(cil = "System.Runtime.InteropServices.GCHandle::_InternalFree"))]
     pub fn gc_handle_free(handle: isize) -> bool {
         let slot = handle as usize;
@@ -442,43 +447,14 @@ pub mod threading {
         crate::corelib::mem::free(handle as usize);
     }
 
-    #[op(rename(cil = "QCall!DependentHandle_InternalFree"))]
+    #[op(rename(cil = "QCall!DependentHandle_InternalAllocWithGCTransition"))]
+    pub fn dependent_alloc_qcall(target: Addr, dependent: Addr) -> isize {
+        dependent_alloc(load_ref(handle_slot(target)), load_ref(handle_slot(dependent)))
+    }
+
+    #[op(rename(cil = "QCall!DependentHandle_InternalFreeWithGCTransition"))]
     pub fn dependent_free_qcall(handle: isize) {
         dependent_free(handle);
-    }
-
-    #[op(rename(cil = "System.Runtime.CompilerServices.MethodTable::GetPrimitiveCorElementType"))]
-    pub fn primitive_cor_element_type(rt: &mut CilCtx, this: Addr) -> i32 {
-        // SAFETY: `this` is the address of a live `MethodTable` record.
-        let id = unsafe { (*(this.0 as *const crate::types::MethodTable)).type_id };
-        use crate::types::Prim;
-        match rt.ts.prim_of_type(crate::types::TypeId(id)) {
-            Some(Prim::Bool) => 2,
-            Some(Prim::Char) => 3,
-            Some(Prim::I1) => 4,
-            Some(Prim::U1) => 5,
-            Some(Prim::I2) => 6,
-            Some(Prim::U2) => 7,
-            Some(Prim::I4) => 8,
-            Some(Prim::U4) => 9,
-            Some(Prim::I8) => 10,
-            Some(Prim::U8) => 11,
-            Some(Prim::R4) => 12,
-            Some(Prim::R8) => 13,
-            Some(Prim::IntPtr) => 24,
-            Some(Prim::UIntPtr) => 25,
-            None => 0,
-        }
-    }
-
-    #[op(rename(cil = "QCall!TypeHandle_GetCorElementType"))]
-    pub fn type_handle_cor_element_type(rt: &mut CilCtx, handle: Addr) -> i32 {
-        // SAFETY: `QCallTypeHandle` is `{ void* _ptr; IntPtr _handle }`, the handle being the `MethodTable*`.
-        let mt = unsafe { crate::corelib::mem::read::<usize>(handle.0 + 8) };
-        if mt == 0 {
-            return 0;
-        }
-        primitive_cor_element_type(rt, Addr(mt))
     }
 
     #[op(rename(cil = "QCall!GCInterface_AllocateNewArray"))]

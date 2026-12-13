@@ -99,6 +99,30 @@ pub mod win {
         CP_UTF8
     }
 
+    #[op(rename(cil = "ntdll!NtQuerySystemInformation"))]
+    pub fn nt_query_system_information(_class: i32, info: Addr, len: u32, returned: Addr) -> i32 {
+        if info.0 != 0 {
+            // SAFETY: the caller passes `len` writable bytes.
+            unsafe { crate::corelib::mem::bytes_mut(info.0, len as usize).fill(0) };
+        }
+        if returned.0 != 0 {
+            // SAFETY: the caller passes room for a `ULONG`.
+            unsafe { crate::corelib::mem::write::<u32>(returned.0, len) };
+        }
+        0
+    }
+    #[op(rename(cil = "kernel32!GetCurrentProcessorNumberEx"))]
+    pub fn get_current_processor_number_ex(number: Addr) {
+        if number.0 != 0 {
+            // SAFETY: the caller passes a `PROCESSOR_NUMBER` (4 bytes).
+            unsafe { crate::corelib::mem::write::<u32>(number.0, 0) };
+        }
+    }
+
+    #[op(rename(cil = "kernel32!GetCurrentProcessorNumber"))]
+    pub fn get_current_processor_number() -> u32 {
+        0
+    }
     #[op(rename(cil = "kernel32!CloseHandle"))]
     pub fn close_handle(_handle: isize) -> i32 {
         1

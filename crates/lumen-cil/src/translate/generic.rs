@@ -54,7 +54,7 @@ impl Translator<'_> {
         self.g.shared && self.rt.ts.contains_canon(t)
     }
 
-    fn lookup(&mut self, kind: LookupKind, token: Token) -> u32 {
+    pub(super) fn lookup(&mut self, kind: LookupKind, token: Token) -> u32 {
         self.g.uses_ctx = true;
         self.rt.ts.generics.lookup_index(Lookup { kind, asm: self.asm, token })
     }
@@ -95,6 +95,47 @@ impl Translator<'_> {
         }
         Ok(t)
     }
+    /// `EqualityComparer<T>.Default.Equals(a, b)` for an exact integral, `bool`, `char` or enum
+    /// `T`, with `a` and `b` single loads: CoreCLR's JIT devirtualizes it to the primitive
+    /// comparison, so the static read and the virtual call are skipped (`get_Default` emits
+    /// nothing and the `callvirt` becomes the compare).
+    pub(super) fn devirt_default_equals(&mut self, i: usize, token: Token) -> Result<bool> {
+        let Ok(CallTarget::Method(m)) = self.rt.ts.resolve_callee_in(self.asm, token, &self.g.args) else { return Ok(false) };
+        let (owner, name) = {
+            let md = self.rt.ts.method(m);
+            (md.owner, md.name.clone())
+        };
+        if &*name != "get_Default" {
+            return Ok(false);
+        }
+        let Some(def) = self.rt.ts.ty(owner).generic_def else { return Ok(false) };
+        if &*self.rt.ts.ty(def).name != "System.Collections.Generic.EqualityComparer`1" {
+            return Ok(false);
+        }
+        let Some(&t) = self.rt.ts.ty(owner).generic_args.first() else { return Ok(false) };
+        if self.depends_on_shared(t) {
+            return Ok(false);
+        }
+        let simple = matches!(self.rt.ts.prim_of_type(t), Some(p) if !matches!(p, crate::types::Prim::R4 | crate::types::Prim::R8 | crate::types::Prim::IntPtr | crate::types::Prim::UIntPtr));
+        if !simple || i + 3 >= self.body.insns.len() || (i + 1..=i + 3).any(|k| self.leaders[k]) {
+            return Ok(false);
+        }
+        use cildec::OpCode::*;
+        let simple_load = |op: cildec::OpCode| matches!(op, Ldarg0 | Ldarg1 | Ldarg2 | Ldarg3 | LdargS | Ldloc0 | Ldloc1 | Ldloc2 | Ldloc3 | LdlocS | LdcI4M1 | LdcI40 | LdcI41 | LdcI42 | LdcI43 | LdcI44 | LdcI45 | LdcI46 | LdcI47 | LdcI48 | LdcI4S | LdcI4);
+        let insns = &self.body.insns;
+        if !simple_load(insns[i + 1].instruction.opcode) || !simple_load(insns[i + 2].instruction.opcode) || insns[i + 3].instruction.opcode != Callvirt {
+            return Ok(false);
+        }
+        let cildec::Operand::Method(eq) = insns[i + 3].instruction.operand else { return Ok(false) };
+        let Ok(CallTarget::Method(em)) = self.rt.ts.resolve_callee_in(self.asm, eq, &self.g.args) else { return Ok(false) };
+        let md = self.rt.ts.method(em);
+        if &*md.name != "Equals" || md.sig.params.len() != 2 || md.owner != owner {
+            return Ok(false);
+        }
+        self.devirt_equals = Some(i + 3);
+        Ok(true)
+    }
+
     /// The constant that stands for lookup `idx` in this prototype (a code variant replaces it
     /// with the resolved value).
     pub(super) fn lookup_const(&mut self, idx: u32) -> u32 {

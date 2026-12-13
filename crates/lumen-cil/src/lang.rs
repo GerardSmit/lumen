@@ -265,6 +265,7 @@ impl Lang for Runtime {
         let f = match unsafe { payload(&g).data() } {
             ObjData::Native(n) => {
                 self.native_name = &*n.name as *const str;
+                crate::crash::note_native(&n.name);
                 if self.trace_natives {
                     eprintln!("native {}", n.name);
                 }
@@ -454,25 +455,14 @@ impl Lang for Runtime {
             }
             extops::STSFLD => {
                 let f = FieldId(i.aux);
-                let (owner, slot) = {
-                    let fd = self.ts.field(f);
-                    (fd.owner, fd.slot as usize)
-                };
+                let owner = self.ts.field(f).owner;
                 self.ensure_class_init(th, owner)?;
                 let v = th.slot(a).clone();
-                let cell = self.ts.statics_of(owner).borrow()[slot].clone();
-                match &cell {
-                    Value::Cell(_) if self.is_ref_static(f) => {
-                        let p = Self::cell_word_addr(&cell).unwrap_or(0);
-                        // SAFETY: the cell holds a counted reference word.
-                        unsafe { crate::corelib::mem::store(p, crate::types::Store::Ref, &v) };
-                    }
-                    Value::Cell(_) => Self::cell_set(&cell, v),
-                    _ => self.ts.statics_of(owner).borrow_mut()[slot] = v,
-                }
+                self.store_static(f, v);
             }
             192..=207 => return self.eh_ext(th, cx),
             op if (extops::range::OBJECTS.0..=extops::range::OBJECTS.1).contains(&op) => self.ext_op(th, i, base)?,
+            extops::XFER | extops::ADOPT => self.pin_op(th, i, base)?,
             extops::LDFTN | extops::LDVIRTFTN | extops::NEWDELEGATE => crate::delegates::ext(self, th, cx)?,
             extops::AWAIT | extops::ASYNC_START => return crate::async_rt::ext(self, th, cx),
             extops::FRAME..=extops::FNPTR => self.exec_value_op(th, i, base)?,

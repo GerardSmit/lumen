@@ -226,6 +226,36 @@ pub unsafe fn copy_value(dst: usize, src: usize, size: usize, refs: &[u32]) {
     }
 }
 
+/// `memmove` of `n` elements of `size` bytes whose references are at `refs`: the references
+/// gained are retained and the ones overwritten released.
+///
+/// # Safety
+/// Both ranges hold `n` valid elements of that layout.
+pub unsafe fn copy_elements(dst: usize, src: usize, n: usize, size: usize, refs: &[u32]) {
+    if n == 0 || dst == src {
+        return;
+    }
+    if !refs.is_empty() {
+        for e in 0..n {
+            for &o in refs {
+                let w = crate::corelib::mem::read::<usize>(src + e * size + o as usize);
+                if w != 0 {
+                    retain_word(w);
+                }
+            }
+        }
+        for e in 0..n {
+            for &o in refs {
+                let w = crate::corelib::mem::read::<usize>(dst + e * size + o as usize);
+                if w != 0 {
+                    release_word(w);
+                }
+            }
+        }
+    }
+    crate::corelib::mem::copy(dst, src, n * size);
+}
+
 /// Zero a struct, releasing its references.
 ///
 /// # Safety
@@ -259,6 +289,23 @@ impl Runtime {
         }
     }
 
+    /// Store `v` in the static field `f` (the type must already be initialised).
+    pub(crate) fn store_static(&mut self, f: FieldId, v: Value) {
+        let (owner, slot) = {
+            let fd = self.ts.field(f);
+            (fd.owner, fd.slot as usize)
+        };
+        let cell = self.ts.statics_of(owner).borrow()[slot].clone();
+        match &cell {
+            Value::Cell(_) if self.is_ref_static(f) => {
+                let p = Self::cell_word_addr(&cell).unwrap_or(0);
+                // SAFETY: the cell holds a counted reference word.
+                unsafe { crate::corelib::mem::store(p, crate::types::Store::Ref, &v) };
+            }
+            Value::Cell(_) => Self::cell_set(&cell, v),
+            _ => self.ts.statics_of(owner).borrow_mut()[slot] = v,
+        }
+    }
     /// Whether static field `f` holds an object reference (its address cell then keeps a counted
     /// reference word).
     pub(crate) fn is_ref_static(&mut self, f: FieldId) -> bool {
@@ -394,6 +441,13 @@ impl Runtime {
                 let dst = self.target(&th.slot(a).clone())?;
                 // SAFETY: as above.
                 unsafe { crate::corelib::mem::fill(dst, byte, n) };
+            }
+            extops::COPY if i.aux & extops::ELEMS != 0 => {
+                let n = th.slot(c).as_integer().unwrap_or(0) as usize;
+                let (dst, src) = (self.target(&th.slot(a).clone())?, self.target(&th.slot(b).clone())?);
+                let (size, refs) = self.struct_facts(TypeId(i.aux & !extops::ELEMS));
+                // SAFETY: the program asks for `n` valid elements at both addresses.
+                unsafe { copy_elements(dst, src, n, size, &refs) };
             }
             extops::COPY => {
                 let (dst, src) = (self.target(&th.slot(a).clone())?, self.target(&th.slot(b).clone())?);

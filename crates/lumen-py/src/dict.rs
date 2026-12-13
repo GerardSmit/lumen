@@ -346,7 +346,7 @@ pub const DICT_LAYOUT: DictLayout = DictLayout {
     watch: std::mem::offset_of!(PyDict, watch),
 };
 
-const _: () = assert!(std::mem::size_of::<Option<Box<SetTable>>>() == 8);
+const _: () = assert!(std::mem::size_of::<Option<Box<SetTable>>>() == std::mem::size_of::<usize>());
 
 impl PyDict {
     pub fn new() -> PyDict {

@@ -112,7 +112,7 @@ impl TypeSystem {
         if flags & TYPE_INTERFACE != 0 {
             return TypeKind::Interface;
         }
-        if matches!(name, "System.Enum" | "System.ValueType" | "System.Object") {
+        if matches!(name, "System.Enum" | "System.ValueType" | "System.Object" | "System.__Canon") {
             return TypeKind::Class;
         }
         let Some(ext) = extends else { return TypeKind::Class };

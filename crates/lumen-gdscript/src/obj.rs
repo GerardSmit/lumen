@@ -254,6 +254,7 @@ fn val<V: Visitor<Obj>>(x: &Value, v: &mut V) {
 
 // SAFETY: `scratch` is a `GcScratch` field; the default single slot class is used.
 unsafe impl GcPayload for Obj {
+    type HandleAlign = ();
     const SCRATCH_OFFSET: usize = std::mem::offset_of!(Obj, scratch);
 
     fn trace<V: Visitor<Self>>(&self, _from: usize, _limit: usize, v: &mut V) -> Option<usize> {

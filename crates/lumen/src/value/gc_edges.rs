@@ -8,6 +8,7 @@ use std::mem::ManuallyDrop;
 // SAFETY: `gc_internal` is the object's `GcScratch`; the slot sizes are the JS slot classes,
 // each holding a whole `GcBox` and its tail (see `value::heap`).
 unsafe impl GcPayload for Object {
+    type HandleAlign = ();
     const SCRATCH_OFFSET: usize = std::mem::offset_of!(Object, gc_internal);
     const SLOT_SIZES: &'static [usize] = &heap::SLOT_SIZES;
     const SLOT_ALIGN: usize = heap::SLOT_ALIGN_ALL;

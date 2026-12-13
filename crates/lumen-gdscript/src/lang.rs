@@ -5,7 +5,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use lumen_vm::bytecode::jit::{CallSpec, CellSpec, ExtJit, Int64Op, JitSpec, RcSpec, Truth};
+use lumen_vm::bytecode::jit::{CallSpec, CellSpec, ExtJit, Int64Op, IntDivSpec, IntRound, JitSpec, RcSpec, Truth};
 use lumen_vm::bytecode::{
     ArithOp, CallOther, Callee, Closure, CmpOp, ExtCtx, ExtFlow, Insn, IterStep, Lang, NativeCall, NativeRet, Site, VmError,
 };
@@ -791,6 +791,7 @@ impl Lang for Runtime {
         call: Some(CallSpec { tag: T_FUNC, kind: Some((kind_offset, 1)), closure: closure_offset }),
         int_tag: Some(2),
         num_ints: false,
+        int_div: Some(IntDivSpec { div: ArithOp::Div, round: IntRound::Trunc }),
         vector: None,
     });
 

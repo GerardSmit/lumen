@@ -8,7 +8,7 @@ use std::cell::Cell;
 use lumen_vm::bytecode::{
     ArithOp, CallOther, Callee, Closure, CmpOp, ExtCtx, ExtFlow, Lang, NativeCall, NativeRet, Site, Thread, VmError,
 };
-use lumen_vm::bytecode::jit::{CallSpec, ExtJit, JitMode, JitSpec, RcSpec, Truth};
+use lumen_vm::bytecode::jit::{CallSpec, ExtJit, IntDivSpec, IntRound, JitMode, JitSpec, RcSpec, Truth};
 use lumen_vm::bytecode::Insn;
 use lumen_vm::exec::IcSlot;
 use lumen_vm::heap::GcBox;
@@ -124,6 +124,7 @@ impl Lang for Interp {
         call: Some(CallSpec { tag: 7, kind: None, closure: || 0 }),
         int_tag: Some(5),
         num_ints: false,
+        int_div: Some(IntDivSpec { div: ArithOp::IDiv, round: IntRound::Floor }),
         vector: None,
     });
 

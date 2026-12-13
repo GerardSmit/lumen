@@ -577,6 +577,7 @@ impl Translator<'_> {
                 }
                 let (e, b) = self.pop()?;
                 let aux = self.field_aux_of(f, e.kind)?;
+                self.pin(e, b);
                 let dst = self.push_slot(Kind::Ptr)?;
                 self.ext2(extops::ADDR, dst, b, 0, aux);
             }
@@ -607,7 +608,8 @@ impl Translator<'_> {
             Ldelema => {
                 let Operand::Type(_) = ins.operand else { return Err("bad ldelema operand".into()) };
                 let (_ei, ri) = self.pop()?;
-                let (_ea, ra) = self.pop()?;
+                let (ea, ra) = self.pop()?;
+                self.pin(ea, ra);
                 let dst = self.push_slot(Kind::Ptr)?;
                 self.ext2(extops::LDELEMA, dst, ra, ri, 0);
             }
@@ -644,7 +646,8 @@ impl Translator<'_> {
             Unbox => {
                 let Operand::Type(tok) = ins.operand else { return Err("bad unbox operand".into()) };
                 let Cls::Struct(t) = self.class_of_token(tok, true)? else { return Ok(false) };
-                let (_e, b) = self.pop()?;
+                let (e, b) = self.pop()?;
+                self.pin(e, b);
                 let dst = self.push_slot(Kind::Ptr)?;
                 self.ext2(extops::UNBOXV, dst, b, 0, t.0);
             }
@@ -831,6 +834,7 @@ impl Translator<'_> {
         }
         self.b.abc(Op::Call, w, (n + 1) as u8, ret.is_some() as u8 + 1);
         self.last_def = None;
+        self.adopt_pins(self.asm, sig, None);
         match ret {
             Some(Kind::Val) => {
                 let rt = self.struct_of_sig(&sig.ret.clone())?;
@@ -864,6 +868,7 @@ impl Translator<'_> {
         }
         args.reverse();
         let func = self.rt.method_value(m);
+        let dynamic = self.dynamic_callee(m, t);
         self.max_window = self.max_window.max(n + 2);
         let w = self.reg(self.w)?;
         let this = self.reg(self.w + 1)?;
@@ -874,7 +879,10 @@ impl Translator<'_> {
         let dst = self.push_temp(owner)?;
         self.ext2(extops::ZERO, dst, 0, 0, owner.0);
         self.b.abc(Op::Move, this, dst, 0);
-        self.load_const(w, format!("fn:{}", m.0), func);
+        match dynamic {
+            Some(idx) => self.emit_lookup(w, idx),
+            None => self.load_const(w, format!("fn:{}", m.0), func),
+        }
         self.b.abc(Op::Call, w, (n + 2) as u8, 1);
         self.last_def = None;
         if let Some(p) = self.rt.ts.prim_of_type(owner) {

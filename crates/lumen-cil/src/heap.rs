@@ -146,6 +146,7 @@ pub unsafe fn value_of_word(w: usize) -> Value {
     if w == 0 {
         Value::Null
     } else {
+        debug_assert!(w % 8 == 0 && w > 4096, "bad reference word {w:#x}");
         Gc::increment_strong_count(box_of(w));
         Value::Obj(Gc::from_raw(box_of(w)))
     }
@@ -355,6 +356,7 @@ impl Drop for Obj {
 // SAFETY: `scratch` is a `GcScratch` field; the slot classes are multiples of the box alignment
 // and at least the size of the box.
 unsafe impl GcPayload for Obj {
+    type HandleAlign = ();
     const SCRATCH_OFFSET: usize = std::mem::offset_of!(Obj, scratch);
     const SLOT_SIZES: &'static [usize] = &SLOT_CLASSES;
 

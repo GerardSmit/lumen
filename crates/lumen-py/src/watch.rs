@@ -469,7 +469,7 @@ pub(crate) fn object_dropped(o: &Object) {
     match &o.kind {
         Kind::Function(_) => {
             if FUNC_WATCHED.try_with(Cell::get).unwrap_or(false) {
-                let id = 0x7f3a_1c00_0000usize + o.identity() as usize * 48;
+                let id = crate::repr::OBJ_ID_BASE.wrapping_add((o.identity() as usize).wrapping_mul(48));
                 let _ = QUEUE.try_with(|q| q.borrow_mut().push(Queued::Func { id }));
                 set_pending();
             }

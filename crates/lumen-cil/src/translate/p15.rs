@@ -6,6 +6,7 @@ use cildec::Token;
 use super::*;
 use crate::async_rt::{self, AwaitKind};
 use crate::delegates;
+use crate::metadata::MethodSignature;
 use crate::types::CallTarget as Callee;
 use crate::types::TypeId;
 
@@ -216,7 +217,7 @@ impl Translator<'_> {
                 }
                 let (sig, sig_asm) = (md.sig.clone(), md.asm);
                 let ret = if sig.returns_value() { Some(kind_of(self.rt, sig_asm, &sig.ret)?) } else { None };
-                self.emit_invoke(sig.arg_count(), ret)?;
+                self.emit_invoke(sig.arg_count(), ret, sig_asm, &sig)?;
                 Ok(true)
             }
             _ => Ok(false),
@@ -225,7 +226,7 @@ impl Translator<'_> {
 
     /// A call of the delegate under the arguments: the delegate is the callee of the window and
     /// the call rewrites it (`delegates::invoke`).
-    fn emit_invoke(&mut self, n: usize, ret: Option<Kind>) -> Result<()> {
+    fn emit_invoke(&mut self, n: usize, ret: Option<Kind>, asm: AsmId, sig: &MethodSignature) -> Result<()> {
         let mut args = Vec::with_capacity(n);
         for _ in 0..n {
             args.push(self.pop()?.1);
@@ -239,6 +240,7 @@ impl Translator<'_> {
         let w = self.reg(self.w)?;
         self.b.abc(Op::Call, w, n as u8, ret.is_some() as u8 + 1);
         self.last_def = None;
+        self.adopt_pins(asm, sig, None);
         if let Some(k) = ret {
             let dst = self.push_slot(k)?;
             self.mov(dst, w);

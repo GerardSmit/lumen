@@ -180,9 +180,11 @@ pub(crate) fn int_seeds<L: Lang>(p: &Proto<L>, spec: &JitSpec, regs: &[L::Value]
     let int_at = |r: usize| regs.get(r).is_some_and(|v| L::int(v).is_some());
     p.insns()
         .filter(|(_, i)| match i.op() {
-            Some(Op::Add | Op::Sub | Op::Mul) => int_at(i.b()) && int_at(i.c()),
-            Some(Op::AddK | Op::SubK | Op::MulK) => int_at(i.b()) && L::int(&p.consts[i.c()]).is_some(),
-            _ => false,
+            Some(Op::ForNPrep | Op::ForNLoop) => int_at(i.a()) && int_at(i.a() + 1),
+            Some(op) if !spec.int_op(op) => false,
+            Some(op) if is_k(op) => int_at(i.b()) && L::int(&p.consts[i.c()]).is_some(),
+            Some(_) => int_at(i.b()) && int_at(i.c()),
+            None => false,
         })
         .map(|(pc, _)| pc as u32)
         .collect()
@@ -205,7 +207,9 @@ pub(crate) fn arith_int<L: Lang>(p: &Proto<L>, spec: &JitSpec, insn: &Insn, kind
         Op::Mul if spec.int_tag.is_none() => false,
         Op::Add | Op::Sub | Op::Mul => int_ok(kinds[insn.c()]),
         Op::AddK | Op::SubK | Op::MulK => int_const::<L>(spec, &p.consts[insn.c()]).is_some(),
-        _ => false,
+        _ if !spec.int_op(op) => false,
+        _ if is_k(op) => int_const::<L>(spec, &p.consts[insn.c()]).is_some(),
+        _ => int_ok(kinds[insn.c()]),
     }
 }
 
@@ -459,6 +463,7 @@ fn flow<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> (Vec<usize>, bool) {
             | ExtJit::LeafRead { .. }
             | ExtJit::Int64 { .. }
             | ExtJit::ToNum { .. }
+            | ExtJit::Move { .. }
             | ExtJit::Store { .. } => (vec![next], false),
         };
     };
@@ -500,6 +505,15 @@ pub(crate) fn exits_each_iteration<L: Lang>(p: &Proto<L>, an: &Analysis, h: usiz
     false
 }
 
+/// The last backedge to loop header `h`.
+pub(crate) fn loop_back(an: &Analysis, h: usize) -> Option<usize> {
+    an.insns
+        .iter()
+        .filter(|(pc, i)| i.op().is_some_and(|op| op.has(flags::BACK)) && i.target(*pc) == Some(h))
+        .map(|(pc, _)| *pc)
+        .max()
+}
+
 /// Registers an instruction reads and those it surely overwrites (interpreter semantics, with
 /// unknowns read rather than written).
 fn use_kill<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> (RegSet, RegSet) {
@@ -538,7 +552,7 @@ fn op_use_kill<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> (RegSet, RegSet)
     let mut k = RegSet::default();
     let Some(op) = insn.op() else {
         match L::jit_ext(insn) {
-            ExtJit::ToNum { dst, src } => {
+            ExtJit::ToNum { dst, src } | ExtJit::Move { dst, src, .. } => {
                 u.insert(src as usize);
                 k.insert(dst as usize);
                 return (u, k);
@@ -804,6 +818,15 @@ fn writes<L: Lang>(
                 out.push((dst as usize, Kind::Num));
             }
             ExtJit::Equal { dst, .. } if (dst as usize) < n => out.push((dst as usize, Kind::Bool)),
+            ExtJit::Move { dst, src, deny } if (dst as usize) < n => {
+                let ks = kinds[src as usize];
+                if ks == Kind::Undef {
+                    return;
+                }
+                // An unboxed value whose tag the op accepts moves as it is.
+                let keep = kind_tag::<L>(spec, ks).is_some_and(|t| deny >> t & 1 == 0);
+                out.push((dst as usize, if keep { ks } else { Kind::Boxed }));
+            }
             ExtJit::Clear { reg, .. } if (reg as usize) < n => out.push((reg as usize, Kind::Boxed)),
             ExtJit::Pass { reg, tags, writes: Some((first, count)) } => {
                 let kr = kinds.get(reg as usize).copied().unwrap_or(Kind::Boxed);
@@ -909,7 +932,7 @@ fn writes<L: Lang>(
             if spec.int_tag.is_none() {
                 out.push((a + 2, Kind::Num));
             } else if kinds[a] != Kind::Undef && kinds[a + 1] != Kind::Undef {
-                out.push((a + 2, if int_loop(kinds, a, !widened) { Kind::Int } else { Kind::Num }));
+                out.push((a + 2, if int_loop(kinds, a, !widened, int_fb) { Kind::Int } else { Kind::Num }));
             }
         }
         Op::ForGenPrep => boxed_range(out, a, a + 3),
@@ -1561,10 +1584,11 @@ fn const_kind<L: Lang>(spec: &JitSpec, v: &L::Value) -> Kind {
 
 /// A numeric `for` at `a` counts in integers: limit and step are integers, and so is the counter
 /// (unless not yet known, during the fixpoint).
-pub(crate) fn int_loop(kinds: &[Kind], a: usize, loose: bool) -> bool {
+pub(crate) fn int_loop(kinds: &[Kind], a: usize, loose: bool, ints: bool) -> bool {
     // `loose` (the loop's guards have not failed): a boxed limit or step next to an integer one
-    // is guarded to be an integer too.
-    let ok = |k: Kind| k == Kind::Int || (loose && k == Kind::Boxed);
+    // is guarded to be an integer too. `ints` (integer feedback for the loop): both may be boxed.
+    let ok = |k: Kind| k == Kind::Int || ((loose || ints) && k == Kind::Boxed);
     let (l, s) = (kinds[a], kinds[a + 1]);
-    ok(l) && ok(s) && (l == Kind::Int || s == Kind::Int) && matches!(kinds[a + 2], Kind::Int | Kind::Undef)
+    let i = kinds[a + 2];
+    ok(l) && ok(s) && (l == Kind::Int || s == Kind::Int || ints) && (matches!(i, Kind::Int | Kind::Undef) || (ints && i == Kind::Boxed))
 }

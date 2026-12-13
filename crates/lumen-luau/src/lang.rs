@@ -1003,6 +1003,7 @@ impl Lang for Runtime {
         }),
         int_tag: None,
         num_ints: false,
+        int_div: None,
         // `vector`: tag 3, `z x y` in bytes 4..16 after the tag word (see `value::Vec3`).
         vector: Some(VecSpec {
             tag: 3,

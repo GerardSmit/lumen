@@ -18,6 +18,8 @@ use crate::heap::NativeEntry;
 mod exception;
 mod intrinsics;
 mod math;
+mod methodinfo;
+mod reflection;
 mod runtime;
 mod sys;
 mod threading;
@@ -31,6 +33,8 @@ fn table() -> &'static Table {
         exception::install(&mut t);
         intrinsics::install(&mut t);
         math::install(&mut t);
+        methodinfo::install(&mut t);
+        reflection::install(&mut t);
         runtime::install(&mut t);
         sys::install(&mut t);
         threading::install(&mut t);

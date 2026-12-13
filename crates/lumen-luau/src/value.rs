@@ -8,9 +8,6 @@ use lumen_vm::value::{num_word, PackLayoutInfo, PackSpec, Packed, CANON_NAN, PAY
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
 
-#[cfg(not(target_pointer_width = "64"))]
-compile_error!("lumen-luau keeps vectors inline in `Value` and needs a 64-bit host");
-
 /// Luau's 3-component `vector` (f32). `z` comes first so that `x` / `y` are the payload word at
 /// offset 8 and `z` fills bytes 4..8 of the tag word.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -70,12 +67,16 @@ pub enum Value {
 // handles are one-pointer refcounted `Gc` / `ByteStr`; tag 0 is `Nil`.
 unsafe impl lumen_vm::value::VmValue for Value {
     const BOOL_TAG: u8 = 1;
+    const BOOL_OFFSET: usize = 1;
 }
 
 lumen_vm::assert_value_layout!(Value, num: Value::Num(-1.5), bool: Value::Bool(true));
 
+// `repr(u8)` places a vector's `z` at byte 4; handles (8-byte aligned on every host, see
+// `GcPayload::HandleAlign`) land at the payload offset 8 on 32-bit hosts too.
 const _: () = {
     assert!(std::mem::offset_of!(Vec3, x) == 4 && std::mem::offset_of!(Vec3, z) == 0);
+    assert!(std::mem::align_of::<Gc<Obj>>() == 8 && std::mem::align_of::<ByteStr>() == 8);
 };
 
 /// Luau's type names, by the order `type()` reports them.

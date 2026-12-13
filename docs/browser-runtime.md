@@ -85,10 +85,13 @@ functions (direct calls) the same way.
 The shared JIT is pointer-width generic: frame, thread and stack fields are read with
 `PTR_MEM` / `U32_AS_PTR`, handle payloads with `HANDLE_AS_I64` (bytes 12..16 of a handle value are
 padding on wasm32), so direct native-to-native calls, inline returns, call-site caches and the
-inline table and field paths all run on wasm32. Nothing is gated off. Luau is not in the web build:
-its `Value` keeps 3-float vectors inline and needs a 64-bit host (`compile_error!` in
-`lumen-luau/src/value.rs`). Python is not either (its dependency tree pulls in
-`rustls-native-certs`, which has no wasm32 platform).
+inline table and field paths all run on wasm32. Nothing is gated off. Every shared-loop language
+is in the web build (`LuauSession`, `PySession`, `GdSession`). Luau's `Value` stays `repr(u8)` on
+32-bit hosts so a vector's `z` keeps bytes 4..8 of the tag word: its handles are 8-byte aligned
+there (`GcPayload::HandleAlign = Align8`, `ByteStr` `align(8)`) so they still sit at the payload
+offset, and its `bool` byte is at 1 (`VmValue::BOOL_OFFSET`). Python has no `_ssl` in the browser
+(`lumen-tls` is a desktop-Unix dependency of `lumen-py`; `lumen-tls` itself uses the bundled
+Mozilla roots on wasm32), and `--timeout` is not enforced there (no watchdog thread).
 
 Embedders without a process environment pick modes with `setVmJit("off" | "on" | "eager")`
 (`JitMode::set_process_default`), `Session.setJit(bool)` (the legacy tier),

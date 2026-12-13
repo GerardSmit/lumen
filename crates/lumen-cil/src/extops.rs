@@ -166,6 +166,9 @@ pub const ATOMIC_ADD: u32 = 1 << 25;
 pub const ATOMIC_CAS: u32 = 1 << 26;
 /// COPY / ZERO aux: a block operation, memmove(R(A), R(B), R(C)) / memset(R(A), R(B), R(C)).
 pub const BLOCK: u32 = 1 << 31;
+/// `COPY` aux flag: copy `R(C)` consecutive elements of the type in the low bits (`memmove` that
+/// counts the references of each element).
+pub const ELEMS: u32 = 1 << 29;
 
 /// P1-5 delegates and async (`224..=239`), documented in `delegates` and `async_rt`.
 pub const LDFTN: u8 = 224;
@@ -175,6 +178,12 @@ pub const AWAIT: u8 = 227;
 pub const ASYNC_START: u8 = 228;
 pub const ASYNC_RET: u8 = 229;
 pub const ASYNC_CALL: u8 = 230;
+
+/// Interior-pointer pinning (see `docs/languages/csharp.md`): `XFER A B` copies the objects held
+/// by the pin registers `R(A)..R(A+B)` to the transfer list; `ADOPT A` moves the transfer list
+/// into pin register `R(A)` (one object, or an `object[]` of them).
+pub const XFER: u8 = 240;
+pub const ADOPT: u8 = 241;
 
 /// The debugger's trap (only in debugging twins; `lumen_vm::bytecode::debug::trap_op`).
 pub const TRAP: u8 = 254;
@@ -264,6 +273,8 @@ pub const fn name(op: u8) -> Option<&'static str> {
         EH_ENTER => "EhEnter",
         ENDFINALLY => "EndFinally",
         ENDFILTER => "EndFilter",
+        XFER => "Xfer",
+        ADOPT => "Adopt",
         TRAP => "Trap",
         _ => return None,
     })

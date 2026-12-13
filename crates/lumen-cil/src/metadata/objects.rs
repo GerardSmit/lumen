@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use cildec::tables::{ClassLayoutRow, FieldLayoutRow, FieldRvaRow, InterfaceImplRow, MethodImplRow};
+use cildec::tables::{ClassLayoutRow, CustomAttributeRow, FieldLayoutRow, FieldRvaRow, InterfaceImplRow, MethodImplRow};
 use cildec::Token;
 
 use super::assembly::Assembly;
@@ -16,6 +16,8 @@ pub struct ObjIndex {
     field_offsets: HashMap<u32, u32>,
     class_layout: HashMap<u32, (u16, u32)>,
     field_rva: HashMap<u32, u32>,
+    inline_arrays: HashMap<u32, u32>,
+    byref_like: std::collections::HashSet<u32>,
 }
 
 impl Assembly {
@@ -48,6 +50,40 @@ impl Assembly {
                     ix.field_rva.insert(r.field.get(), r.rva);
                 }
             }
+            for (_, row) in t.iter::<CustomAttributeRow>() {
+                let Ok(r) = row else { continue };
+                if r.parent.table() != Some(cildec::TableId::TypeDef) {
+                    continue;
+                }
+                let attr_name = match r.constructor.table() {
+                    Some(cildec::TableId::MemberRef) => {
+                        let Ok(ctor) = self.member_ref(r.constructor.rid()) else { continue };
+                        if ctor.parent.table() != Some(cildec::TableId::TypeRef) {
+                            continue;
+                        }
+                        let Ok(owner) = self.type_ref(ctor.parent.rid()) else { continue };
+                        owner.name
+                    }
+                    Some(cildec::TableId::MethodDef) => {
+                        let Some(owner) = self.method_owner(r.constructor.rid()) else { continue };
+                        let Ok((_, name)) = self.type_name(owner) else { continue };
+                        name
+                    }
+                    _ => continue,
+                };
+                if attr_name == "IsByRefLikeAttribute" {
+                    ix.byref_like.insert(r.parent.rid());
+                    continue;
+                }
+                if attr_name != "InlineArrayAttribute" {
+                    continue;
+                }
+                if let Ok(blob) = self.metadata().blobs().get(r.value) {
+                    if blob.len() >= 6 && blob[0] == 1 && blob[1] == 0 {
+                        ix.inline_arrays.insert(r.parent.rid(), u32::from_le_bytes([blob[2], blob[3], blob[4], blob[5]]));
+                    }
+                }
+            }
             ix
         })
     }
@@ -61,6 +97,16 @@ impl Assembly {
     /// `TypeDef` `rid`.
     pub fn method_impls(&self, rid: u32) -> &[(Token, Token)] {
         self.obj_index().impls.get(&rid).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether `TypeDef` `rid` is a `ref struct` (`IsByRefLikeAttribute`).
+    pub fn is_byref_like(&self, rid: u32) -> bool {
+        self.obj_index().byref_like.contains(&rid)
+    }
+
+    /// The element count of `TypeDef` `rid` when it is an `[InlineArray(n)]` struct.
+    pub fn inline_array_len(&self, rid: u32) -> Option<u32> {
+        self.obj_index().inline_arrays.get(&rid).copied()
     }
 
     /// The explicit `FieldOffset` of `Field` `rid`.

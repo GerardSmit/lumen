@@ -8,6 +8,7 @@
 use std::rc::Rc;
 
 use super::*;
+use crate::generics::LookupKind;
 use crate::metadata::MethodSignature;
 use crate::objects::field_aux;
 use crate::types::{ArrayOp, Prim, Store, TypeId, TypeKind};
@@ -155,6 +156,8 @@ impl Translator<'_> {
         }
         self.b.abc(Op::Call, w, (argc + 1) as u8, ret.is_some() as u8 + 1);
         self.last_def = None;
+        let owner = method.map(|m| self.rt.ts.method(m).owner);
+        self.adopt_pins(sig_asm, &sig, owner);
         match ret {
             Some(Kind::Val) => {
                 let t = self.struct_type_of(sig_asm, &sig.ret.clone())?;
@@ -275,6 +278,7 @@ impl Translator<'_> {
                 self.last_def = None;
             }
             ArrayOp::Address => {
+                self.pin(Ent { kind: Kind::Ref, loc: Loc::Slot }, first);
                 let dst = self.push_slot(Kind::Ptr)?;
                 let idx = self.reg(self.w + 2)?;
                 self.ext2(extops::MDELEM, dst, first, idx, rank as u32 | extops::MD_ADDR);
@@ -321,7 +325,12 @@ impl Translator<'_> {
         match ins.opcode {
             Callvirt => {
                 let Operand::Method(t) = ins.operand else { return Err("bad callvirt operand".into()) };
-                self.call_site(t, CallMode::Callvirt)?
+                if self.devirt_equals == Some(i) {
+                    self.devirt_equals = None;
+                    self.compare_top(crate::extops::Cond::Eq)?;
+                } else {
+                    self.call_site(t, CallMode::Callvirt)?
+                }
             }
             Newobj => {
                 let Operand::Method(t) = ins.operand else { return Err("bad newobj operand".into()) };
@@ -469,7 +478,15 @@ impl Translator<'_> {
         let Operand::Tok(tok) = ins.operand else { return Err("bad ldtoken operand".into()) };
         match (tok.table(), next_name.as_deref()) {
             (Some(TableId::TypeDef | TableId::TypeRef | TableId::TypeSpec), Some("GetTypeFromHandle")) => {
-                let t = self.type_arg(tok)?;
+                let exact = self.rt.ts.resolve_type_token(self.asm, tok, &self.g.args)?;
+                if self.depends_on_shared(exact) {
+                    let idx = self.lookup(LookupKind::TypeObject, tok);
+                    let r = self.push_slot(Kind::Ref)?;
+                    self.emit_lookup(r, idx);
+                    self.skip = 1;
+                    return Ok(());
+                }
+                let t = exact;
                 let v = self.rt.type_object(t).map_err(|_| "System.Type is not available".to_string())?;
                 let r = self.push_slot(Kind::Ref)?;
                 self.load_const(r, format!("type:{}", t.0), v);
