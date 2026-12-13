@@ -88,6 +88,10 @@ pub struct Thread {
     /// The frames (function, line; innermost first) it had when an error killed it, for
     /// `debug.traceback` and `debug.info` (upstream keeps a dead coroutine's stack).
     pub dead_frames: Vec<(Value, u32)>,
+    /// Suspended at a breakpoint (`lua_break`), its own or one in a coroutine it resumed.
+    pub broken: bool,
+    /// What the last resume of a broken coroutine produced, for the resume it interrupted.
+    pub break_result: Option<Result<Vec<Value>, Value>>,
 }
 
 /// A `coroutine.resume` / `coroutine.close` running the finalizers of the coroutine it ended.

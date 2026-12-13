@@ -960,6 +960,7 @@ pub(crate) fn generic_ok(op: &Op) -> bool {
         | MakeRegExp(..) | MakeArray(_) | MakeObject(..) | Throw => true,
         // Slot readers/writers, control flow, and handler bookkeeping.
         LoadLocal(_)
+        | Debugger
         | ArgsLen(..)
         | ArgsGet(..)
         | ApplyArgs(..)

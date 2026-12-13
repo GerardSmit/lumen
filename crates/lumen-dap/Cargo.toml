@@ -1,0 +1,25 @@
+# lumen-dap: a Debug Adapter Protocol server for the languages on Lumen's shared bytecode loop,
+# over `lumen_vm::bytecode::debug`. The protocol side is language-neutral; each language plugs in
+# through `Adapter` (launch, run, source mapping, evaluation). See docs/debugging.md.
+[package]
+name = "lumen-dap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+lumen-vm = { path = "../lumen-vm" }
+lumen-luau = { path = "../lumen-luau", optional = true }
+serde_json = "1"
+
+[features]
+default = ["luau"]
+luau = ["dep:lumen-luau"]

@@ -42,6 +42,8 @@ pub const SET_PRIVATE: u8 = EXT_BASE + 6;
 pub const GET_IMPORT: u8 = EXT_BASE + 7;
 pub const COVERAGE: u8 = EXT_BASE + 8;
 pub const GET_UDATA_FIELD: u8 = EXT_BASE + 9;
+/// The debugger's trap (only in debugging twins; `lumen_vm::bytecode::debug::trap_op`).
+pub const TRAP: u8 = EXT_BASE + 10;
 
 /// [`GET_PRIVATE`] aux bits: a private method (not a field), and the namecall form.
 pub const PRIVATE_STATIC: u32 = 1 << 8;
@@ -62,7 +64,7 @@ pub const CLASS_OPEN: u8 = 1;
 pub const fn ext_len(op: u8) -> usize {
     match op {
         NEW_TABLE | SET_LIST | NEW_CLASS | CLASS_METHOD | GET_PRIVATE | SET_PRIVATE | GET_IMPORT | GET_UDATA_FIELD => 2,
-        TO_STRING | COVERAGE => 1,
+        TO_STRING | COVERAGE | TRAP => 1,
         _ => 0,
     }
 }
@@ -80,6 +82,7 @@ pub const fn name(op: u8) -> Option<&'static str> {
         GET_IMPORT => "GetImport",
         COVERAGE => "Coverage",
         GET_UDATA_FIELD => "GetUdataField",
+        TRAP => "Trap",
         _ => return None,
     })
 }

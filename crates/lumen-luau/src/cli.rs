@@ -172,7 +172,7 @@ fn print_protos(p: &lumen_vm::bytecode::Proto<Runtime>) {
 }
 
 /// The global `arg`: the script at 0, its arguments from 1.
-fn set_arg_table(rt: &mut Runtime, arg0: &str, args: &[String]) {
+pub fn set_arg_table(rt: &mut Runtime, arg0: &str, args: &[String]) {
     let t = crate::obj::new_table(crate::table::Table::new());
     if let Value::Table(g) = &t {
         let mut tb = table_mut(g);
@@ -209,7 +209,7 @@ mod os_ext {
 }
 
 /// The functions the CLI adds to the standard library.
-fn install_cli_extensions(rt: &mut Runtime) {
+pub fn install_cli_extensions(rt: &mut Runtime) {
     let Ok(Value::Table(ext)) = <crate::bind::Luau as lumen_bind::Host>::module_object::<os_ext::Module>(rt) else {
         return;
     };

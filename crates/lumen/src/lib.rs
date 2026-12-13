@@ -625,6 +625,13 @@ impl Drop for Engine {
 }
 
 impl Engine {
+    /// The debugger slot of JS on the shared loop (`LUMEN_JS_LOOP=shared`): `debugger;`
+    /// statements stop in the debugger attached here.
+    #[cfg(feature = "shared-loop")]
+    pub fn js_debug_slot(&mut self) -> &mut lumen_vm::bytecode::debug::DebugSlot<bytecode::JsLang> {
+        &mut self.interp.vm_shared.debug
+    }
+
     /// Register immutable host script metadata while parsing/evaluating a
     /// source. Closures retain metadata through the canonical weak source table.
     pub fn with_classic_script_context<R>(

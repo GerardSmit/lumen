@@ -27,6 +27,13 @@ pub fn wrapped(rt: &mut LuauCtx, #[varargs] args: &[Value]) -> LResult<Multi> {
         return Ok(Multi(Vec::new()));
     };
     let r = lang::resume(rt, &co, args);
+    if crate::debugger::interrupted(rt, &co, |rt, co, r| wrap_finish(rt, co, 0, r).map(|m| m.0)) {
+        return Ok(Multi(Vec::new()));
+    }
+    wrap_finish(rt, &co, args.len(), r)
+}
+
+fn wrap_finish(rt: &mut LuauCtx, co: &Gc<Obj>, nargs: usize, r: Result<Vec<Value>, Value>) -> LResult<Multi> {
     if let ObjKind::Thread(t) = &mut co.borrow_mut().kind {
         if t.status == CoStatus::Dead && !t.finalizers.is_empty() {
             t.finalizers.clear();
@@ -34,7 +41,7 @@ pub fn wrapped(rt: &mut LuauCtx, #[varargs] args: &[Value]) -> LResult<Multi> {
         }
     }
     match r {
-        Ok(v) if v.len() + args.len() + 2 > MAX_C_STACK => Err(LuauError::rt("too many results to resume")),
+        Ok(v) if v.len() + nargs + 2 > MAX_C_STACK => Err(LuauError::rt("too many results to resume")),
         Ok(v) => Ok(Multi(v)),
         Err(e) => Err(LuauError::thrown(match e {
             Value::Str(s) => Value::Str(ByteStr::concat2(rt.where_(1).as_bytes(), s.as_bytes())),
@@ -130,9 +137,18 @@ pub fn resume_start(rt: &mut LuauCtx, co: Value, #[varargs] args: &[Value]) -> L
     if args.len() >= MAX_C_STACK {
         return Err(LuauError::rt("too many arguments to resume"));
     }
-    match lang::resume(rt, &co, args) {
+    let r = lang::resume(rt, &co, args);
+    if crate::debugger::interrupted(rt, &co, |rt, co, r| resume_finish(rt, co, 0, r).map(|()| Vec::new())) {
+        return Ok(());
+    }
+    resume_finish(rt, &co, args.len(), r)
+}
+
+fn resume_finish(_: &mut LuauCtx, co: &Gc<Obj>, nargs: usize, r: Result<Vec<Value>, Value>) -> LResult<()> {
+    let co = co.clone();
+    match r {
         Ok(v) => {
-            if v.len() + args.len() + 2 > MAX_C_STACK {
+            if v.len() + nargs + 2 > MAX_C_STACK {
                 return Err(LuauError::rt("too many results to resume"));
             }
             let result = std::iter::once(Value::Bool(true)).chain(v.iter().cloned()).collect();

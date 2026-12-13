@@ -59,6 +59,9 @@ pub(crate) use prepared_call::{call_once_direct, PreparedCall};
 pub(crate) mod serialize;
 #[cfg(feature = "shared-loop")]
 pub(crate) mod shared;
+/// JS on the shared bytecode loop, as a `lumen_vm::bytecode::Lang` (for debuggers).
+#[cfg(feature = "shared-loop")]
+pub use shared::JsLang;
 #[cfg(feature = "compiler")]
 mod switch;
 mod switch_table;
@@ -883,6 +886,8 @@ pub enum Op {
     /// Array-destructuring rest: pushes the remaining values of the iterator/next in the two
     /// slots as a fresh array (see [`destructure_seq`]).
     IterRestL(u16, u16),
+    /// `debugger;`: stops in an attached debugger (the shared loop), otherwise nothing.
+    Debugger,
 }
 
 /// An active `try` region on the VM's handler stack.
@@ -2533,6 +2538,7 @@ fn run_vm_frames<const ONE: bool>(
                 stack.push(t);
             }
             Op::Pop => stack.discard(),
+            Op::Debugger => {}
             Op::LoadLocal(s) => {
                 let v = vm_regs::clone_fast(&slots[s as usize]);
                 if matches!(v, Value::Empty) {
@@ -4910,6 +4916,7 @@ impl Chunk {
             Op::InEnv(_) => (0, 0),
             Op::NewSpread(argc) => (*argc as usize + 1, 1),
             Op::IterRestL(..) => (0, 1),
+            Op::Debugger => (0, 0),
             // Generator ops stay on the interpreter.
             Op::InitialYield
             | Op::Yield

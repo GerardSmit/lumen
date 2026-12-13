@@ -55,6 +55,10 @@ fn conformance(args: &[String]) -> i32 {
     let script_args: Vec<Value> = args.iter().map(Value::str).collect();
     let r = rt.load(&src, &chunk).and_then(|f| match chunk.as_str() {
         "=ndebug_upvalues.luau" => rt.run_main_with(f, &script_args, host::ndebug_upvalues_yield),
+        "=debugger.luau" => rt.run_main_with(f, &script_args, host::dbg::on_break).and_then(|v| {
+            host::dbg::done().map_err(|m| lumen_luau::error::LuauError::thrown(Value::str(m)))?;
+            Ok(v)
+        }),
         _ => rt.run_main(f, &script_args),
     });
     match r {

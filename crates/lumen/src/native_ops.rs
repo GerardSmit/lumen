@@ -175,6 +175,7 @@ pub const OP_NAMES: &[&str] = &[
     "AsyncDelegateSpecial",
     "NewSpread",
     "IterRestL",
+    "Debugger",
 ];
 
 pub const ENTER: u32 = 0xff0;

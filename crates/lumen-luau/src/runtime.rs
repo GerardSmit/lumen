@@ -127,6 +127,14 @@ pub struct Runtime {
     /// Ask for native code of every function of the chunks loaded from now on, as upstream's
     /// `CodeGen::compile` of a whole module does.
     pub native_all: bool,
+    /// The shared loop's debugger slot (breakpoints, stepping, `lua_break`).
+    pub debug: lumen_vm::bytecode::debug::DebugSlot<Runtime>,
+    /// `debuginterrupt`: a coroutine this thread resumed stopped at a breakpoint.
+    pub debug_interrupt: Option<crate::debugger::InterruptHook>,
+    /// `lua_break` was called from a debugger callback.
+    pub(crate) break_req: bool,
+    /// The yield in progress is a break (a resumed coroutine broke).
+    pub(crate) break_yield: bool,
 }
 
 /// [`Runtime::userdata_access`].
@@ -205,6 +213,10 @@ impl Runtime {
             userdata_access: None,
             native_all: false,
             script_dir: None,
+            debug: Default::default(),
+            debug_interrupt: None,
+            break_req: false,
+            break_yield: false,
         };
         crate::stdlib::math::seed(&mut rt, 0);
         rt.lib = Some(crate::lang::LibProtos::new());

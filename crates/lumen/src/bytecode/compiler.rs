@@ -2611,7 +2611,11 @@ impl Compiler {
     fn stmt_inner(&mut self, s: &Stmt) -> CResult {
         match s {
             Stmt::Expr(e) => self.expr_stmt(e),
-            Stmt::Empty | Stmt::Debugger => Ok(()),
+            Stmt::Empty => Ok(()),
+            Stmt::Debugger => {
+                self.emit(Op::Debugger);
+                Ok(())
+            }
             // Top-level function declarations were hoisted (created at entry); block-level ones
             // never reach here (declare_block_lexicals bails first).
             Stmt::FuncDecl(_) => Ok(()),

@@ -99,6 +99,12 @@ pub struct Thread<L: Lang> {
     /// `frames.len()` while the innermost frame's native code makes a call (0: none; see
     /// `Thread::native_caller`).
     pub(super) native_caller: u32,
+    /// Poll requests (`debug::attn` bits), shared with the JIT's backedge poll.
+    pub(super) attention: u32,
+    /// The first frame the innermost running dispatch loop owns (frames below belong to outer
+    /// loops, which hold their instruction pointers).
+    pub(super) loop_stop: u32,
+    pub(super) debug: super::debug::ThreadDebug,
 }
 
 impl<L: Lang> Default for Thread<L> {
@@ -134,6 +140,9 @@ impl<L: Lang> Thread<L> {
             yieldable: false,
             jit: jit::Slab::default(),
             native_caller: 0,
+            attention: 0,
+            loop_stop: 0,
+            debug: Default::default(),
         }
     }
 

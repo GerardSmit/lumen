@@ -175,5 +175,6 @@ pub(crate) fn operands(op: Op) -> (u32, [u32; 4]) {
         Op::AsyncDelegateSpecial(a, b) => (4263, [a as u32, b as u32, 0, 0]),
         Op::NewSpread(a) => (4264, [a as u32, 0, 0, 0]),
         Op::IterRestL(a, b) => (4265, [a as u32, b as u32, 0, 0]),
+        Op::Debugger => (4266, [0, 0, 0, 0]),
     }
 }

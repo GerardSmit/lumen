@@ -2,6 +2,7 @@
 //! `runConformance`) gives each script, for `lumen-luau --conformance`.
 
 mod cfuncs;
+pub mod dbg;
 mod udata;
 
 use lumen_luau::bind::Multi;
@@ -207,6 +208,7 @@ pub fn setup(rt: &mut Runtime, name: &str) -> bool {
             rt.set_global("getcoverage", native::<getcoverage::Op>("getcoverage"));
         }
         "iter.luau" => rt.set_global("cYieldingIterator", native::<c_yielding_iterator::Op>("cYieldingIterator")),
+        "debugger.luau" => dbg::install(rt),
         _ => {}
     }
     rt.set_global("maxcstack", Value::Num(8000.0));
