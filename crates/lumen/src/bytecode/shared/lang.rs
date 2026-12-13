@@ -516,12 +516,15 @@ impl Lang for JsLang {
         get: field_get,
         words: PackFns::of::<crate::value::JsPack>(),
         num: Some(lumen_vm::bytecode::jit::FieldNum { key: length_key, get: length_get }),
-        set: Some(lumen_vm::bytecode::jit::FieldSet {
-            num: field_set_num,
-            slot: Some(field_slot),
-            slot_class: crate::bytecode::jit::layout::VALUE_CLASS,
-            create: field_create,
-        }),
+        set: Some(lumen_vm::bytecode::jit::FieldSet { num: field_set_num, create: field_create }),
+    });
+
+    #[cfg(feature = "jit")]
+    const JIT_SLOT_FIELD: Option<lumen_vm::bytecode::jit::SlotSpec<crate::bytecode::IcState>> = Some(lumen_vm::bytecode::jit::SlotSpec {
+        layout: lumen_vm::bytecode::jit::SlotLayout::Word(PackFns::of::<crate::value::JsPack>()),
+        class: crate::bytecode::jit::layout::VALUE_CLASS,
+        get: None,
+        set: Some(field_slot),
     });
 
     fn call_native(&mut self, _: &mut JsThread, _: NativeCall) -> Result<NativeRet, Value> {
@@ -614,11 +617,12 @@ fn field_set_num(
     true
 }
 
-/// `FieldSet::slot`: the value word of the own writable property the site's ways resolve.
+/// `JIT_SLOT_FIELD`'s store: the value word of the own writable property the site's ways resolve.
 #[cfg(feature = "jit")]
 fn field_slot(
     fb: &mut lumen_codegen::FunctionBuilder<'_>,
     cells: *const Cell<crate::bytecode::IcState>,
+    _name: *const u8,
     obj: lumen_codegen::Value,
     miss: lumen_codegen::Block,
 ) -> Option<lumen_codegen::Value> {

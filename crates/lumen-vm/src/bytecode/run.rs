@@ -48,7 +48,11 @@ pub(super) unsafe fn enter<L: Lang>(
     }
     let np = p.nparams as usize;
     let nargs = if L::BIND_ARGS && (p.bind || nargs != np) {
-        bind_args(lang, th, &*c, func, nargs)?
+        if L::DEFAULTS && !p.bind && !p.vararg && nargs < np && fill_defaults(th, func, nargs, np, p.max_stack as usize) {
+            np
+        } else {
+            bind_args(lang, th, &*c, func, nargs)?
+        }
     } else {
         nargs
     };
@@ -100,6 +104,15 @@ pub(super) fn frame_enter<L: Lang>(
     r
 }
 
+/// [`Lang::fill_defaults`] for the call at slot `func` (a prototype of `np` parameters and
+/// `max_stack` registers whose frame starts at `func + 1`).
+#[inline]
+fn fill_defaults<L: Lang>(th: &mut Thread<L>, func: usize, nargs: usize, np: usize, max_stack: usize) -> bool {
+    th.ensure(func + 1 + max_stack);
+    let (f, rest) = th.stack[func..func + 1 + np].split_at_mut(1);
+    L::fill_defaults(&f[0], &mut rest[nargs..])
+}
+
 #[cold]
 #[inline(never)]
 fn bind_args<L: Lang>(lang: &mut L, th: &mut Thread<L>, c: &Closure<L>, func: usize, nargs: usize) -> Result<usize, L::Value> {
@@ -118,6 +131,10 @@ fn eager<L: Lang>(lang: &L) -> bool {
     L::JIT.is_some() && lang.jit_mode() == JitMode::Eager
 }
 
+/// Code words up to which an outermost frame without loop entries stays interpreted (not in
+/// `JitMode::Eager`).
+const SHORT_ENTRY: usize = 32;
+
 #[inline(always)]
 fn entry_hook<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) -> bool {
     if p.debug.trapped() {
@@ -125,7 +142,10 @@ fn entry_hook<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) -> bool {
         return false;
     }
     if L::JIT.is_some() && p.tier.fstate.get() == crate::exec::tier::FS_CODE {
-        return true;
+        // The outermost frame of a thread (a call from native code) running a short function
+        // without loop entries returns before native code would pay for its entry and exit;
+        // calls it makes enter native code as usual. Eager (tests) always enters.
+        return th.frames.len() > 1 || p.tier.has_code.get() || p.code.len() > SHORT_ENTRY || eager(lang);
     }
     if L::JIT.is_none() {
         hot_entry(lang, p);

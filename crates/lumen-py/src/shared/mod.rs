@@ -16,6 +16,7 @@ pub mod trace;
 mod leaf;
 pub use trace::set_debugged;
 mod attr_ic;
+mod global_ic;
 mod jit_field;
 mod lang;
 pub mod translate;

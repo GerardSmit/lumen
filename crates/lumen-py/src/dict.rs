@@ -435,6 +435,12 @@ impl PyDict {
         }
     }
 
+    /// The version tag if one is assigned since the last change, else 0 (no tag handed out).
+    #[inline]
+    pub fn version_tag(&self) -> u64 {
+        self.version.0.get()
+    }
+
     /// The PEP 509 version tag (`ma_version_tag`).
     pub fn version(&self) -> u64 {
         if self.version.0.get() == 0 {

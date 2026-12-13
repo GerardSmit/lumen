@@ -81,6 +81,11 @@ fn err(e: Obj) -> Value {
     Value::Obj(e)
 }
 
+/// `BIN_BASE + k` / `INPLACE_BASE + k`: `R(A) = R(B) op R(C)`.
+fn is_binop(op: u8) -> bool {
+    (BIN_BASE..BIN_BASE + 13).contains(&op) || (INPLACE_BASE..INPLACE_BASE + 13).contains(&op)
+}
+
 impl Lang for Interp {
     type Value = Value;
     type Ic = PyIc;
@@ -124,7 +129,8 @@ impl Lang for Interp {
     const JIT_RESOLVE: Option<unsafe extern "C" fn(*const u8) -> *const u8> = Some(resolve_direct);
     const JIT_FRAME_VISIBLE: bool = true;
     const JIT_FAST_HOOKS: bool = true;
-    const JIT_SLOT_FIELD: Option<lumen_vm::bytecode::jit::SlotFieldSpec<PyIc>> = Some(super::jit_field::SPEC);
+    const JIT_SLOT_FIELD: Option<lumen_vm::bytecode::jit::SlotSpec<PyIc>> = Some(super::jit_field::SPEC);
+    const JIT_SLOT_GLOBAL: Option<lumen_vm::bytecode::jit::SlotSpec<PyIc>> = Some(super::global_ic::SPEC);
 
     /// Off unless `LUMEN_VM_JIT` asks for it: attribute, method and native-call sites run
     /// through helpers that write every register back first (`JIT_FRAME_VISIBLE`), which costs
@@ -139,6 +145,31 @@ impl Lang for Interp {
         }
     }
 
+    /// Frame introspection reads the locals and cells (`shared_snapshot`), not the operand stack.
+    fn jit_visible(p: &lumen_vm::bytecode::Proto<Self>) -> usize {
+        let d = &p.data;
+        if d.low < d.nlocals {
+            return p.max_stack as usize;
+        }
+        d.cell_base as usize + d.ncells as usize
+    }
+
+    fn jit_ext_reads(_p: &lumen_vm::bytecode::Proto<Self>, insn: &Insn) -> Option<[(u8, u8); 2]> {
+        let (op, a, b, c) = (insn.opcode(), insn.a() as u8, insn.b() as u8, insn.c() as u8);
+        let one = |r: u8| [(r, 1), (r, 0)];
+        let two = |x: u8, y: u8| [(x, 1), (y, 1)];
+        Some(match op {
+            CHECK_BOUND | DEL_FAST => one(a),
+            LOAD_DEREF | UNARY_POS | UNARY_INVERT | GET_ITER | FOR_ITER | LIST_TO_TUPLE => one(b),
+            IS | IS_NOT | IN | NOT_IN => two(b, c),
+            _ if is_binop(op) => two(b, c),
+            LIST_APPEND | SET_ADD | LIST_EXTEND | SET_UPDATE | DICT_UPDATE | DEL_SUBSCR => two(a, b),
+            BUILD_TUPLE | BUILD_LIST | BUILD_SET | BUILD_STRING | BUILD_SLICE => [(a, b), (a, 0)],
+            FORMAT => [(a, 1 + (c != 0) as u8), (a, 0)],
+            _ => return None,
+        })
+    }
+
     fn ext_target_aux(insn: &Insn) -> Option<usize> {
         matches!(insn.opcode(), FOR_ITER | WITH_EXCEPT_END | YIELD_FROM | END_ASYNC_FOR).then_some(1)
     }
@@ -150,14 +181,24 @@ impl Lang for Interp {
             CHECK_BOUND | LIST_APPEND | SET_ADD | LIST_EXTEND | SET_UPDATE | DICT_UPDATE | DEL_SUBSCR => {
                 ExtJit::Call { writes: None, branch: None }
             }
-            DISCARD | DEL_FAST | UNARY_POS | UNARY_INVERT | IS | IS_NOT | IN | NOT_IN | GET_ITER | LOAD_DEREF
+            DISCARD => ExtJit::Clear { reg: a, poll: Some(super::leaf::pending) },
+            // is: None alike only itself; bool, int and object payloads compare as words.
+            IS | IS_NOT => ExtJit::Equal {
+                dst: a,
+                x: b,
+                y: insn.c() as u8,
+                negate: op == IS_NOT,
+                identity: 1 << 4 | 1 << 5 | 1 << 7,
+                alike: 1 << 1,
+            },
+            DEL_FAST | UNARY_POS | UNARY_INVERT | IN | NOT_IN | GET_ITER | LOAD_DEREF
             | LOAD_ASSERTION_ERROR => one(a),
             _ if ((BIN_BASE..BIN_BASE + 13).contains(&op) && super::leaf::is_bits(op - BIN_BASE))
                 || ((INPLACE_BASE..INPLACE_BASE + 13).contains(&op) && super::leaf::is_bits(op - INPLACE_BASE)) =>
             {
                 ExtJit::Leaf { writes: Some((a, 1)), leaf: super::leaf::int_bits_leaf }
             }
-            _ if (BIN_BASE..INPLACE_BASE + 16).contains(&op) => one(a),
+            _ if is_binop(op) => one(a),
             FOR_ITER => ExtJit::LeafBranch {
                 writes: Some((a.min(b), a.abs_diff(b) + 1)),
                 leaf: super::leaf::for_iter_leaf,
@@ -496,12 +537,12 @@ impl Lang for Interp {
     }
 
     #[inline(always)]
-    fn get_global_fast_in(&mut self, cl: &Closure<Self>, name: &Value, _ic: &Cell<PyIc>) -> Option<Value> {
+    fn get_global_fast_in(&mut self, cl: &Closure<Self>, name: &Value, ic: &Cell<PyIc>) -> Option<Value> {
         let (Some(Value::Obj(g)), Value::Obj(n)) = (cl.upvals.first(), name) else { return None };
         if g.cls.is_some() {
             return None;
         }
-        dict_get_name(g, n).or_else(|| dict_get_name(&self.builtins, n))
+        super::global_ic::hit(g, &self.builtins, ic).or_else(|| super::global_ic::fill(g, &self.builtins, n, ic))
     }
 
     fn get_global_slow_in(&mut self, th: &mut Th, cl: &Closure<Self>, name: &Value, ic: &Cell<PyIc>) -> Result<Value, Value> {
@@ -595,12 +636,14 @@ impl Lang for Interp {
         let f = th.slot(call.func).clone();
         let Value::Obj(fo) = &f else { unreachable!("natives are objects") };
         let Kind::Native(nd) = &fo.kind else { unreachable!("call_native on a non-native") };
-        let args: Vec<Value> = th.slots_mut(call.first(), call.nargs).iter_mut().map(std::mem::take).collect();
         self.drain_pending();
         if self.mon.active {
+            let args: Vec<Value> = th.slots_mut(call.first(), call.nargs).iter_mut().map(std::mem::take).collect();
             return self.native_monitored(th, &f, args, |it, a| (nd.f)(it, a, &[])).map(|_| NativeRet::Return(1));
         }
-        let v = (nd.f)(self, &args, &[]).map_err(err)?;
+        // The arguments stay in the call window: code the native runs uses other threads, so
+        // nothing moves this thread's registers meanwhile; the return clears them.
+        let v = (nd.f)(self, th.args(&call), &[]).map_err(err)?;
         th.push(v);
         self.after_native_call().map_err(err)?;
         Ok(NativeRet::Return(1))
@@ -676,6 +719,20 @@ impl Lang for Interp {
         }
         self.sh.bind_buf = locals;
         Ok(())
+    }
+
+    const DEFAULTS: bool = true;
+
+    #[inline(always)]
+    fn fill_defaults(f: &Value, params: &mut [Value]) -> bool {
+        let Value::Obj(fo) = f else { return false };
+        let Kind::Function(func) = &fo.kind else { return false };
+        let Ok(d) = func.defaults.try_borrow() else { return false };
+        let Some(from) = d.len().checked_sub(params.len()) else { return false };
+        for (p, v) in params.iter_mut().zip(&d[from..]) {
+            *p = v.clone();
+        }
+        true
     }
 
     fn ext_len(op: u8, _word: u32) -> usize {
