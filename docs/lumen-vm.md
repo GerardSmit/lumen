@@ -325,7 +325,8 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
     Option<ElemSpec>` (an IR emitter for numeric-key reads returning the element's word, and
     optionally for number stores) and `Lang::JIT_FIELD: Option<IcFieldSpec<Lang::Ic>>` (IR
     emitters over the site's `IC_WAYS` cache cells: `get` returns the word of the field a
-    `GetField` resolves, `set` (`FieldSet`) stores a number over an existing field or appends
+    `GetField` resolves, `set` (`FieldSet`) stores a number over an existing field (`num`), any value over one whose
+    word address the language gives (`slot`: the old word is released inline), or appends
     the field a creation cache records, `num` (`FieldNum`) computes a number from the receiver;
     each returns `None` / `false`, emitting nothing, when the cache has nothing to inline) hand the fast path to the language; every
     guard branches to the op's helper. A read word is converted inline: numbers, booleans,
@@ -337,6 +338,20 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
     else and the read and its reader are widened. With `Lang::KIND_FEEDBACK` the interpreter
     records per read what it produced (`ProtoJit::fb`, one byte per code word) and a read that
     produced a non-number is not speculated on.
+  - *Callees run in place.* With `Lang::CALL_FEEDBACK` the interpreter records the prototype
+    each call instruction entered (`ProtoJit::note_callee`; one prototype per site, held
+    weakly). A direct call whose bound way names that prototype, at a site the language
+    allows (`FrameLeaves::inline`: a bit of a bound word), evaluates the callee's body on the
+    caller's registers without a frame (`translate/inline.rs`): at most `MAX_WORDS` code
+    words of moves, number constants, `GetField` / `GetIndex` through `JIT_FIELD` /
+    `JIT_ELEM` (the callee's own cache cells), `ExtJit::LeafRead` reads, number arithmetic
+    and comparisons, `ExtJit::Equal`, forward jumps (each path evaluated separately up to
+    `MAX_BRANCHES`, so no values merge) and one number `SetField` right before the
+    `Return`. `Lang::jit_entry_reg` says what each callee register holds at entry (an
+    argument, the receiver, nil). Nothing is written before the body's last guard, so every
+    guard — another callee, a cache miss, a non-number operand, a hole — branches to the real
+    call, which starts over; there is no deopt state. Callees that call, loop, allocate or
+    run other extension ops are called for real.
   - *Call-site caches and frame leaves.* With `Lang::JIT_FRAME: Option<FrameLeaves>` each
     direct `Call` owns `CALL_WAYS` (4) `CallCell`s: the callee's handle word (pinned by a
     clone), its closure, `Lang::jit_bind`'s `CALL_WORDS` words and the value of
@@ -590,14 +605,14 @@ moved code is the only copy once legacy is deleted. Ordered roughly by v8-v7 pay
 | 4 | Cheap call bookkeeping inline: lazy `fn_frames` record (`CallRec`, `sync_frames`), depth / GC poll / engine flags at the site | partial: `FrameLeaves` (`enter_fast` from the site's bound words, no thread or frame walk); still an `FnFrame` and a `shared::Frame` per call |
 | 5 | Return completed inline (result moved, slots dropped, record popped) | partial: fast return through `FrameLeaves::leave` (`leave_fast`), `h_leave` → `leave_direct` when it declines |
 | 6 | Callee identity guard at the name load / call site; self-recursive calls of the code being compiled (`SELF_ID`) | yes: `CALL_WAYS` `CallCell`s per site (callee word → closure and bound words, `jit_call_epoch`); no self-call special case |
-| 7 | General inlining of small callees with their frame kept (`inline_general.rs`) | no |
-| 8 | Inlining of pure arithmetic callees with `Math` probes and captured reads (`inline.rs`) | no |
-| 9 | Inlining of `this` methods, getters and setters on one shape (`inline_this.rs`) | no |
+| 7 | General inlining of small callees with their frame kept (`inline_general.rs`) | no: callees that call, loop or allocate are called for real |
+| 8 | Inlining of pure arithmetic callees with `Math` probes and captured reads (`inline.rs`) | partial: straight-line and forward-branching number bodies run in place (`translate/inline.rs`); no `Math` calls or captures |
+| 9 | Inlining of `this` methods, getters and setters on one shape (`inline_this.rs`) | partial: method bodies of field / element / global reads, comparisons and one number store run in place, guarded by the site's bound callee and the callee's own caches; accessor properties are not |
 | 10 | `new` through the constructor plan: one allocation helper plus plain stores (`new_plan.rs`) | partial: `new_leaf` instantiates the plan or enters the constructor through the frame leaves (a leaf, not inline stores) |
 | 11 | Feedback-typed element / property reads feeding unboxed arithmetic (`want_num`, `quick_num`) | yes: `num_reader` lookahead, exit after the read and widening of read and reader on non-numbers |
 | 12 | Dense-array element reads and number writes inline (`layout.rs` `elem_read` / `elem_write`) | yes (`JIT_ELEM`); non-number stores go through the helper |
 | 13 | Shape-guarded property loads from the IC, prototype chains (`prop_read`, `chain_read`) | yes (`JIT_FIELD`, first cache cell) |
-| 14 | Property stores inline, including appends along a transition (`prop_write`, `append_prop`) | yes: numbers over own fields and creations along a transition (`IcFieldSpec::set`, legacy `prop_set_num` / `prop_create`) |
+| 14 | Property stores inline, including appends along a transition (`prop_write`, `append_prop`) | yes: numbers and any other value over own fields, creations along a transition (`FieldSet::num` / `slot` / `create`, legacy `prop_set_num` / `prop_ref` / `prop_create`) |
 | 15 | Property and local update ops (`x.p++`, `update_prop`, `update_local`) | yes: `UpdateProp` is `GetField` + marked `AddK` / `SubK` + `SetField`; `UpdateElem` / `UpdateNameCached` are generic ops |
 | 16 | Binding reads (name / capture caches, name paths, region caches) | partial: global-object names inline (`ExtJit::LeafRead`, `build::glob_entry_ir`); scope bindings and captures through the leaf |
 | 17 | Binding writes (`store_name_inline`, `store_cap`) | no: helper |
@@ -634,10 +649,14 @@ the compiler and `Chunk` stay as the front end.
 
 - Generators, async functions and derived constructors (need `Yield` / resumable frames mapped
   to the shared coroutine support).
-- Performance: the rows marked "not ported" in the table above. In payoff order on v8-v7:
-  callee inlining and lazy frame records (Richards, DeltaBlue, RayTrace: a call still costs
-  two leaf calls and two vector pushes), int32 kinds and hoisted array views (Crypto,
-  NavierStokes), borrowed operands (every OO benchmark), inline binding reads.
+- Performance: the rows marked "no" or "partial" in the table above. In payoff order on
+  v8-v7: array access (every element access re-checks the array; legacy hoists the view and
+  keeps int32 kinds: Crypto, NavierStokes), the cost of a call that is not run in place (a
+  thread frame, a slab frame, two leaf calls, an `FnFrame` and a `shared::Frame`: about 40 ns
+  against legacy's 8; legacy links a lazy `CallRec` instead), callees with calls, loops or
+  allocations run in place with a kept frame (`inline_general.rs`), borrowed operands (the
+  translator's `Move` of a boxed local into the call window costs a count up and a release
+  check of the stale destination), scope-binding reads inline.
 
 ## Python on the shared loop
 
