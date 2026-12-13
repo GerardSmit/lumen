@@ -96,13 +96,24 @@ impl TypeSystem {
         (d.imp == MethodImpl::Il && !d.is_abstract()).then_some(decl)
     }
 
+    /// `decl` before its method type arguments were applied (a `MethodImpl` row names that form).
+    fn uninstantiated(&self, decl: MethodId) -> MethodId {
+        let Some(mi) = self.generics.method_inst.get(&decl) else { return decl };
+        if mi.args.method.is_empty() {
+            return decl;
+        }
+        let key = (mi.def, self.method(decl).owner, GenericArgs { class: mi.args.class.clone(), method: Vec::new() });
+        self.generics.methods.get(&key).copied().unwrap_or(decl)
+    }
+
     fn explicit_impl(&mut self, x: TypeId, decl: MethodId, margs: &[TypeId]) -> Option<MethodId> {
         let d = self.ty(x).def?;
         let asm = self.universe.get(d.asm).clone();
         let ctx = GenericArgs { class: self.ty(x).generic_args.clone(), method: margs.to_vec() };
+        let generic_form = self.uninstantiated(decl);
         for &(body, declaration) in asm.method_impls(d.rid) {
             let Ok(CallTarget::Method(m)) = self.resolve_callee_in(d.asm, declaration, &ctx) else { continue };
-            if m != decl {
+            if m != decl && m != generic_form {
                 continue;
             }
             let Ok(CallTarget::Method(b)) = self.resolve_callee_in(d.asm, body, &ctx) else { continue };

@@ -121,7 +121,7 @@ impl TypeSystem {
                 let inherited = base.and_then(|b| self.ty(b).interface_map.iter().find(|(x, _)| *x == i).map(|(_, v)| v.clone()));
                 let entry = match inherited {
                     Some(v) if !declared.contains(&i) => v,
-                    _ => self.map_interface(t, i, &all, &explicit)?,
+                    _ => self.map_interface(t, i, &all, &explicit, inherited.as_deref())?,
                 };
                 map.push((i, entry));
             }
@@ -175,9 +175,10 @@ impl TypeSystem {
     }
 
     /// The methods of `t` that implement the virtual methods of interface `i`, in order.
-    fn map_interface(&mut self, t: TypeId, i: TypeId, all: &[TypeId], explicit: &[(MethodId, MethodId)]) -> Result<Vec<MethodId>> {
+    /// `base_map` is the base class's mapping of `i` when `t` re-declares an interface its base
+    /// already implements: the base's explicit implementations still apply.
+    fn map_interface(&mut self, t: TypeId, i: TypeId, all: &[TypeId], explicit: &[(MethodId, MethodId)], base_map: Option<&[MethodId]>) -> Result<Vec<MethodId>> {
         let imethods: Vec<MethodId> = self.ty(i).methods.iter().copied().filter(|&m| self.method(m).vslot.get().is_some()).collect();
-        let inherited = self.base_of(t).and_then(|b| self.ty(b).interface_map.iter().find(|(x, _)| *x == i).map(|(_, v)| v.clone()));
         let mut out = Vec::with_capacity(imethods.len());
         for (k, im) in imethods.into_iter().enumerate() {
             let target = explicit
@@ -186,7 +187,7 @@ impl TypeSystem {
                 .map(|(_, b)| *b)
                 .or_else(|| if self.ty(t).kind == TypeKind::SzArray && self.ty(i).generic_args.len() == 1 { self.array_helper_impl(t, im) } else { None })
                 .or_else(|| self.find_class_impl(t, im))
-                .or_else(|| inherited.as_ref().and_then(|v| v.get(k).copied()).filter(|&m| m != im))
+                .or_else(|| base_map.and_then(|v| v.get(k).copied()).filter(|&m| m != im))
                 .or_else(|| self.find_default_impl(i, im, all))
                 .unwrap_or(im);
             if target == im && self.method(im).is_abstract() && std::env::var_os("LUMEN_CIL_DEBUG_DISPATCH").is_some() {

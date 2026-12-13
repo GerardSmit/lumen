@@ -54,7 +54,7 @@ impl Translator<'_> {
         self.g.shared && self.rt.ts.contains_canon(t)
     }
 
-    fn lookup(&mut self, kind: LookupKind, token: Token) -> u32 {
+    pub(super) fn lookup(&mut self, kind: LookupKind, token: Token) -> u32 {
         self.g.uses_ctx = true;
         self.rt.ts.generics.lookup_index(Lookup { kind, asm: self.asm, token })
     }

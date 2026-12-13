@@ -28,6 +28,8 @@ pub struct ObjRt {
     interned: HashMap<Vec<u16>, Value>,
     type_objs: HashMap<TypeId, Value>,
     type_of_obj: HashMap<usize, TypeId>,
+    /// The one RuntimeModule every type reports (reflection over modules is not supported).
+    pub(crate) module_obj: Option<Value>,
 }
 
 // ---- field and element access ------------------------------------------------------------------
