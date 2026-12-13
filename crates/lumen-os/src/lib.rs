@@ -13,6 +13,7 @@ pub mod dynlib;
 pub mod embedded;
 pub mod errno;
 pub mod event;
+pub mod fault;
 pub mod fdctl;
 pub mod fonts;
 pub mod fs;

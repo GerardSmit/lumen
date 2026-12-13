@@ -289,6 +289,23 @@ impl Runtime {
         }
     }
 
+    /// Store `v` in the static field `f` (the type must already be initialised).
+    pub(crate) fn store_static(&mut self, f: FieldId, v: Value) {
+        let (owner, slot) = {
+            let fd = self.ts.field(f);
+            (fd.owner, fd.slot as usize)
+        };
+        let cell = self.ts.statics_of(owner).borrow()[slot].clone();
+        match &cell {
+            Value::Cell(_) if self.is_ref_static(f) => {
+                let p = Self::cell_word_addr(&cell).unwrap_or(0);
+                // SAFETY: the cell holds a counted reference word.
+                unsafe { crate::corelib::mem::store(p, crate::types::Store::Ref, &v) };
+            }
+            Value::Cell(_) => Self::cell_set(&cell, v),
+            _ => self.ts.statics_of(owner).borrow_mut()[slot] = v,
+        }
+    }
     /// Whether static field `f` holds an object reference (its address cell then keeps a counted
     /// reference word).
     pub(crate) fn is_ref_static(&mut self, f: FieldId) -> bool {

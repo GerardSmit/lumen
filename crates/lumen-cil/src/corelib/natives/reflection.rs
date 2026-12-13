@@ -224,6 +224,12 @@ pub mod reflection {
         Ok(rt.ts.ty(t).obj.size.get() as i32)
     }
 
+    #[op(rename(cil = "System.Runtime.CompilerServices.MethodTable::InstantiationArg0()"))]
+    pub fn instantiation_arg0(rt: &mut CilCtx, this: Addr) -> Result<Addr, Value> {
+        let t = type_of_mt(rt, this.0)?;
+        let Some(&arg) = rt.ts.ty(t).generic_args.first() else { return Ok(Addr(0)) };
+        Ok(Addr(&*rt.ts.ty(arg).mt as *const crate::types::MethodTable as usize))
+    }
     #[op(rename(cil = "QCall!RuntimeTypeHandle_Instantiate"))]
     pub fn handle_instantiate(rt: &mut CilCtx, def: Addr, args: Addr, count: i32, out: Addr) -> Result<(), Value> {
         let def = qcall_type(rt, def)?;
