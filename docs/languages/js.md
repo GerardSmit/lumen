@@ -45,21 +45,22 @@ Embedding the engine from Rust: [../embedding.md](../embedding.md#javascript). D
 
 ## Use of lumen-vm and extensions
 
-JS already runs on these shared pieces: the heap and collector (`Gc<Object>` with
+JS runs on these shared pieces: the heap and collector (`Gc<Object>` with
 `GcPayload` in `value/gc_edges.rs` and `CollectHost` as `JsCollect` in `interpreter/collect.rs`),
 the string core and shapes (`jstr.rs`, `lstr.rs`, `value/props/shapes.rs`), frame and tier
-state, and the JIT's native-code layer (`exec::native`). It adds: the object payload with inline
-property and element slots, JS scopes (`Env`), the JS encoding layer on strings (UTF-8 plus UTF-16
-index), and its own stack-bytecode loop and JIT translator. The loop and JIT are what is being
-replaced by the shared ones.
+state, the register bytecode loop and the JIT (`lumen_vm::bytecode`, `exec::native`). It adds:
+the object payload with inline property and element slots, JS scopes (`Env`), the JS encoding
+layer on strings (UTF-8 plus UTF-16 index), the compiler to JS stack bytecode and the stack VM
+that still runs what does not translate.
 
-## Legacy loop and shared loop
+## The shared loop
 
-| | Legacy (default) | Shared (opt-in) |
-|---|---|---|
-| Interpreter | `bytecode::drive_vm` / `run_vm_frames`, stack machine | `lumen_vm::bytecode` dispatch loop, register machine, `Lang` impl `JsLang` |
-| JIT | `bytecode/jit/*` over `jit_ir` | the shared JIT front end of `lumen-vm` |
-| Enable | nothing (or `LUMEN_JS_LOOP=legacy`) | build feature `shared-loop`, run with `LUMEN_JS_LOOP=shared` |
+| | |
+|---|---|
+| Interpreter | `lumen_vm::bytecode` dispatch loop, register machine, `Lang` impl `JsLang` |
+| JIT | the shared JIT of `lumen-vm`; JS layout emitters in `bytecode/shared/emit/` |
+| JIT policy | `Engine::set_jit_mode`, `LUMEN_VM_JIT`, `LUMEN_NO_JIT` |
+| Fallback | `bytecode::drive_vm` / `run_vm_frames`, the JS stack VM |
 
 The JS compiler is unchanged. Each compiled `Chunk` is translated to a `Proto<JsLang>` on its
 first run (`bytecode/shared.rs`, `shared/translate.rs`, `shared/lang.rs`, `shared/ext.rs`).
@@ -67,31 +68,17 @@ Operand-stack depth maps to registers; ops with a core equivalent use it (arithm
 jumps, `GetField` / `SetField` with the JS property cache, `GetIndex` / `SetIndex`, handlers);
 JS-specific ops are extension ops (bitwise operators with inline 32-bit integer JIT support,
 loose equality, name and capture loads and stores over the chunk's caches, `CALL`, `NEW`); every
-other op runs the interpreter's own arm for that op as a single step. Functions that do not
+other op runs the stack VM's own arm for that op as a single step. Functions that do not
 translate (generators, async functions, derived constructors, more than 250 registers,
-`f.arguments`) stay on the JS interpreter; `LUMEN_JS_LOOP_LOG=1` prints why. The register layout,
+`f.arguments`) run on the stack VM; `LUMEN_JS_LOOP_LOG=1` prints why. The register layout,
 the opcode mapping table and the full design are in [../lumen-vm.md](../lumen-vm.md).
 
-### State of the switch
-
-- **Correctness.** test262 subsets pass 25000/25004 on both paths (merge message of the
-  shared-loop commit).
-- **Performance.** Indicative: v8-v7 completes on the shared loop and was about 2.8x slower than
-  the legacy loop at that merge, because every JS call still round-trips through
-  `Interp::call` instead of using the shared JIT's direct calls. The shared-loop performance work
-  is in progress; this page records the gate, not final numbers.
-- **Gate.** JS becomes the default on the shared loop only when its benchmarks are on par with
-  the baseline recorded at commit `54992c94`: `cargo bench -p lumen --bench engine` and the
-  v8-v7, Octane and ARES-6 scripts (`scripts/run-v8bench.sh`, `scripts/run-octane.sh`,
-  `scripts/run-ares6.sh`; `scripts/bench-compare.sh` for node and bun side by side). The gate is
-  paired runs on the same machine: before and after numbers are recorded per step.
-- **Remaining before the legacy loop can go**: generators, async functions and derived
-  constructors on the shared coroutine support; direct calls (frame enter/leave hooks for
-  `this`, activation environments, `arguments`, `new.target`); operand-stack values kept in their
-  source registers and inline JIT paths for field access; JIT safepoints (native loops do not
-  poll the collector).
-- **What dies with the legacy loop**: the stack-VM dispatch, inline frames, `bytecode::jit::*`,
-  `jit_ir` and the feedback paths only they read. The compiler and `Chunk` stay as the front end.
+The JS-specific JIT and its native AOT tier (container format 7) are deleted; ahead-of-time
+machine code for JS is the shared JIT's, carried in the bytecode bundle (see
+[../aot.md](../aot.md)). Correctness: test262 passes identically to the deleted path
+(47530/47533 on `built-ins` and `language`). Remaining work (generators, async functions and
+derived constructors on the shared coroutine support, and the shared-JIT performance rows) is
+listed in [../lumen-vm.md](../lumen-vm.md#remaining-work).
 
 ## Standard library and runtime modules
 
@@ -126,8 +113,9 @@ for current numbers.
 
 ## Known gaps
 
-- The shared loop does not run generators, async functions or derived constructors, and is
-  slower than the legacy loop on call-heavy code (above).
+- The shared loop does not run generators, async functions or derived constructors (they run on
+  the JS stack VM), and calls that are not run in place cost more than they did under the deleted
+  JS JIT (see [../lumen-vm.md](../lumen-vm.md#remaining-work)).
 - The typed tier does not yet generate code from type facts.
 - Per-area deferred items (N-API surface, `fs.glob` options, package `imports` patterns,
   `process.getActiveResourcesInfo`) are listed in the README's runtime section.

@@ -545,8 +545,8 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
   Pointer-sized fields go through `PTR_MEM` / `U32_AS_PTR` and handle payloads through
   `HANDLE_AS_I64`, so direct calls, inline returns and the inline table paths work with 32-bit
   pointers too; `JitMode::set_process_default` and `jit::set_log_sink` stand in for
-  `LUMEN_VM_JIT` / `LUMEN_VM_JIT_LOG` where there is no environment. The legacy JS JIT keeps its own stack-bytecode translator; JS on
-  the shared loop (below) uses the shared JIT.
+  `LUMEN_VM_JIT` / `LUMEN_VM_JIT_LOG` where there is no environment. JS (below) uses the shared JIT
+  like every other language.
 - **Code variants** (`Proto::specialize` / `Proto::variant`, `kind_key`). One function can run as
   several specialised copies chosen by a small *context key* (`u128`) the language supplies:
   an instantiation's type arguments (CIL generics), the kinds of the arguments at a call site
@@ -638,14 +638,15 @@ the trap op before `debug::trap_op`, rather than as a `Debugger`, because `sys.s
 
 ## JS on the shared loop
 
-Behind cargo feature `shared-loop` on `lumen`, with `LUMEN_JS_LOOP=shared` at run time (unset
-or `legacy`: the JS interpreter and JIT, unchanged and the default). Code:
-`crates/lumen/src/bytecode/shared{.rs,/translate.rs,/lang.rs,/ext.rs}`.
+The way compiled JS runs: the JS-specific JIT and its native AOT tier are gone, and the JIT is
+the shared one (`lumen_vm::bytecode::jit`, policy from `Engine::set_jit_mode` /
+`LUMEN_VM_JIT`). Code: `crates/lumen/src/bytecode/shared{.rs,/translate.rs,/lang.rs,/ext.rs}`,
+the JS emitters the shared JIT calls in `shared/emit{.rs,/layout.rs,/mem.rs}`.
 
 - **Front end.** The JS compiler is unchanged: each compiled `Chunk` is translated to a
   `Proto<JsLang>` on its first run (`shared::closure`, cached in `Chunk::shared`). A chunk that
   does not translate (generators, async functions, derived constructors, more than 250
-  registers, the `f.arguments` reflection) keeps running on the JS interpreter;
+  registers, the `f.arguments` reflection) runs on the JS stack VM (`bytecode::drive_vm`);
   `LUMEN_JS_LOOP_LOG=1` prints why.
 - **Registers.** Slots `0..n_slots`, then `this`, then the operand stack: stack depth `d` is
   register `n_slots + 1 + d` (the depth at every pc is known statically, `translate::depths`),
@@ -653,7 +654,7 @@ or `legacy`: the JS interpreter and JIT, unchanged and the default). Code:
   constants, then field names as `Num(name index)` (the IC miss path maps them back to the
   chunk's interned `Rc<str>`).
 - **Entry.** `bytecode::run`, `call_compiled` (`Interp::call`'s shortcut) and the prepared
-  calls seed the slots exactly as for the legacy loop (`seed_slots`, `enter_frame`) and hand
+  calls seed the slots exactly as for the stack VM (`seed_slots`, `enter_frame`) and hand
   them to `shared::run_frame`, which runs the prototype on a pooled `Thread<JsLang>`
   (`lumen_vm::bytecode::call_closure`) with a `shared::Frame { chunk, env }` pushed for the
   extension ops. A non-throw completion (`Abrupt::Return` etc. out of a generic op) travels as
@@ -710,13 +711,14 @@ or `legacy`: the JS interpreter and JIT, unchanged and the default). Code:
   `shared::CALL_EPOCH`, bumped when a second realm appears or `f.arguments` reflection turns
   on (`direct_closure` may then answer differently).
 
-### Legacy JIT optimizations: shared-JIT status
+### Mechanisms of the deleted JS JIT: shared-JIT status
 
-The legacy JS JIT (`crates/lumen/src/bytecode/jit/`) is the checklist: every mechanism it has
-moves into `lumen_vm::bytecode::jit` as generic code (a spec or hook the JS side fills), so the
-moved code is the only copy once legacy is deleted. Ordered roughly by v8-v7 payoff.
+The deleted JS JIT (formerly `crates/lumen/src/bytecode/jit/`; the file names below are its
+files, recoverable from git history) is the checklist: a mechanism it had comes back as
+generic code in `lumen_vm::bytecode::jit` (a spec or hook the JS side fills). Ordered roughly
+by v8-v7 payoff.
 
-| # | Legacy mechanism (where) | Shared JIT |
+| # | Old JS JIT mechanism (where) | Shared JIT |
 |---|---|---|
 | 1 | Loop OSR at headers, whole-function code (`mod.rs`, `build.rs`) | yes |
 | 2 | Unboxed `Num`/`Bool` locals behind entry guards; speculative arithmetic guards, deopt and widening | yes |
@@ -751,27 +753,25 @@ moved code is the only copy once legacy is deleted. Ordered roughly by v8-v7 pay
 | 31 | Alias classes for loads and stores (`mem.rs`), loop versioning / guard hoisting, the `i < a.length` bounds fact | yes but the bounds fact: classes by address origin (`exec::mem_class`), registers as cells, loop versioning hoisting the emitters' `stable` loads (the array view: kind, storage pointers) and binding reads out of loops |
 | 32 | Safepoint budget at backedges; background compiles; executable-memory eviction | yes |
 | 33 | Cheap clones of non-number words read inline | yes (`store_word`): trivial tags, booleans and counted handles inline |
-| 34 | Generators / async bodies | no (legacy interpreter) |
+| 34 | Generators / async bodies | no (JS stack VM) |
 | 35 | `f.apply(this, arguments)` over virtual arguments | yes: `APPLY_PREP` + a direct `Call` per argument count |
 | 36 | `instanceof` cache hit; RegExp / closure / array / object literals | partial: `OP_LEAF` leaf calls |
 
-### Dead once the shared loop is the default
+### What stays of the JS stack VM
 
-When the gate passes and `shared` becomes the default, these parts of `crates/lumen` become
-dead: the stack-VM dispatch (`bytecode::drive_vm`, `run_vm_frames` except the one-step mode
-the generic ext op uses, inline frames `InlineFrames` / `push_inline` / `leave_inline`), the
-legacy JIT (`bytecode::jit::*`, `jit_ir`, the JIT halves of `prepared_call`), and the JIT
-feedback paths they alone read. The one-step op arms stay until every op has a native mapping;
-the compiler and `Chunk` stay as the front end.
+The stack-VM dispatch (`bytecode::drive_vm`, `run_vm_frames`, inline frames `InlineFrames` /
+`push_inline` / `leave_inline`) still runs the chunks that do not translate, and its one-step
+mode (`run_vm::<true>`) is the generic ext op of the shared loop. Both go once every chunk
+translates and every op has a native mapping; the compiler and `Chunk` stay as the front end.
 
-### Remaining before the legacy loop can go
+### Remaining work
 
 - Generators, async functions and derived constructors (need `Yield` / resumable frames mapped
   to the shared coroutine support).
 - Performance: the rows marked "no" or "partial" in the table above. In payoff order on
   v8-v7: the cost of a call that is not run in place (a
   thread frame, a slab frame, two leaf calls, an `FnFrame` and a `shared::Frame`: about 40 ns
-  against legacy's 8; legacy links a lazy `CallRec` instead), callees with calls, loops or
+  against the old JS JIT's 8, which linked a lazy `CallRec` instead), callees with calls, loops or
   allocations run in place with a kept frame (`inline_general.rs`), borrowed operands (the
   translator's `Move` of a boxed local into the call window costs a count up and a release
   check of the stale destination), an int32 element kind (elements are doubles: a bit

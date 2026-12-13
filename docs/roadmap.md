@@ -7,30 +7,23 @@ previous implementation.
 
 ## Shared core and JavaScript
 
-1. **JS onto the shared loop** (feature `shared-loop`, `LUMEN_JS_LOOP=shared`; see
-   [languages/js.md](languages/js.md)). Open items:
-   - generators, async functions and derived constructors on the shared coroutine support;
-   - direct calls: frame enter/leave hooks for `this`, activation environments, `arguments`,
-     `new.target`, so the shared JIT's direct native-to-native calls apply (today every JS call
-     round-trips through `Interp::call`; v8-v7 was about 2.8x slower than the legacy loop at the
-     last measurement);
-   - operand-stack values kept in their source registers, and inline JIT paths for field access
-     (JS's own element-access JIT can move onto `TableSpec`);
-   - JIT safepoints, so native loops poll the collector.
-2. **The paired v8-v7 gate.** Run the legacy and shared loops back to back on the same machine
-   (v8-v7 via `scripts/run-v8bench.sh`, plus Octane, ARES-6 and `cargo bench -p lumen --bench
-   engine`), against the baseline recorded at commit `54992c94`. The shared loop becomes the default
-   only when every benchmark is on par or better; each step records before and after numbers.
-3. **Delete the legacy JS loop and JIT** once the gate passes: the stack-VM dispatch
-   (`bytecode::drive_vm`, `run_vm_frames`, inline frames), `bytecode/jit/*`, `jit_ir`, and the
-   feedback paths only they read. The compiler and `Chunk` stay as the front end. The JS-only JIT
-   design docs ([jit.md](jit.md), [jit-optimizations.md](jit-optimizations.md), the
-   `jit-notes/`) are then folded into `lumen-vm` documentation or removed.
-4. **Rename `crates/lumen` to `crates/lumen-js`**, with the package, binary and path updates that
+1. **JS on the shared loop.** The JS-specific loop's JIT and native AOT tier are deleted; compiled
+   JS runs on the shared loop and JIT (see [languages/js.md](languages/js.md)). Open items:
+   - generators, async functions and derived constructors on the shared coroutine support (they
+     run on the JS stack VM, `bytecode::drive_vm`, which goes once nothing needs it);
+   - the shared-JIT rows marked "no" or "partial" in [lumen-vm.md](lumen-vm.md#mechanisms-of-the-deleted-js-jit-shared-jit-status)
+     (calls not run in place, general inlining, `Math` and string intrinsics, typed arrays,
+     collection methods).
+2. **Benchmarks per step.** v8-v7 (`scripts/run-v8bench.sh`), Octane, ARES-6 and `cargo bench -p
+   lumen --bench engine`, paired before/after runs on the same machine; no step may make JS
+   slower. The JS-only JIT design docs ([jit.md](jit.md), [jit-optimizations.md](jit-optimizations.md),
+   the `jit-notes/`) describe the deleted JS JIT; what still applies moves into the `lumen-vm`
+   documentation.
+3. **Rename `crates/lumen` to `crates/lumen-js`**, with the package, binary and path updates that
    follow (`lumen-cli` keeps the runtime entry point). Planned; not started.
-5. **Typed tier code generation** from the TypeScript / JSDoc facts ([typed-tier.md](typed-tier.md))
-   on top of the shared JIT, once JS runs on it.
-6. Remaining items of the JS performance work against node:
+4. **Typed tier code generation** from the TypeScript / JSDoc facts ([typed-tier.md](typed-tier.md))
+   on top of the shared JIT.
+5. Remaining items of the JS performance work against node:
    [performance-roadmap.md](performance-roadmap.md) (a snapshot).
 
 ## Luau

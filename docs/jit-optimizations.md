@@ -1,7 +1,7 @@
-> **Scope:** JavaScript only. A prioritized list of optimizations for the legacy JS JIT
-> (`crates/lumen/src/bytecode/jit/`), compared against RyuJIT. The shared JIT of `lumen-vm`
-> ([lumen-vm.md](lumen-vm.md)) is the planned replacement; items here apply to it only where they
-> are about the shared IR or `lumen-codegen`. Statements about the code and measured numbers date
+> **Scope:** JavaScript only. A prioritized list of optimizations for the deleted JS JIT
+> (formerly `crates/lumen/src/bytecode/jit/`; file references are to git history), compared
+> against RyuJIT. JS now runs on the shared JIT of `lumen-vm` ([lumen-vm.md](lumen-vm.md)); items
+> here apply to it only where they are about the shared IR or `lumen-codegen`. Statements about the code and measured numbers date
 > from September 2026 and are not re-verified.
 
 # RyuJIT optimizations for lumen's JIT: prioritized todo

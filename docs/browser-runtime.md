@@ -71,9 +71,8 @@ page ──postMessage──▶ Worker: lumen-wasm (engine + lumen-runtime)
 
 ## The JIT on wasm32
 
-Both JIT tiers emit WebAssembly at run time: the legacy JS optimizing tier (hot loops) and the
-shared `lumen-vm` JIT (whole functions and loops of every language on the shared loop: JS with
-`shared-loop`, GDScript). Each compiled function becomes one small module that imports the
+The shared `lumen-vm` JIT emits WebAssembly at run time (whole functions and loops of every
+language on the shared loop: JS, GDScript, Luau, Python). Each compiled function becomes one small module that imports the
 engine's own `env.memory` and `env.table`; the embedder's host (`jit_instantiate` in
 `crates/lumen-wasm/src/lib.rs`, installed with `lumen::set_wasm_jit_host`, which feeds
 `lumen_vm::exec::native::set_wasm_host`) compiles it with a synchronous `new WebAssembly.Module`,
@@ -94,33 +93,34 @@ offset, and its `bool` byte is at 1 (`VmValue::BOOL_OFFSET`). Python has no `_ss
 Mozilla roots on wasm32), and `--timeout` is not enforced there (no watchdog thread).
 
 Embedders without a process environment pick modes with `setVmJit("off" | "on" | "eager")`
-(`JitMode::set_process_default`), `Session.setJit(bool)` (the legacy tier),
-`setJsSharedLoop(bool)` (`lumen::set_js_shared_loop`), and see the JIT with `jitStats()` and
-`enableVmJitLog()` (`lumen_vm::bytecode::jit::set_log_sink`, logging to `console.log`).
+(`JitMode::set_process_default`) and `Session.setJit(bool)` (`Engine::set_jit_mode` for one JS
+session), and see the JIT with `jitStats()` and `enableVmJitLog()`
+(`lumen_vm::bytecode::jit::set_log_sink`, logging to `console.log`).
 
 ### Measuring
 
 ```
-CARGO_TARGET_DIR=... LUMEN_WASM_FEATURES=shared-loop,gdscript crates/lumen-wasm/build.sh node
+CARGO_TARGET_DIR=... LUMEN_WASM_FEATURES=gdscript crates/lumen-wasm/build.sh node
 node crates/lumen-wasm/example/bench-node.mjs [--log]
 ```
 
 `bench-node.mjs` runs fib, a numeric loop and an array loop with the JIT off and on, per engine
-(legacy JS, JS on the shared loop, GDScript), checks the results agree and reports how many wasm
+(JS, GDScript), checks the results agree and reports how many wasm
 modules were instantiated. `scripts/wasm-exec-check.js` runs emitted modules differentially
 against the IR interpreter (see its header); `LUMEN_VM_JIT_DUMP=<dir>` on native writes each
 function's `.wasm` too.
 
-Node 24, `fast` profile, simd128 (ms, JIT off → on; results identical; 14 modules, none failed):
+Node 24, `fast` profile, simd128 (ms, JIT off → on; results identical; 14 modules, none failed),
+measured while the JS-specific loop and JIT still existed:
 
 | engine | fib(27) | numeric loop | array loop |
 |---|---|---|---|
-| JS, legacy loop | 119 → 46 (2.6x) | 1884 → 1195 (1.6x) | 1173 → 234 (5.0x) |
+| JS, deleted JS-specific loop | 119 → 46 (2.6x) | 1884 → 1195 (1.6x) | 1173 → 234 (5.0x) |
 | JS, shared loop | 196 → 67 (2.9x) | 4908 → 4848 (1.0x) | 2051 → 3543 (0.6x) |
 | GDScript | 104 → 34 (3.1x) | 395 → 496 (0.8x) | 278 → 297 (0.9x) |
 
 The build without simd128 gives the same picture. The shared loop's losses on the loop and array
-benchmarks are not wasm-specific: the native CLI (`LUMEN_JS_LOOP=shared`) shows them too
+benchmarks are not wasm-specific: the native CLI showed them too
 (2063 → 2910 and 1176 → 1644 ms); GDScript's array loop retires and recompiles its function on
 deopts. A JIT module is small (2–3 KB) and costs about 0.15 ms to compile and instantiate.
 
