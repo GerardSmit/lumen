@@ -27,7 +27,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.switch_to_block(fail);
         self.fb.mark_cold();
         let w = self.i64c(exit(0, EXIT_RESUME) as i64);
-        self.fb.ret(&[w]);
+        self.ret_word(w);
         if let Some(&b) = conts.last() {
             self.fb.switch_to_block(b);
         }
