@@ -1175,7 +1175,7 @@ fn drive_vm(
     pc: &mut usize,
     this_val: &Value,
     handlers: &mut Vec<Handler>,
-    pending_throw: Option<Value>,
+    mut pending_throw: Option<Value>,
 ) -> Result<VmStep, Abrupt> {
     // Compiled callees the body calls run as inline frames on this same loop (see
     // [`InlineFrame`]); the record vector is only taken from the pool on the first such call.
