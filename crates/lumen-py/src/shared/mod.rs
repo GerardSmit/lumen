@@ -377,7 +377,7 @@ impl Interp {
     pub(crate) fn call_exact_shared(&mut self, f: &Value, args: Vec<Value>) -> Result<R<Value>, Vec<Value>> {
         let Value::Obj(fo) = f else { return Err(args) };
         let Kind::Function(func) = &fo.kind else { return Err(args) };
-        if !enabled() || self.mon.active || debugged() || lumen_common::stack::exhausted() {
+        if self.mon.active || debugged() || lumen_common::stack::exhausted() {
             return Err(args);
         }
         let Some(cl) = func.shared.ready() else { return Err(args) };

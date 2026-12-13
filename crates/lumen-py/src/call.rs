@@ -26,6 +26,16 @@ fn join_names(names: &[String]) -> String {
 }
 
 impl Interp {
+    /// `f(*args)` without keywords (iterator callbacks such as `map`'s and `filter`'s): a Python
+    /// function whose parameters `args` fill exactly skips the argument binder.
+    pub(crate) fn call_pos(&mut self, f: &Value, args: Vec<Value>) -> R<Value> {
+        let args = match self.call_exact_shared(f, args) {
+            Ok(r) => return r,
+            Err(args) => args,
+        };
+        self.call(f, args, Vec::new())
+    }
+
     pub fn call(&mut self, f: &Value, args: Vec<Value>, kw: Vec<(Obj, Value)>) -> R<Value> {
         let o = match f {
             Value::Obj(o) => o,
@@ -433,7 +443,7 @@ impl Interp {
                     "can't send non-None value to a just-started generator",
                 ));
             }
-            Ok(Some((f, first))) => (*f, first),
+            Ok(Some((f, first))) => (f, first),
             Ok(None) => {
                 if gd.state.borrow().running() {
                     let what = if gd.kind == GenKind::Coroutine {
