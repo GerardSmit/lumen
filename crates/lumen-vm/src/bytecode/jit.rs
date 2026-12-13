@@ -537,6 +537,26 @@ pub enum ExtJit {
     /// [`ExtJit::Leaf`] whose result the language can also read inline from its own caches
     /// (see [`ExtRead`]): the inline read first, then the leaf, then the helper.
     LeafRead { writes: Option<(u8, u8)>, leaf: ExtLeaf, read: ExtRead },
+    /// `R(dst) = op(R(x), R(y))` on the language's integers (`JitSpec::int_tag`, 64-bit) when
+    /// both operands are integers (a shift count outside `0..64` takes the helper); otherwise
+    /// the op runs like `Call { writes: Some((dst, 1)), branch: None }`. When both operands are
+    /// integers the result is an integer (or the op throws).
+    Int64 { op: Int64Op, dst: u8, x: u8, y: u8 },
+    /// `R(dst) = R(src)` as a number, an integer converted, when it is one of them; otherwise
+    /// the op runs like `Call { writes: Some((dst, 1)), branch: None }`. The result is always a
+    /// number (or the op throws).
+    ToNum { dst: u8, src: u8 },
+}
+
+/// The operation of an [`ExtJit::Int64`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Int64Op {
+    And,
+    Or,
+    Xor,
+    Shl,
+    /// Arithmetic.
+    Shr,
 }
 
 /// The inline read of an [`ExtJit::LeafRead`]: the op writes one value to `R(reg)` and the
