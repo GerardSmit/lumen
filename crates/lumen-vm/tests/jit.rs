@@ -655,7 +655,6 @@ fn poll_bits_reach_native_loops() {
     }
 }
 
-<<<<<<< HEAD
 fn mod_proto(k: Option<f64>) -> Value {
     let mut b = Builder::<Toy>::new("mod", 2, false);
     match k {
@@ -834,7 +833,8 @@ fn status_exits_restore_unboxed_registers() {
         }
     }
     assert!(proto_of(&f).jit.has_code());
-=======
+}
+
 // ---- checked moves: reads of a register that may hold a hole ---------------------------------
 
 fn hole_fn(_: &mut Toy, _: &mut Thread<Toy>, _: NativeCall) -> Result<NativeRet, Value> {
@@ -979,5 +979,4 @@ fn checked_read_in_a_loop_before_its_store_throws() {
     let f = func(build(b));
     assert_eq!(both(&f, &[num(0.0)]), Ok(vec![Value::Native(hole_fn)]));
     assert_eq!(both(&f, &[num(3.0)]), uninitialized());
->>>>>>> worktree-agent-af645b379c141b143
 }
