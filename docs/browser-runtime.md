@@ -10,7 +10,7 @@
 
 ## Today
 
-`lumen-wasm` wraps the bare engine for the playground. Nothing above the engine builds for wasm:
+`lumen-wasm` wraps the bare engine for wasm32 embedders. Nothing above the engine builds for wasm:
 the event loop, timers and I/O completions use OS threads and `mpsc`; generators and async
 bodies off the bytecode VM run on OS-thread coroutines (`crates/lumen/src/coroutine.rs`), which
 fail to start on wasm32.
