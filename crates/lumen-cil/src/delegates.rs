@@ -254,6 +254,10 @@ pub fn virtual_target(rt: &mut Runtime, ty: TypeId, m: MethodId) -> MethodId {
         return m;
     }
     let (name, asm, sig, owner) = (md.name.clone(), md.asm, md.sig.clone(), md.owner);
+    if let Ok(t) = rt.ts.virtual_target(ty, m) {
+        return t;
+    }
+    let md = rt.ts.method(m);
     if let Some(slot) = md.vslot.get() {
         if let Some(&t) = rt.ts.ty(ty).vtable.get(slot as usize) {
             return t;

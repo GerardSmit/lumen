@@ -30,6 +30,8 @@ pub struct ObjRt {
     type_of_obj: HashMap<usize, TypeId>,
     /// Objects a returning method keeps alive for its caller (see [`Runtime::pin_op`]).
     transfer: Vec<Gc<Obj>>,
+    /// The one RuntimeModule every type reports (reflection over modules is not supported).
+    pub(crate) module_obj: Option<Value>,
 }
 
 // ---- field and element access ------------------------------------------------------------------

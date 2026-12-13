@@ -8,6 +8,7 @@
 use std::rc::Rc;
 
 use super::*;
+use crate::generics::LookupKind;
 use crate::metadata::MethodSignature;
 use crate::objects::field_aux;
 use crate::types::{ArrayOp, Prim, Store, TypeId, TypeKind};
@@ -472,7 +473,15 @@ impl Translator<'_> {
         let Operand::Tok(tok) = ins.operand else { return Err("bad ldtoken operand".into()) };
         match (tok.table(), next_name.as_deref()) {
             (Some(TableId::TypeDef | TableId::TypeRef | TableId::TypeSpec), Some("GetTypeFromHandle")) => {
-                let t = self.type_arg(tok)?;
+                let exact = self.rt.ts.resolve_type_token(self.asm, tok, &self.g.args)?;
+                if self.depends_on_shared(exact) {
+                    let idx = self.lookup(LookupKind::TypeObject, tok);
+                    let r = self.push_slot(Kind::Ref)?;
+                    self.emit_lookup(r, idx);
+                    self.skip = 1;
+                    return Ok(());
+                }
+                let t = exact;
                 let v = self.rt.type_object(t).map_err(|_| "System.Type is not available".to_string())?;
                 let r = self.push_slot(Kind::Ref)?;
                 self.load_const(r, format!("type:{}", t.0), v);

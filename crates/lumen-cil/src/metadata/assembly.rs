@@ -333,6 +333,58 @@ impl Assembly {
             .collect())
     }
 
+    /// The value of the Constant row of field `rid` (an enum member), sign-extended for a signed
+    /// type.
+    pub fn field_constant(&self, rid: u32) -> Option<u64> {
+        let row = self.md.tables().constant_of(Token::new(TableId::Field, rid)).ok()??;
+        let b = self.md.blobs().get(row.value).ok()?;
+        let signed = |n: usize| -> Option<u64> {
+            let mut w = [0u8; 8];
+            w[..n].copy_from_slice(b.get(..n)?);
+            let x = u64::from_le_bytes(w);
+            let shift = 64 - 8 * n as u32;
+            Some(((x << shift) as i64 >> shift) as u64)
+        };
+        let unsigned = |n: usize| -> Option<u64> {
+            let mut w = [0u8; 8];
+            w[..n].copy_from_slice(b.get(..n)?);
+            Some(u64::from_le_bytes(w))
+        };
+        match row.type_raw & 0xff {
+            0x02 | 0x05 => unsigned(1),
+            0x04 => signed(1),
+            0x03 | 0x07 => unsigned(2),
+            0x06 => signed(2),
+            0x09 => unsigned(4),
+            0x08 => signed(4),
+            0x0a | 0x0b => unsigned(8),
+            _ => None,
+        }
+    }
+
+    /// The constructor tokens (`MethodDef` or `MemberRef`) of the custom attributes on `owner`.
+    pub fn attribute_constructors(&self, owner: Token) -> Vec<Token> {
+        let tables = self.md.tables();
+        let Ok(rids) = tables.custom_attributes(owner) else { return Vec::new() };
+        rids.into_iter().filter_map(|r| tables.custom_attribute(r).ok().map(|row| row.constructor)).collect()
+    }
+
+    /// The assembly's display name as `Type.FullName` qualifies a type: `name, Version=a.b.c.d,
+    /// Culture=neutral, PublicKeyToken=...` (`null` without a strong name).
+    pub fn display_name(&self) -> String {
+        let Ok(r) = self.md.tables().row::<cildec::tables::AssemblyRow>(1) else { return self.name.clone() };
+        let token = match self.md.blobs().get(r.public_key) {
+            Ok(key) if !key.is_empty() => {
+                let d = lumen_common::hash::digest(lumen_common::hash::Algo::Sha1, key);
+                d[d.len() - 8..].iter().rev().map(|b| format!("{b:02x}")).collect::<String>()
+            }
+            _ => "null".to_string(),
+        };
+        let culture = self.md.strings().str(r.culture).unwrap_or("");
+        let culture = if culture.is_empty() { "neutral" } else { culture };
+        format!("{}, Version={}.{}.{}.{}, Culture={culture}, PublicKeyToken={token}", self.name, r.major_version, r.minor_version, r.build_number, r.revision_number)
+    }
+
     pub fn field_row(&self, rid: u32) -> Result<FieldRow> {
         self.md.tables().field(rid).map_err(err("Field"))
     }
