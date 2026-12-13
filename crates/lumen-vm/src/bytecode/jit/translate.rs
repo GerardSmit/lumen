@@ -3086,8 +3086,10 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// `Return a, n + 1` when the frame's caller wants exactly `n` values, no handler of the
     /// frame is left and nothing lies above it: the results move to the callee slot and up, the
-    /// frame's registers are cleared, the frame is popped, and the code returns `EXIT_DONE`
-    /// (without writing unboxed registers back). Otherwise the interpreter returns (`EXIT_RETURN`).
+    /// frame's registers are cleared, the frame is popped, the top is left above the results
+    /// (as the interpreter's return leaves it, so that the caller's own return finds nothing
+    /// above its frame), and the code returns `EXIT_DONE` (without writing unboxed registers
+    /// back). Otherwise the interpreter returns (`EXIT_RETURN`).
     fn fast_return(&mut self, pc: usize, a: usize, n: usize) {
         let lay = &self.lay;
         let (fs, f_extent, f_handlers, f_want, t_fptr, t_flen, t_hlen, t_top) = (
@@ -3108,6 +3110,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         let end = self.fb.binary(BinaryOp::Iadd, fptr, end);
         let fr = self.fb.binary(BinaryOp::Isub, end, fsz);
         let want = self.fb.load(MemKind::I32, fr, f_want);
+        let f_func = self.lay.f_func;
+        let func = self.fb.load(MemKind::I64U32, fr, f_func);
         let nn = self.i32c(n as i64);
         let ok_want = self.fb.icmp(IntCC::Eq, want, nn);
         let hl = self.fb.load(MemKind::I64, th, t_hlen);
@@ -3205,6 +3209,9 @@ impl<L: Lang> Tr<'_, '_, L> {
         let one = self.i64c(1);
         let below = self.fb.binary(BinaryOp::Isub, flen, one);
         self.fb.store(MemKind::I64, th, below, t_flen);
+        let count = self.i64c(n as i64);
+        let top = self.fb.binary(BinaryOp::Iadd, func, count);
+        self.fb.store(MemKind::I64, th, top, t_top);
         let w = self.i64c(exit(pc, EXIT_DONE) as i64);
         self.fb.ret(&[w]);
     }
