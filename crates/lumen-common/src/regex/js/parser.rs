@@ -467,6 +467,7 @@ impl Parser {
             return Ok(ClassSet {
                 ranges: vec![(a, b)],
                 strings: Vec::new(),
+                may_strings: false,
             });
         }
         Ok(operand)
@@ -612,6 +613,7 @@ impl Parser {
                 let set = ClassSet {
                     ranges: ranges.to_vec(),
                     strings: Vec::new(),
+                    may_strings: false,
                 };
                 if negate != complement {
                     self.fold_set(set).complement()

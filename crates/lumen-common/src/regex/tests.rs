@@ -683,3 +683,15 @@ fn unicode_sets_ignore_case_folds_class_strings() {
     assert_eq!(js_find("^[\\q{SK}&&\\q{\u{17f}K}]$", "iv", "sk"), Some((0, 2)));
     assert_eq!(js_find("^[\\q{sk}--\\q{\u{17f}K}]$", "v", "sk"), Some((0, 2)));
 }
+
+#[test]
+fn unicode_sets_negation_depends_on_may_contain_strings() {
+    let flags = js::Flags::parse("v").unwrap();
+    let compiles = |p: &str| js::compile(p.chars().collect(), &flags).is_ok();
+    assert!(!compiles("[^\\q{ab|c}&&\\q{abc}]"));
+    assert!(!compiles("[^\\q{ab|c}--\\q{ab|c}]"));
+    assert!(!compiles("[^\\q{ab}\\d]"));
+    assert!(compiles("[^\\q{a|b}]"));
+    assert!(compiles("[^\\q{ab}&&\\d]"));
+    assert!(compiles("[^\\d--\\q{ab}]"));
+}

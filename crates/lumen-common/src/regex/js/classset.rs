@@ -12,6 +12,8 @@ use crate::regex::{CharClass, Node};
 pub(super) struct ClassSet {
     pub(super) ranges: Vec<(u32, u32)>,
     pub(super) strings: Vec<Vec<char>>,
+    /// Syntactic MayContainStrings: decides whether the set may be negated.
+    pub(super) may_strings: bool,
 }
 
 impl ClassSet {
@@ -35,6 +37,7 @@ impl ClassSet {
     pub(super) fn union(mut self, other: ClassSet) -> ClassSet {
         self.ranges.extend(other.ranges);
         self.strings.extend(other.strings);
+        self.may_strings |= other.may_strings;
         self.normalize();
         self
     }
@@ -51,6 +54,7 @@ impl ClassSet {
             }
         }
         self.strings.retain(|s| other.strings.contains(s));
+        self.may_strings &= other.may_strings;
         self.ranges = ranges;
         self.normalize();
         self
@@ -82,7 +86,7 @@ impl ClassSet {
 
     /// Complement over the full code-point space. A set containing strings may not be negated.
     pub(super) fn complement(mut self) -> Result<ClassSet, String> {
-        if !self.strings.is_empty() {
+        if self.may_strings || !self.strings.is_empty() {
             return Err("cannot negate a class set containing strings".into());
         }
         self.normalize();
@@ -105,6 +109,7 @@ impl ClassSet {
         ClassSet {
             ranges: vec![(c, c)],
             strings: Vec::new(),
+            may_strings: false,
         }
     }
 }
@@ -136,6 +141,7 @@ pub(super) fn builtin_class_set(b: char) -> ClassSet {
     let mut set = ClassSet {
         ranges: base,
         strings: Vec::new(),
+        may_strings: false,
     };
     if b.is_ascii_uppercase() {
         set = set.complement().unwrap();
@@ -157,20 +163,24 @@ pub(super) fn property_of_strings(name: &str) -> Option<ClassSet> {
             let ep = ClassSet {
                 ranges: ranges_of("Emoji_Presentation"),
                 strings: Vec::new(),
+                may_strings: false,
             }
             .subtract(ClassSet {
                 ranges: vec![(0x1F1E6, 0x1F1FF)],
                 strings: Vec::new(),
+                may_strings: false,
             });
             let emoji = ClassSet {
                 ranges: ranges_of("Emoji"),
                 strings: Vec::new(),
+                may_strings: false,
             };
             let text_only = emoji
                 .subtract(ep.clone())
                 .subtract(ClassSet {
                     ranges: vec![(0x23, 0x23), (0x2A, 0x2A), (0x30, 0x39)],
                     strings: Vec::new(),
+                    may_strings: false,
                 });
             let mut strings = Vec::new();
             for &(lo, hi) in &text_only.ranges {
@@ -191,6 +201,7 @@ pub(super) fn property_of_strings(name: &str) -> Option<ClassSet> {
                 strings.push(vec![c, '\u{FE0F}', '\u{20E3}']);
             }
             Some(ClassSet {
+                may_strings: true,
                 ranges: Vec::new(),
                 strings,
             })
@@ -208,11 +219,13 @@ pub(super) fn property_of_strings(name: &str) -> Option<ClassSet> {
                 }
             }
             Some(ClassSet {
+                may_strings: true,
                 ranges: Vec::new(),
                 strings,
             })
         }
         "RGI_Emoji_Flag_Sequence" => Some(ClassSet {
+            may_strings: true,
             ranges: Vec::new(),
             strings: super::emoji::RGI_FLAG_SEQUENCES
                 .iter()
@@ -220,6 +233,7 @@ pub(super) fn property_of_strings(name: &str) -> Option<ClassSet> {
                 .collect(),
         }),
         "RGI_Emoji_ZWJ_Sequence" => Some(ClassSet {
+            may_strings: true,
             ranges: Vec::new(),
             strings: super::emoji::RGI_ZWJ_SEQUENCES
                 .iter()
@@ -231,6 +245,7 @@ pub(super) fn property_of_strings(name: &str) -> Option<ClassSet> {
             let mut set = ClassSet {
                 ranges: Vec::new(),
                 strings: Vec::new(),
+                may_strings: false,
             };
             for s in super::emoji::RGI_EMOJI_ALL {
                 let cs: Vec<char> = s.chars().collect();
@@ -254,6 +269,7 @@ pub(super) fn property_of_strings(name: &str) -> Option<ClassSet> {
                 v
             };
             Some(ClassSet {
+                may_strings: true,
                 ranges: Vec::new(),
                 strings: vec![mk("gbeng"), mk("gbsct"), mk("gbwls")],
             })
@@ -264,6 +280,7 @@ pub(super) fn property_of_strings(name: &str) -> Option<ClassSet> {
 
 /// A `\q{...}` alternative: a single char joins the ranges; longer sequences join the strings.
 pub(super) fn push_q_alternative(set: &mut ClassSet, alt: Vec<char>) {
+    set.may_strings |= alt.len() != 1;
     match alt.len() {
         0 => set.strings.push(Vec::new()),
         1 => set.ranges.push((alt[0] as u32, alt[0] as u32)),
