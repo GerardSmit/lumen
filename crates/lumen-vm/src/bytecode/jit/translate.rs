@@ -1139,6 +1139,9 @@ impl<L: Lang> Tr<'_, '_, L> {
                     return self.int_arith(pc, op, a, b, c);
                 }
                 if !analyze::arith_numeric(self.p, insn, &self.kv, widened, self.speculate, ints) {
+                    if (widened || !self.speculate) && self.int_dispatch_ok(op, a, b, c) {
+                        return self.int_arith_dispatch(pc, insn, op, a, b, c);
+                    }
                     return self.generic(pc, insn);
                 }
                 let x = self.num_in(b, pc);
@@ -1495,6 +1498,55 @@ impl<L: Lang> Tr<'_, '_, L> {
         let ok = self.fb.binary(BinaryOp::Bxor, ov, one);
         self.deopt_unless(ok, pc);
         self.store_int(a, z)
+    }
+
+    /// Whether `Add`/`Sub`/`Mul` into a boxed register can test its operands' tags inline
+    /// instead of always calling the generic op: code that does not speculate (or a widened pc)
+    /// still adds integers without a call, and anything else takes the generic op, never a deopt.
+    fn int_dispatch_ok(&self, op: Op, a: usize, b: usize, c: usize) -> bool {
+        let int_or_boxed = |k: Kind| matches!(k, Kind::Int | Kind::Boxed);
+        if self.spec.int_tag.is_none() || self.def_kind(a) != Kind::Boxed || !int_or_boxed(self.kind(b)) {
+            return false;
+        }
+        match op {
+            Op::Add | Op::Sub | Op::Mul => int_or_boxed(self.kind(c)),
+            Op::AddK | Op::SubK | Op::MulK => analyze::int_const::<L>(&self.spec, &self.p.consts[c]).is_some(),
+            _ => false,
+        }
+    }
+
+    /// See [`Self::int_dispatch_ok`]: integers (no overflow) inline, the rest generic.
+    fn int_arith_dispatch(&mut self, pc: usize, insn: &Insn, op: Op, a: usize, b: usize, c: usize) -> Result<(), String> {
+        let k = analyze::is_k(op);
+        let (fast, slow) = if k { self.int_pair_split(b, b) } else { self.int_pair_split(b, c) };
+        let join = self.fb.create_block();
+        self.fb.switch_to_block(fast);
+        let x = self.int_unguarded(b);
+        let y = if k {
+            let v = analyze::int_const::<L>(&self.spec, &self.p.consts[c]).ok_or("constant operand")?;
+            self.i64c(v)
+        } else {
+            self.int_unguarded(c)
+        };
+        let cop = match op {
+            Op::Add | Op::AddK => CheckedOp::IaddOv,
+            Op::Sub | Op::SubK => CheckedOp::IsubOv,
+            _ => CheckedOp::ImulOv,
+        };
+        let (z, ov) = self.checked_i64(cop, x, y);
+        let done = self.fb.create_block();
+        self.fb.brif(ov, slow, &[], done, &[]);
+        self.fb.switch_to_block(done);
+        self.store_as(a, Kind::Int, z)?;
+        self.fb.jump(join, &[]);
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        self.generic(pc, insn)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
+        Ok(())
     }
 
     /// `step > 0 ? i <= lim : i >= lim` as I32.
