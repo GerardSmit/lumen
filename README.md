@@ -19,9 +19,6 @@ file-descriptor interoperability and does not use `tokio`, `mio`, `rustyline` or
 `unsafe` is concentrated in the object heap (`lumen-vm`), the inline-cache and JIT fast paths,
 and the N-API addon loader's `dlopen` bridge.
 
-Extracted from, and used by, the [GerardSmit/browser](https://github.com/GerardSmit/browser)
-engine as its JS backend (`backend-lumen`), with full git history.
-
 ## Languages and status
 
 | | JavaScript / TypeScript | Python | Luau |
