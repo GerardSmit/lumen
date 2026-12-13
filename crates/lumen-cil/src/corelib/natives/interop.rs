@@ -89,3 +89,7 @@ pub mod interop {
         Ok(())
     }
 }
+
+pub fn install(table: &mut crate::bind::Table) {
+    crate::bind::install::<interop::Module>(table);
+}
