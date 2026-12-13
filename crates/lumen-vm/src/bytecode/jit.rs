@@ -541,6 +541,33 @@ pub enum ExtJit {
     /// [`ExtJit::Leaf`] whose result the language can also read inline from its own caches
     /// (see [`ExtRead`]): the inline read first, then the leaf, then the helper.
     LeafRead { writes: Option<(u8, u8)>, leaf: ExtLeaf, read: ExtRead },
+    /// [`ExtJit::Call`] of an op that moves `R(reg)` into a place the language can also write
+    /// inline (see [`ExtStore`]), leaving its nil in the register: the inline store first, then
+    /// the helper.
+    Store { reg: u8, store: ExtStore },
+}
+
+/// The inline store of an [`ExtJit::Store`].
+#[derive(Clone, Copy)]
+pub struct ExtStore {
+    /// `slot(fb, lang, proto, pc, miss)`: the address of the VM value the op overwrites, every
+    /// guard branching to `miss` and nothing written; `None`, emitting nothing, when the op has
+    /// nothing to inline. Native code stores there only over a value that needs no release.
+    pub slot: for<'f> fn(
+        &mut lumen_codegen::FunctionBuilder<'f>,
+        lumen_codegen::Value,
+        *const u8,
+        usize,
+        lumen_codegen::Block,
+    ) -> Option<lumen_codegen::Value>,
+    /// How accesses through `slot`'s address are flagged.
+    pub flags: lumen_codegen::ir::MemFlags,
+}
+
+impl std::fmt::Debug for ExtStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtStore").finish_non_exhaustive()
+    }
 }
 
 /// The inline read of an [`ExtJit::LeafRead`]: the op writes one value to `R(reg)` and the

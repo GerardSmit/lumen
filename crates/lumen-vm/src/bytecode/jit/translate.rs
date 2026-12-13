@@ -1476,6 +1476,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             ExtJit::Pass { reg, tags, writes } => self.pass(pc, insn, reg as usize, tags, writes)?,
             ExtJit::Call { writes, branch } => self.ext_call(pc, insn, writes, branch)?,
+            ExtJit::Store { reg, store } => self.ext_store(pc, insn, reg as usize, store)?,
             ExtJit::Leaf { writes, leaf } => self.ext_leaf(pc, insn, writes, leaf)?,
             ExtJit::LeafBranch { writes, leaf, branch } => self.ext_leaf_branch(pc, insn, writes, leaf, branch)?,
             ExtJit::LeafRead { writes, leaf, read } => self.ext_leaf_read(pc, insn, writes, leaf, read)?,
@@ -1749,6 +1750,43 @@ impl<L: Lang> Tr<'_, '_, L> {
         Ok(())
     }
 
+    /// An [`ExtJit::Store`]: `R(a)` moved over the value the language addresses when that
+    /// needs no release and `R(a)` holds a trivial value or a counted handle; else the helper.
+    fn ext_store(&mut self, pc: usize, insn: &Insn, a: usize, store: super::ExtStore) -> Result<(), String> {
+        let writes = Some((a as u8, 1));
+        if a >= self.n() {
+            return self.ext_call(pc, insn, writes, None);
+        }
+        self.boxed(a)?;
+        self.sync(a);
+        let slow = self.fb.create_block();
+        let proto = self.p as *const Proto<L> as *const u8;
+        let Some(at) = (store.slot)(&mut self.fb, self.lang, proto, pc, slow) else {
+            return self.ext_call(pc, insn, writes, None);
+        };
+        let join = self.fb.create_block();
+        let old = self.fb.load_with(MemKind::I32U8, at, 0, store.flags);
+        let plain = self.in_mask(self.spec.trivial, old);
+        self.guard_or(plain, slow);
+        let t = self.tag(a);
+        let movable = self.in_mask(self.spec.trivial | self.spec.rc.map_or(0, |rc| rc.tags), t);
+        self.guard_or(movable, slow);
+        let s = self.slots();
+        let w0 = self.fb.load(MemKind::I64, s, Self::roff(a));
+        let w1 = self.fb.load(MemKind::I64, s, Self::roff(a) + 8);
+        self.fb.store_with(MemKind::I64, at, w0, 0, store.flags);
+        self.fb.store_with(MemKind::I64, at, w1, 8, store.flags);
+        self.store_tag(a, self.spec.nil_tag);
+        self.fb.jump(join, &[]);
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        self.ext_call(pc, insn, writes, None)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
+        Ok(())
+    }
     /// A clone of the VM value at `at` (loaded with flags `fl`, borrowed) into boxed `R(a)`,
     /// then to `join`: trivial values and counted handles; anything else to `slow`.
     fn value_to(&mut self, a: usize, at: V, fl: MemFlags, slow: Block, join: Block) {

@@ -306,7 +306,12 @@ fn flow<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> (Vec<usize>, bool) {
                 (s, false)
             }
             ExtJit::LeafBranch { branch, .. } => (vec![next, branch], false),
-            ExtJit::Int32 { .. } | ExtJit::Equal { .. } | ExtJit::Pass { .. } | ExtJit::Leaf { .. } | ExtJit::LeafRead { .. } => (vec![next], false),
+            ExtJit::Int32 { .. }
+            | ExtJit::Equal { .. }
+            | ExtJit::Pass { .. }
+            | ExtJit::Leaf { .. }
+            | ExtJit::LeafRead { .. }
+            | ExtJit::Store { .. } => (vec![next], false),
         };
     };
     let target = insn.target(pc);
@@ -572,6 +577,7 @@ fn writes<L: Lang>(
                     out.push((r, Kind::Boxed));
                 }
             }
+            ExtJit::Store { reg, .. } if (reg as usize) < n => out.push((reg as usize, Kind::Boxed)),
             ExtJit::Int32 { dst, x, y, .. } if (dst as usize) < n => {
                 let (kx, ky) = (kinds[x as usize], kinds[y as usize]);
                 let k = if matches!(kx, Kind::Num | Kind::Int) || matches!(ky, Kind::Num | Kind::Int) {

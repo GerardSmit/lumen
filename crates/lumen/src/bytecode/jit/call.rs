@@ -2987,7 +2987,7 @@ pub(crate) fn glob_entry_ir(fb: &mut FunctionBuilder, chunk: &Chunk, envp: V, in
 /// `envp` (a `*const Env`): [`Chunk::cap_ic_hit`] inline, the binding its capture cache holds
 /// for that environment, initialized.
 pub(crate) fn cap_value_ir(fb: &mut FunctionBuilder, chunk: &Chunk, envp: V, n: u32, miss: Block) -> Option<V> {
-    binding_value_ir(fb, chunk.cap_caches.get(n as usize)?, envp, false, miss)
+    binding_value_ir(fb, chunk.cap_caches.get(n as usize)?, envp, false, false, miss)
 }
 
 /// [`cap_value_ir`] for free name cache `c` while it holds a scope binding: one of the
@@ -2999,17 +2999,30 @@ pub(crate) fn name_value_ir(fb: &mut FunctionBuilder, chunk: &Chunk, envp: V, c:
     if env == 0 || env & 5 != 0 {
         return None;
     }
-    binding_value_ir(fb, cell, envp, env & 2 != 0, miss)
+    binding_value_ir(fb, cell, envp, env & 2 != 0, false, miss)
+}
+
+/// [`name_value_ir`] for a store ([`Chunk::store_name_ic`]'s scope modes): the scope not
+/// borrowed at all, the binding mutable and no import.
+pub(crate) fn name_store_ir(fb: &mut FunctionBuilder, chunk: &Chunk, envp: V, c: u32, miss: Block) -> Option<V> {
+    let cell = chunk.name_caches.get(c as usize)?;
+    let env = cell.get().env;
+    if env == 0 || env & 5 != 0 {
+        return None;
+    }
+    binding_value_ir(fb, cell, envp, env & 2 != 0, true, miss)
 }
 
 /// The binding cache `cell` holds for the environment at `envp` (`parent`: for its parent, the
 /// environment an activation that still has its first generation), initialized: its value's
-/// address.
+/// address. `store`: for a write through a free name (the binding's scope unborrowed, the binding
+/// mutable and no import).
 fn binding_value_ir(
     fb: &mut FunctionBuilder,
     cell: &std::cell::Cell<crate::bytecode::NameIc>,
     envp: V,
     parent: bool,
+    store: bool,
     miss: Block,
 ) -> Option<V> {
     if cfg!(target_arch = "wasm32") || !cfg!(target_pointer_width = "64") {
@@ -3021,14 +3034,14 @@ fn binding_value_ir(
     let rc = fb.load_with(PTR_MEM, envp, 0, mem::scope().stable());
     let off = fb.iconst(PTR, so.rc_value);
     let mut scope = fb.binary(BinaryOp::Iadd, rc, off);
-    let unborrowed = |fb: &mut FunctionBuilder, scope: V| {
+    let unborrowed = |fb: &mut FunctionBuilder, scope: V, exclusive: bool| {
         let flag = fb.load_with(PTR_MEM, scope, so.borrow, mem::scope().stable());
         let z = fb.iconst(PTR, 0);
-        let ok = fb.icmp(IntCC::Sge, flag, z);
+        let ok = fb.icmp(if exclusive { IntCC::Eq } else { IntCC::Sge }, flag, z);
         guard_to(fb, ok, miss);
     };
     if parent {
-        unborrowed(fb, scope);
+        unborrowed(fb, scope, false);
         let g = fb.load_with(MemKind::I32, scope, so.gen, mem::scope().stable());
         let icg = fb.load_with(MemKind::I32, icp, so.ic_act_gen, mem::ics().stable());
         let ok = fb.icmp(IntCC::Eq, g, icg);
@@ -3046,7 +3059,7 @@ fn binding_value_ir(
         let ok = fb.icmp(IntCC::Eq, ic_env, scope);
         guard_to(fb, ok, miss);
     }
-    unborrowed(fb, scope);
+    unborrowed(fb, scope, store);
     let g = fb.load_with(MemKind::I32, scope, so.gen, mem::scope().stable());
     let icg = fb.load_with(MemKind::I32, icp, so.ic_gen, mem::ics().stable());
     let ok = fb.icmp(IntCC::Eq, g, icg);
@@ -3056,6 +3069,15 @@ fn binding_value_ir(
     let z = fb.iconst(Type::I32, 0);
     let ok = fb.icmp(IntCC::Ne, init, z);
     guard_to(fb, ok, miss);
+    if store {
+        use crate::interpreter::Binding;
+        let mutable = fb.load_with(MemKind::I32U8, binding, std::mem::offset_of!(Binding, mutable) as i32, mem::scope().stable());
+        let ok = fb.icmp(IntCC::Ne, mutable, z);
+        guard_to(fb, ok, miss);
+        let import = fb.load_with(MemKind::I32U8, binding, std::mem::offset_of!(Binding, import) as i32, mem::scope().stable());
+        let ok = fb.icmp(IntCC::Eq, import, z);
+        guard_to(fb, ok, miss);
+    }
     let off = fb.iconst(PTR, so.b_value as i64);
     Some(fb.binary(BinaryOp::Iadd, binding, off))
 }
