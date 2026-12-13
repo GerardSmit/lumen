@@ -1469,6 +1469,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lumen-dap"
+version = "0.1.3"
+dependencies = [
+ "lumen-luau",
+ "lumen-vm",
+ "serde_json",
+]
+
+[[package]]
 name = "lumen-difftest"
 version = "0.1.3"
 dependencies = [
