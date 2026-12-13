@@ -23,12 +23,82 @@ pub enum AnnKind {
     TypeVarBound,
     /// The lazily evaluated value of a `type` statement.
     TypeAlias,
+    /// An `__annotate__` function (PEP 649): a function's annotations, or the simple-name
+    /// annotations of a module or class body.
+    Annotate,
 }
 
 /// Symbol-table key of the `<generic parameters of X>` scope for `params` (kept apart from the
 /// key of the first parameter's bound scope, which is the parameter's own address).
 pub fn type_params_key(params: &[TypeParam]) -> usize {
     params.as_ptr() as usize + 1
+}
+
+/// Symbol-table key of the `__annotate__` scope of a function's annotations.
+pub fn fn_annotate_key(args: &Arguments) -> usize {
+    args as *const Arguments as usize + 1
+}
+
+/// Symbol-table key of the `__annotate__` scope of a module or class body.
+pub fn body_annotate_key(body: &[Stmt]) -> usize {
+    body.as_ptr() as usize + 1
+}
+
+/// Name of the parameter of compiler-made `__annotate__` functions (not a valid identifier, so
+/// an annotation naming `format` still reads the global).
+pub const ANNOTATE_FORMAT: &str = ".format";
+
+/// Whether a function signature has any annotation.
+pub fn has_fn_annotations(args: &Arguments, returns: Option<&Expr>) -> bool {
+    returns.is_some()
+        || args
+            .posonlyargs
+            .iter()
+            .chain(args.args.iter())
+            .chain(args.kwonlyargs.iter())
+            .chain(args.vararg.iter())
+            .chain(args.kwarg.iter())
+            .any(|a| a.annotation.is_some())
+}
+
+/// The simple-name annotations of a module or class body, which its `__annotate__` function
+/// evaluates (PEP 649), in order, each with whether it sits inside a compound statement.
+pub fn deferred_annotations(body: &[Stmt]) -> Vec<(&Stmt, bool)> {
+    fn walk<'a>(body: &'a [Stmt], nested: bool, out: &mut Vec<(&'a Stmt, bool)>) {
+        for s in body {
+            match &s.kind {
+                StmtKind::AnnAssign { target, simple: true, .. }
+                    if matches!(target.kind, ExprKind::Name { .. }) =>
+                {
+                    out.push((s, nested))
+                }
+                StmtKind::If { body, orelse, .. }
+                | StmtKind::While { body, orelse, .. }
+                | StmtKind::For { body, orelse, .. } => {
+                    walk(body, true, out);
+                    walk(orelse, true, out);
+                }
+                StmtKind::With { body, .. } => walk(body, true, out),
+                StmtKind::Try { body, handlers, orelse, finalbody, .. } => {
+                    walk(body, true, out);
+                    for h in handlers {
+                        walk(&h.body, true, out);
+                    }
+                    walk(orelse, true, out);
+                    walk(finalbody, true, out);
+                }
+                StmtKind::Match { cases, .. } => {
+                    for c in cases {
+                        walk(&c.body, true, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(body, false, &mut out);
+    out
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -122,6 +192,7 @@ pub fn build(module: &Module) -> Result<SymTable, SymError> {
         err: None,
     };
     b.new_scope(ScopeKind::Module, "<module>".into(), None, false);
+    b.visit_deferred(&module.body, true);
     b.visit_body(&module.body);
     if let Some(e) = b.err.take() {
         return Err(e);
@@ -490,11 +561,49 @@ impl Builder {
         self.cur = id;
     }
 
+    /// Enters a new `__annotate__` scope under the current one.
+    fn enter_annotate_scope(&mut self, name: Ident, key: usize) {
+        let parent = &self.scopes[self.cur];
+        let see_class = parent.kind == ScopeKind::Class
+            || (parent.ann == Some(AnnKind::TypeParams) && parent.can_see_class_scope);
+        self.enter_annotation_scope(name, key, AnnKind::Annotate, see_class);
+        let id = self.cur;
+        self.add(id, ANNOTATE_FORMAT, DEF_PARAM);
+        self.scopes[id].params.push(ANNOTATE_FORMAT.into());
+    }
+
+    /// The `__annotate__` scope of a module or class body: every simple-name annotation in it.
+    /// Conditional ones (all of a module's) are recorded in `__conditional_annotations__`.
+    fn visit_deferred(&mut self, body: &[Stmt], module: bool) {
+        let anns = deferred_annotations(body);
+        if anns.is_empty() {
+            return;
+        }
+        let container = self.cur;
+        let conditional = module || anns.iter().any(|&(_, c)| c);
+        if conditional {
+            self.add(container, "__conditional_annotations__", DEF_LOCAL);
+        }
+        self.enter_annotate_scope("__annotate__".into(), body_annotate_key(body));
+        let id = self.cur;
+        if conditional {
+            self.add(id, "__conditional_annotations__", DEF_USE);
+        }
+        for (s, _) in anns {
+            if let StmtKind::AnnAssign { annotation, .. } = &s.kind {
+                self.line = s.pos.line;
+                self.visit_expr(annotation);
+            }
+        }
+        self.cur = container;
+    }
+
     /// Rejects `what` (walrus, yield, await) inside an annotation scope.
     fn check_annotation_scope(&mut self, what: &str) {
         let msg = match self.scopes[self.cur].ann {
             Some(AnnKind::TypeVarBound) => format!("{what} cannot be used within a TypeVar bound"),
             Some(AnnKind::TypeAlias) => format!("{what} cannot be used within a type alias"),
+            Some(AnnKind::Annotate) => format!("{what} cannot be used within an annotation"),
             Some(AnnKind::TypeParams) => {
                 format!("{what} cannot be used within the definition of a generic")
             }
@@ -524,9 +633,14 @@ impl Builder {
                 let outer = (!f.type_params.is_empty())
                     .then(|| self.enter_type_params(&f.name, &f.type_params, Some(&f.args), false));
                 self.line = s.pos.line;
-                self.visit_annotations(&f.args);
-                if let Some(r) = &f.returns {
-                    self.visit_expr(r);
+                if has_fn_annotations(&f.args, f.returns.as_ref()) {
+                    let back = self.cur;
+                    self.enter_annotate_scope(f.name.clone(), fn_annotate_key(&f.args));
+                    self.visit_annotations(&f.args);
+                    if let Some(r) = &f.returns {
+                        self.visit_expr(r);
+                    }
+                    self.cur = back;
                 }
                 let key = &**f as *const FunctionDef as usize;
                 let id = self.new_scope(ScopeKind::Function, f.name.clone(), Some(key), false);
@@ -560,6 +674,7 @@ impl Builder {
                     self.add(id, "__type_params__", DEF_LOCAL);
                     self.add(id, ".type_params", DEF_USE);
                 }
+                self.visit_deferred(&c.body, false);
                 self.visit_body(&c.body);
                 self.cur = outer.unwrap_or(saved);
             }
@@ -616,9 +731,7 @@ impl Builder {
                     self.visit_expr(v);
                 }
                 self.visit_expr(target);
-                if self.scopes[self.cur].kind != ScopeKind::Function {
-                    self.visit_expr(annotation);
-                }
+                let _ = annotation;
             }
             StmtKind::For {
                 target,
@@ -967,9 +1080,17 @@ impl Builder {
                     self.visit_expr(&k.value);
                 }
             }
-            ExprKind::JoinedStr(parts) => {
+            ExprKind::JoinedStr(parts) | ExprKind::TemplateStr(parts) => {
                 for p in parts {
                     self.visit_expr(p);
+                }
+            }
+            ExprKind::Interpolation {
+                value, format_spec, ..
+            } => {
+                self.visit_expr(value);
+                if let Some(f) = format_spec {
+                    self.visit_expr(f);
                 }
             }
             ExprKind::FormattedValue {

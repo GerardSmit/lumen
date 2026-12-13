@@ -21,11 +21,8 @@ pub mod _tokenize {
     const FSTRING_START: i64 = 59;
     const FSTRING_MIDDLE: i64 = 60;
     const FSTRING_END: i64 = 61;
-    #[allow(dead_code)]
     const TSTRING_START: i64 = 62;
-    #[allow(dead_code)]
     const TSTRING_MIDDLE: i64 = 63;
-    #[allow(dead_code)]
     const TSTRING_END: i64 = 64;
     const COMMENT: i64 = 65;
     const NL: i64 = 66;
@@ -100,6 +97,9 @@ pub mod _tokenize {
             Tok::FStart => FSTRING_START,
             Tok::FMiddle => FSTRING_MIDDLE,
             Tok::FEnd => FSTRING_END,
+            Tok::TStart => TSTRING_START,
+            Tok::TMiddle => TSTRING_MIDDLE,
+            Tok::TEnd => TSTRING_END,
             Tok::Error if extra => OP,
             Tok::Error => ERRORTOKEN,
         })

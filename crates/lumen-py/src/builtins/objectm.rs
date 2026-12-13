@@ -599,9 +599,43 @@ fn type_getset(it: &mut Interp, cls: &Obj, name: &str) -> R<Value> {
         }
         ("__annotations__", Some(v)) => it.bind_descr_cls(&v, cls),
         ("__annotations__", None) => {
-            let v = Value::Obj(it.new_dict());
-            type_getset_store(it, cls, "__annotations__", &v)?;
+            let own = |k: &str| cls.dict.borrow().as_ref().and_then(|d| dict_get_str(d, k));
+            if let Some(v) = own("__annotations_cache__") {
+                return Ok(v);
+            }
+            let annotate = type_getset(it, cls, "__annotate__")?;
+            let v = if it.is_callable(&annotate) {
+                let v = it.call(&annotate, vec![Value::Int(1)], Vec::new())?;
+                if !matches!(&v, Value::Obj(o) if matches!(o.kind, Kind::Dict(_))) {
+                    let t = it.type_name_of(&v);
+                    return Err(it.type_error(&format!(
+                        "__annotate__ returned non-dict of type '{t}'"
+                    )));
+                }
+                v
+            } else {
+                Value::Obj(it.new_dict())
+            };
+            type_getset_store(it, cls, "__annotations_cache__", &v)?;
             Ok(v)
+        }
+        ("__annotate__", _) if !it.is_heap(cls) => {
+            let msg = format!(
+                "type object '{}' has no attribute '__annotate__'",
+                it.tp_name(cls)
+            );
+            Err(it.new_exc_str("AttributeError", &msg))
+        }
+        ("__annotate__", Some(v)) => it.bind_descr_cls(&v, cls),
+        ("__annotate__", None) => {
+            let f = cls.dict.borrow().as_ref().and_then(|d| dict_get_str(d, "__annotate_func__"));
+            match f {
+                Some(v) => it.bind_descr_cls(&v, cls),
+                None => {
+                    type_getset_store(it, cls, "__annotate_func__", &Value::None)?;
+                    Ok(Value::None)
+                }
+            }
         }
         _ => match it.type_special_attr(cls, name) {
             Some(v) => Ok(v),
@@ -1041,7 +1075,34 @@ impl Type {
     fn set_annotations(slf: This<TypeRef<'_>>, it: &mut Interp, value: &Value) -> R<()> {
         let cls = slf.0 .0;
         check_special_set(it, cls, "__annotations__")?;
-        type_getset_store(it, cls, "__annotations__", value)
+        type_getset_store(it, cls, "__annotations__", value)?;
+        if let Some(d) = cls.dict.borrow().as_ref() {
+            dict_del_str(d, "__annotations_cache__");
+            dict_del_str(d, "__annotate__");
+        }
+        type_getset_store(it, cls, "__annotate_func__", &Value::None)
+    }
+
+    #[getter(name = "__annotate__")]
+    fn get_annotate(slf: This<TypeRef<'_>>, it: &mut Interp) -> R<Value> {
+        type_getset(it, slf.0 .0, "__annotate__")
+    }
+
+    #[setter(name = "__annotate__")]
+    fn set_annotate(slf: This<TypeRef<'_>>, it: &mut Interp, value: &Value) -> R<()> {
+        let cls = slf.0 .0;
+        check_special_set(it, cls, "__annotate__")?;
+        if !value.is_none() && !it.is_callable(value) {
+            return Err(it.type_error("__annotate__ must be callable or None"));
+        }
+        type_getset_store(it, cls, "__annotate__", value)?;
+        if !value.is_none() {
+            if let Some(d) = cls.dict.borrow().as_ref() {
+                dict_del_str(d, "__annotations_cache__");
+            }
+            it.type_epoch += 1;
+        }
+        Ok(())
     }
 
     #[getter(name = "__type_params__")]
@@ -1200,7 +1261,7 @@ impl PropRef<'_> {
             _ => np.fdel = f.clone(),
         }
         let kind = Kind::Property(np);
-        Value::Obj(match &self.0.cls {
+        Value::Obj(match &*self.0.cls {
             Some(c) => Object::with_cls(c.clone(), kind),
             None => Object::new(kind),
         })

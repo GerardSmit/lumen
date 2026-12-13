@@ -58,6 +58,10 @@ thread_local! {
     /// Mirrors the heap's "collection due" flag where `poll` reads it with one plain TLS load
     /// (it runs at every backward jump and call). Moves with the heap (`threads`).
     static GC_DUE: Cell<bool> = const { Cell::new(false) };
+    /// The attention word of the shared thread running on this OS thread (null when none), so a
+    /// collection that comes due inside a native loop runs at its next loop poll, as CPython's
+    /// eval breaker does.
+    static ATTN: Cell<*mut u32> = const { Cell::new(std::ptr::null_mut()) };
 }
 
 /// Whether allocations pushed generation 0 over its threshold since the last check.
@@ -74,13 +78,32 @@ pub(crate) fn put_gc_due(due: bool) {
     GC_DUE.set(due);
 }
 
+/// Installs `p` as the running shared thread's attention word; returns the previous one.
+#[cfg_attr(not(feature = "shared-loop"), allow(dead_code))]
+pub(crate) fn set_attention(p: *mut u32) -> *mut u32 {
+    ATTN.replace(p)
+}
+
+#[cold]
+fn gc_came_due() {
+    GC_DUE.set(true);
+    let p = ATTN.get();
+    if !p.is_null() {
+        // SAFETY: installed by the shared thread running on this OS thread, which outlives its
+        // installation (`set_attention` is undone when it stops running).
+        unsafe { *p |= ATTN_POLL };
+    }
+}
+
+const ATTN_POLL: u32 = lumen_vm::bytecode::debug::attn::POLL;
+
 /// A new object, tracked by the cycle collector when `track`.
 #[inline]
 pub fn alloc(o: Object, track: bool) -> Obj {
     PyHeap::with(|s| {
         let g = s.heap.alloc_box(o);
         if track && s.gens.track(&g) {
-            GC_DUE.set(true);
+            gc_came_due();
         }
         Obj::from_gc(g)
     })
@@ -300,7 +323,7 @@ fn iter_state(st: &IterState, visit: &mut dyn FnMut(&Obj)) {
 
 /// Calls `visit` once for every strong reference `o` holds to an object.
 pub fn traverse(o: &Object, visit: &mut dyn FnMut(&Obj)) {
-    if let Some(c) = &o.cls {
+    if let Some(c) = &*o.cls {
         visit(c);
     }
     if let Ok(d) = o.dict.try_borrow() {
@@ -362,6 +385,11 @@ pub fn traverse(o: &Object, visit: &mut dyn FnMut(&Obj)) {
                 val(v, visit);
             }
             if let Ok(a) = f.annotations.try_borrow() {
+                if let Some(a) = &*a {
+                    visit(a);
+                }
+            }
+            if let Ok(a) = f.annotate.try_borrow() {
                 if let Some(a) = &*a {
                     visit(a);
                 }
@@ -482,8 +510,9 @@ pub fn clear(o: &Object) {
             let defaults = f.defaults.try_borrow_mut().map(|mut b| std::mem::take(&mut *b)).unwrap_or_default();
             let kwdefaults = f.kwdefaults.try_borrow_mut().map(|mut b| std::mem::take(&mut *b)).unwrap_or_default();
             let ann = f.annotations.try_borrow_mut().ok().and_then(|mut b| b.take());
+            let annotate = f.annotate.try_borrow_mut().ok().and_then(|mut b| b.take());
             let params = f.type_params.try_borrow_mut().ok().and_then(|mut b| b.take());
-            drop((defaults, kwdefaults, ann, params));
+            drop((defaults, kwdefaults, ann, annotate, params));
         }
         Kind::Cell(c) => {
             let old = c.try_borrow_mut().ok().and_then(|mut b| b.take());

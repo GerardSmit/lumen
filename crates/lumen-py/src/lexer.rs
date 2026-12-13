@@ -36,10 +36,11 @@ pub enum Tok {
     Imag(f64),
     Str(Rc<str>),
     Bytes(Rc<[u8]>),
-    /// An f-string; `body` is the raw text between the quotes.
+    /// An f-string (or a t-string, PEP 750); `body` is the raw text between the quotes.
     FStr {
         body: Rc<[char]>,
         raw: bool,
+        template: bool,
         line: u32,
         col: u32,
     },
@@ -53,6 +54,9 @@ pub enum Tok {
     FStart,
     FMiddle,
     FEnd,
+    TStart,
+    TMiddle,
+    TEnd,
     /// A character that starts no token.
     Error,
 }
@@ -86,6 +90,14 @@ const OPS: &[&str] = &[
     "-=", "*=", "/=", "%=", "&=", "|=", "^=", "@=", ":=", "+", "-", "*", "/", "%", "@", "&", "|",
     "^", "~", "<", ">", "(", ")", "[", "]", "{", "}", ",", ":", ".", ";", "=",
 ];
+
+/// An f-string error message as a t-string reports it.
+pub(crate) fn tstring_msg(msg: String, template: bool) -> String {
+    match msg.strip_prefix("f-string") {
+        Some(rest) if template => format!("t-string{rest}"),
+        _ => msg,
+    }
+}
 
 pub fn keyword(s: &str) -> Option<&'static str> {
     Some(match s {
@@ -251,6 +263,8 @@ struct Lexer<'a> {
     spans: Vec<Span>,
     line_starts: Vec<usize>,
     fdepth: u32,
+    /// [`tokenize_extra`]: whether each open f-string is a t-string.
+    tstack: Vec<bool>,
 }
 
 impl<'a> Lexer<'a> {
@@ -268,6 +282,7 @@ impl<'a> Lexer<'a> {
             spans: Vec::new(),
             line_starts: Vec::new(),
             fdepth: 0,
+            tstack: Vec::new(),
         }
     }
 
@@ -376,7 +391,7 @@ impl<'a> Lexer<'a> {
                 '\\' => self.continuation()?,
                 '0'..='9' => self.number()?,
                 '.' if self.peek(1).is_some_and(|d| d.is_ascii_digit()) => self.number()?,
-                '"' | '\'' => self.string(0, false, false, false)?,
+                '"' | '\'' => self.string(0, false, false, false, false)?,
                 _ if is_xid_start(c) => self.name()?,
                 _ => self.operator()?,
             }
@@ -578,19 +593,18 @@ impl<'a> Lexer<'a> {
                 .map(|c| c.to_ascii_lowercase())
                 .collect();
             let kind = match prefix.as_str() {
-                "r" => Some((false, true, false)),
-                "u" => Some((false, false, false)),
-                "b" => Some((true, false, false)),
-                "br" | "rb" => Some((true, true, false)),
-                "f" => Some((false, false, true)),
-                "fr" | "rf" => Some((false, true, true)),
-                "t" | "tr" | "rt" => {
-                    return self.err("t-strings are not supported", line, col);
-                }
+                "r" => Some((false, true, false, false)),
+                "u" => Some((false, false, false, false)),
+                "b" => Some((true, false, false, false)),
+                "br" | "rb" => Some((true, true, false, false)),
+                "f" => Some((false, false, true, false)),
+                "fr" | "rf" => Some((false, true, true, false)),
+                "t" => Some((false, false, true, true)),
+                "tr" | "rt" => Some((false, true, true, true)),
                 _ => None,
             };
-            if let Some((bytes, raw, fmt)) = kind {
-                return self.string(j - self.i, bytes, raw, fmt);
+            if let Some((bytes, raw, fmt, template)) = kind {
+                return self.string(j - self.i, bytes, raw, fmt, template);
             }
         }
         let text = nfkc(&self.src[self.i..j].iter().collect::<String>());
@@ -669,9 +683,10 @@ impl<'a> Lexer<'a> {
         bytes: bool,
         raw: bool,
         fmt: bool,
+        template: bool,
     ) -> Result<(), SyntaxError> {
         if fmt && self.extra {
-            return self.fstring_extra(prefix, raw);
+            return self.fstring_extra(prefix, raw, template);
         }
         let (line, col) = (self.line, self.col);
         self.advance_to(self.i + prefix);
@@ -683,19 +698,17 @@ impl<'a> Lexer<'a> {
         let start = self.i;
         let end = match find_end(self.src, start, Quote { ch: q, triple }, fmt, raw, 0) {
             Ok(e) => e,
-            Err(ScanErr::Msg(m)) => return self.err(m, line, col),
+            Err(ScanErr::Msg(m)) => return self.err(tstring_msg(m, template), line, col),
             Err(ScanErr::Unterminated) => {
                 let newlines = self.src[start..].iter().filter(|&&c| c == '\n').count() as u32;
+                let what = if template { "t-string" } else { "string" };
                 let msg = if triple {
                     format!(
-                        "unterminated triple-quoted string literal (detected at line {})",
+                        "unterminated triple-quoted {what} literal (detected at line {})",
                         self.line + newlines
                     )
                 } else {
-                    format!(
-                        "unterminated string literal (detected at line {})",
-                        self.line
-                    )
+                    format!("unterminated {what} literal (detected at line {})", self.line)
                 };
                 return self.err(msg, line, col);
             }
@@ -707,6 +720,7 @@ impl<'a> Lexer<'a> {
             Tok::FStr {
                 body: Rc::from(body),
                 raw,
+                template,
                 line: body_line,
                 col: body_col,
             }
@@ -726,18 +740,23 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
+    fn ferr<T>(&self, msg: &str, line: u32, col: u32) -> Result<T, SyntaxError> {
+        self.err(tstring_msg(msg.to_string(), self.tstack.last() == Some(&true)), line, col)
+    }
+
     fn unterminated<T>(&self, q: Quote, line: u32, col: u32) -> Result<T, SyntaxError> {
-        let msg = if q.triple {
-            "unterminated triple-quoted f-string literal"
-        } else {
-            "unterminated f-string literal"
-        };
-        self.err(format!("{msg} (detected at line {})", self.line), line, col)
+        let kind = if self.tstack.last() == Some(&true) { 't' } else { 'f' };
+        let triple = if q.triple { "triple-quoted " } else { "" };
+        self.err(
+            format!("unterminated {triple}{kind}-string literal (detected at line {})", self.line),
+            line,
+            col,
+        )
     }
 
     /// An f-string as CPython's tokenizer splits it: `FSTRING_START`, literal text as
     /// `FSTRING_MIDDLE`, the replacement fields' tokens, `FSTRING_END`.
-    fn fstring_extra(&mut self, prefix: usize, raw: bool) -> Result<(), SyntaxError> {
+    fn fstring_extra(&mut self, prefix: usize, raw: bool, template: bool) -> Result<(), SyntaxError> {
         let (line, col) = (self.line, self.col);
         self.advance_to(self.i + prefix);
         let ch = self.src[self.i];
@@ -745,16 +764,18 @@ impl<'a> Lexer<'a> {
         let q = Quote { ch, triple };
         let qlen = if triple { 3 } else { 1 };
         self.advance_to(self.i + qlen);
-        self.push(Tok::FStart, line, col);
+        self.push(if template { Tok::TStart } else { Tok::FStart }, line, col);
         if self.fdepth >= string::MAX_FSTRING_DEPTH {
             return self.err("too many nested f-strings", line, col);
         }
         self.fdepth += 1;
+        self.tstack.push(template);
         self.fstring_text(q, raw, false, (line, col))?;
+        self.tstack.pop();
         self.fdepth -= 1;
         let (l, c) = (self.line, self.col);
         self.advance_to(self.i + qlen);
-        self.push(Tok::FEnd, l, c);
+        self.push(if template { Tok::TEnd } else { Tok::FEnd }, l, c);
         Ok(())
     }
 
@@ -798,7 +819,7 @@ impl<'a> Lexer<'a> {
                     && (!q.triple || (self.peek(1) == Some(c) && self.peek(2) == Some(c))) =>
                 {
                     if spec {
-                        return self.err("f-string: expecting '}'", self.line, self.col);
+                        return self.ferr("f-string: expecting '}'", self.line, self.col);
                     }
                     self.fstring_middle(chunk, false);
                     return Ok(());
@@ -821,7 +842,7 @@ impl<'a> Lexer<'a> {
                 }
                 '}' => {
                     self.fstring_middle(chunk, true);
-                    return self.err("f-string: single '}' is not allowed", self.line, self.col);
+                    return self.ferr("f-string: single '}' is not allowed", self.line, self.col);
                 }
                 _ => self.bump(),
             }
@@ -830,7 +851,8 @@ impl<'a> Lexer<'a> {
 
     fn fstring_middle(&mut self, (line, col, start): (u32, u32, usize), keep_empty: bool) {
         if self.i > start || keep_empty {
-            self.push(Tok::FMiddle, line, col);
+            let t = if self.tstack.last() == Some(&true) { Tok::TMiddle } else { Tok::FMiddle };
+            self.push(t, line, col);
         }
     }
 
@@ -841,7 +863,7 @@ impl<'a> Lexer<'a> {
         self.push(Tok::Op("{"), line, col);
         let (end, kind) = match string::scan_field_expr(self.src, self.i, self.fdepth) {
             Ok(r) => r,
-            Err(ScanErr::Msg(m)) => return self.err(m, line, col),
+            Err(ScanErr::Msg(m)) => return self.ferr(&m, line, col),
             Err(ScanErr::Unterminated) => return self.unterminated(q, line, col),
         };
         self.brackets.push(('{', line, col));
@@ -869,7 +891,7 @@ impl<'a> Lexer<'a> {
             self.fstring_text(q, raw, true, (line, col))?;
         }
         if self.peek(0) != Some('}') {
-            return self.err("f-string: expecting '}'", self.line, self.col);
+            return self.ferr("f-string: expecting '}'", self.line, self.col);
         }
         let (l, c) = (self.line, self.col);
         self.bump();

@@ -22,7 +22,7 @@ impl Interp {
     /// A special method defined by a user (heap) class, if any.
     pub fn user_special(&self, v: &Value, name: &str) -> Option<Value> {
         if let Value::Obj(o) = v {
-            if let Some(cls) = &o.cls {
+            if let Some(cls) = &*o.cls {
                 if let Some((owner, m)) = self.lookup_mro_with_owner(cls, name) {
                     if self.is_heap(&owner) || self.dispatches_natively(&owner) {
                         return Some(m);

@@ -4,7 +4,10 @@ use crate::ast::*;
 use crate::bytecode::*;
 use crate::object::*;
 use crate::pyint::{BigInt, PyInt};
-use crate::symtable::{self, mangle, type_params_key, AnnKind, Sc, SymTable};
+use crate::symtable::{
+    self, body_annotate_key, deferred_annotations, fn_annotate_key, mangle, type_params_key,
+    AnnKind, Sc, SymTable, ANNOTATE_FORMAT,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -58,6 +61,8 @@ enum UnitKind {
     Class,
 }
 
+type AnnEntries<'a> = Vec<(Rc<str>, &'a Expr, Option<u32>)>;
+
 struct Unit<'a> {
     scope: usize,
     kind: UnitKind,
@@ -85,6 +90,10 @@ struct Unit<'a> {
     is_gen: bool,
     /// Class units: the `self.X` attributes assigned in nested functions (`__static_attributes__`).
     static_attrs: BTreeSet<Rc<str>>,
+    /// The `__conditional_annotations__` index of each deferred `AnnAssign` (by address).
+    ann_index: BTreeMap<usize, Option<u32>>,
+    /// A class body's deferred annotations, compiled into `__annotate__` at its end.
+    class_annotations: Option<(usize, AnnEntries<'a>)>,
 }
 
 struct Compiler<'a> {
@@ -167,6 +176,10 @@ fn with_label(op: Op, t: u32) -> Op {
     }
 }
 
+/// CPython's `STACK_USE_GUIDELINE`: displays and calls with more items than this build their
+/// value one item at a time, so the operand stack (and the shared loop's registers) stays small.
+const STACK_USE_GUIDELINE: usize = 30;
+
 pub(crate) fn const_value(c: &Constant) -> Value {
     match c {
         Constant::None => Value::None,
@@ -182,29 +195,6 @@ pub(crate) fn const_value(c: &Constant) -> Value {
         Constant::Str(s) => Value::str(s),
         Constant::Bytes(b) => Value::bytes(b.to_vec()),
     }
-}
-
-fn has_annassign(body: &[Stmt]) -> bool {
-    body.iter().any(|s| match &s.kind {
-        StmtKind::AnnAssign { .. } => true,
-        StmtKind::If { body, orelse, .. }
-        | StmtKind::While { body, orelse, .. }
-        | StmtKind::For { body, orelse, .. } => has_annassign(body) || has_annassign(orelse),
-        StmtKind::With { body, .. } => has_annassign(body),
-        StmtKind::Try {
-            body,
-            handlers,
-            orelse,
-            finalbody,
-            ..
-        } => {
-            has_annassign(body)
-                || handlers.iter().any(|h| has_annassign(&h.body))
-                || has_annassign(orelse)
-                || has_annassign(finalbody)
-        }
-        _ => false,
-    })
 }
 
 fn docstring(body: &[Stmt]) -> Option<Rc<str>> {
@@ -335,6 +325,8 @@ impl<'a> Compiler<'a> {
             is_async,
             is_gen,
             static_attrs: BTreeSet::new(),
+            ann_index: BTreeMap::new(),
+            class_annotations: None,
         });
     }
 
@@ -553,10 +545,93 @@ impl<'a> Compiler<'a> {
     }
 
     fn module_body(&mut self, body: &'a [Stmt]) -> CResult<()> {
-        if has_annassign(body) {
-            self.emit(Op::SetupAnnotations);
+        if self.deferred_annotations(body, true)? {
+            self.name_store("__annotate__");
         }
         self.stmts(body)
+    }
+
+    /// Prepares the deferred annotations of a module or class body (PEP 649): numbers them for
+    /// their `AnnAssign`s, makes `__conditional_annotations__` when some are conditional (every
+    /// one of a module's is), and for a module pushes the `__annotate__` function. Returns
+    /// whether there are any.
+    fn deferred_annotations(&mut self, body: &'a [Stmt], module: bool) -> CResult<bool> {
+        let anns = deferred_annotations(body);
+        if anns.is_empty() {
+            return Ok(false);
+        }
+        let conditional = module || anns.iter().any(|&(_, c)| c);
+        let mut entries = Vec::with_capacity(anns.len());
+        for (i, &(s, nested)) in anns.iter().enumerate() {
+            let StmtKind::AnnAssign { target, annotation, .. } = &s.kind else { continue };
+            let ExprKind::Name { id, .. } = &target.kind else { continue };
+            let cond = (module || nested).then_some(i as u32);
+            self.u().ann_index.insert(s as *const Stmt as usize, cond);
+            entries.push((id.clone(), annotation, cond));
+        }
+        if conditional {
+            self.emit(Op::BuildSet(0));
+            self.name_store("__conditional_annotations__");
+        }
+        if module {
+            self.annotate_function(body_annotate_key(body), &entries, 0)?;
+        } else {
+            self.u().class_annotations = Some((body_annotate_key(body), entries));
+        }
+        Ok(true)
+    }
+
+    /// Pushes a compiler-made `__annotate__(format, /)` function: `NotImplementedError` for
+    /// formats above `VALUE_WITH_FAKE_GLOBALS`, else the dict of `entries` (a conditional entry
+    /// only when its index is in `__conditional_annotations__`).
+    fn annotate_function(
+        &mut self,
+        key: usize,
+        entries: &[(Rc<str>, &'a Expr, Option<u32>)],
+        line: u32,
+    ) -> CResult<()> {
+        let sid = self.st.ids[&key];
+        let qual = self.qualname_for("__annotate__");
+        self.push_unit(sid, UnitKind::Function, "__annotate__".into(), qual);
+        let line = if line == 0 { entries.first().map_or(1, |e| e.1.pos.line) } else { line };
+        self.u().line = line;
+        let fmt = self.u().var_idx[ANNOTATE_FORMAT];
+        let l_ok = self.new_label();
+        self.emit(Op::LoadFast(fmt));
+        self.load_const(Value::Int(2));
+        self.emit(Op::Compare(CmpOp::Gt));
+        self.emit(Op::JumpIfFalse(l_ok));
+        let ni = self.name_idx("NotImplementedError");
+        self.emit(Op::LoadGlobal(ni));
+        self.emit(Op::Raise(1));
+        self.bind(l_ok);
+        self.emit(Op::BuildMap(0));
+        for (name, e, cond) in entries {
+            let skip = self.new_label();
+            if let Some(i) = cond {
+                self.load_const(Value::Int(*i as i64));
+                self.name_load("__conditional_annotations__");
+                self.emit(Op::Compare(CmpOp::In));
+                self.emit(Op::JumpIfFalse(skip));
+            }
+            self.u().line = e.pos.line;
+            let m = self.mangled(name);
+            self.load_const(Value::str(&m));
+            self.expr(e)?;
+            self.emit(Op::MapAdd(1));
+            self.bind(skip);
+        }
+        self.emit(Op::ReturnValue);
+        let args = Arguments {
+            posonlyargs: vec![Arg {
+                pos: Pos { line, col: 0 },
+                arg: ANNOTATE_FORMAT.into(),
+                annotation: None,
+            }],
+            ..Arguments::default()
+        };
+        let code = self.pop_unit(&args, line);
+        self.emit_closure_function(code, 0)
     }
 
     fn stmts(&mut self, body: &'a [Stmt]) -> CResult<()> {
@@ -608,16 +683,14 @@ impl<'a> Compiler<'a> {
                     self.store_target(target)?;
                 }
                 let kind = self.u().kind;
+                let _ = (annotation, simple);
                 if kind != UnitKind::Function {
-                    if *simple {
-                        if let ExprKind::Name { id, .. } = &target.kind {
-                            self.expr(annotation)?;
-                            let a = self.name_idx("__annotations__");
-                            self.emit(Op::LoadName(a));
-                            let m = self.mangled(id);
-                            self.load_const(Value::str(&m));
-                            self.emit(Op::StoreSubscr);
-                        }
+                    let key = s as *const Stmt as usize;
+                    if let Some(Some(i)) = self.u().ann_index.get(&key).copied() {
+                        self.name_load("__conditional_annotations__");
+                        self.load_const(Value::Int(i as i64));
+                        self.emit(Op::SetAdd(1));
+                        self.emit(Op::Pop);
                     }
                 } else if value.is_none() {
                     if let ExprKind::Attribute { value, .. } | ExprKind::Subscript { value, .. } =
@@ -1399,9 +1472,14 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::Dict { keys, values } => self.dict_display(keys, values)?,
             ExprKind::Set(elts) => {
-                if elts
-                    .iter()
-                    .any(|x| matches!(x.kind, ExprKind::Starred { .. }))
+                if let Some(t) = self.big_const_tuple(elts) {
+                    self.emit(Op::BuildSet(0));
+                    self.load_const(t);
+                    self.emit(Op::SetUpdate(1));
+                } else if elts.len() > STACK_USE_GUIDELINE
+                    || elts
+                        .iter()
+                        .any(|x| matches!(x.kind, ExprKind::Starred { .. }))
                 {
                     self.emit(Op::BuildSet(0));
                     for x in elts {
@@ -1535,6 +1613,10 @@ impl<'a> Compiler<'a> {
                     self.emit(Op::BuildString(1));
                 }
             }
+            ExprKind::TemplateStr(parts) => self.template_str(parts)?,
+            ExprKind::Interpolation { .. } => {
+                return self.err("interpolation outside a t-string", e.pos.line);
+            }
             ExprKind::FormattedValue {
                 value,
                 conversion,
@@ -1596,10 +1678,37 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /// The constant tuple of a display of more than [`STACK_USE_GUIDELINE`] plain constants
+    /// (CPython folds those the same way), else `None`.
+    fn big_const_tuple(&self, elts: &[Expr]) -> Option<Value> {
+        if elts.len() <= STACK_USE_GUIDELINE {
+            return None;
+        }
+        let mut out = Vec::with_capacity(elts.len());
+        for x in elts {
+            match &x.kind {
+                ExprKind::Constant(c) => out.push(const_value(c)),
+                _ => return None,
+            }
+        }
+        Some(Value::tuple(out))
+    }
+
     fn seq_display(&mut self, elts: &'a [Expr], tuple: bool) -> CResult<()> {
-        if elts
-            .iter()
-            .any(|x| matches!(x.kind, ExprKind::Starred { .. }))
+        if let Some(t) = self.big_const_tuple(elts) {
+            if tuple {
+                self.load_const(t);
+            } else {
+                self.emit(Op::BuildList(0));
+                self.load_const(t);
+                self.emit(Op::ListExtend(1));
+            }
+            return Ok(());
+        }
+        if elts.len() > STACK_USE_GUIDELINE
+            || elts
+                .iter()
+                .any(|x| matches!(x.kind, ExprKind::Starred { .. }))
         {
             self.emit(Op::BuildList(0));
             for x in elts {
@@ -1631,6 +1740,23 @@ impl<'a> Compiler<'a> {
     }
 
     fn dict_display(&mut self, keys: &'a [Option<Expr>], values: &'a [Expr]) -> CResult<()> {
+        if keys.len() > STACK_USE_GUIDELINE / 2 {
+            self.emit(Op::BuildMap(0));
+            for (k, v) in keys.iter().zip(values.iter()) {
+                match k {
+                    Some(k) => {
+                        self.expr(k)?;
+                        self.expr(v)?;
+                        self.emit(Op::MapAdd(1));
+                    }
+                    None => {
+                        self.expr(v)?;
+                        self.emit(Op::DictUpdate(1));
+                    }
+                }
+            }
+            return Ok(());
+        }
         if keys.iter().all(|k| k.is_some()) {
             for (k, v) in keys.iter().zip(values.iter()) {
                 self.expr(k.as_ref().unwrap())?;
@@ -1666,6 +1792,46 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /// A t-string: its strings tuple (a constant), then one `Interpolation` per field, then the
+    /// template.
+    fn template_str(&mut self, parts: &'a [Expr]) -> CResult<()> {
+        let mut strings = vec![String::new()];
+        let mut fields = Vec::new();
+        for p in parts {
+            match &p.kind {
+                ExprKind::Constant(Constant::Str(s)) => strings.last_mut().unwrap().push_str(s),
+                ExprKind::Interpolation { .. } => {
+                    fields.push(p);
+                    strings.push(String::new());
+                }
+                _ => return self.err("bad t-string part", p.pos.line),
+            }
+        }
+        let strings = strings.iter().map(|s| Value::str(s)).collect();
+        self.load_const(Value::tuple(strings));
+        for f in &fields {
+            let ExprKind::Interpolation { value, str, conversion, format_spec } = &f.kind else {
+                unreachable!()
+            };
+            self.expr(value)?;
+            self.load_const(Value::str(str));
+            match conversion {
+                Some(c) => self.load_const(Value::str(c.encode_utf8(&mut [0; 4]))),
+                None => self.load_const(Value::None),
+            }
+            match format_spec {
+                Some(spec) => self.expr(spec)?,
+                None => self.load_const(Value::str("")),
+            }
+            self.u().line = f.pos.line;
+            self.emit(Op::BuildTuple(4));
+            self.emit(Op::CallIntrinsic1(INTRINSIC1_INTERPOLATION));
+        }
+        self.emit(Op::BuildTuple(fields.len() as u32));
+        self.emit(Op::CallIntrinsic2(INTRINSIC2_TEMPLATE));
+        Ok(())
+    }
+
     fn call(
         &mut self,
         e: &'a Expr,
@@ -1673,12 +1839,27 @@ impl<'a> Compiler<'a> {
         args: &'a [Expr],
         keywords: &'a [Keyword],
     ) -> CResult<()> {
-        self.expr(func)?;
         let has_star = args
             .iter()
             .any(|a| matches!(a.kind, ExprKind::Starred { .. }));
         let has_dstar = keywords.iter().any(|k| k.arg.is_none());
-        if !has_star && !has_dstar {
+        let big = args.len() + keywords.len() > STACK_USE_GUIDELINE;
+        if let ExprKind::Attribute { value, attr, ctx: Ctx::Load } = &func.kind {
+            if !has_star && !has_dstar && !big && keywords.is_empty() {
+                self.expr(value)?;
+                let ai = self.attr_idx(attr);
+                self.u().line = func.pos.line;
+                self.emit(Op::LoadMethod(ai));
+                for a in args {
+                    self.expr(a)?;
+                }
+                self.u().line = e.pos.line;
+                self.emit(Op::CallMethod(args.len() as u32));
+                return Ok(());
+            }
+        }
+        self.expr(func)?;
+        if !has_star && !has_dstar && !big {
             for a in args {
                 self.expr(a)?;
             }
@@ -1717,6 +1898,11 @@ impl<'a> Compiler<'a> {
                         self.load_const(Value::str(n));
                         self.expr(&k.value)?;
                         pending += 1;
+                        if pending as usize >= STACK_USE_GUIDELINE / 2 {
+                            self.emit(Op::BuildMap(pending));
+                            self.emit(Op::KwMerge);
+                            pending = 0;
+                        }
                     }
                     None => {
                         if pending > 0 {
@@ -2043,12 +2229,8 @@ impl<'a> Compiler<'a> {
             ann.push(("return".into(), r));
         }
         if !ann.is_empty() {
-            for (n, e) in &ann {
-                let m = self.mangled(n);
-                self.load_const(Value::str(&m));
-                self.expr(e)?;
-            }
-            self.emit(Op::BuildMap(ann.len() as u32));
+            let entries: Vec<_> = ann.into_iter().map(|(n, e)| (n, e, None)).collect();
+            self.annotate_function(fn_annotate_key(args), &entries, line)?;
             flags |= MF_ANNOTATIONS;
         }
         let sid = self.st.ids[&key];
@@ -2291,10 +2473,12 @@ impl<'a> Compiler<'a> {
             let ci = self.u().cell_idx["__classdict__"];
             self.emit(Op::StoreDeref(ci));
         }
-        if has_annassign(&c.body) {
-            self.emit(Op::SetupAnnotations);
-        }
+        self.deferred_annotations(&c.body, false)?;
         self.stmts(&c.body)?;
+        if let Some((key, entries)) = self.u().class_annotations.take() {
+            self.annotate_function(key, &entries, line)?;
+            self.name_store("__annotate_func__");
+        }
         let attrs: Vec<Value> = self
             .u()
             .static_attrs

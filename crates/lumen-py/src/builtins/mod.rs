@@ -78,6 +78,7 @@ pub mod sysextra;
 pub mod syslogm;
 pub mod sysm;
 pub mod sysmods;
+pub mod templatelib;
 pub mod termiosm;
 pub mod testbufferm;
 pub mod testcapi;

@@ -306,6 +306,24 @@ impl<L: Lang> Thread<L> {
         std::mem::take(&mut self.stack[base + r])
     }
 
+    /// The number of exception handlers the innermost frame has pushed and not popped.
+    pub fn top_handlers(&self) -> usize {
+        let own = self.frames.last().map_or(0, |f| f.handlers as usize);
+        self.handlers.len().saturating_sub(own)
+    }
+
+    /// Re-roots the innermost frame's handler stack: keeps its `keep` outermost handlers and
+    /// pushes `push` (catch pc, exception register) after them, outermost first. For a
+    /// debugger moving a frame into or out of `try` blocks (Python's `f_lineno` jumps).
+    pub fn reset_top_handlers(&mut self, keep: usize, push: &[(usize, usize)]) {
+        let Some(f) = self.frames.last() else { return };
+        let (own, base) = (f.handlers as usize, f.base as usize);
+        self.handlers.truncate(own + keep.min(self.handlers.len() - own));
+        for &(catch_pc, reg) in push {
+            self.handlers.push(Handler { catch_pc, stack_depth: base + reg });
+        }
+    }
+
     /// Slots `i..i + n` at or above the floor, in place (an extension op working on its
     /// frame's registers). Grows the stack to cover them.
     pub fn slots_mut(&mut self, i: usize, n: usize) -> &mut [L::Value] {

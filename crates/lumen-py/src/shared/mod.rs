@@ -15,6 +15,7 @@ mod gen;
 pub mod trace;
 mod leaf;
 pub use trace::set_debugged;
+mod attr_ic;
 mod lang;
 pub mod translate;
 
@@ -253,6 +254,23 @@ pub struct Seg {
     pub th: *const PyThread,
     /// The generator whose body the thread runs (null: a call).
     pub gen: *const Object,
+    attn_prev: *mut u32,
+}
+
+impl Interp {
+    /// Starts running shared thread `th` (a call or a generator body `gen`): its segment of the
+    /// frame stack, and its attention word for collections that come due meanwhile.
+    pub(crate) fn push_seg(&mut self, th: *mut PyThread, gen: *const Object) {
+        // SAFETY: the caller keeps the thread alive and in place until `pop_seg`.
+        let prev = crate::heap::set_attention(unsafe { (*th).attention_ptr() });
+        self.sh.segs.push(Seg { py_depth: self.frames.len(), th, gen, attn_prev: prev });
+    }
+
+    pub(crate) fn pop_seg(&mut self) {
+        if let Some(s) = self.sh.segs.pop() {
+            crate::heap::set_attention(s.attn_prev);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -370,12 +388,12 @@ impl Interp {
         let depth = self.py_depth();
         boxed.set_max_depth(self.recursion_limit.saturating_sub(depth) as u32);
         let tp: *mut PyThread = &mut *boxed;
-        self.sh.segs.push(Seg { py_depth: self.frames.len(), th: tp, gen: std::ptr::null() });
+        self.push_seg(tp, std::ptr::null());
         // SAFETY: the caller keeps the closure alive for the call; `tp` points into `boxed`,
         // which is not touched otherwise until the call returns.
         let r = unsafe { call_closure(self, &mut *tp, cl, params.into_iter()) };
         let th = &mut *boxed;
-        self.sh.segs.pop();
+        self.pop_seg();
         let out = match r {
             Ok(rets) => {
                 let v = th.rets(rets).first().cloned().unwrap_or(Value::None);
