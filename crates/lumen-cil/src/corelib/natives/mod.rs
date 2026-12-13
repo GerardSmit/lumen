@@ -15,8 +15,10 @@ use std::sync::OnceLock;
 use crate::bind::Table;
 use crate::heap::NativeEntry;
 
+mod gchandle;
 mod intrinsics;
 mod math;
+mod reflection;
 mod runtime;
 mod sys;
 mod threading;
@@ -27,8 +29,10 @@ fn table() -> &'static Table {
     static TABLE: OnceLock<Table> = OnceLock::new();
     TABLE.get_or_init(|| {
         let mut t = Table::new();
+        gchandle::install(&mut t);
         intrinsics::install(&mut t);
         math::install(&mut t);
+        reflection::install(&mut t);
         runtime::install(&mut t);
         sys::install(&mut t);
         threading::install(&mut t);

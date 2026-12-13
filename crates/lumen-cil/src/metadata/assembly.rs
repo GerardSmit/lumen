@@ -317,6 +317,42 @@ impl Assembly {
             .collect())
     }
 
+    /// The value of the Constant row of field `rid` (an enum member), sign-extended for a signed
+    /// type.
+    pub fn field_constant(&self, rid: u32) -> Option<u64> {
+        let row = self.md.tables().constant_of(Token::new(TableId::Field, rid)).ok()??;
+        let b = self.md.blobs().get(row.value).ok()?;
+        let signed = |n: usize| -> Option<u64> {
+            let mut w = [0u8; 8];
+            w[..n].copy_from_slice(b.get(..n)?);
+            let x = u64::from_le_bytes(w);
+            let shift = 64 - 8 * n as u32;
+            Some(((x << shift) as i64 >> shift) as u64)
+        };
+        let unsigned = |n: usize| -> Option<u64> {
+            let mut w = [0u8; 8];
+            w[..n].copy_from_slice(b.get(..n)?);
+            Some(u64::from_le_bytes(w))
+        };
+        match row.type_raw & 0xff {
+            0x02 | 0x05 => unsigned(1),
+            0x04 => signed(1),
+            0x03 | 0x07 => unsigned(2),
+            0x06 => signed(2),
+            0x09 => unsigned(4),
+            0x08 => signed(4),
+            0x0a | 0x0b => unsigned(8),
+            _ => None,
+        }
+    }
+
+    /// The constructor tokens (`MethodDef` or `MemberRef`) of the custom attributes on `owner`.
+    pub fn attribute_constructors(&self, owner: Token) -> Vec<Token> {
+        let tables = self.md.tables();
+        let Ok(rids) = tables.custom_attributes(owner) else { return Vec::new() };
+        rids.into_iter().filter_map(|r| tables.custom_attribute(r).ok().map(|row| row.constructor)).collect()
+    }
+
     pub fn field_row(&self, rid: u32) -> Result<FieldRow> {
         self.md.tables().field(rid).map_err(err("Field"))
     }

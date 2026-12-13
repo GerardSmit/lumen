@@ -95,6 +95,35 @@ fn type_name_of(rt: &mut Runtime, t: &Value) -> Result<crate::types::TypeId, Val
     }
 }
 
+/// The name CoreCLR reports for `t`: ``Namespace.List`1`` for a generic type, the same with the
+/// type arguments in brackets for an instantiation (`with_args`, as `ToString` prints them).
+fn clr_name(rt: &Runtime, t: crate::types::TypeId, with_args: bool) -> String {
+    let d = rt.ts.ty(t);
+    if let Some(def) = d.generic_def {
+        let mut s = rt.ts.ty(def).name.to_string();
+        if with_args {
+            let args: Vec<String> = d.generic_args.iter().map(|&a| clr_name(rt, a, true)).collect();
+            s = format!("{s}[{}]", args.join(","));
+        }
+        return s;
+    }
+    match (d.kind, d.element) {
+        (TypeKind::SzArray, Some(e)) => format!("{}[]", clr_name(rt, e, with_args)),
+        (TypeKind::Array { rank }, Some(e)) => format!("{}[{}]", clr_name(rt, e, with_args), ",".repeat(rank.saturating_sub(1) as usize)),
+        (TypeKind::ByRef, Some(e)) => format!("{}&", clr_name(rt, e, with_args)),
+        (TypeKind::Pointer, Some(e)) => format!("{}*", clr_name(rt, e, with_args)),
+        _ => d.name.to_string(),
+    }
+}
+
+/// The part of a full name after the namespace and any enclosing type; a bracketed argument
+/// list or array suffix stays with it.
+fn simple_name(full: &str) -> &str {
+    let head_end = full.find('[').unwrap_or(full.len());
+    let start = full[..head_end].rfind(['.', '+']).map_or(0, |i| i + 1);
+    &full[start..]
+}
+
 /// The natives for non-virtual and static members.
 pub fn lookup(key: &str) -> Option<NativeEntry> {
     Some(match key {
@@ -268,18 +297,18 @@ pub fn replacement(key: &str) -> Option<NativeEntry> {
         "System.String::ToString()" => |_, a| Ok(a[0].clone()),
         "System.RuntimeType::get_Name()" => |rt, a| {
             let t = type_name_of(rt, &a[0])?;
-            let full = rt.ts.ty(t).name.to_string();
-            let short = full.rsplit(['.', '+']).next().unwrap_or(&full).to_string();
+            let full = clr_name(rt, t, false);
+            let short = simple_name(&full).to_string();
             rt.new_string(&short)
         },
         "System.RuntimeType::get_FullName()" | "System.RuntimeType::ToString()" => |rt, a| {
             let t = type_name_of(rt, &a[0])?;
-            let full = rt.ts.ty(t).name.to_string();
+            let full = clr_name(rt, t, true);
             rt.new_string(&full)
         },
         "System.RuntimeType::get_Namespace()" => |rt, a| {
             let t = type_name_of(rt, &a[0])?;
-            let full = rt.ts.ty(t).name.to_string();
+            let full = clr_name(rt, t, false);
             let outer = full.split('+').next().unwrap_or(&full);
             match outer.rsplit_once('.') {
                 Some((ns, _)) => rt.new_string(ns),
