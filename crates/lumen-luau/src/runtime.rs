@@ -49,6 +49,13 @@ pub struct Runtime {
     pub(crate) tuples: Vec<Vec<Value>>,
     /// Metatables of `#[class]` types exposed to Luau.
     pub(crate) class_meta: HashMap<TypeId, Gc<Obj>>,
+    /// Typed host state for `&State<T>` parameters ([`Runtime::put_state`]).
+    pub(crate) state: HashMap<TypeId, Box<dyn std::any::Any>>,
+    /// [`Runtime::set_interrupt`]: polled at loop safepoints; `None` costs nothing.
+    pub(crate) interrupt: Option<lumen_common::limits::InterruptHandle>,
+    /// [`Runtime::set_heap_limit`], and the slab bytes mapped when it was set.
+    pub(crate) heap: lumen_common::limits::HeapBudget,
+    pub(crate) slab_base: usize,
     /// `math.random`'s PCG32 state and stream.
     pub rng: (u64, u64),
     depth: u32,
@@ -150,6 +157,10 @@ impl Runtime {
             callee: None,
             tuples: Vec::new(),
             class_meta: HashMap::new(),
+            state: HashMap::new(),
+            interrupt: None,
+            heap: lumen_common::limits::HeapBudget::NONE,
+            slab_base: 0,
             rng: (0, 0),
             depth: 0,
             th: main,
@@ -193,6 +204,11 @@ impl Runtime {
         let mut rt = Runtime::bare();
         crate::stdlib::open_all(&mut rt);
         rt
+    }
+
+    /// Install the host state `&State<T>` / `&mut State<T>` parameters receive.
+    pub fn put_state<T: 'static>(&mut self, value: T) {
+        self.state.insert(TypeId::of::<T>(), Box::new(value));
     }
 
     pub fn get_global(&self, name: &str) -> Value {
@@ -406,5 +422,70 @@ impl Runtime {
     pub fn yield_with(&mut self, cont: Cont) {
         self.request_yield();
         self.yield_cont = Some(cont);
+    }
+}
+
+/// The error a script stopped by [`Runtime::set_interrupt`] fails with.
+pub const INTERRUPTED: &str = "interrupted";
+
+impl Runtime {
+    /// Stop the running script when `handle` is interrupted (from any thread): it fails with
+    /// [`INTERRUPTED`] (a `pcall` catches it, but the next safepoint raises it again while the
+    /// flag stays set). The flag is polled at loop backedges and bound native calls.
+    pub fn set_interrupt(&mut self, handle: lumen_common::limits::InterruptHandle) {
+        self.interrupt = Some(handle);
+    }
+
+    pub fn interrupt_handle(&self) -> Option<lumen_common::limits::InterruptHandle> {
+        self.interrupt.clone()
+    }
+
+    /// Cap the bytes the script may hold, measured from now (0 removes the cap): the shared
+    /// heap's slab chunks plus, when `ClassAlloc` is the global allocator, every allocation
+    /// this thread makes. Crossing it collects, then fails with "not enough memory".
+    pub fn set_heap_limit(&mut self, bytes: usize) {
+        self.heap = lumen_common::limits::HeapBudget::thread(bytes);
+        self.slab_base = crate::obj::slab_bytes();
+    }
+
+    /// Bytes counted against the heap limit: the larger of the object slabs mapped since the
+    /// limit was set (every GC object lives in them; exact without any allocator support) and
+    /// what this thread allocated through `ClassAlloc` when that is the global allocator (which
+    /// also sees string and table payloads, and may or may not see the slabs, by platform).
+    pub fn heap_used(&self) -> usize {
+        let slab = crate::obj::slab_bytes().saturating_sub(self.slab_base);
+        slab.max(self.heap.used().unwrap_or(0))
+    }
+
+    /// Whether an interrupt handle or a heap limit is set.
+    #[inline]
+    pub fn has_limits(&self) -> bool {
+        self.interrupt.is_some() || self.heap.is_set()
+    }
+
+    /// The safepoint poll: the interrupt, then the heap limit.
+    #[inline]
+    pub fn poll_limits(&mut self) -> LResult<()> {
+        if let Some(h) = &self.interrupt {
+            if h.is_interrupted() {
+                return Err(LuauError::thrown(Value::str(INTERRUPTED)));
+            }
+        }
+        if self.heap.is_set() {
+            return self.check_heap();
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_heap(&mut self) -> LResult<()> {
+        if self.heap_used() > self.heap.limit() {
+            self.gc_full();
+            if self.heap_used() > self.heap.limit() {
+                return Err(LuauError::thrown(Value::str("not enough memory")));
+            }
+        }
+        Ok(())
     }
 }

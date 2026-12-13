@@ -282,6 +282,11 @@ pub fn new_userdata(tag: u8, meta: Option<Gc<Obj>>, data: Box<dyn Any>) -> Value
     Value::Userdata(alloc(ObjKind::Userdata(Userdata { tag, meta, data })))
 }
 
+/// Bytes of slab chunks the current thread's heap has mapped.
+pub fn slab_bytes() -> usize {
+    LuauHeap::with(|s| s.heap.chunk_count() * lumen_vm::heap::CHUNK_BYTES)
+}
+
 /// Live objects in the current thread's heap.
 pub fn live_objects() -> i64 {
     LuauHeap::with(|s| s.heap.live_objects())

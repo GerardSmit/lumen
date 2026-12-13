@@ -473,7 +473,12 @@ pub(super) fn dispatch<L: Lang>(
                     if (*proto!()).tier.backedge_due(|| eager(lang)) {
                         save!(pc!());
                         if L::SAFEPOINTS {
-                            tri!(safepoint(lang, th, pc!()));
+                            // Already at the loop header, which may be pc 0: blame the header, not the
+                            // instruction before the pc as `tri!` does.
+                            if let Err(e) = safepoint(lang, th, pc!()) {
+                                pending = Some((e, (*proto!()).insn_start(pc!()), true));
+                                continue 'outer;
+                            }
                         }
                         let k = backedge_hook(lang, th, &*proto!(), pc!());
                         if k != 0 {
