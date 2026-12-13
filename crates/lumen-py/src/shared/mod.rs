@@ -1,7 +1,7 @@
 //! Python on the shared register bytecode, dispatch loop and JIT (`lumen_vm::bytecode`).
 //!
-//! Behind cargo feature `shared-loop`, selected at run time with `LUMEN_PY_LOOP=shared` (unset
-//! or `legacy`: the legacy interpreter, unchanged). A function's code is translated on its first
+//! Behind cargo feature `shared-loop` (on by default); `LUMEN_PY_LOOP=legacy` selects the legacy
+//! interpreter, unchanged, at run time. A function's code is translated on its first
 //! call ([`translate`]); code that does not translate keeps running on the legacy interpreter,
 //! and `LUMEN_PY_LOOP_LOG=1` prints why. See docs/lumen-vm.md, "Python on the shared loop".
 //!
@@ -90,7 +90,7 @@ impl PyProto {
 /// Whether Python runs on the shared loop: unless `LUMEN_PY_LOOP=legacy`.
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LUMEN_PY_LOOP").as_deref() == Ok("shared"))
+    *ON.get_or_init(|| std::env::var("LUMEN_PY_LOOP").as_deref() != Ok("legacy"))
 }
 
 fn log_on() -> bool {
