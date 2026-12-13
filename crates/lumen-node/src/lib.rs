@@ -144,6 +144,24 @@ mod node_bindings {
             .unwrap_or(Value::Undefined)
     }
 
+    /// `() -> string | undefined` — the loaded GNU libc's version, for the diagnostic report
+    /// header (native-addon loaders tell glibc from musl by it). `undefined` on every target that is
+    /// not Linux with glibc.
+    #[op(name = "glibcVersionRuntime")]
+    pub fn glibc_version_runtime() -> Option<String> {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            // SAFETY: glibc returns a non-null pointer to its static, NUL-terminated version
+            // string, valid for the life of the process.
+            let version = unsafe { std::ffi::CStr::from_ptr(libc::gnu_get_libc_version()) };
+            Some(version.to_string_lossy().into_owned())
+        }
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        {
+            None
+        }
+    }
+
     /// `__node.fsBinding()`: a fresh object holding every fs op (called once by fs.js).
     #[op(name = "fsBinding")]
     pub fn fs_binding(ctx: &mut Ctx) -> Result<Value, Value> {
