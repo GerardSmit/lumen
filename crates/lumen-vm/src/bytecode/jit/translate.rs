@@ -8,7 +8,7 @@ use lumen_codegen::{
 use super::analyze::{self, Analysis, Assume, Kind, RegSet};
 use super::helpers::{self, arith_index};
 use super::layout::{layout, Layout};
-use super::{off, ExtJit, Int32Op, IntDivSpec, IntRound, JitSpec, Truth, EXIT_DONE, EXIT_SUSPEND, STATUS_SUSPEND};
+use super::{off, ExtJit, FloatMod, Int32Op, IntDivSpec, IntRound, JitSpec, Truth, EXIT_DONE, EXIT_SUSPEND, STATUS_SUSPEND};
 use crate::bytecode::insn::Insn;
 use crate::bytecode::op::{ArithOp, CmpOp, Op, CMP_NEGATE};
 use crate::bytecode::{Lang, Proto};
@@ -499,6 +499,34 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.brif(ok, cont, &[], bad, &[]);
         self.fb.switch_to_block(bad);
         self.fb.mark_cold();
+        self.exit(pc, EXIT_RESUME);
+        self.guarded.push(pc as u32);
+        self.fb.switch_to_block(cont);
+    }
+    /// Whether `op` into its own left operand (`R(a) = R(a) +/- R(c) / K(c)` on unboxed integers)
+    /// can restore that operand from the result: `Some(true)` for an add.
+    fn undoable(&self, op: Op, a: usize, b: usize, c: usize) -> Option<bool> {
+        let add = match op {
+            Op::Add | Op::AddK => true,
+            Op::Sub | Op::SubK => false,
+            _ => return None,
+        };
+        let unboxed = a == b && self.kind(b) == Kind::Int && self.def_kind(a) == Kind::Int;
+        (unboxed && (analyze::is_k(op) || c != b)).then_some(add)
+    }
+    /// [`Self::deopt_unless`] for `z = R(r) +/- y` (`add`: a sum) that overwrites `R(r)`: the exit
+    /// recomputes the old `R(r)` from `z` on the cold path, so the old value is dead once the
+    /// operation has run and `z` can take its register.
+    fn deopt_unless_undo(&mut self, ok: V, pc: usize, r: usize, z: V, y: V, add: bool) {
+        let cont = self.fb.create_block();
+        let bad = self.fb.create_block();
+        self.fb.brif(ok, cont, &[], bad, &[]);
+        self.fb.switch_to_block(bad);
+        self.fb.mark_cold();
+        if let Some(var) = self.var(r) {
+            let old = self.fb.binary(if add { BinaryOp::Isub } else { BinaryOp::Iadd }, z, y);
+            self.fb.def_var(var, old);
+        }
         self.exit(pc, EXIT_RESUME);
         self.guarded.push(pc as u32);
         self.fb.switch_to_block(cont);
@@ -1368,15 +1396,10 @@ impl<L: Lang> Tr<'_, '_, L> {
                         _ => return Err(format!("{aop:?} is not an IEEE operation")),
                     };
                     self.fb.binary(bop, x, y)
+                } else if let (ArithOp::Mod, Some(fm)) = (aop, self.spec.float_mod) {
+                    self.float_mod(pc, fm, x, y)
                 } else {
-                    let flags = MemFlags::new(AliasClass::FRAME);
-                    self.fb.store_with(MemKind::F64, self.frame, x, off::SCRATCH, flags);
-                    self.fb.store_with(MemKind::F64, self.frame, y, off::SCRATCH + 8, flags);
-                    let f = self.helper(helpers::h_num::<L> as helpers::H1<L> as usize, &[PTR, Type::I32], Some(Type::I32));
-                    let opv = self.i32c(arith_index(aop) as i64);
-                    let ok = self.fb.call_fn(f, &[self.frame, opv])[0];
-                    self.deopt_unless(ok, pc);
-                    self.fb.load_with(MemKind::F64, self.frame, off::SCRATCH, flags)
+                    self.num_helper(pc, aop, x, y)
                 };
                 self.store_num(a, z)?;
             }
@@ -1706,7 +1729,10 @@ impl<L: Lang> Tr<'_, '_, L> {
         let (z, ov) = self.checked_i64(cop, l, r);
         let one = self.i32c(1);
         let ok = self.fb.binary(BinaryOp::Bxor, ov, one);
-        self.deopt_unless(ok, pc);
+        match self.undoable(op, a, b, c) {
+            Some(add) => self.deopt_unless_undo(ok, pc, a, z, r, add),
+            None => self.deopt_unless(ok, pc),
+        }
         self.store_int(a, z)
     }
 
@@ -1766,9 +1792,69 @@ impl<L: Lang> Tr<'_, '_, L> {
             });
         }
         if let Some(ok) = ok {
-            self.deopt_unless(ok, pc);
+            match self.undoable(op, a, b, c) {
+                Some(add) => self.deopt_unless_undo(ok, pc, a, z, y, add),
+                None => self.deopt_unless(ok, pc),
+            }
         }
         self.store_int(a, z)
+    }
+
+    /// `Lang::arith_num(aop, x, y)` through the helper; a `None` resumes the interpreter at `pc`.
+    fn num_helper(&mut self, pc: usize, aop: ArithOp, x: V, y: V) -> V {
+        let flags = MemFlags::new(AliasClass::FRAME);
+        self.fb.store_with(MemKind::F64, self.frame, x, off::SCRATCH, flags);
+        self.fb.store_with(MemKind::F64, self.frame, y, off::SCRATCH + 8, flags);
+        let f = self.helper(helpers::h_num::<L> as helpers::H1<L> as usize, &[PTR, Type::I32], Some(Type::I32));
+        let opv = self.i32c(arith_index(aop) as i64);
+        let ok = self.fb.call_fn(f, &[self.frame, opv])[0];
+        self.deopt_unless(ok, pc);
+        self.fb.load_with(MemKind::F64, self.frame, off::SCRATCH, flags)
+    }
+
+    /// `x % y` on floats per [`FloatMod`] (`JitSpec::float_mod`), as F64.
+    fn float_mod(&mut self, pc: usize, fm: FloatMod, x: V, y: V) -> V {
+        if fm == FloatMod::Floored {
+            let q = self.fb.binary(BinaryOp::Fdiv, x, y);
+            let f = self.fb.unary(UnaryOp::Floor, q);
+            let p = self.fb.binary(BinaryOp::Fmul, f, y);
+            return self.fb.binary(BinaryOp::Fsub, x, p);
+        }
+        // Operands that are integers of magnitude at most 2^53 (so `Srem` is `fmod` exactly) take
+        // the integer remainder; a zero result has the dividend's sign. Everything else (fractions,
+        // NaN, infinities, a zero divisor) is the helper's.
+        let xi = self.fb.convert(ConvOp::ToSintSat, Type::I64, x);
+        let yi = self.fb.convert(ConvOp::ToSintSat, Type::I64, y);
+        let xb = self.fb.convert(ConvOp::FromSint, Type::F64, xi);
+        let yb = self.fb.convert(ConvOp::FromSint, Type::F64, yi);
+        let zero = self.i64c(0);
+        let mut ok = self.fb.fcmp(FloatCC::Eq, xb, x);
+        let yexact = self.fb.fcmp(FloatCC::Eq, yb, y);
+        let xr = self.num_int_range(xi);
+        let yr = self.num_int_range(yi);
+        let ynz = self.fb.icmp(IntCC::Ne, yi, zero);
+        for c in [yexact, xr, yr, ynz] {
+            ok = self.fb.binary(BinaryOp::Band, ok, c);
+        }
+        let fast = self.fb.create_block();
+        let slow = self.fb.create_block();
+        let join = self.fb.create_block();
+        let res = self.fb.append_block_param(join, Type::F64);
+        self.fb.brif(ok, fast, &[], slow, &[]);
+        self.fb.switch_to_block(fast);
+        let r = self.fb.binary(BinaryOp::Srem, xi, yi);
+        let rf = self.fb.convert(ConvOp::FromSint, Type::F64, r);
+        let z0 = self.fb.f64const(0.0);
+        let signed_zero = self.fb.binary(BinaryOp::Fcopysign, z0, x);
+        let is_zero = self.fb.icmp(IntCC::Eq, r, zero);
+        let z = self.fb.select(is_zero, signed_zero, rf);
+        self.fb.jump(join, &[z]);
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        let z = self.num_helper(pc, ArithOp::Mod, x, y);
+        self.fb.jump(join, &[z]);
+        self.fb.switch_to_block(join);
+        res
     }
 
     /// Integer `Mod` or quotient (`JitSpec::int_div`); a zero divisor or `MIN / -1` deopts.

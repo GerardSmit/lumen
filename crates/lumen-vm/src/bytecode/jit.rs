@@ -148,6 +148,8 @@ pub struct JitSpec {
     pub num_ints: bool,
     /// Integer division native code does inline (with [`JitSpec::int_tag`]).
     pub int_div: Option<IntDivSpec>,
+    /// What `Lang::arith_num` of `Mod` computes, if native code can do it inline.
+    pub float_mod: Option<FloatMod>,
     /// Float vectors held inline in the value, whose arithmetic native code does as SIMD.
     pub vector: Option<VecSpec>,
 }
@@ -196,6 +198,17 @@ impl IntDivSpec {
     pub fn covers(&self, op: Op) -> bool {
         ArithOp::of(op).is_some_and(|a| a == ArithOp::Mod || a == self.div)
     }
+}
+
+/// The float remainder `Lang::arith_num` computes for `Mod` ([`JitSpec::float_mod`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloatMod {
+    /// C `fmod` (JavaScript `%`): the result takes the dividend's sign, a zero divisor, an
+    /// infinite dividend or a NaN gives NaN, and an infinite divisor gives the dividend. Native
+    /// code computes it inline for integral operands within 2^53 and calls the helper otherwise.
+    Fmod,
+    /// `a - floor(a / b) * b` in IEEE arithmetic (Luau `%`), with no special cases.
+    Floored,
 }
 
 /// Inline float vectors ([`JitSpec::vector`]): a value with tag `tag` is four `f32` lanes over its

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
 
-use lumen_vm::bytecode::jit::{CallSpec, CellSpec, JitMode, JitSpec, RcSpec, Truth};
+use lumen_vm::bytecode::jit::{CallSpec, CellSpec, FloatMod, JitMode, JitSpec, RcSpec, Truth};
 use lumen_vm::bytecode::*;
 use lumen_vm::exec::{Coroutine, FramePool, IcSlot, Suspend};
 use lumen_vm::value::VmValue;
@@ -257,8 +257,22 @@ impl Lang for Toy {
         int_tag: if TOY_INT { Some(9) } else { None },
         num_ints: !TOY_INT,
         int_div: None,
+        float_mod: Some(FloatMod::Fmod),
         vector: None,
     });
+
+    #[inline(always)]
+    fn arith_num(op: ArithOp, a: f64, b: f64) -> Option<f64> {
+        Some(match op {
+            ArithOp::Add => a + b,
+            ArithOp::Sub => a - b,
+            ArithOp::Mul => a * b,
+            ArithOp::Div => a / b,
+            ArithOp::IDiv => (a / b).floor(),
+            ArithOp::Mod => a % b,
+            ArithOp::Pow => a.powf(b),
+        })
+    }
 
     #[inline(always)]
     fn jit_mode(&self) -> JitMode {

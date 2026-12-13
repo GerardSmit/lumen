@@ -3213,3 +3213,126 @@ fn forwarding_passes_stores_to_another_heap_part() {
         assert_eq!(run(&f, &mut licm_env(), &[8, 32]).unwrap(), want);
     }
 }
+
+/// `fn(ctx, x, y) -> f64`: float `%` for integral operands of magnitude at most 2^53 and a
+/// nonzero divisor (the remainder keeps the dividend's sign, zero included), else 1234.5.
+pub(crate) fn fmod_fast_path_function() -> Function {
+    let mut f = Function::new(
+        "fmod_fast",
+        Signature::new(vec![Type::I64, Type::F64, Type::F64], vec![Type::F64]),
+    );
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let p = b.block_params(entry).to_vec();
+    let (x, y) = (p[1], p[2]);
+    let xi = b.convert(ConvOp::ToSintSat, Type::I64, x);
+    let yi = b.convert(ConvOp::ToSintSat, Type::I64, y);
+    let xb = b.convert(ConvOp::FromSint, Type::F64, xi);
+    let yb = b.convert(ConvOp::FromSint, Type::F64, yi);
+    let zero = b.iconst(Type::I64, 0);
+    let lim = b.iconst(Type::I64, 1 << 53);
+    let top = b.iconst(Type::I64, 1 << 54);
+    let mut ok = b.fcmp(FloatCC::Eq, xb, x);
+    let mut checks = vec![b.fcmp(FloatCC::Eq, yb, y)];
+    for i in [xi, yi] {
+        let t = b.binary(BinaryOp::Iadd, i, lim);
+        checks.push(b.icmp(IntCC::Ule, t, top));
+    }
+    checks.push(b.icmp(IntCC::Ne, yi, zero));
+    for c in checks {
+        ok = b.binary(BinaryOp::Band, ok, c);
+    }
+    let (fast, slow, join) = (b.create_block(), b.create_block(), b.create_block());
+    let res = b.append_block_param(join, Type::F64);
+    b.brif(ok, fast, &[], slow, &[]);
+    b.switch_to_block(fast);
+    let r = b.binary(BinaryOp::Srem, xi, yi);
+    let rf = b.convert(ConvOp::FromSint, Type::F64, r);
+    let z0 = b.f64const(0.0);
+    let signed_zero = b.binary(BinaryOp::Fcopysign, z0, x);
+    let is_zero = b.icmp(IntCC::Eq, r, zero);
+    let z = b.select(is_zero, signed_zero, rf);
+    b.jump(join, &[z]);
+    b.switch_to_block(slow);
+    let sentinel = b.f64const(FMOD_SENTINEL);
+    b.jump(join, &[sentinel]);
+    b.switch_to_block(join);
+    b.ret(&[res]);
+    b.seal_all_blocks();
+    b.finish();
+    verify::verify(&f).unwrap();
+    f
+}
+
+pub(crate) const FMOD_SENTINEL: f64 = 1234.5;
+
+/// Operands for [`fmod_fast_path_function`]: signed zeros, both signs, fractions, the 2^53
+/// boundary, values that saturate the conversion, NaN and infinities.
+pub(crate) fn fmod_operands() -> Vec<f64> {
+    let two53 = 9007199254740992.0f64;
+    vec![
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        2.0,
+        -2.0,
+        3.0,
+        -3.0,
+        7.0,
+        -7.0,
+        10.0,
+        0.5,
+        -0.5,
+        5.5,
+        1e-300,
+        4503599627370497.0,
+        two53 - 1.0,
+        two53,
+        -two53,
+        two53 * 2.0,
+        2f64.powi(63),
+        -2f64.powi(63),
+        2f64.powi(64),
+        1e300,
+        f64::MAX,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ]
+}
+
+/// What [`fmod_fast_path_function`] returns, as bits.
+pub(crate) fn fmod_expected(x: f64, y: f64) -> u64 {
+    let int = |v: f64| v.trunc() == v && v.abs() <= 9007199254740992.0;
+    if int(x) && int(y) && y != 0.0 {
+        (x % y).to_bits()
+    } else {
+        FMOD_SENTINEL.to_bits()
+    }
+}
+
+#[test]
+fn float_mod_fast_path_matches_fmod_in_the_interpreter() {
+    let f = fmod_fast_path_function();
+    let mut opt = f.clone();
+    opt::optimize(&mut opt);
+    verify::verify(&opt).unwrap();
+    for func in [&f, &opt] {
+        for &x in &fmod_operands() {
+            for &y in &fmod_operands() {
+                let got = run(func, &mut env(), &[0, x.to_bits(), y.to_bits()]).unwrap()[0];
+                assert_eq!(got, fmod_expected(x, y), "{x:?} % {y:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn float_mod_fast_path_compiles_on_every_backend() {
+    let mut f = fmod_fast_path_function();
+    opt::optimize(&mut f);
+    aarch64::compile(&f, &aarch64::Config::host(None)).unwrap();
+    let module = wasm::compile_module(&[f], &wasm::Config::default(), |_| None).unwrap();
+    assert!(!module.is_empty());
+}

@@ -125,6 +125,7 @@ impl Lang for Interp {
         int_tag: Some(5),
         num_ints: false,
         int_div: Some(IntDivSpec { div: ArithOp::IDiv, round: IntRound::Floor }),
+        float_mod: None,
         vector: None,
     });
 

@@ -654,3 +654,88 @@ fn poll_bits_reach_native_loops() {
         }
     }
 }
+
+fn mod_proto(k: Option<f64>) -> Value {
+    let mut b = Builder::<Toy>::new("mod", 2, false);
+    match k {
+        Some(k) => {
+            let kc = b.konst(num(k));
+            b.abc(Op::ModK, 2, 0, kc as u8);
+        }
+        None => b.abc(Op::Mod, 2, 0, 1),
+    }
+    b.abc(Op::Return, 2, 2, 0);
+    func(build(b))
+}
+
+fn same_bits(x: &Result<Vec<Value>, Value>, y: &Result<Vec<Value>, Value>) -> bool {
+    match (x, y) {
+        (Ok(a), Ok(b)) => match (a.as_slice(), b.as_slice()) {
+            ([Value::Num(p)], [Value::Num(q)]) => (p.is_nan() && q.is_nan()) || p.to_bits() == q.to_bits(),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Float `%` in native code is `fmod` to the bit: signed zeros, NaN, infinities, fractions and
+/// operands past 2^53 all agree with the interpreter and with Rust's `%`.
+#[test]
+fn float_mod_matches_fmod_to_the_bit() {
+    let two53 = 9007199254740992.0f64;
+    let vals = [
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        2.0,
+        -2.0,
+        3.0,
+        -3.0,
+        7.0,
+        -7.0,
+        10.0,
+        0.5,
+        -0.5,
+        5.5,
+        -5.5,
+        1e-300,
+        -1e-300,
+        4503599627370497.0,
+        two53 - 1.0,
+        two53,
+        -two53,
+        two53 * 2.0,
+        2f64.powi(63),
+        -2f64.powi(63),
+        2f64.powi(64),
+        1e15 + 0.5,
+        1e300,
+        -1e300,
+        f64::MAX,
+        f64::MIN_POSITIVE,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ];
+    let (mut on, mut off) = (toy(JitMode::Eager), toy(JitMode::Off));
+    let (f_on, f_off) = (mod_proto(None), mod_proto(None));
+    for &a in &vals {
+        for &b in &vals {
+            let args = [num(a), num(b)];
+            let (x, y) = (run_fn(&mut on, f_on.clone(), &args), run_fn(&mut off, f_off.clone(), &args));
+            assert!(same_bits(&x, &y), "{a:?} % {b:?}: {x:?} vs {y:?}");
+            assert!(same_bits(&x, &Ok(vec![num(a % b)])), "{a:?} % {b:?}: {x:?} vs {:?}", a % b);
+        }
+    }
+    assert!(proto_of(&f_on).jit.has_code());
+    for k in [1.0, -1.0, 3.0, -3.0, 0.0, -0.0, 2.5, 360.0, two53, f64::INFINITY, f64::NAN] {
+        let (g_on, g_off) = (mod_proto(Some(k)), mod_proto(Some(k)));
+        for &a in &vals {
+            let args = [num(a), num(0.0)];
+            let (x, y) = (run_fn(&mut on, g_on.clone(), &args), run_fn(&mut off, g_off.clone(), &args));
+            assert!(same_bits(&x, &y), "{a:?} % K {k:?}: {x:?} vs {y:?}");
+            assert!(same_bits(&x, &Ok(vec![num(a % k)])), "{a:?} % K {k:?}: {x:?}");
+        }
+    }
+}

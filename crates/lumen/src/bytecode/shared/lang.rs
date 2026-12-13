@@ -143,6 +143,7 @@ impl Lang for JsLang {
         int_tag: None,
         num_ints: true,
         int_div: None,
+        float_mod: Some(lumen_vm::bytecode::jit::FloatMod::Fmod),
         vector: None,
     });
 
