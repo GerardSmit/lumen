@@ -43,7 +43,12 @@ impl Interp {
             return Err(self.new_exc_str("RecursionError", "maximum recursion depth exceeded"));
         }
         match &o.kind {
-            Kind::Function(_) => {
+            Kind::Function(_f) => {
+                #[cfg(feature = "shared-loop")]
+                let (args, kw) = match self.try_call_shared(_f, args, kw) {
+                    Ok(r) => return r,
+                    Err(back) => back,
+                };
                 let frame = self.bind_frame(o, args, kw)?;
                 self.run_frame(frame)
             }
@@ -54,7 +59,12 @@ impl Interp {
                 a.extend(args);
                 if let Value::Obj(fo) = func {
                     match &fo.kind {
-                        Kind::Function(_) => {
+                        Kind::Function(_f) => {
+                            #[cfg(feature = "shared-loop")]
+                            let (a, kw) = match self.try_call_shared(_f, a, kw) {
+                                Ok(r) => return r,
+                                Err(back) => back,
+                            };
                             let frame = self.bind_frame(fo, a, kw)?;
                             return self.run_frame(frame);
                         }
@@ -106,9 +116,15 @@ impl Interp {
     pub(crate) fn call_inline_plain(
         &mut self,
         f: &Value,
-        mut args: Vec<Value>,
+        args: Vec<Value>,
         kw: Vec<(Obj, Value)>,
     ) -> R<bool> {
+        #[cfg(feature = "shared-loop")]
+        let (args, kw) = match self.inline_shared(f, args, kw) {
+            Ok(done) => return done,
+            Err(back) => back,
+        };
+        let mut args = args;
         if let Value::Obj(o) = f {
             match &o.kind {
                 Kind::Function(_) => {
@@ -131,6 +147,42 @@ impl Interp {
             crate::builtins::signalm::check(self)?;
         }
         Ok(false)
+    }
+
+    /// `call_inline_plain` of a function that runs on the shared loop: its result is pushed.
+    #[cfg(feature = "shared-loop")]
+    fn inline_shared(&mut self, f: &Value, args: Vec<Value>, kw: Vec<(Obj, Value)>) -> Result<R<bool>, (Vec<Value>, Vec<(Obj, Value)>)> {
+        if !crate::shared::enabled() {
+            return Err((args, kw));
+        }
+        let Value::Obj(o) = f else { return Err((args, kw)) };
+        let r = match &o.kind {
+            Kind::Function(func) => self.try_call_shared(func, args, kw),
+            Kind::Method(Value::Obj(fo), this) => match &fo.kind {
+                Kind::Function(func) if func.shared.ready().is_some() => {
+                    let mut a = Vec::with_capacity(args.len() + 1);
+                    a.push(this.clone());
+                    a.extend(args);
+                    match self.try_call_shared(func, a, kw) {
+                        Ok(r) => Ok(r),
+                        Err((mut a, kw)) => {
+                            a.remove(0);
+                            Err((a, kw))
+                        }
+                    }
+                }
+                _ => Err((args, kw)),
+            },
+            _ => Err((args, kw)),
+        };
+        match r {
+            Ok(Ok(v)) => {
+                self.frames.last_mut().unwrap().stack.push(v);
+                Ok(Ok(false))
+            }
+            Ok(Err(e)) => Ok(Err(e)),
+            Err(back) => Err(back),
+        }
     }
 
     fn start_frame(&mut self, frame: Frame) -> R<bool> {
@@ -183,6 +235,21 @@ impl Interp {
             Some(func_obj.clone()),
             &func.closure,
         );
+        self.bind_into(func, &code, args, kw, &mut frame.locals)?;
+        Ok(frame)
+    }
+
+    /// Binds a call's arguments to the parameters of `func` (running `code`): `locals` (at least
+    /// the parameter count long, all `None`) receives them in `varnames` order, defaults
+    /// filled in; arity errors are raised as `TypeError`.
+    pub(crate) fn bind_into(
+        &mut self,
+        func: &Function,
+        code: &Code,
+        args: Vec<Value>,
+        kw: Vec<(Obj, Value)>,
+        locals: &mut [Option<Value>],
+    ) -> R<()> {
         let argcount = code.argcount as usize;
         let kwonly = code.kwonly as usize;
         let has_varargs = code.has(CO_VARARGS);
@@ -191,7 +258,7 @@ impl Interp {
         let mut extra: Vec<Value> = Vec::new();
         for (i, a) in args.into_iter().enumerate() {
             if i < argcount {
-                frame.locals[i] = Some(a);
+                locals[i] = Some(a);
             } else {
                 extra.push(a);
             }
@@ -221,12 +288,12 @@ impl Interp {
         }
         let mut kwdict: Option<Obj> = None;
         if has_varargs {
-            frame.locals[argcount + kwonly] = Some(Value::tuple(extra));
+            locals[argcount + kwonly] = Some(Value::tuple(extra));
         }
         if has_varkw {
             let idx = argcount + kwonly + has_varargs as usize;
             let d = Object::new(Kind::Dict(RefCell::new(PyDict::new())));
-            frame.locals[idx] = Some(Value::Obj(d.clone()));
+            locals[idx] = Some(Value::Obj(d.clone()));
             kwdict = Some(d);
         }
         let posonly = code.posonly as usize;
@@ -241,14 +308,14 @@ impl Interp {
             }
             match slot {
                 Some(i) => {
-                    if frame.locals[i].is_some() {
+                    if locals[i].is_some() {
                         let name = func.qualname.borrow().to_string();
                         return Err(self.new_exc_str(
                             "TypeError",
                             &format!("{}() got multiple values for argument '{}'", name, kname),
                         ));
                     }
-                    frame.locals[i] = Some(v);
+                    locals[i] = Some(v);
                 }
                 None => match &kwdict {
                     Some(d) => {
@@ -274,9 +341,9 @@ impl Interp {
         let first_default = argcount - defaults.len().min(argcount);
         let mut missing: Vec<String> = Vec::new();
         for i in 0..argcount {
-            if frame.locals[i].is_none() {
+            if locals[i].is_none() {
                 if i >= first_default {
-                    frame.locals[i] = Some(defaults[i - first_default].clone());
+                    locals[i] = Some(defaults[i - first_default].clone());
                 } else {
                     missing.push(code.varnames[i].to_string());
                 }
@@ -299,10 +366,10 @@ impl Interp {
             let kwd = func.kwdefaults.borrow();
             let mut missing: Vec<String> = Vec::new();
             for i in argcount..argcount + kwonly {
-                if frame.locals[i].is_none() {
+                if locals[i].is_none() {
                     let n = &code.varnames[i];
                     match kwd.iter().find(|(k, _)| k.as_str_kind() == Some(&**n)) {
-                        Some((_, v)) => frame.locals[i] = Some(v.clone()),
+                        Some((_, v)) => locals[i] = Some(v.clone()),
                         None => missing.push(n.to_string()),
                     }
                 }
@@ -321,11 +388,25 @@ impl Interp {
                 ));
             }
         }
-        Ok(frame)
+        Ok(())
     }
 
     pub fn make_function(
         &mut self,
+        code: Value,
+        closure: Option<Value>,
+        ann: Option<Value>,
+        kwd: Option<Value>,
+        defaults: Option<Value>,
+    ) -> R<Value> {
+        let globals = self.cur_globals().expect("make_function runs in a frame");
+        self.make_function_in(globals, code, closure, ann, kwd, defaults)
+    }
+
+    /// [`Interp::make_function`] with explicit globals.
+    pub fn make_function_in(
+        &mut self,
+        globals: Obj,
         code: Value,
         closure: Option<Value>,
         ann: Option<Value>,
@@ -343,7 +424,6 @@ impl Interp {
             },
             _ => return Err(self.new_exc_str("SystemError", "MakeFunction expects a code object")),
         };
-        let globals = self.frames.last().unwrap().globals.clone();
         let closure: Vec<Obj> = match closure {
             Some(c) => c
                 .tuple_items()
@@ -381,6 +461,8 @@ impl Interp {
             closure,
             annotations: RefCell::new(annotations),
             type_params: RefCell::new(None),
+            #[cfg(feature = "shared-loop")]
+            shared: Default::default(),
         };
         Ok(Value::Obj(Object::new(Kind::Function(Box::new(f)))))
     }

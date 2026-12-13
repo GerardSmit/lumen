@@ -791,6 +791,20 @@ fn retire<L: Lang>(p: &Proto<L>, why: &str) {
     p.tier.retired(p.jit.compiles.get(), false);
 }
 
+/// A debugger patched `p` or switches its entries to a twin: drop its native code and keep it
+/// interpreted, its entries reaching the entry hook (`FS_PENDING`; compiles skip it).
+pub(super) fn debug_lock<L: Lang>(p: &Proto<L>) {
+    retire(p, "debugger");
+    p.jit.pending.replace(None);
+    p.tier.generation.set(p.tier.generation.get().wrapping_add(1));
+    p.tier.fstate.set(FS_PENDING);
+}
+
+/// The debugger is done with `p`.
+pub(super) fn debug_unlock<L: Lang>(p: &Proto<L>) {
+    p.tier.fstate.set(FS_COLD);
+}
+
 /// Translate `p` and compile it (here, or on the background thread). `header`: the loop header
 /// whose backedge asked (its live registers' current values pick their kinds).
 fn compile<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, header: Option<usize>) {
@@ -801,6 +815,9 @@ fn compile<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, header: Opti
 
 /// [`compile`] with the registers' current values given.
 fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: Option<usize>) {
+    if p.debug.locked() {
+        return;
+    }
     let j = &p.jit;
     if j.compiles.get() >= MAX_COMPILES {
         p.tier.fstate.set(FS_DEAD);
@@ -917,7 +934,7 @@ fn install<L: Lang>(
             if let Some(old) = old {
                 p.jit.old.borrow_mut().push(old);
             }
-            if !p.vararg {
+            if !p.vararg && !p.bind {
                 p.jit.dconsts.set(p.consts.as_ptr() as usize);
                 p.jit.dentry.set(l.entry);
             }

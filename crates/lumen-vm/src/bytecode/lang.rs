@@ -135,6 +135,8 @@ pub enum VmError<'a, V> {
 /// Where a thrown value passes ([`Lang::throw_at`]).
 pub struct Site<'a, L: Lang> {
     pub proto: &'a Proto<L>,
+    /// The function the frame runs.
+    pub closure: &'a Closure<L>,
     /// The instruction (for a caller: its call instruction).
     pub pc: usize,
     /// The frame's own instruction raised it (as opposed to a callee frame it passed up from).
@@ -464,6 +466,17 @@ pub trait Lang: Sized + 'static {
     fn frame_leave(&mut self, th: &mut Thread<Self>, ret: Option<(usize, usize)>) {
         let _ = (th, ret);
     }
+    /// Calls of bytecode functions may need their arguments bound ([`Lang::bind_args`]).
+    const BIND_ARGS: bool = false;
+    /// Bind the `call.nargs` arguments of a call of closure `c` (at slots `call.first()..`, the
+    /// top just past them) to exactly `c.proto.nparams` parameter values in the same slots:
+    /// defaults, packed rest arguments, arity errors (Python). Only called with
+    /// [`Lang::BIND_ARGS`], when the prototype asks for it ([`Proto::bind`]) or the argument
+    /// count is not `nparams`; the frame is not pushed yet.
+    fn bind_args(&mut self, th: &mut Thread<Self>, c: &Closure<Self>, call: NativeCall) -> Result<(), Self::Value> {
+        let _ = (th, c, call);
+        Ok(())
+    }
 
     // ---- generic for --------------------------------------------------------------------
 
@@ -486,6 +499,37 @@ pub trait Lang: Sized + 'static {
     fn ext_len(op: u8, word: u32) -> usize {
         let _ = (op, word);
         1
+    }
+    /// The auxiliary word (1 or 2) of extension instruction `insn` that holds an absolute pc it
+    /// may continue at (`ExtFlow::Jump`), for [`instrument`](super::instrument) to relocate.
+    fn ext_target_aux(insn: &Insn) -> Option<usize> {
+        let _ = insn;
+        None
+    }
+    /// The language's one-word trap instruction (an extension op whose [`Lang::ext`] arm calls
+    /// [`debug::trap_op`](super::debug::trap_op)): debugging twins carry it before line starts.
+    /// `None`: no stepping or tracing (breakpoints and inspection still work).
+    const DEBUG_TRAP: Option<u32> = None;
+    /// The language data of a debugging twin of `p` (only with [`Lang::DEBUG_TRAP`]); `map` takes
+    /// `p`'s pcs to the twin's (see [`instrument`](super::instrument::instrument)).
+    fn twin_data(p: &Proto<Self>, map: &[usize]) -> Self::ProtoData {
+        let _ = (p, map);
+        unreachable!("twin_data without DEBUG_TRAP")
+    }
+    /// Where the language keeps its debugger (see [`debug`](super::debug)); `None`: never debugged.
+    #[inline(always)]
+    fn debug_slot(&mut self) -> Option<&mut super::debug::DebugSlot<Self>> {
+        None
+    }
+    /// A value as the language displays it to a debugger.
+    fn debug_repr(&mut self, v: &Self::Value) -> String {
+        let _ = v;
+        String::from("?")
+    }
+    /// The children of a value a debugger's variables view expands (fields, elements).
+    fn debug_children(&mut self, v: &Self::Value) -> Vec<(String, Self::Value)> {
+        let _ = v;
+        Vec::new()
     }
     /// Run an extension instruction.
     fn ext(&mut self, th: &mut Thread<Self>, cx: ExtCtx<'_, Self>) -> Result<ExtFlow<Self::Value>, Self::Value> {
@@ -525,8 +569,8 @@ pub trait Lang: Sized + 'static {
     const SAFEPOINTS: bool = false;
     /// A loop backedge whose tier counter is due (about every thousand turns of a loop the
     /// interpreter runs, every `SAFEPOINT_BUDGET` turns of a native loop) with
-    /// [`Lang::SAFEPOINTS`], or any backedge while a bit of the thread's poll word is raised
-    /// ([`Thread::poll`], `exec::Poll`): collect, poll interrupts, debugger requests. The frame's
+    /// [`Lang::SAFEPOINTS`], or any backedge while `attn::POLL` is raised in
+    /// [`Thread::attention`] (consumed before the call): collect, poll interrupts. The frame's
     /// pc is the loop header, native code has written its registers back, and everything above
     /// the frame is free.
     fn safepoint(&mut self, th: &mut Thread<Self>) -> Result<(), Self::Value> {

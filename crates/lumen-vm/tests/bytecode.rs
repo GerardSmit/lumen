@@ -1141,3 +1141,47 @@ fn decoder_walks_instructions_for_a_jit() {
     assert_eq!(Op::from_u8(Op::Yield as u8), Some(Op::Yield));
     assert!(p.disassemble().contains("JumpIfLt 0"));
 }
+
+// ---- trap instrumentation ------------------------------------------------------------------
+
+#[test]
+fn instrumented_twin_traps_and_keeps_control_flow() {
+    // f(n, x): sum 1..n in a loop; if x == nil then sum = -1; return sum, i, traps.
+    let mut b = Builder::<Toy>::new("traced", 2, false);
+    b.load_int(4, 0).unwrap();
+    b.load_int(2, 0).unwrap();
+    b.load_int(3, 0).unwrap();
+    assert_eq!(b.pc(), 3);
+    b.ext(EXT_ADDI, 3, 3, 1);
+    b.abc(Op::Add, 2, 2, 3);
+    b.jump_to(Op::JumpIfLt, 3, Some(0), 3).unwrap();
+    assert_eq!(b.pc(), 7);
+    b.ext(EXT_JNIL, 1, 0, 0);
+    b.aux(11);
+    b.abc(Op::Return, 2, 4, 0);
+    b.word(Op::Nop as u32);
+    assert_eq!(b.pc(), 11);
+    b.load_int(2, -1).unwrap();
+    b.abc(Op::Return, 2, 4, 0);
+    let p = build(b);
+    // The trap counts into register 4.
+    let trap = lumen_vm::bytecode::insn::abc(EXT_ADDI, 4, 4, 1);
+    let mut seen = Vec::new();
+    let twin = lumen_vm::bytecode::instrument::instrument(
+        &p,
+        trap,
+        |pc, _| matches!(pc, 3 | 7 | 11),
+        |map| seen = map.to_vec(),
+    )
+    .unwrap();
+    assert_eq!(seen[3], 3);
+    assert_eq!(seen[7], 8);
+    assert_eq!(seen[11], 13);
+    assert_eq!(twin.code.len(), p.code.len() + 3);
+    let (plain, twin) = (func(p), func(Rc::new(twin)));
+    let mut toy = Toy::default();
+    let n = num(3.0);
+    assert_eq!(ok(&mut toy, &plain, &[n.clone(), num(1.0)]), vec![num(6.0), num(3.0), num(0.0)]);
+    assert_eq!(ok(&mut toy, &twin, &[n.clone(), num(1.0)]), vec![num(6.0), num(3.0), num(4.0)]);
+    assert_eq!(ok(&mut toy, &twin, &[n, Value::Nil]), vec![num(-1.0), num(3.0), num(5.0)]);
+}

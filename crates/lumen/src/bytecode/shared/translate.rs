@@ -46,6 +46,8 @@ pub(crate) mod ext {
     pub(crate) const NEW_PREP: u8 = BIT_END + 3;
     /// `ToPropKeyLocal` at the aux pc on the key `R(A)` (operands like [`OP`]).
     pub(crate) const TO_KEY: u8 = BIT_END + 4;
+    /// `debugger;`: stop in an attached debugger.
+    pub(crate) const DEBUGGER: u8 = BIT_END + 5;
 }
 
 /// The bitwise operators of [`ext::BIT`]`..`, in opcode order.
@@ -69,7 +71,7 @@ pub(crate) enum Mark {
 }
 
 /// The JS side of a translated prototype.
-pub(crate) struct Data {
+pub struct Data {
     /// The chunk this was translated from; it owns the prototype, so it outlives it.
     pub(crate) chunk: *const Chunk,
     /// Shared pc of each JS pc (and of the end).
@@ -351,6 +353,11 @@ pub(crate) fn translate(chunk: &Chunk) -> Result<Proto<JsLang>, Bail> {
         let to = t.pc_map[target] as usize;
         t.b.patch(l, to).map_err(|e| e.to_string())?;
     }
+    for (s, name) in chunk.slot_names.iter().enumerate().take(ns) {
+        if !name.is_empty() {
+            t.b.local(name, s as u8, 0, end as usize + 1, false);
+        }
+    }
     let mut marks = t.marks;
     marks.sort_unstable_by_key(|&(p, _)| p);
     let data = Data {
@@ -468,6 +475,7 @@ impl T<'_> {
                 self.b.abc(V::Move, top(2), top(1), 0);
             }
             Op::Pop => {}
+            Op::Debugger => self.ext(ext::DEBUGGER, 0, 0, 0, pc),
             Op::LoadLocal(s) => {
                 let dst = self.r(d);
                 if self.tdz[s as usize] {

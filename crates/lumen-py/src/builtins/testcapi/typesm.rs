@@ -372,6 +372,8 @@ pub mod typesm {
         };
         if let Kind::Function(target) = &f.kind {
             *target.code.borrow_mut() = replacement;
+            #[cfg(feature = "shared-loop")]
+            target.shared.invalidate();
         }
         Ok(())
     }

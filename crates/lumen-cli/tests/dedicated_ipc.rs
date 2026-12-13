@@ -1,5 +1,7 @@
-#![cfg(unix)]
+mod common;
+
 use std::process::Command;
+use std::time::Duration;
 
 #[test]
 fn dedicated_advanced_ipc_preserves_large_binary_graph_and_stdio_and_closes_cleanly() {
@@ -27,7 +29,7 @@ fn dedicated_advanced_ipc_preserves_large_binary_graph_and_stdio_and_closes_clea
       const child=spawn(process.execPath,[{}],{{stdio:['ignore','pipe','pipe','ipc'],serialization:'advanced'}});
       let stdout='',stderr='',received=false;
       child.stdout.on('data',b=>stdout+=b);child.stderr.on('data',b=>stderr+=b);
-      const timer=setTimeout(()=>{{child.kill('SIGKILL');throw new Error('IPC deadline')}},10000);
+      const timer=setTimeout(()=>{{child.kill('SIGKILL');throw new Error('IPC deadline')}},30000);
       child.on('error',e=>{{child.kill('SIGKILL');throw e}});
       const payload={{bytes:Buffer.alloc(262144,255),big:1n<<80n,set:new Set(['yes']),text:'☀️'.repeat(50000)}};
       payload.self=payload;
@@ -37,10 +39,9 @@ fn dedicated_advanced_ipc_preserves_large_binary_graph_and_stdio_and_closes_clea
         assert.equal(stdout.trim(),'separate stdout');assert.equal(received,true);assert.equal(child.connected,false);console.log('IPC verified')}});
       child.send(payload);
     "#,format!("{:?}",child.to_string_lossy()))).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
-        .arg(&parent)
-        .output()
-        .expect("run IPC fixture");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lumen-cli"));
+    command.arg(&parent);
+    let output = common::output_within(command, Duration::from_secs(60));
     let _ = std::fs::remove_dir_all(dir);
     assert!(
         output.status.success(),

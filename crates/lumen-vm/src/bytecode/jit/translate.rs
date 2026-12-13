@@ -70,8 +70,6 @@ struct Tr<'a, 'f, L: Lang> {
     /// The frame's `Ctx` and its thread.
     interp: V,
     th: V,
-    /// The thread's safepoint request word (`exec::Poll`).
-    poll: V,
     /// The language (`Ctx::lang`).
     lang: V,
     /// Loop turns left before the next periodic safepoint (`Lang::SAFEPOINTS`).
@@ -117,7 +115,6 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
     let lay = layout::<L>();
     let interp = fb.load_with(PTR_MEM, frame, lay.jf_interp, ro);
     let th = fb.load_with(PTR_MEM, interp, lay.ctx_th, ro);
-    let poll = fb.load_with(PTR_MEM, th, lay.t_poll, ro);
     let lang = fb.load_with(PTR_MEM, interp, lay.ctx_lang, ro);
     let slots = fb.declare_var(PTR);
     let budget = L::SAFEPOINTS.then(|| {
@@ -150,7 +147,6 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
         upvals,
         interp,
         th,
-        poll,
         budget,
         lang,
         lay,
@@ -852,11 +848,11 @@ impl<L: Lang> Tr<'_, '_, L> {
         info
     }
 
-    /// The safepoint of loop header `pc`, while a poll bit is raised or (`Lang::SAFEPOINTS`)
-    /// every `SAFEPOINT_BUDGET` turns: write the live unboxed registers back and run
-    /// `Lang::safepoint` with the frame at the header.
+    /// The safepoint of loop header `pc`, while the thread's attention word is nonzero or
+    /// (`Lang::SAFEPOINTS`) every `SAFEPOINT_BUDGET` turns: write the live unboxed registers back
+    /// and call `h_poll` with the frame at the header.
     fn poll_check(&mut self, pc: usize) {
-        let bits = self.fb.load(MemKind::I32, self.poll, 0);
+        let bits = self.fb.load(MemKind::I32, self.th, layout::<L>().t_attention);
         let zero = self.i32c(0);
         let mut due = self.fb.icmp(IntCC::Ne, bits, zero);
         if let Some(bv) = self.budget {

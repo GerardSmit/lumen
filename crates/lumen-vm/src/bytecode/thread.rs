@@ -99,9 +99,12 @@ pub struct Thread<L: Lang> {
     /// `frames.len()` while the innermost frame's native code makes a call (0: none; see
     /// `Thread::native_caller`).
     pub(super) native_caller: u32,
-    /// Safepoint requests (`exec::Poll`) and the word native code loads.
-    pub(super) poll: crate::exec::Poll,
-    pub(super) poll_word: *const std::sync::atomic::AtomicU32,
+    /// Poll requests (`debug::attn` bits), shared with the JIT's backedge poll.
+    pub(super) attention: u32,
+    /// The first frame the innermost running dispatch loop owns (frames below belong to outer
+    /// loops, which hold their instruction pointers).
+    pub(super) loop_stop: u32,
+    pub(super) debug: super::debug::ThreadDebug,
 }
 
 impl<L: Lang> Default for Thread<L> {
@@ -122,7 +125,6 @@ impl<L: Lang> Thread<L> {
     }
 
     fn from_buffers(stack: Vec<L::Value>, out: Vec<L::Value>) -> Self {
-        let poll = crate::exec::Poll::new();
         Thread {
             stack: Stack::from_vec(stack),
             top: 0,
@@ -138,8 +140,9 @@ impl<L: Lang> Thread<L> {
             yieldable: false,
             jit: jit::Slab::default(),
             native_caller: 0,
-            poll_word: poll.word(),
-            poll,
+            attention: 0,
+            loop_stop: 0,
+            debug: Default::default(),
         }
     }
 
@@ -147,24 +150,6 @@ impl<L: Lang> Thread<L> {
     pub fn release(self, pool: &mut FramePool<L::Value>) {
         let Thread { stack, out, .. } = self;
         pool.give(stack.into_vec(), out);
-    }
-
-    /// The thread's safepoint request word (see `exec::Poll`).
-    pub fn poll(&self) -> &crate::exec::Poll {
-        &self.poll
-    }
-
-    /// Share `poll` (one program's threads poll one word).
-    pub fn set_poll(&mut self, poll: crate::exec::Poll) {
-        self.poll_word = poll.word();
-        self.poll = poll;
-    }
-
-    /// Whether any safepoint request bit is raised.
-    #[inline(always)]
-    pub(super) fn polled(&self) -> bool {
-        // SAFETY: `poll_word` points into `poll`, which lives as long as the thread.
-        unsafe { (*self.poll_word).load(std::sync::atomic::Ordering::Relaxed) != 0 }
     }
 
     pub fn set_max_depth(&mut self, max: u32) {
@@ -311,6 +296,14 @@ impl<L: Lang> Thread<L> {
     /// The function value of the innermost frame's call and its register 0.
     pub fn frame_func_base(&self) -> Option<(usize, usize)> {
         self.frames.last().map(|f| (f.func as usize, f.base as usize))
+    }
+
+    /// Take the value of register `r` of the innermost frame, leaving the empty value: a slow
+    /// hook releasing the frame's own reference to an operand it holds a copy of, so that copy
+    /// is the only one (Python's `s += x` growing a string in place).
+    pub fn take_reg(&mut self, r: usize) -> L::Value {
+        let base = self.frames.last().expect("a frame").base as usize;
+        std::mem::take(&mut self.stack[base + r])
     }
 
     /// Slots `i..i + n` at or above the floor, in place (an extension op working on its

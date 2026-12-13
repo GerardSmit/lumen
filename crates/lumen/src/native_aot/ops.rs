@@ -563,6 +563,7 @@ fn execute(
                 .stack
                 .extend([value.unwrap_or(Value::Undefined), Value::Bool(more)]);
         }
+        "Debugger" => {}
         "IterCloseL" => i.iterator_close_normal(&frame.slots[a as usize])?,
         "IterRestL" => {
             let iterator = frame.slots[a as usize].clone();

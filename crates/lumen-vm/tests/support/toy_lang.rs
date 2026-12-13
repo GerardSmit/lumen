@@ -103,6 +103,8 @@ pub const EXT_JNIL: u8 = EXT_BASE + 1;
 pub const EXT_AWAIT: u8 = EXT_BASE + 2;
 /// `R(A) = top` (the thread's top slot, as a number).
 pub const EXT_TOP: u8 = EXT_BASE + 3;
+/// The debugger's trap (twins only).
+pub const EXT_TRAP: u8 = EXT_BASE + 4;
 
 /// When prototypes compile: eager in the `*_jit` test binaries (the suite again with every
 /// prototype compiled at its first entry), else as `LUMEN_VM_JIT` says.
@@ -154,9 +156,10 @@ pub struct Toy {
     pub hot_entries: u32,
     pub hot_backedges: u32,
     pub global_misses: u32,
-    /// `Lang::safepoint` calls (a raised `POLL_DEBUG` bit is lowered by the first).
+    /// `Lang::safepoint` calls.
     pub safepoints: u32,
     pub jit: ToyJit,
+    pub debug: lumen_vm::bytecode::debug::DebugSlot<Toy>,
 }
 
 fn err(msg: impl Into<String>) -> Value {
@@ -584,6 +587,22 @@ impl Lang for Toy {
         }
     }
 
+    const DEBUG_TRAP: Option<u32> = Some(lumen_vm::bytecode::insn::abc(EXT_TRAP, 0, 0, 0));
+
+    fn twin_data(_: &Proto<Toy>, _: &[usize]) {}
+
+    fn debug_slot(&mut self) -> Option<&mut lumen_vm::bytecode::debug::DebugSlot<Toy>> {
+        Some(&mut self.debug)
+    }
+
+    fn debug_repr(&mut self, v: &Value) -> String {
+        format!("{v:?}")
+    }
+
+    fn ext_target_aux(insn: &Insn) -> Option<usize> {
+        (insn.opcode() == EXT_JNIL).then_some(1)
+    }
+
     fn ext(&mut self, th: &mut Thread<Toy>, cx: ExtCtx<'_, Toy>) -> Result<ExtFlow<Value>, Value> {
         let i = cx.insn;
         match i.opcode() {
@@ -605,6 +624,7 @@ impl Lang for Toy {
                 dst: i.a() as u8,
                 want: 1,
             }),
+            EXT_TRAP => lumen_vm::bytecode::debug::trap_op(self, th, &cx),
             EXT_TOP => {
                 th.set_slot(cx.base + i.a(), Value::Num(th.top() as f64));
                 Ok(ExtFlow::Next)
@@ -639,9 +659,8 @@ impl Lang for Toy {
         Some(&mut self.pool)
     }
 
-    fn safepoint(&mut self, th: &mut Thread<Self>) -> Result<(), Value> {
+    fn safepoint(&mut self, _: &mut Thread<Self>) -> Result<(), Value> {
         self.safepoints += 1;
-        th.poll().lower(lumen_vm::exec::POLL_DEBUG);
         Ok(())
     }
 }

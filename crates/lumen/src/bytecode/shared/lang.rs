@@ -15,7 +15,7 @@ use crate::value::Value;
 /// The interpreter as the shared loop's language. `repr(transparent)`: a `&mut Interp` is a
 /// `&mut JsLang`.
 #[repr(transparent)]
-pub(crate) struct JsLang(pub(crate) Interp);
+pub struct JsLang(pub(crate) Interp);
 
 pub(crate) type JsThread = Thread<JsLang>;
 
@@ -487,6 +487,15 @@ impl Lang for JsLang {
     #[inline]
     fn catchable(exc: &Value) -> bool {
         !matches!(exc, Value::Empty)
+    }
+
+    #[inline(always)]
+    fn debug_slot(&mut self) -> Option<&mut lumen_vm::bytecode::debug::DebugSlot<Self>> {
+        Some(&mut self.0.vm_shared.debug)
+    }
+
+    fn debug_repr(&mut self, v: &Value) -> String {
+        self.0.console_format(std::slice::from_ref(v)).unwrap_or_else(|| "?".into())
     }
 
     const SAFEPOINTS: bool = true;

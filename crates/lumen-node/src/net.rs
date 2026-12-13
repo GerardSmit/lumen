@@ -52,8 +52,10 @@ use ready::{Dir, Io, Step, Trigger};
 mod ready;
 #[cfg(unix)]
 mod fdpass;
-/// Descriptor passing is unix-only (Windows IPC rides the child's stdio instead).
-#[cfg(not(unix))]
+#[cfg(windows)]
+#[path = "net/fdpass_win.rs"]
+mod fdpass;
+#[cfg(not(any(unix, windows)))]
 mod fdpass {
     use super::*;
 

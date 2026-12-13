@@ -1476,7 +1476,8 @@ impl ClassMethod {
 
 /// `super()` without arguments: `__class__` and the first argument of the calling frame.
 fn implicit_super(it: &mut Interp) -> R<(Value, Value)> {
-    let fr = match it.frames.last() {
+    let snap = it.shared_top_snapshot();
+    let fr = match snap.as_ref().or(it.frames.last()) {
         Some(f) => f,
         None => return Err(it.new_exc_str("RuntimeError", "super(): no current frame")),
     };

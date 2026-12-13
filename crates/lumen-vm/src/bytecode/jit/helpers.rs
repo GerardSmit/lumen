@@ -135,11 +135,21 @@ pub(super) unsafe extern "C" fn h_enter<L: Lang>(f: *mut Frame<L>, jf: *mut Fram
     }
 }
 
-/// A loop header's safepoint while a poll bit is raised (`exec::Poll`): `Lang::safepoint` with
-/// the frame's pc at the header.
+/// A loop header's poll (the thread's attention word nonzero, or the safepoint budget spent),
+/// the frame's pc at the header. A debugger's pause or step-into exits to the interpreter at the
+/// header (status 2: `EXIT_RESUME`), its next backedge moving the frames onto their twins;
+/// otherwise `Lang::safepoint` runs when the language polls or `attn::POLL` is raised.
 pub(super) unsafe extern "C" fn h_poll<L: Lang>(f: *mut Frame<L>, pc: u32) -> u32 {
     let (lang, th) = parts(f);
     step::slow_entry(th, pc as usize);
+    if super::super::debug::wanted(lang, th) {
+        th.attention |= super::super::debug::attn::DEBUG;
+        return 2;
+    }
+    if !L::SAFEPOINTS && th.attention & super::super::debug::attn::POLL == 0 {
+        return STATUS_OK;
+    }
+    th.attention &= !super::super::debug::attn::POLL;
     match lang.safepoint(th) {
         Ok(()) => {
             refresh(f, th);

@@ -358,6 +358,10 @@ struct Func<'a, L: CompileTarget> {
     /// Import paths to their [`extops::GET_IMPORT`] constant.
     imports: HashMap<Vec<Rc<[u8]>>, u32>,
     loops: Vec<Loop>,
+    /// Local variables for debuggers, in declaration order: `(local, register, start, end)`
+    /// (`usize::MAX` while in scope), and the indexes of those in scope.
+    dbg: Vec<(LocalId, u8, usize, usize)>,
+    open: Vec<usize>,
 }
 
 impl<'a, L: CompileTarget> Func<'a, L> {
@@ -390,6 +394,8 @@ impl<'a, L: CompileTarget> Func<'a, L> {
             kmap: HashMap::new(),
             imports: HashMap::new(),
             loops: Vec::new(),
+            dbg: Vec::new(),
+            open: Vec::new(),
         }
     }
 
@@ -446,6 +452,7 @@ impl<'a, L: CompileTarget> Func<'a, L> {
         for (i, &p) in f.params.iter().enumerate() {
             let r = np + i as u8;
             self.reg[p as usize] = r;
+            self.activate(p, r);
             if self.cell[p as usize] {
                 self.b.abc(Op::NewCell, r, r, 0);
             }
@@ -458,6 +465,21 @@ impl<'a, L: CompileTarget> Func<'a, L> {
         } else {
             self.b.abc(Op::Return, 0, 1, 0);
         }
+        self.close_locals(|_| true);
+        for &(id, r, s, e) in &self.dbg {
+            let name = f.locals[id as usize].name.clone();
+            self.b.local(&name, r, s, e, self.cell[id as usize]);
+        }
+        let names = f
+            .upvals
+            .iter()
+            .enumerate()
+            .map(|(i, (n, _))| lumen_vm::bytecode::debug::UpvalName {
+                name: n.clone(),
+                cell: self.up.cell.get(i).copied().unwrap_or(false),
+            })
+            .collect();
+        self.b.upval_names(names);
         self.b.reserve(self.max.max(1) as u8);
         let info = FuncInfo {
             chunk: self.chunk,
@@ -503,8 +525,29 @@ impl<'a, L: CompileTarget> Func<'a, L> {
     }
 
     fn set_free(&mut self, f: usize) {
+        self.close_locals(|r| r as usize >= f);
         self.free = f;
         self.max = self.max.max(f);
+    }
+
+    /// Local `id` (in register `r`) is in scope from here.
+    fn activate(&mut self, id: LocalId, r: u8) {
+        self.open.push(self.dbg.len());
+        self.dbg.push((id, r, self.b.pc(), usize::MAX));
+    }
+
+    /// End the scope of the locals in scope whose register `pick` selects.
+    fn close_locals(&mut self, pick: impl Fn(u8) -> bool) {
+        let pc = self.b.pc();
+        let dbg = &mut self.dbg;
+        self.open.retain(|&i| {
+            if pick(dbg[i].1) {
+                dbg[i].3 = pc;
+                false
+            } else {
+                true
+            }
+        });
     }
 
     fn at(&mut self, line: u32) {
@@ -1600,6 +1643,7 @@ impl<'a, L: CompileTarget> Func<'a, L> {
                         let r = self.declare(*id, cond.line)?;
                         self.expr_to(cond, r, true)?;
                         self.init_local(*id, r);
+                        self.activate(*id, r);
                         vec![self.jif(false, r)]
                     }
                 };
@@ -1623,12 +1667,23 @@ impl<'a, L: CompileTarget> Func<'a, L> {
                     breaks: Vec::new(),
                     conts: Vec::new(),
                 });
+                // Locals declared after the first `continue` are out of scope in the condition.
+                let mut cond_open = None;
                 for st in &body.stats {
                     self.stat(st)?;
+                    if cond_open.is_none() && self.loops.last().is_some_and(|l| !l.conts.is_empty()) {
+                        cond_open = Some(self.open.len());
+                    }
                 }
                 let lp = self.loops.pop().unwrap_or_else(|| unreachable!());
                 if !lp.conts.is_empty() {
                     self.check_continue_until(body, cond)?;
+                }
+                if let Some(n) = cond_open {
+                    let pc = self.b.pc();
+                    for i in self.open.split_off(n.min(self.open.len())) {
+                        self.dbg[i].3 = pc;
+                    }
                 }
                 self.here_all(lp.conts)?;
                 self.at(cond.line);
@@ -1672,8 +1727,10 @@ impl<'a, L: CompileTarget> Func<'a, L> {
                     } else {
                         self.b.abc(Op::Move, v, base + 2, 0);
                     }
+                    self.activate(*var, v);
                 } else {
                     self.reg[*var as usize] = base + 2;
+                    self.activate(*var, base + 2);
                 }
                 self.loops.push(Loop {
                     breaks: Vec::new(),
@@ -1716,6 +1773,10 @@ impl<'a, L: CompileTarget> Func<'a, L> {
                     let r = self.reg[v as usize];
                     self.init_local(v, r);
                 }
+                for &v in vars {
+                    let r = self.reg[v as usize];
+                    self.activate(v, r);
+                }
                 self.loops.push(Loop {
                     breaks: Vec::new(),
                     conts: Vec::new(),
@@ -1757,6 +1818,7 @@ impl<'a, L: CompileTarget> Func<'a, L> {
                 } else {
                     self.closure(func, None, r, func.line)?;
                 }
+                self.activate(*id, r);
             }
             Stat::Return { exprs, line } => {
                 self.at(*line);
@@ -1838,6 +1900,7 @@ impl<'a, L: CompileTarget> Func<'a, L> {
             let r = (base + i) as u8;
             self.reg[id as usize] = r;
             self.init_local(id, r);
+            self.activate(id, r);
             if !self.f.locals[id as usize].assigned {
                 self.kconst[id as usize] = if i < exprs.len() {
                     if multi_tail && i + 1 == exprs.len() {

@@ -555,7 +555,7 @@ impl Interp {
     }
 
     fn resolve_relative(&mut self, name: &str, level: usize) -> R<String> {
-        let globals = self.frames.last().map(|f| f.globals.clone());
+        let globals = self.cur_globals();
         let g = match globals {
             Some(g) => g,
             None => {

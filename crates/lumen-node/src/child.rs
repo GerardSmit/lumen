@@ -473,8 +473,17 @@ fn spawn_windows_extra(ctx: &mut Ctx, cmd: &str, args: &SpawnArgs) -> Result<Val
         env,
         stdio: &stdio,
     };
-    let spawned = crate::win_spawn::spawn(&spec).map_err(|e| spawn_failure(cmd, &e))?;
+    let mut spawned = crate::win_spawn::spawn(&spec).map_err(|e| spawn_failure(cmd, &e))?;
     let pid = spawned.child.id();
+    // The parent's end of the channel goes to JS as a C runtime descriptor (net's adoptFd).
+    let ipc_fd = match spawned.ipc.map(crate::win_pipe::crt_fd) {
+        Some(Ok(fd)) => Some(fd),
+        Some(Err(e)) => {
+            let _ = spawned.child.kill();
+            return Err(NativeError::runtime(format!("spawn {cmd}: IPC channel: {e}")).into());
+        }
+        None => None,
+    };
     let extra = spawned
         .extra
         .into_iter()
@@ -498,7 +507,11 @@ fn spawn_windows_extra(ctx: &mut Ctx, cmd: &str, args: &SpawnArgs) -> Result<Val
         pending_tasks: Vec::new(),
         pipes: Vec::new(),
     };
-    Ok(register_child(ctx, proc, pid))
+    let info = register_child(ctx, proc, pid);
+    if let Some(fd) = ipc_fd {
+        let _ = ctx.set_member(&info, "ipcFd", Value::Num(fd as f64));
+    }
+    Ok(info)
 }
 
 fn take_resolve_reject(
@@ -999,9 +1012,10 @@ struct Wired {
 /// Build what a child realm runs with from a `spawn(process.execPath, args, ...)`: the script
 /// (`argv` is `[execPath, script, ...args]`; `execArgv` is dropped), its working directory,
 /// environment and stdio. `pipe` becomes an in-process pipe, `inherit` the realm's own stream
-/// and `ignore` an empty or discarded one. The IPC slot is a socketpair whose child end is a real
-/// descriptor number the child reads from `LUMEN_FORK_IPC_FD`, as in a forked process; only that
-/// slot's number is rewritten there. The other `pipe` slots are unreachable from inside the
+/// and `ignore` an empty or discarded one. The IPC slot is a socketpair (a named pipe on
+/// Windows) whose child end is a real descriptor number (a C runtime one on Windows) the child
+/// reads from `LUMEN_FORK_IPC_FD`, as in a forked process; only that slot's number is rewritten
+/// there. The other `pipe` slots are unreachable from inside the
 /// child, which has no process of its own to inherit them into.
 fn wire_child_realm(
     site: &RealmSite,
@@ -1078,13 +1092,10 @@ fn wire_child_realm(
         .rev()
         .find(|(key, _)| key == "LUMEN_FORK_IPC_FD" || key == "NODE_CHANNEL_FD")
         .and_then(|(_, value)| value.parse::<usize>().ok());
-    #[cfg_attr(windows, allow(unused_mut))] // mutated only by the unix stdio-pipe setup below
     let mut extra = HashMap::new();
     #[cfg_attr(windows, allow(unused_mut))] // mutated only by the unix stdio-pipe setup below
     let mut owned_fds = Vec::new();
-    #[cfg_attr(windows, allow(unused_mut))] // mutated only by the unix stdio-pipe setup below
     let mut resources: Vec<Box<dyn Send>> = Vec::new();
-    #[cfg_attr(windows, allow(unused_mut))] // mutated only by the unix stdio-pipe setup below
     let mut ipc_fd = None;
     for (slot, kind) in stdio.iter().enumerate().skip(3) {
         if kind != "pipe" && kind != "ipc" {
@@ -1123,11 +1134,49 @@ fn wire_child_realm(
                 resources.push(Box::new(child));
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let _ = ipc_slot;
+            if kind == "pipe" {
+                let (reader, writer, far) =
+                    crate::win_spawn::realm_extra_pipe().map_err(|e| e.to_string())?;
+                extra.insert(
+                    slot as u32,
+                    ExtraPipe {
+                        reader: Arc::new(Mutex::new(Some(reader))),
+                        writer: Arc::new(Mutex::new(Some(writer))),
+                    },
+                );
+                resources.push(far);
+            } else if ipc_fd.is_none() {
+                // Both ends are C runtime descriptors in this process: the parent's goes to JS
+                // (net's adoptFd), the child realm adopts its own from `NODE_CHANNEL_FD`.
+                let (parent, child) = crate::win_spawn::ipc_pair().map_err(|e| e.to_string())?;
+                let parent = crate::win_pipe::crt_fd(parent);
+                let child = crate::win_pipe::crt_fd(child);
+                let (parent_fd, child_fd) = match (parent, child) {
+                    (Ok(p), Ok(c)) => (p, c),
+                    (p, c) => {
+                        for fd in [p.as_ref().ok(), c.as_ref().ok()].into_iter().flatten() {
+                            crate::win_pipe::close_crt_fd(*fd);
+                        }
+                        return Err(p.and(c).unwrap_err().to_string());
+                    }
+                };
+                ipc_fd = Some(parent_fd);
+                for (key, value) in env.iter_mut() {
+                    if key == "LUMEN_FORK_IPC_FD" || key == "NODE_CHANNEL_FD" {
+                        *value = child_fd.to_string();
+                    }
+                }
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (slot, ipc_slot, &mut env);
             return Err(
-                "extra stdio pipes (stdio[3] and up) are only supported on unix".to_string(),
+                "extra stdio pipes (stdio[3] and up) are only supported on unix and Windows"
+                    .to_string(),
             );
         }
     }
@@ -1433,7 +1482,7 @@ mod bindings {
         }
         #[cfg(windows)]
         if read_string_array(ctx, &spawn_args.stdio)
-            .is_ok_and(|s| s.iter().skip(3).any(|k| k == "pipe"))
+            .is_ok_and(|s| s.iter().skip(3).any(|k| k == "pipe" || k == "ipc"))
         {
             return spawn_windows_extra(ctx, &cmd, &spawn_args);
         }

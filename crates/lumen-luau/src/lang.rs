@@ -18,7 +18,7 @@ use lumen_vm::bytecode::{
     IterStep, Lang, NativeCall, NativeRet, Op, Proto, Site, VmError,
 };
 use lumen_vm::bytecode::jit::{
-    vec_layout, ArraySpec, CallSpec, CellSpec, ExtJit, FieldSpec, JitSpec, LenSpec, PackFns, RcSpec, TableSpec, Truth, Width, Zero,
+    vec_layout, ArraySpec, CallSpec, CellSpec, ExtJit, FieldSpec, JitMode, JitSpec, LenSpec, PackFns, RcSpec, TableSpec, Truth, Width, Zero,
 };
 use lumen_vm::exec::{IcSlot, Suspend};
 use lumen_vm::heap::{Gc, GcBox};
@@ -34,6 +34,7 @@ use crate::table::{Table, Tm};
 use crate::value::{LuauPack, Value};
 
 /// What a prototype carries for positions and traces.
+#[derive(Clone)]
 pub struct ProtoInfo {
     /// `luaO_chunkid` of the chunk name (`script` in `script:line:`).
     pub src: Rc<str>,
@@ -427,6 +428,7 @@ impl Runtime {
             self.resolve_imports(&mut p, &env);
         }
         native_hints(self, &p, self.native_all);
+        lumen_vm::bytecode::debug::loaded(self, &p);
         Ok(new_function(p, Vec::new(), Some(env)))
     }
 
@@ -624,6 +626,8 @@ pub fn new_coroutine(f: Value) -> Value {
         finishing: None,
         cont: None,
         dead_frames: Vec::new(),
+        broken: false,
+        break_result: None,
     })))
 }
 
@@ -652,7 +656,7 @@ pub fn co_status_name(rt: &Runtime, g: &Gc<Obj>) -> &'static str {
 /// Resume coroutine `g` with `args`: its yielded or returned values, or the error that killed
 /// it (also for a coroutine that cannot be resumed: `cannot resume dead coroutine`).
 pub fn resume(rt: &mut Runtime, g: &Gc<Obj>, args: &[Value]) -> Result<Vec<Value>, Value> {
-    let (status, func, th, cont) = {
+    let (status, func, th, cont, was_broken) = {
         let mut o = g.borrow_mut();
         let ObjKind::Thread(t) = &mut o.kind else {
             return Err(Value::str("cannot resume non-coroutine"));
@@ -667,12 +671,11 @@ pub fn resume(rt: &mut Runtime, g: &Gc<Obj>, args: &[Value]) -> Result<Vec<Value
             return Err(Value::str("C stack overflow"));
         }
         t.status = CoStatus::Active;
-        (s, t.func.clone(), t.th.take(), t.cont.take())
+        (s, t.func.clone(), t.th.take(), t.cont.take(), std::mem::take(&mut t.broken))
     };
     let mut th = th.unwrap_or_else(|| {
         let mut t = Box::new(VmThread::new());
         t.set_yieldable(true);
-        t.set_poll(rt.poll());
         t.set_max_depth(MAX_CALLS);
         t
     });
@@ -705,8 +708,14 @@ pub fn resume(rt: &mut Runtime, g: &Gc<Obj>, args: &[Value]) -> Result<Vec<Value
                     bc::run(rt, &mut th, Some(e.value))
                 }
                 Some(Ok(vals)) => {
-                    th.deliver_resume(&vals);
-                    bc::run(rt, &mut th, None)
+                    if std::mem::take(&mut rt.yield_req) {
+                        // The continuation suspended again (a resumed coroutine broke again).
+                        rt.yielded = vals;
+                        Ok(Exit::Suspend(Suspend::Yield(Value::Nil)))
+                    } else {
+                        th.deliver_resume(&vals);
+                        bc::run(rt, &mut th, None)
+                    }
                 }
                 None => {
                     th.deliver_resume(args);
@@ -719,6 +728,8 @@ pub fn resume(rt: &mut Runtime, g: &Gc<Obj>, args: &[Value]) -> Result<Vec<Value
     rt.co_stack.pop();
     rt.cnest -= 1;
     let cont = rt.yield_cont.take();
+    let by = std::mem::take(&mut rt.break_yield);
+    let broke = matches!(r, Ok(Exit::Suspend(Suspend::Yield(_)))) && (th.suspended_in_debugger() || by);
     let (status, res) = match r {
         Ok(Exit::Return(n)) => {
             let top = th.top();
@@ -732,6 +743,10 @@ pub fn resume(rt: &mut Runtime, g: &Gc<Obj>, args: &[Value]) -> Result<Vec<Value
     let mut o = g.borrow_mut();
     if let ObjKind::Thread(t) = &mut o.kind {
         t.status = status;
+        t.broken = broke;
+        if was_broken {
+            t.break_result = Some(res.clone());
+        }
         if status == CoStatus::Suspended {
             t.th = Some(th);
             t.cont = cont;
@@ -1117,6 +1132,17 @@ impl Lang for Runtime {
     }
 
     const SAFEPOINTS: bool = true;
+
+    // A breakpoint set while the function runs (from a metamethod or a native it calls) patches
+    // its bytecode in place, which a native activation already past its entry does not see:
+    // with a debugger attached everything runs in the interpreter.
+    fn jit_mode(&self) -> JitMode {
+        if self.debug.attached() {
+            JitMode::Off
+        } else {
+            JitMode::from_env()
+        }
+    }
 
     fn safepoint(&mut self, th: &mut VmThread) -> Result<(), Value> {
         self.th = th;
@@ -1525,10 +1551,30 @@ impl Lang for Runtime {
         extops::ext_len(op)
     }
 
+    const DEBUG_TRAP: Option<u32> = Some(bc::insn::abc(extops::TRAP, 0, 0, 0));
+
+    fn twin_data(p: &Proto<Self>, _: &[usize]) -> ProtoInfo {
+        p.data.clone()
+    }
+
+    #[inline(always)]
+    fn debug_slot(&mut self) -> Option<&mut lumen_vm::bytecode::debug::DebugSlot<Self>> {
+        Some(&mut self.debug)
+    }
+
+    fn debug_repr(&mut self, v: &Value) -> String {
+        crate::debugger::repr(v)
+    }
+
+    fn debug_children(&mut self, v: &Value) -> Vec<(String, Value)> {
+        crate::debugger::children(v)
+    }
+
     fn ext(&mut self, th: &mut VmThread, cx: ExtCtx<'_, Self>) -> Result<ExtFlow<Value>, Value> {
         let i = cx.insn;
         let r = |x: usize| cx.base + x;
         match i.opcode() {
+            extops::TRAP => return lumen_vm::bytecode::debug::trap_op(self, th, &cx),
             extops::NEW_TABLE => {
                 let (na, nh) = ((i.aux >> 16) as usize, (i.aux & 0xffff) as usize);
                 self.gc_debt(64 + 16 * (na + nh));

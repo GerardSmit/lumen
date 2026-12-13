@@ -20,7 +20,7 @@ impl Lang {
         }
     }
 
-    fn parse(s: &str) -> Option<Lang> {
+    pub fn parse(s: &str) -> Option<Lang> {
         Some(match s.to_ascii_lowercase().as_str() {
             "js" | "javascript" | "ts" | "typescript" | "node" => Lang::Js,
             "py" | "python" | "python3" => Lang::Py,
@@ -272,6 +272,8 @@ pub fn help_text(lang: Lang) -> String {
   lumen-cli -e code [args...]      evaluate a string (-c too with --lang py)
   lumen-cli - [args...]            run standard input
   lumen-cli [repl]                 interactive prompt (stdin a terminal), else run stdin
+  lumen-cli dap [--lang luau] [--tcp host:port]
+                                   Debug Adapter Protocol server (docs/debugging.md)
   --lang js|py|luau                choose the language (aliases: javascript, ts, python, lua);
                                    applies to -e, stdin and the prompt too (default js)
   -h, --help                       this help;  --version  the version and languages

@@ -56,6 +56,10 @@ pub(super) fn run(l: &mut JsLang, th: &mut JsThread, cx: ExtCtx<'_, JsLang>) -> 
             Ok(ExtFlow::Next)
         }
         ext::LOAD_NAME | ext::LOAD_NAME_CALL | ext::STORE_NAME => names(l, th, &cx),
+        ext::DEBUGGER => {
+            lumen_vm::bytecode::debug::stop(l, th, cx.pc);
+            Ok(ExtFlow::Next)
+        }
         _ => generic(l, th, &cx),
     }
 }

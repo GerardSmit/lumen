@@ -50,6 +50,9 @@ fn real_main() -> i32 {
         js_main(all_args);
         return 0;
     }
+    if matches!(all_args.get(1).map(String::as_str), Some("dap" | "--dap")) {
+        return dap_main(&all_args[2..]);
+    }
     match lang::select(&all_args[1..]) {
         Ok(lang::Selection::Help(l)) => print!("{}", lang::help_text(l)),
         Ok(lang::Selection::Version) => println!("{}", lang::version_text(&full_version())),
@@ -61,6 +64,38 @@ fn real_main() -> i32 {
         Err(message) => die(2, &format!("lumen-cli: {message}")),
     }
     0
+}
+
+/// `lumen-cli dap [--lang luau] [--tcp host:port]`: a Debug Adapter Protocol server on stdio (or
+/// for one TCP client); see docs/debugging.md.
+fn dap_main(args: &[String]) -> i32 {
+    let mut lang = "luau".to_string();
+    let mut tcp = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--lang" => lang = it.next().cloned().unwrap_or_default(),
+            "--tcp" => tcp = it.next().cloned(),
+            s if s.starts_with("--lang=") => lang = s["--lang=".len()..].to_string(),
+            s if s.starts_with("--tcp=") => tcp = Some(s["--tcp=".len()..].to_string()),
+            other => die(2, &format!("lumen-cli dap: unknown option '{other}'")),
+        }
+    }
+    let r = match lang::Lang::parse(&lang) {
+        #[cfg(feature = "luau")]
+        Some(lang::Lang::Luau) => {
+            let adapter = lumen_dap::luau::Luau::new();
+            match &tcp {
+                Some(addr) => lumen_dap::serve_tcp(adapter, addr),
+                None => lumen_dap::serve_stdio(adapter),
+            }
+        }
+        _ => die(2, &format!("lumen-cli dap: no debug adapter for '{lang}' (luau)")),
+    };
+    match r {
+        Ok(()) => 0,
+        Err(e) => die(1, &format!("lumen-cli dap: {e}")),
+    }
 }
 
 /// Python and Luau, through their libraries' command lines; an error when this build left the

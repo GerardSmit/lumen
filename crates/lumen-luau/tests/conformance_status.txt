@@ -18,7 +18,7 @@ coverage pass
 cyield pass
 datetime pass
 debug pass
-debugger fail needs dispatch-loop debugging support Lumen lacks: line breakpoints (LOP_BREAK: patch an instruction and re-execute the original), a per-instruction single-step hook, lua_getlocal / lua_getargument over live frames (register to local-name debug info), and lua_break suspending a running thread with the interrupted coroutine resumed by the host; each is a change to the lumen-vm loop that must cost nothing when disabled
+debugger pass
 errors pass
 events pass
 exceptions pass

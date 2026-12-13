@@ -9,14 +9,12 @@ mod frame;
 mod guard;
 mod ic;
 pub mod native;
-mod poll;
 pub mod tier;
 
 pub use coro::{Body, Coroutine, Delivery, Resumable, Resume, State, Suspend};
 pub use frame::{unwind, FrameOps, FramePool, Handler, HandlerStack, Pool, SingleFrame};
 pub use guard::{depth_ceiling, over_depth};
 pub use ic::{IcPages, IcSlot};
-pub use poll::{Poll, POLL_DEBUG, POLL_LANG, POLL_SAFEPOINT};
 pub use tier::{
     exit, exit_kind, exit_pc, JitFrame, EXIT_ENTRY_FAIL, EXIT_RESUME, EXIT_RETURN, EXIT_THROW,
     SAFEPOINT_BUDGET, STATUS_OK, STATUS_THROW,

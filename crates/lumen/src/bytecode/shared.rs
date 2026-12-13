@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 use lumen_vm::bytecode::{call_closure, Closure, FrameEntry};
 
-pub(crate) use lang::JsLang;
+pub use lang::JsLang;
 use lang::JsThread;
 
 use super::Chunk;
@@ -90,6 +90,8 @@ pub(crate) struct State {
     scratch: Vec<Value>,
     /// The next direct frame is a `[[Construct]]` (set by `ext::NEW_PREP`).
     construct_next: bool,
+    /// The debugger attached to JS on the shared loop (`debugger;` stops in it).
+    pub(crate) debug: lumen_vm::bytecode::debug::DebugSlot<JsLang>,
 }
 
 /// The chunk's shared-loop function, translating it on first use.
