@@ -307,6 +307,9 @@ pub fn translate(code: &Rc<Code>) -> Result<Proto<Interp>, String> {
     t.b.line(code.first_line);
     if ncells != 0 {
         t.b.ext(ENTER, nlocals as u8, code.cellvars.len() as u8, code.freevars.len() as u8);
+    } else if fl.target[0] {
+        // Nothing branches to pc 0, so a trap there is only reached at frame entry.
+        t.b.abc(Op::Nop, 0, 0, 0);
     }
     let mut fused = false;
     for i in 0..code.ops.len() {
@@ -1442,6 +1445,7 @@ impl Tr<'_> {
             nconsts: self.nconsts,
             gen: code.flags & (CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR) != 0,
             ns_at: 1 + code.freevars.len(),
+            twin: false,
         };
         self.b.finish(data).map_err(|e| e.to_string())
     }

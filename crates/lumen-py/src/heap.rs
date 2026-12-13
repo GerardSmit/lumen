@@ -358,7 +358,7 @@ pub fn traverse(o: &Object, visit: &mut dyn FnMut(&Obj)) {
                 visit(c);
             }
             #[cfg(feature = "shared-loop")]
-            for v in f.shared.upvals() {
+            for v in f.shared.upvals().iter().chain(f.shared.twin_upvals()) {
                 val(v, visit);
             }
             if let Ok(a) = f.annotations.try_borrow() {

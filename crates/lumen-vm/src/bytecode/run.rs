@@ -310,6 +310,11 @@ impl<L: Lang> FrameOps<()> for Unwinder<'_, L> {
         if self.th.frames.len() <= self.stop + 1 {
             return false;
         }
+        if L::UNWIND_HOOK {
+            if let Some(exc) = self.exc.as_ref() {
+                self.lang.frame_unwind(self.th, exc);
+            }
+        }
         self.th.pop_frame(self.lang);
         let f = *self.th.frames.last().expect("caller frame");
         if let Some(exc) = self.exc.as_mut() {
@@ -355,6 +360,9 @@ fn throw<L: Lang>(
     );
     if !L::catchable(&exc) {
         while th.frames.len() > stop {
+            if L::UNWIND_HOOK {
+                lang.frame_unwind(th, &exc);
+            }
             th.pop_frame(lang);
         }
         return Err(exc);
@@ -369,6 +377,9 @@ fn throw<L: Lang>(
         Ok(_) => Ok(()),
         Err(()) => {
             let exc = u.exc.take().unwrap_or_default();
+            if L::UNWIND_HOOK {
+                lang.frame_unwind(th, &exc);
+            }
             th.pop_frame(lang);
             Err(exc)
         }

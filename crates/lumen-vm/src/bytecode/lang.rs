@@ -466,6 +466,14 @@ pub trait Lang: Sized + 'static {
     fn frame_leave(&mut self, th: &mut Thread<Self>, ret: Option<(usize, usize)>) {
         let _ = (th, ret);
     }
+    /// The language observes frames left by an exception ([`Lang::frame_unwind`]): tracers'
+    /// "return on unwind" events, debuggers' exception stops.
+    const UNWIND_HOOK: bool = false;
+    /// The innermost frame is about to be popped by the throw of `exc` (only with
+    /// [`Lang::UNWIND_HOOK`]); its registers are still intact.
+    fn frame_unwind(&mut self, th: &mut Thread<Self>, exc: &Self::Value) {
+        let _ = (th, exc);
+    }
     /// Calls of bytecode functions may need their arguments bound ([`Lang::bind_args`]).
     const BIND_ARGS: bool = false;
     /// Bind the `call.nargs` arguments of a call of closure `c` (at slots `call.first()..`, the

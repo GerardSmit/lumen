@@ -153,7 +153,7 @@ impl Lang for Interp {
                 branch: None,
             },
             WITH_EXCEPT_END | END_ASYNC_FOR => ExtJit::Call { writes: Some((0, 255)), branch: Some(insn.aux as usize) },
-            YIELD | YIELD_FROM => ExtJit::Deopt,
+            YIELD | YIELD_FROM | super::trace::TRACE => ExtJit::Deopt,
             _ => ExtJit::Call { writes: Some((0, 255)), branch: None },
         }
     }
@@ -470,10 +470,8 @@ impl Lang for Interp {
         let Value::Obj(o) = v else { return Callee::Other };
         match &o.kind {
             Kind::Function(f) => {
-                if monitored() {
-                    return Callee::Other;
-                }
-                match f.shared.direct(f) {
+                let c = if monitored() { f.shared.traced_direct(f) } else { f.shared.direct(f) };
+                match c {
                     Some(c) => Callee::Closure(c),
                     None => Callee::Other,
                 }
@@ -489,6 +487,9 @@ impl Lang for Interp {
         let Kind::Native(nd) = &fo.kind else { unreachable!("call_native on a non-native") };
         let args: Vec<Value> = th.slots_mut(call.first(), call.nargs).iter_mut().map(std::mem::take).collect();
         self.drain_pending();
+        if self.mon.active {
+            return self.native_monitored(th, &f, args, |it, a| (nd.f)(it, a, &[])).map(|_| NativeRet::Return(1));
+        }
         let v = (nd.f)(self, &args, &[]).map_err(err)?;
         th.push(v);
         self.after_native_call().map_err(err)?;
@@ -501,7 +502,7 @@ impl Lang for Interp {
             if let Kind::Method(m, this) = &fo.kind {
                 if let Value::Obj(mo) = m {
                     if let Kind::Function(mf) = &mo.kind {
-                        if !monitored() && mf.shared.direct(mf).is_some() {
+                        if mf.shared.direct(mf).is_some() {
                             // A bound method of a shared function: call the function with the
                             // instance as argument 0.
                             let first = call.first();
@@ -519,6 +520,10 @@ impl Lang for Interp {
         }
         let args: Vec<Value> = th.slots_mut(call.first(), call.nargs).iter_mut().map(std::mem::take).collect();
         self.drain_pending();
+        if self.mon.active {
+            let g = f.clone();
+            return self.native_monitored(th, &f, args, move |it, a| it.call(&g, a.to_vec(), Vec::new())).map(|_| CallOther::Return(1));
+        }
         let v = self.call(&f, args, Vec::new()).map_err(err)?;
         th.push(v);
         self.after_native_call().map_err(err)?;
@@ -590,6 +595,9 @@ impl Lang for Interp {
             let e = e.clone();
             self.link_context(&e);
             if std::mem::replace(&mut self.no_tb, false) {
+                if at.proto.data.twin {
+                    self.shared_raise(&at, &e, true);
+                }
                 return;
             }
         }
@@ -607,6 +615,18 @@ impl Lang for Interp {
         };
         if let Kind::Exception(d) = &e.kind {
             d.borrow_mut().tb.push(entry);
+        }
+        if at.proto.data.twin {
+            let e = e.clone();
+            self.shared_raise(&at, &e, false);
+        }
+    }
+
+    const UNWIND_HOOK: bool = true;
+
+    fn frame_unwind(&mut self, th: &mut Th, exc: &Value) {
+        if th.frames().next().is_some_and(|f| f.proto.data.twin) {
+            self.shared_unwind(th, exc);
         }
     }
 

@@ -60,7 +60,21 @@ impl Interp {
         }
         th.set_max_depth((self.recursion_limit - depth) as u32);
         self.sh.segs.push(Seg { py_depth: self.frames.len(), th: tp, gen: &**g as *const Object });
+        if self.mon.active && th.parked_pc() != Some(0) {
+            let event = if throw.is_some() { crate::trace::ev::PY_THROW } else { crate::trace::ev::PY_RESUME };
+            if let Err(e) = self.shared_gen_event(th, event, None) {
+                self.sh.segs.pop();
+                gd.park(Box::new(frame));
+                return Err(e);
+            }
+        }
         let r = run(self, th, throw.map(Value::Obj));
+        if self.mon.active {
+            if let Ok(Exit::Suspend(Suspend::Yield(v))) = &r {
+                let v = v.clone();
+                let _ = self.shared_gen_event(th, crate::trace::ev::PY_YIELD, Some(v));
+            }
+        }
         self.sh.segs.pop();
         let out = match r {
             Ok(Exit::Suspend(Suspend::Yield(v) | Suspend::Await(v))) => {

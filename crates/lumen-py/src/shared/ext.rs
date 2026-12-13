@@ -153,6 +153,7 @@ impl Interp {
         }
         let op = i.opcode();
         match op {
+            super::trace::TRACE => return self.trace_trap(th, &cx),
             CHECK_BOUND => {
                 if matches!(th.slot(base + a), Value::Unbound) {
                     return Err(err(self.unbound_local(&cx, a)));
