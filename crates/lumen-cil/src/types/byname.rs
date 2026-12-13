@@ -55,6 +55,18 @@ impl TypeSystem {
         })
     }
 
+    /// Whether method `m` carries a custom attribute whose type is named `attribute`.
+    pub fn method_has_attribute(&self, m: MethodId, attribute: &str) -> bool {
+        let md = self.method(m);
+        let asm = self.universe.get(md.asm);
+        asm.attribute_constructors(cildec::Token::new(cildec::TableId::MethodDef, md.rid)).into_iter().any(|ctor| {
+            if ctor.table() != Some(cildec::TableId::MemberRef) {
+                return false;
+            }
+            asm.member_ref(ctor.rid()).ok().and_then(|info| self.token_type_name(md.asm, info.parent)).is_some_and(|n| n == attribute)
+        })
+    }
+
     /// A method of `ty` or its bases named `name` taking `params` parameters (`this` excluded).
     pub fn method_named(&mut self, ty: TypeId, name: &str, params: usize) -> Option<MethodId> {
         let mut cur = Some(ty);

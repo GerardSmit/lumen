@@ -1,0 +1,10 @@
+year ok: True
+frequency ok: True
+beep: True
+address: 127.0.0.1
+div: 9 2
+ref filled: True
+handle valid: True
+handle used: True
+handle closed: True
+released: True

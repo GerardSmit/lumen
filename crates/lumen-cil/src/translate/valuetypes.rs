@@ -818,7 +818,13 @@ impl Translator<'_> {
         let n = sig.arg_count();
         let (_f, rf) = self.pop()?;
         let t = self.slot(self.stack.len() + n + 1)?;
-        self.ext2(extops::FNPTR, t, rf, 0, 0);
+        let site = if sig.unmanaged {
+            let resolved = crate::generics::subst_method_sig(sig, &self.g.args);
+            crate::pinvoke::register_calli(self.rt, self.asm, resolved) + 1
+        } else {
+            0
+        };
+        self.ext2(extops::FNPTR, t, rf, 0, site);
         let ret = if sig.returns_value() { Some(kind_of(self.rt, self.asm, &sig.ret)?) } else { None };
         let mut args = Vec::with_capacity(n);
         for _ in 0..n {

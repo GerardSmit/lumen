@@ -1,11 +1,10 @@
 // bun:ffi — Bun's foreign-function-interface surface.
 //
 // Backing reality: lumen has a real dynamic linker (dlopen/dlsym, see dylib.rs) and a libffi-free
-// trampoline (ffi.rs) that calls arbitrary symbols by monomorphizing an `extern "C"` fn-pointer per
-// argument register-class signature. This glue is a thin marshalling layer over the `__ffi` ops:
-// it resolves symbols, normalizes the FFIType table, and shapes CString/JSCallback/read.* the way
-// Bun v1.2.21 does. Signatures the trampoline can't lower (>8 args, struct-by-value, varargs, and
-// float-typed JSCallbacks) throw honestly rather than fake a result.
+// call path (ffi.rs) that compiles one thunk per native signature with lumen_codegen::ffi.
+// This glue is a thin marshalling layer over the `__ffi` ops: it resolves symbols,
+// normalizes the FFIType table, and shapes CString/JSCallback/read.* the way Bun v1.2.21 does. Signatures it can't lower (struct-by-value, varargs, JSCallbacks with more than 16
+// arguments) throw honestly rather than fake a result.
 
 {
   // Bun's FFIType — numeric values copied exactly (verified against bun v1.2.21). Both the named
@@ -120,9 +119,8 @@
     return makeCaller(def.ptr, retCode, argCodes);
   }
 
-  // JSCallback — expose a JS function to native code via a pooled `extern "C"` thunk. Only
-  // integer/pointer register-class signatures are supported (the qsort-comparator family); a
-  // float-typed callback throws honestly.
+  // JSCallback — expose a JS function to native code via a generated `extern "C"` thunk
+  // (up to 16 integer, pointer or float arguments).
   class JSCallback {
     #id;
     constructor(fn, def) {

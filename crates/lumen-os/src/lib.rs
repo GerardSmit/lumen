@@ -8,7 +8,6 @@ mod bionic;
 pub mod channel;
 pub mod child;
 pub mod consts;
-#[cfg(unix)]
 pub mod dynlib;
 pub mod embedded;
 pub mod errno;

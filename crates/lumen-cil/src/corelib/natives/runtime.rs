@@ -38,6 +38,11 @@ pub fn exit_code() -> i32 {
     EXIT_CODE.with(Cell::get)
 }
 
+/// Record the error a `SetLastError` P/Invoke left (`Marshal.GetLastPInvokeError`).
+pub(crate) fn store_last_pinvoke_error(e: i32) {
+    LAST_PINVOKE_ERROR.with(|c| c.set(e));
+}
+
 #[lumen_bind::module(name = "runtime")]
 pub mod runtime {
     use super::*;

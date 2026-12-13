@@ -196,6 +196,38 @@ pub fn lookup(key: &str) -> Option<NativeEntry> {
             }
             rt.new_string_u16(&out)
         },
+        // .NET decodes `sbyte*` as UTF-8 (invalid sequences become U+FFFD).
+        "System.String::.ctor(i1*)" | "System.String::.ctor(i1*,i4,i4)" => |rt, a| {
+            let p = addr_arg(&a[0]);
+            if p == 0 {
+                return rt.new_string_u16(&[]);
+            }
+            let bytes: Vec<u8> = if a.len() == 3 {
+                let (start, n) = (int_arg(&a[1]), int_arg(&a[2]));
+                if start < 0 || n < 0 {
+                    return Err(rt.exc(RtExc::Other { type_name: "System.ArgumentOutOfRangeException".into(), message: "Index was out of range. Must be non-negative and less than the size of the collection.".into() }));
+                }
+                // SAFETY: the program passes a buffer holding `start + n` bytes.
+                (0..n as usize).map(|i| unsafe { super::mem::read::<u8>(p + start as usize + i) }).collect()
+            } else {
+                let mut out = Vec::new();
+                // SAFETY: the program passes a pointer to a zero-terminated byte sequence.
+                unsafe {
+                    let mut q = p;
+                    loop {
+                        let b = super::mem::read::<u8>(q);
+                        if b == 0 {
+                            break;
+                        }
+                        out.push(b);
+                        q += 1;
+                    }
+                }
+                out
+            };
+            let chars: Vec<u16> = String::from_utf8_lossy(&bytes).encode_utf16().collect();
+            rt.new_string_u16(&chars)
+        },
         "System.String::.ctor(System.ReadOnlySpan`1<char>)" => |rt, a| {
             let s = addr_arg(&a[0]);
             // SAFETY: a span is a pointer then a length.

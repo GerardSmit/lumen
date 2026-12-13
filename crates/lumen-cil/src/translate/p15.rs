@@ -165,6 +165,12 @@ impl Translator<'_> {
         match ins.opcode {
             OpCode::Ldftn => {
                 let (tag, payload) = match self.rt.ts.resolve_callee_in(self.asm, t, &self.g.args)? {
+                    Callee::Method(m) if self.rt.ts.method_has_attribute(m, "System.Runtime.InteropServices.UnmanagedCallersOnlyAttribute") => {
+                        let entry = crate::pinvoke::unmanaged_entry(self.rt, m)?;
+                        let r = self.push_slot(Kind::NI)?;
+                        self.load_const(r, format!("uco:{}", m.0), Value::NInt(entry as i64));
+                        return Ok(true);
+                    }
                     Callee::Method(m) => {
                         self.require_exact(m, t)?;
                         (delegates::LDFTN_METHOD, m.0)

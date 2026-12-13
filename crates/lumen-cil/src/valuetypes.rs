@@ -39,7 +39,8 @@ const FRAME_HEADER: usize = 32;
 pub struct State {
     stacks: Vec<Stack>,
     pool: Vec<Box<[u128]>>,
-    retbuf: Vec<u64>,
+    /// The struct a call returns, until the caller takes it.
+    pub(crate) retbuf: Vec<u64>,
 }
 
 struct Stack {
@@ -690,6 +691,14 @@ impl Runtime {
                     Some(p) => th.set_slot(a, Value::NInt(p as i64)),
                     None => return Err(self.exc(RtExc::StackOverflow)),
                 }
+            }
+            extops::FNPTR if i.aux != 0 => {
+                let addr = match th.slot(b) {
+                    Value::Ptr(p) => *p as u64,
+                    v => v.as_integer().unwrap_or(0) as u64,
+                };
+                let f = crate::pinvoke::calli_target(self, i.aux - 1, addr)?;
+                th.set_slot(a, f);
             }
             extops::FNPTR => {
                 let v = th.slot(b).as_integer().unwrap_or(0);

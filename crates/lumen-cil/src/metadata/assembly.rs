@@ -243,6 +243,32 @@ impl Assembly {
         Some((self.str(module.name), self.str(map.import_name)))
     }
 
+    /// The `PInvokeAttributes` of a P/Invoke method (`CharSet`, `SetLastError`, `ExactSpelling`,
+    /// calling convention).
+    pub fn pinvoke_flags(&self, rid: u32) -> Option<u16> {
+        let map = self.md.tables().impl_map_of(Token::new(TableId::MethodDef, rid)).ok()??;
+        Some(map.mapping_flags)
+    }
+
+    /// `(sequence, ParamAttributes, Param rid)` of every `Param` row of `MethodDef` `rid`
+    /// (sequence 0 is the return value).
+    pub fn param_rows(&self, rid: u32) -> Vec<(u16, u16, u32)> {
+        let Ok(row) = self.method_def(rid) else { return Vec::new() };
+        let start = row.param_list.get();
+        let end = if rid < self.method_count() {
+            self.method_def(rid + 1).map(|r| r.param_list.get()).unwrap_or(start)
+        } else {
+            self.rows::<cildec::tables::ParamRow>(TableId::Param) + 1
+        };
+        (start..end.max(start)).filter_map(|p| self.md.tables().param(p).ok().map(|r| (r.sequence, r.flags, p))).collect()
+    }
+
+    /// The `MarshalAs` descriptor (`FieldMarshal` blob) of a `Param` or `Field`.
+    pub fn marshal_descriptor(&self, owner: Token) -> Option<&'static [u8]> {
+        let blob = self.md.tables().field_marshal_of(owner).ok()??;
+        self.md.blobs().get(cildec::BlobIndex(blob)).ok()
+    }
+
     /// Attributes of a `TypeDef`.
     pub fn type_flags(&self, rid: u32) -> u32 {
         self.type_def(rid).map(|r| r.flags).unwrap_or(0)
