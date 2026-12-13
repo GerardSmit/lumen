@@ -8,7 +8,7 @@ use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
 
 use lumen_codegen::{BinaryOp, Block, FunctionBuilder, IntCC, MemKind, Type, Value as V};
-use lumen_vm::bytecode::jit::{vec_layout, SlotFieldSpec};
+use lumen_vm::bytecode::jit::{vec_layout, SlotLayout, SlotSpec};
 use lumen_vm::heap::GcBox;
 use lumen_vm::table::{Entry, OrderedMap};
 
@@ -20,18 +20,41 @@ use crate::object::*;
 /// Layout facts measured from live objects (enum payload and `RefCell` field offsets are not
 /// fixed by the language).
 struct Layout {
-    /// `Kind::Dict` / `Kind::Type` payloads within an `Object`.
-    kind_dict: usize,
+    /// The `Kind::Type` payload within an `Object`.
     kind_type: usize,
     /// `Object::dict` (`RefCell<Option<Obj>>`): borrow flag and value.
     od_flag: usize,
     od_val: usize,
-    /// `RefCell<PyDict>`: borrow flag and value.
-    pd_flag: usize,
-    pd_val: usize,
 }
 
 static LAYOUT: OnceLock<Option<Layout>> = OnceLock::new();
+
+/// Where a dict object keeps its `PyDict`, measured from a live one.
+#[derive(Clone, Copy)]
+pub(super) struct DictLayout {
+    /// The `Kind::Dict` payload (`RefCell<PyDict>`) within an `Object`.
+    pub kind_dict: usize,
+    /// Its borrow flag and value.
+    pub pd_flag: usize,
+    pub pd_val: usize,
+}
+
+static DICT_LAY: OnceLock<Option<DictLayout>> = OnceLock::new();
+
+/// Record the dict layout from dict object `d`.
+pub(super) fn note_dict(d: &Object) {
+    let Kind::Dict(dd) = &d.kind else { return };
+    DICT_LAY.get_or_init(|| {
+        let kind_dict = dd as *const RefCell<PyDict> as usize - d as *const Object as usize;
+        let (pd_flag, pd_val) = refcell(dd)?;
+        Some(DictLayout { kind_dict, pd_flag, pd_val })
+    });
+}
+
+/// The dict layout, once a dict was recorded.
+pub(super) fn dict_layout() -> Option<DictLayout> {
+    *DICT_LAY.get()?
+}
 
 /// `(flag, value)` offsets of a `RefCell<T>` (a flag word and the value).
 fn refcell<T>(c: &RefCell<T>) -> Option<(usize, usize)> {
@@ -58,38 +81,37 @@ fn refcell<T>(c: &RefCell<T>) -> Option<(usize, usize)> {
 /// Record the layout from an instance `o` of heap type `cls` whose dict is `d` (attribute
 /// cache fills, before any site can be compiled with a filled cache).
 pub(super) fn note_layout(o: &Object, cls: &Object, d: &Object) {
+    note_dict(d);
+    let Kind::Type(td) = &cls.kind else { return };
     LAYOUT.get_or_init(|| {
-        let (Kind::Type(td), Kind::Dict(dd)) = (&cls.kind, &d.kind) else { return None };
         let kind_type = td as *const TypeData as usize - cls as *const Object as usize;
-        let kind_dict = dd as *const RefCell<PyDict> as usize - d as *const Object as usize;
         let (od_flag, od_val) = refcell(&o.dict)?;
-        let (pd_flag, pd_val) = refcell(dd)?;
-        Some(Layout { kind_dict, kind_type, od_flag, od_val, pd_flag, pd_val })
+        Some(Layout { kind_type, od_flag, od_val })
     });
 }
 
-const OBJ: i32 = GcBox::<Object>::VALUE_OFFSET as i32;
+pub(super) const OBJ: i32 = GcBox::<Object>::VALUE_OFFSET as i32;
 const CLS: i32 = std::mem::offset_of!(Object, cls) as i32;
 const DICT: i32 = std::mem::offset_of!(Object, dict) as i32;
 const VERSION: i32 = std::mem::offset_of!(TypeData, version) as i32;
 const ENTRY: i64 = std::mem::size_of::<Entry<Value, Value>>() as i64;
 const KEY: i32 = std::mem::offset_of!(Entry<Value, Value>, key) as i32;
 const VAL: i32 = std::mem::offset_of!(Entry<Value, Value>, val) as i32;
-const OBJ_TAG: i64 = 7;
+pub(super) const OBJ_TAG: i64 = 7;
 
-fn guard(fb: &mut FunctionBuilder<'_>, ok: V, miss: Block) {
+pub(super) fn guard(fb: &mut FunctionBuilder<'_>, ok: V, miss: Block) {
     let cont = fb.create_block();
     fb.brif(ok, cont, &[], miss, &[]);
     fb.switch_to_block(cont);
 }
 
-fn eq_const(fb: &mut FunctionBuilder<'_>, v: V, c: i64, miss: Block) {
+pub(super) fn eq_const(fb: &mut FunctionBuilder<'_>, v: V, c: i64, miss: Block) {
     let k = fb.iconst(Type::I64, c);
     let ok = fb.icmp(IntCC::Eq, v, k);
     guard(fb, ok, miss);
 }
 
-fn add(fb: &mut FunctionBuilder<'_>, v: V, c: i64) -> V {
+pub(super) fn add(fb: &mut FunctionBuilder<'_>, v: V, c: i64) -> V {
     let k = fb.iconst(Type::I64, c);
     fb.binary(BinaryOp::Iadd, v, k)
 }
@@ -105,6 +127,7 @@ fn entry(fb: &mut FunctionBuilder<'_>, cells: *const Cell<PyIc>, name: *const u8
     }
 
     let lay = LAYOUT.get()?.as_ref()?;
+    let dl = dict_layout()?;
     let Value::Obj(n) = name else { return None };
     // The cache keys the type by its payload address; `cls` holds the handle (box) word.
     let ty = ic.get().0 as i64 - OBJ as i64;
@@ -133,11 +156,11 @@ fn entry(fb: &mut FunctionBuilder<'_>, cells: *const Cell<PyIc>, name: *const u8
     guard(fb, ok, miss);
     let dcls = fb.load(MemKind::I64, d, OBJ + CLS);
     eq_const(fb, dcls, 0, miss);
-    let dd = add(fb, d, OBJ as i64 + lay.kind_dict as i64);
-    let dflag = fb.load(MemKind::I64, dd, lay.pd_flag as i32);
+    let dd = add(fb, d, OBJ as i64 + dl.kind_dict as i64);
+    let dflag = fb.load(MemKind::I64, dd, dl.pd_flag as i32);
     let ok = if store { fb.icmp(IntCC::Eq, dflag, zero) } else { fb.icmp(IntCC::Sge, dflag, zero) };
     guard(fb, ok, miss);
-    let pd = add(fb, dd, lay.pd_val as i64);
+    let pd = add(fb, dd, dl.pd_val as i64);
     let set = fb.load(MemKind::I64, pd, DICT_LAYOUT.set as i32);
     eq_const(fb, set, 0, miss);
     if store {
@@ -172,6 +195,6 @@ fn set(fb: &mut FunctionBuilder<'_>, cells: *const Cell<PyIc>, name: *const u8, 
     entry(fb, cells, name, obj, miss, true)
 }
 
-pub(super) const SPEC: SlotFieldSpec<PyIc> = SlotFieldSpec { get, set: Some(set) };
+pub(super) const SPEC: SlotSpec<PyIc> = SlotSpec { layout: SlotLayout::Value, get: Some(get), set: Some(set) };
 
 const _: () = assert!(std::mem::size_of::<Value>() == 16);
