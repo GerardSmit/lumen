@@ -295,6 +295,9 @@ pub struct State {
     bind_buf: Vec<Option<Value>>,
     pub tr: trace::Traces,
     pub debug: lumen_vm::bytecode::debug::DebugSlot<Interp>,
+    /// The error of a step native code's `FOR_ITER` leaf ran, raised by the op's helper, which
+    /// native code calls next.
+    leaf_err: Option<Value>,
 }
 
 /// A frame of the interleaved stack ([`Interp::py_frames`]).
@@ -377,6 +380,25 @@ impl Interp {
         upvals.push(Value::Obj(ns.clone()));
         let cl = Closure { proto, upvals: upvals.into_boxed_slice() };
         Some(self.run_closure(&cl, Vec::new()))
+    }
+
+    /// `f(*args)` for a translated Python function whose parameters `args` fill exactly,
+    /// positionally (no keyword-only, `*args` or `**kw` parameters, no defaults to fill): its
+    /// closure runs on a pooled thread without the argument binder, as a direct call from the
+    /// loop would. `Err(args)` hands anything else back.
+    pub(crate) fn call_exact_shared(&mut self, f: &Value, args: Vec<Value>) -> Result<R<Value>, Vec<Value>> {
+        let Value::Obj(fo) = f else { return Err(args) };
+        let Kind::Function(func) = &fo.kind else { return Err(args) };
+        if !enabled() || self.mon.active || debugged() || lumen_common::stack::exhausted() {
+            return Err(args);
+        }
+        let Some(cl) = func.shared.ready() else { return Err(args) };
+        if cl.proto.bind || cl.proto.nparams as usize != args.len() {
+            return Err(args);
+        }
+        // `run_closure` needs the closure alive for the call: `f`, which the caller holds, owns it.
+        let cl = cl as *const PyClosure;
+        Ok(self.run_closure(cl, args))
     }
 
     fn run_shared(&mut self, func: &Function, cl: *const PyClosure, args: Vec<Value>, kw: Vec<(Obj, Value)>) -> R<Value> {

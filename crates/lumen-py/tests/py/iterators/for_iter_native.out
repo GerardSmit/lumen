@@ -1,0 +1,20 @@
+gen 4498500
+after None
+ret 3000
+raised at 2500 2500 [('catch_failing', 3), ('failing', 3)]
+peek ('watch', 2, 2500)
+watched 2999
+map 8995500500
+map2 -4498500
+map defaults 13495500
+filter 2250000
+filter none 1500
+zip -8977506500
+strict zip() argument 2 is shorter than argument 1 2999
+map error 2600 2600
+user 4498500
+user error boom 2500
+nested 12000
+reentrant generator already executing
+pep479 generator raised StopIteration StopIteration 2900
+type error 'int' object is not iterable 4498500

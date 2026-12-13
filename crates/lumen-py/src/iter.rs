@@ -491,6 +491,15 @@ impl Interp {
                 Ok(Some(Value::tuple(out)))
             }
             IterState::Map { f, its, strict } => {
+                if let [it] = &its[..] {
+                    // One iterator: `strict` cannot fail, and the list needs no copy.
+                    let (f, it) = (f.clone(), it.clone());
+                    drop(s);
+                    return match self.iter_next(&it)? {
+                        Some(v) => Ok(Some(self.call_pos(&f, vec![v])?)),
+                        None => Ok(None),
+                    };
+                }
                 let (f, its, strict) = (f.clone(), its.clone(), *strict);
                 drop(s);
                 let mut args = Vec::with_capacity(its.len());
@@ -505,7 +514,7 @@ impl Interp {
                         }
                     }
                 }
-                Ok(Some(self.call(&f, args, Vec::new())?))
+                Ok(Some(self.call_pos(&f, args)?))
             }
             IterState::Filter { f, it } => {
                 let (f, it) = (f.clone(), it.clone());
@@ -518,7 +527,7 @@ impl Interp {
                     let keep = if f.is_none() {
                         self.truthy(&v)?
                     } else {
-                        let r = self.call(&f, vec![v.clone()], Vec::new())?;
+                        let r = self.call_pos(&f, vec![v.clone()])?;
                         self.truthy(&r)?
                     };
                     if keep {

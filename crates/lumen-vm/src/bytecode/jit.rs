@@ -781,7 +781,15 @@ impl std::fmt::Debug for ExtRead {
 /// (a `*mut L`, a `*const Proto<L>`, the frame's register 0 as `*mut L::Value`). It returns 0
 /// when it did the op (writing only registers in the op's `writes`, reading only those
 /// `Lang::jit_ext_reads` names), nonzero to decline having changed nothing. It must not
-/// throw, run code, collect or grow the stack.
+/// throw, collect, grow the stack or otherwise touch the thread's slots beyond its `writes`.
+///
+/// Native code calls the op's helper right after a leaf declines, for the same instruction and
+/// with nothing in between, so a language may let a leaf decline after doing work its helper
+/// then finishes (raising an error the leaf parked, say). A leaf may also run code that leaves
+/// the thread alone (on threads of its own, without a collection that needs this thread's
+/// slots): native code writes back every register the instruction uses before the call, the
+/// visible ones included (`Lang::JIT_FRAME_VISIBLE`), and treats the call as writing any
+/// memory.
 pub type ExtLeaf = unsafe extern "C" fn(*mut u8, *const u8, u32, *mut u8) -> u32;
 
 /// The operation of an [`ExtJit::Int32`].
