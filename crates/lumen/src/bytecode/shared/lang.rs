@@ -102,7 +102,14 @@ impl Lang for JsLang {
     type Ic = IcState;
     type ProtoData = Data;
 
-    const JIT: Option<JitSpec> = Some(JitSpec {
+    // `===`: undefined and null are units, booleans, numbers and objects compare by payload,
+    // and no two values of different tags are equal. Strings, BigInts and symbols compare by
+    // content: the helper's.
+    const JIT_EQ: Option<lumen_vm::bytecode::jit::EqSpec> = Some(lumen_vm::bytecode::jit::EqSpec {
+        identity: 1 << 3 | 1 << 4 | 1 << 8,
+        unit: 1 << 0 | 1 << 2,
+        distinct: 0x1ff,
+    });    const JIT: Option<JitSpec> = Some(JitSpec {
         num_tag: 4,
         nil_tag: 0,
         // Undefined, Empty, Null, Bool, Num.

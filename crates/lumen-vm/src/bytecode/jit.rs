@@ -150,6 +150,20 @@ pub struct JitSpec {
     pub vector: Option<VecSpec>,
 }
 
+/// What `Lang::equals` (the `JumpIfEq` / `JumpIfNe` test) decides from two values' tags and
+/// payload words alone ([`Lang::JIT_EQ`]); native code compares such pairs inline and leaves
+/// every other pair to the helper. Bit `t` of a set stands for tag `t`.
+#[derive(Clone, Copy, Debug)]
+pub struct EqSpec {
+    /// Two values of one such tag are equal exactly when their payloads are: as numbers for
+    /// the number tag, the boolean byte for the boolean tag, the payload word otherwise.
+    pub identity: u64,
+    /// Two values of one such tag are always equal (the payload means nothing).
+    pub unit: u64,
+    /// A value of such a tag never equals a value of another tag.
+    pub distinct: u64,
+}
+
 /// The integer a number is, if native code keeps it as one ([`JitSpec::num_ints`]).
 pub(crate) fn num_int(x: f64) -> Option<i64> {
     const MAX: f64 = (1u64 << 53) as f64;

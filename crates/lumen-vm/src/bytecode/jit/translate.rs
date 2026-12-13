@@ -1462,6 +1462,22 @@ impl<L: Lang> Tr<'_, '_, L> {
                     let z = self.fb.fcmp(cc, xv, yv);
                     self.fb.jump(join, &[z]);
                     self.fb.switch_to_block(slow);
+                    let both_boxed = self.kind(a) == Kind::Boxed && self.kind(y) == Kind::Boxed;
+                    if let (Some(eq), true, Op::JumpIfEq | Op::JumpIfNe) = (L::JIT_EQ, both_boxed, op) {
+                        let decided = self.fb.create_block();
+                        let e = self.fb.append_block_param(decided, Type::I32);
+                        let helper = self.fb.create_block();
+                        self.equal_by_tags(a, y, eq, decided, helper);
+                        self.fb.switch_to_block(decided);
+                        let t = if op == Op::JumpIfNe {
+                            let one = self.i32c(1);
+                            self.fb.binary(BinaryOp::Bxor, e, one)
+                        } else {
+                            e
+                        };
+                        self.fb.jump(join, &[t]);
+                        self.fb.switch_to_block(helper);
+                    }
                     let st = self.cmp_helper(pc, a, y);
                     self.fb.jump(join, &[st]);
                     self.fb.switch_to_block(join);
@@ -2229,10 +2245,6 @@ impl<L: Lang> Tr<'_, '_, L> {
         let alike_b = self.fb.create_block();
         let rest = self.fb.create_block();
         let cmp = self.fb.create_block();
-        let num_b = self.fb.create_block();
-        let other = self.fb.create_block();
-        let bool_b = self.fb.create_block();
-        let word_b = self.fb.create_block();
         let tx = self.tag(x);
         let ty = self.tag(y);
         let ax = self.in_mask(alike, tx);
@@ -2251,6 +2263,53 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.brif(ok, cmp, &[], slow, &[]);
 
         self.fb.switch_to_block(cmp);
+        self.equal_payloads(x, y, tx, done);
+    }
+
+    /// `Lang::equals` of two boxed registers where their tags decide it ([`EqSpec`]): the
+    /// result to `done`, every other pair to `slow`.
+    fn equal_by_tags(&mut self, x: usize, y: usize, eq: super::EqSpec, done: Block, slow: Block) {
+        let same_b = self.fb.create_block();
+        let differ = self.fb.create_block();
+        let unit_b = self.fb.create_block();
+        let rest = self.fb.create_block();
+        let cmp = self.fb.create_block();
+        let never = self.fb.create_block();
+        let tx = self.tag(x);
+        let ty = self.tag(y);
+        let same = self.fb.icmp(IntCC::Eq, tx, ty);
+        self.fb.brif(same, same_b, &[], differ, &[]);
+
+        self.fb.switch_to_block(differ);
+        let dx = self.in_mask(eq.distinct, tx);
+        let dy = self.in_mask(eq.distinct, ty);
+        let any = self.fb.binary(BinaryOp::Bor, dx, dy);
+        self.fb.brif(any, never, &[], slow, &[]);
+        self.fb.switch_to_block(never);
+        let no = self.i32c(0);
+        self.fb.jump(done, &[no]);
+
+        self.fb.switch_to_block(same_b);
+        let unit = self.in_mask(eq.unit, tx);
+        self.fb.brif(unit, unit_b, &[], rest, &[]);
+        self.fb.switch_to_block(unit_b);
+        let yes = self.i32c(1);
+        self.fb.jump(done, &[yes]);
+
+        self.fb.switch_to_block(rest);
+        let idt = self.in_mask(eq.identity, tx);
+        self.fb.brif(idt, cmp, &[], slow, &[]);
+        self.fb.switch_to_block(cmp);
+        self.equal_payloads(x, y, tx, done);
+    }
+
+    /// Whether boxed registers `x` and `y`, both of tag `tx` (one compared by payload), hold
+    /// equal payloads: to `done`.
+    fn equal_payloads(&mut self, x: usize, y: usize, tx: V, done: Block) {
+        let num_b = self.fb.create_block();
+        let other = self.fb.create_block();
+        let bool_b = self.fb.create_block();
+        let word_b = self.fb.create_block();
         let isn = self.is_tag(tx, self.spec.num_tag);
         self.fb.brif(isn, num_b, &[], other, &[]);
         self.fb.switch_to_block(num_b);
