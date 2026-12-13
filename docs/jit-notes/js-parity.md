@@ -1,8 +1,7 @@
 # JS shared loop against the legacy loop
 
 Where the shared loop spent more time than the JS-specific interpreter and JIT (both deleted
-since; these notes were taken while `LUMEN_JS_LOOP` still selected between them), and what was
-done about it.
+since), and what was done about it.
 
 ## Measuring
 

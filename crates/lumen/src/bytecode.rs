@@ -49,6 +49,7 @@ mod object_literal;
 #[cfg(feature = "compiler")]
 mod parameters;
 pub(crate) mod positions;
+pub(crate) mod prim_const;
 mod prepared_call;
 pub(crate) use prepared_call::PreparedCall;
 pub(crate) mod serialize;

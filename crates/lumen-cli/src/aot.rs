@@ -196,7 +196,7 @@ pub fn pack_install(args: &[String]) -> Result<(), String> {
         .iter()
         .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
         .collect::<Vec<_>>();
-    let source_hash = lumen_common::aot::sidecar::hash_sources(&source_refs)?;
+    let source_hash = lumen_common::aot::digest::hash_sources(&source_refs)?;
     let payload = lumen_common::aot::install::encode_install_payload(name, source_hash, &blob)?;
     let signature_bytes = signature
         .map(|path| std::fs::read(path).map_err(|e| format!("{path}: {e}")))

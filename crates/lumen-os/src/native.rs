@@ -289,7 +289,7 @@ pub fn load_shared(
         }
     }
     let key = (
-        lumen_common::aot::sidecar::hash(bytes),
+        lumen_common::aot::digest::hash(bytes),
         target.encode().map_err(str::to_owned)?.to_vec(),
     );
     let cache = IMAGE_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
@@ -505,7 +505,7 @@ fn load_impl(
         data: data.to_vec(),
         functions: functions.clone(),
         lines,
-        blob_hash: lumen_common::aot::sidecar::hash(bytes),
+        blob_hash: lumen_common::aot::digest::hash(bytes),
         backend,
         got_base: linked
             .map(|(_, _, got, _)| got)
