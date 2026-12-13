@@ -146,7 +146,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     /// Whether word `w` holds a number (its bits above the payload are no tag).
-    fn word_is_num(&mut self, lay: PackLayoutInfo, w: V) -> V {
+    pub(super) fn word_is_num(&mut self, lay: PackLayoutInfo, w: V) -> V {
         let sh = self.i64c(lay.tag_shift as i64);
         let hi = self.fb.binary(BinaryOp::Ushr, w, sh);
         let m = self.i64c(0x7fff);
@@ -160,7 +160,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.num_word_of(a.words.layout, v)
     }
 
-    fn scratch_addr(&mut self) -> V {
+    pub(super) fn scratch_addr(&mut self) -> V {
         let o = self.fb.iconst(PTR, off::SCRATCH as i64);
         self.fb.binary(BinaryOp::Iadd, self.frame, o)
     }
@@ -294,7 +294,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.inline_handles_of(arr.words.layout)
     }
 
-    fn inline_handles_of(&self, lay: PackLayoutInfo) -> u64 {
+    pub(super) fn inline_handles_of(&self, lay: PackLayoutInfo) -> u64 {
         let Some(rc) = self.spec.rc else { return 0 };
         let by = lay.by_tag;
         let mut m = 0;
@@ -311,7 +311,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// what `a` held: payload-free trivial values, booleans and counted handles inline (the
     /// count taken before `a` is released, which may own the word's container), anything else
     /// through the encoding's `unpack`. Continues at `join`.
-    fn store_word(&mut self, words: PackFns, a: usize, w: V, join: Block) {
+    pub(super) fn store_word(&mut self, words: PackFns, a: usize, w: V, join: Block) {
         let lay = words.layout;
         let handles = self.inline_handles_of(lay);
         let bt = <L::Value as VmValue>::BOOL_TAG;
@@ -825,7 +825,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     /// The `F64` number in register `r` (unboxed, or boxed with the number tag; else to `slow`).
-    fn num_or(&mut self, r: usize, slow: Block) -> V {
+    pub(super) fn num_or(&mut self, r: usize, slow: Block) -> V {
         match self.var(r) {
             Some(var) => self.fb.use_var(var),
             None => {

@@ -558,6 +558,9 @@ fn leave_state(i: &mut Interp, mut f: Frame) {
 const SITE_FAST: u64 = 1 << 32;
 const SITE_STRICT: u64 = 1 << 33;
 const SITE_ARROW: u64 = 1 << 34;
+/// An ordinary call (not a construct) of a callee whose entry builds nothing: its body may run
+/// in place of the call (`FrameLeaves::inline`).
+pub(super) const SITE_INLINE: u64 = 1 << 35;
 
 /// `Lang::jit_bind`: what [`enter_fast`] needs for calls of function `callee` from the `Call`
 /// at `pc` of `caller`: `[environment, function, site | flags, chunk]`. Without `SITE_FAST`
@@ -578,6 +581,10 @@ pub(super) fn bind_site(i: &Interp, callee: &Value, caller: &lumen_vm::bytecode:
     let mut w = site as u64;
     if simple {
         w |= SITE_FAST;
+    }
+    let plain_call = caller.data.call_site(pc).is_some_and(|p| !matches!(caller.data.chunk().ops[p], super::Op::New(_)));
+    if simple && plain_call && chunk.virt_base.is_none() {
+        w |= SITE_INLINE;
     }
     if u.func.is_strict {
         w |= SITE_STRICT;

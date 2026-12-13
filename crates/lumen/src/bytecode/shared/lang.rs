@@ -458,7 +458,35 @@ impl Lang for JsLang {
     const JIT_FRAME: Option<lumen_vm::bytecode::jit::FrameLeaves> = Some(lumen_vm::bytecode::jit::FrameLeaves {
         enter: super::enter_fast,
         leave: super::leave_fast,
+        inline: Some((2, super::SITE_INLINE)),
     });
+
+    const CALL_FEEDBACK: bool = true;
+
+    fn jit_entry_reg(p: &lumen_vm::bytecode::Proto<Self>, r: usize, nargs: usize) -> lumen_vm::bytecode::jit::EntryReg {
+        use super::translate::{FN_ARROW, FN_PLAIN, FN_STRICT};
+        use lumen_vm::bytecode::jit::EntryReg;
+        let flags = p.data.fn_flags.get();
+        let chunk = p.data.chunk();
+        if flags & FN_PLAIN == 0 {
+            return EntryReg::Unknown;
+        }
+        if r < chunk.n_params {
+            return if r < nargs { EntryReg::Arg(r) } else { EntryReg::Nil };
+        }
+        if r < chunk.n_slots {
+            return EntryReg::Nil;
+        }
+        if r > chunk.n_slots || flags & FN_ARROW != 0 {
+            return EntryReg::Unknown;
+        }
+        // A sloppy function's `this` is its receiver only when that is an object.
+        if flags & FN_STRICT != 0 {
+            EntryReg::Receiver
+        } else {
+            EntryReg::ReceiverTagged(8)
+        }
+    }
 
     fn jit_bind(&mut self, callee: &Value, caller: &lumen_vm::bytecode::Proto<Self>, pc: usize) -> [u64; 4] {
         super::bind_site(&self.0, callee, caller, pc)

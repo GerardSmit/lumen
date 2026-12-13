@@ -15,7 +15,9 @@ use crate::bytecode::{Lang, Proto};
 use crate::exec::native::{PTR, PTR_MEM};
 use crate::exec::tier::{exit, SAFEPOINT_BUDGET, EXIT_ENTRY_FAIL, EXIT_RESUME, EXIT_RETURN, EXIT_THROW};
 use crate::value::{VmValue, VALUE_LAYOUT};
+use std::rc::Rc;
 
+mod inline;
 mod params;
 mod table;
 
@@ -98,6 +100,8 @@ struct Tr<'a, 'f, L: Lang> {
     typed: Option<(usize, Block)>,
     speculate: bool,
     cells: Vec<Box<[super::CallCell<L>; super::CALL_WAYS]>>,
+    /// Prototypes run in place of a call: held weakly so the address the code compares stays theirs.
+    inlined: Vec<std::rc::Weak<Proto<L>>>,
     call_epoch: usize,
 }
 
@@ -174,6 +178,7 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
         typed: None,
         speculate: h.speculate,
         cells: Vec::new(),
+        inlined: Vec::new(),
         call_epoch: h.call_epoch,
     };
     tr.reload();
@@ -188,6 +193,7 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
         lay,
         fb,
         cells,
+        inlined,
         ..
     } = tr;
     fb.finish();
@@ -205,7 +211,7 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
             guarded,
             read_guards,
             entries,
-            cells: Box::new(cells),
+            cells: Box::new((cells, inlined)),
         },
     ))
 }
@@ -2000,7 +2006,32 @@ impl<L: Lang> Tr<'_, '_, L> {
         let rcw = self.fb.load(PTR_MEM, cl, cl_proto);
         let ro = self.ptrc(rc_value as i64);
         let p = self.fb.binary(BinaryOp::Iadd, rcw, ro);
-        let entry = self.fb.load(PTR_MEM, p, p_dentry);
+        if let (Some(q), Some(cellp), Some(n), Some((word, mask))) =
+            (self.inline_target(pc, c), cell, nargs, L::JIT_FRAME.and_then(|f| f.inline))
+        {
+            // The site's bound way names the prototype the interpreter saw, and the language
+            // allows running it in place.
+            let call = self.fb.create_block();
+            let z = self.ptrc(0);
+            let bound = self.fb.icmp(IntCC::Ne, cellp, z);
+            let checks = self.fb.create_block();
+            self.fb.brif(bound, checks, &[], call, &[]);
+            self.fb.switch_to_block(checks);
+            let want = self.ptrc(Rc::as_ptr(&q) as i64);
+            let same = self.fb.icmp(IntCC::Eq, p, want);
+            let w = self.fb.load(MemKind::I64, cellp, self.lay.c_words + 8 * word as i32);
+            let m = self.i64c(mask as i64);
+            let bits = self.fb.binary(BinaryOp::Band, w, m);
+            let z64 = self.i64c(0);
+            let allowed = self.fb.icmp(IntCC::Ne, bits, z64);
+            let ok = self.fb.binary(BinaryOp::Band, same, allowed);
+            let body = self.fb.create_block();
+            self.fb.brif(ok, body, &[], call, &[]);
+            self.fb.switch_to_block(body);
+            self.inlined.push(Rc::downgrade(&q));
+            self.inline_leaf(pc, &q, a, n, call, join);
+            self.fb.switch_to_block(call);
+        }        let entry = self.fb.load(PTR_MEM, p, p_dentry);
         let z = self.ptrc(0);
         let has = self.fb.icmp(IntCC::Ne, entry, z);
         self.guard_or(has, slow);

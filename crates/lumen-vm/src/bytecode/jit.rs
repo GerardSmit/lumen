@@ -427,6 +427,24 @@ pub struct FrameLeaves {
     /// did all of `Lang::frame_leave`. Nonzero: it changed nothing and the interpreter
     /// finishes the return.
     pub leave: unsafe extern "C" fn(*mut u8, *mut u8, *mut u8) -> u32,
+    /// `(word, mask)`: a callee may run in place of its call (`Lang::CALL_FEEDBACK`) only at a
+    /// site whose bound word `word` has a bit of `mask` set. `None`: never.
+    pub inline: Option<(usize, u64)>,
+}
+
+/// What a callee's register holds at entry (`Lang::jit_entry_reg`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryReg {
+    /// The call's argument of this index.
+    Arg(usize),
+    /// The value in the register below the function (`Lang::CALL_RECEIVER`).
+    Receiver,
+    /// That value when it has this tag; a call with another receiver is made for real.
+    ReceiverTagged(u8),
+    /// The language's nil (`JitSpec::nil_tag`).
+    Nil,
+    /// Anything else: a callee reading it is not run in place.
+    Unknown,
 }
 
 /// `Len` of a table whose `ok` fields are zero ([`TableSpec::len`]): `len(handle)` (it runs
@@ -713,7 +731,15 @@ pub struct ProtoJit {
     /// `Lang::KIND_FEEDBACK`: per code word, the kinds ([`FB_NUM`] / [`FB_OTHER`]) the
     /// instruction ending there produced in the interpreter.
     fb: Box<[Cell<u8>]>,
+    /// `Lang::CALL_FEEDBACK`: per code word, the prototype the call instruction ending there
+    /// entered in the interpreter (0: none yet, [`CALLEE_MANY`]: more than one), allocated at
+    /// the first call; `callee_keep` holds a weak reference to each one recorded.
+    callees: std::cell::OnceCell<Box<[Cell<usize>]>>,
+    callee_keep: RefCell<Vec<(u32, std::rc::Weak<dyn std::any::Any>)>>,
+    words: u32,
 }
+
+const CALLEE_MANY: usize = 1;
 
 /// Feedback bits: the instruction produced a number / a value of another kind.
 pub(super) const FB_NUM: u8 = 1;
@@ -724,6 +750,7 @@ impl ProtoJit {
     pub(super) fn new<L: Lang>(words: usize) -> ProtoJit {
         ProtoJit {
             fb: if L::KIND_FEEDBACK { vec![Cell::new(0); words].into() } else { Box::default() },
+            words: words as u32,
             ..ProtoJit::default()
         }
     }
@@ -741,6 +768,41 @@ impl ProtoJit {
         // SAFETY: every value starts with its tag byte (the layout contract).
         let tag = unsafe { *(v as *const L::Value as *const u8) };
         c.set(c.get() | if tag == spec.num_tag { FB_NUM } else { FB_OTHER });
+    }
+
+    /// Record that the call instruction whose last word is at `last` entered `callee`.
+    #[inline(always)]
+    pub(super) fn note_callee<L: Lang>(&self, last: usize, callee: &Rc<super::Proto<L>>) {
+        let ptr = Rc::as_ptr(callee) as usize;
+        if self.callees.get().and_then(|t| t.get(last)).is_some_and(|c| c.get() == ptr) {
+            return;
+        }
+        self.note_callee_slow(last, ptr, Rc::downgrade(callee) as std::rc::Weak<dyn std::any::Any>);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn note_callee_slow(&self, last: usize, ptr: usize, weak: std::rc::Weak<dyn std::any::Any>) {
+        let table = self.callees.get_or_init(|| vec![Cell::new(0); self.words as usize].into());
+        let Some(c) = table.get(last) else { return };
+        if c.get() == 0 {
+            c.set(ptr);
+            self.callee_keep.borrow_mut().push((last as u32, weak));
+        } else {
+            c.set(CALLEE_MANY);
+        }
+    }
+
+    /// The one prototype the call instruction whose last word is at `last` entered.
+    pub(super) fn callee_at<L: Lang>(&self, last: usize) -> Option<Rc<super::Proto<L>>> {
+        let ptr = self.callees.get()?.get(last)?.get();
+        if ptr <= CALLEE_MANY {
+            return None;
+        }
+        let keep = self.callee_keep.borrow();
+        let (_, weak) = keep.iter().find(|(l, _)| *l as usize == last)?;
+        let rc = weak.upgrade()?.downcast::<super::Proto<L>>().ok()?;
+        (Rc::as_ptr(&rc) as usize == ptr).then_some(rc)
     }
 
     /// Whether native code is installed.

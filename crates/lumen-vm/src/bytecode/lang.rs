@@ -13,7 +13,7 @@
 
 use std::cell::Cell;
 
-use super::jit::{ElemSpec, ExtJit, FrameLeaves, IcFieldSpec, JitMode, JitSpec, TableSpec, CALL_WORDS};
+use super::jit::{ElemSpec, EntryReg, ExtJit, FrameLeaves, IcFieldSpec, JitMode, JitSpec, TableSpec, CALL_WORDS};
 use super::op::{ArithOp, CmpOp, Op};
 use super::{Closure, Insn, Proto, Thread};
 use crate::exec::{IcSlot, Suspend};
@@ -661,6 +661,16 @@ pub trait Lang: Sized + 'static {
     /// Call-site caches bound under an older count are rebound.
     fn jit_call_epoch(&self) -> *const u32 {
         std::ptr::null()
+    }
+    /// The interpreter records the closure each call instruction entered; native code runs a
+    /// short straight-line callee in place of such a call (needs [`Lang::JIT_FRAME`] with
+    /// `FrameLeaves::inline` and [`Lang::jit_entry_reg`]).
+    const CALL_FEEDBACK: bool = false;
+    /// What register `r` of `p` holds when a call with `nargs` arguments enters it (for a
+    /// callee run in place of its call).
+    fn jit_entry_reg(p: &Proto<Self>, r: usize, nargs: usize) -> EntryReg {
+        let _ = (p, r, nargs);
+        EntryReg::Unknown
     }
     /// Whether and when prototypes compile; read at frame entries, so keep it cheap.
     #[inline(always)]
