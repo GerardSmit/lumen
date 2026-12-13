@@ -272,6 +272,54 @@ fn generic(l: &mut JsLang, th: &mut JsThread, cx: &ExtCtx<'_, JsLang>) -> Result
     flow
 }
 
+/// `ExtJit::Leaf` of `ext::OP_LEAF`: the ops of `translate::leafable` when they neither throw
+/// nor run code (allocations, a cached `instanceof`); anything else declines.
+pub(super) unsafe extern "C" fn op_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
+    let i = &mut (*(lang as *mut JsLang)).0;
+    let p = &*(proto as *const lumen_vm::bytecode::Proto<JsLang>);
+    let (w, jpc) = (p.code[pc as usize], p.code[pc as usize + 1] as usize);
+    let chunk = p.data.chunk();
+    let regs = (regs as *mut Value).add(lumen_vm::bytecode::insn::a_of(w));
+    let v = match chunk.ops[jpc] {
+        Op::InstanceOf(c) => match i.instanceof_ic_hit(&*regs, &*regs.add(1), chunk.caches.at(c as usize)) {
+            Some(hit) => {
+                *regs.add(1) = Value::Undefined;
+                Value::Bool(hit)
+            }
+            None => return 1,
+        },
+        Op::TypeofIs(kind, negated) => Value::Bool((crate::bytecode::TypeofKind::of(i, &*regs) == kind) != negated),
+        Op::MakeClosure(fidx, name_n) => {
+            let Some(f) = i.vm_shared.frames.last() else { return 1 };
+            // SAFETY: the frame's environment outlives the op (see `names`).
+            let env = &*(&f.env as *const crate::interpreter::Env);
+            crate::bytecode::make_closure(i, chunk, fidx, name_n, env)
+        }
+        Op::MakeRegExp(body, flags) => {
+            match i.make_regexp_literal(&chunk.names[body as usize], &chunk.names[flags as usize]) {
+                Ok(v) => v,
+                Err(_) => return 1,
+            }
+        }
+        Op::MakeArray(n) => {
+            let vals = std::slice::from_raw_parts_mut(regs, n as usize);
+            i.make_array_iter(vals.iter_mut().map(std::mem::take))
+        }
+        Op::MakeObject(start, count, tidx) => {
+            let keys = &chunk.names[start as usize..start as usize + count as usize];
+            let vals = std::slice::from_raw_parts_mut(regs, count as usize).iter_mut().map(std::mem::take);
+            if tidx != u32::MAX {
+                i.make_plain_object_templated(&chunk.obj_maps[tidx as usize], keys, vals)
+            } else {
+                i.make_plain_object_vm(keys, vals.collect())
+            }
+        }
+        _ => return 1,
+    };
+    *regs = v;
+    0
+}
+
 /// `ExtJit::Leaf` of `ext::LOAD_NAME` / `LOAD_NAME_CALL`: a binding read that hits the chunk's
 /// name or capture cache, written to its registers; anything else declines.
 pub(super) unsafe extern "C" fn name_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {

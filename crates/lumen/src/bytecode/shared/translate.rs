@@ -24,6 +24,8 @@ pub(crate) mod ext {
     pub(crate) const OP_SLOTS: u8 = EXT_BASE + 1;
     /// [`OP`] for an op that may jump or return (native code exits to the interpreter).
     pub(crate) const OP_EXIT: u8 = EXT_BASE + 2;
+    /// [`OP`] for an op native code first tries in a leaf (see [`super::leafable`]).
+    pub(crate) const OP_LEAF: u8 = EXT_BASE + 3;
     /// `R(A) = R(B)` with the TDZ check of slot `B`.
     pub(crate) const LOAD_LOCAL: u8 = EXT_BASE + 5;
     /// `R(A) = R(B) == R(C)` / `!=` (loose).
@@ -217,6 +219,14 @@ fn unsupported(op: &Op) -> bool {
 /// function.
 fn exits(op: &Op) -> bool {
     matches!(op, Op::SwitchLK(..) | Op::DerivedReturn | Op::Throw | Op::IterAbortL(_))
+}
+
+/// Ops run by [`ext::OP_LEAF`]: `ext::op_leaf` has a fast path for them.
+fn leafable(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::InstanceOf(_) | Op::TypeofIs(..) | Op::MakeClosure(..) | Op::MakeRegExp(..) | Op::MakeArray(_) | Op::MakeObject(..)
+    )
 }
 
 /// Ops run by [`ext::OP_SLOTS`]: they may write slots.
@@ -459,6 +469,8 @@ impl T<'_> {
             ext::OP_EXIT
         } else if writes_slots(&op) {
             ext::OP_SLOTS
+        } else if leafable(&op) {
+            ext::OP_LEAF
         } else {
             ext::OP
         };

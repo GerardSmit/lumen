@@ -151,7 +151,7 @@ impl Lang for JsLang {
         const NONE: (u8, u8) = (0, 0);
         let (a, b, c) = (insn.a() as u8, insn.b() as u8, insn.c() as u8);
         Some(match insn.opcode() {
-            ext::OP | ext::OP_EXIT => [(a, b), (p.data.s0 - 1, 1)],
+            ext::OP | ext::OP_LEAF | ext::OP_EXIT => [(a, b), (p.data.s0 - 1, 1)],
             ext::LOAD_LOCAL => [(b, 1), NONE],
             ext::LOOSE_EQ | ext::LOOSE_NE => [(b, 1), (c, 1)],
             op if (ext::BIT..ext::BIT_END).contains(&op) => [(b, 1), (c, 1)],
@@ -171,6 +171,7 @@ impl Lang for JsLang {
         };
         let writes = match insn.opcode() {
             ext::OP => range(a, c as u16),
+            ext::OP_LEAF => return ExtJit::Leaf { writes: range(a, b.max(c) as u16), leaf: super::ext::op_leaf },
             ext::OP_SLOTS => range(0, a as u16 + c as u16),
             ext::APPLY_PREP => {
                 return ExtJit::Call {
