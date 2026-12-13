@@ -1194,8 +1194,9 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: 
     if lang.jit_mode() == JitMode::Background && !j.hint.eager.get() && native::worker::available() {
         let slot = Arc::new(CompileSlot::default());
         let s2 = slot.clone();
+        let name = if dump_target().is_some() { p.name.to_string() } else { String::new() };
         let job: native::worker::Job = Box::new(move || {
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| generate(func, &cfg)))
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| generate(func, &cfg, &name)))
                 .unwrap_or_else(|_| Err("background compile panicked".into()));
             s2.publish(r);
         });
@@ -1211,20 +1212,47 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: 
         return;
     }
     let slot = CompileSlot::default();
-    slot.publish(generate(func, &cfg));
+    let name = if dump_target().is_some() { p.name.to_string() } else { String::new() };
+    slot.publish(generate(func, &cfg, &name));
     let generated = slot.take().unwrap_or_else(|| Err("compile lost its result".into()));
     install(p, generated, rest, &cfg);
 }
 
+/// `LUMEN_VM_JIT_DUMP`: `1` prints each optimized function's IR to stderr; a directory path
+/// writes `<n>.ir`, `<n>.bin` (host machine code, before linking) and `<n>.wasm` (the same IR
+/// through the wasm backend) there, for `cargo run -p lumen-codegen --example jitdis`.
+fn dump_target() -> Option<&'static std::path::Path> {
+    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| std::env::var_os("LUMEN_VM_JIT_DUMP").map(std::path::PathBuf::from))
+        .as_deref()
+}
+
 /// The pure half of a compile.
-fn generate(mut func: lumen_codegen::Function, cfg: &native::Config) -> Result<native::Payload, String> {
+fn generate(
+    mut func: lumen_codegen::Function,
+    cfg: &native::Config,
+    name: &str,
+) -> Result<native::Payload, String> {
     lumen_codegen::verify::verify(&func).map_err(|e| format!("verify: {e}\n{func}"))?;
     lumen_codegen::opt::optimize(&mut func);
-    if std::env::var_os("LUMEN_VM_JIT_DUMP").is_some() {
-        eprintln!("{func}");
-    }
     lumen_codegen::verify::verify(&func).map_err(|e| format!("verify after optimize: {e}"))?;
-    native::generate(func, cfg)
+    let Some(dir) = dump_target().filter(|d| d.as_os_str() != "1") else {
+        if dump_target().is_some() {
+            eprintln!("; {name}\n{func}");
+        }
+        return native::generate(func, cfg);
+    };
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(dir.join(format!("{n}.ir")), format!("; {name}\n{func}"));
+    let wcfg = lumen_codegen::wasm::Config { ptr32: cfg!(target_pointer_width = "32") };
+    if let Ok(w) = lumen_codegen::wasm::compile_module(std::slice::from_ref(&func), &wcfg, Some) {
+        let _ = std::fs::write(dir.join(format!("{n}.wasm")), w);
+    }
+    let payload = native::generate(func, cfg)?;
+    let _ = std::fs::write(dir.join(format!("{n}.bin")), native::code_bytes(&payload));
+    Ok(payload)
 }
 
 /// A background compile finished: install it (when `p` was not reset meanwhile).
