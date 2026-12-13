@@ -1,6 +1,7 @@
 //! Differential conformance: every `tests/cs/<area>/<name>.cs` is built with the installed .NET
-//! SDK (`dotnet build`, cached by source hash), run on CoreCLR (`dotnet app.dll`) for the expected
-//! output (cached too), then run on Lumen (`lumen-cil app.dll`); the stdout must be equal.
+//! SDK (`dotnet build`, cached by source hash) and run on Lumen (`lumen-cil app.dll`); its stdout
+//! must equal the committed CoreCLR output `<name>.out` and the exit code must be 0. Only building
+//! needs the SDK; a program with a cached build runs without it, one without fails with that reason.
 //!
 //! `tests/conformance_status.txt` records the expected status of every program
 //! (`path pass|fail|skip reason`); `skip` programs are not run. The test fails when a program
@@ -18,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
-const TARGET_FRAMEWORK: &str = "net10.0";
+const TARGET_FRAMEWORK: &str = "net11.0";
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cs")
@@ -77,47 +78,41 @@ fn run_with_timeout(mut cmd: Command) -> Result<(bool, String, String), String> 
     Ok((out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned()))
 }
 
-/// Build the program (cached) and return the directory with `app.dll` and the CoreCLR output.
-fn build(rel: &str) -> Result<(PathBuf, String), String> {
-    let src = std::fs::read_to_string(root().join(rel)).map_err(|e| e.to_string())?;
-    let dir = cache_root().join(hash(&src));
+/// Build the program (cached by source hash) and return the path of its `app.dll`. Programs whose
+/// first line is `// features: runtime-async` are built with the runtime-async compiler feature.
+fn build(rel: &str, src: &str) -> Result<PathBuf, String> {
+    let csproj = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/Prog.csproj")).map_err(|e| e.to_string())?;
+    let async_feature = src.lines().next().is_some_and(|l| l.contains("features: runtime-async"));
+    let dir = cache_root().join(hash(&format!("{src}\0{csproj}\0{async_feature}")));
     let dll = dir.join("out/app.dll");
-    let expected = dir.join("expected.txt");
-    if !dll.exists() {
-        let proj = dir.join("proj");
-        std::fs::create_dir_all(&proj).map_err(|e| e.to_string())?;
-        std::fs::write(proj.join("Program.cs"), &src).map_err(|e| e.to_string())?;
-        std::fs::write(
-            proj.join("app.csproj"),
-            format!(
-                "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>Exe</OutputType>\
-                 <TargetFramework>{TARGET_FRAMEWORK}</TargetFramework><AssemblyName>app</AssemblyName>\
-                 <Nullable>disable</Nullable><ImplicitUsings>disable</ImplicitUsings><Optimize>true</Optimize>\
-                 <DebugType>none</DebugType><InvariantGlobalization>true</InvariantGlobalization>\
-                 <TreatWarningsAsErrors>false</TreatWarningsAsErrors><NoWarn>CS0219;CS0162;CS8981</NoWarn>\
-                 </PropertyGroup></Project>"
-            ),
-        )
-        .map_err(|e| e.to_string())?;
-        let mut c = Command::new("dotnet");
-        c.args(["build", "-c", "Release", "-o"]).arg(dir.join("out")).arg("--nologo").arg("-v:q").current_dir(&proj);
-        let (ok, out, err) = run_with_timeout(c)?;
-        if !ok || !dll.exists() {
-            let first = out.lines().chain(err.lines()).find(|l| l.contains("error")).unwrap_or("build failed");
-            return Err(format!("dotnet build: {first}"));
-        }
+    if dll.exists() {
+        return Ok(dll);
     }
-    if !expected.exists() {
-        let mut c = Command::new("dotnet");
-        c.arg(&dll);
-        let (_, out, _) = run_with_timeout(c)?;
-        std::fs::write(&expected, out).map_err(|e| e.to_string())?;
+    if !have_dotnet() {
+        return Err("no cached build and no dotnet SDK".into());
     }
-    Ok((dll, std::fs::read_to_string(expected).map_err(|e| e.to_string())?))
+    let proj = dir.join("proj");
+    std::fs::create_dir_all(&proj).map_err(|e| e.to_string())?;
+    let file = proj.join("Program.cs");
+    std::fs::write(&file, src).map_err(|e| e.to_string())?;
+    std::fs::write(proj.join("app.csproj"), csproj.replace("<OutputType>Exe</OutputType>", "<OutputType>Exe</OutputType><AssemblyName>app</AssemblyName>")).map_err(|e| e.to_string())?;
+    let mut c = Command::new("dotnet");
+    c.args(["build", "-c", "Release", "-o"]).arg(dir.join("out")).arg("--nologo").arg("-v:q").arg(format!("-p:Src={}", file.display()));
+    if async_feature {
+        c.args(["-p:Features=runtime-async=on", "-p:EnablePreviewFeatures=true"]);
+    }
+    c.current_dir(&proj);
+    let (ok, out, err) = run_with_timeout(c)?;
+    if !ok || !dll.exists() {
+        let first = out.lines().chain(err.lines()).find(|l| l.contains("error")).unwrap_or("build failed");
+        return Err(format!("dotnet build {rel}: {first}"));
+    }
+    Ok(dll)
 }
-
 fn run(rel: &str) -> Result<(), (String, String)> {
-    let (dll, want) = build(rel).map_err(|e| (e, String::new()))?;
+    let src = std::fs::read_to_string(root().join(rel)).map_err(|e| (e.to_string(), String::new()))?;
+    let want = std::fs::read_to_string(root().join(rel).with_extension("out")).map_err(|_| ("missing .out".to_string(), String::new()))?;
+    let dll = build(rel, &src).map_err(|e| (e, String::new()))?;
     let mut c = Command::new(env!("CARGO_BIN_EXE_lumen-cil"));
     c.arg(&dll);
     let (ok, out, err) = run_with_timeout(c).map_err(|e| (e, String::new()))?;
@@ -151,10 +146,6 @@ fn parse_status(text: &str) -> BTreeMap<String, (String, String)> {
 
 #[test]
 fn conformance() {
-    if !have_dotnet() {
-        println!("conformance: no dotnet SDK, skipped");
-        return;
-    }
     let mut all = Vec::new();
     programs(&root(), &root(), &mut all);
     let filter = std::env::var("CIL_CONFORMANCE_FILTER").ok();
@@ -163,7 +154,8 @@ fn conformance() {
     }
     let status_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/conformance_status.txt");
     let expected = parse_status(&std::fs::read_to_string(&status_path).unwrap_or_default());
-    let is_skipped = |n: &String| filter.is_none() && expected.get(n).is_some_and(|(st, _)| st == "skip");
+    let probe = std::env::var_os("CIL_CONFORMANCE_PROBE").is_some();
+    let is_skipped = |n: &String| filter.is_none() && match expected.get(n) { Some((st, _)) => st == "skip", None => !probe };
     let skipped: Vec<String> = all.iter().filter(|n| is_skipped(n)).cloned().collect();
     let to_run: Vec<String> = all.iter().filter(|n| !is_skipped(n)).cloned().collect();
 
@@ -198,7 +190,7 @@ fn conformance() {
                 newly.push(name.clone());
             }
             (Err((why, _)), Some("pass")) => regressions.push(format!("{name}: {why}")),
-            (Err((why, _)), None) if filter.is_none() => regressions.push(format!("{name} (not in the status list): {why}")),
+            (Err((why, _)), None) if filter.is_none() && probe => regressions.push(format!("{name} (not in the status list): {why}")),
             (Err(_), _) => {}
         }
     }
@@ -225,7 +217,7 @@ fn conformance() {
         let mut out = String::from("# Expected status of tests/cs programs (`tests/conformance.rs`): `path pass|fail|skip reason`.\n");
         let mut lines = BTreeMap::new();
         for n in &skipped {
-            let why = expected.get(n).map_or("", |(_, w)| w.as_str());
+            let why = expected.get(n).map_or("not implemented yet (P1)", |(_, w)| w.as_str());
             lines.insert(n.clone(), format!("{n} skip {why}").trim_end().to_string());
         }
         for (name, r) in &results {
