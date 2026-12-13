@@ -467,8 +467,43 @@ impl Interp {
     // ---- sys.settrace -----------------------------------------------------------------------
 
     fn top_frame_value(&mut self) -> Value {
+        #[cfg(feature = "shared-loop")]
+        if self.sh.tr.cur.is_some() {
+            return self.cur_trace_frame().unwrap_or(Value::None);
+        }
         let top = self.frames.len() - 1;
         self.frame_object(top)
+    }
+
+    /// `f_trace_lines` (`f_trace_opcodes` with `opcodes`) of the frame events are delivered for.
+    fn cur_trace_flag(&mut self, opcodes: bool) -> bool {
+        #[cfg(feature = "shared-loop")]
+        if self.sh.tr.cur.is_some() {
+            return self.cur_trace_state().is_some_and(|s| if opcodes { s.opcodes } else { s.lines });
+        }
+        self.frames.last().is_some_and(|f| if opcodes { f.trace_opcodes } else { f.trace_lines })
+    }
+
+    /// `f_trace` of the frame events are delivered for.
+    fn cur_f_trace(&mut self) -> Option<Value> {
+        #[cfg(feature = "shared-loop")]
+        if self.sh.tr.cur.is_some() {
+            return self.cur_trace_state().and_then(|s| s.trace.clone());
+        }
+        self.frames.last().and_then(|f| f.trace.clone())
+    }
+
+    fn set_cur_f_trace(&mut self, v: Option<Value>) {
+        #[cfg(feature = "shared-loop")]
+        if self.sh.tr.cur.is_some() {
+            if let Some(s) = self.cur_trace_state() {
+                s.trace = v;
+            }
+            return;
+        }
+        if let Some(f) = self.frames.last_mut() {
+            f.trace = v;
+        }
     }
 
     fn legacy_trace(&mut self, event: u32, args: &[Value]) -> R<()> {
@@ -486,13 +521,13 @@ impl Interp {
                 self.trace_call("exception", Value::tuple(vec![ty, Value::Obj(e.clone()), tb]))
             }
             ev::LINE => {
-                if self.frames.last().is_some_and(|f| f.trace_lines) {
+                if self.cur_trace_flag(false) {
                     self.trace_call("line", Value::None)?;
                 }
                 Ok(())
             }
             ev::INSTRUCTION => {
-                if self.frames.last().is_some_and(|f| f.trace_opcodes) {
+                if self.cur_trace_flag(true) {
                     self.trace_call("opcode", Value::None)?;
                 }
                 Ok(())
@@ -505,8 +540,7 @@ impl Interp {
     /// `f_trace` all others; a result other than `None` becomes the frame's `f_trace`, an error
     /// turns tracing off.
     fn trace_call(&mut self, what: &str, arg: Value) -> R<()> {
-        let top = self.frames.len() - 1;
-        let callback = if what == "call" { self.mon.trace_func.clone() } else { self.frames[top].trace.clone().unwrap_or(Value::None) };
+        let callback = if what == "call" { self.mon.trace_func.clone() } else { self.cur_f_trace().unwrap_or(Value::None) };
         if callback.is_none() {
             return Ok(());
         }
@@ -514,16 +548,12 @@ impl Interp {
         match self.call(&callback, vec![frame, Value::str(what), arg], Vec::new()) {
             Err(e) => {
                 self.set_trace_func(Value::None);
-                if let Some(f) = self.frames.get_mut(top) {
-                    f.trace = None;
-                }
+                self.set_cur_f_trace(None);
                 Err(e)
             }
             Ok(v) => {
                 if !v.is_none() {
-                    if let Some(f) = self.frames.get_mut(top) {
-                        f.trace = Some(v);
-                    }
+                    self.set_cur_f_trace(Some(v));
                 }
                 Ok(())
             }

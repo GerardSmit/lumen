@@ -19,6 +19,7 @@ pub mod instrument;
 pub mod jit;
 mod lang;
 pub mod op;
+mod park;
 mod proto;
 mod run;
 mod stack;

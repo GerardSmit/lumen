@@ -466,6 +466,14 @@ pub trait Lang: Sized + 'static {
     fn frame_leave(&mut self, th: &mut Thread<Self>, ret: Option<(usize, usize)>) {
         let _ = (th, ret);
     }
+    /// The language observes frames left by an exception ([`Lang::frame_unwind`]): tracers'
+    /// "return on unwind" events, debuggers' exception stops.
+    const UNWIND_HOOK: bool = false;
+    /// The innermost frame is about to be popped by the throw of `exc` (only with
+    /// [`Lang::UNWIND_HOOK`]); its registers are still intact.
+    fn frame_unwind(&mut self, th: &mut Thread<Self>, exc: &Self::Value) {
+        let _ = (th, exc);
+    }
     /// Calls of bytecode functions may need their arguments bound ([`Lang::bind_args`]).
     const BIND_ARGS: bool = false;
     /// Bind the `call.nargs` arguments of a call of closure `c` (at slots `call.first()..`, the
@@ -515,6 +523,12 @@ pub trait Lang: Sized + 'static {
     fn twin_data(p: &Proto<Self>, map: &[usize]) -> Self::ProtoData {
         let _ = (p, map);
         unreachable!("twin_data without DEBUG_TRAP")
+    }
+    /// More instructions of `p` to trap in its debugging twin, besides line starts and returns
+    /// (a language's own tracer reporting per-instruction events).
+    fn debug_trap_at(p: &Proto<Self>, pc: usize) -> bool {
+        let _ = (p, pc);
+        false
     }
     /// Where the language keeps its debugger (see [`debug`](super::debug)); `None`: never debugged.
     #[inline(always)]

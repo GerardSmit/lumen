@@ -11,6 +11,10 @@
 //! ([`Interp::py_frames`]).
 
 pub mod ext;
+mod gen;
+pub mod trace;
+mod leaf;
+pub use trace::set_debugged;
 mod lang;
 pub mod translate;
 
@@ -41,6 +45,16 @@ pub struct PyProto {
     pub ncells: u8,
     /// Constants up to here are the code's own (`co_consts`); names follow.
     pub nconsts: u32,
+    /// Instructions (pc, sorted) whose operands in these stack registers (255: none) die with
+    /// them: their slow paths clear the registers, so a temporary is dropped when CPython drops
+    /// it (`__del__`, weakref callbacks). Fast paths only ever see trivial values there.
+    pub dead: Box<[(u32, [u8; 3])]>,
+    /// A generator, coroutine or async generator body: calls build the generator.
+    pub gen: bool,
+    /// The closure upvalue holding the namespace of a class body or module code run.
+    pub ns_at: usize,
+    /// A trap twin ([`trace`]): `TRACE` before every legacy op.
+    pub twin: bool,
 }
 
 impl PyProto {
@@ -50,6 +64,12 @@ impl PyProto {
 
     pub fn is_inplace(&self, pc: usize) -> bool {
         self.inplace.binary_search(&(pc as u32)).is_ok()
+    }
+
+    /// The stack registers instruction `pc` consumes for good ([`PyProto::dead`]).
+    pub fn dead_at(&self, pc: usize) -> Option<[u8; 3]> {
+        let i = self.dead.binary_search_by_key(&(pc as u32), |d| d.0).ok()?;
+        Some(self.dead[i].1)
     }
 }
 
@@ -71,14 +91,12 @@ pub fn log_fallback(code: &Code, why: &str) {
     }
 }
 
-/// Set once monitoring (`sys.settrace`, `sys.setprofile`, `sys.monitoring`) was ever turned on:
-/// shared functions then run on the legacy interpreter, which reports the events.
+/// Whether some tool listens (`sys.settrace`, `sys.setprofile`, `sys.monitoring`): calls then
+/// run the trap twins ([`trace`]).
 static MONITORED: AtomicBool = AtomicBool::new(false);
 
 pub fn note_monitoring(active: bool) {
-    if active {
-        MONITORED.store(true, Ordering::Relaxed);
-    }
+    MONITORED.store(active, Ordering::Relaxed);
 }
 
 #[inline(always)]
@@ -86,14 +104,28 @@ pub fn monitored() -> bool {
     MONITORED.load(Ordering::Relaxed)
 }
 
+/// A debugger (`lumen_vm::bytecode::debug`) is attached: calls of code it was not told about
+/// go through [`Interp::try_call_shared`], which registers it (`debug::loaded`).
+static DEBUGGED: AtomicBool = AtomicBool::new(false);
+
+#[inline(always)]
+pub fn debugged() -> bool {
+    DEBUGGED.load(Ordering::Relaxed)
+}
+
 /// The translated prototype of a code object, made on first use (`None`: it stays legacy).
 #[derive(Default)]
-pub struct CodeSlot(OnceCell<Option<PyProtoRef>>);
+pub struct CodeSlot {
+    plain: OnceCell<Option<PyProtoRef>>,
+    twin: OnceCell<Option<PyProtoRef>>,
+    /// Registered with the attached debugger.
+    seen: Cell<bool>,
+}
 
 impl CodeSlot {
     pub fn proto(code: &Rc<Code>) -> Option<&PyProtoRef> {
         code.shared
-            .0
+            .plain
             .get_or_init(|| match translate::translate(code) {
                 Ok(p) => {
                     if std::env::var_os("LUMEN_PY_LOOP_DIS").is_some() {
@@ -116,23 +148,41 @@ impl CodeSlot {
 pub struct FnSlot {
     cl: OnceCell<Option<PyClosure>>,
     off: Cell<bool>,
+    /// The loop may push a frame for the closure (translated, not a generator, not off).
+    direct: Cell<bool>,
+    /// The closure over the trap twin, while tools listen.
+    twin: OnceCell<Option<PyClosure>>,
 }
 
 impl FnSlot {
+    /// The closure when calls of the function run it in place.
     #[inline(always)]
     pub fn ready(&self) -> Option<&PyClosure> {
-        match self.cl.get() {
-            Some(Some(c)) if !self.off.get() => Some(c),
-            _ => None,
+        if self.direct.get() {
+            if let Some(Some(c)) = self.cl.get() {
+                return Some(c);
+            }
         }
+        None
     }
 
-    /// The closure, translating the code on the first call.
+    /// [`FnSlot::ready`], translating the code on the first call.
+    #[inline]
+    pub fn direct<'a>(&'a self, f: &Function) -> Option<&'a PyClosure> {
+        if let Some(c) = self.ready() {
+            return Some(c);
+        }
+        self.closure(f)?;
+        self.ready()
+    }
+
+    /// The closure, translating the code on the first call (generator bodies included).
     pub fn closure<'a>(&'a self, f: &Function) -> Option<&'a PyClosure> {
         if self.off.get() {
             return None;
         }
-        self.cl
+        let c = self
+            .cl
             .get_or_init(|| {
                 let code = f.code.borrow().clone();
                 let proto = CodeSlot::proto(&code)?.clone();
@@ -141,12 +191,42 @@ impl FnSlot {
                 upvals.extend(f.closure.iter().map(|c| Value::Obj(c.clone())));
                 Some(Closure { proto, upvals: upvals.into_boxed_slice() })
             })
+            .as_ref()?;
+        if !c.proto.data.gen {
+            self.direct.set(true);
+        }
+        Some(c)
+    }
+
+    /// The closure over the trap twin ([`trace`]), made on first use.
+    pub fn traced<'a>(&'a self, f: &Function) -> Option<&'a PyClosure> {
+        let plain = self.closure(f)?;
+        self.twin
+            .get_or_init(|| {
+                let code = f.code.borrow().clone();
+                let proto = CodeSlot::twin(&code)?.clone();
+                Some(Closure { proto, upvals: plain.upvals.clone() })
+            })
             .as_ref()
+    }
+
+    /// [`FnSlot::traced`] when calls run the closure in place.
+    pub fn traced_direct<'a>(&'a self, f: &Function) -> Option<&'a PyClosure> {
+        self.direct(f)?;
+        self.traced(f)
+    }
+
+    pub fn twin_upvals(&self) -> &[Value] {
+        match self.twin.get() {
+            Some(Some(c)) => &c.upvals,
+            _ => &[],
+        }
     }
 
     /// `__code__` was replaced: the function runs on the legacy interpreter from now on.
     pub fn invalidate(&self) {
         self.off.set(true);
+        self.direct.set(false);
     }
 
     /// The objects the closure references (the collector's edges).
@@ -171,6 +251,8 @@ pub fn globals_of(cl: &PyClosure) -> Obj {
 pub struct Seg {
     pub py_depth: usize,
     pub th: *const PyThread,
+    /// The generator whose body the thread runs (null: a call).
+    pub gen: *const Object,
 }
 
 #[derive(Default)]
@@ -179,6 +261,8 @@ pub struct State {
     threads: Vec<Box<PyThread>>,
     /// Scratch for argument binding.
     bind_buf: Vec<Option<Value>>,
+    pub tr: trace::Traces,
+    pub debug: lumen_vm::bytecode::debug::DebugSlot<Interp>,
 }
 
 /// A frame of the interleaved stack ([`Interp::py_frames`]).
@@ -222,15 +306,45 @@ fn exc_obj(it: &mut Interp, e: Value) -> Obj {
 impl Interp {
     /// Run a call of `func` on the shared loop when it qualifies; `None` leaves it to the legacy
     /// interpreter.
-    pub(crate) fn try_call_shared(&mut self, func: &Function, args: Vec<Value>, kw: Vec<(Obj, Value)>) -> Result<R<Value>, (Vec<Value>, Vec<(Obj, Value)>)> {
-        if !enabled() || self.mon.active || monitored() {
+    pub(crate) fn try_call_shared(&mut self, fo: &Obj, func: &Function, args: Vec<Value>, kw: Vec<(Obj, Value)>) -> Result<R<Value>, (Vec<Value>, Vec<(Obj, Value)>)> {
+        if !enabled() {
             return Err((args, kw));
         }
-        let Some(cl) = func.shared.closure(func) else {
+        if debugged() {
+            let code = func.code.borrow().clone();
+            self.debug_register(&code);
+        }
+        let cl = if self.mon.active { func.shared.traced(func) } else { func.shared.closure(func) };
+        let Some(cl) = cl else {
             return Err((args, kw));
         };
+        if cl.proto.data.gen {
+            let cl = cl as *const PyClosure;
+            return Ok(self.make_shared_generator(fo, func, cl, args, kw));
+        }
         let cl = cl as *const PyClosure;
         Ok(self.run_shared(func, cl, args, kw))
+    }
+
+    /// Run code with a namespace (a class body, module code, `exec`) on the shared loop when
+    /// it translates: a closure of its own carries `[globals, free cells..., ns]`.
+    pub(crate) fn try_run_ns(&mut self, code: &Rc<Code>, globals: &Obj, ns: &Obj, cells: &[Obj]) -> Option<R<Value>> {
+        if !enabled() || cells.len() != code.freevars.len() {
+            return None;
+        }
+        if debugged() {
+            self.debug_register(code);
+        }
+        let proto = if self.mon.active { CodeSlot::twin(code) } else { CodeSlot::proto(code) }?.clone();
+        if proto.data.gen || proto.nparams != 0 {
+            return None;
+        }
+        let mut upvals = Vec::with_capacity(2 + cells.len());
+        upvals.push(Value::Obj(globals.clone()));
+        upvals.extend(cells.iter().map(|c| Value::Obj(c.clone())));
+        upvals.push(Value::Obj(ns.clone()));
+        let cl = Closure { proto, upvals: upvals.into_boxed_slice() };
+        Some(self.run_closure(&cl, Vec::new()))
     }
 
     fn run_shared(&mut self, func: &Function, cl: *const PyClosure, args: Vec<Value>, kw: Vec<(Obj, Value)>) -> R<Value> {
@@ -256,7 +370,7 @@ impl Interp {
         let depth = self.py_depth();
         boxed.set_max_depth(self.recursion_limit.saturating_sub(depth) as u32);
         let tp: *mut PyThread = &mut *boxed;
-        self.sh.segs.push(Seg { py_depth: self.frames.len(), th: tp });
+        self.sh.segs.push(Seg { py_depth: self.frames.len(), th: tp, gen: std::ptr::null() });
         // SAFETY: the caller keeps the closure alive for the call; `tp` points into `boxed`,
         // which is not touched otherwise until the call returns.
         let r = unsafe { call_closure(self, &mut *tp, cl, params.into_iter()) };
@@ -330,7 +444,11 @@ impl Interp {
     /// frame objects and `locals()` of shared frames are snapshots.
     pub fn shared_snapshot(&self, f: &FrameInfo<'_, Interp>, th: &PyThread) -> Option<crate::vm::Frame> {
         let code = f.proto.data.code.upgrade()?;
-        let mut fr = self.new_frame(code.clone(), globals_of(f.closure), None, None, &[]);
+        let ns = match f.closure.upvals.get(f.proto.data.ns_at) {
+            Some(Value::Obj(o)) => Some(o.clone()),
+            _ => None,
+        };
+        let mut fr = self.new_frame(code.clone(), globals_of(f.closure), ns, None, &[]);
         for (i, l) in fr.locals.iter_mut().enumerate() {
             *l = match th.slot(f.base + i) {
                 Value::Unbound => None,
@@ -374,6 +492,7 @@ impl Interp {
         enum F {
             Legacy(usize),
             Shared(Option<crate::vm::Frame>),
+            Live(trace::TKey),
         }
         let plan: Vec<F> = self
             .py_frames()
@@ -381,14 +500,18 @@ impl Interp {
             .skip(k)
             .map(|f| match f {
                 PyFrame::Legacy(i) => F::Legacy(i),
-                PyFrame::Shared(f, th) => F::Shared(self.shared_snapshot(&f, th)),
+                ref p @ PyFrame::Shared(ref f, th) => match self.traced_frame_at(p) {
+                    Some(key) => F::Live(key),
+                    None => F::Shared(self.shared_snapshot(f, th)),
+                },
             })
             .collect();
         // Build from the outermost frame needed: a snapshot links to the object below it, and
         // the chain stops at the first legacy frame (whose `f_back` is live).
-        let stop = plan.iter().position(|f| matches!(f, F::Legacy(_))).unwrap_or(plan.len());
+        let stop = plan.iter().position(|f| matches!(f, F::Legacy(_) | F::Live(_))).unwrap_or(plan.len());
         let mut back = match plan.get(stop) {
             Some(F::Legacy(i)) => Some(self.frame_object(*i)),
+            Some(F::Live(key)) => self.traced_frame_object(*key),
             _ => None,
         };
         let mut plan = plan;

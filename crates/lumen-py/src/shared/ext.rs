@@ -6,12 +6,13 @@
 use std::cell::RefCell;
 
 use lumen_vm::bytecode::{ExtCtx, ExtFlow, Thread, EXT_BASE};
+use lumen_vm::exec::Suspend;
 
 use super::translate::binop_of;
 use crate::bytecode::{UnOp, MF_ANNOTATIONS, MF_CLOSURE, MF_DEFAULTS, MF_KWDEFAULTS};
 use crate::dict::PyDict;
 use crate::object::*;
-use crate::vm::Interp;
+use crate::vm::{cell_name, dict_del_name, dict_get_name, dict_get_str, dict_set_name, dict_set_str, GenResult, Interp};
 
 pub const CHECK_BOUND: u8 = EXT_BASE;
 pub const DEL_FAST: u8 = EXT_BASE + 1;
@@ -80,6 +81,28 @@ pub const MATCH_REST: u8 = EXT_BASE + 63;
 pub const MATCH_CLASS: u8 = EXT_BASE + 64;
 /// Clear register `A` (a discarded value) and run what dropping it queued.
 pub const DISCARD: u8 = EXT_BASE + 65;
+/// Suspend yielding `R(B)`; the sent value lands in `R(A)`.
+pub const YIELD: u8 = EXT_BASE + 66;
+/// `yield from` / `await` over the iterator in `R(A)` sending `R(A+1)`; aux: the exit pc.
+pub const YIELD_FROM: u8 = EXT_BASE + 67;
+pub const GET_AWAITABLE: u8 = EXT_BASE + 68;
+pub const GET_YIELD_FROM_ITER: u8 = EXT_BASE + 69;
+pub const GET_AITER: u8 = EXT_BASE + 70;
+pub const GET_ANEXT: u8 = EXT_BASE + 71;
+/// `R(A)` the exception, `R(B)` the async iterator; aux: the loop exit.
+pub const END_ASYNC_FOR: u8 = EXT_BASE + 72;
+pub const ASYNC_GEN_WRAP: u8 = EXT_BASE + 73;
+pub const BEFORE_ASYNC_WITH: u8 = EXT_BASE + 74;
+/// Name ops over the frame's namespace (class bodies, module code); aux: the name constant.
+pub const LOAD_NAME: u8 = EXT_BASE + 110;
+pub const STORE_NAME: u8 = EXT_BASE + 111;
+pub const DEL_NAME: u8 = EXT_BASE + 112;
+pub const LOAD_CLASSDEREF: u8 = EXT_BASE + 113;
+pub const LOAD_FROM_DICT_OR_DEREF: u8 = EXT_BASE + 114;
+pub const LOAD_FROM_DICT_OR_GLOBALS: u8 = EXT_BASE + 115;
+pub const LOAD_LOCALS: u8 = EXT_BASE + 116;
+pub const SETUP_ANNOTATIONS: u8 = EXT_BASE + 117;
+pub const IMPORT_STAR: u8 = EXT_BASE + 118;
 /// `BIN_BASE + binop_index(op)`: `R(A) = R(B) op R(C)` (operators without a core op).
 pub const BIN_BASE: u8 = EXT_BASE + 80;
 /// `INPLACE_BASE + binop_index(op)`: `R(A) = R(B) op= R(C)`.
@@ -89,13 +112,23 @@ pub const INPLACE_BASE: u8 = EXT_BASE + 96;
 pub fn ext_len(op: u8) -> usize {
     match op {
         DEL_ATTR | DEL_GLOBAL | FOR_ITER | UNPACK_EX | WITH_EXCEPT_END | IMPORT_NAME | IMPORT_FROM | INTRINSIC2 | MATCH_LEN
-        | MATCH_SEQ_ITEM | MATCH_STAR_SLICE | MATCH_CLASS => 2,
+        | MATCH_SEQ_ITEM | MATCH_STAR_SLICE | MATCH_CLASS | YIELD_FROM | END_ASYNC_FOR | LOAD_NAME | STORE_NAME
+        | DEL_NAME | LOAD_FROM_DICT_OR_GLOBALS => 2,
         _ => 1,
     }
 }
 
 type Th = Thread<Interp>;
 type Flow = Result<ExtFlow<Value>, Value>;
+
+/// The namespace name ops of the frame work on: the one its closure was run with (class
+/// bodies, module code, `exec`), else its globals.
+pub fn ns_of(cx: &ExtCtx<'_, Interp>) -> Obj {
+    match cx.closure.upvals.get(cx.proto.data.ns_at) {
+        Some(Value::Obj(o)) => o.clone(),
+        _ => super::globals_of(cx.closure),
+    }
+}
 
 fn err(e: Obj) -> Value {
     Value::Obj(e)
@@ -120,6 +153,7 @@ impl Interp {
         }
         let op = i.opcode();
         match op {
+            super::trace::TRACE => return self.trace_trap(th, &cx),
             CHECK_BOUND => {
                 if matches!(th.slot(base + a), Value::Unbound) {
                     return Err(err(self.unbound_local(&cx, a)));
@@ -459,9 +493,148 @@ impl Interp {
                 self.handled = th.slot(base + a).as_obj().cloned();
                 return Err(self.reraise(exc));
             }
-            SETUP_WITH => {
+            YIELD => {
+                let v = r(th, b);
+                return Ok(ExtFlow::Suspend { s: Suspend::Yield(v), dst: a as u8, want: 1 });
+            }
+            YIELD_FROM => {
+                let (it, v) = (r(th, a), r(th, a + 1));
+                match t!(self.send_to_iter(&it, v)) {
+                    GenResult::Yield(y) => {
+                        return Ok(ExtFlow::Suspend { s: Suspend::Yield(y), dst: (a + 1) as u8, want: 1 });
+                    }
+                    GenResult::Return(x) => {
+                        set!(a + 1, Value::Unbound);
+                        set!(a, x);
+                        return Ok(ExtFlow::Jump(i.aux as usize));
+                    }
+                }
+            }
+            GET_AWAITABLE => {
+                let x = r(th, b);
+                let v = t!(self.get_awaitable(&x));
+                set!(a, v);
+            }
+            GET_YIELD_FROM_ITER => {
+                let x = r(th, b);
+                let v = if matches!(&x, Value::Obj(o) if matches!(o.kind, Kind::Generator(_))) { x } else { t!(self.get_iter(&x)) };
+                set!(a, v);
+            }
+            GET_AITER => {
+                let x = r(th, b);
+                let v = t!(self.call_special(&x, "__aiter__", Vec::new()));
+                set!(a, v);
+            }
+            GET_ANEXT => {
+                let x = r(th, b);
+                let v = t!(self.call_special(&x, "__anext__", Vec::new()));
+                set!(a, v);
+            }
+            ASYNC_GEN_WRAP => {
+                let x = r(th, b);
+                set!(a, Value::Obj(Object::new(Kind::AsyncGenValue(x))));
+            }
+            END_ASYNC_FOR => {
+                let exc = r(th, a);
+                let stop = matches!(&exc, Value::Obj(e) if self.exc_is(e, "StopAsyncIteration"));
+                if !stop {
+                    return Err(self.reraise(exc));
+                }
+                set!(a, Value::Unbound);
+                set!(b, Value::Unbound);
+                return Ok(ExtFlow::Jump(i.aux as usize));
+            }
+            LOAD_NAME => {
+                let name = self.const_name(&cx, i.aux);
+                let ns = ns_of(&cx);
+                let g = super::globals_of(cx.closure);
+                let found = dict_get_name(&ns, &name).or_else(|| dict_get_name(&g, &name)).or_else(|| dict_get_name(&self.builtins, &name));
+                match found {
+                    Some(v) => set!(a, v),
+                    None => return Err(err(self.shared_name_err(&name))),
+                }
+            }
+            STORE_NAME => {
+                let name = self.const_name(&cx, i.aux);
+                let ns = ns_of(&cx);
+                let v = r(th, a);
+                if ns.cls.is_some() {
+                    t!(self.setitem(&Value::Obj(ns), Value::Obj(name), v));
+                } else {
+                    dict_set_name(&ns, &name, v);
+                }
+                self.drain_pending();
+            }
+            DEL_NAME => {
+                let name = self.const_name(&cx, i.aux);
+                let ns = ns_of(&cx);
+                if dict_del_name(&ns, &name).is_none() {
+                    return Err(err(self.shared_name_err(&name)));
+                }
+                self.drain_pending();
+            }
+            LOAD_CLASSDEREF => {
+                let n = cx.proto.data.code.upgrade().map(|code| cell_name(&code, c)).unwrap_or_default();
+                let ns = ns_of(&cx);
+                let mut found = dict_get_str(&ns, &n);
+                if found.is_none() {
+                    if let Value::Obj(o) = th.slot(base + b) {
+                        if let Kind::Cell(cell) = &o.kind {
+                            found = cell.borrow().clone();
+                        }
+                    }
+                }
+                match found {
+                    Some(v) => set!(a, v),
+                    None => return Err(err(self.unbound_cell(&cx, c))),
+                }
+            }
+            LOAD_FROM_DICT_OR_DEREF => {
+                let mapping = r(th, b);
+                let n = cx.proto.data.code.upgrade().map(|code| cell_name(&code, c)).unwrap_or_default();
+                let key = self.str_obj(&n);
+                let mut found = t!(self.mapping_lookup(&mapping, &key));
+                if found.is_none() {
+                    let cell = cx.proto.data.cell_base as usize + c;
+                    if let Value::Obj(o) = th.slot(base + cell) {
+                        if let Kind::Cell(cell) = &o.kind {
+                            found = cell.borrow().clone();
+                        }
+                    }
+                }
+                match found {
+                    Some(v) => set!(a, v),
+                    None => return Err(err(self.unbound_cell(&cx, c))),
+                }
+            }
+            LOAD_FROM_DICT_OR_GLOBALS => {
+                let name = self.const_name(&cx, i.aux);
+                let mapping = r(th, b);
+                let g = super::globals_of(cx.closure);
+                let mut found = t!(self.mapping_lookup(&mapping, &name));
+                if found.is_none() {
+                    found = dict_get_name(&g, &name).or_else(|| dict_get_name(&self.builtins, &name));
+                }
+                match found {
+                    Some(v) => set!(a, v),
+                    None => return Err(err(self.shared_name_err(&name))),
+                }
+            }
+            LOAD_LOCALS => set!(a, Value::Obj(ns_of(&cx))),
+            SETUP_ANNOTATIONS => {
+                let ns = ns_of(&cx);
+                if dict_get_str(&ns, "__annotations__").is_none() {
+                    dict_set_str(&ns, "__annotations__", Value::dict(PyDict::new()));
+                }
+            }
+            IMPORT_STAR => {
+                let m = r(th, a);
+                let ns = ns_of(&cx);
+                t!(self.import_star(&m, &ns));
+            }
+            SETUP_WITH | BEFORE_ASYNC_WITH => {
                 let mgr = r(th, a);
-                let (enter, exit) = t!(self.lookup_context_methods(&mgr, false));
+                let (enter, exit) = t!(self.lookup_context_methods(&mgr, op == BEFORE_ASYNC_WITH));
                 set!(a, exit);
                 let v = t!(self.call(&enter, Vec::new(), Vec::new()));
                 set!(b, v);

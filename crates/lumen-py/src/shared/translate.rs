@@ -22,7 +22,7 @@ use lumen_vm::bytecode::{Builder, Label, Op, Proto};
 use super::ext::*;
 use super::PyProto;
 use crate::ast::{BinOp, CmpOp};
-use crate::bytecode::{Code, Op as P, UnOp, CO_ASYNC_GENERATOR, CO_CLASS_BODY, CO_COROUTINE, CO_GENERATOR, CO_VARARGS, CO_VARKEYWORDS};
+use crate::bytecode::{Code, Op as P, UnOp, CO_ASYNC_GENERATOR, CO_COROUTINE, CO_GENERATOR, CO_VARARGS, CO_VARKEYWORDS};
 use crate::object::Value;
 use crate::vm::Interp;
 
@@ -104,6 +104,13 @@ fn effect(op: &P, depth: i32) -> Result<Effect, String> {
         P::MatchKeys(n) | P::MatchRest(n) => f(1 - n as i32),
         P::MatchClass(..) => f(-1),
         P::MatchSeqItem(_) | P::MatchStarSlice(..) => f(0),
+        P::YieldValue | P::GetAwaitable | P::GetYieldFromIter | P::GetAIter | P::AsyncGenWrap => f(0),
+        P::YieldFrom => f(-1),
+        P::GetANext | P::BeforeAsyncWith => f(1),
+        P::EndAsyncFor(t) => Effect { fall: None, jump: Some((t as usize, -2)), handler: None },
+        P::LoadName(_) | P::LoadClassDeref(_) | P::LoadLocals => f(1),
+        P::StoreName(_) | P::ImportStar => f(-1),
+        P::DelName(_) | P::SetupAnnotations | P::LoadFromDictOrDeref(_) | P::LoadFromDictOrGlobals(_) => f(0),
         ref o => return Err(format!("op {o:?} is not translated")),
     })
 }
@@ -262,12 +269,6 @@ fn has(set: &[u64], i: usize) -> bool {
 
 /// Why a code object stays on the legacy interpreter, or its prototype.
 pub fn translate(code: &Rc<Code>) -> Result<Proto<Interp>, String> {
-    if code.flags & (CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR) != 0 {
-        return Err("generator or coroutine".into());
-    }
-    if code.flags & CO_CLASS_BODY != 0 {
-        return Err("class body".into());
-    }
     let nlocals = code.varnames.len();
     let ncells = code.cellvars.len() + code.freevars.len();
     let nparams = code.argcount as usize
@@ -293,6 +294,7 @@ pub fn translate(code: &Rc<Code>) -> Result<Proto<Interp>, String> {
         ext_fwd: Vec::new(),
         last_def: None,
         inplace: Vec::new(),
+        dead: Vec::new(),
         pcmap: Vec::new(),
         nconsts: code.consts.len() as u32,
         name_k: vec![None; code.names.len()],
@@ -305,6 +307,9 @@ pub fn translate(code: &Rc<Code>) -> Result<Proto<Interp>, String> {
     t.b.line(code.first_line);
     if ncells != 0 {
         t.b.ext(ENTER, nlocals as u8, code.cellvars.len() as u8, code.freevars.len() as u8);
+    } else if fl.target[0] {
+        // Nothing branches to pc 0, so a trap there is only reached at frame entry.
+        t.b.abc(Op::Nop, 0, 0, 0);
     }
     let mut fused = false;
     for i in 0..code.ops.len() {
@@ -345,6 +350,7 @@ struct Tr<'a> {
     /// The last instruction (its pc) writes only `A`, the stack register of the top entry.
     last_def: Option<(usize, usize)>,
     inplace: Vec<u32>,
+    dead: Vec<(u32, [u8; 3])>,
     /// `(first word, legacy op)` per emitted run.
     pcmap: Vec<(usize, u32)>,
     nconsts: u32,
@@ -689,6 +695,7 @@ impl Tr<'_> {
                 let r = self.reg(self.vs.len());
                 let pc = self.b.pc();
                 self.b.keyed(Op::GetField, r, o, k);
+                self.kill(pc, &[o], Some(r));
                 self.push_def(pc);
             }
             P::StoreAttr(n) => {
@@ -696,8 +703,10 @@ impl Tr<'_> {
                 let (to, tv) = (self.top(0), self.top(1));
                 let o = self.operand(to);
                 let v = self.operand(tv);
+                let pc = self.b.pc();
                 self.b.keyed(Op::SetField, v, o, k);
                 self.pop_n(2);
+                self.kill(pc, &[v, o], None);
                 self.last_def = None;
             }
             P::DelAttr(n) => {
@@ -715,6 +724,7 @@ impl Tr<'_> {
                 self.pop_n(2);
                 let r = self.reg(self.vs.len());
                 let pc = self.b.abc(Op::GetIndex, r, o, key);
+                self.kill(pc, &[o, key], Some(r));
                 self.push_def(pc);
             }
             P::StoreSubscr => {
@@ -722,8 +732,9 @@ impl Tr<'_> {
                 let key = self.operand(tk);
                 let o = self.operand(to);
                 let v = self.operand(tv);
-                self.b.abc(Op::SetIndex, v, o, key);
+                let pc = self.b.abc(Op::SetIndex, v, o, key);
                 self.pop_n(3);
+                self.kill(pc, &[v, o, key], None);
                 self.last_def = None;
             }
             P::DelSubscr => {
@@ -746,6 +757,7 @@ impl Tr<'_> {
                     UnOp::Pos => self.ext(UNARY_POS, r, x, 0),
                     UnOp::Invert => self.ext(UNARY_INVERT, r, x, 0),
                 };
+                self.kill(pc, &[x], Some(r));
                 self.push_def(pc);
             }
             P::Compare(op) => {
@@ -770,7 +782,9 @@ impl Tr<'_> {
                             _ => Op::JumpIfGe,
                         };
                         let aux = y as u32 | if negate { lumen_vm::bytecode::CMP_NEGATE } else { 0 };
+                        let pc = self.b.pc();
                         self.branch(jop, x, Some(aux), t as usize)?;
+                        self.kill(pc, &[x, y], None);
                         return Ok(true);
                     }
                 }
@@ -791,6 +805,7 @@ impl Tr<'_> {
                         self.ext(e, r, x, y)
                     }
                 };
+                self.kill(pc, &[x, y], Some(r));
                 self.push_def(pc);
             }
             P::Jump(t) => {
@@ -803,7 +818,9 @@ impl Tr<'_> {
                 self.pop();
                 self.flush();
                 let jop = if matches!(op, P::JumpIfFalse(_)) { Op::JumpIfNot } else { Op::JumpIf };
+                let pc = self.b.pc();
                 self.branch(jop, x, None, t as usize)?;
+                self.kill(pc, &[x], None);
             }
             P::JumpIfFalseKeep(t) | P::JumpIfTrueKeep(t) => {
                 self.flush();
@@ -1161,6 +1178,119 @@ impl Tr<'_> {
                 self.aux(npos | nkw << 16);
                 self.push_win(a);
             }
+            P::YieldValue => {
+                let t = self.top(0);
+                let v = self.operand(t);
+                self.pop();
+                let r = self.reg(self.vs.len());
+                let pc = self.ext(YIELD, r, v, 0);
+                self.push_def(pc);
+            }
+            P::YieldFrom => {
+                // `L: YIELD_FROM it, v, exit; JumpBack L`. A suspension resumes at the
+                // `JumpBack` with the sent value in `v`, so the op sends it on; completion
+                // writes the result over `it` and jumps to `exit`.
+                self.flush();
+                let a = self.reg(self.top(1));
+                let start = self.ext(YIELD_FROM, a, a + 1, 0);
+                let at = self.b.pc();
+                self.aux(0);
+                self.b.jump_to(Op::JumpBack, 0, None, start).map_err(|e| e.msg)?;
+                let exit = self.b.pc() as u32;
+                self.b.set_word(at, exit);
+                self.pop_n(2);
+                self.push_win(a);
+            }
+            P::GetAwaitable | P::GetYieldFromIter | P::GetAIter | P::AsyncGenWrap => {
+                let t = self.top(0);
+                let x = self.operand(t);
+                self.pop();
+                let r = self.reg(self.vs.len());
+                let e = match op {
+                    P::GetAwaitable => GET_AWAITABLE,
+                    P::GetYieldFromIter => GET_YIELD_FROM_ITER,
+                    P::GetAIter => GET_AITER,
+                    _ => ASYNC_GEN_WRAP,
+                };
+                let pc = self.ext(e, r, x, 0);
+                self.push_def(pc);
+            }
+            P::GetANext => {
+                let t = self.top(0);
+                let x = self.operand(t);
+                let r = self.reg(self.vs.len());
+                let pc = self.ext(GET_ANEXT, r, x, 0);
+                self.push_def(pc);
+            }
+            P::BeforeAsyncWith => {
+                self.flush();
+                let a = self.reg(self.top(0));
+                self.ext(BEFORE_ASYNC_WITH, a, a + 1, 0);
+                self.push_reg(a + 1);
+            }
+            P::EndAsyncFor(t) => {
+                self.flush();
+                let (e, ai) = (self.reg(self.top(0)), self.reg(self.top(1)));
+                self.ext(END_ASYNC_FOR, e, ai, 0);
+                self.ext_target(t as usize);
+                self.pop_n(2);
+            }
+            P::LoadName(n) | P::LoadFromDictOrGlobals(n) => {
+                let k = self.name_const(n);
+                let pc = if matches!(op, P::LoadName(_)) {
+                    let r = self.reg(self.vs.len());
+                    self.ext(LOAD_NAME, r, 0, 0)
+                } else {
+                    let t = self.top(0);
+                    let m = self.operand(t);
+                    self.pop();
+                    let r = self.reg(self.vs.len());
+                    self.ext(LOAD_FROM_DICT_OR_GLOBALS, r, m, 0)
+                };
+                self.aux(k);
+                self.push_def(pc);
+            }
+            P::StoreName(n) => {
+                let k = self.name_const(n);
+                let t = self.top(0);
+                let v = self.operand(t);
+                let pc = self.ext(STORE_NAME, v, 0, 0);
+                self.aux(k);
+                self.pop();
+                self.kill(pc, &[v], None);
+            }
+            P::DelName(n) => {
+                let k = self.name_const(n);
+                self.ext(DEL_NAME, 0, 0, 0);
+                self.aux(k);
+            }
+            P::LoadClassDeref(c) => {
+                let r = self.reg(self.vs.len());
+                let pc = self.ext(LOAD_CLASSDEREF, r, self.cell_base + c as u8, c as u8);
+                self.push_def(pc);
+            }
+            P::LoadFromDictOrDeref(c) => {
+                let t = self.top(0);
+                let m = self.operand(t);
+                self.pop();
+                let r = self.reg(self.vs.len());
+                let pc = self.ext(LOAD_FROM_DICT_OR_DEREF, r, m, c as u8);
+                self.push_def(pc);
+            }
+            P::LoadLocals => {
+                let r = self.reg(self.vs.len());
+                let pc = self.ext(LOAD_LOCALS, r, 0, 0);
+                self.push_def(pc);
+            }
+            P::SetupAnnotations => {
+                self.ext(SETUP_ANNOTATIONS, 0, 0, 0);
+            }
+            P::ImportStar => {
+                let t = self.top(0);
+                let m = self.operand(t);
+                self.ext(IMPORT_STAR, m, 0, 0);
+                self.pop();
+            }
             ref o => return Err(format!("op {o:?} is not translated")),
         }
         Ok(false)
@@ -1173,6 +1303,12 @@ impl Tr<'_> {
             (Some((pc, d)), Ent::Reg(r)) if d == t && r == self.reg(d) && !others => {
                 // Retarget the instruction that computed the value onto the local.
                 let w = self.b_word(pc);
+                let old = self.reg(d);
+                if let Some(e) = self.dead.iter_mut().find(|e| e.0 == pc as u32) {
+                    if let Some(s) = e.1.iter_mut().find(|r| **r == 255) {
+                        *s = old;
+                    }
+                }
                 self.b.set_word(pc, (w & !0xff00) | (x as u32) << 8);
             }
             (_, e) => {
@@ -1195,6 +1331,22 @@ impl Tr<'_> {
         self.last_def = None;
     }
 
+    /// The operands `regs` of the instruction at `pc` (its consumed entries already popped) that
+    /// are stack registers no entry still reads: dead once it ran ([`PyProto::dead`]).
+    fn kill(&mut self, pc: usize, regs: &[u8], dest: Option<u8>) {
+        let mut out = [255u8; 3];
+        let mut n = 0;
+        for &r in regs {
+            if r >= self.sbase && r < self.scratch && Some(r) != dest && !self.vs.contains(&Ent::Reg(r)) && !out.contains(&r) && n < 2 {
+                out[n] = r;
+                n += 1;
+            }
+        }
+        if n != 0 {
+            self.dead.push((pc as u32, out));
+        }
+    }
+
     fn b_word(&self, pc: usize) -> u32 {
         self.b.word_at(pc)
     }
@@ -1212,6 +1364,7 @@ impl Tr<'_> {
         };
         let (ty, tx) = (self.top(0), self.top(1));
         let pc;
+        let mut used = [255u8; 2];
         let r = self.reg(tx);
         match core {
             Some((rop, kop)) => {
@@ -1222,11 +1375,13 @@ impl Tr<'_> {
                 match yk {
                     Some(k) => {
                         let x = self.operand(tx);
+                        used[0] = x;
                         pc = self.b.abc(kop, r, x, k as u8);
                     }
                     None => {
                         let y = self.operand(ty);
                         let x = self.operand(tx);
+                        used = [x, y];
                         pc = self.b.abc(rop, r, x, y);
                     }
                 }
@@ -1237,11 +1392,13 @@ impl Tr<'_> {
             None => {
                 let y = self.operand(ty);
                 let x = self.operand(tx);
+                used = [x, y];
                 let base = if inplace { INPLACE_BASE } else { BIN_BASE };
                 pc = self.ext(base + binop_index(op), r, x, y);
             }
         }
         self.pop_n(2);
+        self.kill(pc, &used, Some(r));
         self.push_def(pc);
     }
 
@@ -1263,6 +1420,19 @@ impl Tr<'_> {
             self.b.set_word(at, pc as u32);
         }
         let words = self.b.pc();
+        // Variable tables for debuggers: locals, then the cells (a captured argument lives in its
+        // cell), for the whole function.
+        for (i, name) in code.varnames.iter().enumerate() {
+            if !code.cellvars.contains(name) {
+                self.b.local(name, i as u8, 0, words, false);
+            }
+        }
+        for (j, name) in code.cellvars.iter().chain(code.freevars.iter()).enumerate() {
+            self.b.local(name, (nlocals + j) as u8, 0, words, true);
+        }
+        let mut upvals = vec![lumen_vm::bytecode::debug::UpvalName { name: "__globals__".into(), cell: false }];
+        upvals.extend(code.freevars.iter().map(|n| lumen_vm::bytecode::debug::UpvalName { name: n.as_ref().into(), cell: true }));
+        self.b.upval_names(upvals);
         let mut pcmap = vec![0u32; words.max(1)];
         let runs = std::mem::take(&mut self.pcmap);
         for (j, &(start, legacy)) in runs.iter().enumerate() {
@@ -1277,12 +1447,27 @@ impl Tr<'_> {
             code: Rc::downgrade(code),
             pcmap: pcmap.into(),
             inplace: inplace.into(),
+            dead: {
+                let mut d = std::mem::take(&mut self.dead);
+                d.sort_unstable_by_key(|e| e.0);
+                d.into()
+            },
             nlocals: nlocals as u8,
             cell_base: nlocals as u8,
             ncells: ncells as u8,
             nconsts: self.nconsts,
+            gen: code.flags & (CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR) != 0,
+            ns_at: 1 + code.freevars.len(),
+            twin: false,
         };
-        self.b.finish(data).map_err(|e| e.to_string())
+        let gen = data.gen;
+        let p = self.b.finish(data).map_err(|e| e.to_string())?;
+        // A generator body parks at every `yield`, which native code exits for: it would enter
+        // and leave native code on every resume.
+        if gen {
+            p.tier.fstate.set(lumen_vm::exec::tier::FS_DEAD);
+        }
+        Ok(p)
     }
 }
 
