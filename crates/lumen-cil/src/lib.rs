@@ -1,0 +1,22 @@
+//! C# for Lumen: .NET IL (as Roslyn emits it) on the shared VM core in `lumen-vm`. See
+//! `docs/languages/csharp.md` for the design, the module boundaries and the status.
+
+pub mod arith;
+pub mod async_rt;
+pub mod bind;
+pub mod cli;
+pub mod corelib;
+pub mod delegates;
+pub mod exceptions;
+pub mod extops;
+pub mod generics;
+pub mod heap;
+pub mod lang;
+pub mod metadata;
+pub mod runtime;
+pub mod translate;
+pub mod types;
+pub mod value;
+
+pub use runtime::Runtime;
+pub use value::Value;

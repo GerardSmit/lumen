@@ -1,0 +1,507 @@
+//! The instruction-by-instruction half of the translator.
+
+use super::*;
+
+impl Translator<'_> {
+    pub(super) fn run(&mut self) -> Result<()> {
+        self.prologue()?;
+        let n = self.body.insns.len();
+        for i in 0..n {
+            let leader = self.leaders[i];
+            if leader {
+                if self.reachable {
+                    self.flush()?;
+                    let k = self.kinds();
+                    self.label_state.entry(i).or_insert(k);
+                } else {
+                    let st = self.label_state.get(&i).cloned().unwrap_or_default();
+                    self.stack = st.into_iter().map(|kind| Ent { kind, loc: Loc::Slot }).collect();
+                    self.reachable = true;
+                }
+            } else if !self.reachable {
+                self.pc_of[i] = self.b.pc();
+                self.emitted[i] = true;
+                continue;
+            }
+            self.pc_of[i] = self.b.pc();
+            self.emitted[i] = true;
+            if leader {
+                self.last_def = None;
+            }
+            let ins = self.body.insns[i].clone();
+            self.b.line(ins.first_offset);
+            self.insn(i, &ins.instruction).map_err(|e| format!("{e} (IL_{:04x} {})", ins.instruction.offset, ins.instruction.opcode.name()))?;
+        }
+        self.pc_of[n] = self.b.pc();
+        self.emitted[n] = true;
+        if self.reachable {
+            return Err("method falls off the end of its body".into());
+        }
+        let pending = std::mem::take(&mut self.pending);
+        for (l, target) in pending {
+            let pc = self.pc_of[target];
+            self.b.patch(l, pc).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn prologue(&mut self) -> Result<()> {
+        for i in 0..self.locals.len() {
+            let dst = self.local_reg(i)?;
+            let ty = self.locals[i].clone();
+            let v = self.rt.ts.default_value(self.asm, &ty);
+            match v {
+                Value::Null => {
+                    self.b.abc(Op::LoadNil, dst, 0, 0);
+                }
+                v => {
+                    let key = format!("zero:{:?}", v);
+                    let k = self.konst(key, v);
+                    self.b.load_k(dst, k);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self, name: &str) -> Result<lumen_vm::bytecode::Proto<Runtime>> {
+        let end = self.b.pc();
+        for i in 0..self.nargs {
+            let r = self.arg_reg(i)?;
+            self.b.local(&format!("arg{i}"), r, 0, end, false);
+        }
+        for i in 0..self.locals.len() {
+            let r = self.local_reg(i)?;
+            self.b.local(&format!("local{i}"), r, 0, end, false);
+        }
+        self.b.reserve((self.w + 2 + self.max_window).min(255) as u8);
+        let mid = self.mid;
+        self.b.finish(CilProto { method: mid }).map_err(|e| format!("{name}: {e}"))
+    }
+
+    fn load_arg(&mut self, i: usize) -> Result<()> {
+        let kind = *self.arg_kinds.get(i).ok_or("ldarg out of range")?;
+        let r = self.arg_reg(i)?;
+        self.push_alias(kind, r);
+        Ok(())
+    }
+
+    fn load_local(&mut self, i: usize) -> Result<()> {
+        let kind = *self.local_kinds.get(i).ok_or("ldloc out of range")?;
+        let r = self.local_reg(i)?;
+        self.push_alias(kind, r);
+        Ok(())
+    }
+
+    fn store_to(&mut self, dst: u8, i: usize) -> Result<()> {
+        let (e, src) = self.pop()?;
+        let had_alias = self.spill_aliases_of(dst)?;
+        if e.loc == Loc::Slot && !had_alias && !self.leaders[i] {
+            if let Some((pc, d, end)) = self.last_def {
+                if d == src && end == self.b.pc() {
+                    let w = self.b.word_at(pc);
+                    self.b.set_word(pc, (w & !0xff00) | (dst as u32) << 8);
+                    self.last_def = None;
+                    return Ok(());
+                }
+            }
+        }
+        self.mov(dst, src);
+        Ok(())
+    }
+
+    fn branch_target(&self, ins: &Instruction) -> Result<usize> {
+        match &ins.operand {
+            Operand::BranchTarget(t) => self.body.index_of.get(t).copied().ok_or_else(|| "branch into the middle of an instruction".into()),
+            _ => Err("branch without a target".into()),
+        }
+    }
+
+    fn note_target(&mut self, target: usize) {
+        let k = self.kinds();
+        self.label_state.entry(target).or_insert(k);
+    }
+
+    fn jump(&mut self, i: usize, target: usize) -> Result<()> {
+        self.note_target(target);
+        let back = target <= i;
+        let l = self.b.jump(if back { Op::JumpBack } else { Op::Jump }, 0);
+        self.jump_to_index(l, target)
+    }
+
+    fn cond_jump_truth(&mut self, target: usize, reg: u8, when_true: bool) -> Result<()> {
+        self.note_target(target);
+        let l = self.b.jump(if when_true { Op::JumpIf } else { Op::JumpIfNot }, reg);
+        self.jump_to_index(l, target)
+    }
+
+    fn cmp_jump(&mut self, target: usize, op: Op, a: u8, b: u8) -> Result<()> {
+        self.note_target(target);
+        let l = self.b.cmp_jump(op, a, b, false);
+        self.jump_to_index(l, target)
+    }
+
+    fn binary_kinds(&mut self) -> Result<(Ent, u8, Ent, u8)> {
+        let (eb, rb) = self.pop()?;
+        let (ea, ra) = self.pop()?;
+        Ok((ea, ra, eb, rb))
+    }
+
+    fn arith(&mut self, op: AOp) -> Result<()> {
+        if op.is_unary() {
+            let (e, r) = self.pop()?;
+            if !e.kind.is_int() && !(op == AOp::Neg && e.kind.is_float()) {
+                return Err(format!("{op:?} on {:?}", e.kind));
+            }
+            let dst = self.push_slot(e.kind)?;
+            self.ext2(extops::ARITH, dst, r, 0, op as u32);
+            return Ok(());
+        }
+        let (ea, ra, eb, rb) = self.binary_kinds()?;
+        let kind = if matches!(op, AOp::Shl | AOp::Shr | AOp::ShrUn) {
+            if !ea.kind.is_int() || !matches!(eb.kind, Kind::I4 | Kind::NI) {
+                return Err(format!("shift of {:?} by {:?}", ea.kind, eb.kind));
+            }
+            ea.kind
+        } else {
+            let k = promote(ea.kind, eb.kind).ok_or_else(|| format!("{op:?} on {:?} and {:?}", ea.kind, eb.kind))?;
+            let int_only = !matches!(op, AOp::Add | AOp::Sub | AOp::Mul | AOp::Div | AOp::Rem | AOp::Neg);
+            if int_only && !k.is_int() {
+                return Err(format!("{op:?} on {k:?}"));
+            }
+            k
+        };
+        let dst = self.push_slot(kind)?;
+        match (op, ea.kind, eb.kind) {
+            (AOp::Add, Kind::I4, Kind::I4) => self.ext1(extops::ADD_I4, dst, ra, rb),
+            (AOp::Sub, Kind::I4, Kind::I4) => self.ext1(extops::SUB_I4, dst, ra, rb),
+            (AOp::Mul, Kind::I4, Kind::I4) => self.ext1(extops::MUL_I4, dst, ra, rb),
+            (AOp::Add, Kind::I8, Kind::I8) | (AOp::Add, Kind::R8, Kind::R8) => self.abc(Op::Add, dst, ra, rb),
+            (AOp::Sub, Kind::I8, Kind::I8) | (AOp::Sub, Kind::R8, Kind::R8) => self.abc(Op::Sub, dst, ra, rb),
+            (AOp::Mul, Kind::I8, Kind::I8) | (AOp::Mul, Kind::R8, Kind::R8) => self.abc(Op::Mul, dst, ra, rb),
+            (AOp::Div, Kind::R8, Kind::R8) => self.abc(Op::Div, dst, ra, rb),
+            _ => self.ext2(extops::ARITH, dst, ra, rb, op as u32),
+        }
+        Ok(())
+    }
+
+    fn convert(&mut self, flags: u32, to: Kind) -> Result<()> {
+        let (e, r) = self.pop()?;
+        if !(e.kind.is_int() || e.kind.is_float()) {
+            return Err(format!("conversion of {:?}", e.kind));
+        }
+        let dst = self.push_slot(to)?;
+        self.ext2(extops::CONV, dst, r, 0, flags);
+        Ok(())
+    }
+
+    fn compare_value(&mut self, op: Option<Op>, cond: Cond) -> Result<()> {
+        let (_ea, ra, _eb, rb) = self.binary_kinds()?;
+        let dst = self.push_slot(Kind::I4)?;
+        match op {
+            Some(op) => self.abc(op, dst, ra, rb),
+            None => self.ext2(extops::CMP, dst, ra, rb, cond as u32),
+        }
+        Ok(())
+    }
+
+    fn branch_cmp(&mut self, i: usize, ins: &Instruction, op: Op) -> Result<()> {
+        let target = self.branch_target(ins)?;
+        let (_ea, ra, _eb, rb) = self.binary_kinds()?;
+        self.flush()?;
+        self.cmp_jump(target, op, ra, rb)?;
+        let _ = i;
+        Ok(())
+    }
+
+    fn branch_cmp_un(&mut self, ins: &Instruction, cond: Cond) -> Result<()> {
+        let target = self.branch_target(ins)?;
+        let (_ea, ra, _eb, rb) = self.binary_kinds()?;
+        self.flush()?;
+        let scratch = self.slot(self.stack.len())?;
+        self.ext2(extops::CMP, scratch, ra, rb, cond as u32);
+        self.cond_jump_truth(target, scratch, true)
+    }
+
+    fn call(&mut self, token: cildec::Token) -> Result<()> {
+        let target = self.rt.ts.resolve_callee(self.asm, token)?;
+        let (sig, sig_asm, func) = match target {
+            CallTarget::Method(m) => {
+                let md = self.rt.ts.method(m);
+                (md.sig.clone(), md.asm, (format!("fn:{}", m.0), self.rt.method_value(m)))
+            }
+            CallTarget::Icall { key, sig } => {
+                let v = self.rt.icall_value(&key).ok_or_else(|| format!("missing internal call {key}"))?;
+                (sig, self.asm, (format!("icall:{key}"), v))
+            }
+        };
+        let n = sig.arg_count();
+        let ret = if sig.returns_value() { Some(kind_of(self.rt, sig_asm, &sig.ret)?) } else { None };
+        let mut args = Vec::with_capacity(n);
+        for _ in 0..n {
+            args.push(self.pop()?.1);
+        }
+        args.reverse();
+        self.max_window = self.max_window.max(n + 1);
+        let w = self.reg(self.w)?;
+        self.load_const(w, func.0, func.1);
+        for (j, r) in args.iter().enumerate() {
+            let dst = self.reg(self.w + 1 + j)?;
+            self.b.abc(Op::Move, dst, *r, 0);
+        }
+        self.b.abc(Op::Call, w, (n + 1) as u8, ret.is_some() as u8 + 1);
+        self.last_def = None;
+        if let Some(k) = ret {
+            let dst = self.push_slot(k)?;
+            self.mov(dst, w);
+        }
+        Ok(())
+    }
+
+    fn static_field(&mut self, token: cildec::Token) -> Result<(FieldId, Kind)> {
+        if token.table() != Some(TableId::Field) {
+            return Err("fields of other assemblies are not supported yet (P1-1)".into());
+        }
+        let f = self.rt.ts.field_from_def(self.asm, token.rid())?;
+        let fd = self.rt.ts.field(f);
+        if !fd.is_static() {
+            return Err("instance fields are not supported yet (P1-1)".into());
+        }
+        let (asm, ty) = (fd.asm, fd.ty.clone());
+        let kind = kind_of(self.rt, asm, &ty)?;
+        Ok((f, kind))
+    }
+
+    fn insn(&mut self, i: usize, ins: &Instruction) -> Result<()> {
+        use OpCode::*;
+        let var = |o: &Operand| -> Result<usize> {
+            match o {
+                Operand::Var(v) => Ok(*v as usize),
+                _ => Err("missing variable operand".to_string()),
+            }
+        };
+        match ins.opcode {
+            Nop | Break => {}
+            Ldarg0 => self.load_arg(0)?,
+            Ldarg1 => self.load_arg(1)?,
+            Ldarg2 => self.load_arg(2)?,
+            Ldarg3 => self.load_arg(3)?,
+            LdargS | Ldarg => self.load_arg(var(&ins.operand)?)?,
+            Ldloc0 => self.load_local(0)?,
+            Ldloc1 => self.load_local(1)?,
+            Ldloc2 => self.load_local(2)?,
+            Ldloc3 => self.load_local(3)?,
+            LdlocS | Ldloc => self.load_local(var(&ins.operand)?)?,
+            Stloc0 => {
+                let r = self.local_reg(0)?;
+                self.store_to(r, i)?
+            }
+            Stloc1 => {
+                let r = self.local_reg(1)?;
+                self.store_to(r, i)?
+            }
+            Stloc2 => {
+                let r = self.local_reg(2)?;
+                self.store_to(r, i)?
+            }
+            Stloc3 => {
+                let r = self.local_reg(3)?;
+                self.store_to(r, i)?
+            }
+            StlocS | Stloc => {
+                let r = self.local_reg(var(&ins.operand)?)?;
+                self.store_to(r, i)?
+            }
+            StargS | Starg => {
+                let r = self.arg_reg(var(&ins.operand)?)?;
+                self.store_to(r, i)?
+            }
+            Ldnull => {
+                let r = self.push_slot(Kind::Ref)?;
+                let s = self.def_start();
+                self.b.abc(Op::LoadNil, r, 0, 0);
+                self.def_end(s, r);
+            }
+            LdcI4M1 | LdcI40 | LdcI41 | LdcI42 | LdcI43 | LdcI44 | LdcI45 | LdcI46 | LdcI47 | LdcI48 | LdcI4S | LdcI4 => {
+                let x: i32 = match (&ins.opcode, &ins.operand) {
+                    (LdcI4M1, _) => -1,
+                    (LdcI40, _) => 0,
+                    (LdcI41, _) => 1,
+                    (LdcI42, _) => 2,
+                    (LdcI43, _) => 3,
+                    (LdcI44, _) => 4,
+                    (LdcI45, _) => 5,
+                    (LdcI46, _) => 6,
+                    (LdcI47, _) => 7,
+                    (LdcI48, _) => 8,
+                    (_, Operand::I8(v)) => *v as i32,
+                    (_, Operand::I32(v)) => *v,
+                    _ => return Err("bad ldc.i4 operand".into()),
+                };
+                let r = self.push_slot(Kind::I4)?;
+                self.load_const(r, format!("i4:{x}"), Value::i4(x));
+            }
+            LdcI8 => {
+                let Operand::I64(x) = ins.operand else { return Err("bad ldc.i8 operand".into()) };
+                let r = self.push_slot(Kind::I8)?;
+                self.load_const(r, format!("i8:{x}"), Value::I8(x));
+            }
+            LdcR4 => {
+                let Operand::R32(x) = ins.operand else { return Err("bad ldc.r4 operand".into()) };
+                let r = self.push_slot(Kind::R4)?;
+                self.load_const(r, format!("r4:{}", x.to_bits()), Value::r4(x));
+            }
+            LdcR8 => {
+                let Operand::R64(x) = ins.operand else { return Err("bad ldc.r8 operand".into()) };
+                let r = self.push_slot(Kind::R8)?;
+                self.load_const(r, format!("r8:{}", x.to_bits()), Value::R8(x));
+            }
+            Ldstr => {
+                let Operand::String(t) = ins.operand else { return Err("bad ldstr operand".into()) };
+                let asm = self.rt.ts.universe.get(self.asm).clone();
+                let s = asm.user_string(t);
+                let r = self.push_slot(Kind::Ref)?;
+                self.load_const(r, format!("str:{s}"), Value::string(s));
+            }
+            Dup => {
+                let top = *self.stack.last().ok_or("dup on an empty stack")?;
+                match top.loc {
+                    Loc::Reg(r) => self.push_alias(top.kind, r),
+                    Loc::Slot => {
+                        let src = self.slot(self.stack.len() - 1)?;
+                        let dst = self.push_slot(top.kind)?;
+                        self.mov(dst, src);
+                    }
+                }
+            }
+            Pop => {
+                self.pop()?;
+            }
+            Call => {
+                let Operand::Method(t) = ins.operand else { return Err("bad call operand".into()) };
+                self.call(t)?
+            }
+            Ret => {
+                if self.returns {
+                    let (e, r) = self.pop()?;
+                    if Some(e.kind) != self.ret_kind && !(e.kind == Kind::Ref && self.ret_kind == Some(Kind::Ref)) {
+                        return Err(format!("return of {:?} from a method returning {:?}", e.kind, self.ret_kind));
+                    }
+                    self.b.abc(Op::Return, r, 2, 0);
+                } else {
+                    self.b.abc(Op::Return, 0, 1, 0);
+                }
+                self.stack.clear();
+                self.reachable = false;
+            }
+            Br | BrS => {
+                self.flush()?;
+                let t = self.branch_target(ins)?;
+                self.jump(i, t)?;
+                self.reachable = false;
+            }
+            Brtrue | BrtrueS | Brfalse | BrfalseS => {
+                let t = self.branch_target(ins)?;
+                let (_e, r) = self.pop()?;
+                self.flush()?;
+                self.cond_jump_truth(t, r, matches!(ins.opcode, Brtrue | BrtrueS))?
+            }
+            Beq | BeqS => self.branch_cmp(i, ins, Op::JumpIfEq)?,
+            Bge | BgeS => self.branch_cmp(i, ins, Op::JumpIfGe)?,
+            Bgt | BgtS => self.branch_cmp(i, ins, Op::JumpIfGt)?,
+            Ble | BleS => self.branch_cmp(i, ins, Op::JumpIfLe)?,
+            Blt | BltS => self.branch_cmp(i, ins, Op::JumpIfLt)?,
+            BneUn | BneUnS => self.branch_cmp(i, ins, Op::JumpIfNe)?,
+            BgeUn | BgeUnS => self.branch_cmp_un(ins, Cond::GeUn)?,
+            BgtUn | BgtUnS => self.branch_cmp_un(ins, Cond::GtUn)?,
+            BleUn | BleUnS => self.branch_cmp_un(ins, Cond::LeUn)?,
+            BltUn | BltUnS => self.branch_cmp_un(ins, Cond::LtUn)?,
+            Switch => {
+                let Operand::Switch(targets) = &ins.operand else { return Err("bad switch operand".into()) };
+                let (_e, r) = self.pop()?;
+                self.flush()?;
+                let scratch = self.slot(self.stack.len() + 1)?;
+                for (k, t) in targets.iter().enumerate() {
+                    let ti = *self.body.index_of.get(t).ok_or("switch target in the middle of an instruction")?;
+                    self.load_const(scratch, format!("i4:{k}"), Value::i4(k as i32));
+                    self.cmp_jump(ti, Op::JumpIfEq, r, scratch)?;
+                }
+                self.last_def = None;
+            }
+            Ceq => self.compare_value(Some(Op::Eq), Cond::Eq)?,
+            Clt => self.compare_value(Some(Op::Lt), Cond::Lt)?,
+            Cgt => self.compare_value(Some(Op::Gt), Cond::Gt)?,
+            CltUn => self.compare_value(None, Cond::LtUn)?,
+            CgtUn => self.compare_value(None, Cond::GtUn)?,
+            Add => self.arith(AOp::Add)?,
+            Sub => self.arith(AOp::Sub)?,
+            Mul => self.arith(AOp::Mul)?,
+            Div => self.arith(AOp::Div)?,
+            DivUn => self.arith(AOp::DivUn)?,
+            Rem => self.arith(AOp::Rem)?,
+            RemUn => self.arith(AOp::RemUn)?,
+            And => self.arith(AOp::And)?,
+            Or => self.arith(AOp::Or)?,
+            Xor => self.arith(AOp::Xor)?,
+            Shl => self.arith(AOp::Shl)?,
+            Shr => self.arith(AOp::Shr)?,
+            ShrUn => self.arith(AOp::ShrUn)?,
+            Neg => self.arith(AOp::Neg)?,
+            Not => self.arith(AOp::Not)?,
+            AddOvf => self.arith(AOp::AddOvf)?,
+            AddOvfUn => self.arith(AOp::AddOvfUn)?,
+            SubOvf => self.arith(AOp::SubOvf)?,
+            SubOvfUn => self.arith(AOp::SubOvfUn)?,
+            MulOvf => self.arith(AOp::MulOvf)?,
+            MulOvfUn => self.arith(AOp::MulOvfUn)?,
+            ConvI1 => self.convert(conv::I1, Kind::I4)?,
+            ConvI2 => self.convert(conv::I2, Kind::I4)?,
+            ConvI4 => self.convert(conv::I4, Kind::I4)?,
+            ConvI8 => self.convert(conv::I8, Kind::I8)?,
+            ConvU1 => self.convert(conv::U1, Kind::I4)?,
+            ConvU2 => self.convert(conv::U2, Kind::I4)?,
+            ConvU4 => self.convert(conv::U4, Kind::I4)?,
+            ConvU8 => self.convert(conv::U8, Kind::I8)?,
+            ConvI => self.convert(conv::I, Kind::NI)?,
+            ConvU => self.convert(conv::U, Kind::NI)?,
+            ConvR4 => self.convert(conv::R4, Kind::R4)?,
+            ConvR8 => self.convert(conv::R8, Kind::R8)?,
+            ConvRUn => self.convert(conv::R_UN, Kind::R8)?,
+            ConvOvfI1 => self.convert(conv::I1 | conv::OVF, Kind::I4)?,
+            ConvOvfI2 => self.convert(conv::I2 | conv::OVF, Kind::I4)?,
+            ConvOvfI4 => self.convert(conv::I4 | conv::OVF, Kind::I4)?,
+            ConvOvfI8 => self.convert(conv::I8 | conv::OVF, Kind::I8)?,
+            ConvOvfU1 => self.convert(conv::U1 | conv::OVF, Kind::I4)?,
+            ConvOvfU2 => self.convert(conv::U2 | conv::OVF, Kind::I4)?,
+            ConvOvfU4 => self.convert(conv::U4 | conv::OVF, Kind::I4)?,
+            ConvOvfU8 => self.convert(conv::U8 | conv::OVF, Kind::I8)?,
+            ConvOvfI => self.convert(conv::I | conv::OVF, Kind::NI)?,
+            ConvOvfU => self.convert(conv::U | conv::OVF, Kind::NI)?,
+            ConvOvfI1Un => self.convert(conv::I1 | conv::OVF | conv::UN, Kind::I4)?,
+            ConvOvfI2Un => self.convert(conv::I2 | conv::OVF | conv::UN, Kind::I4)?,
+            ConvOvfI4Un => self.convert(conv::I4 | conv::OVF | conv::UN, Kind::I4)?,
+            ConvOvfI8Un => self.convert(conv::I8 | conv::OVF | conv::UN, Kind::I8)?,
+            ConvOvfU1Un => self.convert(conv::U1 | conv::OVF | conv::UN, Kind::I4)?,
+            ConvOvfU2Un => self.convert(conv::U2 | conv::OVF | conv::UN, Kind::I4)?,
+            ConvOvfU4Un => self.convert(conv::U4 | conv::OVF | conv::UN, Kind::I4)?,
+            ConvOvfU8Un => self.convert(conv::U8 | conv::OVF | conv::UN, Kind::I8)?,
+            ConvOvfIUn => self.convert(conv::I | conv::OVF | conv::UN, Kind::NI)?,
+            ConvOvfUUn => self.convert(conv::U | conv::OVF | conv::UN, Kind::NI)?,
+            Ldsfld => {
+                let Operand::Field(t) = ins.operand else { return Err("bad ldsfld operand".into()) };
+                let (f, kind) = self.static_field(t)?;
+                let r = self.push_slot(kind)?;
+                self.ext2(extops::LDSFLD, r, 0, 0, f.0);
+            }
+            Stsfld => {
+                let Operand::Field(t) = ins.operand else { return Err("bad stsfld operand".into()) };
+                let (f, _) = self.static_field(t)?;
+                let (_e, r) = self.pop()?;
+                self.ext2(extops::STSFLD, r, 0, 0, f.0);
+                self.last_def = None;
+            }
+            other => return Err(format!("IL opcode {} is not supported yet", other.name())),
+        }
+        Ok(())
+    }
+}
