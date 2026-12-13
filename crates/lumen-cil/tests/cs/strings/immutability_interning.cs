@@ -1,0 +1,13 @@
+string a = "abc";
+string b = a.Replace('a', 'x');
+Console.WriteLine(a + " " + b);
+Console.WriteLine(ReferenceEquals(a.Substring(0), a) + " " + ReferenceEquals(a.Trim(), a) + " " + ReferenceEquals(a.ToString(), a));
+Console.WriteLine(ReferenceEquals("lit", "lit"));
+string c = "x"; c += "y"; c += 'z';
+Console.WriteLine(c);
+var chars = a.ToCharArray(); chars[0] = 'Z';
+Console.WriteLine(new string(chars) + a);
+Console.WriteLine(string.Concat(Enumerable.Repeat("ab", 3)));
+Console.WriteLine((a + "d").GetHashCode() == "abcd".GetHashCode());
+Console.WriteLine(string.IsInterned("abc") != null);
+Console.WriteLine(ReferenceEquals(string.Empty, ""));

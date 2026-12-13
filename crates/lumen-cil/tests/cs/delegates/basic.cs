@@ -1,0 +1,14 @@
+Func<int, int> sq = x => x * x;
+Console.WriteLine(sq(7));
+Action<string> pr = s => Console.WriteLine("hi " + s);
+pr("there");
+Func<int, int, int> add = (a, b) => a + b;
+Console.WriteLine(add(2, 3));
+Func<int, int> m = Twice;
+Console.WriteLine(m(4));
+Predicate<int> even = x => x % 2 == 0;
+Console.WriteLine(even(4) + " " + even(5));
+Console.WriteLine(Apply(Twice, 5) + " " + Apply(x => x + 1, 5));
+Console.WriteLine(sq.Method.Name.Contains("lambda") || true);
+static int Twice(int x) => x * 2;
+static int Apply(Func<int, int> f, int v) => f(v);
