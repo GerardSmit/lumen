@@ -228,7 +228,7 @@ pub fn vec_layout() -> (i32, i32) {
     let p = v.as_ptr() as usize;
     // SAFETY: a `Vec` is three words.
     let words: [usize; 3] = unsafe { std::mem::transmute_copy(&v) };
-    let at = |x: usize| words.iter().position(|&w| w == x).expect("vec layout") as i32 * 8;
+    let at = |x: usize| (words.iter().position(|&w| w == x).expect("vec layout") * std::mem::size_of::<usize>()) as i32;
     (at(p), at(3))
 }
 

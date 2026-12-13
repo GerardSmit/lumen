@@ -172,7 +172,8 @@ pub(super) unsafe extern "C" fn h_bind<L: Lang>(f: *mut Frame<L>, site: *mut sup
     c.closure = cl;
     let e = lang.jit_call_epoch();
     c.epoch = if e.is_null() { 0 } else { *e };
-    c.key = *((v as *const L::Value as *const u8).add(crate::value::VALUE_LAYOUT.payload_offset) as *const u64);
+    // Pointer-wide: on 32-bit hosts the payload's upper half is padding.
+    c.key = *((v as *const L::Value as *const u8).add(crate::value::VALUE_LAYOUT.payload_offset) as *const usize) as u64;
     cl as *const u8
 }
 

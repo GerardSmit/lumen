@@ -25,6 +25,12 @@ pub const HANDLE_AS_I64: MemKind = MemKind::I64U32;
 pub const PTR_MEM: MemKind = MemKind::I64;
 #[cfg(target_pointer_width = "32")]
 pub const PTR_MEM: MemKind = MemKind::I32;
+/// A `u32` field loaded zero-extended to a pointer-sized ([`PTR`]) integer, to compare with a
+/// `usize`.
+#[cfg(target_pointer_width = "64")]
+pub const U32_AS_PTR: MemKind = MemKind::I64U32;
+#[cfg(target_pointer_width = "32")]
+pub const U32_AS_PTR: MemKind = MemKind::I32;
 
 /// Instantiates a WebAssembly module of one function over the engine's memory and table and
 /// returns the function's table index (wasm32 only; see [`config`]).

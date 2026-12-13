@@ -12,7 +12,7 @@ use super::{off, ExtJit, Int32Op, JitSpec, Truth, EXIT_DONE, EXIT_SUSPEND, STATU
 use crate::bytecode::insn::Insn;
 use crate::bytecode::op::{ArithOp, CmpOp, Op, CMP_NEGATE};
 use crate::bytecode::{Lang, Proto};
-use crate::exec::native::{PTR, PTR_MEM};
+use crate::exec::native::{HANDLE_AS_I64, PTR, PTR_MEM, U32_AS_PTR};
 use crate::exec::tier::{exit, SAFEPOINT_BUDGET, EXIT_ENTRY_FAIL, EXIT_RESUME, EXIT_RETURN, EXIT_THROW};
 use crate::value::{VmValue, VALUE_LAYOUT};
 use std::rc::Rc;
@@ -2046,9 +2046,26 @@ impl<L: Lang> Tr<'_, '_, L> {
         let r = self.fb.icmp(IntCC::Eq, bx, by);
         self.fb.jump(done, &[r]);
         self.fb.switch_to_block(word_b);
+        // On 32-bit hosts a handle's payload is pointer-wide (the rest is padding); integers
+        // keep all 64 bits.
+        if HANDLE_AS_I64 != MemKind::I64 {
+            if let Some(it) = self.spec.int_tag {
+                let int_b = self.fb.create_block();
+                let handle_b = self.fb.create_block();
+                let isi = self.is_tag(tx, it);
+                self.fb.brif(isi, int_b, &[], handle_b, &[]);
+                self.fb.switch_to_block(int_b);
+                self.payload_eq(x, y, MemKind::I64, done);
+                self.fb.switch_to_block(handle_b);
+            }
+        }
+        self.payload_eq(x, y, HANDLE_AS_I64, done);
+    }
+
+    fn payload_eq(&mut self, x: usize, y: usize, mk: MemKind, done: Block) {
         let s = self.slots();
-        let wx = self.fb.load(MemKind::I64, s, Self::roff(x) + PAYLOAD);
-        let wy = self.fb.load(MemKind::I64, s, Self::roff(y) + PAYLOAD);
+        let wx = self.fb.load(mk, s, Self::roff(x) + PAYLOAD);
+        let wy = self.fb.load(mk, s, Self::roff(y) + PAYLOAD);
         let r = self.fb.icmp(IntCC::Eq, wx, wy);
         self.fb.jump(done, &[r]);
     }
@@ -2415,6 +2432,21 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.iconst(PTR, v)
     }
 
+    /// A pointer-sized integer truncated to I32.
+    fn ptr_to_i32(&mut self, v: V) -> V {
+        if PTR == Type::I32 { v } else { self.fb.convert(ConvOp::Wrap, Type::I32, v) }
+    }
+
+    /// An I32 zero-extended to a pointer-sized integer.
+    fn i32_to_ptr(&mut self, v: V) -> V {
+        if PTR == Type::I32 { v } else { self.fb.convert(ConvOp::Uext, PTR, v) }
+    }
+
+    /// An I64 truncated to a pointer-sized integer.
+    fn i64_to_ptr(&mut self, v: V) -> V {
+        if PTR == Type::I64 { v } else { self.fb.convert(ConvOp::Wrap, PTR, v) }
+    }
+
     /// Continue in a fresh block when `ok`, else jump to `bad`.
     fn guard_or(&mut self, ok: V, bad: Block) {
         let cont = self.fb.create_block();
@@ -2494,7 +2526,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             (Some(site), _) => {
                 let (c_key, c_closure, c_epoch) = (self.lay.c_key, self.lay.c_closure, self.lay.c_epoch);
                 let s = self.slots();
-                let word = self.fb.load(MemKind::I64, s, Self::roff(a) + PAYLOAD);
+                let word = self.fb.load(HANDLE_AS_I64, s, Self::roff(a) + PAYLOAD);
                 let now = (self.call_epoch != 0).then(|| {
                     let ea = self.ptrc(self.call_epoch as i64);
                     self.fb.load(MemKind::I32, ea, 0)
@@ -2587,19 +2619,20 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.inlined.push(Rc::downgrade(&q));
             self.inline_leaf(pc, &q, a, n, call, join);
             self.fb.switch_to_block(call);
-        }        let entry = self.fb.load(PTR_MEM, p, p_dentry);
+        }
+        let entry = self.fb.load(PTR_MEM, p, p_dentry);
         let z = self.ptrc(0);
         let has = self.fb.icmp(IntCC::Ne, entry, z);
         self.guard_or(has, slow);
 
         // Room: depth, frame buffer, slab, register stack.
-        let flen = self.fb.load(MemKind::I64, th, t_flen);
-        let one = self.i64c(1);
+        let flen = self.fb.load(PTR_MEM, th, t_flen);
+        let one = self.ptrc(1);
         let depth = self.fb.binary(BinaryOp::Iadd, flen, one);
-        let limit = self.fb.load(MemKind::I64U32, th, t_limit);
+        let limit = self.fb.load(U32_AS_PTR, th, t_limit);
         let under = self.fb.icmp(IntCC::Ult, depth, limit);
         self.guard_or(under, slow);
-        let fcap = self.fb.load(MemKind::I64, th, t_fcap);
+        let fcap = self.fb.load(PTR_MEM, th, t_fcap);
         let room = self.fb.icmp(IntCC::Ult, flen, fcap);
         self.guard_or(room, slow);
         let jf = self.fb.load(PTR_MEM, th, t_jtop);
@@ -2607,7 +2640,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let free = self.fb.icmp(IntCC::Ne, jf, jend);
         self.guard_or(free, slow);
         let fptr = self.fb.load(PTR_MEM, th, t_fptr);
-        let fsz = self.i64c(fs as i64);
+        let fsz = self.ptrc(fs as i64);
         let off = self.fb.binary(BinaryOp::Imul, flen, fsz);
         let nf = self.fb.binary(BinaryOp::Iadd, fptr, off);
         let caller = self.fb.binary(BinaryOp::Isub, nf, fsz);
@@ -2624,8 +2657,8 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             None => {
                 // `B == 0`: the arguments run up to the top a multi-result op left.
-                let top = self.fb.load(MemKind::I64, th, self.lay.t_top);
-                let top32 = self.fb.convert(ConvOp::Wrap, Type::I32, top);
+                let top = self.fb.load(PTR_MEM, th, self.lay.t_top);
+                let top32 = self.ptr_to_i32(top);
                 let na = self.fb.binary(BinaryOp::Isub, top32, nb);
                 self.fb.icmp(IntCC::Sge, na, np)
             }
@@ -2642,8 +2675,8 @@ impl<L: Lang> Tr<'_, '_, L> {
                     self.fb.icmp(IntCC::Eq, np, na)
                 }
                 None => {
-                    let top = self.fb.load(MemKind::I64, th, self.lay.t_top);
-                    let top32 = self.fb.convert(ConvOp::Wrap, Type::I32, top);
+                    let top = self.fb.load(PTR_MEM, th, self.lay.t_top);
+                    let top32 = self.ptr_to_i32(top);
                     let na = self.fb.binary(BinaryOp::Isub, top32, nb);
                     self.fb.icmp(IntCC::Eq, na, np)
                 }
@@ -2656,9 +2689,9 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         let ms = self.fb.load(MemKind::I32U16, p, p_max_stack);
         let ext = self.fb.binary(BinaryOp::Iadd, nb, ms);
-        let ext64 = self.fb.convert(ConvOp::Uext, Type::I64, ext);
-        let slen = self.fb.load(MemKind::I64, th, t_slen);
-        let fits = self.fb.icmp(IntCC::Ule, ext64, slen);
+        let extp = self.i32_to_ptr(ext);
+        let slen = self.fb.load(PTR_MEM, th, t_slen);
+        let fits = self.fb.icmp(IntCC::Ule, extp, slen);
         self.guard_or(fits, slow);
 
         // Commit: this frame's pc past the call, the callee's frame, a slab frame.
@@ -2673,12 +2706,12 @@ impl<L: Lang> Tr<'_, '_, L> {
         let z32 = self.i32c(0);
         self.fb.store(MemKind::I32, nf, z32, f_pc);
         self.fb.store(MemKind::I32, nf, z32, f_nvarargs);
-        let hlen = self.fb.load(MemKind::I64, th, t_hlen);
-        let hlen32 = self.fb.convert(ConvOp::Wrap, Type::I32, hlen);
+        let hlen = self.fb.load(PTR_MEM, th, t_hlen);
+        let hlen32 = self.ptr_to_i32(hlen);
         self.fb.store(MemKind::I32, nf, hlen32, f_handlers);
         let want = self.i32c(c as i64 - 1);
         self.fb.store(MemKind::I32, nf, want, f_want);
-        self.fb.store(MemKind::I64, th, depth, t_flen);
+        self.fb.store(PTR_MEM, th, depth, t_flen);
         let jsz = self.ptrc(jfs as i64);
         let jnext = self.fb.binary(BinaryOp::Iadd, jf, jsz);
         self.fb.store(PTR_MEM, th, jnext, t_jtop);
@@ -2694,13 +2727,14 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.store(PTR_MEM, jf, p, jf_chunk);
         let up = self.fb.load(PTR_MEM, cl, cl_upvals);
         self.fb.store(PTR_MEM, jf, up, jf_upvals);
-        self.fb.store(MemKind::I64, jf, one, jf_raised);
+        let one64 = self.i64c(1);
+        self.fb.store(MemKind::I64, jf, one64, jf_raised);
         if L::FRAME_HOOKS {
             let na = match nargs {
                 Some(n) => self.i32c(n as i64),
                 None => {
-                    let top = self.fb.load(MemKind::I64, th, self.lay.t_top);
-                    let top32 = self.fb.convert(ConvOp::Wrap, Type::I32, top);
+                    let top = self.fb.load(PTR_MEM, th, self.lay.t_top);
+                    let top32 = self.ptr_to_i32(top);
                     self.fb.binary(BinaryOp::Isub, top32, nb)
                 }
             };
@@ -2814,20 +2848,20 @@ impl<L: Lang> Tr<'_, '_, L> {
             lay.t_top,
         );
         let th = self.th;
-        let flen = self.fb.load(MemKind::I64, th, t_flen);
+        let flen = self.fb.load(PTR_MEM, th, t_flen);
         let fptr = self.fb.load(PTR_MEM, th, t_fptr);
-        let fsz = self.i64c(fs as i64);
+        let fsz = self.ptrc(fs as i64);
         let end = self.fb.binary(BinaryOp::Imul, flen, fsz);
         let end = self.fb.binary(BinaryOp::Iadd, fptr, end);
         let fr = self.fb.binary(BinaryOp::Isub, end, fsz);
         let want = self.fb.load(MemKind::I32, fr, f_want);
         let nn = self.i32c(n as i64);
         let ok_want = self.fb.icmp(IntCC::Eq, want, nn);
-        let hl = self.fb.load(MemKind::I64, th, t_hlen);
-        let fh = self.fb.load(MemKind::I64U32, fr, f_handlers);
+        let hl = self.fb.load(PTR_MEM, th, t_hlen);
+        let fh = self.fb.load(U32_AS_PTR, fr, f_handlers);
         let ok_h = self.fb.icmp(IntCC::Eq, hl, fh);
-        let top = self.fb.load(MemKind::I64, th, t_top);
-        let ext = self.fb.load(MemKind::I64U32, fr, f_extent);
+        let top = self.fb.load(PTR_MEM, th, t_top);
+        let ext = self.fb.load(U32_AS_PTR, fr, f_extent);
         let ok_top = self.fb.icmp(IntCC::Ule, top, ext);
         let ok = self.fb.binary(BinaryOp::Band, ok_want, ok_h);
         let ok = self.fb.binary(BinaryOp::Band, ok, ok_top);
@@ -2914,10 +2948,10 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             self.store_tag(r, nil);
         }
-        let flen = self.fb.load(MemKind::I64, th, t_flen);
-        let one = self.i64c(1);
+        let flen = self.fb.load(PTR_MEM, th, t_flen);
+        let one = self.ptrc(1);
         let below = self.fb.binary(BinaryOp::Isub, flen, one);
-        self.fb.store(MemKind::I64, th, below, t_flen);
+        self.fb.store(PTR_MEM, th, below, t_flen);
         let w = self.i64c(exit(pc, EXIT_DONE) as i64);
         self.fb.ret(&[w]);
     }
