@@ -93,7 +93,7 @@ impl Translator<'_> {
             let (_e, r) = self.pop()?;
             let dst = match result {
                 Some(t) => {
-                    let k = kind_of(self.rt, self.asm, &t)?;
+                    let k = kind_of(self.rt, self.asm, &crate::generics::subst(&t, &self.g.args))?;
                     self.push_slot(k)?
                 }
                 None => self.slot(self.stack.len())?,
@@ -105,7 +105,7 @@ impl Translator<'_> {
         if !self.async_body {
             return Ok(false);
         }
-        let Ok(Callee::Method(m)) = self.rt.ts.resolve_callee(self.asm, token) else { return Ok(false) };
+        let Ok(Callee::Method(m)) = self.rt.ts.resolve_callee_in(self.asm, token, &self.g.args) else { return Ok(false) };
         if !async_rt::is_async(self.rt, m) {
             return Ok(false);
         }
@@ -117,7 +117,7 @@ impl Translator<'_> {
             None => None,
         };
         let body = self.rt.body_value(m);
-        self.emit_call(n, (format!("body:{}", m.0), body), result)?;
+        self.emit_call(n, (format!("body:{}", m.0), body), result, None)?;
         self.skip = skip;
         self.clear_unhoisted();
         Ok(true)
@@ -138,8 +138,11 @@ impl Translator<'_> {
         let Operand::Method(t) = ins.operand else { return Err("bad method operand".into()) };
         match ins.opcode {
             OpCode::Ldftn => {
-                let (tag, payload) = match self.rt.ts.resolve_callee(self.asm, t)? {
-                    Callee::Method(m) => (delegates::LDFTN_METHOD, m.0),
+                let (tag, payload) = match self.rt.ts.resolve_callee_in(self.asm, t, &self.g.args)? {
+                    Callee::Method(m) => {
+                        self.require_exact(m, t)?;
+                        (delegates::LDFTN_METHOD, m.0)
+                    }
                     Callee::ArrayMethod { .. } => return Err("ldftn of an array method".into()),
                     Callee::Icall { key, .. } => {
                         let v = self.rt.icall_value(&key).ok_or_else(|| format!("missing internal call {key}"))?;
@@ -157,18 +160,22 @@ impl Translator<'_> {
                 Ok(true)
             }
             OpCode::Ldvirtftn => {
-                let Callee::Method(m) = self.rt.ts.resolve_callee(self.asm, t)? else { return Err("ldvirtftn of an internal call".into()) };
+                let Callee::Method(m) = self.rt.ts.resolve_callee_in(self.asm, t, &self.g.args)? else { return Err("ldvirtftn of an internal call".into()) };
+                self.require_exact(m, t)?;
                 let (_e, obj) = self.pop()?;
                 let r = self.push_slot(Kind::NI)?;
                 self.ext2(extops::LDVIRTFTN, r, obj, 0, m.0);
                 Ok(true)
             }
             OpCode::Newobj => {
-                let Callee::Method(m) = self.rt.ts.resolve_callee(self.asm, t)? else { return Ok(false) };
+                let Callee::Method(m) = self.rt.ts.resolve_callee_in(self.asm, t, &self.g.args)? else { return Ok(false) };
                 let md = self.rt.ts.method(m);
                 let owner = md.owner;
                 if !md.is_ctor() || !self.rt.is_delegate_type(owner) {
                     return Ok(false);
+                }
+                if self.depends_on_shared(owner) {
+                    return Err(format!("delegate of a shared instantiation: {NEEDS_EXACT}"));
                 }
                 let (_p, ptr) = self.pop()?;
                 let (_o, target) = self.pop()?;
@@ -177,7 +184,7 @@ impl Translator<'_> {
                 Ok(true)
             }
             OpCode::Callvirt => {
-                let Callee::Method(m) = self.rt.ts.resolve_callee(self.asm, t)? else { return Ok(false) };
+                let Callee::Method(m) = self.rt.ts.resolve_callee_in(self.asm, t, &self.g.args)? else { return Ok(false) };
                 let md = self.rt.ts.method(m);
                 if !self.rt.is_delegate_type(md.owner) || &*md.name != "Invoke" {
                     return Ok(false);

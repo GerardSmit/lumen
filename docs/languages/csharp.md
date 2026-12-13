@@ -39,7 +39,8 @@ wrapper keeps every use behind `metadata/`, so replacing it touches one director
 | `corelib/` | temporary internal-call table (`Console.Write` / `WriteLine`), .NET double formatting, `icalls_inventory` (generated, data only) |
 | `exceptions.rs`, `translate/eh.rs` | exception handling (below) |
 | `delegates.rs`, `async_rt.rs`, `translate/p15.rs` | P1-5, see *Delegates and async* below |
-| `generics.rs`, `bind.rs` | documented stubs: the module each P1 area fills |
+| `generics/` | P1-4, done for what the other areas allow: instantiated types, methods and fields (`types/inst.rs`), canonical shared code with run-time lookups and per-context code variants, constrained and static abstract calls (`dispatch.rs`), `typeof(T)` folding and dead-branch removal (`fold.rs`), variance and constraints (`constraints.rs`); design in the module doc |
+| `bind.rs` | documented stub: the module each P1 area fills |
 
 ## Value model
 

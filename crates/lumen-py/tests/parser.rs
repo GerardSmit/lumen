@@ -445,6 +445,27 @@ impl Dumper {
             ExprKind::JoinedStr(values) => {
                 node("JoinedStr", pos, vec![("values", self.exprs(values))])
             }
+            ExprKind::TemplateStr(values) => {
+                node("TemplateStr", pos, vec![("values", self.exprs(values))])
+            }
+            ExprKind::Interpolation {
+                value,
+                str,
+                conversion,
+                format_spec,
+            } => node(
+                "Interpolation",
+                pos,
+                vec![
+                    ("value", some(self.expr(value))),
+                    ("str", some(py_str_repr(str))),
+                    (
+                        "conversion",
+                        some(conversion.map_or(-1, |c| c as i32).to_string()),
+                    ),
+                    ("format_spec", self.boxed(format_spec)),
+                ],
+            ),
             ExprKind::FormattedValue {
                 value,
                 conversion,

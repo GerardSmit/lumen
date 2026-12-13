@@ -40,6 +40,8 @@ pub enum SigType {
     SzArray(Box<SigType>),
     GenericInst { value_type: bool, def: Token, args: Vec<SigType> },
     FnPtr(Box<MethodSignature>),
+    /// An already resolved runtime type: what a generic parameter becomes once its instantiation is known.
+    Type(crate::types::TypeId),
 }
 
 impl SigType {

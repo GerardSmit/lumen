@@ -146,6 +146,16 @@ pub(super) unsafe extern "C" fn h_enter<L: Lang>(f: *mut Frame<L>, jf: *mut Fram
     }
 }
 
+/// `Lang::fill_defaults` for a direct call from native code: the function value at `func`,
+/// `nargs` arguments after it, `np` parameters. 0 when the defaults filled the rest, 1 when
+/// the call takes `h_call` (nothing written).
+pub(super) unsafe extern "C" fn h_defaults<L: Lang>(func: *mut L::Value, nargs: u32, np: u32) -> u32 {
+    let params = std::slice::from_raw_parts_mut(func.add(1 + nargs as usize), (np - nargs) as usize);
+    !L::fill_defaults(&*func, params) as u32
+}
+
+pub(super) type HDefaults<L> = unsafe extern "C" fn(*mut <L as Lang>::Value, u32, u32) -> u32;
+
 /// Bind a way of the call site cache `site` to the callee in register `reg` (the `Call` at
 /// `pc`): the closure native code calls directly for it, or null when the call takes the
 /// generic path. The bound way's address is left in the frame's scratch word, 0 when the site
