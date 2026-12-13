@@ -33,7 +33,6 @@ pub(crate) fn parse_json_module_default(i:&mut Interp,text:&str)->Result<Value,V
 }
 mod math;
 pub(crate) mod natives;
-pub(crate) use math::jit_math_fns;
 mod primitives;
 mod promise;
 pub(crate) use promise::{make_aggregate_error_value, promise_then_is_silent};
@@ -4865,27 +4864,6 @@ fn install_array(it: &mut Interp) {
     install_array_rest(it, &ap);
 }
 
-/// `arr.push(v)` for one value when it is the whole effect of the call: an extensible
-/// ordinary Array with a writable whole-number `length` at its dense frontier and no elements
-/// on the array prototypes. Returns the new length, or hands `v` back (nothing changed).
-pub(crate) fn array_push_one(i: &Interp, o: &Gc, v: Value) -> Result<f64, Value> {
-    let Ok(mut b) = o.try_borrow_mut() else {
-        return Err(v);
-    };
-    if !matches!(b.exotic, Exotic::Array)
-        || !b.extensible
-        || !b.ic_plain.get()
-        || !b
-            .proto
-            .as_ref()
-            .is_some_and(|p| Gc::ptr_eq(p, &i.array_proto))
-        || !i.array_prototypes_unshadowed()
-    {
-        return Err(v);
-    }
-    b.props.push_array_element(v)
-}
-
 pub(crate) fn nf_array_push(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
     let o = arr_to_object(i, &this)?;
     i.materialize(&o);
@@ -8300,29 +8278,6 @@ pub(crate) enum StrFast {
     ToLowerCase,
 }
 
-/// Which fast path, if any, native code `f` is (the optimizing tier calls [`str_fast`] for a
-/// site whose method is still the builtin, skipping the native call).
-pub(crate) fn str_fast_of(f: crate::value::NativeFn) -> Option<StrFast> {
-    let table: [(crate::value::NativeFn, StrFast); 12] = [
-        (nf_str_at, StrFast::At),
-        (nf_char_at, StrFast::CharAt),
-        (nf_str_starts_with, StrFast::StartsWith),
-        (nf_str_ends_with, StrFast::EndsWith),
-        (nf_str_includes, StrFast::Includes),
-        (nf_str_index_of, StrFast::IndexOf),
-        (nf_string_slice, StrFast::Slice),
-        (nf_str_trim, StrFast::Trim),
-        (nf_str_trim_start, StrFast::TrimStart),
-        (nf_str_trim_end, StrFast::TrimEnd),
-        (nf_str_to_upper_case, StrFast::ToUpperCase),
-        (nf_str_to_lower_case, StrFast::ToLowerCase),
-    ];
-    table
-        .iter()
-        .find(|(g, _)| *g as usize == f as usize)
-        .map(|&(_, k)| k)
-}
-
 /// The first index of `n` in `h`: a plain scan for a short search (`str::find`'s two-way
 /// searcher costs more to set up than that takes), else that searcher.
 fn find_str(h: &str, n: &str) -> Option<usize> {
@@ -9251,15 +9206,6 @@ pub(crate) fn nf_string_from_code_point(i: &mut Interp, _this: Value, args: &[Va
         }
     }
     Ok(Value::from_string(s))
-}
-
-/// The `String` static functions the loop JIT inlines, by property name, as the native fn
-/// pointers they are installed with.
-pub(crate) fn jit_string_static_fns() -> [(&'static str, crate::value::NativeFn); 2] {
-    [
-        ("fromCharCode", nf_string_from_char_code),
-        ("fromCodePoint", nf_string_from_code_point),
-    ]
 }
 
 /// Named entry so the bytecode call cache can recognize and specialize ASCII string slicing.

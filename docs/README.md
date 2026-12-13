@@ -26,9 +26,10 @@ Start with the [top-level README](../README.md).
 - [languages/python.md](languages/python.md): Python, CPython 3.14 semantics.
 - [languages/luau.md](languages/luau.md): Luau, conformance and performance.
 
-## JavaScript engine internals (legacy loop and JIT)
+## JavaScript engine internals
 
-These describe the JS engine's own JIT and tiers, which the shared loop is meant to replace.
+The JIT documents below describe the deleted JS-specific JIT (JS now runs on the shared loop and
+JIT, [lumen-vm.md](lumen-vm.md)); read them as design background.
 
 - [jit.md](jit.md): optimizing tier roadmap.
 - [jit-optimizations.md](jit-optimizations.md): RyuJIT-derived optimization list.
@@ -48,5 +49,5 @@ These describe the JS engine's own JIT and tiers, which the shared loop is meant
 - Native pieces in `lumen-host` / `lumen-web`: [native-blob.md](native-blob.md),
   [native-clone.md](native-clone.md), [native-events.md](native-events.md),
   [native-messaging.md](native-messaging.md), [native-network.md](native-network.md),
-  [native-payload.md](native-payload.md), [native-urlpattern.md](native-urlpattern.md),
+  [native-urlpattern.md](native-urlpattern.md),
   [native-wasm.md](native-wasm.md), [native-workers.md](native-workers.md).

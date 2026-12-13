@@ -115,9 +115,6 @@ mod walk;
 /// // main.rs
 /// static APP: lumen::Precompiled = lumen_aot::include_precompiled!("app.aot");
 /// ```
-#[cfg(feature = "native")]
-pub mod native;
-
 pub mod build {
     use std::path::{Path, PathBuf};
 

@@ -5,8 +5,6 @@ mod build;
 mod classes;
 mod parcel;
 mod runtime;
-#[cfg(feature = "aot-native")]
-pub use api::install_native_with_limits;
 pub use api::{install, install_with_limits, shutdown};
 pub use parcel::{Limits, Parcel};
 #[cfg(not(target_os = "none"))]

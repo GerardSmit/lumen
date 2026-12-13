@@ -1,5 +1,5 @@
 //! `debugger;` on the shared loop stops in the attached debugger, with the frame's locals.
-#![cfg(feature = "shared-loop")]
+#![cfg(feature = "compiler")]
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -27,7 +27,6 @@ impl Debugger<JsLang> for Rec {
 
 #[test]
 fn debugger_statement_stops_with_locals() {
-    std::env::set_var("LUMEN_JS_LOOP", "shared");
     let log = Rc::new(RefCell::new(Vec::new()));
     let mut e = Engine::new();
     e.set_tier(lumen::bytecode::Tier::Bytecode);

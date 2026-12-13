@@ -28,8 +28,6 @@ js-sys = "0.3"
 [features]
 default = []
 runtime = ["dep:lumen-host", "dep:lumen-os", "dep:lumen-runtime"]
-# JS on the shared register loop and JIT of lumen-vm (`set_js_shared_loop`).
-shared-loop = ["lumen/shared-loop"]
 # `GdSession`: GDScript on lumen-vm.
 gdscript = ["dep:lumen-gdscript"]
 # `LuauSession`: Luau on lumen-vm.

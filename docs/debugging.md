@@ -106,10 +106,10 @@ Notes:
 
 ## JavaScript
 
-On the shared loop (`LUMEN_JS_LOOP=shared`, feature `shared-loop`), a `debugger;` statement
-stops in the debugger attached through `Engine::js_debug_slot()`, with the frame's locals
-named. The JS translator does not record line starts yet, so line breakpoints and stepping
-wait for that, and there is no DAP adapter for JS yet.
+In code on the shared loop, a `debugger;` statement stops in the debugger attached through
+`Engine::js_debug_slot()`, with the frame's locals named. The JS translator does not record line
+starts yet, so line breakpoints and stepping wait for that, and there is no DAP adapter for JS
+yet.
 
 ## Python
 

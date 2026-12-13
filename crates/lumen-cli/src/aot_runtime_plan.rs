@@ -155,7 +155,7 @@ pub fn select(
         let variant_profile = text("profile")?;
         if !matches!(variant_os, "windows" | "linux" | "macos")
             || !matches!(variant_arch, "x86_64" | "aarch64")
-            || !matches!(variant_profile, "full" | "nojit" | "aot")
+            || !matches!(variant_profile, "full" | "nojit")
         {
             return Err("invalid runtime variant platform/profile".into());
         }
@@ -179,19 +179,13 @@ pub fn select(
         };
         let mut features = list("features")?.ok_or("runtime variant requires features")?;
         if features.iter().any(|feature| {
-            matches!(feature.as_str(), "full" | "nojit" | "aot") && feature != variant_profile
-        }) || (variant_profile == "aot"
-            && features
-                .iter()
-                .any(|feature| matches!(feature.as_str(), "compiler" | "jit" | "typed")))
-            || (variant_profile == "nojit" && features.contains("jit"))
+            matches!(feature.as_str(), "full" | "nojit") && feature != variant_profile
+        }) || (variant_profile == "nojit" && features.contains("jit"))
         {
             return Err("runtime variant features contradict its profile".into());
         }
         features.insert(variant_profile.into());
-        if variant_profile != "aot" {
-            features.extend(["intl".into(), "typed".into()]);
-        }
+        features.extend(["intl".into(), "typed".into()]);
         let available_locales = list("locales")?;
         if available_locales.as_ref().is_some_and(|locales| {
             locales.is_empty()
@@ -250,7 +244,6 @@ pub fn select(
             lumen::target::Arch::X86_64
         };
         let expected_profile = match profile {
-            "aot" => lumen::target::Profile::Aot,
             "nojit" => lumen::target::Profile::NoJit,
             _ => lumen::target::Profile::Full,
         };

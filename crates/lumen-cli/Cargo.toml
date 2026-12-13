@@ -12,7 +12,7 @@ publish = false
 
 [dependencies]
 lumen = { path = "../lumen" }
-lumen-aot = { path = "../lumen-aot", features = ["native"] }
+lumen-aot = { path = "../lumen-aot" }
 lumen-common = { path = "../lumen-common", features = ["hash", "executable"] }
 lumen-codegen = { path = "../lumen-codegen", features = ["standalone-object"] }
 lumen-host = { path = "../lumen-host" }
@@ -28,7 +28,7 @@ lumen-luau = { path = "../lumen-luau", optional = true }
 lumen-gdscript = { path = "../lumen-gdscript", optional = true }
 lumen-cil = { path = "../lumen-cil", optional = true }
 lumen-dap = { path = "../lumen-dap", default-features = false }
-lumen-runtime = { path = "../lumen-runtime", default-features = false, features = ["compiler", "jit", "aot-native", "intl", "typed", "bun", "http2", "cluster", "dgram", "wasi"] }
+lumen-runtime = { path = "../lumen-runtime", default-features = false, features = ["compiler", "jit", "intl", "typed", "bun", "http2", "cluster", "dgram", "wasi"] }
 serialport = { version = "4.10", default-features = false }
 serde_json = "1"
 toml = "0.8"
@@ -40,8 +40,6 @@ py = ["dep:lumen-py", "lumen-dap/python"]
 luau = ["dep:lumen-luau", "lumen-dap/luau"]
 gdscript = ["dep:lumen-gdscript"]
 cil = ["dep:lumen-cil"]
-# JavaScript on the shared register loop and JIT (`LUMEN_JS_LOOP=shared`), with its AOT images.
-shared-loop = ["lumen/shared-loop"]
 default = ["js", "py", "luau", "gdscript", "cil", "typed", "crypto-openssl", "crypto-apple", "crypto-cng", "crypto-rustcrypto"]
 # `lumen typed` analysis modes (the engine's typed-tier checker); `--strip` works without it.
 typed = ["lumen/typed"]

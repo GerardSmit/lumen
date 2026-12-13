@@ -8,8 +8,8 @@
 use super::ast::FnKind;
 use std::fmt;
 
-/// Tag bits for [`TKind::Tags`]: bit `n` is the engine's `TAG_*` value `n`
-/// (`crates/lumen/src/bytecode/jit/mod.rs`), so a check is `(1 << tag) & mask != 0`.
+/// Tag bits for [`TKind::Tags`]: bit `n` is the boxed `Value` tag `n` (`Value::Undefined` 0 …
+/// `Value::Obj` 8), so a check is `(1 << tag) & mask != 0`.
 pub mod tag {
     pub const UNDEFINED: u16 = 1 << 0;
     pub const NULL: u16 = 1 << 2;

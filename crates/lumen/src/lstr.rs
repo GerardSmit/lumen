@@ -11,7 +11,7 @@ pub(crate) use lumen_vm::string::{
 #[cfg(feature = "embed")]
 pub(crate) use lumen_vm::string::{scan_due, views_can_compact};
 
-/// Header offsets for the optimizing tier (see `bytecode::jit::layout`).
+/// Header offsets for the JIT's inline string reads (see `bytecode::shared::emit::layout`).
 pub(crate) const LSTR_LEN_OFFSET: usize = lumen_vm::string::LEN_OFFSET;
 pub(crate) const LSTR_CAP_OFFSET: usize = lumen_vm::string::CAP_OFFSET;
 pub(crate) const LSTR_STRONG_OFFSET: usize = lumen_vm::string::STRONG_OFFSET;

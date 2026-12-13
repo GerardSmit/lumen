@@ -24,7 +24,7 @@ and the N-API addon loader's `dlopen` bridge.
 | | JavaScript / TypeScript | Python | Luau |
 |---|---|---|---|
 | Crate | `crates/lumen` | `crates/lumen-py` | `crates/lumen-luau` |
-| Executes on | its own stack-bytecode interpreter and JIT (default); the shared loop behind a feature | its own bytecode VM on the shared heap and collector | the shared register bytecode loop and JIT |
+| Executes on | the shared register bytecode loop and JIT (generators, async functions and derived constructors on its stack VM) | its own bytecode VM on the shared heap and collector | the shared register bytecode loop and JIT |
 | Semantics target | ECMAScript (latest), TypeScript syntax parsed | CPython 3.14 | Luau release 750 |
 | Reference check | test262: 53,577/53,577, on the bytecode tier and `LUMEN_TIER=interp` | corpus compared with CPython output; CPython's own `Lib/test` | 53 of 55 runnable upstream conformance scripts |
 | CLI | `lumen-cli` (all languages); `lumen` (test262 host) | `lumen-cli`, `lumen-py` | `lumen-cli`, `lumen-luau` |
@@ -34,8 +34,7 @@ and the N-API addon loader's `dlopen` bridge.
   including annexB, intl402 and staging). One test is skipped:
   `annexB/.../block-decl-func-skip-arguments.js` predates the current
   FunctionDeclarationInstantiation text and contradicts two SpiderMonkey staging tests (and V8).
-  JS is moving onto the shared bytecode loop and JIT behind a performance gate; today the shared
-  loop is opt-in and slower on v8-v7 (see [docs/languages/js.md](docs/languages/js.md)).
+  Compiled JS runs on the shared bytecode loop and JIT (see [docs/languages/js.md](docs/languages/js.md)).
 - **Python.** CPython 3.14.8's standard library is vendored unmodified; the interpreter, builtin
   types and the C-implemented modules are Rust. The end-to-end corpus (`crates/lumen-py/tests/py`,
   356 scripts) lists 13 known failures in `expected-failures.txt`: 12 wait for t-strings (PEP 750,
@@ -161,13 +160,6 @@ Live exports, their closures and environments, source positions, dependency orde
 top-level-await metadata and cached errors survive. A module parked at an await keeps
 its initialization body until settlement; imports never rerun a completed body.
 
-Direct JIT calls use an interpreter-owned shadow stack. Every active frame carries its
-owner's stack pointer; compiled code never embeds a coroutine pool thread's TLS address.
-This prevents independent worker engines from sharing call records when cached code runs
-on another thread. Storage is allocated lazily, bounded to 4 MiB per interpreter on 64-bit
-Unix and 1 MiB on Windows/32-bit targets, and released with its interpreter. Untouched OS
-pages consume no physical memory; a heap fallback keeps the same byte bound.
-
 The engine also ships a minimal standalone shell (the test262 host, no runtime/host APIs):
 
 ```sh
@@ -178,21 +170,14 @@ cargo build --release -p lumen --bin lumen
 
 Tier selection (JS): `--tier=interp|bytecode` (**bytecode is the default**; `jit` is accepted as
 an alias for it) or `LUMEN_TIER=interp` to force the reference tree-walker. Functions tier up
-after a call-count threshold, immediately if the body contains a loop. JIT switches:
-`LUMEN_NO_JIT`, `LUMEN_JIT_EAGER`, `LUMEN_TIER_LOG`, `LUMEN_JIT_DUMP=<dir>`.
+after a call-count threshold, immediately if the body contains a loop. Compiled JS runs on the
+shared register loop of `lumen-vm` with its JIT, like the other languages (see
+[docs/lumen-vm.md](docs/lumen-vm.md)). JIT switches: `LUMEN_VM_JIT=off|on|eager`,
+`LUMEN_NO_JIT`; `LUMEN_TIER_LOG=1` reports compile bails and `LUMEN_JS_LOOP_LOG=1` why a
+function stayed on the JS stack VM (generators, async functions, derived constructors).
 
 Feature flags of the engine crate: `intl` (default on, ~3 MB of the release binary; build with
-`--no-default-features` for a small engine without `Intl`), `jit`, `typed`, `aot-native`,
-`embed`, `shared-loop` (below).
-
-**JS on the shared loop** is off by default. Build with the `shared-loop` feature and run with
-`LUMEN_JS_LOOP=shared` (unset or `legacy` keeps the JS interpreter and JIT);
-`LUMEN_JS_LOOP_LOG=1` prints why a function stayed on the legacy interpreter:
-
-```sh
-cargo build --release -p lumen-cli --features lumen/shared-loop
-LUMEN_JS_LOOP=shared ./target/release/lumen-cli file.js
-```
+`--no-default-features` for a small engine without `Intl`), `jit`, `typed`, `embed`, `parallel`.
 
 ### Python
 
@@ -221,7 +206,7 @@ Errors print the message and a stack trace to stderr and exit with status 1.
 
 ### Shared JIT switches
 
-The shared JIT (Luau, Python, and JS on the shared loop) reads `LUMEN_VM_JIT`: `0` or `off` disables it,
+The shared JIT (JS, Luau, Python) reads `LUMEN_VM_JIT`: `0` or `off` disables it,
 `eager` compiles every function at its first entry or loop backedge, `background` compiles on a
 worker thread; unset compiles after a call-count threshold and enters loops by OSR.
 

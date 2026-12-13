@@ -64,9 +64,10 @@ would drift. The pieces that define a language (what `+` means, what a property 
 how errors are worded) cannot be shared, so the base exposes them as hooks.
 
 Current state of the migration: Luau is built on the shared core throughout. Python runs on the
-shared heap and collector. JS uses the shared heap, collector, strings and containers; its
-bytecode loop and JIT are still its own, and a shared-loop path exists behind a feature (see
-[languages/js.md](languages/js.md) and [roadmap.md](roadmap.md)).
+shared heap and collector. JS uses the shared heap, collector, strings and containers, and
+its compiled code runs on the shared loop and JIT; generators, async functions and derived
+constructors still run on its own stack VM (see [languages/js.md](languages/js.md) and
+[roadmap.md](roadmap.md)).
 
 ## How things flow through the shared core
 

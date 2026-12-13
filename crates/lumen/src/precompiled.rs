@@ -114,12 +114,6 @@ use crate::interpreter::Interp;
 use crate::snapshot;
 use crate::value::Value;
 
-#[cfg(feature = "jit")]
-#[path = "precompiled/native_host.rs"]
-mod native_host;
-#[cfg(feature = "jit")]
-pub use native_host::{NativeSnapshotBaseline, NativeSnapshotFunctions, NativeUnit};
-
 /// The container format version (header + section table + manifest). Bump on any change.
 pub use lumen_common::aot::FORMAT_VERSION;
 /// The AST codec version units are encoded with.
@@ -188,7 +182,7 @@ impl Precompiled {
     /// How many units of the blob carry machine code for the shared loop (see
     /// [`PrecompileBundle::set_shared_native`]).
     pub fn shared_native_units(&self) -> Result<usize, String> {
-        #[cfg(feature = "shared-loop")]
+        #[cfg(feature = "compiler")]
         {
             let mut n = 0;
             for u in parse_blob(self)?.units {
@@ -200,7 +194,7 @@ impl Precompiled {
             }
             Ok(n)
         }
-        #[cfg(not(feature = "shared-loop"))]
+        #[cfg(not(feature = "compiler"))]
         {
             Ok(0)
         }
@@ -276,12 +270,6 @@ pub struct CompiledUnit {
     deps: snapshot::Deps,
     /// The source's line table (stack-trace positions; see [`SEC_LINES`]).
     lines: Vec<u8>,
-    #[cfg(feature = "jit")]
-    native_funcs: Vec<std::rc::Rc<crate::ast::Function>>,
-    #[cfg(feature = "jit")]
-    native_body: Vec<Stmt>,
-    #[cfg(feature = "jit")]
-    native_source: std::rc::Rc<str>,
 }
 
 impl CompiledUnit {
@@ -381,12 +369,6 @@ impl CompiledUnit {
             (None, SectionStats::default())
         };
         Ok(CompiledUnit {
-            #[cfg(feature = "jit")]
-            native_funcs: unit.funcs,
-            #[cfg(feature = "jit")]
-            native_body: body,
-            #[cfg(feature = "jit")]
-            native_source: text.into(),
             kind,
             ast: unit.ast,
             bodies: unit.bodies,
@@ -402,66 +384,6 @@ impl CompiledUnit {
     /// What the bytecode precompile did (all zero when built without bytecode).
     pub fn bytecode_stats(&self) -> SectionStats {
         self.stats
-    }
-
-    /// Host-side native IR inputs, in the snapshot's stable function-table order.
-    /// A refused bytecode function is a build error, never a runtime fallback.
-    #[cfg(feature = "jit")]
-    pub fn native_chunks(&self) -> Result<Vec<std::rc::Rc<crate::bytecode::Chunk>>, String> {
-        self.native_funcs
-            .iter()
-            .enumerate()
-            .map(|(index, function)| {
-                if let Some(cached) = function.code.get() {
-                    return cached.clone().ok_or_else(|| {
-                        format!(
-                            "native compilation refused function {index}: {}",
-                            function.name.as_deref().unwrap_or("<anonymous>")
-                        )
-                    });
-                }
-                let chunk = crate::bytecode::compile(function);
-                let _ = function.code.set(chunk.clone());
-                chunk.ok_or_else(|| {
-                    let offset = match &function.source {
-                        crate::ast::FnSource::Range { start, .. } => *start,
-                        _ => 0,
-                    };
-                    format!(
-                        "native compilation refused function {index} {} at source offset {offset}",
-                        function.name.as_deref().unwrap_or("<anonymous>")
-                    )
-                })
-            })
-            .collect()
-    }
-
-    /// Compile the unit's top-level statements as host IR. Module binding and script
-    /// global semantics must be supplied by the native runtime before this may launch.
-    #[cfg(feature = "jit")]
-    pub fn native_entry_chunk(&self) -> Result<std::rc::Rc<crate::bytecode::Chunk>, String> {
-        crate::bytecode::compile(self.snapshot_cjs_function()?.as_ref())
-            .ok_or_else(|| "native compilation refused top-level statements".into())
-    }
-
-    #[cfg(feature = "jit")]
-    pub(crate) fn snapshot_cjs_function(
-        &self,
-    ) -> Result<std::rc::Rc<crate::ast::Function>, String> {
-        let mut function = native_host::synthetic(
-            native_host::entry_body(&self.native_body, &self.native_source)?,
-            "<entry>",
-            false,
-            self.kind == SourceKind::Module,
-            false,
-        );
-        std::rc::Rc::get_mut(&mut function).unwrap().is_async = self.native_entry_async();
-        Ok(function)
-    }
-
-    #[cfg(feature = "jit")]
-    pub fn native_entry_async(&self) -> bool {
-        self.kind == SourceKind::Module && crate::modules::body_has_tla(&self.native_body)
     }
 
     /// The encoded bytecode section's size in bytes (0 without one).
@@ -587,9 +509,9 @@ impl PrecompileBundle {
     }
 
     /// Whether [`PrecompileBundle::finish`] stores machine code (the shared JIT's ahead-of-time
-    /// path) after every unit's bytecode. It is installed when the blob is loaded with JS on the
-    /// shared loop and the same build; any other loader runs the bytecode. Without the
-    /// `shared-loop` feature this has no effect.
+    /// path) after every unit's bytecode. It is installed when the blob is loaded by the same
+    /// build; any other loader runs the bytecode. Without the `compiler` feature this has no
+    /// effect.
     pub fn set_shared_native(&mut self, on: bool) {
         self.shared_native = on;
     }
@@ -677,7 +599,7 @@ impl PrecompileBundle {
     }
 
     /// Machine code for every unit with bytecode, stored after its section.
-    #[cfg(feature = "shared-loop")]
+    #[cfg(feature = "compiler")]
     fn attach_native(&mut self) {
         use std::sync::Arc;
         let mut engine = crate::Engine::new();
@@ -695,9 +617,9 @@ impl PrecompileBundle {
     }
 
     /// Serialize the blob.
-    #[cfg_attr(not(feature = "shared-loop"), allow(unused_mut))]
+    #[cfg_attr(not(feature = "compiler"), allow(unused_mut))]
     pub fn finish(mut self) -> Vec<u8> {
-        #[cfg(feature = "shared-loop")]
+        #[cfg(feature = "compiler")]
         if self.shared_native {
             self.attach_native();
         }
@@ -1613,30 +1535,28 @@ fn read_manifest(m: &[u8], sections: &[(u32, u32, Bytes)]) -> Result<Parsed, Str
 
 /// Decode one unit's AST and attach its bytecode: refusals at once, chunks on demand (decoded
 /// when the function first runs) unless `LUMEN_AOT_EAGER` is set, which decodes every chunk
-/// now. A unit with a native image (and JS on the shared loop) decodes every chunk and
+/// now. A unit with a native image decodes every chunk and
 /// installs the machine code before anything runs.
-#[cfg_attr(not(feature = "shared-loop"), allow(unused_variables))]
+#[cfg_attr(not(feature = "compiler"), allow(unused_variables))]
 pub(crate) fn decode_unit(u: &UnitData, interp: &mut Interp) -> Result<Vec<Stmt>, String> {
     let unit = u.split_unit()?;
     if let Some(bc) = u.bytecode()? {
         static EAGER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let eager = *EAGER.get_or_init(|| std::env::var_os("LUMEN_AOT_EAGER").is_some());
         crate::bytecode::serialize::attach_unit(bc, &unit)?;
-        #[cfg(feature = "shared-loop")]
-        if crate::bytecode::shared::enabled() {
-            if let Some(tail) = crate::bytecode::serialize::native_tail(&unit) {
-                let body = unit.decode_top()?;
-                let funcs = unit.all_functions()?;
-                for f in &funcs {
-                    crate::bytecode::serialize::attach_now(f);
-                }
-                if let Err(e) = crate::bytecode::shared::image::install_native(interp, &unit, &tail) {
-                    if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() {
-                        eprintln!("[vm-jit] native image not loaded: {e}");
-                    }
-                }
-                return Ok(body);
+        #[cfg(feature = "compiler")]
+        if let Some(tail) = crate::bytecode::serialize::native_tail(&unit) {
+            let body = unit.decode_top()?;
+            let funcs = unit.all_functions()?;
+            for f in &funcs {
+                crate::bytecode::serialize::attach_now(f);
             }
+            if let Err(e) = crate::bytecode::shared::image::install_native(interp, &unit, &tail) {
+                if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() {
+                    eprintln!("[vm-jit] native image not loaded: {e}");
+                }
+            }
+            return Ok(body);
         }
         if eager {
             // Every function and chunk now: the unit's functions stay alive through the

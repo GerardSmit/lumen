@@ -7,25 +7,12 @@ struct Driver(Runtime);
 
 pub(super) fn install(engine: &mut Engine) {
     let host = Arc::new(lumen::parallel::ThreadHost::with_turn(configure, turn));
-    #[cfg(feature = "compiler")]
     lumen::parallel::install(engine, host);
-    #[cfg(all(not(feature = "compiler"), feature = "aot-native"))]
-    lumen::parallel::install_native_with_limits(
-        engine,
-        host,
-        lumen::parallel::Limits::default(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/parallel.aot")),
-    )
-    .expect("initialize native parallel runtime");
 }
 
 fn configure(engine: &mut Engine, unpark: Arc<dyn Unpark>) {
     let mut runtime = Runtime::new();
     runtime.set_completion_notify(unpark);
-    #[cfg(feature = "aot-native")]
-    runtime
-        .install_native_builtins()
-        .expect("initialize native parallel builtins");
     std::mem::swap(engine, &mut runtime.engine);
     engine.ctx().op_state().put(Driver(runtime));
 }

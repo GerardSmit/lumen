@@ -197,7 +197,7 @@ fn protos_of(chunks: &[(usize, Rc<Chunk>)]) -> Vec<(usize, Rc<Proto<JsLang>>)> {
 
 /// The native image of a unit (its AST and function bodies as the bundle encodes them, and its
 /// bytecode `section`), to be stored after the section: the function indices it covers and the
-/// container of `jit::aot`. `None` when no prototype compiled.
+/// shared JIT's AOT container (`lumen_vm::bytecode::jit::aot`). `None` when no prototype compiled.
 pub(crate) fn native_tail(lang: &JsLang, ast: &Arc<[u8]>, bodies: &Arc<[u8]>, section: &Arc<[u8]>) -> Result<Option<Vec<u8>>, String> {
     let a = decode_chunks(ast, bodies, section)?;
     let b = decode_chunks(ast, bodies, section)?;

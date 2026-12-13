@@ -8,13 +8,9 @@ const KEYS: &[&str] = &[
     "tier",
     "profile",
     "trim",
-    "keep",
     "locales",
     "keepSource",
-    "snapshotAt",
     "compression",
-    "stripLines",
-    "profileData",
     "assets",
     "targets",
     "signing",
@@ -23,7 +19,6 @@ const KEYS: &[&str] = &[
     "nodeModules",
     "modules",
     "sourceRoot",
-    "builtinCatalog",
     "runtimeCatalog",
 ];
 
@@ -34,10 +29,7 @@ pub struct Config {
     pub entry: Option<PathBuf>,
     pub tier: Option<String>,
     pub profile: Option<String>,
-    pub profile_data: Option<PathBuf>,
-    pub snapshot_at: Option<String>,
     pub signing_key: Option<String>,
-    pub builtin_catalog: Option<PathBuf>,
     pub output: Option<PathBuf>,
     pub script: bool,
     pub node_modules: bool,
@@ -47,9 +39,6 @@ pub struct Config {
     pub compression: Option<bool>,
     pub trim_modules: bool,
     pub trim_set: bool,
-    pub trim_level: Option<String>,
-    pub keep: Vec<String>,
-    pub strip_lines: bool,
     pub unsupported: Vec<String>,
     pub targets: std::collections::BTreeMap<String, NamedTarget>,
     pub assets: Vec<String>,
@@ -200,8 +189,8 @@ fn parse(object: &Map<String, Value>, root: &Path) -> Result<Config, String> {
             }
             "profile" => {
                 let profile = string(value, &key)?;
-                if !matches!(profile, "full" | "nojit" | "aot") {
-                    return Err("profile must be full, nojit or aot".into());
+                if !matches!(profile, "full" | "nojit") {
+                    return Err("profile must be full or nojit".into());
                 }
                 result.profile = Some(profile.to_owned());
             }
@@ -235,17 +224,10 @@ fn parse(object: &Map<String, Value>, root: &Path) -> Result<Config, String> {
             }
             "trim" => {
                 result.trim_set = true;
-                if value.as_bool() != Some(false)
-                    && !value
-                        .as_str()
-                        .is_some_and(|text| matches!(text, "modules" | "members" | "aggressive"))
-                {
-                    return Err("trim must be false, modules, members or aggressive".into());
+                if value.as_bool() != Some(false) && value.as_str() != Some("modules") {
+                    return Err("trim must be false or modules".into());
                 }
-                if let Some(level) = value.as_str() {
-                    result.trim_modules = true;
-                    result.trim_level = Some(level.to_owned());
-                }
+                result.trim_modules = value.as_str().is_some();
             }
             "compression" => {
                 if value.as_bool() != Some(false)
@@ -261,14 +243,7 @@ fn parse(object: &Map<String, Value>, root: &Path) -> Result<Config, String> {
                     _ => result.unsupported.push("compression".into()),
                 }
             }
-            "profileData" => result.profile_data = Some(root.join(string(value, &key)?)),
-            "builtinCatalog" => result.builtin_catalog = Some(root.join(string(value, &key)?)),
             "runtimeCatalog" => result.runtime_catalog = Some(root.join(string(value, &key)?)),
-            "snapshotAt" => result.snapshot_at = Some(string(value, &key)?.to_owned()),
-            "stripLines" => {
-                result.strip_lines = boolean(value, &key)?;
-            }
-            "keep" => result.keep = strings(value, &key)?,
             "assets" => result.assets = strings(value, &key)?,
             "locales" => {
                 let locales = strings(value, &key)?;
@@ -393,7 +368,7 @@ mod tests {
     fn bytecode_defaults_and_paths() {
         let value = serde_json::json!({
             "entry": "main.ts", "source_root": "src", "compression": false,
-            "trim": false, "strip_lines": false, "assets": [], "keep": []
+            "trim": false, "node_modules": false, "assets": []
         });
         let config = parse(value.as_object().unwrap(), Path::new("project")).unwrap();
         assert_eq!(config.entry, Some(PathBuf::from("project/main.ts")));
@@ -404,11 +379,11 @@ mod tests {
 
     #[test]
     fn rejects_unknown_keys_and_unsupported_codecs() {
-        let typo = serde_json::json!({"stripLins": true});
+        let typo = serde_json::json!({"nodeModuls": true});
         assert!(parse(typo.as_object().unwrap(), Path::new("."))
             .err()
             .unwrap()
-            .contains("stripLines"));
+            .contains("nodeModules"));
         let codec = serde_json::json!({"compression": "zstd"});
         assert_eq!(
             parse(codec.as_object().unwrap(), Path::new("."))

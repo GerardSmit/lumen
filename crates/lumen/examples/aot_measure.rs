@@ -1,26 +1,11 @@
-//! Initial milestone-0 baseline: AOT-BC section sizes and exercised JIT code.
-//! Run with LUMEN_JIT_EAGER=1; counts are generated regions, not complete AOT functions.
+//! AOT bytecode bundle baseline: section sizes, bytecode store compression and load time.
 use lumen::precompiled::{CompiledUnit, PrecompileBundle, SEC_MANIFEST};
 use lumen::{Completion, Engine, SourceKind};
 use lumen_common::{aot, compress};
-#[cfg(feature = "bench")]
-use std::io::Write;
 use std::time::Instant;
 
 fn main() -> Result<(), String> {
-    #[cfg(feature = "bench")]
-    let mut function_report = std::env::var_os("LUMEN_AOT_FUNCTION_CSV")
-        .map(|path| std::fs::File::create(path).map_err(|e| e.to_string()))
-        .transpose()?;
-    #[cfg(feature = "bench")]
-    if let Some(report) = &mut function_report {
-        writeln!(
-            report,
-            "program,function_index,kind,ops,bytecode_bytes,native_bytes"
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    println!("program,source_bytes,functions,chunks,refused,blob_bytes,raw_blob_bytes,bytecode_store_bytes,bytecode_deflate_bytes,deflate_decode_mbps,jit_units,jit_bytes,native_entries,eval_ms");
+    println!("program,source_bytes,functions,chunks,refused,blob_bytes,raw_blob_bytes,bytecode_store_bytes,bytecode_deflate_bytes,deflate_decode_mbps,eval_ms");
     for path in std::env::args().skip(1) {
         let src = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
         let unit = CompiledUnit::compile(&src, SourceKind::Script)?;
@@ -69,29 +54,8 @@ fn main() -> Result<(), String> {
             }
         }
         let ms = start.elapsed().as_secs_f64() * 1000.0;
-        let jit = engine.jit_stats();
-        #[cfg(feature = "bench")]
-        if let Some(report) = &mut function_report {
-            for record in engine.jit_compilations() {
-                writeln!(
-                    report,
-                    "\"{}\",{},{},{},{},{}",
-                    path.replace('"', "\"\""),
-                    record
-                        .function_index
-                        .map_or(String::new(), |n| n.to_string()),
-                    record.kind,
-                    record.op_count,
-                    record
-                        .bytecode_bytes
-                        .map_or(String::new(), |n| n.to_string()),
-                    record.native_bytes,
-                )
-                .map_err(|e| e.to_string())?;
-            }
-        }
         println!(
-            "\"{}\",{},{},{},{},{},{},{},{},{:.2},{},{},{},{:.2}",
+            "\"{}\",{},{},{},{},{},{},{},{},{:.2},{:.2}",
             path.replace('"', "\"\""),
             src.len(),
             stats.functions,
@@ -102,9 +66,6 @@ fn main() -> Result<(), String> {
             store.len(),
             compressed.len(),
             mbps,
-            jit.compiled_units,
-            jit.code_bytes,
-            jit.executed_entries,
             ms
         );
     }

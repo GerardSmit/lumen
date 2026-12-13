@@ -14,7 +14,6 @@ lumen-host = { path = "../lumen-host", default-features = false }
 
 [build-dependencies]
 lumen = { path = "../lumen", default-features = false, features = ["compiler"] }
-lumen-aot = { path = "../lumen-aot", features = ["native"] }
 
 [dev-dependencies]
 lumen = { path = "../lumen", default-features = false, features = ["compiler"] }
@@ -22,10 +21,9 @@ lumen-host = { path = "../lumen-host", default-features = false, features = ["co
 lumen-runtime = { path = "../lumen-runtime" }
 
 [features]
-default = ["compiler", "jit", "aot-native", "typed"]
+default = ["compiler", "jit", "typed"]
 compiler = ["lumen-host/compiler"]
 jit = ["compiler", "lumen-host/jit"]
-aot-native = ["lumen-host/aot-native"]
 typed = ["compiler", "lumen-host/typed"]
 
 [lints]

@@ -1,120 +1,5 @@
 use std::path::PathBuf;
 
-/// Compute the native binding union for a dedicated runtime's installed app set.
-pub fn runtime_imports(args: &[String]) -> Result<(), String> {
-    if args.is_empty() {
-        return Err("usage: lumen-cli runtime-imports APP.lmc ...".into());
-    }
-    if args
-        .iter()
-        .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
-    {
-        println!("usage: lumen-cli runtime-imports APP.lmc ...");
-        return Ok(());
-    }
-    let mut imports = std::collections::BTreeMap::new();
-    let mut fingerprints = std::collections::BTreeMap::new();
-    for path in args {
-        let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-        let container = lumen_common::aot::NativeContainer::parse(&bytes)
-            .map_err(|e| format!("{path}: {e}"))?;
-        let language = match container.language {
-            lumen_common::aot::Language::JavaScript => "js",
-            lumen_common::aot::Language::Python => "py",
-            lumen_common::aot::Language::Luau => "luau",
-            lumen_common::aot::Language::GDScript => "gd",
-        };
-        let fingerprint = (container.native_fp, container.lumen_version);
-        if fingerprints
-            .insert(language, fingerprint)
-            .is_some_and(|old| old != fingerprint)
-        {
-            return Err(format!(
-                "{path}: {language} app set has incompatible native fingerprints or versions"
-            ));
-        }
-        for import in container.required_imports {
-            let key = (import.module.to_owned(), import.name.to_owned());
-            if imports
-                .insert(key.clone(), import.signature_hash)
-                .is_some_and(|old| old != import.signature_hash)
-            {
-                return Err(format!(
-                    "incompatible native binding signatures: {}:{}",
-                    key.0, key.1
-                ));
-            }
-        }
-    }
-    let fingerprints = fingerprints.into_iter().map(|(language, (native_fp, version))| serde_json::json!({
-        "language": language, "nativeFp": format!("{native_fp:016x}"),
-        "lumenVersion": version.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
-    })).collect::<Vec<_>>();
-    let imports = imports
-        .into_iter()
-        .map(|((module, name), signature)| {
-            serde_json::json!({
-                "module": module, "name": name, "signatureHash": format!("{signature:016x}"),
-            })
-        })
-        .collect::<Vec<_>>();
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "format": 1, "fingerprints": fingerprints, "imports": imports,
-        }))
-        .map_err(|e| e.to_string())?
-    );
-    Ok(())
-}
-
-pub fn symbolize_native(args: &[String]) -> Result<(), String> {
-    let (blob_path, map_path, function, offset) = match args {
-        [blob_path, function, offset] => (blob_path, None, function, offset),
-        [blob_path, map_path, function, offset] => (blob_path, Some(map_path), function, offset),
-        _ => {
-            return Err(
-                "usage: lumen-cli symbolize-native APP.lmc [APP.lmc.map] FUNCTION CODE_OFFSET"
-                    .into(),
-            );
-        }
-    };
-    let function = function
-        .parse::<u32>()
-        .map_err(|_| "invalid function index")?;
-    let offset = offset.parse::<u32>().map_err(|_| "invalid code offset")?;
-    let blob = std::fs::read(blob_path).map_err(|e| format!("{blob_path}: {e}"))?;
-    let container = lumen_common::aot::NativeContainer::parse(&blob)?;
-    if container
-        .functions
-        .get(function as usize)
-        .is_none_or(|entry| offset >= entry.len)
-    {
-        return Err("native code offset is outside the function".into());
-    }
-    let location = if let Some(map_path) = map_path {
-        let map = std::fs::read(map_path).map_err(|e| format!("{map_path}: {e}"))?;
-        let map = lumen_common::aot::sidecar::Sidecar::decode(&map)?;
-        map.validate_for_blob(&blob)?;
-        map.lookup(function, offset)
-            .map(|(file, line, column)| (file.to_owned(), line, column))
-    } else {
-        let bytes = container
-            .sections
-            .iter()
-            .find(|section| section.kind == lumen_common::aot::SEC_NATIVE_LINES)
-            .ok_or("native blob has no embedded line table")?
-            .data;
-        let lines = lumen_common::aot::native_lines::decode(bytes, &container.functions)?;
-        lines
-            .lookup(function, offset)
-            .map(|(file, line, column)| (file.to_owned(), line, column))
-    };
-    let (file, line, column) = location.ok_or("no source location for native code offset")?;
-    println!("{file}:{line}:{column}");
-    Ok(())
-}
-
 fn signing_seed(reference: &str) -> Result<[u8; 32], String> {
     let bytes = if let Some(name) = reference.strip_prefix("env:") {
         let value = std::env::var(name)
@@ -332,7 +217,6 @@ pub fn pack_install(args: &[String]) -> Result<(), String> {
 }
 
 pub fn write_target(args: &[String]) -> Result<(), String> {
-    lumen_runtime::Runtime::freeze_native_catalog();
     let [out] = args else {
         return Err("usage: lumen-cli target TARGET_FILE".into());
     };
@@ -358,14 +242,13 @@ pub fn compile(args: &[String]) -> Result<(), String> {
         .iter()
         .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
     {
-        println!("usage: lumen-cli compile [ENTRY] [--config FILE] [--tier bc|mc] [-o OUTPUT] [--target NAME|TARGET_FILE|@PORT] [--os linux|windows|macos] [--profile full|nojit|aot] [--exe] [--mode stub|link] [--stub FILE|--runtime-lib FILE] [--trim false|modules|members|aggressive] [--keep PATTERN]");
+        println!("usage: lumen-cli compile [ENTRY] [--config FILE] [--tier bc|mc] [-o OUTPUT] [--target NAME|TARGET_FILE|@PORT] [--os linux|windows|macos] [--profile full|nojit] [--exe] [--mode stub|link] [--stub FILE|--runtime-lib FILE] [--trim false|modules]");
         println!("runtime: --runtime-catalog FILE --locales en,nl --asset GLOB --linker PROGRAM --link-arg ARG --icon APP.ico --windows-subsystem console|gui");
-        println!("native: --profile-data FILE --snapshot-at FUNCTION --builtin-catalog FILE --signing-key env:NAME|file:PATH --strip-lines");
-        println!("sources: --script --module FILE --node-modules --source-root DIR --keep-source --compression false|auto|lzh; default trim: mc=members, bc=modules");
+        println!("shared-VM languages: --signing-key env:NAME|file:PATH");
+        println!("sources: --script --module FILE --node-modules --source-root DIR --keep-source --compression false|auto|lzh; default trim: modules");
         return Ok(());
     }
     let mut config_file = None;
-    lumen_runtime::Runtime::freeze_native_catalog();
     for (index, arg) in args.iter().enumerate() {
         if arg == "--config" {
             config_file = Some(
@@ -404,7 +287,6 @@ pub fn compile(args: &[String]) -> Result<(), String> {
     let mut entry = config.entry;
     let mut output = config.output;
     let mut tier = config.tier.unwrap_or_else(|| "bc".into());
-    let mut strip_lines = config.strip_lines;
     let mut profile = config.profile;
     let mut target = named.as_ref().and_then(|target| {
         target
@@ -429,10 +311,7 @@ pub fn compile(args: &[String]) -> Result<(), String> {
     if let Some(path) = named.as_ref().and_then(|target| target.output.clone()) {
         output = Some(path);
     }
-    let mut profile_data = config.profile_data;
-    let mut snapshot_at = config.snapshot_at;
     let mut signing_key = config.signing_key;
-    let mut builtin_catalog = config.builtin_catalog;
     let mut mode = named
         .as_ref()
         .and_then(|target| target.mode.clone())
@@ -451,8 +330,6 @@ pub fn compile(args: &[String]) -> Result<(), String> {
         root: config.source_root,
         uncompressed_source: config.compression == Some(false),
         trim_modules: config.trim_modules,
-        trim_level: config.trim_level,
-        keep: config.keep,
         ..Default::default()
     };
     let mut iter = args.iter();
@@ -513,25 +390,6 @@ pub fn compile(args: &[String]) -> Result<(), String> {
                 }
                 locales = Some(value.split(',').map(str::to_owned).collect());
             }
-            "--profile-data" => {
-                profile_data = Some(PathBuf::from(
-                    iter.next()
-                        .ok_or("--profile-data requires a feedback file")?,
-                ))
-            }
-            "--snapshot-at" => {
-                snapshot_at = Some(
-                    iter.next()
-                        .ok_or("--snapshot-at requires an entry function")?
-                        .clone(),
-                )
-            }
-            "--builtin-catalog" => {
-                builtin_catalog = Some(PathBuf::from(
-                    iter.next()
-                        .ok_or("--builtin-catalog requires a JSON manifest")?,
-                ))
-            }
             "--signing-key" => {
                 let reference = iter
                     .next()
@@ -555,10 +413,9 @@ pub fn compile(args: &[String]) -> Result<(), String> {
             }
             "--tier" => tier = iter.next().ok_or("--tier requires bc or mc")?.clone(),
             "--profile" => {
-                let name = iter.next().ok_or("--profile requires full, nojit or aot")?;
-                if !matches!(name.as_str(), "full" | "nojit" | "aot") {
-                    profile_data = Some(PathBuf::from(name));
-                    continue;
+                let name = iter.next().ok_or("--profile requires full or nojit")?;
+                if !matches!(name.as_str(), "full" | "nojit") {
+                    return Err("--profile requires full or nojit".into());
                 }
                 profile = Some(name.clone());
             }
@@ -605,28 +462,16 @@ pub fn compile(args: &[String]) -> Result<(), String> {
                 };
             }
             "--trim" => {
-                let level = iter
-                    .next()
-                    .ok_or("--trim requires false, modules, members or aggressive")?;
-                if !matches!(
-                    level.as_str(),
-                    "false" | "none" | "modules" | "members" | "aggressive"
-                ) {
-                    return Err("--trim requires false, modules, members or aggressive".into());
+                let level = iter.next().ok_or("--trim requires false or modules")?;
+                if !matches!(level.as_str(), "false" | "none" | "modules") {
+                    return Err("--trim requires false or modules".into());
                 }
-                spec.trim_modules = !matches!(level.as_str(), "false" | "none");
-                spec.trim_level = spec.trim_modules.then(|| level.clone());
+                spec.trim_modules = level == "modules";
             }
-            "--keep" => spec.keep.push(
-                iter.next()
-                    .ok_or("--keep requires a symbol pattern")?
-                    .clone(),
-            ),
-            "--strip-lines" => strip_lines = true,
             "--keep-source" => spec.keep_source = vec!["**".into()],
             "--help" | "-h" => {
                 println!(
-                    "usage: lumen-cli compile [ENTRY] [--config FILE] [--tier bc|mc] [-o OUTPUT] [--target NAME|TARGET_FILE|@PORT] [--os linux|windows|macos] [--profile full|nojit|aot] [--profile-data FILE] [--snapshot-at FUNCTION] [--builtin-catalog FILE] [--signing-key env:NAME|file:PATH] [--exe] [--mode stub|link] [--stub FILE|--runtime-lib FILE] [--linker PROGRAM] [--link-arg ARG] [--icon APP.ico] [--windows-subsystem console|gui] [--script] [--module FILE] [--node-modules] [--keep-source] [--source-root DIR] [--compression false|auto|lzh] [--trim false|modules|members|aggressive] [--keep PATTERN]"
+                    "usage: lumen-cli compile [ENTRY] [--config FILE] [--tier bc|mc] [-o OUTPUT] [--target NAME|TARGET_FILE|@PORT] [--os linux|windows|macos] [--profile full|nojit] [--signing-key env:NAME|file:PATH] [--exe] [--mode stub|link] [--stub FILE|--runtime-lib FILE] [--linker PROGRAM] [--link-arg ARG] [--icon APP.ico] [--windows-subsystem console|gui] [--script] [--module FILE] [--node-modules] [--keep-source] [--source-root DIR] [--compression false|auto|lzh] [--trim false|modules]"
                 );
                 return Ok(());
             }
@@ -643,108 +488,13 @@ pub fn compile(args: &[String]) -> Result<(), String> {
     }
     if !trim_set {
         spec.trim_modules = true;
-        let native = tier == "mc" && !lumen::js_shared_loop();
-        spec.trim_level = Some(if native { "members" } else { "modules" }.into());
-    }
-    if tier == "bc" && profile.as_deref() == Some("aot") {
-        return Err("Aot profile requires a native-only blob".into());
-    }
-    if tier == "bc" && strip_lines {
-        return Err("--strip-lines requires the native tier".into());
-    }
-    if tier == "bc" && profile_data.is_some() {
-        return Err("feedback profiles require --tier mc".into());
-    }
-    if tier == "bc" && snapshot_at.is_some() {
-        return Err("initialized heap snapshots require --tier mc".into());
     }
     if tier == "bc" && signing_key.is_some() {
         return Err("native signing requires --tier mc".into());
     }
-    if tier == "bc"
-        && spec
-            .trim_level
-            .as_deref()
-            .is_some_and(|level| matches!(level, "members" | "aggressive"))
-    {
-        return Err(
-            "member/aggressive trimming requires --tier mc; AOT-BC supports modules".into(),
-        );
-    }
-    let feedback = profile_data
-        .map(|path| {
-            host_inputs.push(path.clone());
-            let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            lumen::feedback::Profile::decode(&bytes)
-        })
-        .transpose()?;
-    spec.native_catalog = builtin_catalog
-        .map(|path| {
-            host_inputs.push(path.clone());
-            let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let value: serde_json::Value =
-                serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-            let object = value
-                .as_object()
-                .ok_or("builtin catalog must be an object")?;
-            if object
-                .keys()
-                .any(|key| !matches!(key.as_str(), "format" | "imports" | "fingerprints"))
-                || object.get("format").and_then(serde_json::Value::as_u64) != Some(1)
-            {
-                return Err("builtin catalog requires format 1 and imports".into());
-            }
-            let imports = object
-                .get("imports")
-                .and_then(serde_json::Value::as_array)
-                .ok_or("builtin catalog imports must be an array")?;
-            let mut catalog = Vec::new();
-            for import in imports {
-                let import = import
-                    .as_object()
-                    .ok_or("builtin catalog import must be an object")?;
-                if import.len() != 3
-                    || import
-                        .keys()
-                        .any(|key| !matches!(key.as_str(), "module" | "name" | "signatureHash"))
-                {
-                    return Err(
-                        "builtin catalog imports require module, name and signatureHash".into(),
-                    );
-                }
-                let module = import["module"]
-                    .as_str()
-                    .filter(|name| !name.is_empty() && !name.contains('\0'))
-                    .ok_or("builtin catalog module must be a nonempty string")?;
-                let name = import["name"]
-                    .as_str()
-                    .filter(|name| !name.contains('\0'))
-                    .ok_or("builtin catalog name must be a string")?;
-                let signature = import["signatureHash"]
-                    .as_str()
-                    .filter(|value| value.len() == 16)
-                    .ok_or("builtin catalog signatureHash must have 16 hexadecimal digits")?;
-                let signature = u64::from_str_radix(signature, 16)
-                    .map_err(|_| "invalid builtin catalog signatureHash")?;
-                if signature == 0 {
-                    return Err("builtin catalog signatures must be versioned and nonzero".into());
-                }
-                let entry = (module.to_owned(), name.to_owned(), signature);
-                if catalog.last().is_some_and(|last: &(String, String, u64)| {
-                    (&last.0, &last.1) >= (&entry.0, &entry.1)
-                }) {
-                    return Err(
-                        "builtin catalog imports must be unique and sorted by module/name".into(),
-                    );
-                }
-                catalog.push(entry);
-            }
-            Ok::<_, String>(catalog)
-        })
-        .transpose()?;
     let entry = entry.ok_or("compile requires an entry file")?;
     if crate::aot_vm::is_vm_entry(&entry) {
-        if target.is_some() || snapshot_at.is_some() || feedback.is_some() || mode == "link" || strip_lines {
+        if target.is_some() || mode == "link" {
             return Err("shared-VM languages accept --tier, -o, --exe/--stub/--icon/--windows-subsystem and --signing-key".into());
         }
         let stub = if executable {
@@ -830,16 +580,14 @@ pub fn compile(args: &[String]) -> Result<(), String> {
         if profile.as_deref().is_some_and(|name| {
             (name == "full" && spec.profile != lumen::target::Profile::Full)
                 || (name == "nojit" && spec.profile != lumen::target::Profile::NoJit)
-                || (name == "aot" && spec.profile != lumen::target::Profile::Aot)
         }) {
             return Err("target profile differs from project configuration".into());
         }
-        if tier == "bc"
-            && (spec.profile == lumen::target::Profile::Aot
-                || spec.bytecode_fp != host.bytecode_fp
-                || spec.lumen_version != host.lumen_version)
+        if spec.profile == lumen::target::Profile::Aot
+            || spec.bytecode_fp != host.bytecode_fp
+            || spec.lumen_version != host.lumen_version
         {
-            return Err("target cannot load this engine's AOT-BC blobs".into());
+            return Err("target cannot load this engine's AOT blobs".into());
         }
         native_target = spec;
     }
@@ -874,7 +622,6 @@ pub fn compile(args: &[String]) -> Result<(), String> {
         && profile.as_deref().is_some_and(|name| match name {
             "full" => native_target.profile != lumen::target::Profile::Full,
             "nojit" => native_target.profile != lumen::target::Profile::NoJit,
-            "aot" => native_target.profile != lumen::target::Profile::Aot,
             _ => false,
         })
     {
@@ -886,7 +633,7 @@ pub fn compile(args: &[String]) -> Result<(), String> {
     if executable && profile.as_deref().is_some_and(|p| p != "full") && stub.is_none() {
         if mode != "link" || runtime_lib.is_none() {
             return Err(
-                "nojit/aot standalone profiles require an explicitly built --stub or --runtime-lib"
+                "the nojit standalone profile requires an explicitly built --stub or --runtime-lib"
                     .into(),
             );
         }
@@ -929,209 +676,21 @@ pub fn compile(args: &[String]) -> Result<(), String> {
             "lbc"
         })
     });
-    let initializer = entry.clone();
     if script {
         spec.scripts.push(entry);
     } else {
         spec.entry = Some(entry);
     }
     let base = std::env::current_dir().map_err(|e| e.to_string())?;
-    // With JS on the shared loop, AOT-MC is the bytecode bundle with the shared JIT's machine
-    // code stored after each unit's bytecode (`PrecompileBundle::set_shared_native`).
-    let shared_native = tier == "mc" && lumen::js_shared_loop();
-    if shared_native {
-        if snapshot_at.is_some() || feedback.is_some() || strip_lines || signing_key.is_some() || mode == "link" {
-            return Err("AOT-MC on the shared loop does not take --snapshot-at, --profile-data, --strip-lines, --signing-key or --mode link".into());
+    // AOT-MC is the bytecode bundle with the shared JIT's machine code stored after each unit's
+    // bytecode (`PrecompileBundle::set_shared_native`).
+    if tier == "mc" {
+        if signing_key.is_some() || mode == "link" {
+            return Err("AOT-MC does not take --signing-key or --mode link".into());
         }
         spec.shared_native = true;
     }
-    let len = if tier == "mc" && !shared_native {
-        if !lumen::native_aot::compiler_ready() {
-            return Err(
-                "AOT-MC publishing is disabled until native runtime semantics are complete".into(),
-            );
-        }
-        if native_target.native_fp == 0 {
-            return Err("target does not advertise a native ABI".into());
-        }
-        let mut build = lumen_aot::native::compile_with_options(
-            &base,
-            &spec,
-            &native_target,
-            feedback.as_ref(),
-            snapshot_at.as_deref(),
-        )?;
-        if snapshot_at.is_some() {
-            let mut runtime = lumen_runtime::Runtime::new();
-            runtime.install_native_builtins()?;
-            let baseline = lumen::precompiled::NativeSnapshotBaseline::new(runtime.engine());
-            let initializer = initializer
-                .to_str()
-                .ok_or("snapshot initializer path must be UTF-8")?;
-            let cjs = build
-                .snapshot_units
-                .iter()
-                .any(|(_, unit, _)| unit.kind() == lumen::SourceKind::CommonJs);
-            if cjs {
-                runtime
-                    .engine()
-                    .prepare_cjs_snapshot(&build.snapshot_units)?;
-                runtime.engine().install_snapshot_cjs_require_router()?;
-            }
-            if script {
-                let source = std::fs::read_to_string(initializer)
-                    .map_err(|e| format!("{initializer}: {e}"))?;
-                let source = source.trim_start_matches('\u{feff}');
-                let stripped;
-                let source =
-                    if std::path::Path::new(initializer)
-                        .extension()
-                        .is_some_and(|extension| {
-                            matches!(extension.to_str(), Some("ts" | "mts" | "cts" | "tsx"))
-                        })
-                    {
-                        stripped = lumen::typescript::strip_types(source)
-                            .map_err(|error| error.to_string())?;
-                        stripped.as_str()
-                    } else {
-                        source
-                    };
-                match runtime.engine().eval(&source, false) {
-                    Ok(lumen::Completion::Throw { name, message }) => {
-                        return Err(format!("snapshot initialization: {name}: {message}"))
-                    }
-                    Err(error) => {
-                        return Err(format!("snapshot initialization: {}", error.message))
-                    }
-                    _ => {}
-                }
-            } else {
-                runtime.run_module(initializer)?;
-            }
-            if cjs {
-                runtime.engine().finish_cjs_snapshot_initialization();
-            }
-            let status = runtime.run_until_idle();
-            if !status.idle || status.halted {
-                return Err("snapshot initialization must finish without pending host tasks, timers or process termination".into());
-            }
-            let snapshot = build
-                .snapshot_functions
-                .capture(runtime.engine(), &baseline)?;
-            build.attach_snapshot(&snapshot)?;
-        }
-        let map_path = PathBuf::from(format!("{}.map", out.display()));
-        let signature_path = PathBuf::from(format!("{}.sig", out.display()));
-        let trim_path = out.with_extension("trim.txt");
-        let runtime_plan_path = PathBuf::from(format!("{}.runtime.json", out.display()));
-        if spec.trim_modules && trim_path == out {
-            return Err("output and trim report paths must differ".into());
-        }
-        let seed = signing_key.as_deref().map(signing_seed).transpose()?;
-        for output in [&out, &runtime_plan_path]
-            .into_iter()
-            .chain(strip_lines.then_some(&map_path))
-            .chain(seed.is_some().then_some(&signature_path))
-            .chain(spec.trim_modules.then_some(&trim_path))
-        {
-            if let Ok(path) = output.canonicalize() {
-                if build
-                    .inputs
-                    .iter()
-                    .any(|input| input.canonicalize().is_ok_and(|input| input == path))
-                {
-                    return Err("output would overwrite a bundled source".into());
-                }
-            }
-        }
-        if let Some(key) = signing_key
-            .as_deref()
-            .and_then(|key| key.strip_prefix("file:"))
-        {
-            let key = PathBuf::from(key)
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
-            if [
-                &out,
-                &map_path,
-                &signature_path,
-                &trim_path,
-                &runtime_plan_path,
-            ]
-            .iter()
-            .any(|path| path.canonicalize().is_ok_and(|path| path == key))
-            {
-                return Err("compile output would overwrite the signing key".into());
-            }
-        }
-        for warning in &build.warnings {
-            eprintln!("warning: {warning}");
-        }
-        crate::aot_runtime_plan::write(
-            &out,
-            &build.inputs,
-            &build.required_modules,
-            match native_target.profile {
-                lumen::target::Profile::Aot => "aot",
-                lumen::target::Profile::NoJit => "nojit",
-                _ => "full",
-            },
-            spec.trim_modules,
-            locales.as_deref(),
-            &target_os,
-        )?;
-        let blob = if strip_lines {
-            let (blob, map) = build.encode_stripped(&native_target)?;
-            std::fs::write(&map_path, map).map_err(|e| format!("{}: {e}", map_path.display()))?;
-            blob
-        } else {
-            build.encode(&native_target)?
-        };
-        if spec.trim_modules {
-            build
-                .trim_report
-                .push(format!("output bytes: {}", blob.len()));
-            for module in &build.required_modules {
-                build.trim_report.push(format!("required native: {module}"));
-            }
-            for warning in &build.warnings {
-                build.trim_report.push(format!("warning: {warning}"));
-            }
-            std::fs::write(&trim_path, format!("{}\n", build.trim_report.join("\n")))
-                .map_err(|e| format!("{}: {e}", trim_path.display()))?;
-        }
-        if let Some(seed) = seed {
-            let signature = lumen_crypto::native_signature::sign(&blob, &seed)?;
-            std::fs::write(&signature_path, signature)
-                .map_err(|e| format!("{}: {e}", signature_path.display()))?;
-        }
-        if mode == "link" {
-            link_executable(
-                &blob,
-                &native_target,
-                Some(&build.image),
-                &target_os,
-                &out,
-                runtime_lib.as_ref().unwrap(),
-                linker.as_deref(),
-                &link_args,
-                windows_gui,
-                &build.inputs,
-            )?
-        } else if let Some(stub) = &stub {
-            lumen_os::embedded::package(
-                stub,
-                &out,
-                &blob,
-                native_target.arch,
-                windows_gui,
-                icon.as_deref(),
-            )?
-        } else {
-            std::fs::write(&out, &blob).map_err(|e| format!("{}: {e}", out.display()))?;
-            blob.len()
-        }
-    } else if executable {
+    let len = if executable {
         let bundle = lumen_aot::build::compile(&base, &spec)?;
         if let Ok(output) = out.canonicalize() {
             if bundle
@@ -1158,7 +717,6 @@ pub fn compile(args: &[String]) -> Result<(), String> {
             link_executable(
                 &bundle.blob,
                 &native_target,
-                None,
                 &target_os,
                 &out,
                 runtime_lib.as_ref().unwrap(),
@@ -1195,7 +753,6 @@ pub fn compile(args: &[String]) -> Result<(), String> {
 fn link_executable(
     blob: &[u8],
     target: &lumen::target::TargetSpec,
-    image: Option<&lumen_codegen::aot_image::Image>,
     target_os: &str,
     out: &std::path::Path,
     runtime: &std::path::Path,
@@ -1254,10 +811,7 @@ fn link_executable(
     if let Some(parent) = out.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
-    let bytes = match image {
-        Some(image) => image.standalone_link_object(blob, target, format)?,
-        None => standalone_object(blob, target, format)?,
-    };
+    let bytes = standalone_object(blob, target, format)?;
     let stage = out.with_extension(format!("link-stage-{}", std::process::id()));
     std::fs::OpenOptions::new()
         .write(true)
@@ -1444,78 +998,17 @@ fn native_linker(explicit: Option<&str>, os: &str) -> Result<std::process::Comma
     Ok(std::process::Command::new("cc"))
 }
 
-pub fn record_profile(args: &[String]) -> Result<(), String> {
-    let mut output = None;
-    let mut entry = None;
-    let mut script_args = Vec::new();
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        if matches!(arg.as_str(), "--record-profile" | "-o" | "--output") {
-            output = Some(PathBuf::from(
-                iter.next().ok_or("profile output requires a path")?,
-            ));
-        } else if arg == "--" {
-            script_args.extend(iter.cloned());
-            break;
-        } else if entry.is_none() {
-            entry = Some(arg.clone());
-        } else {
-            script_args.push(arg.clone());
-        }
-    }
-    let entry = entry.ok_or("usage: lumen-cli record-profile -o APP.prof ENTRY [ARGS...] or run --record-profile APP.prof ENTRY [ARGS...]")?;
-    let output = output.ok_or("profile recording requires an output path")?;
-    if output.canonicalize().is_ok_and(|path| {
-        PathBuf::from(&entry)
-            .canonicalize()
-            .is_ok_and(|entry| entry == path)
-    }) {
-        return Err("profile output would overwrite the entry source".into());
-    }
-    let mut runtime = lumen_runtime::Runtime::new();
-    let argv0 = std::env::args().next().unwrap_or_default();
-    script_args.insert(0, entry.clone());
-    runtime.set_process_args(&argv0, &[], &script_args);
-    let (result, profile) = lumen::feedback::record(|| {
-        let result = if crate::is_esm_entry(&entry) {
-            runtime.run_module(&entry)
-        } else {
-            runtime.run_main(&entry)
-        };
-        if result.is_ok() {
-            runtime.run_to_completion();
-        }
-        result
-    });
-    result?;
-    std::fs::write(&output, profile.encode()).map_err(|e| format!("{}: {e}", output.display()))?;
-    let status = runtime.finish_process();
-    if status != 0 {
-        return Err(format!("profiled program exited with status {status}"));
-    }
-    Ok(())
-}
-
 pub fn run_blob(runtime: &mut lumen_runtime::Runtime, path: &str) -> Option<Result<(), String>> {
-    let native = match std::path::Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-    {
-        Some("lbc") => false,
-        Some("lmc") => true,
-        _ => return None,
-    };
+    // `.lbc` and `.lmc` (a bundle carrying a shared-loop native tail) are both bytecode bundles.
+    if !matches!(
+        std::path::Path::new(path).extension().and_then(|e| e.to_str()),
+        Some("lbc" | "lmc")
+    ) {
+        return None;
+    }
     Some(
         std::fs::read(path)
             .map_err(|e| format!("{path}: {e}"))
-            .and_then(|bytes| {
-                // A shared-loop AOT-MC image is a bytecode bundle (container format 6).
-                let native = native && bytes.get(8..12) == Some(&7u32.to_le_bytes()[..]);
-                if native {
-                    runtime.run_native_owned(bytes.into())
-                } else {
-                    runtime.run_precompiled_owned(bytes.into())
-                }
-            }),
+            .and_then(|bytes| runtime.run_precompiled_owned(bytes.into())),
     )
 }

@@ -207,14 +207,6 @@ impl CollectHost<Object> for JsCollect<'_> {
     fn count_node(&mut self, o: &Gc, c: &mut Counter<Object>) {
         let counts = &mut self.counts;
         self.interp.visit_object_scopes(o, &mut |e| counts.add(Rc::as_ptr(e)));
-        #[cfg(feature = "aot-native")]
-        if let Some(class) = self.interp.native_classes.get(&(Gc::as_ptr(o) as usize)) {
-            class.visit_values(|value| {
-                if let Value::Obj(object) = value {
-                    c.edge(object);
-                }
-            });
-        }
         let _ = c;
     }
 
@@ -335,28 +327,6 @@ impl CollectHost<Object> for JsCollect<'_> {
                 .map(|(key, realm)|(Gc::as_ptr(&realm.function_proto) as usize,*key)));
         }
         let scopes = &mut self.scopes;
-        #[cfg(all(feature = "compiler", feature = "jit"))]
-        if let Some(units) = &self.interp.snapshot_cjs {
-            for unit in units.borrow().iter().flatten() {
-                mark_scope(scopes, Rc::as_ptr(&unit.env));
-                if let Value::Obj(module) = &unit.module {
-                    m.mark(module);
-                }
-                if let Value::Obj(require) = &unit.require {
-                    m.mark(require);
-                }
-            }
-        }
-        #[cfg(feature = "aot-native")]
-        for unit in self.interp.native_units.values().flatten() {
-            mark_scope(scopes, Rc::as_ptr(&unit.env));
-            if let Value::Obj(namespace) = &unit.namespace {
-                m.mark(namespace);
-            }
-            if let Some(Value::Obj(promise)) = &unit.evaluation {
-                m.mark(promise);
-            }
-        }
         let counts = &self.counts;
         value::scope_registry_view(|reg| {
             for w in reg {
@@ -414,14 +384,6 @@ impl CollectHost<Object> for JsCollect<'_> {
             for binding in bindings.values() {
                 if let crate::modules::NsBinding::Static(Value::Obj(object)) = binding { m.mark(object); }
             }
-        }
-        #[cfg(feature = "aot-native")]
-        if let Some(class) = interp.native_classes.get(&ptr) {
-            class.visit_values(|value| {
-                if let Value::Obj(object) = value {
-                    m.mark(object);
-                }
-            });
         }
         if self.anchors.contains(&ptr) {
             interp.trace_anchor_edges(ptr, m, scopes);
@@ -608,8 +570,6 @@ impl CollectHost<Object> for JsCollect<'_> {
         {
             registry.sweep(ptr);
         }
-        #[cfg(feature = "aot-native")]
-        interp.native_classes.remove(&ptr);
     }
 
     fn after_clear(&mut self) {
@@ -678,10 +638,6 @@ impl Interp {
                 if let crate::modules::NsBinding::Live(environment, _) = binding { f(environment); }
             }
         }
-        #[cfg(feature = "aot-native")]
-        if let Some(class) = self.native_classes.get(&(Gc::as_ptr(o) as usize)) {
-            f(&class.env);
-        }
         // Only a user function (a class constructor) can have `class_info`, and only an
         // arguments exotic object `mapped_arguments`: the rest of the heap skips both probes.
         let (user, arguments) = {
@@ -690,10 +646,6 @@ impl Interp {
                 f(&user.env);
                 true
             } else {
-                #[cfg(feature = "aot-native")]
-                if let Callable::Aot(native) = &b.call {
-                    f(&native.env);
-                }
                 false
             };
             (user, matches!(b.exotic, Exotic::Arguments))
@@ -897,7 +849,6 @@ impl Interp {
             }
         }
     }
-
 }
 
 #[cfg(test)]

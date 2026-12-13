@@ -151,8 +151,6 @@ pub fn in_async_gen() -> bool {
 pub enum Coroutine {
     Thread(ThreadCoro),
     Vm(crate::bytecode::VmCoro),
-    #[cfg(feature = "aot-native")]
-    Native(crate::native_aot::coroutines::NativeCoro),
 }
 
 impl Coroutine {
@@ -164,8 +162,6 @@ impl Coroutine {
         let frame = match self {
             Coroutine::Thread(c) => &c.frame,
             Coroutine::Vm(c) => &c.frame,
-            #[cfg(feature = "aot-native")]
-            Coroutine::Native(c) => &c.frame,
         };
         // An await job can be drained while a different document is entered.
         // Every module step, including resumed steps, uses its captured settings.
@@ -183,8 +179,6 @@ impl Coroutine {
         let s = i.with_script_entry(|i| match self {
             Coroutine::Thread(c) => c.resume(i, signal),
             Coroutine::Vm(c) => c.resume(i, signal),
-            #[cfg(feature = "aot-native")]
-            Coroutine::Native(c) => c.resume(i, signal),
         });
         i.leave_resume_frame(pushed);
         if let Some(saved) = saved_realm { i.restore_realm(&saved); }
@@ -195,8 +189,6 @@ impl Coroutine {
         match self {
             Coroutine::Thread(c) => c.frame = frame,
             Coroutine::Vm(c) => c.frame = frame,
-            #[cfg(feature = "aot-native")]
-            Coroutine::Native(c) => c.frame = frame,
         }
     }
     /// Whether the body has finished (further resumes are no-ops).
@@ -205,8 +197,6 @@ impl Coroutine {
         match self {
             Coroutine::Thread(c) => c.done(),
             Coroutine::Vm(c) => c.done(),
-            #[cfg(feature = "aot-native")]
-            Coroutine::Native(c) => c.done(),
         }
     }
     /// Whether the first resume has happened (distinguishes suspendedStart from a suspended yield).
@@ -215,8 +205,6 @@ impl Coroutine {
         match self {
             Coroutine::Thread(c) => c.started(),
             Coroutine::Vm(c) => c.started(),
-            #[cfg(feature = "aot-native")]
-            Coroutine::Native(c) => c.started(),
         }
     }
 }
@@ -359,7 +347,6 @@ impl ThreadCoro {
             // through one.
             Err(_) => {
                 i.fn_frames.retain(|f| f.coro != self.id);
-                crate::bytecode::jit::evict_coro_frames(i, self.id);
                 self.done = true;
                 self.views.finish_native_stack();
                 Suspend::Done(Value::Undefined)

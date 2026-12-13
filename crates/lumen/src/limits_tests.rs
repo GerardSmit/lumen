@@ -147,7 +147,6 @@ fn bigint_update_operators_respect_the_size_cap() {
 struct Yielded {
     completion: Completion,
     yields: usize,
-    jit_units: u64,
 }
 
 /// Run `src` with a yield hook that re-arms its flag, so every safe point yields. After
@@ -192,7 +191,6 @@ fn run_yielding(
             Yielded {
                 completion,
                 yields: count.load(Ordering::SeqCst),
-                jit_units: engine.jit_stats().compiled_units,
             }
         })
         .unwrap()
@@ -226,9 +224,6 @@ fn yield_hook_resumes_a_counting_loop_on_every_tier() {
             "{tier:?}/{jit:?}: only {} yields",
             out.yields
         );
-        if jit == crate::JitMode::Eager {
-            eprintln!("jit units compiled: {}", out.jit_units);
-        }
     }
 }
 
