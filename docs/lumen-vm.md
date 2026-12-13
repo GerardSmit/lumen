@@ -361,6 +361,19 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
     an integer one run as integer loops, and compares (value results and compare-and-jumps) of
     integer and boxed registers compare integers inline when the boxed ones hold integers, then
     numbers when both are boxed.
+  - *Numbers kept as integers* (`JitSpec::num_ints`, for a language whose numbers are all
+    floats). `Kind::Int` is then an I64 holding an exact integer of magnitude at most 2^53,
+    never negative zero, written back as a float. Registers that feed an element index or an
+    `ExtJit::Int32` operand, directly or through `+`/`-`/constant `*`
+    (`analyze::int_wanted`), enter as integers when they hold one; `ExtJit::Int32` results
+    and integral constants are integers. An instruction that does not read integers gets its
+    operands converted first (`Tr::ints_as_nums`), and a product of two registers is always a
+    float product. Integer arithmetic checks the range (and zero for `Neg` and `MulK`) unless
+    the range analysis (`Analysis::int_safe`: per-web bounds, widened, checked by the loop
+    entry guards in `entry_ints`) proves it; a failing check adds the pc to
+    `ProtoJit::num_pcs`, a failing entry guard the register to `num_regs`, and the recompile
+    uses floats there. ToInt32 of a float is the low bits of its saturating truncation; only a
+    saturated value takes the modular reduction, in a cold block.
   - *Typed reads.* A `GetIndex` / `GetField` whose value the next reader consumes as a number
     (`analyze::num_reader`) gets the `Num` kind; native code exits after the read on anything
     else and the read and its reader are widened. With `Lang::KIND_FEEDBACK` the interpreter
@@ -647,7 +660,7 @@ moved code is the only copy once legacy is deleted. Ordered roughly by v8-v7 pay
 | 17 | Binding writes (`store_name_inline`, `store_cap`) | no: helper |
 | 18 | `===` / `==` inline, string equality inline (`strict_cmp`, `str_eq_inline`) | partial: `ExtJit::Equal` by tag/payload, unboxed operands included; strings in the helper |
 | 19 | `typeof x === "..."` and nullish tests inline (`typeof_is`, `nullish_inline`) | partial: `TypeofIs` is an `OP_LEAF` leaf call |
-| 20 | Int32 bitwise and shift ops; int32 sums (`to_int32`, `int32_sum`) | partial: `ExtJit::Int32` (no int32 sums / kind) |
+| 20 | Int32 bitwise and shift ops; int32 sums (`to_int32`, `int32_sum`) | yes: `ExtJit::Int32`, integers kept in registers (`JitSpec::num_ints`); no int32 element kind |
 | 21 | Number `%` inline (`num_mod`) | partial: `arith_num` through `h_num` |
 | 22 | `Math.*` intrinsics inline (`math_call`) | no |
 | 23 | `String.fromCharCode` / static string calls and forwarding wrappers (`str_static`, `inline_fwd.rs`) | no |
@@ -684,8 +697,8 @@ the compiler and `Chunk` stay as the front end.
   against legacy's 8; legacy links a lazy `CallRec` instead), callees with calls, loops or
   allocations run in place with a kept frame (`inline_general.rs`), borrowed operands (the
   translator's `Move` of a boxed local into the call window costs a count up and a release
-  check of the stale destination), int32 register and element kinds (numbers are doubles:
-  every bit operation converts, every element index is checked integral).
+  check of the stale destination), an int32 element kind (elements are doubles: a bit
+  operation on one converts it).
 
 ## Python on the shared loop
 

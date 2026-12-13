@@ -3,7 +3,7 @@
 //! semantics (what an exit must leave correct), and one kind per register (numbers and booleans
 //! live unboxed, everything else in its slot).
 
-use super::{ExtJit, JitSpec};
+use super::{ExtJit, Int32Op, JitSpec};
 use crate::bytecode::insn::Insn;
 use crate::bytecode::op::{flags, Op, CAPTURE_REG};
 use crate::bytecode::{Lang, Proto};
@@ -15,7 +15,7 @@ pub(crate) enum Kind {
     /// Not written anywhere (yet, during the fixpoint).
     Undef,
     Num,
-    /// An integer (`JitSpec::int_tag`).
+    /// An integer (`JitSpec::int_tag`, or a number kept as one: `JitSpec::num_ints`).
     Int,
     Bool,
     /// In its slot.
@@ -23,10 +23,12 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
-    fn join(self, o: Kind) -> Kind {
+    /// `mix`: an integer is a number (`JitSpec::num_ints`), so the two meet as a number.
+    fn join(self, o: Kind, mix: bool) -> Kind {
         match (self, o) {
             (Kind::Undef, k) | (k, Kind::Undef) => k,
             (a, b) if a == b => a,
+            (Kind::Int, Kind::Num) | (Kind::Num, Kind::Int) if mix => Kind::Num,
             _ => Kind::Boxed,
         }
     }
@@ -103,12 +105,59 @@ pub(crate) fn kind_of<L: Lang>(spec: &JitSpec, v: &L::Value) -> Kind {
     }
 }
 
+/// Whether `v` is what a register of kind `kind` holds at an entry.
+pub(crate) fn holds<L: Lang>(spec: &JitSpec, v: &L::Value, kind: Kind) -> bool {
+    if kind == Kind::Int && spec.num_ints {
+        return L::num(v).is_some_and(|x| super::num_int(x).is_some());
+    }
+    kind_of::<L>(spec, v) == kind
+}
+
+/// Registers whose values feed an index or an [`ExtJit::Int32`], directly or through integer
+/// arithmetic: the ones worth entering as integers (`JitSpec::num_ints`). A product of two
+/// registers is not followed: it stays a float multiplication ([`arith_int`]).
+fn int_wanted<L: Lang>(insns: &[(usize, Insn)]) -> RegSet {
+    let mut want = RegSet::default();
+    for (_, i) in insns {
+        match i.op() {
+            Some(Op::GetIndex | Op::SetIndex) => want.insert(i.c()),
+            Some(_) => {}
+            None => {
+                if let ExtJit::Int32 { x, y, .. } = L::jit_ext(i) {
+                    want.insert(x as usize);
+                    want.insert(y as usize);
+                }
+            }
+        }
+    }
+    loop {
+        let before = want;
+        for (_, i) in insns {
+            let Some(op) = i.op() else { continue };
+            if !want.contains(i.a()) {
+                continue;
+            }
+            match op {
+                Op::Move | Op::Neg | Op::AddK | Op::SubK | Op::MulK => want.insert(i.b()),
+                Op::Add | Op::Sub => {
+                    want.insert(i.b());
+                    want.insert(i.c());
+                }
+                _ => {}
+            }
+        }
+        if want == before {
+            return want;
+        }
+    }
+}
+
 /// Whether arithmetic op `insn` at `pc` takes the inline numeric path (operand guards, a number
 /// result): not widened, no boolean operand, a numeric constant. Without `speculate` only operands
 /// known to be numbers qualify (no guard can fail).
-pub(crate) fn arith_numeric<L: Lang>(p: &Proto<L>, insn: &Insn, kinds: &[Kind], widened: bool, speculate: bool, ints: bool) -> bool {
+pub(crate) fn arith_numeric<L: Lang>(p: &Proto<L>, spec: &JitSpec, insn: &Insn, kinds: &[Kind], widened: bool, speculate: bool, ints: bool) -> bool {
     let Some(op) = insn.op() else { return false };
-    let num_ok = |k: Kind| !matches!(k, Kind::Bool | Kind::Int) && (speculate || k != Kind::Boxed);
+    let num_ok = |k: Kind| k != Kind::Bool && (k != Kind::Int || spec.num_ints) && (speculate || k != Kind::Boxed);
     if widened || ints || !num_ok(kinds[insn.b()]) {
         return false;
     }
@@ -142,14 +191,18 @@ pub(crate) fn int_seeds<L: Lang>(p: &Proto<L>, spec: &JitSpec, regs: &[L::Value]
 /// Whether arithmetic op `insn` at `pc` takes the inline integer path (overflow checked, an
 /// integer result): `Add`, `Sub`, `Mul` or `Neg` of integer registers and constants. With
 /// `ints` (integer feedback for the pc) boxed operands count too, guarded to hold integers.
-pub(crate) fn arith_int<L: Lang>(p: &Proto<L>, spec: &JitSpec, insn: &Insn, kinds: &[Kind], widened: bool, ints: bool) -> bool {
+/// `nums`: the pc's integers left their range before (`JitSpec::num_ints`). Numbers kept as
+/// integers multiply as floats unless one factor is a constant: the float product needs no
+/// range or negative-zero check, the integer one needs both.
+pub(crate) fn arith_int<L: Lang>(p: &Proto<L>, spec: &JitSpec, insn: &Insn, kinds: &[Kind], widened: bool, ints: bool, nums: bool) -> bool {
     let Some(op) = insn.op() else { return false };
     let int_ok = |k: Kind| k == Kind::Int || (ints && k == Kind::Boxed);
-    if widened || spec.int_tag.is_none() || !int_ok(kinds[insn.b()]) {
+    if widened || nums || !(spec.int_tag.is_some() || spec.num_ints) || !int_ok(kinds[insn.b()]) {
         return false;
     }
     match op {
         Op::Neg => true,
+        Op::Mul if spec.int_tag.is_none() => false,
         Op::Add | Op::Sub | Op::Mul => int_ok(kinds[insn.c()]),
         Op::AddK | Op::SubK | Op::MulK => int_const::<L>(spec, &p.consts[insn.c()]).is_some(),
         _ => false,
@@ -172,6 +225,8 @@ fn read_numbers<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> bool {
 pub(crate) fn int_const<L: Lang>(spec: &JitSpec, v: &L::Value) -> Option<i64> {
     if L::HAS_INT && spec.int_tag.is_some() {
         L::int(v)
+    } else if spec.num_ints {
+        L::num(v).and_then(super::num_int)
     } else {
         None
     }
@@ -181,10 +236,11 @@ pub(crate) fn is_k(op: Op) -> bool {
     matches!(op, Op::AddK | Op::SubK | Op::MulK | Op::DivK | Op::IDivK | Op::ModK | Op::PowK)
 }
 
-/// A value comparison producing an unboxed boolean: both operands are unboxed numbers.
-pub(crate) fn cmp_unboxed(insn: &Insn, kinds: &[Kind]) -> bool {
+/// A value comparison producing an unboxed boolean: both operands are unboxed numbers (of one
+/// kind, unless integers are numbers: `JitSpec::num_ints`).
+pub(crate) fn cmp_unboxed(spec: &JitSpec, insn: &Insn, kinds: &[Kind]) -> bool {
     let (x, y) = (kinds[insn.b()], kinds[insn.c()]);
-    x == y && matches!(x, Kind::Num | Kind::Int)
+    (x == y || spec.num_ints) && matches!(x, Kind::Num | Kind::Int) && matches!(y, Kind::Num | Kind::Int)
 }
 
 pub(crate) struct Analysis {
@@ -216,6 +272,76 @@ pub(crate) struct Analysis {
     /// One kind per register for the whole function (a prototype with handlers: a throw may
     /// land where liveness does not say which value is needed).
     pub global: bool,
+    /// Per instruction, what its integer arithmetic on numbers (`JitSpec::num_ints`) cannot do:
+    /// [`INT_IN_RANGE`], [`INT_NO_NEG_ZERO`].
+    pub int_safe: Vec<u8>,
+    /// Per entry (pc 0, then `headers`), the bounds of each integer register live there
+    /// (`JitSpec::num_ints`): what its entry guard lets in.
+    pub entry_ints: Vec<Vec<(u8, (i64, i64))>>,
+    /// Per instruction, the integer registers it reads that hold one known value.
+    pub int_consts: Vec<Vec<(u8, i64)>>,
+}
+
+/// The result stays an integer a number holds exactly, whatever the operands.
+pub(crate) const INT_IN_RANGE: u8 = 1;
+/// The result is never negative zero.
+pub(crate) const INT_NO_NEG_ZERO: u8 = 2;
+
+/// Inclusive bounds of an integer.
+type Range = (i64, i64);
+/// Every integer a register holds (`JitSpec::num_ints`).
+const INT_FULL: Range = (-(1 << 53), 1 << 53);
+const INT32: Range = (i32::MIN as i64, i32::MAX as i64);
+
+/// The bounds of an [`ExtJit::Int32`] result from its operands' (`None`: any number).
+fn int32_range(op: Int32Op, x: Option<Range>, y: Option<Range>) -> Range {
+    // Operands ToInt32 leaves as they are.
+    let keep = |r: Option<Range>| r.filter(|&(lo, hi)| lo >= INT32.0 && hi <= INT32.1);
+    let (x, y) = (keep(x), keep(y));
+    let pos = |r: Option<Range>| r.filter(|&(lo, _)| lo >= 0).map(|(_, hi)| hi);
+    let shift = y.filter(|&(lo, hi)| lo == hi).map(|(s, _)| (s & 31) as u32);
+    match op {
+        Int32Op::And => match (pos(x), pos(y)) {
+            (Some(a), Some(b)) => (0, a.min(b)),
+            (Some(a), None) | (None, Some(a)) => (0, a),
+            _ => INT32,
+        },
+        Int32Op::Or | Int32Op::Xor => match (pos(x), pos(y)) {
+            (Some(a), Some(b)) => (0, ((1i64 << (64 - (a | b).leading_zeros())) - 1).max(0)),
+            _ => INT32,
+        },
+        Int32Op::Shl => match (pos(x), shift) {
+            (Some(a), Some(s)) if a << s <= INT32.1 => (0, a << s),
+            _ => INT32,
+        },
+        Int32Op::Shr => {
+            let (lo, hi) = x.unwrap_or(INT32);
+            match shift {
+                Some(s) => (lo >> s, hi >> s),
+                None => (lo.min(0), hi.max(0)),
+            }
+        }
+        Int32Op::UShr => match (pos(x), shift) {
+            (Some(a), Some(s)) => (0, a >> s),
+            (Some(a), None) => (0, a),
+            (None, Some(s)) => (0, (u32::MAX >> s) as i64),
+            (None, None) => (0, u32::MAX as i64),
+        },
+    }
+}
+
+/// The bounds of `x op y` (`Add`, `Sub`, `Mul` and their constant forms) or of `-x`.
+fn arith_range(op: Op, x: Range, y: Range) -> (i128, i128) {
+    let (xl, xh, yl, yh) = (x.0 as i128, x.1 as i128, y.0 as i128, y.1 as i128);
+    match op {
+        Op::Neg => (-xh, -xl),
+        Op::Add | Op::AddK => (xl + yl, xh + yh),
+        Op::Sub | Op::SubK => (xl - yh, xh - yl),
+        _ => {
+            let p = [xl * yl, xl * yh, xh * yl, xh * yh];
+            (p.into_iter().min().unwrap_or(0), p.into_iter().max().unwrap_or(0))
+        }
+    }
 }
 
 const KINDS: [Kind; 3] = [Kind::Num, Kind::Int, Kind::Bool];
@@ -590,6 +716,7 @@ fn writes<L: Lang>(
     kinds: &[Kind],
     widen: &[u32],
     ints: &[u32],
+    nums: &[u32],
     speculate: bool,
     live_out: &RegSet,
     out: &mut Vec<(usize, Kind)>,
@@ -621,7 +748,7 @@ fn writes<L: Lang>(
             ExtJit::Int32 { dst, x, y, .. } if (dst as usize) < n => {
                 let (kx, ky) = (kinds[x as usize], kinds[y as usize]);
                 let k = if matches!(kx, Kind::Num | Kind::Int) || matches!(ky, Kind::Num | Kind::Int) {
-                    Kind::Num
+                    if spec.num_ints { Kind::Int } else { Kind::Num }
                 } else if kx == Kind::Undef || ky == Kind::Undef {
                     return;
                 } else {
@@ -670,6 +797,7 @@ fn writes<L: Lang>(
     let (a, b, c) = (insn.a(), insn.b(), insn.c());
     let widened = widen.binary_search(&(pc as u32)).is_ok();
     let int_fb = ints.binary_search(&(pc as u32)).is_ok();
+    let num_fb = nums.binary_search(&(pc as u32)).is_ok();
     let boxed_range = |out: &mut Vec<(usize, Kind)>, lo: usize, hi: usize| {
         for r in lo..hi.min(n) {
             out.push((r, Kind::Boxed));
@@ -713,9 +841,9 @@ fn writes<L: Lang>(
             if kinds[b] == Kind::Undef || (op != Op::Neg && !is_k(op) && kinds[c] == Kind::Undef) {
                 return;
             }
-            let k = if arith_int(p, spec, insn, kinds, widened, int_fb) {
+            let k = if arith_int(p, spec, insn, kinds, widened, int_fb, num_fb) {
                 Kind::Int
-            } else if arith_numeric(p, insn, kinds, widened, speculate, int_fb) {
+            } else if arith_numeric(p, spec, insn, kinds, widened, speculate, int_fb) {
                 Kind::Num
             } else {
                 Kind::Boxed
@@ -726,7 +854,7 @@ fn writes<L: Lang>(
             if kinds[b] == Kind::Undef || kinds[c] == Kind::Undef {
                 return;
             }
-            let unboxed = cmp_unboxed(insn, kinds) && !widened;
+            let unboxed = cmp_unboxed(spec, insn, kinds) && !widened;
             out.push((a, if unboxed { Kind::Bool } else { Kind::Boxed }));
         }
         Op::Call => {
@@ -772,6 +900,10 @@ pub(crate) struct Assume<'a, V> {
     pub widen_pcs: &'a [u32],
     /// Pcs that speculate on integers (sorted).
     pub int_pcs: &'a [u32],
+    /// Pcs whose integers compute as numbers (sorted; `JitSpec::num_ints`).
+    pub num_pcs: &'a [u32],
+    /// Registers that enter as numbers, whatever integers they hold (`JitSpec::num_ints`).
+    pub num_regs: RegSet,
     pub widen_regs: RegSet,
     /// Guard operands of unknown kinds as numbers (`arith_numeric`).
     pub speculate: bool,
@@ -893,7 +1025,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: &Assume<'_,
         }
         let (pc, i) = &insns[k];
         w.clear();
-        writes(p, *pc, i, spec, &all_boxed, assume.widen_pcs, assume.int_pcs, assume.speculate, &live_out[k], &mut w);
+        writes(p, *pc, i, spec, &all_boxed, assume.widen_pcs, assume.int_pcs, assume.num_pcs, assume.speculate, &live_out[k], &mut w);
         for &(r, _) in &w {
             if r < n {
                 defs[k].insert(r);
@@ -1027,6 +1159,8 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: &Assume<'_,
     }
 
     // Kinds: a fixpoint over every write, from the entry assumptions.
+    let mix = spec.num_ints;
+    let as_ints = if mix { int_wanted::<L>(&insns).minus(&assume.num_regs) } else { RegSet::default() };
     let mut kw = vec![Kind::Undef; next_id as usize];
     for (e, &ek) in entry_ks.iter().enumerate() {
         if ek >= count {
@@ -1035,14 +1169,20 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: &Assume<'_,
         let assumed = e > 0 && assume.header == Some(insns[ek].0);
         for r in live_in[ek].iter().filter(|&r| r < n) {
             let k = if assumed || (e == 0 && r < p.nparams as usize) {
-                assume.regs.get(r).map_or(Kind::Boxed, |v| kind_of::<L>(spec, v))
+                assume.regs.get(r).map_or(Kind::Boxed, |v| {
+                    if as_ints.contains(r) && holds::<L>(spec, v, Kind::Int) {
+                        Kind::Int
+                    } else {
+                        kind_of::<L>(spec, v)
+                    }
+                })
             } else if e == 0 {
                 Kind::Boxed
             } else {
                 continue;
             };
             let id = webs.find(entry_id(e, r)) as usize;
-            kw[id] = kw[id].join(k);
+            kw[id] = kw[id].join(k, mix);
         }
     }
     let widen = assume.widen_regs;
@@ -1072,11 +1212,11 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: &Assume<'_,
                 kv[r as usize] = kw[id as usize];
             }
             w.clear();
-            writes(p, *pc, i, spec, &kv, assume.widen_pcs, assume.int_pcs, assume.speculate, &live_out[k], &mut w);
+            writes(p, *pc, i, spec, &kv, assume.widen_pcs, assume.int_pcs, assume.num_pcs, assume.speculate, &live_out[k], &mut w);
             for &(r, kind) in &w {
                 if r < n && defs[k].contains(r) {
                     let id = droot[k][rank(&defs[k], r) as usize] as usize;
-                    let j = kw[id].join(kind);
+                    let j = kw[id].join(kind, mix);
                     if j != kw[id] {
                         kw[id] = j;
                         changed = true;
@@ -1094,6 +1234,138 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: &Assume<'_,
     for k in &mut kw {
         if *k == Kind::Undef {
             *k = Kind::Boxed;
+        }
+    }
+    // Bounds of the integer webs: arithmetic that provably stays an integer needs no check.
+    let mut int_safe = vec![0u8; count];
+    let mut entry_ints = Vec::new();
+    let mut int_consts: Vec<Vec<(u8, i64)>> = vec![Vec::new(); count];
+    if mix {
+        let mut rw: Vec<Option<Range>> = vec![None; next_id as usize];
+        let mut grown = vec![0u8; next_id as usize];
+        // What the function is called with is unknown; a loop entry checks the bounds the
+        // writes give its registers.
+        if count > 0 {
+            for r in live_in[0].iter().filter(|&r| r < n) {
+                rw[webs.find(entry_id(0, r)) as usize] = Some(INT_FULL);
+            }
+        }
+        let mut rv: Vec<Option<Range>> = vec![None; n];
+        loop {
+            let mut changed = false;
+            for (k, (pc, i)) in insns.iter().enumerate() {
+                if !reachable[k] {
+                    continue;
+                }
+                for &(r, id) in &win[k] {
+                    kv[r as usize] = kw[id as usize];
+                    rv[r as usize] = rw[id as usize];
+                }
+                let int_at = |r: usize| if kv[r] == Kind::Int { rv[r] } else { None };
+                // `(register, bounds)` of the integer the instruction writes; `None` bounds while
+                // an operand has none yet.
+                let mut def: Option<(usize, Option<Range>)> = None;
+                match i.op() {
+                    Some(Op::Move) if kv[i.b()] == Kind::Int => def = Some((i.a(), rv[i.b()])),
+                    Some(Op::LoadInt) => {
+                        def = int_const::<L>(spec, &L::from_int(i.d() as i64)).map(|c| (i.a(), Some((c, c))));
+                    }
+                    Some(op @ (Op::LoadK | Op::LoadKX)) => {
+                        let c = if op == Op::LoadK { i.du() } else { i.aux as usize };
+                        def = int_const::<L>(spec, &p.consts[c]).map(|c| (i.a(), Some((c, c))));
+                    }
+                    Some(op @ (Op::Add | Op::Sub | Op::Mul | Op::AddK | Op::SubK | Op::MulK | Op::Neg)) => {
+                        let widened = assume.widen_pcs.binary_search(&(*pc as u32)).is_ok();
+                        let nums = assume.num_pcs.binary_search(&(*pc as u32)).is_ok();
+                        if arith_int(p, spec, i, &kv, widened, false, nums) {
+                            let y = if op == Op::Neg {
+                                Some((0, 0))
+                            } else if is_k(op) {
+                                int_const::<L>(spec, &p.consts[i.c()]).map(|c| (c, c))
+                            } else {
+                                rv[i.c()]
+                            };
+                            let bounds = rv[i.b()].zip(y).map(|(x, y)| {
+                                let (lo, hi) = arith_range(op, x, y);
+                                let mut safe = 0;
+                                if lo >= INT_FULL.0 as i128 && hi <= INT_FULL.1 as i128 {
+                                    safe |= INT_IN_RANGE;
+                                }
+                                let nonzero = |r: Range| r.0 > 0 || r.1 < 0;
+                                let no_zero = match op {
+                                    Op::Neg => nonzero(x),
+                                    Op::Mul | Op::MulK => (x.0 >= 0 && y.0 >= 0) || (nonzero(x) && nonzero(y)),
+                                    _ => true,
+                                };
+                                if no_zero {
+                                    safe |= INT_NO_NEG_ZERO;
+                                }
+                                int_safe[k] = safe;
+                                (lo.max(INT_FULL.0 as i128) as i64, hi.min(INT_FULL.1 as i128) as i64)
+                            });
+                            def = Some((i.a(), bounds));
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        if let ExtJit::Int32 { op, dst, x, y } = L::jit_ext(i) {
+                            def = Some((dst as usize, Some(int32_range(op, int_at(x as usize), int_at(y as usize)))));
+                        }
+                    }
+                }
+                for (at, r) in defs[k].iter().enumerate() {
+                    let id = droot[k][at] as usize;
+                    // An integer written any other way (a register an op leaves as it was).
+                    let bounds = match def {
+                        Some((d, b)) if d == r => b,
+                        _ => (kw[id] == Kind::Int).then_some(INT_FULL),
+                    };
+                    if let Some(b) = bounds {
+                        let j = match rw[id] {
+                            None => b,
+                            Some(o) => (o.0.min(b.0), o.1.max(b.1)),
+                        };
+                        if rw[id] != Some(j) {
+                            // A web that keeps growing (a counter) takes every integer.
+                            grown[id] += 1;
+                            rw[id] = Some(if grown[id] > 4 { INT_FULL } else { j });
+                            changed = true;
+                        }
+                    }
+                }
+                for &(r, _) in &win[k] {
+                    kv[r as usize] = Kind::Undef;
+                    rv[r as usize] = None;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for (k, (_, i)) in insns.iter().enumerate() {
+            if !reachable[k] {
+                continue;
+            }
+            let uses = op_uses(p, i, n);
+            for &(r, id) in &win[k] {
+                if let (Kind::Int, Some((lo, hi))) = (kw[id as usize], rw[id as usize]) {
+                    if lo == hi && uses.contains(r as usize) {
+                        int_consts[k].push((r, lo));
+                    }
+                }
+            }
+        }
+        for (e, &ek) in entry_ks.iter().enumerate() {
+            let mut bounds = Vec::new();
+            if ek < count {
+                for r in live_in[ek].iter().filter(|&r| r < n) {
+                    let id = webs.find(entry_id(e, r)) as usize;
+                    if kw[id] == Kind::Int {
+                        bounds.push((r as u8, rw[id].unwrap_or(INT_FULL)));
+                    }
+                }
+            }
+            entry_ints.push(bounds);
         }
     }
     let mut kin = vec![[RegSet::default(); 3]; count];
@@ -1226,6 +1498,9 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: &Assume<'_,
         entry_drop,
         var_kinds,
         global,
+        int_safe,
+        entry_ints,
+        int_consts,
     })
 }
 
@@ -1233,6 +1508,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: &Assume<'_,
 pub(crate) fn kind_tag<L: Lang>(spec: &JitSpec, k: Kind) -> Option<u8> {
     match k {
         Kind::Num => Some(spec.num_tag),
+        Kind::Int if spec.num_ints => Some(spec.num_tag),
         Kind::Int => spec.int_tag,
         Kind::Bool => Some(<L::Value as VmValue>::BOOL_TAG),
         _ => None,
@@ -1241,7 +1517,9 @@ pub(crate) fn kind_tag<L: Lang>(spec: &JitSpec, k: Kind) -> Option<u8> {
 
 /// The kind a constant loads as.
 fn const_kind<L: Lang>(spec: &JitSpec, v: &L::Value) -> Kind {
-    if L::num(v).is_some() {
+    if spec.num_ints && int_const::<L>(spec, v).is_some() {
+        Kind::Int
+    } else if L::num(v).is_some() {
         Kind::Num
     } else if int_const::<L>(spec, v).is_some() {
         Kind::Int

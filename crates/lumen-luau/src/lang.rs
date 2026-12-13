@@ -945,6 +945,7 @@ impl Lang for Runtime {
             closure: closure_offset,
         }),
         int_tag: None,
+        num_ints: false,
     });
 
     const JIT_TABLE: Option<TableSpec> = Some(TableSpec {

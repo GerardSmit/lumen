@@ -29,9 +29,14 @@ impl<L: Lang> Tr<'_, '_, L> {
     fn key_kind_ok(&self, r: usize) -> bool {
         match self.kind(r) {
             Kind::Num | Kind::Boxed => true,
-            Kind::Int => self.spec.int_tag.is_some(),
+            Kind::Int => self.spec.int_tag.is_some() || self.spec.num_ints,
             _ => false,
         }
+    }
+
+    /// `GetIndex` / `SetIndex` read an unboxed integer key as one.
+    pub(super) fn index_takes_int(&self) -> bool {
+        array_spec::<L>().is_some()
     }
 
     pub(super) fn get_index_inlines(&self, insn: &Insn) -> bool {
