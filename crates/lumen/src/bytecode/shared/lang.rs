@@ -152,7 +152,11 @@ impl Lang for JsLang {
         if *OFF.get_or_init(|| std::env::var_os("LUMEN_NO_JIT").is_some()) {
             return JitMode::Off;
         }
-        JitMode::from_env()
+        match self.0.jit_mode {
+            crate::JitMode::Disabled => JitMode::Off,
+            crate::JitMode::Eager => JitMode::Eager,
+            crate::JitMode::Hot => JitMode::from_env(),
+        }
     }
 
     const CALL_RECEIVER: bool = true;
@@ -543,7 +547,7 @@ impl Lang for JsLang {
     #[cfg(feature = "jit")]
     const JIT_SLOT_FIELD: Option<lumen_vm::bytecode::jit::SlotSpec<crate::bytecode::IcState>> = Some(lumen_vm::bytecode::jit::SlotSpec {
         layout: lumen_vm::bytecode::jit::SlotLayout::Word(PackFns::of::<crate::value::JsPack>()),
-        class: crate::bytecode::jit::layout::VALUE_CLASS,
+        class: super::emit::layout::VALUE_CLASS,
         get: None,
         set: Some(field_slot),
     });
@@ -600,7 +604,7 @@ impl Lang for JsLang {
 /// emitters).
 #[cfg(feature = "jit")]
 fn elem_get(fb: &mut lumen_codegen::FunctionBuilder<'_>, obj: lumen_codegen::Value, idx: lumen_codegen::Value, miss: lumen_codegen::Block) -> lumen_codegen::Value {
-    crate::bytecode::jit::layout::elem_get_word(fb, obj, idx, miss)
+    super::emit::layout::elem_get_word(fb, obj, idx, miss)
 }
 
 /// `Lang::JIT_FIELD`: the engine's property-IC emitter over the site's cache state.
@@ -611,8 +615,8 @@ fn field_get(
     obj: lumen_codegen::Value,
     miss: lumen_codegen::Block,
 ) -> Option<lumen_codegen::Value> {
-    let ic = crate::bytecode::jit::layout::prop_ic_cells(site_cells(cells))?;
-    Some(crate::bytecode::jit::layout::prop_word(fb, obj, &ic, miss))
+    let ic = super::emit::layout::prop_ic_cells(site_cells(cells))?;
+    Some(super::emit::layout::prop_word(fb, obj, &ic, miss))
 }
 
 /// The site's cache cells (`FieldSet`'s `cells`).
@@ -631,10 +635,10 @@ fn field_set_num(
     n: lumen_codegen::Value,
     miss: lumen_codegen::Block,
 ) -> bool {
-    let Some(ic) = crate::bytecode::jit::layout::prop_ic_cells(site_cells(cells)).filter(|ic| ic.has_own()) else {
+    let Some(ic) = super::emit::layout::prop_ic_cells(site_cells(cells)).filter(|ic| ic.has_own()) else {
         return false;
     };
-    crate::bytecode::jit::layout::prop_set_num(fb, obj, &ic, n, miss);
+    super::emit::layout::prop_set_num(fb, obj, &ic, n, miss);
     true
 }
 
@@ -647,8 +651,8 @@ fn field_slot(
     obj: lumen_codegen::Value,
     miss: lumen_codegen::Block,
 ) -> Option<lumen_codegen::Value> {
-    let ic = crate::bytecode::jit::layout::prop_ic_cells(site_cells(cells)).filter(|ic| ic.has_own())?;
-    Some(crate::bytecode::jit::layout::prop_word_ref(fb, obj, &ic, miss))
+    let ic = super::emit::layout::prop_ic_cells(site_cells(cells)).filter(|ic| ic.has_own())?;
+    Some(super::emit::layout::prop_word_ref(fb, obj, &ic, miss))
 }
 /// `FieldSet::create`: the engine's property creation over the site's creation ways.
 #[cfg(feature = "jit")]
@@ -659,11 +663,11 @@ fn field_create(
     word: lumen_codegen::Value,
     miss: lumen_codegen::Block,
 ) -> bool {
-    let ways = crate::bytecode::jit::layout::create_ways(site_cells(cells).iter());
+    let ways = super::emit::layout::create_ways(site_cells(cells).iter());
     if ways.is_empty() {
         return false;
     }
-    crate::bytecode::jit::layout::prop_create(fb, obj, &ways, word, miss);
+    super::emit::layout::prop_create(fb, obj, &ways, word, miss);
     true
 }
 
@@ -675,7 +679,7 @@ fn elem_set_num(
     n: lumen_codegen::Value,
     miss: lumen_codegen::Block,
 ) {
-    crate::bytecode::jit::layout::elem_set_num(fb, obj, idx, n, miss)
+    super::emit::layout::elem_set_num(fb, obj, idx, n, miss)
 }
 
 /// `Lang::JIT_RESOLVE`: the closure native code calls directly for the value at `v`.
@@ -701,7 +705,7 @@ fn name_jit(writes: Option<(u8, u8)>, reg: u8) -> ExtJit {
                 get: name_read,
                 words: PackFns::of::<crate::value::JsPack>(),
                 slot: Some(binding_read),
-                slot_flags: crate::bytecode::jit::layout::binding_flags(),
+                slot_flags: super::emit::layout::binding_flags(),
                 reg,
             },
         }
@@ -741,8 +745,8 @@ fn name_read(
     let interp = fb.binary(BinaryOp::Iadd, lang, io);
     let eo = fb.iconst(ptr, (offset_of!(Interp, vm_shared) + offset_of!(super::State, cur_env)) as i64);
     let envp = fb.binary(BinaryOp::Iadd, interp, eo);
-    let e = crate::bytecode::jit::build::glob_entry_ir(fb, chunk, envp, interp, c, miss)?;
-    Some(crate::bytecode::jit::layout::entry_word(fb, e, 0, miss))
+    let e = super::emit::glob_entry_ir(fb, chunk, envp, interp, c, miss)?;
+    Some(super::emit::layout::entry_word(fb, e, 0, miss))
 }
 
 /// `ext::STORE_NAME` moving `R(reg)` into a binding: the chunk's caches inline, else the op.
@@ -751,7 +755,7 @@ fn store_jit(reg: u8) -> ExtJit {
     {
         let store = lumen_vm::bytecode::jit::ExtStore {
             slot: binding_store,
-            flags: crate::bytecode::jit::layout::binding_flags(),
+            flags: super::emit::layout::binding_flags(),
             leaf: Some(super::ext::store_leaf),
         };
         ExtJit::Store { reg, store }
@@ -778,11 +782,11 @@ fn binding_store(
     match chunk.ops[*p.code.get(pc + 1)? as usize] {
         crate::bytecode::Op::StoreCap(n) => {
             let envp = env_addr(fb, lang);
-            crate::bytecode::jit::build::cap_value_ir(fb, chunk, envp, n, miss)
+            super::emit::cap_value_ir(fb, chunk, envp, n, miss)
         }
         crate::bytecode::Op::StoreNameCached(_, c) => {
             let envp = env_addr(fb, lang);
-            crate::bytecode::jit::build::name_store_ir(fb, chunk, envp, c, miss)
+            super::emit::name_store_ir(fb, chunk, envp, c, miss)
         }
         _ => None,
     }
@@ -814,9 +818,9 @@ fn binding_read(
 
     let envp = env_addr(fb, lang);
     match op {
-        crate::bytecode::Op::LoadCap(n) => crate::bytecode::jit::build::cap_value_ir(fb, chunk, envp, n, miss),
+        crate::bytecode::Op::LoadCap(n) => super::emit::cap_value_ir(fb, chunk, envp, n, miss),
         crate::bytecode::Op::LoadName(_, c) | crate::bytecode::Op::LoadNameForCall(_, c) => {
-            crate::bytecode::jit::build::name_value_ir(fb, chunk, envp, c, miss)
+            super::emit::name_value_ir(fb, chunk, envp, c, miss)
         }
         _ => None,
     }
@@ -835,5 +839,5 @@ fn length_key(proto: *const u8, k: usize) -> bool {
 /// `FieldNum::get`: `length` of an array or an all-ASCII string (the engine's layout emitter).
 #[cfg(feature = "jit")]
 fn length_get(fb: &mut lumen_codegen::FunctionBuilder<'_>, obj: lumen_codegen::Value, miss: lumen_codegen::Block) -> lumen_codegen::Value {
-    crate::bytecode::jit::layout::length(fb, obj, miss)
+    super::emit::layout::length(fb, obj, miss)
 }

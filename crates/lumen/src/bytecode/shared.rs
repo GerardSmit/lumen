@@ -9,6 +9,8 @@
 //! thread of its own ([`run_frame`]), or enter it directly on the caller's thread
 //! ([`enter_direct`]).
 
+#[cfg(feature = "jit")]
+mod emit;
 mod ext;
 pub(crate) mod image;
 mod lang;
@@ -318,7 +320,6 @@ pub(crate) fn enter_direct(i: &mut Interp, th: &mut JsThread, at: FrameEntry) ->
     let traced = false;
     if flags & FN_PLAIN != 0
         && !i.vm_shared.construct_next
-        && i.jit_frames == 0
         && !traced
         && (i.class_info.is_empty() || !i.class_info.contains_key(&fn_ptr))
     {
@@ -357,7 +358,6 @@ pub(crate) fn enter_direct(i: &mut Interp, th: &mut JsThread, at: FrameEntry) ->
             saved_nt = Some(std::mem::replace(&mut i.new_target, Value::Undefined));
         }
     }
-    super::jit::sync_frames(i);
     i.fn_frames.push(crate::interpreter::FnFrame {
         fn_ptr,
         coro: i.cur_coro,
@@ -667,7 +667,6 @@ pub(super) unsafe extern "C" fn enter_fast(lang: *mut u8, words: *const u64, reg
             saved_nt = Some(std::mem::replace(&mut i.new_target, Value::Undefined));
         }
     }
-    super::jit::sync_frames(i);
     i.fn_frames.push(crate::interpreter::FnFrame {
         fn_ptr: fn_ptr as usize,
         coro: i.cur_coro,

@@ -359,7 +359,6 @@ impl ThreadCoro {
             // through one.
             Err(_) => {
                 i.fn_frames.retain(|f| f.coro != self.id);
-                crate::bytecode::jit::evict_coro_frames(i, self.id);
                 self.done = true;
                 self.views.finish_native_stack();
                 Suspend::Done(Value::Undefined)

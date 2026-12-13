@@ -4070,10 +4070,7 @@ impl Interp {
         }
         if job.handler.is_callable() {
             let outer = std::mem::replace(&mut self.async_context, job.context.get().clone());
-            let outcome = match crate::bytecode::call_once_direct(self, &job.handler, job.value) {
-                Ok(r) => r,
-                Err(v) => self.call(job.handler.clone(), Value::Undefined, &[v]),
-            };
+            let outcome = self.call(job.handler.clone(), Value::Undefined, &[job.value]);
             self.async_context = outer;
             match outcome {
                 Ok(r) => self.resolve_promise(&job.result, r),

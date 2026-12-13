@@ -7,8 +7,6 @@ pub(crate) fn nf_math_sqrt(i: &mut Interp, _this: Value, args: &[Value]) -> Resu
     Ok(Value::Num(x.sqrt()))
 }
 
-// The Math functions the loop JIT inlines are named, so it can recognize the unmodified
-// intrinsics by function identity (see `jit_math_fns`).
 macro_rules! unary_fn {
     ($name:ident, $f:expr) => {
         pub(crate) fn $name(i: &mut Interp, _this: Value, a: &[Value]) -> Result<Value, Value> {
@@ -73,22 +71,6 @@ pub(crate) fn nf_math_min(i: &mut Interp, _this: Value, a: &[Value]) -> Result<V
         }
     }
     Ok(Value::Num(if nan { f64::NAN } else { m }))
-}
-
-/// The Math functions the loop JIT inlines, by property name, as the native fn pointers the
-/// intrinsics are installed with.
-pub(crate) fn jit_math_fns() -> [(&'static str, crate::value::NativeFn); 9] {
-    [
-        ("sqrt", nf_math_sqrt),
-        ("abs", nf_math_abs),
-        ("floor", nf_math_floor),
-        ("ceil", nf_math_ceil),
-        ("round", nf_math_round),
-        ("trunc", nf_math_trunc),
-        ("max", nf_math_max),
-        ("min", nf_math_min),
-        ("imul", nf_math_imul),
-    ]
 }
 
 pub(super) fn install_math(it: &mut Interp) {

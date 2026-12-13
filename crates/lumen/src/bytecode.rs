@@ -40,11 +40,6 @@ pub(crate) mod for_await;
 pub(crate) mod for_in;
 pub(crate) mod generator;
 pub(crate) mod inline_callback;
-#[cfg(feature = "jit")]
-pub(crate) mod jit;
-#[cfg(not(feature = "jit"))]
-#[path = "bytecode/jit_stub.rs"]
-pub(crate) mod jit;
 mod memsize;
 mod name_path;
 pub(crate) mod reflect;
@@ -55,7 +50,7 @@ mod object_literal;
 mod parameters;
 pub(crate) mod positions;
 mod prepared_call;
-pub(crate) use prepared_call::{call_once_direct, PreparedCall};
+pub(crate) use prepared_call::PreparedCall;
 pub(crate) mod serialize;
 #[cfg(feature = "compiler")]
 pub(crate) mod shared;
@@ -82,37 +77,9 @@ use crate::value::Value;
 use lumen_common::limits::size;
 use vm_regs::{PcReg, VmStack};
 
-#[cfg(feature = "jit")]
-pub use jit::aot::{BuildMode, Built as NativeFunction, OP_NAMES as NATIVE_OP_NAMES};
-
-#[cfg(feature = "jit")]
-pub enum NativeCaptureInit {
-    Param(u16, Rc<str>),
-    Var(Rc<str>),
-    Function(u16, Rc<str>),
-    Lexical(Rc<str>, bool),
-}
-
-#[cfg(feature = "jit")]
-pub struct NativeFrameLayout<'a> {
-    pub arguments_slot: Option<u16>,
-    pub rest_slot: Option<u16>,
-    pub virt_base: Option<u16>,
-    pub var_force_resets: &'a [u16],
-    pub cap_inits: Vec<NativeCaptureInit>,
-    pub uses_this: bool,
-    pub env_this: bool,
-    pub derived: bool,
-    pub reflect_args: bool,
-    pub property_cache_count: usize,
-    pub name_cache_count: usize,
-    pub object_template_count: usize,
-}
-
 /// Execution tier. `Interp` must not touch any codegen path at all; `Bytecode` (the default)
-/// compiles eligible functions to this module's stack VM. The string `"jit"` (CLI `--tier`,
-/// `LUMEN_TIER`) is still accepted as an alias for `Bytecode`: native tier being rewritten; see
-/// docs/jit.md.
+/// compiles eligible functions to bytecode, run on the shared loop. The string `"jit"` (CLI
+/// `--tier`, `LUMEN_TIER`) is accepted as an alias for `Bytecode`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tier {
     Interp,
@@ -950,10 +917,6 @@ pub struct Chunk {
     /// `Chunk` is shared across calls via `Rc`, so these persist. `Cell` is fine: the VM runs one
     /// thread at a time (coroutine ping-pong), like the rest of the engine's shared-`Rc` state.
     caches: PropCaches,
-    /// Optimizing-tier state: loop hotness and native code (see [`jit`]).
-    jit: jit::ChunkJit,
-    #[cfg(feature = "bench")]
-    pub(crate) precompiled_origin: Option<(usize, usize)>,
     /// One pre-shaped `Props` template per plain object-literal site (`Op::MakeObject`'s third
     /// operand indexes this; `u32::MAX` = duplicate keys, take the insert path). Built on first
     /// execution, cloned per instance — key hashing and shape transitions paid once per SITE.
@@ -1062,21 +1025,6 @@ impl Chunk {
                     Rc::ptr_eq(left, right) || source_equal(&left.source, &right.source)
                 })
     }
-    /// Lower this host-side chunk to complete boxed native control flow.
-    #[cfg(feature = "jit")]
-    pub fn build_native(&self, pointer_width: u8) -> Result<NativeFunction, String> {
-        jit::aot::build(self, pointer_width)
-    }
-
-    #[cfg(all(feature = "jit", feature = "compiler"))]
-    pub fn build_native_with_profile(
-        &self,
-        pointer_width: u8,
-        profile: &crate::feedback::Profile,
-    ) -> Result<NativeFunction, String> {
-        jit::aot::build_with_profile(self, pointer_width, Some(profile))
-    }
-
     #[cfg(feature = "compiler")]
     pub(crate) fn feedback_key(&self) -> u64 {
         *self.feedback_key.get_or_init(|| {
@@ -1100,78 +1048,6 @@ impl Chunk {
             }
             key
         })
-    }
-
-    /// Host compiler metadata. Never serialize the chunk itself in a native image.
-    #[cfg(feature = "jit")]
-    pub fn native_constants(&self) -> &[Value] {
-        &self.consts
-    }
-    #[cfg(feature = "jit")]
-    pub fn native_names(&self) -> &[Rc<str>] {
-        &self.names
-    }
-    #[cfg(feature = "jit")]
-    pub fn native_slot_names(&self) -> &[Rc<str>] {
-        &self.slot_names
-    }
-    #[cfg(feature = "jit")]
-    pub fn native_slot_count(&self) -> usize {
-        self.n_slots
-    }
-    #[cfg(feature = "jit")]
-    pub fn native_parameter_count(&self) -> usize {
-        self.n_params
-    }
-    #[cfg(feature = "jit")]
-    pub fn native_child_functions(&self) -> &[Rc<Function>] {
-        &self.funcs
-    }
-    #[cfg(feature = "jit")]
-    pub fn native_classes(&self) -> &[Rc<Class>] {
-        &self.classes
-    }
-    #[cfg(feature = "jit")]
-    pub fn native_positions(&self) -> Vec<(u32, u32)> {
-        self.ops
-            .iter()
-            .enumerate()
-            .filter_map(|(pc, op)| {
-                if !positions::is_site(op) {
-                    return None;
-                }
-                let position = self.call_site_pos(pc);
-                (position != crate::ast::NO_POS).then_some((pc as u32, position))
-            })
-            .collect()
-    }
-    #[cfg(feature = "jit")]
-    pub fn native_frame_layout(&self) -> NativeFrameLayout<'_> {
-        NativeFrameLayout {
-            arguments_slot: self.arguments_slot,
-            rest_slot: self.rest_slot,
-            virt_base: self.virt_base,
-            var_force_resets: &self.var_force_resets,
-            cap_inits: self
-                .cap_inits
-                .iter()
-                .map(|init| match init {
-                    CapInit::Param(slot, name) => NativeCaptureInit::Param(*slot, name.clone()),
-                    CapInit::Var(name) => NativeCaptureInit::Var(name.clone()),
-                    CapInit::Fn(index, name) => NativeCaptureInit::Function(*index, name.clone()),
-                    CapInit::Lexical(name, immutable) => {
-                        NativeCaptureInit::Lexical(name.clone(), *immutable)
-                    }
-                })
-                .collect(),
-            uses_this: self.uses_this,
-            env_this: self.env_this,
-            derived: self.derived,
-            reflect_args: self.reflect_args,
-            property_cache_count: self.caches.len(),
-            name_cache_count: self.name_caches.len(),
-            object_template_count: self.obj_maps.len(),
-        }
     }
 
     /// The source position of the call op at `pc` (`ast::NO_POS` if none is known).
@@ -1396,26 +1272,8 @@ fn drive_vm(
     pc: &mut usize,
     this_val: &Value,
     handlers: &mut Vec<Handler>,
-    mut pending_throw: Option<Value>,
+    pending_throw: Option<Value>,
 ) -> Result<VmStep, Abrupt> {
-    // --- whole-function JIT tier: a frame starting at pc 0 may run native function code ---
-    if *pc == 0 && pending_throw.is_none() && stack.is_empty() && jit::entry_due(i, chunk) {
-        match jit::on_entry(i, chunk, env, slots, stack, pc, this_val) {
-            Ok(Some(step)) => return Ok(step),
-            Ok(None) => {}
-            Err(Abrupt::Throw(e)) => pending_throw = Some(e),
-            Err(other) => return Err(other),
-        }
-    } else if pending_throw.is_none() && handlers.is_empty() && jit::resume_due(i, chunk, *pc) {
-        // An async body resumed after an `await`: its function code continues there.
-        match jit::on_resume(i, chunk, env, slots, stack, pc, this_val) {
-            Ok(Some(step)) => return Ok(step),
-            Ok(None) => {}
-            Err(Abrupt::Throw(e)) => pending_throw = Some(e),
-            Err(other) => return Err(other),
-        }
-    }
-    // --- end whole-function JIT tier ---
     // Compiled callees the body calls run as inline frames on this same loop (see
     // [`InlineFrame`]); the record vector is only taken from the pool on the first such call.
     let mut frames = InlineFrames {
@@ -1891,7 +1749,6 @@ unsafe fn enter_frame(
         }
     };
     std::ptr::write(&mut f.callee, callee);
-    jit::sync_frames(i);
     i.fn_frames.push(crate::interpreter::FnFrame {
         fn_ptr,
         coro: i.cur_coro,
@@ -2038,7 +1895,6 @@ pub(crate) fn call_error(i: &mut Interp, chunk: &Chunk, pc: usize, callee: &Valu
     if callee.is_callable() {
         return e;
     }
-    jit::sync_frames(i);
     let desc = i.innermost_source().and_then(|src| {
         crate::interpreter::stack_trace::describe_callee_text(&src.text(), chunk.call_site_pos(pc))
     });
@@ -2214,8 +2070,8 @@ fn clear_values_fast(values: &mut Vec<Value>) {
 /// async [`VmCoro`] can save it at a suspension and restore it on resume.
 ///
 /// `ONE = true` executes exactly the op at `*pc` and returns `Ok(VmStep::Done(Value::Empty))`
-/// (the optimizing tier's generic fallback, `jit::helpers::generic`, which never feeds it an op
-/// that returns or awaits). The check sits at the loop head so arms that `continue` stop too, and
+/// (the shared loop's generic extension op, `shared::ext`, which never feeds it an op that
+/// returns or awaits). The check sits at the loop head so arms that `continue` stop too, and
 /// it compiles away in the interpreter's `ONE = false` instantiation.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
@@ -2335,22 +2191,6 @@ fn run_vm_frames<const ONE: bool>(
         };
     }
     load_frame!();
-    // --- whole-function JIT tier: a freshly pushed inline frame (pc 0) may run native function
-    // code. Its completion returns as the frame's `Done` (the driver hands it to the caller); a
-    // throw unwinds from the frame like any op's.
-    macro_rules! jit_entry {
-        () => {
-            if jit::entry_due(i, chunk) {
-                let r = jit::on_entry(i, chunk, env, slots, stack.vec(), &mut pc.v, this_val);
-                unsafe { stack.reload() };
-                unsafe { *pc.dst = pc.v };
-                if let Some(step) = r? {
-                    return Ok(step);
-                }
-            }
-        };
-    }
-    // --- end whole-function JIT tier ---
     // Push a prepared inline frame and switch the working state to it.
     // Call the function at `stack[at - 1]` as an inline frame if it qualifies (see
     // [`inline_callee`]) and switch the working state to it; otherwise fall through to the
@@ -2377,7 +2217,6 @@ fn run_vm_frames<const ONE: bool>(
                     // stale until `load_frame!` switches to the callee.
                     unsafe { enter_inline(i, frames, stack.vec(), $at, $has_this, false, c)? };
                     load_frame!();
-                    jit_entry!();
                     continue;
                 }
             }
@@ -3229,27 +3068,7 @@ fn run_vm_frames<const ONE: bool>(
                 // collector and the embedder's interrupt.
                 if (t as usize) < *pc {
                     i.gc_check_amortized()?;
-                    let backedge = *pc - 1;
                     *pc = t as usize;
-                    if jit::backedge_due(i, chunk) {
-                        // Through a temporary: taking `pc`'s address would pin it to memory.
-                        let mut p = *pc;
-                        let r = jit::on_backedge(
-                            i,
-                            chunk,
-                            env,
-                            slots,
-                            stack.vec(),
-                            &mut p,
-                            this_val,
-                            backedge,
-                        );
-                        unsafe { stack.reload() };
-                        *pc = p;
-                        if let Some(step) = r? {
-                            return Ok(step);
-                        }
-                    }
                     continue;
                 }
                 *pc = t as usize
@@ -3437,9 +3256,8 @@ fn run_vm_frames<const ONE: bool>(
                 // `f.call(thisArg, ...args)` with an inlinable user `f` (old-style inheritance,
                 // transpiled classes): rewrite the window `[f, call, thisArg, args..]` to the
                 // direct call `[thisArg, f, args..]` and run `f` as an inline frame, instead of
-                // entering `Function.prototype.call` natively and a nested VM for `f`. The
-                // JIT does the same (`jit::call`'s `Adaptor::Call`); without a JIT (32-bit
-                // ARM) this is the only path. `call` is transparent in stack traces either way.
+                // entering `Function.prototype.call` natively and a nested VM for `f`.
+                // `call` is transparent in stack traces either way.
                 if !ONE
                     && !frames.is_null()
                     && is_native_fn(&stack[at - 1], crate::builtins::nf_function_call)
@@ -3518,7 +3336,6 @@ fn run_vm_frames<const ONE: bool>(
                         }
                         unsafe { enter_inline(i, frames, stack.vec(), at, false, true, c)? };
                         load_frame!();
-                        jit_entry!();
                         continue;
                     }
                 }
@@ -3814,7 +3631,6 @@ fn run_vm_frames<const ONE: bool>(
                 stack.push(v);
             }
             Op::LoadCallee => {
-                jit::sync_frames(i);
                 let f = i
                     .fn_frames
                     .last()
@@ -4781,22 +4597,6 @@ impl Chunk {
         }
         self.name_path_global(i, env, c)
     }
-    pub(crate) fn jit_frame(&self) -> (usize, usize) {
-        (self.n_params, self.n_slots)
-    }
-
-    /// Whether calls run without an activation environment (nothing captured, no lexical
-    /// `this`).
-    pub(crate) fn jit_no_activation(&self) -> bool {
-        !self.needs_env()
-    }
-    /// The f64 bits of a Num const.
-    pub(crate) fn jit_const_num(&self, k: u32) -> Option<u64> {
-        match &self.consts[k as usize] {
-            Value::Num(n) => Some(n.to_bits()),
-            _ => None,
-        }
-    }
     /// (pops, pushes) of the op at `pc`, for the static stack-depth analysis. `None` = an op the
     /// analysis can't account for.
     pub(crate) fn jit_stack_effect(&self, pc: usize) -> Option<(usize, usize)> {
@@ -5097,6 +4897,22 @@ fn arith_slow(
     i.binary(kind.name(), x, y)
 }
 
+/// The jump target of a branch op (`PushHandler`'s catch pad included).
+pub(crate) fn jump_target(op: &Op) -> Option<usize> {
+    match op {
+        Op::Jump(t)
+        | Op::JumpIfFalse(t)
+        | Op::JumpIfNotCmp(_, t)
+        | Op::JumpIfNotCmpLL(.., t)
+        | Op::JumpIfNotCmpLK(.., t)
+        | Op::JumpIfFalsePeek(t)
+        | Op::JumpIfTruePeek(t)
+        | Op::JumpIfNotNullishPeek(t)
+        | Op::PushHandler(t) => Some(*t as usize),
+        _ => None,
+    }
+}
+
 /// Fuse `LoadLocal LoadLocal|Const <arith> StoreLocal` into [`Op::ArithLL`]/[`Op::ArithLK`] where
 /// no jump lands inside the run, then renumber every jump target.
 #[cfg(feature = "compiler")]
@@ -5104,7 +4920,7 @@ fn peephole(ops: &mut Vec<Op>) {
     let n = ops.len();
     let mut target = vec![false; n + 1];
     for op in ops.iter() {
-        if let Some(t) = crate::jit_ir::jump_target(op) {
+        if let Some(t) = jump_target(op) {
             target[t.min(n)] = true;
         }
     }
@@ -5319,7 +5135,6 @@ fn virt_materialize(i: &mut Interp, rest: bool, vals: &[Value]) -> Value {
     if rest {
         i.make_array_iter(vals.iter().cloned())
     } else {
-        jit::sync_frames(i);
         Value::Obj(i.make_compiled_arguments_unaliased(vals))
     }
 }

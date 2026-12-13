@@ -65,7 +65,6 @@ pub(crate) enum Event {
 }
 #[derive(Default)]
 pub(crate) struct Queues {
-    pub jit_stats: crate::JitStats,
     pub incoming: VecDeque<Parcel>,
     pub outgoing: VecDeque<Event>,
     pub incoming_reserved: usize,
@@ -420,7 +419,6 @@ impl Worker {
             return None;
         }
         let jit_mode = engine.interp.jit_mode;
-        self.link.queues.lock().unwrap().jit_stats += engine.jit_stats();
         drop(self.engine.take());
         crate::collect_quiescent_realms();
         Some((
@@ -504,7 +502,6 @@ impl Worker {
     }
     fn finish(&mut self) {
         if let Some(engine) = self.engine.take() {
-            self.link.queues.lock().unwrap().jit_stats += engine.jit_stats();
             drop(engine);
             crate::collect_quiescent_realms();
         }

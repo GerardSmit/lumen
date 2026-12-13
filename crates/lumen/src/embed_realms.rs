@@ -643,7 +643,7 @@ impl Interp {
         if !realm.is_registered_in(self) { return Err(HostRealmDisposeError::UnknownRealm); }
         let owner = self.host_state.get::<HostRealmOwner>().expect("registered host realm owner");
         if owner.temporary_scopes.get() != 0 || !owner.invocation_callers.borrow().is_empty()
-            || !self.fn_frames.is_empty() || self.jit_frames != 0 || self.native_top != 0 || self.depth != 0 {
+            || !self.fn_frames.is_empty() || self.native_top != 0 || self.depth != 0 {
             return Err(HostRealmDisposeError::ActiveRealm);
         }
         let previous = self.active_realm_handle();
@@ -1122,7 +1122,6 @@ struct HostScriptExecutionCheckpoint {
     pending_new_target: Value,
     pending_tail: Option<Box<(Value, Value, Vec<Value>)>>,
     fn_frames: usize,
-    jit_frames: usize,
     using_scopes: usize,
     native_super_overrides: usize,
     ctor_caller_realm: Option<RealmState>,
@@ -1151,7 +1150,6 @@ impl HostScriptExecutionCheckpoint {
             pending_new_target: ctx.pending_new_target.clone(),
             pending_tail,
             fn_frames: ctx.fn_frames.len(),
-            jit_frames: ctx.jit_frames,
             using_scopes: ctx.using_stack.len(),
             native_super_overrides: ctx.native_super_return_overrides.len(),
             ctor_caller_realm: ctx
@@ -1178,7 +1176,6 @@ impl HostScriptExecutionCheckpoint {
         ctx.pending_new_target = self.pending_new_target;
         ctx.pending_tail = self.pending_tail;
         ctx.fn_frames.truncate(self.fn_frames);
-        ctx.jit_frames = self.jit_frames;
         ctx.using_stack.truncate(self.using_scopes);
         ctx.native_super_return_overrides
             .truncate(self.native_super_overrides);

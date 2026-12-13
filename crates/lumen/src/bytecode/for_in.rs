@@ -190,11 +190,5 @@ mod tests {
             .jit_ops()
             .iter()
             .any(|op| matches!(op, Op::ForInStepL(..))));
-        let cfg = crate::jit_ir::Cfg::build(&chunk).unwrap();
-        let header = cfg.blocks()[cfg.loops()[0].header.0 as usize].start;
-        assert!(matches!(
-            crate::jit_ir::RegionIr::build_loop(&chunk, &cfg, header),
-            Err(crate::jit_ir::IrError::UnmodeledLocalEffect { .. })
-        ));
     }
 }

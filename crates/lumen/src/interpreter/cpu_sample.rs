@@ -66,7 +66,7 @@ impl Interp {
     /// Frames on the JS stack now, as a sample would record them (outermost first): a stack
     /// sampled later while these frames are still there starts with them.
     pub fn cpu_stack_depth(&self) -> usize {
-        self.fn_frames.len() + crate::bytecode::jit::pending_frames(self).len()
+        self.fn_frames.len()
     }
 
     /// Move the stacks recorded since the previous take into `out` (see [`CpuSamples`]).
@@ -151,12 +151,11 @@ impl Interp {
     }
 
     fn cpuprof_record(&self, prof: &mut Profile, ticks: u32) {
-        let pending = crate::bytecode::jit::pending_frames(self);
-        let total = self.fn_frames.len() + pending.len();
+        let total = self.fn_frames.len();
         let mut stack = std::mem::take(&mut prof.stack);
         stack.clear();
         let mut leaf = None;
-        for (k, fr) in self.fn_frames.iter().chain(pending.iter()).enumerate() {
+        for (k, fr) in self.fn_frames.iter().enumerate() {
             let id = self.cpuprof_frame(&mut prof.table, fr).unwrap_or(prof.unknown());
             stack.push(id);
             if k + 1 == total {

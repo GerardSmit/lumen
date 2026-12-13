@@ -195,10 +195,9 @@ pub(crate) fn native_transparent(i: &mut Interp) {
     }
 }
 
-/// The call stack, oldest first: `fn_frames` then the JIT's pending direct-call records.
+/// The call stack, oldest first.
 fn with_frames<T>(i: &Interp, f: impl FnOnce(&[&FnFrame]) -> T) -> T {
-    let pending = super::jit::pending_frames(i);
-    let frames: Vec<&FnFrame> = i.fn_frames.iter().chain(pending.iter()).collect();
+    let frames: Vec<&FnFrame> = i.fn_frames.iter().collect();
     f(&frames)
 }
 

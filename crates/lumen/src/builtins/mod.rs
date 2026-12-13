@@ -33,7 +33,6 @@ pub(crate) fn parse_json_module_default(i:&mut Interp,text:&str)->Result<Value,V
 }
 mod math;
 pub(crate) mod natives;
-pub(crate) use math::jit_math_fns;
 mod primitives;
 mod promise;
 pub(crate) use promise::{make_aggregate_error_value, promise_then_is_silent};
@@ -9251,15 +9250,6 @@ pub(crate) fn nf_string_from_code_point(i: &mut Interp, _this: Value, args: &[Va
         }
     }
     Ok(Value::from_string(s))
-}
-
-/// The `String` static functions the loop JIT inlines, by property name, as the native fn
-/// pointers they are installed with.
-pub(crate) fn jit_string_static_fns() -> [(&'static str, crate::value::NativeFn); 2] {
-    [
-        ("fromCharCode", nf_string_from_char_code),
-        ("fromCodePoint", nf_string_from_code_point),
-    ]
 }
 
 /// Named entry so the bytecode call cache can recognize and specialize ASCII string slicing.

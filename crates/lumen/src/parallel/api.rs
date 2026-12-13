@@ -610,17 +610,7 @@ pub(crate) fn drain(interp: &mut Interp, link: &Arc<Link>) {
         );
     }
     if terminal {
-        if interp
-            .host_mut::<Realm>()
-            .unwrap()
-            .tasks
-            .remove(&link.id)
-            .is_some()
-        {
-            let mut stats = interp.jit_stats.get();
-            stats += link.queues.lock().unwrap().jit_stats;
-            interp.jit_stats.set(stats);
-        }
+        interp.host_mut::<Realm>().unwrap().tasks.remove(&link.id);
     } else {
         arm(interp, link);
     }

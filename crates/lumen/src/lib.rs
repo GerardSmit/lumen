@@ -62,7 +62,6 @@ mod host;
 mod interpreter;
 #[cfg(feature = "intl")]
 mod intl;
-mod jit_ir;
 mod jstr;
 #[cfg(feature = "compiler")]
 mod lexer;
@@ -192,68 +191,7 @@ pub(crate) fn host_now_ms() -> Option<f64> {
 
 pub use lumen_os::jitmem::{install_native_backend as install_native_jit_backend, NativeBackend};
 
-/// Native code lifetime notification. The name is borrowed only during the callback.
-pub struct JitCodeEvent<'a> {
-    pub name: &'a str,
-    pub start: usize,
-    pub length: usize,
-    pub loaded: bool,
-}
-static JIT_CODE_HOOK: std::sync::OnceLock<fn(JitCodeEvent<'_>)> = std::sync::OnceLock::new();
-
-/// Install once before creating realms. Called on each realm's owner thread, outside IRQs.
-pub fn set_jit_code_hook(hook: fn(JitCodeEvent<'_>)) -> Result<(), fn(JitCodeEvent<'_>)> {
-    JIT_CODE_HOOK.set(hook)
-}
-
-pub(crate) fn jit_code_event(event: JitCodeEvent<'_>) {
-    if let Some(hook) = JIT_CODE_HOOK.get() {
-        hook(event);
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct JitStats {
-    pub compiled_units: u64,
-    pub code_bytes: usize,
-    /// Native entries that returned to the interpreter; generated direct calls
-    /// inside one such entry are not counted separately.
-    pub executed_entries: u64,
-    pub compile_nanoseconds: u64,
-    pub failed_compilations: u64,
-    pub allocation_failures: u64,
-    /// Compiled units released to make room for new code (memory pressure).
-    pub evictions: u64,
-    pub evicted_bytes: usize,
-    /// Call sites compiled with the callee's body inlined (see `jit::build::inline_general`).
-    pub inlined_calls: u64,
-}
-
-#[cfg(feature = "bench")]
-#[derive(Clone, Copy, Debug)]
-pub struct JitCompilation {
-    pub function_index: Option<usize>,
-    pub bytecode_bytes: Option<usize>,
-    pub kind: &'static str,
-    pub op_count: usize,
-    pub native_bytes: usize,
-}
-
-impl core::ops::AddAssign for JitStats {
-    fn add_assign(&mut self, other: Self) {
-        self.compiled_units += other.compiled_units;
-        self.code_bytes += other.code_bytes;
-        self.executed_entries += other.executed_entries;
-        self.compile_nanoseconds += other.compile_nanoseconds;
-        self.failed_compilations += other.failed_compilations;
-        self.allocation_failures += other.allocation_failures;
-        self.evictions += other.evictions;
-        self.evicted_bytes += other.evicted_bytes;
-        self.inlined_calls += other.inlined_calls;
-    }
-}
-
-/// Owner-local JIT policy, independent of process environment variables.
+/// Owner-local JIT policy of the shared loop (see [`Engine::set_jit_mode`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum JitMode {
     Disabled,
@@ -520,17 +458,6 @@ pub fn release_unused_heap() -> usize {
     released.slack_bytes + released.slab_bytes
 }
 
-/// Evict native code while retaining bytecode and realm state.
-///
-/// # Safety
-/// All engines on the calling thread must be idle, with no executing or suspended
-/// native frames or retained raw entry pointers. See the code-cache hook.
-pub unsafe fn evict_quiescent_jit_code() -> usize {
-    let evicted = unsafe { bytecode::jit::evict_quiescent_code() };
-    collect_quiescent_realms();
-    evicted
-}
-
 /// Collect retired realm cycles while other engines remain alive on this driver.
 /// Every engine must be idle: no suspended JS evaluation, callback, or borrowed
 /// object. Live engines and external value handles stay roots. Embedders that
@@ -588,7 +515,6 @@ fn release_thread_realm_roots() {
 /// After the final collection, free the allocations that dead `Weak` registry entries pin.
 fn release_thread_dead_weaks() {
     value::scope_registry_prune();
-    bytecode::jit::prune_dead_chunks();
 }
 
 thread_local! {
@@ -642,35 +568,11 @@ impl Engine {
         self.interp.classic_script_context = previous;
         result
     }
-    /// Select before evaluating scripts; existing chunks may retain native code.
+    /// The JIT policy of the shared loop for this engine's JS: `Disabled` never compiles,
+    /// `Eager` compiles every function on first entry, `Hot` follows the process default
+    /// (`LUMEN_VM_JIT`). Select it before evaluating scripts.
     pub fn set_jit_mode(&mut self, mode: JitMode) {
         self.interp.jit_mode = mode;
-    }
-    /// Compile hot code on a background thread while the interpreter keeps running it (also
-    /// `LUMEN_JIT_BACKGROUND=1`). Off by default; `JitMode::Eager` always compiles in place.
-    pub fn set_jit_background(&mut self, on: bool) {
-        self.interp.jit_background = on;
-    }
-    /// Select compact (16) or measured hot (64) native code alignment for future compilations.
-    /// Existing code remains valid; extra padding stays subject to the host arena budget.
-    pub fn set_jit_alignment(&mut self, alignment: usize) -> bool {
-        if !matches!(alignment, 16 | 64) {
-            return false;
-        }
-        self.interp.jit_alignment = alignment;
-        true
-    }
-    pub fn jit_stats(&self) -> JitStats {
-        self.interp.jit_stats.get()
-    }
-    /// Experimental native loop prefetches for future compilations; disabled by default.
-    pub fn set_jit_prefetch(&mut self, enabled: bool) {
-        self.interp.jit_prefetch = enabled;
-    }
-
-    #[cfg(feature = "bench")]
-    pub fn jit_compilations(&self) -> Vec<JitCompilation> {
-        self.interp.jit_compilations.borrow().clone()
     }
 
     /// Collect unreachable object/scope cycles between evaluations. External

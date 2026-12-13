@@ -1970,7 +1970,7 @@ pub fn set_builtin(obj: &Gc, key: &str, value: Value) {
     obj.borrow_mut().props.insert(key, Property::builtin(value));
 }
 
-// ----- layout facts for the optimizing tier's inline reads (`bytecode::jit::layout`) ---------
+// ----- layout facts for the JIT's inline reads (`bytecode::shared::emit::layout`) ------------
 
 /// Byte offset of a [`Property`]'s NaN-boxed value word.
 pub(crate) const PROPERTY_PACKED_OFFSET: usize = std::mem::offset_of!(Property, packed);

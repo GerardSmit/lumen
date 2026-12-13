@@ -5440,11 +5440,6 @@ impl Interp {
         Value::Obj(object)
     }
 
-    /// Native-code compilation and execution counters for this realm.
-    pub fn jit_stats(&self) -> crate::JitStats {
-        self.jit_stats.get()
-    }
-
     /// `JSON.parse(text)` through the realm's `JSON` object.
     pub fn json_parse(&mut self, text: &str) -> Result<Value, Value> {
         let g = self.global_object();
@@ -6655,7 +6650,6 @@ mod tests {
             engine.define_class::<NativeSingleProbeIndexed>();
             let result=native_eval(&mut engine,script).ok().expect("indexed reads preserve getters and proxies");
             outcomes.push(engine.ctx().coerce_string(&result).unwrap_or_else(|_|panic!("serialize indexed read result")));
-            if mode==crate::JitMode::Eager {assert!(engine.jit_stats().executed_entries>0);}
         }
         assert_eq!(outcomes[0],outcomes[1]);
         assert_eq!(outcomes[0].as_ref(),"[90112,2048,4096,2048,31,37,21,true,true,true,5,true]");
@@ -6686,7 +6680,6 @@ mod tests {
                 read(indexed,99)===undefined && indexed.lengthChecks===0
         "#).ok().expect("hot native indexed reads execute");
         assert!(matches!(result, Value::Bool(true)));
-        assert!(engine.jit_stats().executed_entries > 0);
     }
 
     #[test]

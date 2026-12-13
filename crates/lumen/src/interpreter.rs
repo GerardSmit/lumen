@@ -40,12 +40,6 @@ pub struct AgentChannels {
 /// Process-global backing store for SharedArrayBuffer memory, keyed by a unique id so it can be
 /// shared across agent threads (each agent runs its own single-threaded `Interp`).
 pub type SharedMem = Arc<Mutex<Vec<u8>>>;
-/// Owner-thread lease for the short inlined atomic sequence. The guard drops before
-/// its Arc; this keeps both the mutex and its backing allocation at stable addresses.
-pub(crate) struct AtomicLease {
-    pub(crate) _guard: std::sync::MutexGuard<'static, Vec<u8>>,
-    pub(crate) _memory: SharedMem,
-}
 /// An opaque, thread-safe shared-memory capability. Only a context that already owns a
 /// genuine SharedArrayBuffer can export one; importing it aliases that exact backing store.
 #[derive(Clone)]
@@ -275,9 +269,8 @@ pub type Env = Rc<RefCell<Scope>>;
 /// V8's wording for a property read on `null`/`undefined`, which code in the wild matches on
 /// (`/Cannot read properties of null/`). The key is named when it is already a primitive; a key
 /// that would need coercion is left out, since ToObject(base) throws before ToPropertyKey runs.
-/// Bumped by every collection (on any thread): compiled code that caches an object's address
-/// across operations that may collect but run no JS (see `jit::build`'s DataView sites) checks
-/// it did not change, as a freed object's address can be reused.
+/// Bumped by every collection (on any thread): host-object tracers receive it to tell one
+/// collection from the next, as a freed object's address can be reused.
 pub(crate) static GC_EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 impl Interp {
@@ -1302,26 +1295,8 @@ pub struct Interp {
     /// code tests it.
     #[cfg(feature = "profiler")]
     pub(crate) call_trace: Option<Box<crate::calltrace::CallTrace>>,
-    /// Newest pending JIT direct-call record (a `jit::JitFrame` on a shadow stack; 0 = none):
-    /// frames native code called directly keep their `fn_frames` entry lazily, linked from
-    /// here, logically above every `fn_frames` entry. Push to `fn_frames` only after
-    /// `bytecode::jit::sync_frames`; read the whole stack through `jit::pending_frames` (or sync
-    /// first). See `bytecode/jit/call.rs`.
-    pub(crate) jit_frames: usize,
-    /// Lazy bounded shadow stack owned by this engine, shared only by its exclusive
-    /// coroutine handoffs. Compiled code loads it from its current frame.
-    pub(crate) jit_shadow: Option<Box<crate::bytecode::jit::Shadow>>,
-    pub(crate) jit_stats: std::cell::Cell<crate::JitStats>,
-    pub(crate) jit_evict: crate::bytecode::jit::EngineJit,
-    #[cfg(feature = "bench")]
-    pub(crate) jit_compilations: std::cell::RefCell<Vec<crate::JitCompilation>>,
+    /// The JIT policy of this engine's JS on the shared loop (`Engine::set_jit_mode`).
     pub(crate) jit_mode: crate::JitMode,
-    pub(crate) jit_alignment: usize,
-    /// Compile on the background JIT thread (see `bytecode::jit`'s `background`).
-    pub(crate) jit_background: bool,
-    pub(crate) jit_prefetch: bool,
-    pub(crate) atomic_intrinsics: [usize; 2],
-    pub(crate) jit_atomic_lease: Option<AtomicLease>,
     /// The innermost running native function's [`frames::NativeCtx`] (its address on the
     /// dispatcher's Rust stack; 0 = none), for the builtin frames of a stack trace.
     pub(crate) native_top: usize,
@@ -2230,18 +2205,7 @@ impl Interp {
             cpu_prof: None,
             #[cfg(feature = "profiler")]
             call_trace: None,
-            jit_frames: 0,
-            jit_shadow: None,
-            jit_stats: std::cell::Cell::new(crate::JitStats::default()),
-            jit_evict: crate::bytecode::jit::EngineJit::new(lumen_os::jitmem::exec_trim_generation()),
-            #[cfg(feature = "bench")]
-            jit_compilations: std::cell::RefCell::new(Vec::new()),
             jit_mode: crate::JitMode::Hot,
-            jit_alignment: 16,
-            jit_background: false,
-            jit_prefetch: false,
-            atomic_intrinsics: [0; 2],
-            jit_atomic_lease: None,
             native_top: 0,
             in_native_call: false,
             cur_site: frames::NO_SITE,
@@ -6716,7 +6680,6 @@ impl Interp {
             self.cpuprof_sample();
         }
         self.poll_interrupt()?;
-        crate::bytecode::jit::trim_check(self);
         self.check_heap(0)?;
         // Scope churn is tracked separately: call-heavy code can retire millions of scopes while
         // allocating few objects, and each dead weak registry entry pins its allocation.
@@ -8049,7 +8012,6 @@ impl Interp {
                 "interpreted functions are unavailable in the Aot profile",
             ));
         }
-        crate::bytecode::jit::sync_frames(self);
         self.fn_frames.push(FnFrame {
             fn_ptr: Gc::as_ptr(fn_obj) as usize,
             coro: self.cur_coro,

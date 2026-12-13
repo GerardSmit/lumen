@@ -850,7 +850,6 @@ impl Interp {
         let previous_site = self.cur_site;
         let previous_native_top = self.native_top;
         let previous_depth = self.depth;
-        let previous_jit_frames = self.jit_frames;
         let depth = self.fn_frames.len();
         if let Some(src) = src {
             self.push_script_frame(Rc::new(ScriptFrame { src, eval }));
@@ -866,19 +865,17 @@ impl Interp {
                 self.in_native_call = saved_in_native;
                 // A Rust panic can unwind through several interpreter calls without their
                 // ordinary frame-pop paths. Remove every frame created beneath this Script and
-                // restore the caller's raw native/JIT stack heads before resuming the panic.
+                // restore the caller's raw native stack head before resuming the panic.
                 self.fn_frames.truncate(depth);
                 self.cur_site = previous_site;
                 self.native_top = previous_native_top;
                 self.depth = previous_depth;
-                self.jit_frames = previous_jit_frames;
                 std::panic::resume_unwind(payload)
             }
         }
     }
 
     fn push_script_frame(&mut self, sf: Rc<ScriptFrame>) -> usize {
-        crate::bytecode::jit::sync_frames(self);
         let depth = self.fn_frames.len();
         self.fn_frames.push(FnFrame {
             fn_ptr: 0,
@@ -928,7 +925,6 @@ impl Interp {
                     }
                     _ => return None,
                 };
-                crate::bytecode::jit::sync_frames(self);
                 let depth = self.fn_frames.len();
                 let ptr = Gc::as_ptr(&g) as usize;
                 self.fn_frames.push(FnFrame {
@@ -1010,9 +1006,7 @@ impl Interp {
         let Some(limit) = self.stack_trace_limit() else {
             return Value::Undefined;
         };
-        // The pending records of directly called JIT frames go on top of `fn_frames`.
-        let pending = crate::bytecode::jit::pending_frames(self);
-        let frames: Vec<&FnFrame> = self.fn_frames.iter().chain(pending.iter()).collect();
+        let frames: Vec<&FnFrame> = self.fn_frames.iter().collect();
         let n = frames.len();
         let mut skipping = match skip {
             Some((p, must)) if must || frames.iter().any(|f| f.fn_ptr == p) => Some(p),

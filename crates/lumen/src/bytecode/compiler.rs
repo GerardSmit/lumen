@@ -1503,7 +1503,7 @@ fn compile_fresh_with(func: &Function, virt_ok: bool, escaped: &mut bool, force_
     c.classes.shrink_to_fit();
     c.cap_inits.shrink_to_fit();
     c.name_caches.shrink_to_fit();
-    Some(jit::track_chunk(Rc::new(Chunk {
+    Some(Rc::new(Chunk {
         debug_name: func.name.clone().unwrap_or_else(|| "<anonymous>".into()),
         ops: c.ops,
         consts: c.consts,
@@ -1525,9 +1525,6 @@ fn compile_fresh_with(func: &Function, virt_ok: bool, escaped: &mut bool, force_
             .map(|_| std::cell::OnceCell::new())
             .collect(),
         caches: crate::bytecode::PropCaches::new(c.caches),
-        jit: Default::default(),
-        #[cfg(feature = "bench")]
-        precompiled_origin: None,
         name_pins: std::cell::RefCell::new(vec![None; c.name_caches.len()]),
         name_paths: (0..c.name_caches.len())
             .map(|_| std::cell::RefCell::new(None))
@@ -1552,7 +1549,7 @@ fn compile_fresh_with(func: &Function, virt_ok: bool, escaped: &mut bool, force_
         inline_cbs: Default::default(),
         feedback_key: Default::default(),
         shared: Default::default(),
-    })))
+    }))
 }
 
 #[derive(Default)]

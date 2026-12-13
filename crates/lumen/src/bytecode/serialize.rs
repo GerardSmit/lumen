@@ -565,9 +565,6 @@ fn enc_chunk(
         activation_layout: _, // recomputed from cap_inits/env_this/names
         env_this,
         caches,
-        jit: _, // runtime state
-        #[cfg(feature = "bench")]
-            precompiled_origin: _, // measurement-only runtime state
         obj_maps,
         name_caches,
         name_chains: _,
@@ -843,9 +840,6 @@ fn dec_chunk(
         activation_layout,
         env_this,
         caches: super::PropCaches::new(n_caches),
-        jit: Default::default(),
-        #[cfg(feature = "bench")]
-        precompiled_origin: None,
         obj_maps: (0..n_obj_maps).map(|_| OnceCell::new()).collect(),
         name_pins: RefCell::new(vec![None; n_name_caches]),
         name_paths: (0..n_name_caches).map(|_| RefCell::new(None)).collect(),
@@ -1128,10 +1122,6 @@ impl LazyUnit {
                 .clone()
                 .unwrap_or_else(|| "<anonymous>".into());
         }
-        #[cfg(feature = "bench")]
-        {
-            chunk.precompiled_origin = Some((idx, len as usize));
-        }
         Ok(Some((chunk, trailer)))
     }
 }
@@ -1267,7 +1257,7 @@ pub(crate) fn take_precompiled(func: &Function) -> Option<Rc<Chunk>> {
     let unit = ast.chunks()?;
     let (chunk, trailer) = unit.chunk(&ast, idx).ok()??;
     ATTACHED.fetch_add(1, Relaxed);
-    let chunk = super::jit::track_chunk(Rc::new(chunk));
+    let chunk = Rc::new(chunk);
     #[cfg(feature = "compiler")]
     let _ = super::shared::image::attach(&chunk, trailer);
     #[cfg(not(feature = "compiler"))]

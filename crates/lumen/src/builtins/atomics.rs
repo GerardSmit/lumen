@@ -97,7 +97,6 @@ pub(super) fn install_atomics(it: &mut Interp) {
     fn add(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
         rmw(i, a, |o, v| o + v)
     }
-    it.atomic_intrinsics[0] = add as *const () as usize;
     it.def_method(&atomics, "add", 3, add);
     it.def_method(&atomics, "sub", 3, |i, _t, a| rmw(i, a, |o, v| o - v));
     it.def_method(&atomics, "and", 3, |i, _t, a| rmw(i, a, |o, v| o & v));
@@ -144,7 +143,6 @@ pub(super) fn install_atomics(it: &mut Interp) {
             Value::Num(old as f64)
         })
     }
-    it.atomic_intrinsics[1] = compare_exchange as *const () as usize;
     it.def_method(&atomics, "compareExchange", 4, compare_exchange);
     it.def_method(&atomics, "isLockFree", 1, |i, _t, a| {
         let n = ab(i.to_number(&arg(a, 0)))?;
