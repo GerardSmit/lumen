@@ -418,7 +418,7 @@ impl Translator<'_> {
             }
             Call => {
                 let Operand::Method(t) = ins.operand else { return Err("bad call operand".into()) };
-                if !self.p15_call(i, t)? {
+                if !self.devirt_default_equals(i, t)? && !self.p15_call(i, t)? {
                     self.call_site(t, super::objects::CallMode::Call)?
                 }
             }

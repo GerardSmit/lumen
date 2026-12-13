@@ -25,11 +25,13 @@ type R<T> = Result<T, Value>;
 #[derive(Default)]
 pub struct ObjRt {
     string_mt: Option<*const MethodTable>,
-    interned: HashMap<Vec<u16>, Value>,
+    pub(crate) interned: HashMap<Vec<u16>, Value>,
     type_objs: HashMap<TypeId, Value>,
     type_of_obj: HashMap<usize, TypeId>,
     /// The one RuntimeModule every type reports (reflection over modules is not supported).
     pub(crate) module_obj: Option<Value>,
+    /// The RuntimeMethodInfo of each method (by MethodId), so reflection returns one object per method.
+    pub(crate) method_infos: HashMap<u32, Value>,
 }
 
 // ---- field and element access ------------------------------------------------------------------

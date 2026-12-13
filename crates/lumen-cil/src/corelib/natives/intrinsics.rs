@@ -36,7 +36,11 @@ pub fn override_for(ty: &str, name: &str, key: &str) -> Option<NativeEntry> {
     if folded {
         return Some(fold_false);
     }
-    super::find(&format!("override {key}"))
+    super::find(&format!("override {key}")).or_else(|| {
+        let params = key.rsplit_once('(').map_or("", |(_, p)| p.trim_end_matches(')'));
+        let arity = if params.is_empty() { 0 } else { params.matches(',').count() + 1 };
+        super::find(&format!("override {ty}::{name}/{arity}"))
+    })
 }
 
 /// The `MethodTable*` of a managed type of the loaded framework.

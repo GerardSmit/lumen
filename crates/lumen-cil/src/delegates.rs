@@ -379,6 +379,22 @@ fn multicast_equals(rt: &mut Runtime, a: &[Value]) -> R<Value> {
     Ok(Value::bool(xi.len() == yi.len() && xi.iter().zip(&yi).all(|(p, q)| same_call(rt, p, q))))
 }
 
+/// The managed method a delegate (the last of a multicast delegate's invocation list) calls.
+pub fn delegate_method(rt: &mut Runtime, d: &Value) -> Option<MethodId> {
+    let items = invocation_items(rt, d);
+    let Value::Obj(g) = items.last()? else { return None };
+    let ty = unsafe { payload(g).type_id() };
+    let l = rt.delegate_layout(ty).ok()?;
+    let mut ptr = FnPtr::decode(ptr_of(&field_of(g, l.method_ptr)))?;
+    if ptr == FnPtr::Shuffle {
+        ptr = FnPtr::decode(ptr_of(&field_of(g, l.method_ptr_aux)))?;
+    }
+    match ptr {
+        FnPtr::Method(m) => Some(m),
+        _ => None,
+    }
+}
+
 fn single_target(rt: &mut Runtime, d: &Value) -> Value {
     let Value::Obj(g) = d else { return Value::Null };
     let ty = unsafe { payload(g).type_id() };
@@ -392,6 +408,11 @@ fn single_target(rt: &mut Runtime, d: &Value) -> Value {
 
 fn has_single_target(rt: &mut Runtime, a: &[Value]) -> R<Value> {
     Ok(Value::bool(invocation_items(rt, &a[0]).len() <= 1))
+}
+
+/// Delegate.Target of the last method of the invocation list.
+pub fn delegate_target(rt: &mut Runtime, d: &Value) -> Value {
+    get_target(rt, std::slice::from_ref(d)).unwrap_or_default()
 }
 
 fn get_target(rt: &mut Runtime, a: &[Value]) -> R<Value> {

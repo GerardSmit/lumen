@@ -97,7 +97,7 @@ fn type_name_of(rt: &mut Runtime, t: &Value) -> Result<crate::types::TypeId, Val
 
 /// The name CoreCLR reports for `t`: ``Namespace.List`1`` for a generic type, the same with the
 /// type arguments in brackets for an instantiation (`with_args`, as `ToString` prints them).
-fn clr_name(rt: &Runtime, t: crate::types::TypeId, with_args: bool) -> String {
+pub(crate) fn clr_name(rt: &Runtime, t: crate::types::TypeId, with_args: bool) -> String {
     clr_name_in(rt, t, with_args, false)
 }
 
@@ -156,7 +156,7 @@ fn assembly_of(rt: &Runtime, t: crate::types::TypeId) -> String {
 
 /// The part of a full name after the namespace and any enclosing type; a bracketed argument
 /// list or array suffix stays with it.
-fn simple_name(full: &str) -> &str {
+pub(crate) fn simple_name(full: &str) -> &str {
     let head_end = full.find('[').unwrap_or(full.len());
     let start = full[..head_end].rfind(['.', '+']).map_or(0, |i| i + 1);
     &full[start..]

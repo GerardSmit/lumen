@@ -322,7 +322,12 @@ impl Translator<'_> {
         match ins.opcode {
             Callvirt => {
                 let Operand::Method(t) = ins.operand else { return Err("bad callvirt operand".into()) };
-                self.call_site(t, CallMode::Callvirt)?
+                if self.devirt_equals == Some(i) {
+                    self.devirt_equals = None;
+                    self.compare_top(crate::extops::Cond::Eq)?;
+                } else {
+                    self.call_site(t, CallMode::Callvirt)?
+                }
             }
             Newobj => {
                 let Operand::Method(t) = ins.operand else { return Err("bad newobj operand".into()) };

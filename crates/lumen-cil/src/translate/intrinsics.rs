@@ -57,7 +57,7 @@ impl Translator<'_> {
         Ok(())
     }
 
-    fn compare_top(&mut self, c: Cond) -> Result<()> {
+    pub(super) fn compare_top(&mut self, c: Cond) -> Result<()> {
         let (_ey, y) = self.pop()?;
         let (_ex, x) = self.pop()?;
         let dst = self.push_slot(Kind::I4)?;

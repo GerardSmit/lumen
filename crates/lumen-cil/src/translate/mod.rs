@@ -115,6 +115,8 @@ struct Translator<'a> {
     async_body: bool,
     unhoisted: Vec<u8>,
     skip: usize,
+    /// The callvirt EqualityComparer<T>.Equals (instruction index) a preceding get_Default call was folded into.
+    devirt_equals: Option<usize>,
     homes: Vec<Home>,
     has_frame: bool,
     anchor: u8,
@@ -238,6 +240,7 @@ impl<'a> Translator<'a> {
             async_body,
             unhoisted,
             skip: 0,
+            devirt_equals: None,
             homes: Vec::new(),
             has_frame: false,
             anchor: anchor as u8,
