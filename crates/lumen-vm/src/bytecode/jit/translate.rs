@@ -8,7 +8,7 @@ use lumen_codegen::{
 use super::analyze::{self, Analysis, Assume, Kind, RegSet};
 use super::helpers::{self, arith_index};
 use super::layout::{layout, Layout};
-use super::{off, ExtJit, FloatMod, Int32Op, IntDivSpec, IntRound, JitSpec, Truth, EXIT_DONE, EXIT_SUSPEND, STATUS_SUSPEND};
+use super::{off, ExtJit, FloatMod, I32Op, Int32Op, IntDivSpec, IntRound, JitSpec, Truth, EXIT_DONE, EXIT_SUSPEND, STATUS_SUSPEND};
 use crate::bytecode::insn::Insn;
 use crate::bytecode::op::{ArithOp, CmpOp, Op, CMP_NEGATE};
 use crate::bytecode::{Lang, Proto};
@@ -1065,6 +1065,18 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.fb.jump(join, &[v]);
             self.fb.switch_to_block(next);
         }
+        if let Some(it) = L::JIT_I32 {
+            let is_i = self.is_tag(t, it);
+            let ib = self.fb.create_block();
+            let next = self.fb.create_block();
+            self.fb.brif(is_i, ib, &[], next, &[]);
+            self.fb.switch_to_block(ib);
+            let x = self.payload_i32(r);
+            let z = self.i32c(0);
+            let v = self.fb.icmp(IntCC::Ne, x, z);
+            self.fb.jump(join, &[v]);
+            self.fb.switch_to_block(next);
+        }
         let st = self.call_pc(helpers::h_truthy::<L> as helpers::H2<L> as usize, pc, Some(r as u32));
         self.throw_if_two(st, pc);
         self.fb.jump(join, &[st]);
@@ -1631,6 +1643,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                     let icc = icc(CmpOp::of(op).ok_or("cmp")?);
                     let join = self.fb.create_block();
                     let res = self.fb.append_block_param(join, Type::I32);
+                    self.i32_compare_split(a, y, icc, join);
                     let (fast, other) = self.int_pair_split(a, y);
                     self.fb.switch_to_block(fast);
                     let (xv, yv) = (self.int_unguarded(a), self.int_unguarded(y));
@@ -1644,36 +1657,23 @@ impl<L: Lang> Tr<'_, '_, L> {
                         let z = self.fb.fcmp(cc, xv, yv);
                         self.fb.jump(join, &[z]);
                         self.fb.switch_to_block(slow);
+                        self.eq_by_tags_split(a, y, op, join);
                     }
                     let st = self.cmp_helper(pc, a, y);
                     self.fb.jump(join, &[st]);
                     self.fb.switch_to_block(join);
                     res
                 } else if !self.unboxed_other(a) && !self.unboxed_other(y) {
-                    let (fast, slow) = self.num_pair_split(a, y);
                     let join = self.fb.create_block();
                     let res = self.fb.append_block_param(join, Type::I32);
+                    self.i32_compare_split(a, y, icc(CmpOp::of(op).ok_or("cmp")?), join);
+                    let (fast, slow) = self.num_pair_split(a, y);
                     self.fb.switch_to_block(fast);
                     let (xv, yv) = (self.num_unguarded(a), self.num_unguarded(y));
                     let z = self.fb.fcmp(cc, xv, yv);
                     self.fb.jump(join, &[z]);
                     self.fb.switch_to_block(slow);
-                    let both_boxed = self.kind(a) == Kind::Boxed && self.kind(y) == Kind::Boxed;
-                    if let (Some(eq), true, Op::JumpIfEq | Op::JumpIfNe) = (L::JIT_EQ, both_boxed, op) {
-                        let decided = self.fb.create_block();
-                        let e = self.fb.append_block_param(decided, Type::I32);
-                        let helper = self.fb.create_block();
-                        self.equal_by_tags(a, y, eq, decided, helper);
-                        self.fb.switch_to_block(decided);
-                        let t = if op == Op::JumpIfNe {
-                            let one = self.i32c(1);
-                            self.fb.binary(BinaryOp::Bxor, e, one)
-                        } else {
-                            e
-                        };
-                        self.fb.jump(join, &[t]);
-                        self.fb.switch_to_block(helper);
-                    }
+                    self.eq_by_tags_split(a, y, op, join);
                     let st = self.cmp_helper(pc, a, y);
                     self.fb.jump(join, &[st]);
                     self.fb.switch_to_block(join);
@@ -2387,8 +2387,172 @@ impl<L: Lang> Tr<'_, '_, L> {
             ExtJit::Int64 { op, dst, x, y } => self.int64(pc, insn, op, dst as usize, x as usize, y as usize)?,
             ExtJit::ToNum { dst, src } => self.to_num(pc, insn, dst as usize, src as usize)?,
             ExtJit::Move { dst, src, deny } => self.ext_move(pc, insn, dst as usize, src as usize, deny)?,
+            ExtJit::I32 { op, dst, x, y, leaf } => self.i32_op(pc, insn, op, dst as usize, x as usize, y as usize, leaf)?,
         }
         Ok(())
+    }
+
+    /// The `i32` payload of boxed register `r`.
+    fn payload_i32(&mut self, r: usize) -> V {
+        let s = self.slots();
+        self.fb.load(MemKind::I32, s, Self::roff(r) + PAYLOAD)
+    }
+
+    /// An [`ExtJit::I32`]: inline when both registers hold 32-bit integers, else the leaf, else
+    /// the extension op's helper.
+    #[allow(clippy::too_many_arguments)]
+    fn i32_op(&mut self, pc: usize, insn: &Insn, op: I32Op, dst: usize, x: usize, y: usize, leaf: Option<super::ExtLeaf>) -> Result<(), String> {
+        let Some(tag) = L::JIT_I32 else {
+            return self.i32_slow(pc, insn, dst, leaf);
+        };
+        if self.var(x).is_some() || self.var(y).is_some() {
+            return self.i32_slow(pc, insn, dst, leaf);
+        }
+        self.boxed(dst)?;
+        let fast = self.fb.create_block();
+        let slow = self.fb.create_block();
+        let join = self.fb.create_block();
+        let tx = self.tag(x);
+        let ok_x = self.is_tag(tx, tag);
+        let ty = self.tag(y);
+        let ok_y = self.is_tag(ty, tag);
+        let ok = self.fb.binary(BinaryOp::Band, ok_x, ok_y);
+        self.fb.brif(ok, fast, &[], slow, &[]);
+        self.fb.switch_to_block(fast);
+        let a = self.payload_i32(x);
+        let b = self.payload_i32(y);
+        let z = match op {
+            I32Op::Div | I32Op::Rem | I32Op::DivUn | I32Op::RemUn => {
+                let zero = self.i32c(0);
+                let mut ok = self.fb.icmp(IntCC::Ne, b, zero);
+                if matches!(op, I32Op::Div | I32Op::Rem) {
+                    let min = self.i32c(i32::MIN as i64);
+                    let m1 = self.i32c(-1);
+                    let is_min = self.fb.icmp(IntCC::Eq, a, min);
+                    let is_m1 = self.fb.icmp(IntCC::Eq, b, m1);
+                    let both = self.fb.binary(BinaryOp::Band, is_min, is_m1);
+                    let one = self.i32c(1);
+                    let fine = self.fb.binary(BinaryOp::Bxor, both, one);
+                    ok = self.fb.binary(BinaryOp::Band, ok, fine);
+                }
+                let go = self.fb.create_block();
+                self.fb.brif(ok, go, &[], slow, &[]);
+                self.fb.switch_to_block(go);
+                let bop = match op {
+                    I32Op::Div => BinaryOp::Sdiv,
+                    I32Op::Rem => BinaryOp::Srem,
+                    I32Op::DivUn => BinaryOp::Udiv,
+                    _ => BinaryOp::Urem,
+                };
+                self.fb.binary(bop, a, b)
+            }
+            I32Op::Shl | I32Op::Shr | I32Op::ShrUn => {
+                let mask = self.i32c(31);
+                let n = self.fb.binary(BinaryOp::Band, b, mask);
+                let bop = match op {
+                    I32Op::Shl => BinaryOp::Ishl,
+                    I32Op::Shr => BinaryOp::Sshr,
+                    _ => BinaryOp::Ushr,
+                };
+                self.fb.binary(bop, a, n)
+            }
+            I32Op::Add | I32Op::Sub | I32Op::Mul | I32Op::And | I32Op::Or | I32Op::Xor => {
+                let bop = match op {
+                    I32Op::Add => BinaryOp::Iadd,
+                    I32Op::Sub => BinaryOp::Isub,
+                    I32Op::Mul => BinaryOp::Imul,
+                    I32Op::And => BinaryOp::Band,
+                    I32Op::Or => BinaryOp::Bor,
+                    _ => BinaryOp::Bxor,
+                };
+                self.fb.binary(bop, a, b)
+            }
+            _ => {
+                let cc = match op {
+                    I32Op::Eq => IntCC::Eq,
+                    I32Op::Ne => IntCC::Ne,
+                    I32Op::Lt => IntCC::Slt,
+                    I32Op::Le => IntCC::Sle,
+                    I32Op::Gt => IntCC::Sgt,
+                    I32Op::Ge => IntCC::Sge,
+                    I32Op::LtUn => IntCC::Ult,
+                    I32Op::LeUn => IntCC::Ule,
+                    I32Op::GtUn => IntCC::Ugt,
+                    _ => IntCC::Uge,
+                };
+                self.fb.icmp(cc, a, b)
+            }
+        };
+        self.raw_i32(dst, z, tag);
+        self.fb.jump(join, &[]);
+        self.fb.switch_to_block(slow);
+        self.i32_slow(pc, insn, dst, leaf)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
+        Ok(())
+    }
+
+    /// Overwrite boxed register `r` with the 32-bit integer `z` of tag `tag`, releasing what it
+    /// held first (the payload's upper half is the sign extension).
+    fn raw_i32(&mut self, r: usize, z: V, tag: u8) {
+        self.drop_reg(r);
+        let w = self.fb.convert(ConvOp::Sext, Type::I64, z);
+        let s = self.slots();
+        self.fb.store(MemKind::I64, s, w, Self::roff(r) + PAYLOAD);
+        self.store_tag(r, tag);
+    }
+
+    /// The slow path of an [`ExtJit::I32`]: its leaf, else the helper.
+    fn i32_slow(&mut self, pc: usize, insn: &Insn, dst: usize, leaf: Option<super::ExtLeaf>) -> Result<(), String> {
+        match leaf {
+            Some(l) => self.ext_leaf(pc, insn, Some((dst as u8, 1)), l),
+            None => self.ext_call(pc, insn, Some((dst as u8, 1)), None),
+        }
+    }
+
+    /// With `Lang::JIT_I32` and both `x` and `y` boxed: jump to `join` with `x cc y` (I32 0 / 1)
+    /// when both hold 32-bit integers; the current block continues with every other case.
+    fn i32_compare_split(&mut self, x: usize, y: usize, cc: IntCC, join: Block) {
+        let Some(tag) = L::JIT_I32 else { return };
+        if self.var(x).is_some() || self.var(y).is_some() {
+            return;
+        }
+        let tx = self.tag(x);
+        let ok_x = self.is_tag(tx, tag);
+        let ty = self.tag(y);
+        let ok_y = self.is_tag(ty, tag);
+        let ok = self.fb.binary(BinaryOp::Band, ok_x, ok_y);
+        let fast = self.fb.create_block();
+        let other = self.fb.create_block();
+        self.fb.brif(ok, fast, &[], other, &[]);
+        self.fb.switch_to_block(fast);
+        let (a, b) = (self.payload_i32(x), self.payload_i32(y));
+        let z = self.fb.icmp(cc, a, b);
+        self.fb.jump(join, &[z]);
+        self.fb.switch_to_block(other);
+    }
+
+    /// With `Lang::JIT_EQ`, for a `JumpIfEq` / `JumpIfNe` (`op`) of two boxed registers: jump to
+    /// `join` with the condition (I32 0 / 1) when the tags decide it; the current block continues
+    /// with the pairs they do not.
+    fn eq_by_tags_split(&mut self, x: usize, y: usize, op: Op, join: Block) {
+        let both_boxed = self.kind(x) == Kind::Boxed && self.kind(y) == Kind::Boxed;
+        let (Some(eq), true, Op::JumpIfEq | Op::JumpIfNe) = (L::JIT_EQ, both_boxed, op) else { return };
+        let decided = self.fb.create_block();
+        let e = self.fb.append_block_param(decided, Type::I32);
+        let helper = self.fb.create_block();
+        self.equal_by_tags(x, y, eq, decided, helper);
+        self.fb.switch_to_block(decided);
+        let t = if op == Op::JumpIfNe {
+            let one = self.i32c(1);
+            self.fb.binary(BinaryOp::Bxor, e, one)
+        } else {
+            e
+        };
+        self.fb.jump(join, &[t]);
+        self.fb.switch_to_block(helper);
     }
 
     /// An [`ExtJit::Int64`]: inline for two unboxed integers, else the extension op's helper.
@@ -2495,12 +2659,27 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.store_num(dst, v)?;
         self.fb.jump(join, &[]);
         self.fb.switch_to_block(other);
-        self.fb.brif(is_int, int, &[], slow, &[]);
+        let not_int = match L::JIT_I32 {
+            Some(_) => self.fb.create_block(),
+            None => slow,
+        };
+        self.fb.brif(is_int, int, &[], not_int, &[]);
         self.fb.switch_to_block(int);
         let i = self.payload_i64(src);
         let v = self.fb.convert(ConvOp::FromSint, Type::F64, i);
         self.store_num(dst, v)?;
         self.fb.jump(join, &[]);
+        if let Some(it) = L::JIT_I32 {
+            self.fb.switch_to_block(not_int);
+            let is_i32 = self.is_tag(t, it);
+            let i32b = self.fb.create_block();
+            self.fb.brif(is_i32, i32b, &[], slow, &[]);
+            self.fb.switch_to_block(i32b);
+            let i = self.payload_i32(src);
+            let v = self.fb.convert(ConvOp::FromSint, Type::F64, i);
+            self.store_num(dst, v)?;
+            self.fb.jump(join, &[]);
+        }
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
         self.ext_call_into(pc, insn, dst)?;

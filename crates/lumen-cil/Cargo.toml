@@ -13,6 +13,10 @@ doctest = false
 name = "lumen-cil"
 path = "src/main.rs"
 
+[[bench]]
+name = "jit"
+harness = false
+
 [lints]
 workspace = true
 

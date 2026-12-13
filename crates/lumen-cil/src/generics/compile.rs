@@ -65,5 +65,14 @@ pub fn proto_for(rt: &mut Runtime, m: MethodId) -> Result<(Rc<Proto<Runtime>>, V
         }
         Some((overrides, CilProto { method: base.data.method, lookups: Vec::new(), eh: base.data.eh.clone() }))
     });
+    // A variant starts with fresh JIT state: it takes the base's hints (`crate::jit::prepare`).
+    if !Rc::ptr_eq(&variant, &base) {
+        if variant.param_guards().is_empty() && !base.param_guards().is_empty() {
+            variant.set_param_guards(base.param_guards());
+        }
+        if base.native_requested() && !variant.native_requested() {
+            variant.request_native();
+        }
+    }
     Ok((variant, upvals))
 }

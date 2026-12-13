@@ -2,8 +2,11 @@
 //! hash under `<target dir>/cil-eh/`) run on the `lumen-cil` binary or in-process with a debugger
 //! attached. Without a `dotnet` SDK and a cached build the tests do nothing.
 
+#[path = "support/dotnet.rs"]
+mod dotnet;
+
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use lumen_cil::metadata::Universe;
@@ -11,42 +14,8 @@ use lumen_cil::{Runtime, Value};
 use lumen_vm::bytecode::debug::{trace, Action, Debugger, Event};
 use lumen_vm::bytecode::Thread;
 
-fn cache_root() -> PathBuf {
-    let exe = std::env::current_exe().expect("test exe");
-    exe.ancestors().nth(3).expect("target dir").join("cil-eh")
-}
-
-fn hash(s: &str) -> String {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for b in s.bytes() {
-        h = (h ^ b as u64).wrapping_mul(0x100000001b3);
-    }
-    format!("{h:016x}")
-}
-
 fn build(src: &str) -> Option<PathBuf> {
-    let csproj = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/Prog.csproj")).ok()?;
-    let dir = cache_root().join(hash(&format!("{src}\0{csproj}")));
-    let dll = dir.join("out/app.dll");
-    if dll.exists() {
-        return Some(dll);
-    }
-    let proj = dir.join("proj");
-    std::fs::create_dir_all(&proj).ok()?;
-    let file = proj.join("Program.cs");
-    std::fs::write(&file, src).ok()?;
-    std::fs::write(proj.join("app.csproj"), csproj.replace("<OutputType>Exe</OutputType>", "<OutputType>Exe</OutputType><AssemblyName>app</AssemblyName>")).ok()?;
-    let status = Command::new("dotnet")
-        .args(["build", "-c", "Release", "-o"])
-        .arg(dir.join("out"))
-        .args(["--nologo", "-v:q"])
-        .arg(format!("-p:Src={}", file.display()))
-        .current_dir(&proj)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .ok()?;
-    (status.success() && dll.exists()).then_some(dll)
+    dotnet::build("cil-eh", src)
 }
 
 struct Run {
