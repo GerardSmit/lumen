@@ -519,7 +519,12 @@ pub const LDFTN_NATIVE: u8 = TAG_NATIVE as u8;
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::path::Path;
+
     use super::*;
+    use crate::heap::NativeFn;
+    use crate::metadata::Universe;
 
     #[test]
     fn function_pointers_round_trip() {
@@ -528,5 +533,121 @@ mod tests {
         }
         assert_eq!(FnPtr::decode(0), None);
         assert_ne!(FnPtr::Method(MethodId(0)).encode(), 0);
+    }
+
+    fn n_add(_: &mut Runtime, a: &[Value]) -> R<Value> {
+        Ok(Value::i4(a[0].as_i4().unwrap_or(0) + a[1].as_i4().unwrap_or(0)))
+    }
+
+    fn n_one(rt: &mut Runtime, _: &[Value]) -> R<Value> {
+        rt.write_out("one\n");
+        Ok(Value::i4(1))
+    }
+
+    fn n_two(rt: &mut Runtime, _: &[Value]) -> R<Value> {
+        rt.write_out("two\n");
+        Ok(Value::i4(2))
+    }
+
+    fn n_closed(rt: &mut Runtime, a: &[Value]) -> R<Value> {
+        rt.write_out(&format!("closed over {:?} with {}\n", a[0], a.len() - 1));
+        Ok(Value::Null)
+    }
+
+    fn native(rt: &mut Runtime, f: NativeEntry) -> i64 {
+        let v = Value::Func(alloc(NO_TYPE, ObjData::Native(NativeFn { f, name: "t".into() })));
+        rt.native_fnptr(v).encode()
+    }
+
+    /// A runtime that can see CoreLib (the tests need an installed .NET), and what it printed.
+    fn rt_with_corelib() -> Option<(Runtime, Rc<RefCell<String>>, TypeId)> {
+        let mut rt = Runtime::new(Universe::new());
+        rt.ts.universe.configure_for(Path::new("app.dll"));
+        let action = rt.ts.type_named("System", "Action")?;
+        let out = Rc::new(RefCell::new(String::new()));
+        let sink = out.clone();
+        rt.capture_output(Box::new(move |s| sink.borrow_mut().push_str(s)));
+        Some((rt, out, action))
+    }
+
+    fn skipped() {
+        eprintln!("skipped: no .NET framework found");
+    }
+
+    fn call(rt: &mut Runtime, f: &Value, args: &[Value]) -> R<Value> {
+        let th = rt.th;
+        // SAFETY: the main thread, not running.
+        lumen_vm::bytecode::call1(rt, unsafe { &mut *th }, f.clone(), args)
+    }
+
+    #[test]
+    fn static_closed_and_null_delegates_invoke() {
+        let Some((mut rt, out, action)) = rt_with_corelib() else { return skipped() };
+        let add = native(&mut rt, n_add);
+        let d = new_delegate(&mut rt, action, Value::Null, add).unwrap();
+        assert_eq!(call(&mut rt, &d, &[Value::i4(3), Value::i4(4)]).unwrap().as_i4(), Some(7));
+
+        let closed = native(&mut rt, n_closed);
+        let target = Value::str("self");
+        let d = new_delegate(&mut rt, action, target, closed).unwrap();
+        call(&mut rt, &d, &[Value::i4(1), Value::i4(2)]).unwrap();
+        assert_eq!(&*out.borrow(), "closed over \"self\" with 2\n");
+
+        let err = call(&mut rt, &Value::Null, &[]).unwrap_err();
+        assert!(matches!(err, Value::Str(s) if s.contains("NullReference")));
+    }
+
+    #[test]
+    fn multicast_combines_removes_and_runs_in_order() {
+        let Some((mut rt, out, action)) = rt_with_corelib() else { return skipped() };
+        let (p1, p2) = (native(&mut rt, n_one), native(&mut rt, n_two));
+        let one = new_delegate(&mut rt, action, Value::Null, p1).unwrap();
+        let two = new_delegate(&mut rt, action, Value::Null, p2).unwrap();
+
+        let both = combine_impl(&mut rt, &[one.clone(), two.clone()]).unwrap();
+        assert_eq!(invocation_items(&mut rt, &both).len(), 2);
+        assert_eq!(has_single_target(&mut rt, &[both.clone()]).unwrap().as_i4(), Some(0));
+        assert_eq!(call(&mut rt, &both, &[]).unwrap().as_i4(), Some(2));
+        assert_eq!(&*out.borrow(), "one\ntwo\n");
+
+        let three = combine_impl(&mut rt, &[both.clone(), one.clone()]).unwrap();
+        assert_eq!(invocation_items(&mut rt, &three).len(), 3);
+        let flat = combine_impl(&mut rt, &[three.clone(), both.clone()]).unwrap();
+        assert_eq!(invocation_items(&mut rt, &flat).len(), 5);
+
+        let without_last_one = remove_impl(&mut rt, &[three.clone(), one.clone()]).unwrap();
+        let items = invocation_items(&mut rt, &without_last_one);
+        assert!(items.len() == 2 && same_call(&mut rt, &items[0], &one) && same_call(&mut rt, &items[1], &two));
+
+        let single = remove_impl(&mut rt, &[both.clone(), one.clone()]).unwrap();
+        assert!(same_call(&mut rt, &single, &two) && invocation_items(&mut rt, &single).len() == 1);
+        assert!(remove_impl(&mut rt, &[one.clone(), one.clone()]).unwrap().is_null());
+        let unchanged = remove_impl(&mut rt, &[both.clone(), Value::Null]).unwrap();
+        assert_eq!(unchanged.identity(), both.identity());
+
+        let same = combine_impl(&mut rt, &[one.clone(), two.clone()]).unwrap();
+        assert_eq!(multicast_equals(&mut rt, &[both.clone(), same]).unwrap().as_i4(), Some(1));
+        assert_eq!(multicast_equals(&mut rt, &[both.clone(), one.clone()]).unwrap().as_i4(), Some(0));
+        assert_eq!(try_get_at(&mut rt, &[both.clone(), Value::i4(1)]).unwrap().identity(), items_identity(&mut rt, &both, 1));
+        assert!(try_get_at(&mut rt, &[both, Value::i4(2)]).unwrap().is_null());
+    }
+
+    #[test]
+    fn the_runtime_constructor_fills_an_allocated_delegate() {
+        let Some((mut rt, out, action)) = rt_with_corelib() else { return skipped() };
+        let ctor = rt.ts.method_named(action, ".ctor", 2).expect("Action..ctor");
+        let begin = rt.ts.method_named(action, "BeginInvoke", 2).expect("Action.BeginInvoke");
+        let (ctor_fn, begin_fn) = (rt.method_value(ctor), rt.method_value(begin));
+        let (defaults, _) = rt.ts.instance_fields_by_name(action);
+        let this = Value::Obj(alloc_instance(action, defaults));
+        let one = native(&mut rt, n_one);
+        call(&mut rt, &ctor_fn, &[this.clone(), Value::Null, Value::NInt(one)]).unwrap();
+        call(&mut rt, &this, &[]).unwrap();
+        assert_eq!(&*out.borrow(), "one\n");
+        let err = call(&mut rt, &begin_fn, &[this, Value::Null, Value::Null]).unwrap_err();
+        assert!(matches!(err, Value::Str(s) if s.contains("PlatformNotSupported")));
+    }
+    fn items_identity(rt: &mut Runtime, d: &Value, i: usize) -> usize {
+        invocation_items(rt, d)[i].identity()
     }
 }

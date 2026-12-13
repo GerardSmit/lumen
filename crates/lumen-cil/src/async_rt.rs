@@ -228,6 +228,7 @@ impl Runtime {
     /// Run `f(args)` as a coroutine from the queue: a thread of managed code (`Thread.Start`).
     pub fn spawn(&mut self, f: Value, args: Vec<Value>) {
         self.enqueue(Box::new(move |rt| {
+            ensure_built(rt, &f)?;
             let co = lumen_vm::bytecode::coroutine(rt, f, &args)?;
             let op = Rc::new(AsyncOp { co: RefCell::new(co), task: RefCell::new(None), shape: None });
             match drive(rt, &op, Resume::Next(Value::Null)) {
@@ -291,9 +292,25 @@ fn resume(rt: &mut Runtime, op: &Rc<AsyncOp>, signal: Resume<Value>) -> R<()> {
     }
 }
 
+/// Translate a method value that has not run yet: a coroutine starts on a built closure.
+fn ensure_built(rt: &mut Runtime, f: &Value) -> R<()> {
+    if let Value::Func(g) = f {
+        if let ObjData::Method(m) = unsafe { &payload(g).data } {
+            if m.closure.get().is_none() {
+                let th = rt.th;
+                // SAFETY: `th` is the thread the caller runs on; the translation nests on it.
+                let c = rt.build_closure(unsafe { &mut *th }, m.method, m.body)?;
+                let _ = m.closure.set(c);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Start `body(args)` as an async method returning a `shape` task (the work of a call from sync
 /// code into an async method): run it inline up to its first wait.
 pub fn start(rt: &mut Runtime, body: Value, args: &[Value], shape: Shape) -> R<Value> {
+    ensure_built(rt, &body)?;
     let co = lumen_vm::bytecode::coroutine(rt, body, args)?;
     let op = Rc::new(AsyncOp { co: RefCell::new(co), task: RefCell::new(None), shape: Some(shape.clone()) });
     let tasks = rt.asy.tasks.clone();
@@ -428,12 +445,15 @@ impl CoreTasks {
     }
 
     fn task_type(rt: &mut Runtime, shape: &Shape) -> R<TypeId> {
-        Err(rt.exc(RtExc::InvalidProgram(format!(
-            "creating the {:?} an async method returns needs generic instantiation (P1-4)",
-            shape.ret
-        ))))
+        let value_task = matches!(&shape.ret, SigType::ValueType(_)) || matches!(&shape.ret, SigType::GenericInst { value_type: true, .. });
+        if value_task {
+            return Err(rt.exc(RtExc::InvalidProgram("an async method returning a ValueTask needs value types (P1-2)".into())));
+        }
+        if shape.has_result {
+            return Err(rt.exc(RtExc::InvalidProgram(format!("creating the {:?} an async method returns needs generic instantiation (P1-4)", shape.ret))));
+        }
+        core_type(rt, "System.Threading.Tasks", "Task")
     }
-
     fn new_task(rt: &mut Runtime, shape: &Shape) -> R<Value> {
         let ty = Self::task_type(rt, shape)?;
         let (defaults, _) = rt.ts.instance_fields_by_name(ty);
@@ -453,7 +473,7 @@ impl Tasks for CoreTasks {
         let t = Self::plain_task(rt, kind, awaited)?;
         if field(rt, &t, "m_stateFlags")?.as_i4().unwrap_or(0) & TASK_RAN_TO_COMPLETION == 0 {
             let aw = core_type(rt, "System.Runtime.CompilerServices", "TaskAwaiter")?;
-            call_named(rt, aw, "ValidateEnd", 1, &[t.clone()])?;
+            call_named(rt, aw, "ValidateEnd", 2, &[t.clone(), Value::i4(0)])?;
         }
         if kind.has_result() {
             field(rt, &t, "m_result")
@@ -488,8 +508,11 @@ impl Tasks for CoreTasks {
 
     fn set_result(&self, rt: &mut Runtime, task: &Value, shape: &Shape, v: Value) -> R<()> {
         let ty = type_of(rt, task)?;
-        let args: Vec<Value> = if shape.has_result { vec![task.clone(), v] } else { vec![task.clone(), Value::Null] };
-        call_named(rt, ty, "TrySetResult", 1, &args)?;
+        if shape.has_result {
+            call_named(rt, ty, "TrySetResult", 1, &[task.clone(), v])?;
+        } else {
+            call_named(rt, ty, "TrySetResult", 0, std::slice::from_ref(task))?;
+        }
         Ok(())
     }
 
