@@ -36,6 +36,9 @@ pub struct NativeFn {
 
 pub enum ObjData {
     Fields(Box<[Value]>),
+    /// A struct value (also a boxed struct): one value slot per instance field, a nested struct
+    /// in an object of its own. The `ty` of the object is the struct type.
+    Struct(Box<[Value]>),
     Method(MethodFn),
     Native(NativeFn),
     Cell(Value),
@@ -85,7 +88,7 @@ unsafe impl GcPayload for Obj {
 
     fn trace<V: Visitor<Self>>(&self, _from: usize, _limit: usize, v: &mut V) -> Option<usize> {
         match &self.data {
-            ObjData::Fields(f) => f.iter().for_each(|x| val(x, v)),
+            ObjData::Fields(f) | ObjData::Struct(f) => f.iter().for_each(|x| val(x, v)),
             ObjData::Method(m) => {
                 if let Some(c) = m.closure.get() {
                     c.upvals.iter().for_each(|x| val(x, v));
@@ -101,7 +104,7 @@ unsafe impl GcPayload for Obj {
 
     fn clear(&mut self) {
         match &mut self.data {
-            ObjData::Fields(f) => drop(std::mem::take(f)),
+            ObjData::Fields(f) | ObjData::Struct(f) => drop(std::mem::take(f)),
             ObjData::Method(m) => drop(m.closure.take()),
             ObjData::Native(_) => {}
             ObjData::Cell(x) => *x = Value::Null,
@@ -132,12 +135,6 @@ lumen_vm::thread_state! {
 #[inline]
 pub fn alloc(ty: TypeId, data: ObjData) -> Gc<Obj> {
     CilHeap::with(|s| s.heap.alloc_box(Obj::new(ty, data)))
-}
-
-/// An object of `ty` whose method table is `mt`.
-#[inline]
-pub fn alloc_typed(mt: *const MethodTable, ty: TypeId, data: ObjData) -> Gc<Obj> {
-    CilHeap::with(|s| s.heap.alloc_box(Obj::with_mt(mt, ty, data)))
 }
 
 /// A zero-initialised instance of `ty` with `slots` fields holding `defaults`.

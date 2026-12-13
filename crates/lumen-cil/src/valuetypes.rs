@@ -30,13 +30,12 @@ use lumen_vm::heap::Gc;
 use lumen_vm::bytecode::Insn;
 
 use crate::extops::{self, ind};
-use crate::heap::{alloc, alloc_typed, payload, Obj, ObjData, NO_TYPE};
+use crate::heap::{alloc, payload, Obj, ObjData, NO_TYPE};
 use crate::layout::Loc;
 use crate::metadata::AsmId;
 use crate::metadata::SigType;
 use crate::runtime::{RtExc, Runtime, VmThread};
-use crate::types::method_table::flags as mtf;
-use crate::types::{FieldId, MethodTable, TypeId, TypeKind, TypeSystem};
+use crate::types::{FieldId, TypeId, TypeKind, TypeSystem};
 use crate::value::{Value, W};
 
 #[derive(Debug)]
@@ -53,19 +52,17 @@ fn obj_mut(g: &Gc<Obj>) -> &mut Obj {
     unsafe { &mut *(**g).as_ptr() }
 }
 
-/// Whether `g` is an instance of a value type (a struct value or a boxed struct).
+/// Whether `g` is a struct value (or a boxed struct).
 #[inline]
 pub fn is_struct(g: &Gc<Obj>) -> bool {
-    // SAFETY: `payload` only reads the header words.
-    let o = unsafe { payload(g) };
-    // SAFETY: a non-null method table is a live record of the type system.
-    !o.mt.is_null() && unsafe { (*o.mt).flags } & (mtf::HAS_COMPONENT_SIZE | mtf::CATEGORY_MASK) == mtf::CATEGORY_VALUE_TYPE
+    // SAFETY: only the kind of the payload is read.
+    matches!(unsafe { payload(g) }.data, ObjData::Struct(_))
 }
 
 /// The address of slot `idx` of `g`, when the object stores value slots.
 pub fn slot_ptr(g: &Gc<Obj>, idx: usize) -> Option<*mut Value> {
     match &mut obj_mut(g).data {
-        ObjData::Fields(f) => f.get_mut(idx).map(|p| p as *mut Value),
+        ObjData::Struct(f) | ObjData::Fields(f) => f.get_mut(idx).map(|p| p as *mut Value),
         ObjData::Cell(v) => (idx == 0).then_some(v as *mut Value),
         // SAFETY: `idx` is in range and the borrowed storage outlives every object.
         ObjData::Slots(p, n) => (idx < *n).then(|| unsafe { p.add(idx) }),
@@ -75,9 +72,8 @@ pub fn slot_ptr(g: &Gc<Obj>, idx: usize) -> Option<*mut Value> {
 
 // ---- struct values ---------------------------------------------------------------------------
 
-pub fn new_struct(ts: &TypeSystem, t: TypeId, slots: Vec<Value>) -> Value {
-    let mt: *const MethodTable = &*ts.ty(t).mt;
-    Value::Obj(alloc_typed(mt, t, ObjData::Fields(slots.into_boxed_slice())))
+pub fn new_struct(t: TypeId, slots: Vec<Value>) -> Value {
+    Value::Obj(alloc(t, ObjData::Struct(slots.into_boxed_slice())))
 }
 
 impl TypeSystem {
@@ -91,7 +87,7 @@ impl TypeSystem {
     /// A zeroed instance of struct `t`.
     pub fn zero_struct(&mut self, t: TypeId) -> Value {
         let slots = self.instance_fields(t).into_iter().map(|(a, ty)| self.default_value(a, &ty)).collect();
-        new_struct(self, t, slots)
+        new_struct(t, slots)
     }
 
     /// The struct type a `ValueType` signature token names (`None` for enums and primitives).
@@ -141,10 +137,10 @@ pub fn own(v: &Value) -> Value {
 pub fn clone_struct(g: &Gc<Obj>) -> Gc<Obj> {
     let o = obj_mut(g);
     let data = match &o.data {
-        ObjData::Fields(f) => ObjData::Fields(f.iter().map(own).collect()),
-        _ => ObjData::Fields(Box::new([])),
+        ObjData::Struct(f) => ObjData::Struct(f.iter().map(own).collect()),
+        _ => ObjData::Struct(Box::new([])),
     };
-    alloc_typed(o.mt, o.ty, data)
+    alloc(o.ty, data)
 }
 
 /// `*dst = *src` for two structs of one type, keeping the identity of `dst` and of the structs
@@ -153,7 +149,7 @@ pub fn copy_into(dst: &Gc<Obj>, src: &Gc<Obj>) {
     if Gc::ptr_eq(dst, src) {
         return;
     }
-    let (ObjData::Fields(d), ObjData::Fields(s)) = (&mut obj_mut(dst).data, &obj_mut(src).data) else { return };
+    let (ObjData::Struct(d), ObjData::Struct(s)) =(&mut obj_mut(dst).data, &obj_mut(src).data) else { return };
     for (d, s) in d.iter_mut().zip(s.iter()) {
         assign(d, s);
     }
@@ -180,7 +176,7 @@ fn zero_like(v: &Value) -> Value {
 }
 
 pub fn zero_in_place(g: &Gc<Obj>) {
-    if let ObjData::Fields(f) = &mut obj_mut(g).data {
+    if let ObjData::Struct(f) = &mut obj_mut(g).data {
         for s in f.iter_mut() {
             match s {
                 Value::Obj(n) if is_struct(n) => zero_in_place(&n.clone()),
@@ -415,7 +411,7 @@ pub fn read_struct(ts: &mut TypeSystem, t: TypeId, addr: usize) -> PResult<Value
     for f in &l.fields {
         slots.push(read_loc(ts, f.loc, addr + f.offset as usize)?);
     }
-    Ok(new_struct(ts, t, slots))
+    Ok(new_struct(t, slots))
 }
 
 fn write_loc(ts: &mut TypeSystem, loc: Loc, addr: usize, v: &Value) -> PResult<()> {
@@ -429,7 +425,7 @@ fn write_loc(ts: &mut TypeSystem, loc: Loc, addr: usize, v: &Value) -> PResult<(
 pub fn write_struct(ts: &mut TypeSystem, t: TypeId, addr: usize, v: &Value) -> PResult<()> {
     let l = ts.layout_of(t).map_err(|_| PtrError::Invalid("a struct without a layout"))?;
     let Value::Obj(g) = v else { return Err(PtrError::Invalid("a struct operand is not a struct")) };
-    let ObjData::Fields(slots) = &obj_mut(g).data else { return Err(PtrError::Invalid("a struct operand is not a struct")) };
+    let ObjData::Struct(slots) = &obj_mut(g).data else { return Err(PtrError::Invalid("a struct operand is not a struct")) };
     for (f, s) in l.fields.iter().zip(slots.iter()) {
         write_loc(ts, f.loc, addr + f.offset as usize, s)?;
     }
