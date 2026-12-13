@@ -179,6 +179,12 @@ pub const ASYNC_START: u8 = 228;
 pub const ASYNC_RET: u8 = 229;
 pub const ASYNC_CALL: u8 = 230;
 
+/// Interior-pointer pinning (see `docs/languages/csharp.md`): `XFER A B` copies the objects held
+/// by the pin registers `R(A)..R(A+B)` to the transfer list; `ADOPT A` moves the transfer list
+/// into pin register `R(A)` (one object, or an `object[]` of them).
+pub const XFER: u8 = 240;
+pub const ADOPT: u8 = 241;
+
 /// The debugger's trap (only in debugging twins; `lumen_vm::bytecode::debug::trap_op`).
 pub const TRAP: u8 = 254;
 
@@ -267,6 +273,8 @@ pub const fn name(op: u8) -> Option<&'static str> {
         EH_ENTER => "EhEnter",
         ENDFINALLY => "EndFinally",
         ENDFILTER => "EndFilter",
+        XFER => "Xfer",
+        ADOPT => "Adopt",
         TRAP => "Trap",
         _ => return None,
     })

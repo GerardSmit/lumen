@@ -28,6 +28,8 @@ pub struct ObjRt {
     interned: HashMap<Vec<u16>, Value>,
     type_objs: HashMap<TypeId, Value>,
     type_of_obj: HashMap<usize, TypeId>,
+    /// Objects a returning method keeps alive for its caller (see [`Runtime::pin_op`]).
+    transfer: Vec<Gc<Obj>>,
 }
 
 // ---- field and element access ------------------------------------------------------------------
@@ -168,6 +170,34 @@ impl Runtime {
 
     pub(crate) fn null_ref<T>(&mut self) -> R<T> {
         Err(self.exc(RtExc::NullReference))
+    }
+
+    /// `XFER` and `ADOPT`: interior pointers keep their base object alive through pin registers
+    /// of the frame that formed them; a method that can return such a pointer hands its pins to
+    /// the caller, which adopts them into a pin register of its own.
+    pub(crate) fn pin_op(&mut self, th: &mut VmThread, i: Insn, base: usize) -> R<()> {
+        let a = base + i.a();
+        if i.opcode() == crate::extops::XFER {
+            for k in 0..i.b() {
+                if let Value::Obj(g) = th.slot(a + k) {
+                    self.objs.transfer.push(g.clone());
+                }
+            }
+            return Ok(());
+        }
+        match self.objs.transfer.len() {
+            0 => {}
+            1 => {
+                let g = self.objs.transfer.pop().expect("one pin");
+                th.set_slot(a, Value::Obj(g));
+            }
+            _ => {
+                let items: Vec<Value> = self.objs.transfer.drain(..).map(Value::Obj).collect();
+                let arr = self.new_object_array(&items)?;
+                th.set_slot(a, arr);
+            }
+        }
+        Ok(())
     }
 
     // ---- allocation ---------------------------------------------------------------------------

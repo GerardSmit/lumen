@@ -199,6 +199,11 @@ impl TypeSystem {
         self.known_type(prim_type_name(p))
     }
 
+    /// Whether `t` is a `ref struct`: it may hold a managed pointer.
+    pub fn is_byref_like(&self, t: TypeId) -> bool {
+        self.ty(t).def.is_some_and(|d| self.universe.get(d.asm).is_byref_like(d.rid))
+    }
+
     pub fn is_value_type(&self, t: TypeId) -> bool {
         matches!(self.ty(t).kind, TypeKind::Struct | TypeKind::Enum | TypeKind::Primitive(_))
     }

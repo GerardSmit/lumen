@@ -94,7 +94,8 @@ impl Translator<'_> {
                 self.last_def = None;
             }
             (MARSHAL, "GetArrayDataReference") if targs.len() == 1 => {
-                let (_e, arr) = self.pop()?;
+                let (e, arr) = self.pop()?;
+                self.pin(e, arr);
                 let dst = self.push_slot(Kind::Ptr)?;
                 self.ext2(extops::ADDR, dst, arr, 0, field_aux(16, Store::NInt, false).ok_or("array data offset")?);
             }

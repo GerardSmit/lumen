@@ -248,3 +248,5 @@ valuetypes/struct_unwind.cs pass
 valuetypes/unsafe_locals.cs pass
 valuetypes/struct_equals_nullable.cs pass
 p1objects/format_boxed.cs pass
+p1objects/mixed_copies.cs pass
+p1objects/format_boxed.cs pass

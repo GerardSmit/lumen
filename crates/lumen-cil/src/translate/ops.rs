@@ -81,7 +81,7 @@ impl Translator<'_> {
             let asm = self.rt.ts.universe.get(asm_id).clone();
             let body = IlBody::decode(&asm, rid)?.ok_or("filter of a method without a body")?;
             let fname = format!("{name}#filter{k}");
-            let mut t = Translator::new(&mut *self.rt, self.mid, asm_id, body, &fname, self.g.args.clone(), Some(range), false)?;
+            let mut t = Translator::new(&mut *self.rt, self.mid, asm_id, body, &fname, self.g.args.clone(), Some(range), false, 0)?;
             t.run()?;
             if t.g.uses_ctx {
                 return Err(format!("filter of a shared instantiation: {NEEDS_EXACT}"));
@@ -430,9 +430,11 @@ impl Translator<'_> {
                         return Err(format!("return of {:?} from a method returning {:?}", e.kind, self.ret_kind));
                     }
                     let r = if e.kind == Kind::Val { self.return_struct(r)? } else { r };
+                    self.pin_xfer();
                     self.frame_end();
                     self.b.abc(Op::Return, r, 2, 0);
                 } else {
+                    self.pin_xfer();
                     self.frame_end();
                     self.b.abc(Op::Return, 0, 1, 0);
                 }

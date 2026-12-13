@@ -65,9 +65,10 @@ pub fn translate_in(rt: &mut Runtime, method: MethodId, args: GenericArgs) -> Re
     let asm = rt.ts.universe.get(asm_id).clone();
     IlBody::decode(&asm, rid)?.ok_or_else(|| format!("{name} has no IL body"))?;
     let mut force_frame = false;
+    let mut pin_hint = 0usize;
     loop {
         let body = IlBody::decode(&asm, rid)?.ok_or_else(|| format!("{name} has no IL body"))?;
-        let mut t = Translator::new(rt, method, asm_id, body, &name, args.clone(), None, force_frame)?;
+        let mut t = Translator::new(rt, method, asm_id, body, &name, args.clone(), None, force_frame, pin_hint)?;
         match t.run() {
             Err(e) if e.contains(valuetypes::NEEDS_FRAME) && !force_frame => {
                 force_frame = true;
@@ -75,6 +76,10 @@ pub fn translate_in(rt: &mut Runtime, method: MethodId, args: GenericArgs) -> Re
             }
             Err(e) => return Err(e),
             Ok(()) => {}
+        }
+        if t.pins_needed > pin_hint {
+            pin_hint = t.pins_needed;
+            continue;
         }
         let filters = t.build_filters(&name)?;
         return t.finish(&name, filters);
@@ -117,6 +122,14 @@ struct Translator<'a> {
     skip: usize,
     homes: Vec<Home>,
     has_frame: bool,
+    /// Registers that keep the base objects of interior pointers alive (see `pin`).
+    pin_base: usize,
+    pin_hint: usize,
+    pins_used: usize,
+    pins_needed: usize,
+    /// Whether a pointer into one of this method's objects can leave it (a `ref` or `ref struct`
+    /// result or `this`).
+    transfers: bool,
     anchor: u8,
     block_size: u32,
     block_refs: Vec<u32>,
@@ -155,7 +168,7 @@ fn kind_of(rt: &mut Runtime, asm: AsmId, t: &SigType) -> Result<Kind> {
 impl<'a> Translator<'a> {
     /// `filter`: translate only the instructions `[start, end)` of a filter block, as a proto
     /// taking the frame's arguments and locals and then the exception.
-    fn new(rt: &'a mut Runtime, mid: MethodId, asm: AsmId, mut body: IlBody, name: &str, args: GenericArgs, filter: Option<(usize, usize)>, force_frame: bool) -> Result<Self> {
+    fn new(rt: &'a mut Runtime, mid: MethodId, asm: AsmId, mut body: IlBody, name: &str, args: GenericArgs, filter: Option<(usize, usize)>, force_frame: bool, pin_hint: usize) -> Result<Self> {
         let md = rt.ts.method(mid);
         let sig = std::rc::Rc::new(crate::generics::subst_method_sig(&md.sig, &args));
         body.locals = body.locals.iter().map(|l| crate::generics::subst(l, &args)).collect();
@@ -185,7 +198,9 @@ impl<'a> Translator<'a> {
         let nargs = arg_kinds.len();
         let scan = valuetypes::scan(&body, nargs);
         let anchor = nargs + local_kinds.len();
-        let s = anchor + 1;
+        let pin_hint = if filter.is_some() { 0 } else { pin_hint };
+        let pin_base = anchor + 1;
+        let s = pin_base + pin_hint;
         let eh = if filter.is_some() { eh::Eh::default() } else { eh::Eh::analyze(rt, asm, &body, s + body.max_stack as usize + 2)? };
         let w = s + body.max_stack as usize + 2 + eh.reg_count();        if w + 8 > MAX_FRAME {
             return Err(format!("{name}: frame too large ({w} registers); wide frames are not supported yet"));
@@ -241,6 +256,11 @@ impl<'a> Translator<'a> {
             homes: Vec::new(),
             has_frame: false,
             anchor: anchor as u8,
+            pin_base,
+            pin_hint,
+            pins_used: 0,
+            pins_needed: 0,
+            transfers: false,
             block_size: 0,
             block_refs: Vec::new(),
             frame_pc: None,
@@ -252,6 +272,7 @@ impl<'a> Translator<'a> {
             body,
         };
         t.setup_homes(&scan, force_frame)?;
+        t.transfers = t.filter.is_none() && t.sig_transfers(mid);
         if !t.async_body && t.ret_kind == Some(Kind::Val) {
             let asm = t.asm;
             let ret = t.rt.ts.method(mid).sig.ret.clone();
@@ -422,5 +443,6 @@ impl<'a> Translator<'a> {
 
 mod intrinsics;
 mod objects;
+mod pins;
 mod ops;
 mod p15;

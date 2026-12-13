@@ -17,6 +17,7 @@ pub struct ObjIndex {
     class_layout: HashMap<u32, (u16, u32)>,
     field_rva: HashMap<u32, u32>,
     inline_arrays: HashMap<u32, u32>,
+    byref_like: std::collections::HashSet<u32>,
 }
 
 impl Assembly {
@@ -70,9 +71,14 @@ impl Assembly {
                     }
                     _ => continue,
                 };
+                if attr_name == "IsByRefLikeAttribute" {
+                    ix.byref_like.insert(r.parent.rid());
+                    continue;
+                }
                 if attr_name != "InlineArrayAttribute" {
                     continue;
-                }                if let Ok(blob) = self.metadata().blobs().get(r.value) {
+                }
+                if let Ok(blob) = self.metadata().blobs().get(r.value) {
                     if blob.len() >= 6 && blob[0] == 1 && blob[1] == 0 {
                         ix.inline_arrays.insert(r.parent.rid(), u32::from_le_bytes([blob[2], blob[3], blob[4], blob[5]]));
                     }
@@ -91,6 +97,11 @@ impl Assembly {
     /// `TypeDef` `rid`.
     pub fn method_impls(&self, rid: u32) -> &[(Token, Token)] {
         self.obj_index().impls.get(&rid).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether `TypeDef` `rid` is a `ref struct` (`IsByRefLikeAttribute`).
+    pub fn is_byref_like(&self, rid: u32) -> bool {
+        self.obj_index().byref_like.contains(&rid)
     }
 
     /// The element count of `TypeDef` `rid` when it is an `[InlineArray(n)]` struct.
