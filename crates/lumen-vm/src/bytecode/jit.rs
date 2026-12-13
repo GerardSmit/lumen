@@ -1433,6 +1433,12 @@ pub(super) fn debug_unlock<L: Lang>(p: &Proto<L>) {
     p.tier.fstate.set(FS_COLD);
 }
 
+/// A prototype longer than this waits for more heat before its first compile: [`LARGE_HEAT`]
+/// calls and backedges per word above it. Compile time grows with the code, so a long function
+/// has to run more to pay for it.
+const LARGE_WORDS: usize = 256;
+const LARGE_HEAT: usize = 16;
+
 /// Translate `p` and compile it (here, or on the background thread). `header`: the loop header
 /// whose backedge asked (its live registers' current values pick their kinds).
 fn compile<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, header: Option<usize>) {
@@ -1452,6 +1458,9 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: 
         return;
     }
     let now = p.tier.calls.get().wrapping_add(p.tier.ticks.get());
+    if !j.hint.eager.get() && j.compiles.get() == 0 && (now as usize) < p.code.len().saturating_sub(LARGE_WORDS) * LARGE_HEAT {
+        return;
+    }
     let starved = j.starved.get();
     if starved.waits(now, lumen_os::jitmem::exec_freed_generation) {
         return;
@@ -1581,7 +1590,7 @@ fn install<L: Lang>(
     match loaded {
         Ok(l) => {
             if log_enabled() {
-                log(format_args!("{}: {} bytes, {} loop entries", p.name, l.len, rest.osr.len()));
+                log(format_args!("{}: {} bytes, {} loop entries, {} words, heat {}", p.name, l.len, rest.osr.len(), p.code.len(), p.tier.calls.get().wrapping_add(p.tier.ticks.get())));
             }
             let mut s = p.jit.starved.get();
             s.clear();
