@@ -104,7 +104,7 @@ impl Translator<'_> {
     }
 
     fn sig_type(&mut self, asm: AsmId, sig: &SigType) -> Result<TypeId> {
-        self.rt.ts.type_of_sig(asm, sig)
+        self.rt.ts.type_of_sig_in(asm, sig, &self.g.args)
     }
 
     /// The struct type of a `Val` signature type.
@@ -125,7 +125,7 @@ impl Translator<'_> {
     }
 
     fn class_of_token(&mut self, tok: Token) -> Result<Cls> {
-        let t = self.rt.ts.type_of_token(self.asm, tok)?;
+        let t = self.type_operand(tok)?;
         self.class_of(t)
     }
 
@@ -133,9 +133,9 @@ impl Translator<'_> {
         if let Some(p) = self.rt.ts.prim_of(ty) {
             return Store::of_prim(p);
         }
-        if let SigType::ValueType(_) = ty {
+        if kind == Kind::Val || matches!(ty, SigType::ValueType(_) | SigType::Type(_)) {
             let asm = self.asm;
-            if let Ok(t) = self.rt.ts.type_of_sig(asm, ty) {
+            if let Ok(t) = self.sig_type(asm, ty) {
                 if let Some(p) = self.rt.ts.prim_of_type(t) {
                     return Store::of_prim(p);
                 }
@@ -425,7 +425,7 @@ impl Translator<'_> {
     }
 
     fn sizeof_token(&mut self, tok: Token) -> Result<u32> {
-        let t = self.rt.ts.type_of_token(self.asm, tok)?;
+        let t = self.type_operand(tok)?;
         Ok(match self.class_of(t)? {
             Cls::Struct(t) => self.rt.ts.ty(t).obj.size.get(),
             Cls::Scalar(st) => st.size() as u32,
@@ -534,7 +534,7 @@ impl Translator<'_> {
             }
             Ldfld => {
                 let Operand::Field(tok) = ins.operand else { return Err("bad ldfld operand".into()) };
-                let f = self.rt.ts.resolve_field_ref(self.asm, tok)?;
+                let f = self.rt.ts.resolve_field_token(self.asm, tok, &self.g.args)?;
                 if self.rt.ts.field(f).is_static() {
                     return Ok(false);
                 }
@@ -548,7 +548,7 @@ impl Translator<'_> {
             }
             Stfld => {
                 let Operand::Field(tok) = ins.operand else { return Err("bad stfld operand".into()) };
-                let f = self.rt.ts.resolve_field_ref(self.asm, tok)?;
+                let f = self.rt.ts.resolve_field_token(self.asm, tok, &self.g.args)?;
                 if self.rt.ts.field(f).is_static() {
                     return Ok(false);
                 }
@@ -563,7 +563,7 @@ impl Translator<'_> {
             }
             Ldflda => {
                 let Operand::Field(tok) = ins.operand else { return Err("bad ldflda operand".into()) };
-                let f = self.rt.ts.resolve_field_ref(self.asm, tok)?;
+                let f = self.rt.ts.resolve_field_token(self.asm, tok, &self.g.args)?;
                 if self.rt.ts.field(f).is_static() {
                     return self.ldsflda(f).map(|_| true);
                 }
@@ -574,12 +574,12 @@ impl Translator<'_> {
             }
             Ldsflda => {
                 let Operand::Field(tok) = ins.operand else { return Err("bad ldsflda operand".into()) };
-                let f = self.rt.ts.resolve_field_ref(self.asm, tok)?;
+                let f = self.rt.ts.resolve_field_token(self.asm, tok, &self.g.args)?;
                 self.ldsflda(f)?
             }
             Ldsfld => {
                 let Operand::Field(tok) = ins.operand else { return Err("bad ldsfld operand".into()) };
-                let f = self.rt.ts.resolve_field_ref(self.asm, tok)?;
+                let f = self.rt.ts.resolve_field_token(self.asm, tok, &self.g.args)?;
                 let Some(t) = self.static_struct(f)? else { return Ok(false) };
                 let w = self.reg(self.w)?;
                 self.ext2(extops::LDSFLDA, w, 0, 0, f.0);
@@ -588,7 +588,7 @@ impl Translator<'_> {
             }
             Stsfld => {
                 let Operand::Field(tok) = ins.operand else { return Err("bad stsfld operand".into()) };
-                let f = self.rt.ts.resolve_field_ref(self.asm, tok)?;
+                let f = self.rt.ts.resolve_field_token(self.asm, tok, &self.g.args)?;
                 let Some(t) = self.static_struct(f)? else { return Ok(false) };
                 let (_e, v) = self.pop()?;
                 let w = self.reg(self.w)?;
@@ -698,7 +698,9 @@ impl Translator<'_> {
             return Ok(None);
         }
         self.rt.ts.ensure_layout(owner)?;
-        let SigType::ValueType(_) = ty else { return Ok(None) };
+        if kind_of(self.rt, fasm, &ty)? != Kind::Val {
+            return Ok(None);
+        }
         let t = self.sig_type(fasm, &ty)?;
         match self.class_of(t)? {
             Cls::Struct(t) => Ok(Some(t)),
@@ -711,12 +713,11 @@ impl Translator<'_> {
             let fd = self.rt.ts.field(f);
             (fd.asm, fd.rid, fd.ty.clone())
         };
-        let len = match &ty {
-            SigType::ValueType(tok) => {
-                let t = self.rt.ts.type_of_token(fasm, *tok)?;
-                self.facts(t)?.0 as usize
-            }
-            _ => 0,
+        let len = if kind_of(self.rt, fasm, &ty)? == Kind::Val {
+            let t = self.sig_type(fasm, &ty)?;
+            self.facts(t)?.0 as usize
+        } else {
+            0
         };
         let data = self.rt.ts.universe.get(fasm).field_data(frid, len);
         let dst = self.push_slot(Kind::Ptr)?;

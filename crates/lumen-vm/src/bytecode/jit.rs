@@ -350,26 +350,40 @@ pub struct IcFieldSpec<I: 'static> {
     pub set: Option<FieldSet<I>>,
 }
 
-/// Field access a language emits as IR from the site's inline cache (`Lang::JIT_SLOT_FIELD`)
-/// for objects whose fields hold values in the VM's own layout (`Lang::Value`: a tag byte, the
-/// payload at 8): the emitter finds the field's value, native code copies or replaces it.
-/// Emitters get `cells` (the site's [`IC_WAYS`](crate::bytecode::IC_WAYS) cells), `name` (the
-/// address of the key constant) and `obj` (the address of the receiver value, any tag); every
-/// guard branches to `miss` (the op's helper runs). They return `None`, emitting nothing,
-/// when the cells resolve nothing to inline.
+/// Memory holding a value that a language finds from a site's inline cache and native code
+/// reads or overwrites in place (`Lang::JIT_SLOT_FIELD` for `GetField` / `SetField`,
+/// `Lang::JIT_SLOT_GLOBAL` for `GetGlobal`). Emitters get `cells` (the site's
+/// [`IC_WAYS`](crate::bytecode::IC_WAYS) cells), `name` (the address of the key constant) and
+/// `obj` (a field op's receiver value address, any tag; a global op's: the running closure's
+/// upvalue array); every guard branches to `miss` (the op's helper runs). They return the
+/// address of the value, or `None`, emitting nothing, when the cells resolve nothing to inline.
 #[derive(Clone, Copy)]
-pub struct SlotFieldSpec<I: 'static> {
-    /// `get(fb, cells, name, obj, miss)`: the address of the field's value (borrowed).
-    pub get: SlotFieldFn<I>,
-    /// `set(fb, cells, name, obj, miss)`: the address of the existing value a `SetField`
-    /// overwrites. Native code releases the old value inline, taking the helper instead when
-    /// that would drop it (its last reference). An emitter may write only what stays correct
-    /// when the helper then runs the op (a version tag reset).
-    pub set: Option<SlotFieldFn<I>>,
+pub struct SlotSpec<I: 'static> {
+    pub layout: SlotLayout,
+    /// The alias class of the memory the emitters address (`AliasClass::HEAP` when they use
+    /// no finer classes): a word store to it then leaves what they read of the object's
+    /// structure known.
+    pub class: lumen_codegen::ir::AliasClass,
+    /// The value a read copies (borrowed).
+    pub get: Option<SlotFn<I>>,
+    /// The existing value a store overwrites. A [`SlotLayout::Value`] store takes the helper
+    /// when the release of the old value would drop it (its last reference); a
+    /// [`SlotLayout::Word`] store releases it through the encoding's `release`. An emitter may
+    /// write only what stays correct when the helper then runs the op (a version tag reset).
+    pub set: Option<SlotFn<I>>,
 }
 
-/// An emitter of [`SlotFieldSpec`].
-pub type SlotFieldFn<I> = for<'f> fn(
+/// How the memory a [`SlotSpec`] emitter finds holds its value.
+#[derive(Clone, Copy)]
+pub enum SlotLayout {
+    /// One word of this NaN-boxed encoding (8 bytes).
+    Word(PackFns),
+    /// A `Lang::Value` (16 bytes: the tag byte, the payload at 8).
+    Value,
+}
+
+/// An emitter of [`SlotSpec`]: `(fb, cells, name, obj, miss) -> address`.
+pub type SlotFn<I> = for<'f> fn(
     &mut lumen_codegen::FunctionBuilder<'f>,
     *const std::cell::Cell<I>,
     *const u8,
@@ -381,7 +395,8 @@ pub type SlotFieldFn<I> = for<'f> fn(
 /// [`IC_WAYS`](crate::bytecode::IC_WAYS) consecutive cells), into `obj` (the address of the
 /// receiver value, any tag). Every guard branches to `miss`, nothing is written before the last,
 /// and an emitter returns `false`, emitting nothing, when the cells hold nothing it can store
-/// through.
+/// through. Between `num` and `create` a store of any value over an existing field goes through
+/// `Lang::JIT_SLOT_FIELD`'s `set` (a [`SlotSpec`]).
 #[derive(Clone, Copy)]
 pub struct FieldSet<I: 'static> {
     /// `num(fb, cells, obj, n, miss)`: overwrite the existing field with number `n` (`F64`)
@@ -393,19 +408,6 @@ pub struct FieldSet<I: 'static> {
         lumen_codegen::Value,
         lumen_codegen::Block,
     ) -> bool,
-    /// `slot(fb, cells, obj, miss)`: the address of the word of an existing field a store may
-    /// overwrite with any value (the caller stores the new word, then releases the old one).
-    pub slot: Option<
-        for<'f> fn(
-            &mut lumen_codegen::FunctionBuilder<'f>,
-            *const std::cell::Cell<I>,
-            lumen_codegen::Value,
-            lumen_codegen::Block,
-        ) -> Option<lumen_codegen::Value>,
-    >,    /// The alias class of the word `slot` addresses (`AliasClass::HEAP` when the language's
-    /// emitters use no finer classes): a store to it then leaves what they read of the
-    /// object's structure known.
-    pub slot_class: lumen_codegen::ir::AliasClass,
     /// `create(fb, cells, obj, word, miss)`: add the field as the cells' creation states
     /// record, holding `word` (encoding [`IcFieldSpec::words`]; its reference moves in).
     pub create: for<'f> fn(
@@ -577,6 +579,12 @@ pub enum ExtJit {
     /// No effect when the tag of `R(reg)` is in `tags`; otherwise runs like
     /// `Call { writes, branch: None }`.
     Pass { reg: u8, tags: u64, writes: Option<(u8, u8)> },
+    /// `R(reg)` becomes the language's nil (`JitSpec::nil_tag`), releasing what it held (a
+    /// discarded temporary): inline for trivial values and counted handles with a reference
+    /// left; otherwise the op runs like `Call { writes: Some((reg, 1)), branch: None }`. It reads
+    /// no register. After the inline clear `poll` (when given) says whether work the language
+    /// deferred to its next safe point is waiting (nonzero): the op then runs as well.
+    Clear { reg: u8, poll: Option<unsafe extern "C" fn() -> u32> },
     /// Try `leaf` first, a cheap fast path without the helper's set-up; when it returns
     /// nonzero the op runs like `Call { writes, branch: None }`. See [`ExtLeaf`].
     Leaf { writes: Option<(u8, u8)>, leaf: ExtLeaf },
@@ -1424,6 +1432,7 @@ fn install<L: Lang>(
 /// Make `code` the native code of `p`.
 fn place<L: Lang>(p: &Proto<L>, code: Native) {
     let entry = code.entry;
+    let loops = code.osr.iter().any(|&h| h != u32::MAX);
     let old = p.jit.native.replace(Some(Rc::new(code)));
     if let Some(old) = old {
         p.jit.old.borrow_mut().push(old);
@@ -1434,7 +1443,8 @@ fn place<L: Lang>(p: &Proto<L>, code: Native) {
     }
     p.jit.entry_fails.set(0);
     p.tier.fstate.set(FS_CODE);
-    p.tier.has_code.set(true);
+    // Backward jumps look for a loop entry only when some loop has one.
+    p.tier.has_code.set(loops);
 }
 
 /// The instruction at `pc` of `p` (verified code).

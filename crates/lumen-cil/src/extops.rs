@@ -193,6 +193,7 @@ pub const fn len(op: u8) -> usize {
         NEWOBJ | LDFLD | STFLD | LDVIRT | CASTCLASS | ISINST | NEWARR | LDELEM | STELEM | BOX | UNBOX | NEWMDARR | MDELEM | INITARR => 2,
         FRAME..=FNPTR => 2,
         LDFTN | LDVIRTFTN | NEWDELEGATE | AWAIT | ASYNC_START | ASYNC_RET | ASYNC_CALL => 2,
+        crate::generics::GLOOKUP | crate::generics::GLDSFLD | crate::generics::GSTSFLD | crate::generics::GVMTARGET => 2,
         _ => 1,
     }
 }
@@ -247,6 +248,10 @@ pub const fn name(op: u8) -> Option<&'static str> {
         ASYNC_START => "AsyncStart",
         ASYNC_RET => "AsyncRet",
         ASYNC_CALL => "AsyncCall",
+        crate::generics::GLOOKUP => "GLookup",
+        crate::generics::GLDSFLD => "GLdSFld",
+        crate::generics::GSTSFLD => "GStSFld",
+        crate::generics::GVMTARGET => "GvmTarget",
         THROW => "Throw",
         RETHROW => "Rethrow",
         EH_ENTER => "EhEnter",

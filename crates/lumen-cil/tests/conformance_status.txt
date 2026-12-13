@@ -101,6 +101,10 @@ game/vec_entities_update.cs skip not implemented yet (P1)
 generics/constraints.cs skip not implemented yet (P1)
 generics/covariance.cs skip not implemented yet (P1)
 generics/default_and_typeof.cs skip not implemented yet (P1)
+generics/ga_generic_math.cs pass
+generics/ga_methods.cs pass
+generics/ga_statics.cs pass
+generics/ga_typeof_fold.cs pass
 generics/generic_class.cs skip not implemented yet (P1)
 generics/generic_constraints_interfaces_mix.cs skip not implemented yet (P1)
 generics/generic_interface_dispatch.cs skip not implemented yet (P1)
@@ -108,8 +112,8 @@ generics/generic_math_numbers.cs skip not implemented yet (P1)
 generics/generic_methods.cs skip not implemented yet (P1)
 generics/generic_struct.cs skip not implemented yet (P1)
 generics/generic_virtual_methods.cs skip not implemented yet (P1)
+generics/static_abstract_factory.cs pass
 generics/static_abstract.cs skip not implemented yet (P1)
-generics/static_abstract_factory.cs skip not implemented yet (P1)
 generics/static_per_instantiation.cs skip not implemented yet (P1)
 interfaces/basic.cs skip not implemented yet (P1)
 interfaces/default_methods.cs skip not implemented yet (P1)

@@ -344,12 +344,9 @@ impl Runtime {
                     th.set_slot(a, Value::Ptr(p));
                     return Ok(());
                 }
-                let is_struct = match &ty {
-                    crate::metadata::SigType::ValueType(_) => match self.ts.type_of_sig(asm, &ty) {
-                        Ok(t) => self.ts.prim_of_type(t).is_none(),
-                        Err(_) => false,
-                    },
-                    _ => false,
+                let is_struct = match self.ts.type_of_sig_in(asm, &ty, &crate::generics::GenericArgs::default()) {
+                    Ok(t) => self.ts.is_value_type(t) && self.ts.prim_of_type(t).is_none(),
+                    Err(_) => false,
                 };
                 if !is_struct {
                     let scalar = matches!(existing, Value::I4(_) | Value::I8(_) | Value::R4(_) | Value::R8(_) | Value::NInt(_) | Value::Ptr(_));
@@ -370,7 +367,7 @@ impl Runtime {
                 let holder = match existing {
                     Value::Obj(_) => existing,
                     _ => {
-                        let t = self.ts.type_of_sig(asm, &ty);
+                        let t = self.ts.type_of_sig_in(asm, &ty, &crate::generics::GenericArgs::default());
                         let t = self.lift(t)?;
                         let r = self.ts.ensure_layout(t);
                         self.lift(r)?;

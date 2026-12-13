@@ -53,6 +53,7 @@ fn text_value(v: &Value) -> Option<String> {
     }
 }
 
+#[derive(Clone)]
 pub enum EhKind {
     Catch(TypeId),
     Filter { func: Value, nregs: usize },
@@ -60,6 +61,7 @@ pub enum EhKind {
     Fault,
 }
 
+#[derive(Clone)]
 pub struct EhClause {
     pub kind: EhKind,
     pub entry_pc: usize,
@@ -67,6 +69,7 @@ pub struct EhClause {
     pub cont_reg: u8,
 }
 
+#[derive(Clone)]
 pub struct EhRegion {
     pub stub_pc: usize,
     pub exc_reg: u8,
@@ -74,7 +77,7 @@ pub struct EhRegion {
     pub clauses: Vec<EhClause>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct EhTables {
     pub regions: Vec<EhRegion>,
     pub conts: Vec<Vec<usize>>,
@@ -185,6 +188,7 @@ fn clr_type_name(rt: &Runtime, asm: crate::metadata::AsmId, t: &SigType) -> Stri
         SigType::Var(n) => format!("!{n}"),
         SigType::MVar(n) => format!("!!{n}"),
         SigType::GenericInst { def, .. } => last(rt.ts.token_type_name(asm, *def).unwrap_or_else(|| "?".into())),
+        SigType::Type(t) => last(rt.ts.ty(*t).name.to_string()),
         SigType::TypedRef | SigType::FnPtr(_) => "?".into(),
     }
 }

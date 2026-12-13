@@ -34,7 +34,7 @@ pub(super) fn kind_of_store(s: Store) -> Option<Kind> {
 
 impl Translator<'_> {
     fn type_arg(&mut self, tok: cildec::Token) -> Result<TypeId> {
-        self.rt.ts.type_of_token(self.asm, tok)
+        self.type_operand(tok)
     }
 
     fn store_kind_or_struct(&mut self, t: TypeId) -> Result<(Store, Option<Kind>)> {
@@ -56,7 +56,20 @@ impl Translator<'_> {
     // ---- calls -------------------------------------------------------------------------------
 
     pub(super) fn call_site(&mut self, token: cildec::Token, mode: CallMode) -> Result<()> {
-        let target = self.rt.ts.resolve_callee(self.asm, token)?;
+        let target = self.rt.ts.resolve_callee_in(self.asm, token, &self.g.args)?;
+        let dynamic = match &target {
+            CallTarget::Method(m) => self.dynamic_callee(*m, token),
+            _ => None,
+        };
+        if dynamic.is_some() && mode != CallMode::Call {
+            return Err(format!("virtual call or allocation on a shared instantiation: {NEEDS_EXACT}"));
+        }
+        self.call_target(target, dynamic, mode)
+    }
+
+    /// A call of a resolved callee; `dynamic` is the lookup that yields it when it depends on a
+    /// shared parameter.
+    pub(super) fn call_target(&mut self, target: CallTarget, dynamic: Option<u32>, mode: CallMode) -> Result<()> {
         let (sig, sig_asm, mut func, mut method): (Rc<MethodSignature>, AsmId, Option<(String, Value)>, Option<MethodId>) = match target {
             CallTarget::ArrayMethod { array, op, sig } => return self.array_method(array, op, &sig, mode),
             CallTarget::Method(m) => {
@@ -100,13 +113,22 @@ impl Translator<'_> {
                 }
             }
         }
+        let gvm = method.filter(|&m| mode == CallMode::Callvirt && self.rt.ts.generics.method_inst(m).is_some_and(|mi| !mi.args.method.is_empty()));
         let virt = !direct && mode == CallMode::Callvirt && sig.has_this && method.is_some_and(|m| self.rt.ts.method(m).is_virtual());
         if mode == CallMode::Callvirt && sig.has_this && !virt {
             self.b.ext(extops::NULLCHK, args[0], 0, 0);
             self.last_def = None;
         }
         let (key, f) = func.expect("a call target");
-        if virt {
+        if let (true, Some(m)) = (virt, gvm) {
+            for (j, r) in args.iter().enumerate() {
+                let dst = self.reg(self.w + 1 + j)?;
+                self.b.abc(Op::Move, dst, *r, 0);
+            }
+            let this = self.reg(self.w + 1)?;
+            self.b.ext(crate::generics::GVMTARGET, w, this, 0);
+            self.b.aux(m.0);
+        } else if virt {
             let m = method.expect("a virtual method");
             self.rt.ts.ensure_dispatch(self.rt.ts.method(m).owner)?;
             for (j, r) in args.iter().enumerate() {
@@ -117,7 +139,10 @@ impl Translator<'_> {
             self.b.ext(extops::LDVIRT, w, this, 0);
             self.b.aux(m.0);
         } else {
-            self.load_const(w, key, f);
+            match dynamic {
+                Some(idx) => self.emit_lookup(w, idx),
+                None => self.load_const(w, key, f),
+            }
             for (j, r) in args.iter().enumerate() {
                 let dst = self.reg(self.w + 1 + j)?;
                 self.b.abc(Op::Move, dst, *r, 0);
@@ -245,7 +270,6 @@ impl Translator<'_> {
                 self.last_def = None;
             }
             ArrayOp::Address => {
-                let (_, _) = self.store_kind_or_struct(elem)?;
                 let dst = self.push_slot(Kind::Ptr)?;
                 let idx = self.reg(self.w + 2)?;
                 self.ext2(extops::MDELEM, dst, first, idx, rank as u32 | extops::MD_ADDR);
@@ -258,7 +282,7 @@ impl Translator<'_> {
 
     /// The instance field a token names, laid out, with the operand kind it yields.
     fn instance_field(&mut self, token: cildec::Token) -> Result<(FieldId, u32, Store, Kind, bool)> {
-        let f = self.rt.ts.resolve_field_ref(self.asm, token)?;
+        let f = self.rt.ts.resolve_field_token(self.asm, token, &self.g.args)?;
         let (owner, fasm, fty, is_static) = {
             let fd = self.rt.ts.field(f);
             (fd.owner, fd.asm, fd.ty.clone(), fd.is_static())

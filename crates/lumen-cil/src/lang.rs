@@ -460,6 +460,7 @@ impl Lang for Runtime {
             extops::LDFTN | extops::LDVIRTFTN | extops::NEWDELEGATE => crate::delegates::ext(self, th, cx)?,
             extops::AWAIT | extops::ASYNC_START => return crate::async_rt::ext(self, th, cx),
             extops::FRAME..=extops::FNPTR => self.exec_value_op(th, i, base)?,
+            op if (extops::range::GENERICS.0..=extops::range::GENERICS.1).contains(&op) => return crate::generics::ext(self, th, cx),
             op => return Err(self.vm_error(VmError::BadOp(op))),
         }
         Ok(ExtFlow::Next)
