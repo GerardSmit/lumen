@@ -5328,7 +5328,10 @@ impl Parser {
             let expression_line = self.toks[self.pos].line();
             let ctx = self.lazy_context(true);
             let private_scope = self.private_scope.clone();
-            let expr = self.nested(Self::parse_assign)?;
+            let saved_in_params = std::mem::replace(&mut self.in_params, false);
+            let expr = self.nested(Self::parse_assign);
+            self.in_params = saved_in_params;
+            let expr = expr?;
             let lazy = if self.lazy {
                 let (start, end) = self
                     .src
