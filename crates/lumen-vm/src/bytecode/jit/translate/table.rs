@@ -908,11 +908,11 @@ impl<L: Lang> Tr<'_, '_, L> {
     pub(super) fn ic_field_get(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
         let fs = L::JIT_FIELD.ok_or("no field spec")?;
         let (a, b) = (insn.a(), insn.b());
-        let ic = self.p.ic(insn.ic()).get();
+        let cells = self.p.ic(insn.ic()) as *const std::cell::Cell<L::Ic>;
         self.boxed(a)?;
         let slow = self.fb.create_block();
         let obj = self.slot_addr(b);
-        let Some(w) = (fs.get)(&mut self.fb, &ic, obj, slow) else {
+        let Some(w) = (fs.get)(&mut self.fb, cells, obj, slow) else {
             self.fb.jump(slow, &[]);
             self.fb.switch_to_block(slow);
             return self.generic(pc, insn);

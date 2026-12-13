@@ -907,13 +907,6 @@ pub(crate) fn prop_ic_cells(cells: &[std::cell::Cell<crate::bytecode::IcState>])
     ic.nonempty()
 }
 
-/// The [`PropIc`] of one cache state.
-pub(crate) fn prop_ic_of(st: &crate::bytecode::IcState) -> Option<PropIc> {
-    let mut ic = PropIc::default();
-    ic.add(st);
-    ic.nonempty()
-}
-
 /// The NaN-boxed word of `v.<prop>` via the baked IC: a borrowed data property (the guards of
 /// [`prop_get`]).
 pub(crate) fn prop_word(fb: &mut FunctionBuilder, v: IrValue, ic: &PropIc, miss: Block) -> IrValue {

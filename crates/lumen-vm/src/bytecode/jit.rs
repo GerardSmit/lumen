@@ -313,13 +313,14 @@ pub struct ElemSpec {
 /// (`Lang::JIT_FIELD`), for objects the generic [`TableSpec`] does not describe.
 #[derive(Clone, Copy)]
 pub struct IcFieldSpec<I: 'static> {
-    /// `get(fb, ic, obj, miss)`: `obj` the address of the receiver value (any tag). `Some` word
-    /// (encoding `words`, borrowed: nothing retained) of the field the cache state `ic` (the
-    /// site's first cell at compile time) resolves, every guard branching to `miss` and nothing
-    /// written before the last; `None`, emitting nothing, when the state has nothing to inline.
+    /// `get(fb, cells, obj, miss)`: `cells` the site's cache cells (see [`FieldSet`]), `obj` the
+    /// address of the receiver value (any tag). `Some` word (encoding `words`, borrowed: nothing
+    /// retained) of the field the cells resolve at compile time, every guard branching to `miss`
+    /// and nothing written before the last; `None`, emitting nothing, when they resolve nothing
+    /// to inline.
     pub get: for<'f> fn(
         &mut lumen_codegen::FunctionBuilder<'f>,
-        &I,
+        *const std::cell::Cell<I>,
         lumen_codegen::Value,
         lumen_codegen::Block,
     ) -> Option<lumen_codegen::Value>,

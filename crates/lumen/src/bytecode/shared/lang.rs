@@ -519,11 +519,11 @@ fn elem_get(fb: &mut lumen_codegen::FunctionBuilder<'_>, obj: lumen_codegen::Val
 #[cfg(feature = "jit")]
 fn field_get(
     fb: &mut lumen_codegen::FunctionBuilder<'_>,
-    ic: &crate::bytecode::IcState,
+    cells: *const Cell<crate::bytecode::IcState>,
     obj: lumen_codegen::Value,
     miss: lumen_codegen::Block,
 ) -> Option<lumen_codegen::Value> {
-    let ic = crate::bytecode::jit::layout::prop_ic_of(ic)?;
+    let ic = crate::bytecode::jit::layout::prop_ic_cells(site_cells(cells))?;
     Some(crate::bytecode::jit::layout::prop_word(fb, obj, &ic, miss))
 }
 
