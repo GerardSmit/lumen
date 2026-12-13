@@ -196,8 +196,8 @@ pub fn clock_ns(_id: i64, _res: bool) -> R<i128> {
     Err(FsError("ENOSYS"))
 }
 
-/// `clock_settime` of clock `id` to `ns` nanoseconds.
-#[cfg(unix)]
+/// `clock_settime` of clock `id` to `ns` nanoseconds (iOS has no `clock_settime`).
+#[cfg(all(unix, not(target_os = "ios")))]
 pub fn clock_set_ns(id: i64, ns: i128) -> R<()> {
     let ts = libc::timespec {
         tv_sec: ns.div_euclid(1_000_000_000) as libc::time_t,
@@ -210,7 +210,7 @@ pub fn clock_set_ns(id: i64, ns: i128) -> R<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(any(not(unix), target_os = "ios"))]
 pub fn clock_set_ns(_id: i64, _ns: i128) -> R<()> {
     Err(FsError("ENOSYS"))
 }
