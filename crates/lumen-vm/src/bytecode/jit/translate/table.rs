@@ -3,9 +3,9 @@
 //! zero fields) branches to the op's helper, which runs the interpreter's semantics; nothing is
 //! written before the last guard passed.
 
-use lumen_codegen::{BinaryOp, Block, ConvOp, FloatCC, IntCC, MemKind, Type, Value as V};
+use lumen_codegen::{BinaryOp, Block, ConvOp, FloatCC, IntCC, MemFlags, MemKind, Type, Value as V};
 
-use super::{Tr, PAYLOAD, VS};
+use super::{Tr, PAYLOAD, RC_CLASS, VS};
 use crate::bytecode::insn::Insn;
 use crate::bytecode::op::Op;
 use crate::bytecode::jit::analyze::{self, Kind};
@@ -703,6 +703,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             Some(Op::GetIndex) if self.get_index_elem_inlines(insn) => self.get_index_elem(pc, insn),
             Some(Op::GetField) if self.get_field_inlines(insn) => self.get_field_inline(pc, insn),
             Some(Op::GetField) if self.ic_field_inlines(insn) => self.ic_field_get(pc, insn),
+            Some(Op::GetField) if self.slot_field_inlines(insn) => self.slot_field_get(pc, insn),
             _ => self.generic(pc, insn),
         };
         self.typed = None;
@@ -1153,6 +1154,176 @@ impl<L: Lang> Tr<'_, '_, L> {
         let n = self.num_or(a, slow);
         let obj = self.slot_addr(b);
         set(&mut self.fb, obj, idx, n, slow);
+        self.fb.jump(join, &[]);
+
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        self.generic(pc, insn)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
+        Ok(())
+    }
+}
+
+impl<L: Lang> Tr<'_, '_, L> {
+    // ---- fields holding VM values, emitted by the language (`Lang::JIT_SLOT_FIELD`) ------------
+
+    pub(super) fn slot_field_inlines(&self, insn: &Insn) -> bool {
+        L::JIT_SLOT_FIELD.is_some() && self.spec.rc.is_some() && self.kind(insn.b()) == Kind::Boxed
+    }
+
+    pub(super) fn slot_field_set_inlines(&self, insn: &Insn) -> bool {
+        L::JIT_SLOT_FIELD.is_some_and(|f| f.set.is_some())
+            && self.spec.rc.is_some()
+            && self.kind(insn.b()) == Kind::Boxed
+            && matches!(self.kind(insn.a()), Kind::Num | Kind::Int | Kind::Bool | Kind::Boxed)
+    }
+
+    /// `GetField a, b, k` through the language's emitter: the value it finds copied into `R(a)`.
+    pub(super) fn slot_field_get(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
+        let fs = L::JIT_SLOT_FIELD.ok_or("no slot field spec")?;
+        let rc = self.spec.rc.ok_or("no rc spec")?;
+        let (a, b) = (insn.a(), insn.b());
+        let cells = self.p.ic(insn.ic()) as *const std::cell::Cell<L::Ic>;
+        let name = &self.p.consts[insn.k()] as *const L::Value as *const u8;
+        self.boxed(a)?;
+        let slow = self.fb.create_block();
+        let obj = self.slot_addr(b);
+        let Some(at) = (fs.get)(&mut self.fb, cells, name, obj, slow) else {
+            self.fb.jump(slow, &[]);
+            self.fb.switch_to_block(slow);
+            return self.generic(pc, insn);
+        };
+        let join = self.fb.create_block();
+        let vt = self.fb.load(MemKind::I32U8, at, 0);
+        let copy = self.fb.create_block();
+        let other = self.fb.create_block();
+        let triv = self.in_mask(self.spec.trivial, vt);
+        self.fb.brif(triv, copy, &[], other, &[]);
+        self.fb.switch_to_block(other);
+        let is_rc = self.in_mask(rc.tags, vt);
+        self.guard_or(is_rc, slow);
+        self.rc_inc(at, 0);
+        self.fb.jump(copy, &[]);
+        self.fb.switch_to_block(copy);
+        let w0 = self.fb.load(MemKind::I64, at, 0);
+        let w1 = self.fb.load(MemKind::I64, at, 8);
+        self.drop_reg(a);
+        let s = self.slots();
+        self.fb.store(MemKind::I64, s, w0, Self::roff(a));
+        self.fb.store(MemKind::I64, s, w1, Self::roff(a) + 8);
+        self.fb.jump(join, &[]);
+
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        self.generic(pc, insn)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
+        Ok(())
+    }
+
+    /// `SetField a, b, k` through the language's emitter: `R(a)` stored over the value it finds,
+    /// whose release is a decrement (the helper runs when it would drop the value).
+    pub(super) fn slot_field_set(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
+        let fs = L::JIT_SLOT_FIELD.ok_or("no slot field spec")?;
+        let set = fs.set.ok_or("no slot field store")?;
+        let rc = self.spec.rc.ok_or("no rc spec")?;
+        let (a, b) = (insn.a(), insn.b());
+        let cells = self.p.ic(insn.ic()) as *const std::cell::Cell<L::Ic>;
+        let name = &self.p.consts[insn.k()] as *const L::Value as *const u8;
+        let slow = self.fb.create_block();
+        let obj = self.slot_addr(b);
+        let Some(at) = set(&mut self.fb, cells, name, obj, slow) else {
+            self.fb.jump(slow, &[]);
+            self.fb.switch_to_block(slow);
+            return self.generic(pc, insn);
+        };
+        let join = self.fb.create_block();
+        let o0 = self.fb.load(MemKind::I64, at, 0);
+        let o1 = self.fb.load(MemKind::I64, at, 8);
+        let m = self.i64c(0xff);
+        let ot = self.fb.binary(BinaryOp::Band, o0, m);
+        let ot = self.fb.convert(ConvOp::Wrap, Type::I32, ot);
+        let (mk, ty) = if rc.wide { (MemKind::I64, Type::I64) } else { (MemKind::I32, Type::I32) };
+        // The old value: trivial, or a handle with a reference left after this one.
+        let old_rc = self.fb.create_block();
+        let checked = self.fb.create_block();
+        let was_rc = self.fb.append_block_param(checked, Type::I32);
+        let triv = self.in_mask(self.spec.trivial, ot);
+        let zero = self.fb.iconst(Type::I32, 0);
+        let one32 = self.fb.iconst(Type::I32, 1);
+        self.fb.brif(triv, checked, &[zero], old_rc, &[]);
+        self.fb.switch_to_block(old_rc);
+        let is_rc = self.in_mask(rc.tags, ot);
+        self.guard_or(is_rc, slow);
+        let optr = if PTR == Type::I64 { o1 } else { self.fb.convert(ConvOp::Wrap, PTR, o1) };
+        let n = self.fb.load_with(mk, optr, rc.offset, MemFlags::new(RC_CLASS));
+        let one = self.fb.iconst(ty, 1);
+        let more = self.fb.icmp(IntCC::Ugt, n, one);
+        self.guard_or(more, slow);
+        if rc.sticky {
+            let max = self.fb.iconst(ty, -1);
+            let stuck = self.fb.icmp(IntCC::Ne, n, max);
+            self.guard_or(stuck, slow);
+        }
+        self.fb.jump(checked, &[one32]);
+        self.fb.switch_to_block(checked);
+
+        match (self.var(a), self.kind(a)) {
+            (Some(var), Kind::Num) => {
+                let v = self.fb.use_var(var);
+                self.fb.store(MemKind::F64, at, v, PAYLOAD);
+                let t = self.i32c(self.spec.num_tag as i64);
+                self.fb.store(MemKind::I32U8, at, t, 0);
+            }
+            (Some(var), Kind::Int) => {
+                let v = self.fb.use_var(var);
+                self.fb.store(MemKind::I64, at, v, PAYLOAD);
+                let t = self.i32c(self.int_tag() as i64);
+                self.fb.store(MemKind::I32U8, at, t, 0);
+            }
+            (Some(var), Kind::Bool) => {
+                let v = self.fb.use_var(var);
+                self.fb.store(MemKind::I32U8, at, v, BOOL);
+                let t = self.i32c(<L::Value as VmValue>::BOOL_TAG as i64);
+                self.fb.store(MemKind::I32U8, at, t, 0);
+            }
+            (None, _) => {
+                let t = self.tag(a);
+                let copy = self.fb.create_block();
+                let other = self.fb.create_block();
+                let triv = self.in_mask(self.spec.trivial, t);
+                self.fb.brif(triv, copy, &[], other, &[]);
+                self.fb.switch_to_block(other);
+                let is_rc = self.in_mask(rc.tags, t);
+                let inc = self.fb.create_block();
+                // Not counted inline: nothing is written yet, so the helper can still run.
+                self.fb.brif(is_rc, inc, &[], slow, &[]);
+                self.fb.switch_to_block(inc);
+                let s = self.slots();
+                self.rc_inc(s, Self::roff(a));
+                self.fb.jump(copy, &[]);
+                self.fb.switch_to_block(copy);
+                let s = self.slots();
+                let w0 = self.fb.load(MemKind::I64, s, Self::roff(a));
+                let w1 = self.fb.load(MemKind::I64, s, Self::roff(a) + 8);
+                self.fb.store(MemKind::I64, at, w0, 0);
+                self.fb.store(MemKind::I64, at, w1, 8);
+            }
+            _ => return Err(format!("register {a}: no inline field store")),
+        }
+        let dec = self.fb.create_block();
+        self.fb.brif(was_rc, dec, &[], join, &[]);
+        self.fb.switch_to_block(dec);
+        let optr = if PTR == Type::I64 { o1 } else { self.fb.convert(ConvOp::Wrap, PTR, o1) };
+        let n = self.fb.load_with(mk, optr, rc.offset, MemFlags::new(RC_CLASS));
+        let one = self.fb.iconst(ty, 1);
+        let n1 = self.fb.binary(BinaryOp::Isub, n, one);
+        self.fb.store_with(mk, optr, n1, rc.offset, MemFlags::new(RC_CLASS));
         self.fb.jump(join, &[]);
 
         self.fb.switch_to_block(slow);

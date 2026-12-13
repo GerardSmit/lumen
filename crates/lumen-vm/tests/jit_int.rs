@@ -86,6 +86,39 @@ fn integer_overflow_takes_the_slow_path() {
     same(&f, &[vec![Value::Num(10.0), int(0)], vec![int(10), Value::Num(0.5)]]);
 }
 
+/// `f(t, n)`: `s = 0; for i = 1, n do s = s + t[0] end; return s`.
+fn read_sum() -> Value {
+    let mut b = Builder::<Toy>::new("rsum", 2, false);
+    b.load_int(2, 0).unwrap();
+    b.load_int(3, 0).unwrap();
+    b.abc(Op::Move, 4, 1, 0);
+    b.load_int(5, 1).unwrap();
+    b.load_int(6, 1).unwrap();
+    let exit = b.jump(Op::ForNPrep, 4);
+    let body = b.pc();
+    b.abc(Op::GetIndex, 7, 0, 3);
+    b.abc(Op::Add, 2, 2, 7);
+    b.jump_to(Op::ForNLoop, 4, None, body).unwrap();
+    b.here(exit).unwrap();
+    b.abc(Op::Return, 2, 2, 0);
+    func(build(b))
+}
+
+#[test]
+fn integer_reads_respecialize_instead_of_widening() {
+    let f = read_sum();
+    let t = Value::table();
+    if let Value::Table(tt) = &t {
+        tt.borrow_mut().arr.push(int(7));
+    }
+    let r = same(&f, &[vec![t.clone(), int(1000)]]);
+    assert_eq!(r[0], Ok(vec![int(7000)]));
+    let p = proto_of(&f);
+    // The read guessed a number, saw integers and recompiled as integer arithmetic.
+    assert!(p.jit.has_code());
+    assert!(p.jit.compiles() <= 2, "{} compiles", p.jit.compiles());
+}
+
 /// `f(x, y)`: products, negation and differences near the edges of `i64`.
 fn edges() -> Value {
     let mut b = Builder::<Toy>::new("edges", 2, false);

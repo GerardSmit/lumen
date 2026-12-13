@@ -141,7 +141,10 @@ pub(crate) fn state_take() -> WatchState {
         queue: QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut())),
         pending: PENDING.with(|p| p.replace(false)),
         watched_dicts: WATCHED_DICTS.with(|w| std::mem::take(&mut *w.borrow_mut())),
-        clear_epoch: CLEAR_EPOCH.with(|e| e.replace(1)),
+        clear_epoch: CLEAR_EPOCH.with(|e| {
+            JIT_EPOCH.store(1, std::sync::atomic::Ordering::Relaxed);
+            e.replace(1)
+        }),
         next_tag: NEXT_TAG.with(|n| n.replace(1)),
         func_watched: FUNC_WATCHED.with(|f| f.replace(false)),
         code_watched: CODE_WATCHED.with(|f| f.replace(false)),
@@ -154,6 +157,7 @@ pub(crate) fn state_put(state: WatchState) {
     PENDING.with(|p| p.set(state.pending));
     let dicts = WATCHED_DICTS.with(|w| std::mem::replace(&mut *w.borrow_mut(), state.watched_dicts));
     CLEAR_EPOCH.with(|e| e.set(state.clear_epoch));
+    JIT_EPOCH.store(state.clear_epoch, std::sync::atomic::Ordering::Relaxed);
     NEXT_TAG.with(|n| n.set(state.next_tag));
     FUNC_WATCHED.with(|f| f.set(state.func_watched));
     CODE_WATCHED.with(|f| f.set(state.code_watched));
@@ -329,7 +333,20 @@ pub fn set_version(td: &TypeData, tag: u32) {
 
 /// `sys._clear_type_cache`: every type loses its tag.
 pub fn clear_type_cache() {
-    CLEAR_EPOCH.with(|e| e.set(e.get().wrapping_add(1).max(1)));
+    CLEAR_EPOCH.with(|e| {
+        let n = e.get().wrapping_add(1).max(1);
+        e.set(n);
+        JIT_EPOCH.store(n, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
+/// The type-cache epoch of the running interpreter, at a fixed address for native code, which
+/// checks a cached version tag against it (`version_of`).
+pub static JIT_EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+/// The current type-cache epoch.
+pub fn current_epoch() -> u32 {
+    epoch()
 }
 
 /// Called on a type lookup, which gives the type a tag as the type cache does.
