@@ -1347,7 +1347,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             if self.spec.num_ints {
                 self.ints_as_nums(&insn);
             }
-            self.op(pc, &insn)?;
+            self.op(pc, &insn).map_err(|e| format!("{e} (pc {pc}, {:?})", insn.op()))?;
             let next = pc + insn.len as usize;
             if !self.fb.is_filled() && next < self.p.code.len() {
                 let nk = self.an.at[next];

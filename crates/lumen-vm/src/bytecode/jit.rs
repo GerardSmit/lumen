@@ -1550,6 +1550,9 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: 
         Err(e) => {
             if log_enabled() {
                 log(format_args!("{}: not compiled: {e}", p.name));
+                if let Some(dir) = dump_target().filter(|d| d.is_dir()) {
+                    let _ = std::fs::write(dir.join(format!("{}.failed.txt", p.name)), p.disassemble());
+                }
             }
             p.tier.fstate.set(FS_DEAD);
             return;
