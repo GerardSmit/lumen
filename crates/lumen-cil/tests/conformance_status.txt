@@ -137,8 +137,8 @@ linq/iterator_state_and_exceptions.cs pass
 linq/ordering.cs skip not implemented yet (P1)
 linq/query_syntax.cs skip not implemented yet (P1)
 linq/set_ops_zip_join.cs skip not implemented yet (P1)
-linq/to_collections_and_paging.cs skip not implemented yet (P1)
-linq/where_select.cs skip not implemented yet (P1)
+linq/to_collections_and_paging.cs pass
+linq/where_select.cs pass
 math/biginteger_and_int128.cs skip not implemented yet (P1)
 math/bit_ops_and_endian.cs pass
 math/conversions_matrix.cs skip not implemented yet (P1)
@@ -247,3 +247,4 @@ valuetypes/struct_heap.cs pass
 valuetypes/struct_unwind.cs pass
 valuetypes/unsafe_locals.cs pass
 valuetypes/struct_equals_nullable.cs pass
+p1objects/format_boxed.cs pass
