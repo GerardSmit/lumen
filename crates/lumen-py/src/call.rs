@@ -7,9 +7,6 @@ use crate::vm::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-/// `Py_C_RECURSION_LIMIT` of CPython 3.12 release builds.
-const C_RECURSION_LIMIT: usize = 10_000;
-
 fn plural(n: usize) -> &'static str {
     if n == 1 {
         ""
@@ -43,15 +40,7 @@ impl Interp {
             return Err(self.new_exc_str("RecursionError", "maximum recursion depth exceeded"));
         }
         match &o.kind {
-            Kind::Function(_f) => {
-                #[cfg(feature = "shared-loop")]
-                let (args, kw) = match self.try_call_shared(o, _f, args, kw) {
-                    Ok(r) => return r,
-                    Err(back) => back,
-                };
-                let frame = self.bind_frame(o, args, kw)?;
-                self.run_frame(frame)
-            }
+            Kind::Function(f) => self.call_shared(o, f, args, kw),
             Kind::Native(nd) => (nd.f)(self, &args, &kw),
             Kind::Method(func, this) => {
                 let mut a = Vec::with_capacity(args.len() + 1);
@@ -59,15 +48,7 @@ impl Interp {
                 a.extend(args);
                 if let Value::Obj(fo) = func {
                     match &fo.kind {
-                        Kind::Function(_f) => {
-                            #[cfg(feature = "shared-loop")]
-                            let (a, kw) = match self.try_call_shared(fo, _f, a, kw) {
-                                Ok(r) => return r,
-                                Err(back) => back,
-                            };
-                            let frame = self.bind_frame(fo, a, kw)?;
-                            return self.run_frame(frame);
-                        }
+                        Kind::Function(f) => return self.call_shared(fo, f, a, kw),
                         Kind::Native(nd) => return (nd.f)(self, &a, &kw),
                         _ => {}
                     }
@@ -97,104 +78,6 @@ impl Interp {
         self.call(f, args.to_vec(), Vec::new())
     }
 
-    pub fn run_frame(&mut self, frame: Frame) -> R<Value> {
-        if frame.code.flags & (CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR) != 0 {
-            return Ok(self.make_generator(frame));
-        }
-        self.push_frame(frame)?;
-        let entry = self.frames.len() - 1;
-        self.run(entry, None)
-    }
-
-    pub fn call_inline(&mut self, f: &Value, args: Vec<Value>, kw: Vec<(Obj, Value)>) -> R<bool> {
-        if self.mon.active {
-            return self.call_inline_monitored(f, args, kw);
-        }
-        self.call_inline_plain(f, args, kw)
-    }
-
-    pub(crate) fn call_inline_plain(
-        &mut self,
-        f: &Value,
-        args: Vec<Value>,
-        kw: Vec<(Obj, Value)>,
-    ) -> R<bool> {
-        #[cfg(feature = "shared-loop")]
-        let (args, kw) = match self.inline_shared(f, args, kw) {
-            Ok(done) => return done,
-            Err(back) => back,
-        };
-        let mut args = args;
-        if let Value::Obj(o) = f {
-            match &o.kind {
-                Kind::Function(_) => {
-                    let frame = self.bind_frame(o, args, kw)?;
-                    return self.start_frame(frame);
-                }
-                Kind::Method(Value::Obj(fo), this) if matches!(fo.kind, Kind::Function(_)) => {
-                    args.insert(0, this.clone());
-                    let frame = self.bind_frame(fo, args, kw)?;
-                    return self.start_frame(frame);
-                }
-                _ => {}
-            }
-        }
-        let r = self.call(f, args, kw)?;
-        self.frames.last_mut().unwrap().stack.push(r);
-        // CPython checks for signals when a native call returns, so a handler that raises
-        // interrupts the code right after a blocking call (before any cleanup that follows it).
-        if lumen_os::signal::any_pending() {
-            crate::builtins::signalm::check(self)?;
-        }
-        Ok(false)
-    }
-
-    /// `call_inline_plain` of a function that runs on the shared loop: its result is pushed.
-    #[cfg(feature = "shared-loop")]
-    fn inline_shared(&mut self, f: &Value, args: Vec<Value>, kw: Vec<(Obj, Value)>) -> Result<R<bool>, (Vec<Value>, Vec<(Obj, Value)>)> {
-        if !crate::shared::enabled() {
-            return Err((args, kw));
-        }
-        let Value::Obj(o) = f else { return Err((args, kw)) };
-        let r = match &o.kind {
-            Kind::Function(func) => self.try_call_shared(o, func, args, kw),
-            Kind::Method(Value::Obj(fo), this) => match &fo.kind {
-                Kind::Function(func) if func.shared.closure(func).is_some() => {
-                    let mut a = Vec::with_capacity(args.len() + 1);
-                    a.push(this.clone());
-                    a.extend(args);
-                    match self.try_call_shared(fo, func, a, kw) {
-                        Ok(r) => Ok(r),
-                        Err((mut a, kw)) => {
-                            a.remove(0);
-                            Err((a, kw))
-                        }
-                    }
-                }
-                _ => Err((args, kw)),
-            },
-            _ => Err((args, kw)),
-        };
-        match r {
-            Ok(Ok(v)) => {
-                self.frames.last_mut().unwrap().stack.push(v);
-                Ok(Ok(false))
-            }
-            Ok(Err(e)) => Ok(Err(e)),
-            Err(back) => Err(back),
-        }
-    }
-
-    fn start_frame(&mut self, frame: Frame) -> R<bool> {
-        if frame.code.flags & (CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR) != 0 {
-            let g = self.make_generator(frame);
-            self.frames.last_mut().unwrap().stack.push(g);
-            return Ok(false);
-        }
-        self.push_frame(frame)?;
-        Ok(true)
-    }
-
     pub fn call_special(&mut self, obj: &Value, name: &str, args: Vec<Value>) -> R<Value> {
         let cls = self.type_of(obj);
         match self.lookup_mro(&cls, name) {
@@ -215,28 +98,6 @@ impl Interp {
     pub fn call_method(&mut self, obj: &Value, name: &str, args: Vec<Value>) -> R<Value> {
         let f = self.get_attr_str(obj, name)?;
         self.call(&f, args, Vec::new())
-    }
-
-    pub fn bind_frame(
-        &mut self,
-        func_obj: &Obj,
-        args: Vec<Value>,
-        kw: Vec<(Obj, Value)>,
-    ) -> R<Frame> {
-        let func = match &func_obj.kind {
-            Kind::Function(f) => f,
-            _ => unreachable!(),
-        };
-        let code = func.code.borrow().clone();
-        let mut frame = self.new_frame(
-            code.clone(),
-            func.globals.clone(),
-            None,
-            Some(func_obj.clone()),
-            &func.closure,
-        );
-        self.bind_into(func, &code, args, kw, &mut frame.locals)?;
-        Ok(frame)
     }
 
     /// Binds a call's arguments to the parameters of `func` (running `code`): `locals` (at least
@@ -463,7 +324,6 @@ impl Interp {
             annotations: RefCell::new(annotations),
             annotate: RefCell::new(annotate),
             type_params: RefCell::new(None),
-            #[cfg(feature = "shared-loop")]
             shared: Default::default(),
         };
         Ok(Value::Obj(Object::new(Kind::Function(Box::new(f)))))
@@ -524,18 +384,11 @@ impl Interp {
 
     /// Calls the class-body function with `ns` as its local namespace.
     pub fn call_body(&mut self, func: &Obj, ns: &Obj) -> R<Value> {
-        #[cfg(feature = "shared-loop")]
-        if let Kind::Function(f) = &func.kind {
-            let code = f.code.borrow().clone();
-            if let Some(r) = self.try_run_ns(&code, &f.globals, ns, &f.closure) {
-                return r;
-            }
-        }
-        let mut frame = self.bind_frame(func, Vec::new(), Vec::new())?;
-        frame.names = Some(ns.clone());
-        self.push_frame(frame)?;
-        let entry = self.frames.len() - 1;
-        self.run(entry, None)
+        let Kind::Function(f) = &func.kind else {
+            return Err(self.type_error("a class body must be a function"));
+        };
+        let code = f.code.borrow().clone();
+        self.run_ns(&code, &f.globals, ns, &f.closure)
     }
 
     // ---- generators ------------------------------------------------------------------------
@@ -560,114 +413,7 @@ impl Interp {
         }))))
     }
 
-    /// The generator `g` is suspended in a `yield from` over another suspended generator.
-    fn delegate_of(g: &Obj) -> Option<Obj> {
-        let Kind::Generator(gd) = &g.kind else {
-            return None;
-        };
-        let state = gd.state.try_borrow().ok()?;
-        let lumen_vm::exec::State::Suspended(frame) = state.state() else {
-            return None;
-        };
-        #[cfg(feature = "shared-loop")]
-        if frame.sh.is_some() {
-            return None;
-        }
-        if !matches!(frame.code.ops.get(frame.pc), Some(Op::YieldFrom)) {
-            return None;
-        }
-        let Some(Value::Obj(sub)) = frame.stack.last() else {
-            return None;
-        };
-        let Kind::Generator(sd) = &sub.kind else {
-            return None;
-        };
-        let suspended = sd
-            .state
-            .try_borrow()
-            .map(|s| matches!(s.state(), lumen_vm::exec::State::Suspended(_)))
-            .unwrap_or(false);
-        suspended.then(|| sub.clone())
-    }
-
-    fn park_gen(g: &Obj, frame: Box<Frame>) {
-        if let Kind::Generator(gd) = &g.kind {
-            gd.park(frame);
-        }
-    }
-
-    fn end_gen(g: &Obj) {
-        if let Kind::Generator(gd) = &g.kind {
-            gd.end();
-        }
-    }
-
-    /// Resumes a chain of `yield from` delegations at its innermost generator: the generators
-    /// in between would only pass the value down and the yielded value up, so a yield costs
-    /// one resumption instead of one per level (deep recursive generators, `await` chains).
-    fn gen_send_delegated(&mut self, g: &Obj, value: Value) -> R<GenResult> {
-        let mut chain: Vec<Obj> = Vec::new();
-        let mut cur = g.clone();
-        let base = self.frames.len();
-        let mut overflow = false;
-        loop {
-            // each level counts toward the recursion limit as the nested resumptions would, and
-            // CPython's nested resumptions are also bounded by its C recursion limit
-            if base + chain.len() >= self.recursion_limit || chain.len() >= C_RECURSION_LIMIT {
-                Self::end_gen(&cur);
-                overflow = true;
-                break;
-            }
-            let Some(sub) = Self::delegate_of(&cur) else {
-                break;
-            };
-            let Kind::Generator(gd) = &cur.kind else {
-                unreachable!()
-            };
-            let Some((frame, _)) = gd.state.borrow_mut().begin() else {
-                unreachable!()
-            };
-            // the waiting frames stay on the stack, so the leaf sees its callers
-            self.frames.push(*frame);
-            chain.push(cur);
-            cur = sub;
-        }
-        let mut res = if overflow {
-            Err(self.new_exc_str("RecursionError", "maximum recursion depth exceeded"))
-        } else {
-            self.gen_send_one(&cur, value)
-        };
-        while let Some(parent) = chain.pop() {
-            let mut frame = Box::new(self.frames.pop().expect("delegating frame"));
-            match res {
-                Ok(GenResult::Yield(y)) => {
-                    Self::park_gen(&parent, frame);
-                    while let Some(p) = chain.pop() {
-                        let f = Box::new(self.frames.pop().expect("delegating frame"));
-                        Self::park_gen(&p, f);
-                    }
-                    return Ok(GenResult::Yield(y));
-                }
-                Ok(GenResult::Return(v)) => {
-                    frame.stack.pop();
-                    frame.stack.push(v);
-                    frame.pc += 1;
-                    res = self.resume_frame(&parent, *frame, None, None);
-                }
-                Err(e) => res = self.resume_frame(&parent, *frame, None, Some(e)),
-            }
-        }
-        res
-    }
-
     pub fn gen_send(&mut self, g: &Obj, value: Value) -> R<GenResult> {
-        if !self.mon.active && Self::delegate_of(g).is_some() {
-            return self.gen_send_delegated(g, value);
-        }
-        self.gen_send_one(g, value)
-    }
-
-    fn gen_send_one(&mut self, g: &Obj, value: Value) -> R<GenResult> {
         let gd = match &g.kind {
             Kind::Generator(gd) => gd,
             _ => return Err(self.new_exc_str("TypeError", "not a generator")),
@@ -707,59 +453,7 @@ impl Interp {
                 return Ok(GenResult::Return(Value::None));
             }
         };
-        self.resume_frame(g, frame, if first
- { None } else { Some(value) }, None)
-    }
-
-    fn resume_frame(
-        &mut self,
-        g: &Obj,
-        mut frame: Frame,
-        send: Option<Value>,
-        throw: Option<Obj>,
-    ) -> R<GenResult> {
-        #[cfg(feature = "shared-loop")]
-        if frame.sh.is_some() {
-            return self.resume_shared(g, frame, send, throw);
-        }
-        let gd = match &g.kind {
-            Kind::Generator(gd) => gd,
-            _ => unreachable!(),
-        };
-        if let Some(v) = send {
-            frame.stack.push(v);
-        }
-        frame.generator = Some(Obj::downgrade(g));
-        frame.entry = if throw.is_some() {
-            crate::trace::ENTRY_THROW
-        } else if frame.pc == 0 {
-            crate::trace::ENTRY_START
-        } else {
-            crate::trace::ENTRY_RESUME
-        };
-        if let Err(e) = self.push_frame(frame) {
-            gd.end();
-            return Err(e);
-        }
-        let entry = self.frames.len() - 1;
-        self.yielded = None;
-        let r = self.run(entry, throw);
-        match r {
-            Ok(v) => match self.yielded.take() {
-                Some(f) => {
-                    gd.park(Box::new(f));
-                    Ok(GenResult::Yield(v))
-                }
-                None => {
-                    gd.end();
-                    Ok(GenResult::Return(v))
-                }
-            },
-            Err(e) => {
-                gd.end();
-                Err(self.gen_escape(gd.kind, e))
-            }
-        }
+        self.resume_shared(g, frame, if first { None } else { Some(value) }, None)
     }
 
     /// An exception escaping a generator body: `StopIteration` (`StopAsyncIteration` from an
@@ -803,32 +497,7 @@ impl Interp {
                 drop(frame);
                 Err(exc)
             }
-            Some((mut frame, false)) => {
-                #[cfg(feature = "shared-loop")]
-                if frame.sh.is_some() {
-                    return self.throw_shared(g, frame, exc);
-                }
-                let at_yield_from = matches!(frame.code.ops.get(frame.pc), Some(Op::YieldFrom));
-                if at_yield_from {
-                    let sub = frame.stack.last().cloned().unwrap_or(Value::None);
-                    let is_close = self.exc_is(&exc, "GeneratorExit");
-                    let r = self.throw_into_iter(&sub, exc.clone(), is_close);
-                    match r {
-                        Ok(GenResult::Yield(y)) => {
-                            gd.park(frame);
-                            return Ok(GenResult::Yield(y));
-                        }
-                        Ok(GenResult::Return(v)) => {
-                            frame.stack.pop();
-                            frame.stack.push(v);
-                            frame.pc += 1;
-                            return self.resume_frame(g, *frame, None, None);
-                        }
-                        Err(e) => return self.resume_frame(g, *frame, None, Some(e)),
-                    }
-                }
-                self.resume_frame(g, *frame, None, Some(exc))
-            }
+            Some((frame, false)) => self.throw_shared(g, frame, exc),
         }
     }
 

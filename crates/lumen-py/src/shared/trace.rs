@@ -6,7 +6,7 @@
 //! (call at pc 0, line and instruction events, return before a `Return`, with `f_lineno` jumps),
 //! then the generic debugger's (`debug::trap_op`). `throw_at` reports exceptions, `frame_unwind`
 //! (`Lang::UNWIND_HOOK`) the return-on-unwind, the generator driver resume and yield events.
-//! The events themselves are delivered by `crate::trace` exactly as for legacy frames.
+//! The events themselves are delivered by `crate::trace`.
 //!
 //! Per-frame trace state (`f_trace`, `f_trace_lines`, `f_trace_opcodes`, the line-event
 //! bookkeeping, the frame object) lives in a table keyed by the frame's thread and depth,
@@ -72,11 +72,7 @@ impl CodeSlot {
             .twin
             .get_or_init(|| {
                 let p = CodeSlot::proto(code)?;
-                let t = debug::twin(p);
-                if t.is_none() {
-                    super::log_fallback(code, "no trap twin");
-                }
-                t.map(|t| t.proto.clone())
+                debug::twin(p).map(|t| t.proto.clone())
             })
             .as_ref()
     }
@@ -329,7 +325,7 @@ impl Interp {
         None
     }
 
-    /// The legacy-style copy of traced frame `key` while it runs.
+    /// The snapshot of traced frame `key` while it runs.
     pub(crate) fn traced_snapshot(&self, key: TKey) -> Option<crate::vm::Frame> {
         let th = self.traced_thread(key)?;
         let n = th.depth();
@@ -430,7 +426,7 @@ impl Interp {
 
     /// The frame object for the `k`-th entry of `py_frames` when it is a traced shared frame.
     pub(crate) fn traced_frame_at(&self, f: &PyFrame<'_>) -> Option<TKey> {
-        let PyFrame::Shared(fi, th) = f else { return None };
+        let PyFrame(fi, th) = f;
         let idx = th.frames().position(|x| x.base == fi.base)?;
         let key = (*th as *const PyThread as usize, th.depth() - 1 - idx);
         self.sh.tr.map.contains_key(&key).then_some(key)

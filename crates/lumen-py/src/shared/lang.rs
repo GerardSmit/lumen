@@ -1,6 +1,6 @@
 //! `impl Lang for Interp`: Python's values, fast paths and runtime on the shared loop. Fast
 //! hooks cover exact ints, floats, strings, lists, tuples and globals; everything else calls
-//! the runtime operations the legacy interpreter uses (`binary_op`, `compare_op`, `get_attr`,
+//! the runtime operations (`binary_op`, `compare_op`, `get_attr`,
 //! `getitem`, `call`, ...).
 
 use std::cell::Cell;
@@ -299,7 +299,7 @@ impl Lang for Interp {
             return r;
         }
         // `local += x`: the local's own reference is released first, so a uniquely held `str`
-        // grows in place (the legacy loop's `str_append_in_place`).
+        // grows in place.
         if let (Some(slot), ArithOp::Add, Value::Obj(ao)) = (same, op, &a) {
             if let (Kind::Str(ax), Some(by), true) = (&ao.kind, b.as_pystr(), ao.cls.is_none()) {
                 self.check_str_len(ax.s.len() + by.s.len()).map_err(err)?;

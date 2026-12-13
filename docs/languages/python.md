@@ -47,11 +47,9 @@ On the shared core today:
   compared through `OrderedMap::same_hash` (hashes are kept masked to 62 bits).
 - Strings and the execution helpers (`exec`) are used where the engine needs them.
 
-The shared register bytecode, loop and JIT run Python behind cargo feature `shared-loop` with
-`LUMEN_PY_LOOP=shared` (the stack VM stays the default until the legacy loop can go). The
-translation, attribute caches, tracing and the JIT status are described in
-[../lumen-vm.md](../lumen-vm.md#python-on-the-shared-loop), with the list of what still blocks
-removing the stack VM.
+Python runs on the shared register bytecode, loop and JIT; the stack VM it started with is gone.
+The translation, attribute caches, tracing and the JIT status are described in
+[../lumen-vm.md](../lumen-vm.md#python-on-the-shared-loop).
 
 Python-specific semantics stay in `lumen-py`: the object model (`types.rs`, `object.rs`, dunder
 dispatch in `ops.rs`), integers (`pyint.rs`), exceptions and tracebacks, the code-point string
@@ -100,7 +98,7 @@ than the current VM. The heap and collector move was a replacement of Python's o
 
 ## Known gaps
 
-- Python 3.14 language work (PEP 667 `locals()` / `FrameLocalsProxy` on legacy frames, PEP 696
+- Python 3.14 language work (PEP 667 `locals()` / `FrameLocalsProxy` on frame snapshots, PEP 696
   type parameter defaults) and 3.14 natives
   (`_zstd`, `_interpreters` queues, `_hmac`, Unicode 16.0 UCD, `_ast` for 3.14).
 - Modules without support: `_tkinter`, `_ctypes`, `_curses`, `_dbm`/`_gdbm`, `_sqlite3`, and

@@ -79,7 +79,6 @@ pub(crate) fn put_gc_due(due: bool) {
 }
 
 /// Installs `p` as the running shared thread's attention word; returns the previous one.
-#[cfg_attr(not(feature = "shared-loop"), allow(dead_code))]
 pub(crate) fn set_attention(p: *mut u32) -> *mut u32 {
     ATTN.replace(p)
 }
@@ -266,9 +265,6 @@ fn val(v: &Value, visit: &mut dyn FnMut(&Obj)) {
 }
 
 fn frame(fr: &Frame, visit: &mut dyn FnMut(&Obj)) {
-    for v in &fr.stack {
-        val(v, visit);
-    }
     for v in fr.locals.iter().flatten() {
         val(v, visit);
     }
@@ -282,7 +278,6 @@ fn frame(fr: &Frame, visit: &mut dyn FnMut(&Obj)) {
     if let Some(f) = &fr.func {
         visit(f);
     }
-    #[cfg(feature = "shared-loop")]
     if let Some(th) = &fr.sh {
         for v in th.values() {
             val(v, visit);
@@ -381,7 +376,6 @@ pub fn traverse(o: &Object, visit: &mut dyn FnMut(&Obj)) {
             for c in &f.closure {
                 visit(c);
             }
-            #[cfg(feature = "shared-loop")]
             for v in f.shared.upvals().iter().chain(f.shared.twin_upvals()) {
                 val(v, visit);
             }

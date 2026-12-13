@@ -1561,7 +1561,6 @@ impl Interp {
             return Err(self.value_error(&msg));
         }
         *f.code.borrow_mut() = code.clone();
-        #[cfg(feature = "shared-loop")]
         f.shared.invalidate();
         self.func_event(crate::watch::FuncEvent::ModifyCode, o, Some(v));
         Ok(())

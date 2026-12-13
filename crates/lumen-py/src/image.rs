@@ -720,7 +720,6 @@ impl Dec<'_> {
             doc,
             pyobj: Default::default(),
             info: Default::default(),
-            #[cfg(feature = "shared-loop")]
             shared: Default::default(),
         }))
     }

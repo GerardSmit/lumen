@@ -83,10 +83,7 @@ fn run_handler(it: &mut Interp, sig: i32) -> R<()> {
     match handler {
         None if sig == 2 => Err(it.interrupt_exc()),
         Some(h) if !matches!(h, Value::Int(_) | Value::None) => {
-            let frame = match it.frames.len() {
-                0 => Value::None,
-                n => it.frame_object(n - 1),
-            };
+            let frame = it.py_frame_object(0);
             it.call(&h, vec![Value::Int(sig as i64), frame], Vec::new())
                 .map(|_| ())
         }

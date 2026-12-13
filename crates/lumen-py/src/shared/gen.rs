@@ -1,6 +1,6 @@
 //! Generators, coroutines and async generators on the shared loop. The body is a parked
 //! [`PyThread`] whose base frame runs the generator's closure; it lives in the `sh` field of the
-//! generator's legacy [`Frame`], which otherwise only describes the code, globals and function
+//! generator's [`Frame`], which otherwise only describes the code, globals and function
 //! (`gi_code`, `__qualname__`, the collector's edges). `yield` is the `YIELD` extension op and
 //! `yield from` / `await` the `YIELD_FROM` op (see `translate`), both suspending the thread
 //! through `ExtFlow::Suspend`; the driver (`gen_send`, `gen_throw`, `gen_close` and everything
@@ -10,7 +10,7 @@ use lumen_vm::bytecode::{run, Exit};
 use lumen_vm::exec::Suspend;
 
 use super::ext::YIELD_FROM;
-use super::{PyClosure, PyFrame, PyThread, Seg};
+use super::{PyClosure, PyThread};
 use crate::object::*;
 use crate::vm::{Frame, GenResult, Interp};
 
@@ -135,7 +135,7 @@ impl Interp {
     }
 
     /// The frame of a shared generator body as a snapshot (parked: from its thread; running:
-    /// from the interleaved stack). `None` for a legacy body.
+    /// from the stack of running frames).
     pub fn shared_gen_frame_object(&mut self, g: &Obj, parked: Option<&Frame>) -> Option<Value> {
         if let Some(f) = parked {
             let th = f.sh.as_deref()?;
@@ -148,7 +148,7 @@ impl Interp {
         }
         let gp = &**g as *const Object;
         let seg = *self.sh.segs.iter().rev().find(|s| s.gen == gp)?;
-        let k = self.py_frames().iter().rposition(|f| matches!(f, PyFrame::Shared(_, th) if std::ptr::eq(*th, seg.th)))?;
+        let k = self.py_frames().iter().rposition(|f| std::ptr::eq(f.1, seg.th))?;
         Some(self.py_frame_object(k))
     }
 }

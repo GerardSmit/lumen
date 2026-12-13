@@ -98,13 +98,13 @@ pub mod _testinternalcapi {
     /// get_recursion_depth() -> int
     #[op]
     fn get_recursion_depth(it: &mut Interp) -> i64 {
-        it.frames.len() as i64
+        it.py_depth() as i64
     }
 
     /// get_c_recursion_remaining() -> int
     #[op]
     fn get_c_recursion_remaining(it: &mut Interp) -> i64 {
-        it.recursion_limit as i64 - it.frames.len() as i64
+        it.recursion_limit as i64 - it.py_depth() as i64
     }
 
     /// get_config() -> dict

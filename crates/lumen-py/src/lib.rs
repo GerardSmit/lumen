@@ -36,7 +36,6 @@ pub mod parser;
 pub mod platform;
 pub mod pyint;
 pub mod repr;
-#[cfg(feature = "shared-loop")]
 pub mod shared;
 pub mod symtable;
 pub mod syntax_error;
