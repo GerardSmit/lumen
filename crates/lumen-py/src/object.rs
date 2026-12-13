@@ -464,7 +464,6 @@ pub struct Function {
     /// `__type_params__`; `None` means the empty tuple.
     pub type_params: RefCell<Option<Value>>,
     /// The function on the shared loop (made on its first call).
-    #[cfg(feature = "shared-loop")]
     pub shared: crate::shared::FnSlot,
 }
 

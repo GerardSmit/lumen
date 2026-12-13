@@ -221,7 +221,7 @@ Errors print the message and a stack trace to stderr and exit with status 1.
 
 ### Shared JIT switches
 
-The shared JIT (Luau, and JS on the shared loop) reads `LUMEN_VM_JIT`: `0` or `off` disables it,
+The shared JIT (Luau, Python, and JS on the shared loop) reads `LUMEN_VM_JIT`: `0` or `off` disables it,
 `eager` compiles every function at its first entry or loop backedge, `background` compiles on a
 worker thread; unset compiles after a call-count threshold and enters loops by OSR.
 

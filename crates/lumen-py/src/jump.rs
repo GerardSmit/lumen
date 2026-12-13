@@ -5,9 +5,7 @@
 
 use crate::bytecode::{Code, Op, MF_CLOSURE, MF_DEFAULTS, MF_KWDEFAULTS, MF_ANNOTATIONS};
 use crate::object::*;
-use crate::trace::ev;
 use crate::vm::Interp;
-use lumen_vm::exec::Handler;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Slot {
@@ -286,7 +284,7 @@ pub struct Plan {
     pub push_blocks: Vec<(usize, usize)>,
 }
 
-/// [`set_lineno`]'s checks for a frame at legacy `pc` (the op after the current one).
+/// The checks of an `f_lineno` move for a frame at legacy `pc` (the op after the current one).
 pub fn plan(it: &mut Interp, code: &Code, pc: usize, line: i64) -> R<Plan> {
     let (target, source, dest, keep) = resolve(it, code, pc, line)?;
     let in_place = keep == source.stack.len() && keep == dest.stack.len() && source.blocks == dest.blocks;
@@ -294,45 +292,4 @@ pub fn plan(it: &mut Interp, code: &Code, pc: usize, line: i64) -> R<Plan> {
     let keep_blocks = source.blocks.iter().zip(&dest.blocks).take_while(|(a, b)| a == b).count();
     let push_blocks = dest.blocks[keep_blocks..].iter().map(|&(h, d)| (h as usize, d as usize)).collect();
     Ok(Plan { target, in_place, drop, keep_blocks, push_blocks })
-}
-
-/// `frame.f_lineno = line`: `at` is the position of the frame on the interpreter stack when it
-/// is running.
-pub fn set_lineno(it: &mut Interp, at: Option<usize>, line: i64) -> R<()> {
-    let event = it.mon.cur_event;
-    let running = at.filter(|_| event != 0);
-    let Some(at) = running else {
-        return Err(it.value_error("f_lineno can only be set by a trace function"));
-    };
-    let (code, pc) = {
-        let f = &it.frames[at];
-        (f.code.clone(), f.pc)
-    };
-    if pc == 0 || event & (ev::PY_START | ev::PY_RESUME | ev::PY_THROW) != 0 {
-        return Err(it.value_error("can't jump from the 'call' trace event of a new frame"));
-    }
-    if event != ev::LINE {
-        return Err(it.value_error("can only jump from a 'line' trace event"));
-    }
-    let (target, source, dest, keep) = resolve(it, &code, pc, line)?;
-    let (source, dest) = (&source, &dest);
-    let mut restored = None;
-    let frame = &mut it.frames[at];
-    for slot in source.stack[keep..].iter().rev() {
-        let item = frame.stack.pop();
-        if *slot == Slot::PrevExc {
-            restored = Some(item.unwrap_or(Value::None));
-        }
-    }
-    frame.stack.truncate(dest.stack.len());
-    frame.blocks = dest.blocks.iter().map(|&(handler, depth)| Handler {
-        catch_pc: handler as usize,
-        stack_depth: depth as usize,
-    }).collect();
-    frame.pc = target;
-    frame.jump_back = target < pc;
-    if let Some(prev) = restored {
-        it.handled = prev.as_obj().cloned();
-    }
-    Ok(())
 }

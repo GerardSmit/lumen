@@ -532,17 +532,17 @@ pub(super) unsafe extern "C" fn h_ext<L: Lang>(f: *mut Frame<L>, pc: u32) -> u32
         pc,
         insn,
     };
-    let branch = match L::jit_ext(&insn) {
+    let mark = super::hint::mark(th);
+    let flow = lang.ext(th, cx);
+    super::hint::unmark(th, mark);
+    let branch = || match L::jit_ext(&insn) {
         super::ExtJit::Call { branch, .. } => branch,
         super::ExtJit::LeafBranch { branch, .. } => Some(branch),
         _ => None,
     };
-    let mark = super::hint::mark(th);
-    let flow = lang.ext(th, cx);
-    super::hint::unmark(th, mark);
     let r = match flow {
         Ok(ExtFlow::Next) => 0,
-        Ok(ExtFlow::Jump(t)) if Some(t) == branch => 3,
+        Ok(ExtFlow::Jump(t)) if Some(t) == branch() => 3,
         Ok(_) => {
             let e = lang.vm_error(VmError::BadOp(insn.opcode()));
             return fail(f, th, e);
