@@ -988,6 +988,24 @@ pub(super) const FB_NUM: u8 = 1;
 pub(super) const FB_OTHER: u8 = 2;
 
 impl ProtoJit {
+    /// What a compile of the prototype starts from now, entered with registers `regs` (at loop
+    /// header `header`, if any).
+    fn hints<'a, V>(&self, regs: &'a [V], header: Option<usize>, call_epoch: usize) -> translate::Hints<'a, V> {
+        translate::Hints {
+            regs,
+            header,
+            widen_pcs: self.widen_pcs.borrow().clone(),
+            int_pcs: self.int_pcs.borrow().clone(),
+            num_pcs: self.num_pcs.borrow().clone(),
+            num_regs: self.num_regs.get(),
+            widen_regs: self.widen_regs.get(),
+            exit_pcs: self.exit_pcs.borrow().clone(),
+            speculate: !self.hint.eager.get(),
+            call_epoch,
+            aot: false,
+        }
+    }
+
     /// The JIT state of a prototype of `words` code words.
     pub(super) fn new<L: Lang>(words: usize) -> ProtoJit {
         ProtoJit {
@@ -1466,19 +1484,7 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: 
         return;
     }
     j.compiles.set(j.compiles.get() + 1);
-    let hints = translate::Hints {
-        regs,
-        header,
-        widen_pcs: j.widen_pcs.borrow().clone(),
-        int_pcs: j.int_pcs.borrow().clone(),
-        num_pcs: j.num_pcs.borrow().clone(),
-        num_regs: j.num_regs.get(),
-        widen_regs: j.widen_regs.get(),
-        exit_pcs: j.exit_pcs.borrow().clone(),
-        speculate: !j.hint.eager.get(),
-        call_epoch: lang.jit_call_epoch() as usize,
-        aot: false,
-    };
+    let hints = j.hints(regs, header, lang.jit_call_epoch() as usize);
     let built = match translate::build(p, &hints) {
         Ok(b) => b,
         Err(e) => {

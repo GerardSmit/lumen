@@ -19,6 +19,7 @@ use std::rc::Rc;
 
 mod inline;
 mod params;
+mod splice;
 mod table;
 
 const VS: i32 = VALUE_LAYOUT.size as i32;
@@ -139,21 +140,26 @@ struct Tr<'a, 'f, L: Lang> {
     call_epoch: usize,
     aot: bool,
     syms: Vec<Sym>,
+    /// While a spliced callee's body is translated (see `splice`): the caller's frame and the
+    /// byte offset of the callee's registers in the caller's.
+    outer: Option<(V, i64)>,
+    /// Where that body's code leaves with its exit word, in place of returning it.
+    ret_to: Option<Block>,
+    /// The prototypes spliced in (alive while the translator borrows them) and their code words.
+    kept: Vec<Rc<Proto<L>>>,
+    spliced: usize,
+    /// Why a spliced body could not be translated.
+    failed: Option<String>,
 }
 
-pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(Function, Rest), String> {
-    let spec = L::JIT.ok_or("no JIT spec")?;
-    if L::HAS_INT && spec.int_tag.is_none() {
-        return Err("no integer tag".into());
-    }
-    if p.max_stack > 256 {
-        return Err(format!("{} registers", p.max_stack));
-    }
+/// The analysis of `p` under `h`, and the sorted pcs it widens, runs on integers and runs on
+/// numbers.
+#[allow(clippy::type_complexity)]
+fn assumed<L: Lang>(p: &Proto<L>, spec: &JitSpec, h: &Hints<'_, L::Value>) -> Result<(Analysis, Vec<u32>, Vec<u32>, Vec<u32>), String> {
     let mut widen = h.widen_pcs.clone();
     widen.sort_unstable();
-    let h_exit_pcs = h.exit_pcs.clone();
     let mut ints = h.int_pcs.clone();
-    ints.extend(analyze::int_seeds::<L>(p, &spec, h.regs));
+    ints.extend(analyze::int_seeds::<L>(p, spec, h.regs));
     ints.sort_unstable();
     ints.dedup();
     let mut nums = h.num_pcs.clone();
@@ -168,7 +174,37 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
         widen_regs: RegSet::from_bits(h.widen_regs),
         speculate: h.speculate,
     };
-    let an = analyze::analyze(p, &spec, &assume)?;
+    let an = analyze::analyze(p, spec, &assume)?;
+    Ok((an, widen, ints, nums))
+}
+
+/// Per register, a variable for each unboxed kind `an` gives it.
+fn declare_vars(fb: &mut FunctionBuilder<'_>, an: &Analysis, spec: &JitSpec, n: usize) -> Vec<[Option<Variable>; 3]> {
+    (0..n)
+        .map(|r| {
+            let mut v = [None; 3];
+            for (i, ty) in [Type::F64, Type::I64, Type::I32].into_iter().enumerate() {
+                // An integer that is a number also has a number variable, for the instructions
+                // that read it as one.
+                if an.var_kinds[i].contains(r) || (i == 0 && spec.num_ints && an.var_kinds[1].contains(r)) {
+                    v[i] = Some(fb.declare_var(ty));
+                }
+            }
+            v
+        })
+        .collect()
+}
+
+pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(Function, Rest), String> {
+    let spec = L::JIT.ok_or("no JIT spec")?;
+    if L::HAS_INT && spec.int_tag.is_none() {
+        return Err("no integer tag".into());
+    }
+    if p.max_stack > 256 {
+        return Err(format!("{} registers", p.max_stack));
+    }
+    let h_exit_pcs = h.exit_pcs.clone();
+    let (an, widen, ints, nums) = assumed(p, &spec, h)?;
     let mut func = Function::new(format!("vm:{}", p.name), Signature::new(vec![PTR], vec![Type::I64]));
     let mut fb = FunctionBuilder::new(&mut func);
     let entry = fb.create_entry_block();
@@ -189,19 +225,7 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
         v
     });
     let n = p.max_stack as usize;
-    let vars = (0..n)
-        .map(|r| {
-            let mut v = [None; 3];
-            for (i, ty) in [Type::F64, Type::I64, Type::I32].into_iter().enumerate() {
-                // An integer that is a number also has a number variable, for the instructions
-                // that read it as one.
-                if an.var_kinds[i].contains(r) || (i == 0 && spec.num_ints && an.var_kinds[1].contains(r)) {
-                    v[i] = Some(fb.declare_var(ty));
-                }
-            }
-            v
-        })
-        .collect();
+    let vars = declare_vars(&mut fb, &an, &spec, n);
     let nblocks = an.insns.len();
     let mut tr = Tr {
         p,
@@ -236,10 +260,18 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
         call_epoch: h.call_epoch,
         aot: h.aot,
         syms: Vec::new(),
+        outer: None,
+        ret_to: None,
+        kept: Vec::new(),
+        spliced: 0,
+        failed: None,
     };
     tr.reload();
     let entries = tr.entries();
     tr.body()?;
+    if let Some(e) = tr.failed.take() {
+        return Err(e);
+    }
     tr.finish_tail();
     let Tr {
         externs,
@@ -336,8 +368,28 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.use_var(self.slots)
     }
     fn reload(&mut self) {
-        let s = self.fb.load_with(PTR_MEM, self.frame, off::SLOTS, MemFlags::new(AliasClass::FRAME));
+        let flags = MemFlags::new(AliasClass::FRAME);
+        let s = match self.outer {
+            None => self.fb.load_with(PTR_MEM, self.frame, off::SLOTS, flags),
+            // A spliced callee's registers are a window of the caller's: addressed through the
+            // caller's frame, so that both reach them as one kind of memory.
+            Some((frame, win)) => {
+                let own = self.fb.load(PTR_MEM, self.frame, self.lay.jf_slots);
+                let w = self.ptrc(win);
+                let base = self.fb.binary(BinaryOp::Isub, own, w);
+                self.fb.store_with(PTR_MEM, frame, base, off::SLOTS, flags);
+                let s = self.fb.load_with(PTR_MEM, frame, off::SLOTS, flags);
+                self.fb.binary(BinaryOp::Iadd, s, w)
+            }
+        };
         self.fb.def_var(self.slots, s);
+    }
+    /// Leave the code with exit word `w`.
+    fn ret_word(&mut self, w: V) {
+        match self.ret_to {
+            Some(b) => self.fb.jump(b, &[w]),
+            None => self.fb.ret(&[w]),
+        }
     }
     fn roff(r: usize) -> i32 {
         r as i32 * VS
@@ -489,7 +541,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             for (r, k) in sig {
                 self.sync_as(r as usize, k);
             }
-            self.fb.ret(&[w]);
+            self.ret_word(w);
         }
     }
     /// Continue only when `ok`; else exit to the interpreter at `pc` (a speculation guard).
@@ -1010,61 +1062,67 @@ impl<L: Lang> Tr<'_, '_, L> {
         let mut info = Vec::new();
         for (e, (&pc, &b)) in pcs.iter().zip(&blocks).enumerate() {
             self.fb.switch_to_block(b);
-            if e == 0 {
-                self.param_guards();
-            }
-            let k = self.an.index(pc);
-            let live = self.an.live_in[k];
-            let mut regs = Vec::new();
-            let fail = self.fb.create_block();
-            for r in 0..self.n() {
-                let kind = self.an.kind_in(k, r);
-                if let (Some(var), true) = (self.var_of(r, kind), live.contains(r)) {
-                    regs.push((r as u8, kind));
-                    let t = self.tag(r);
-                    let want = match kind {
-                        Kind::Num => self.spec.num_tag,
-                        Kind::Int => self.int_tag(),
-                        _ => <L::Value as VmValue>::BOOL_TAG,
-                    };
-                    let ok = self.is_tag(t, want);
-                    let cont = self.fb.create_block();
-                    self.fb.brif(ok, cont, &[], fail, &[]);
-                    self.fb.switch_to_block(cont);
-                    let v = match kind {
-                        Kind::Num => self.payload_f64(r),
-                        Kind::Int if self.spec.num_ints => {
-                            let f = self.payload_f64(r);
-                            let bounds = self.an.entry_ints[e].iter().find(|&&(er, _)| er as usize == r).map(|&(_, b)| b);
-                            let i = self.num_int(f, bounds.unwrap_or((-(1 << 53), 1 << 53)), fail);
-                            // Negative zero is no integer.
-                            let bits = self.payload_i64(r);
-                            let nz = self.i64c(i64::MIN);
-                            let ok = self.fb.icmp(IntCC::Ne, bits, nz);
-                            self.guard_or(ok, fail);
-                            i
-                        }
-                        Kind::Int => self.payload_i64(r),
-                        _ => {
-                            let s = self.slots();
-                            self.fb.load(MemKind::I32U8, s, Self::roff(r) + Self::BOOL)
-                        }
-                    };
-                    self.fb.def_var(var, v);
-                } else if self.an.entry_drop[e].contains(r) {
-                    self.drop_reg(r);
-                    let nil = self.spec.nil_tag;
-                    self.store_tag(r, nil);
-                }
-            }
-            self.goto(pc);
-            self.fb.switch_to_block(fail);
-            self.fb.mark_cold();
-            let w = self.i64c(exit(pc, EXIT_ENTRY_FAIL) as i64);
-            self.fb.ret(&[w]);
-            info.push(regs);
+            info.push(self.entry_at(e, pc));
         }
         info
+    }
+
+    /// Entry `e` (at `pc`) from the current block: its guards, then the jump to `pc`. Returns
+    /// the unboxed registers it guards.
+    fn entry_at(&mut self, e: usize, pc: usize) -> Vec<(u8, Kind)> {
+        if e == 0 {
+            self.param_guards();
+        }
+        let k = self.an.index(pc);
+        let live = self.an.live_in[k];
+        let mut regs = Vec::new();
+        let fail = self.fb.create_block();
+        for r in 0..self.n() {
+            let kind = self.an.kind_in(k, r);
+            if let (Some(var), true) = (self.var_of(r, kind), live.contains(r)) {
+                regs.push((r as u8, kind));
+                let t = self.tag(r);
+                let want = match kind {
+                    Kind::Num => self.spec.num_tag,
+                    Kind::Int => self.int_tag(),
+                    _ => <L::Value as VmValue>::BOOL_TAG,
+                };
+                let ok = self.is_tag(t, want);
+                let cont = self.fb.create_block();
+                self.fb.brif(ok, cont, &[], fail, &[]);
+                self.fb.switch_to_block(cont);
+                let v = match kind {
+                    Kind::Num => self.payload_f64(r),
+                    Kind::Int if self.spec.num_ints => {
+                        let f = self.payload_f64(r);
+                        let bounds = self.an.entry_ints[e].iter().find(|&&(er, _)| er as usize == r).map(|&(_, b)| b);
+                        let i = self.num_int(f, bounds.unwrap_or((-(1 << 53), 1 << 53)), fail);
+                        // Negative zero is no integer.
+                        let bits = self.payload_i64(r);
+                        let nz = self.i64c(i64::MIN);
+                        let ok = self.fb.icmp(IntCC::Ne, bits, nz);
+                        self.guard_or(ok, fail);
+                        i
+                    }
+                    Kind::Int => self.payload_i64(r),
+                    _ => {
+                        let s = self.slots();
+                        self.fb.load(MemKind::I32U8, s, Self::roff(r) + Self::BOOL)
+                    }
+                };
+                self.fb.def_var(var, v);
+            } else if self.an.entry_drop[e].contains(r) {
+                self.drop_reg(r);
+                let nil = self.spec.nil_tag;
+                self.store_tag(r, nil);
+            }
+        }
+        self.goto(pc);
+        self.fb.switch_to_block(fail);
+        self.fb.mark_cold();
+        let w = self.i64c(exit(pc, EXIT_ENTRY_FAIL) as i64);
+        self.ret_word(w);
+        regs
     }
 
     /// The safepoint of loop header `pc`, while the thread's attention word is nonzero or
@@ -3144,9 +3202,9 @@ impl<L: Lang> Tr<'_, '_, L> {
         let rcw = self.fb.load(PTR_MEM, cl, cl_proto);
         let ro = self.ptrc(rc_value as i64);
         let p = self.fb.binary(BinaryOp::Iadd, rcw, ro);
-        if let (Some(q), Some(cellp), Some(n), Some((word, mask))) =
-            (self.inline_target(pc, c), cell, nargs, L::JIT_FRAME.and_then(|f| f.inline))
-        {
+        let leaf = self.inline_target(pc, c);
+        let splice = if leaf.is_none() { self.splice_target(pc) } else { None };
+        if let (Some(q), Some(cellp), Some(n), Some((word, mask))) = (leaf, cell, nargs, L::JIT_FRAME.and_then(|f| f.inline)) {
             // The site's bound way names the prototype the interpreter saw, and the language
             // allows running it in place.
             let call = self.fb.create_block();
@@ -3174,6 +3232,14 @@ impl<L: Lang> Tr<'_, '_, L> {
         let z = self.ptrc(0);
         let has = self.fb.icmp(IntCC::Ne, entry, z);
         self.guard_or(has, slow);
+        // The spliced body stands for the callee's code as it was compiled last.
+        let splice = splice.map(|s| {
+            let want = self.ptrc(Rc::as_ptr(&s.q) as i64);
+            let same = self.fb.icmp(IntCC::Eq, p, want);
+            let code = self.ptrc(s.entry as i64);
+            let fresh = self.fb.icmp(IntCC::Eq, entry, code);
+            (s, self.fb.binary(BinaryOp::Band, same, fresh))
+        });
 
         // Room: depth, frame buffer, slab, register stack.
         let flen = self.fb.load(PTR_MEM, th, t_flen);
@@ -3357,13 +3423,30 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.fb.switch_to_block(entered);
         }
 
+        let after = self.fb.create_block();
+        let word = self.fb.append_block_param(after, Type::I64);
         let sig = self.fb.func.import_signature(Signature::new(vec![PTR], vec![Type::I64]));
-        let word = self.fb.call_indirect(sig, entry, &[jf])[0];
+        if let Some((s, ok)) = splice {
+            let body = self.fb.create_block();
+            let call = self.fb.create_block();
+            self.fb.brif(ok, body, &[], call, &[]);
+            self.fb.switch_to_block(body);
+            self.splice(s, jf, dc, up, a, after);
+            self.fb.switch_to_block(call);
+        }
+        let w = self.fb.call_indirect(sig, entry, &[jf])[0];
+        self.fb.jump(after, &[w]);
+        self.fb.switch_to_block(after);
         self.fb.store(PTR_MEM, th, jf, t_jtop);
         // The callee's helpers keep its slots current; ours are just below.
         let js = self.fb.load(PTR_MEM, jf, jf_slots);
         let ns = self.fb.binary(BinaryOp::Isub, js, win);
-        self.fb.store_with(PTR_MEM, self.frame, ns, off::SLOTS, MemFlags::new(AliasClass::FRAME));
+        if self.outer.is_some() {
+            // A spliced body's frame is not this code's own: the reload reads it as other memory.
+            self.fb.store(PTR_MEM, self.frame, ns, off::SLOTS);
+        } else {
+            self.fb.store_with(PTR_MEM, self.frame, ns, off::SLOTS, MemFlags::new(AliasClass::FRAME));
+        }
         // Read back from the frame, so accesses through it keep the slots' alias class.
         self.reload();
         let mask = self.i64c(0xff);
@@ -3401,7 +3484,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let raised = self.fb.load(MemKind::I64, jf, jf_raised);
         self.fb.store(MemKind::I64, self.frame, raised, off::RAISED);
         self.sync_below(a);
-        self.fb.ret(&[word]);
+        self.ret_word(word);
 
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
@@ -3540,6 +3623,6 @@ impl<L: Lang> Tr<'_, '_, L> {
         let top = self.fb.binary(BinaryOp::Iadd, func, count);
         self.fb.store(PTR_MEM, th, top, t_top);
         let w = self.i64c(exit(pc, EXIT_DONE) as i64);
-        self.fb.ret(&[w]);
+        self.ret_word(w);
     }
 }
