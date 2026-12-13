@@ -72,6 +72,8 @@ struct Tr<'a, 'f, L: Lang> {
     th: V,
     /// The thread's safepoint request word (`exec::Poll`).
     poll: V,
+    /// The language (`Ctx::lang`).
+    lang: V,
     /// Loop turns left before the next periodic safepoint (`Lang::SAFEPOINTS`).
     budget: Option<Variable>,
     lay: Layout,
@@ -116,6 +118,7 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
     let interp = fb.load_with(PTR_MEM, frame, lay.jf_interp, ro);
     let th = fb.load_with(PTR_MEM, interp, lay.ctx_th, ro);
     let poll = fb.load_with(PTR_MEM, th, lay.t_poll, ro);
+    let lang = fb.load_with(PTR_MEM, interp, lay.ctx_lang, ro);
     let slots = fb.declare_var(PTR);
     let budget = L::SAFEPOINTS.then(|| {
         let v = fb.declare_var(Type::I64);
@@ -149,6 +152,7 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
         th,
         poll,
         budget,
+        lang,
         lay,
         slots,
         vars,
@@ -1391,6 +1395,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             ExtJit::Pass { reg, tags, writes } => self.pass(pc, insn, reg as usize, tags, writes)?,
             ExtJit::Call { writes, branch } => self.ext_call(pc, insn, writes, branch)?,
+            ExtJit::Leaf { writes, leaf } => self.ext_leaf(pc, insn, writes, leaf)?,
         }
         Ok(())
     }
@@ -1568,6 +1573,35 @@ impl<L: Lang> Tr<'_, '_, L> {
             k => return Err(format!("register {dst}: an extension result into {k:?}")),
         };
         self.fb.def_var(var, v);
+        Ok(())
+    }
+
+    /// An [`ExtJit::Leaf`]: the language's leaf, else the op's helper.
+    fn ext_leaf(&mut self, pc: usize, insn: &Insn, writes: Option<(u8, u8)>, leaf: super::ExtLeaf) -> Result<(), String> {
+        if let Some((first, count)) = writes {
+            for r in first as usize..(first as usize + count as usize).min(self.n()) {
+                self.boxed(r)?;
+            }
+        }
+        let used = uses_of::<L>(self.p, insn, self.n());
+        self.sync_set(&used);
+        let f = self.helper(leaf as usize, &[PTR, PTR, Type::I32, PTR], Some(Type::I32));
+        let proto = self.ptrc(self.p as *const Proto<L> as i64);
+        let pcv = self.i32c(pc as i64);
+        let s = self.slots();
+        let r = self.fb.call_fn(f, &[self.lang, proto, pcv, s])[0];
+        let zero = self.i32c(0);
+        let done = self.fb.icmp(IntCC::Eq, r, zero);
+        let slow = self.fb.create_block();
+        let join = self.fb.create_block();
+        self.fb.brif(done, join, &[], slow, &[]);
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        self.ext_call(pc, insn, writes, None)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
         Ok(())
     }
 

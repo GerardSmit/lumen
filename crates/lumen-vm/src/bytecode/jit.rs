@@ -372,7 +372,7 @@ impl JitMode {
 }
 
 /// How native code runs an extension instruction (`Lang::jit_ext`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub enum ExtJit {
     /// Exit to the interpreter at the instruction.
     Deopt,
@@ -397,7 +397,17 @@ pub enum ExtJit {
     /// No effect when the tag of `R(reg)` is in `tags`; otherwise runs like
     /// `Call { writes, branch: None }`.
     Pass { reg: u8, tags: u64, writes: Option<(u8, u8)> },
+    /// Try `leaf` first, a cheap fast path without the helper's set-up; when it returns
+    /// nonzero the op runs like `Call { writes, branch: None }`. See [`ExtLeaf`].
+    Leaf { writes: Option<(u8, u8)>, leaf: ExtLeaf },
 }
+
+/// `leaf(lang, proto, pc, regs) -> u32`: the fast path of the extension op at `pc` of `proto`
+/// (a `*mut L`, a `*const Proto<L>`, the frame's register 0 as `*mut L::Value`). It returns 0
+/// when it did the op (writing only registers in the op's `writes`, reading only those
+/// `Lang::jit_ext_reads` names), nonzero to decline having changed nothing. It must not
+/// throw, run code, collect or grow the stack.
+pub type ExtLeaf = unsafe extern "C" fn(*mut u8, *const u8, u32, *mut u8) -> u32;
 
 /// The operation of an [`ExtJit::Int32`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
