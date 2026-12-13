@@ -4,7 +4,7 @@ arrays/array_in_loops_perf.cs pass
 arrays/array_of_structs_sorting.cs pass
 arrays/covariance_and_defaults.cs pass
 arrays/index_range.cs pass
-arrays/multidim_jagged.cs skip not implemented yet (P1)
+arrays/multidim_jagged.cs pass
 async/async_enumerable.cs pass
 async/async_lambda_closure.cs pass
 async/async_state_machine_locals.cs pass
@@ -34,7 +34,7 @@ boxing/boxed_in_collections.cs pass
 boxing/enum_boxing.cs pass
 boxing/identity.cs pass
 boxing/interface_box.cs pass
-boxing/nullable_boxing.cs skip not implemented yet (P1)
+boxing/nullable_boxing.cs pass
 boxing/value_mutation.cs pass
 boxing/valuetype_dispatch_and_equals.cs pass
 collections/array_apis.cs pass
@@ -73,14 +73,14 @@ ehcore/filter_locals.cs pass
 ehcore/finally_order.cs pass
 ehcore/rethrow_filter.cs pass
 ehcore/type_init.cs pass
-enums/attributes_names.cs skip not implemented yet (P1)
+enums/attributes_names.cs pass
 enums/basic.cs pass
 enums/dictionary_keys.cs pass
 enums/flags.cs pass
 enums/switch_and_arithmetic.cs pass
 enums/underlying_types.cs pass
 exceptions/aggregate_and_inner.cs pass
-exceptions/builtin_types.cs skip not implemented yet (P1)
+exceptions/builtin_types.cs pass
 exceptions/checked_arith.cs pass
 exceptions/custom_exceptions.cs pass
 exceptions/exception_in_ctor_and_property.cs pass
@@ -140,7 +140,7 @@ linq/query_syntax.cs pass
 linq/set_ops_zip_join.cs pass
 linq/to_collections_and_paging.cs pass
 linq/where_select.cs pass
-math/biginteger_and_int128.cs skip not implemented yet (P1)
+math/biginteger_and_int128.cs pass
 math/bit_ops_and_endian.cs pass
 math/conversions_matrix.cs pass
 math/decimal.cs pass
@@ -219,7 +219,7 @@ statics/static_ctor_exception.cs pass
 statics/static_local_and_nested.cs pass
 statics/static_readonly_const.cs pass
 statics/static_state.cs pass
-statics/thread_static.cs skip not implemented yet (P1)
+statics/thread_static.cs pass
 strings/basic_apis.cs pass
 strings/char_apis.cs pass
 strings/comparison_ordinal.cs pass
@@ -243,7 +243,7 @@ structs/nested_fields.cs pass
 structs/nullable_structs.cs pass
 structs/readonly_in.cs pass
 structs/ref_struct_this.cs pass
-structs/struct_in_collections_and_generics.cs skip not implemented yet (P1)
+structs/struct_in_collections_and_generics.cs pass
 structs/tuple_struct.cs pass
 structs/vector_math.cs pass
 valuetypes/byref_basic.cs pass

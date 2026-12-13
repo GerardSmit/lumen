@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use crate::bind::{throw, Addr, CilCtx};
 use crate::corelib::bootstrap::corelib_method;
 use crate::runtime::Runtime;
+use crate::types::{FieldId, TypeId};
 use crate::value::Value;
 
 type R<T> = Result<T, Value>;
@@ -180,8 +181,70 @@ fn ref_field(rt: &mut CilCtx, obj: &Value, name: &str) -> Value {
     }
 }
 
+thread_local! {
+    /// How many types were scanned for `[ThreadStatic]` fields, and the fields found so far.
+    static THREAD_STATICS: RefCell<(usize, Vec<FieldId>)> = const { RefCell::new((0, Vec::new())) };
+}
+
+/// Every `[ThreadStatic]` field of the types loaded so far, oldest first.
+fn thread_static_fields(rt: &mut CilCtx) -> Vec<FieldId> {
+    THREAD_STATICS.with(|s| {
+        let mut s = s.borrow_mut();
+        let total = rt.ts.type_count();
+        for i in s.0..total {
+            for f in rt.ts.ty(TypeId(i as u32)).fields.clone() {
+                let fd = rt.ts.field(f);
+                if fd.is_static() && !fd.is_literal() && rt.ts.field_has_attribute(f, "System.ThreadStaticAttribute") {
+                    s.1.push(f);
+                }
+            }
+        }
+        s.0 = total;
+        s.1.clone()
+    })
+}
+
+/// Replace the value of static field `f`, returning the old one.
+fn swap_static(rt: &mut CilCtx, f: FieldId, v: Value) -> Value {
+    let (owner, slot) = {
+        let fd = rt.ts.field(f);
+        (fd.owner, fd.slot as usize)
+    };
+    std::mem::replace(&mut rt.ts.statics_of(owner).borrow_mut()[slot], v)
+}
+
+fn default_static(rt: &mut CilCtx, f: FieldId) -> Value {
+    let (asm, ty) = {
+        let fd = rt.ts.field(f);
+        (fd.asm, fd.ty.clone())
+    };
+    rt.ts.default_value(asm, &ty)
+}
+
 /// What the runtime does on a new thread: run the `StartHelper` the managed `Thread` was given.
+/// The thread sees default values in every `[ThreadStatic]` field, and the thread that waits for
+/// it gets its own values back afterwards.
 fn run_thread_body(rt: &mut CilCtx, thread: &Value) -> R<()> {
+    let fields = thread_static_fields(rt);
+    let saved: Vec<Value> = fields
+        .iter()
+        .map(|&f| {
+            let fresh = default_static(rt, f);
+            swap_static(rt, f, fresh)
+        })
+        .collect();
+    let r = run_thread_start(rt, thread);
+    for (i, f) in thread_static_fields(rt).into_iter().enumerate() {
+        let v = match saved.get(i) {
+            Some(v) => v.clone(),
+            None => default_static(rt, f),
+        };
+        swap_static(rt, f, v);
+    }
+    r
+}
+
+fn run_thread_start(rt: &mut CilCtx, thread: &Value) -> R<()> {
     let helper = ref_field(rt, thread, "_startHelper");
     let Some(ht) = Runtime::obj_type(&helper) else { return Ok(()) };
     let run = rt.ts.ty(ht).methods.iter().copied().find(|&m| &*rt.ts.method(m).name == "Run" && rt.ts.method(m).sig.params.is_empty());

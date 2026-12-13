@@ -34,6 +34,9 @@ pub struct ObjRt {
     pub(crate) module_obj: Option<Value>,
     /// The RuntimeMethodInfo of each method (by MethodId), so reflection returns one object per method.
     pub(crate) method_infos: HashMap<u32, Value>,
+    /// The RtFieldInfo of each field (by FieldId), and the field each of those objects stands for (by object identity).
+    pub(crate) field_infos: HashMap<u32, Value>,
+    pub(crate) field_info_ids: HashMap<usize, crate::types::FieldId>,
 }
 
 // ---- field and element access ------------------------------------------------------------------
@@ -318,7 +321,10 @@ impl Runtime {
 
     pub fn is_instance(&mut self, v: &Value, t: TypeId) -> bool {
         match self.type_of_value(v) {
-            Some(ot) => self.ts.is_assignable(ot, t),
+            Some(ot) => {
+                let target = if self.ts.is_nullable(t) { self.ts.ty(t).generic_args[0] } else { t };
+                self.ts.is_assignable(ot, target)
+            }
             None => false,
         }
     }

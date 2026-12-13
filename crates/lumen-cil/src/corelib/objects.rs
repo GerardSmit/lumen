@@ -49,7 +49,14 @@ fn substring(rt: &mut Runtime, s: &Value, start: i64, len: Option<i64>) -> R {
     let n = c.len() as i64;
     let len = len.unwrap_or(n - start);
     if start < 0 || len < 0 || start > n || start + len > n {
-        return Err(rt.exc(RtExc::Internal(format!("System.ArgumentOutOfRangeException: Index and length must refer to a location within the string."))));
+        let (param, msg) = if start < 0 {
+            ("startIndex", "StartIndex cannot be less than zero.")
+        } else if start > n {
+            ("startIndex", "startIndex cannot be larger than length of string.")
+        } else {
+            ("length", "Index and length must refer to a location within the string.")
+        };
+        return Err(arg_error(rt, "System.ArgumentOutOfRangeException", &format!("{msg} (Parameter '{param}')")));
     }
     if start == 0 && len == n {
         return Ok(s.clone());
