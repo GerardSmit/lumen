@@ -191,16 +191,26 @@ Details are in the module docs of `valuetypes.rs` and `translate/valuetypes.rs`;
   takes the address of a struct argument copies it at entry. A returned struct goes through a return buffer
   (`RETV` / `TAKE`).
 - **Frame blocks.** The struct locals, address-taken locals and struct temporaries of a method are one zeroed block
-  laid out while translating. It is taken from a per-runtime chunk stack when the method starts (`FRAME`) and given
-  back when it returns (`FRAME_END`), so vector math on small structs allocates nothing; `stackalloc` takes from
-  the same stack. A method that catches exceptions trims the stack back to its own block when a handler is
-  entered (`FRAME_END` with `FRAME_TRIM`). Async bodies keep their block in an object (`FRAME_HEAP`). A method
+  laid out while translating. It is taken from the chunk stack of the running VM thread when the method starts
+  (`FRAME`) and given back when it returns (`FRAME_END`), so vector math on small structs allocates nothing;
+  `stackalloc` takes from the same stack. Every block links to the one below it, so a method that catches an
+  exception releases the blocks of the frames the exception unwound through (their references included) when a
+  handler is entered (`FRAME_END` with `FRAME_TRIM`); natives that swallow a failed managed call do the same with
+  `frame_stack_mark` / `frame_stack_restore`; threads and coroutines that end out of order never touch each other's
+  stacks, and a stack that empties returns its chunks to a small pool. Async bodies keep their block in an object (`FRAME_HEAP`). A method
   that needs a block it did not plan for is translated again with one.
 - **Statics.** A struct static is a box held in its slot; `ref` to a number static turns the slot into a cell that
   `ldsfld` / `stsfld` read through.
 - **Delegates** keep CoreLib's real `Wrapper[]` invocation list.
-- Not done: generic value types and `Span<T>` / `Unsafe` / `MemoryMarshal` (they wait on P1-4's generics),
-  `Nullable<T>` boxing, unmanaged `calli`, struct temporaries inside exception filters.
+- **Generics.** Value-type instantiations are translated exactly, so the struct locals, fields and temporaries of
+  `Span<T>`, `List<T>.Enumerator` and the like use exact layouts. `Unsafe.*`, `RuntimeHelpers.IsReferenceOrContainsReferences`,
+  `MemoryMarshal.GetArrayDataReference`, `RuntimeHelpers.CreateSpan` and `Interlocked` are translator intrinsics
+  (`translate/intrinsics.rs`) over the raw addresses. `Nullable<T>` boxes to a boxed `T` or null and unboxes back.
+  `ValueType.Equals` / `GetHashCode` are natives over the struct bytes. Arrays implement the generic collection
+  interfaces through `System.Array+SZArrayHelper`. A reference-typed static passed by `ref` gets a cell that holds
+  a counted reference word.
+- Not done: unmanaged `calli`, struct temporaries inside exception filters, and everything that needs CoreLib's
+  reflection (`EqualityComparer<T>.Default` goes through `Type.MakeGenericType`).
 ## Delegates and async (P1-5)
 
 Details are in the module docs of `delegates.rs` and `async_rt.rs`; the decisions:
