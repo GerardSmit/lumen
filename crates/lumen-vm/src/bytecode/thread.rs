@@ -56,6 +56,9 @@ pub struct FrameInfo<'a, L: Lang> {
     pub base: usize,
     /// The instruction it runs (for callers: their call instruction).
     pub pc: usize,
+    /// The length of [`Thread::handler_stack`] when the frame was entered: the frame owns the
+    /// handlers from this index up to the next inner frame's.
+    pub handlers: usize,
 }
 
 impl<L: Lang> FrameInfo<'_, L> {
@@ -196,7 +199,14 @@ impl<L: Lang> Thread<L> {
             } else {
                 (f.pc as usize).saturating_sub(1)
             },
+            handlers: f.handlers as usize,
         })
+    }
+
+    /// Every active handler of the thread, outermost first (each frame's are above the
+    /// previous frame's; [`FrameInfo::handlers`] says where a frame's start).
+    pub fn handler_stack(&self) -> &[Handler] {
+        &self.handlers
     }
 
     /// The handler a throw would reach first: the frame owning it (0 = innermost, as in

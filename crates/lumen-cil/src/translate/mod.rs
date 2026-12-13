@@ -16,14 +16,16 @@
 //! `Int` / `Num` kinds); `int32` and `native int` arithmetic, unsigned and checked forms,
 //! shifts, bit operations and conversions use the typed extension ops of `extops`.
 
+mod eh;
 mod stack;
 mod valuetypes;
 
 use std::collections::HashMap;
 
 use cildec::{Instruction, OpCode, Operand, TableId};
-use lumen_vm::bytecode::{Builder, Label, Op};
+use lumen_vm::bytecode::{Builder, Closure, Label, Lang, Op};
 
+use crate::exceptions::EhTables;
 use crate::extops::{self, conv, AOp, Cond};
 use crate::metadata::assembly::Result;
 use crate::metadata::{AsmId, IlBody, SigType};
@@ -39,30 +41,36 @@ pub use stack::Kind as StackKind;
 /// Language data on every prototype.
 pub struct CilProto {
     pub method: MethodId,
+    pub eh: EhTables,
 }
 
 /// Registers are 8-bit operands; frames this crate builds stay below this.
 const MAX_FRAME: usize = 250;
 
 pub fn translate(rt: &mut Runtime, method: MethodId) -> Result<lumen_vm::bytecode::Proto<Runtime>> {
-    let md = rt.ts.method(method);
-    let (asm_id, rid, name) = (md.asm, md.rid, format!("{}::{}", rt.ts.ty(md.owner).name, md.name));
+    let (asm_id, rid, name) = method_source(rt, method);
     let asm = rt.ts.universe.get(asm_id).clone();
-    let body = IlBody::decode(&asm, rid)?.ok_or_else(|| format!("{name} has no IL body"))?;
-    if !body.handlers.is_empty() {
-        return Err(format!("{name}: exception handling is not supported yet (P1-3)"));
-    }
+    IlBody::decode(&asm, rid)?.ok_or_else(|| format!("{name} has no IL body"))?;
     let mut force_frame = false;
     loop {
         let body = IlBody::decode(&asm, rid)?.ok_or_else(|| format!("{name} has no IL body"))?;
-        let mut t = Translator::new(rt, method, asm_id, body, &name, force_frame)?;
+        let mut t = Translator::new(rt, method, asm_id, body, &name, None, force_frame)?;
         match t.run() {
-            Err(e) if e.contains(valuetypes::NEEDS_FRAME) && !force_frame => force_frame = true,
+            Err(e) if e.contains(valuetypes::NEEDS_FRAME) && !force_frame => {
+                force_frame = true;
+                continue;
+            }
             Err(e) => return Err(e),
-            Ok(()) => return t.finish(&name),
+            Ok(()) => {}
         }
+        let filters = t.build_filters(&name)?;
+        return t.finish(&name, filters);
     }
 }
+
+fn method_source(rt: &Runtime, method: MethodId) -> (AsmId, u32, String) {
+    let md = rt.ts.method(method);
+    (md.asm, md.rid, format!("{}::{}", rt.ts.ty(md.owner).name, md.name))}
 
 struct Translator<'a> {
     rt: &'a mut Runtime,
@@ -88,6 +96,8 @@ struct Translator<'a> {
     max_window: usize,
     returns: bool,
     ret_kind: Option<Kind>,
+    eh: eh::Eh,
+    filter: Option<(usize, usize)>,
     async_body: bool,
     unhoisted: Vec<u8>,
     skip: usize,
@@ -98,6 +108,7 @@ struct Translator<'a> {
     block_refs: Vec<u32>,
     frame_pc: Option<usize>,
     frame_end_pcs: Vec<usize>,
+    frame_trim_pcs: Vec<usize>,
     ret_ty: Option<crate::types::TypeId>,
 }
 
@@ -124,8 +135,9 @@ fn kind_of(rt: &mut Runtime, asm: AsmId, t: &SigType) -> Result<Kind> {
 }
 
 impl<'a> Translator<'a> {
-    fn new(rt: &'a mut Runtime, mid: MethodId, asm: AsmId, body: IlBody, name: &str, force_frame: bool) -> Result<Self> {
-        let md = rt.ts.method(mid);
+    /// `filter`: translate only the instructions `[start, end)` of a filter block, as a proto
+    /// taking the frame's arguments and locals and then the exception.
+    fn new(rt: &'a mut Runtime, mid: MethodId, asm: AsmId, body: IlBody, name: &str, filter: Option<(usize, usize)>, force_frame: bool) -> Result<Self> {        let md = rt.ts.method(mid);
         let sig = md.sig.clone();
         let mut arg_kinds = Vec::new();
         if sig.has_this {
@@ -154,8 +166,8 @@ impl<'a> Translator<'a> {
         let scan = valuetypes::scan(&body, nargs);
         let anchor = nargs + local_kinds.len();
         let s = anchor + 1;
-        let w = s + body.max_stack as usize + 2;
-        if w + 8 > MAX_FRAME {
+        let eh = if filter.is_some() { eh::Eh::default() } else { eh::Eh::analyze(rt, asm, &body, s + body.max_stack as usize + 2)? };
+        let w = s + body.max_stack as usize + 2 + eh.reg_count();        if w + 8 > MAX_FRAME {
             return Err(format!("{name}: frame too large ({w} registers); wide frames are not supported yet"));
         }
         let leaders = Self::find_leaders(&body);
@@ -165,29 +177,42 @@ impl<'a> Translator<'a> {
             Vec::new()
         };
         let n = body.insns.len();
-        let mut t = Translator {
-            rt,
+        let nparams = if filter.is_some() { s + 1 } else { nargs };
+        let mut label_state = HashMap::new();
+        for (i, kinds) in eh.entry_states() {
+            if i < n {
+                label_state.insert(i, kinds);
+            }
+        }
+        let mut leaders = leaders;
+        for &i in label_state.keys() {
+            leaders[i] = true;
+        }
+        let stack = if filter.is_some() { vec![Ent { kind: Kind::Ref, loc: Loc::Slot }] } else { Vec::new() };
+        let mut t = Translator {            rt,
             mid,
             asm,
-            b: Builder::new(name, nargs as u8, false),
+            b: Builder::new(name, nparams as u8, false),
             nargs,
             arg_kinds,
             locals: body.locals.clone(),
             local_kinds,
             s,
             w,
-            stack: Vec::new(),
+            stack,
             consts: HashMap::new(),
             leaders,
             pc_of: vec![0; n + 1],
             emitted: vec![false; n + 1],
             pending: Vec::new(),
-            label_state: HashMap::new(),
+            label_state,
             reachable: true,
             last_def: None,
             max_window: 0,
             returns: ret_kind.is_some(),
             ret_kind,
+            eh,
+            filter,
             async_body,
             unhoisted,
             skip: 0,
@@ -198,6 +223,7 @@ impl<'a> Translator<'a> {
             block_refs: Vec::new(),
             frame_pc: None,
             frame_end_pcs: Vec::new(),
+            frame_trim_pcs: Vec::new(),
             ret_ty: None,
             body,
         };

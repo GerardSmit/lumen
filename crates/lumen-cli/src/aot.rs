@@ -21,6 +21,8 @@ pub fn runtime_imports(args: &[String]) -> Result<(), String> {
         let language = match container.language {
             lumen_common::aot::Language::JavaScript => "js",
             lumen_common::aot::Language::Python => "py",
+            lumen_common::aot::Language::Luau => "luau",
+            lumen_common::aot::Language::GDScript => "gd",
         };
         let fingerprint = (container.native_fp, container.lumen_version);
         if fingerprints
@@ -740,8 +742,24 @@ pub fn compile(args: &[String]) -> Result<(), String> {
         })
         .transpose()?;
     let entry = entry.ok_or("compile requires an entry file")?;
-    if entry.extension().is_some_and(|e| e == "py") {
-        return Err("Python AOT compilation is not linked".into());
+    if crate::aot_vm::is_vm_entry(&entry) {
+        if target.is_some() || snapshot_at.is_some() || feedback.is_some() || mode == "link" || strip_lines {
+            return Err("shared-VM languages accept --tier, -o, --exe/--stub/--icon/--windows-subsystem and --signing-key".into());
+        }
+        let stub = if executable {
+            Some(stub.unwrap_or(std::env::current_exe().map_err(|e| e.to_string())?))
+        } else {
+            None
+        };
+        return crate::aot_vm::compile(crate::aot_vm::Request {
+            entry: &entry,
+            tier: &tier,
+            output,
+            stub,
+            windows_gui,
+            icon,
+            signing_seed: signing_key.as_deref().map(signing_seed).transpose()?,
+        });
     }
     if runtime_catalog.is_none() && executable {
         let path = std::env::current_exe()

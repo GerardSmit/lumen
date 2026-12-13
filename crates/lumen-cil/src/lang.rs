@@ -455,6 +455,7 @@ impl Lang for Runtime {
                     _ => statics[slot] = v,
                 }
             }
+            192..=207 => return self.eh_ext(th, cx),
             op if (extops::range::OBJECTS.0..=extops::range::OBJECTS.1).contains(&op) => self.ext_op(th, i, base)?,
             extops::LDFTN | extops::LDVIRTFTN | extops::NEWDELEGATE => crate::delegates::ext(self, th, cx)?,
             extops::AWAIT | extops::ASYNC_START => return crate::async_rt::ext(self, th, cx),
@@ -469,7 +470,7 @@ impl Lang for Runtime {
     }
 
     fn debug_repr(&mut self, v: &Value) -> String {
-        format!("{v:?}")
+        self.debug_text(v)
     }
 
     fn vm_error(&mut self, e: VmError<'_, Value>) -> Value {
@@ -482,5 +483,15 @@ impl Lang for Runtime {
         }
     }
 
-    fn throw_at(&mut self, _exc: &mut Value, _at: Site<'_, Self>) {}
+    fn throw_at(&mut self, exc: &mut Value, at: Site<'_, Self>) {
+        self.note_throw(exc, &at);
+    }
+
+    fn throw_event(&mut self, th: &VmThread, exc: &Value) -> Option<bool> {
+        self.debugger_throw(th, exc)
+    }
+
+    fn catchable(exc: &Value) -> bool {
+        crate::exceptions::catchable(exc)
+    }
 }

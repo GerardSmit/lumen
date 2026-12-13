@@ -614,7 +614,7 @@ mod tests {
         assert_eq!(&*out.borrow(), "closed over Some(\"self\") with 2\n");
 
         let err = call(&mut rt, &Value::Null, &[]).unwrap_err();
-        assert!(matches!(err, Value::Str(s) if s.contains("NullReference")));
+        assert!(rt.exception_text(&err).contains("NullReference"));
     }
 
     #[test]
@@ -664,7 +664,7 @@ mod tests {
         call(&mut rt, &this, &[]).unwrap();
         assert_eq!(&*out.borrow(), "one\n");
         let err = call(&mut rt, &begin_fn, &[this, Value::Null, Value::Null]).unwrap_err();
-        assert!(matches!(err, Value::Str(s) if s.contains("PlatformNotSupported")));
+        assert!(rt.exception_text(&err).contains("PlatformNotSupported"));
     }
     fn items_identity(rt: &mut Runtime, d: &Value, i: usize) -> usize {
         invocation_items(rt, d)[i].identity()

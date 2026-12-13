@@ -15,6 +15,7 @@
 
 pub mod insn;
 pub mod debug;
+pub mod image;
 pub mod instrument;
 pub mod jit;
 mod lang;
@@ -31,6 +32,6 @@ pub use lang::{
     CallOther, Callee, ExtCtx, ExtFlow, ForPart, FrameEntry, IterStep, Lang, NativeCall, NativeRet, Site, VmError,
 };
 pub use op::{flags, ArithOp, Aux, CmpOp, Format, Op, OpInfo, CAPTURE_REG, CAPTURE_UPVAL, CMP_NEGATE, EXT_BASE};
-pub use proto::{Builder, Closure, Label, Proto, VerifyError, IC_WAYS, MAX_REGS};
+pub use proto::{Builder, Closure, Label, Parts, Proto, VerifyError, IC_WAYS, MAX_REGS};
 pub use run::Exit;
 pub use thread::{call, call1, call_closure, coroutine, run, FrameInfo, Rets, Thread, DEFAULT_MAX_DEPTH};

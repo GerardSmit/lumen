@@ -27,7 +27,8 @@ lumen-cli symbolize-native app-with-lines.lmc 3 120
 `--script` selects a classic script. `--node-modules` bundles resolvable package
 dependencies, including CommonJS wrappers. `--keep-source` retains function text.
 TypeScript uses the existing type stripper. An output that aliases any bundled
-source is rejected. Native and Python compilation are rejected explicitly.
+source is rejected. Luau, GDScript and Python entries go through the shared-VM
+path described in [Shared-VM languages](#shared-vm-languages).
 The walker has a closed-world mode for native compilation: it requires literal
 imports and requires to resolve into the bundle, rejects excluded dependencies,
 and requires an explicit module list when computed dynamic imports are present.
@@ -53,6 +54,92 @@ queries the same target, rejects incompatible native blobs
 before sending, then prints the device's install result. Named project targets
 resolve descriptor/device and packaging defaults. AOT-BC target checks
 require matching Lumen version and bytecode fingerprint, and a profile with a VM.
+
+## Shared-VM languages
+
+Luau, GDScript and Python run on the shared VM (`lumen_vm::bytecode`), and their AOT
+images are built on it rather than on the JavaScript compiler:
+
+```text
+lumen-cli compile app.luau --tier bc      # app.lbc, also .gd and .py
+lumen-cli compile app.luau --tier mc      # app.lmc, also .gd
+lumen-cli app.lbc args...                 # the image names its language
+lumen-cli compile app.gd --tier mc --exe  # standalone executable
+```
+
+| Language | AOT-BC | AOT-MC (host x86-64 / AArch64) |
+|---|---|---|
+| Luau | yes | yes |
+| GDScript | yes | yes |
+| Python | yes (code objects) | no |
+| JavaScript, shared loop | legacy chunk images (below) | legacy native images (below) |
+
+**Bytecode images.** `lumen_vm::bytecode::image` serializes a prototype tree: code words,
+line table, inline-cache slot count, frame shape, debug names, constants and the
+language's per-prototype data (both through the language's `ImageCodec`), and the native
+hints (`request_native`, parameter guards). Decoding rebuilds each prototype through
+`Proto::from_parts`, which runs the bytecode verifier; extension ops are the language's
+and are not verified, so images must come from a trusted producer (or be signed:
+`--signing-key` works for every language). `lumen_common::aot::vm_image` frames the tree
+in the format-6 section container with its own codec version (manifest: language,
+fingerprint, Lumen version, entry name; then the prototypes and an optional language
+section). The fingerprint covers the core op table, the value layout and the codec
+version, and images from another Lumen version are refused.
+
+- Luau images hold a chunk's main prototype; string and class-shape constants are
+  re-interned on load, and imports resolve against the loading environment as
+  `luau_load` does.
+- GDScript images hold the class graph of every script the compile loaded (classes,
+  methods, constants, static variables, signals, inner classes, lambdas, typed arrays and
+  dictionaries, packed arrays and host value constants such as `Vector2`); static
+  initializers run at load in compile order.
+- Python's shared loop translates code objects into prototypes when they first run, so a
+  Python image keeps the module's code object tree (instructions, line table, names, frame
+  shape) instead; constants other than code objects use the `marshal` encoding.
+- JavaScript keeps the format-6 chunk images of the legacy compiler (the shared loop
+  translates those chunks at run time as well); they move to the shared codec when the
+  JavaScript compiler emits prototypes directly.
+
+**Native images.** The shared JIT's own translator compiles each prototype ahead of time
+(`translate::Hints::aot`, `lumen_vm::bytecode::jit::aot`). In that mode the code embeds no
+address of the compiling process: the prototype, its inline-cache cells, its call-site
+caches, the call epoch and the binary's helpers and static tables are `symbol_addr` GOT
+symbols, string-key words are read from the frame's constants, and nothing is inlined from
+feedback (callee inlining, field-cache and language read/store emitters are off, so those
+sites call their helpers). The functions go through `target_codegen::compile_aot`,
+`aot_image::link` and the format-7 container, tagged with the language. The data payload
+holds the bytecode image and the per-prototype metadata (loop entries, guard pcs, entry
+register kinds, call-site counts, the GOT symbol table).
+
+Speculation and deopt work as in the JIT: without feedback the code guards operands as
+numbers, a failed guard exits to the interpreter, and a prototype whose guards keep failing
+is recompiled by the JIT with the widened kinds. Prototypes the source asks to run
+natively (`@native` / `--!native` in Luau, typed parameters) compile without speculation,
+as they do at run time. Prototypes the translator refuses stay bytecode and tier up
+normally; `LUMEN_VM_JIT_LOG=1` lists them at compile time and reports load failures.
+
+Two checks keep the output honest. Each prototype is compiled twice, from two independent
+decodes of the image: if the code differs, it embeds an address of its own and is left
+out. Any constant within reach of the binary's helpers is refused too. Helpers are
+addressed relative to an anchor function, so a native image runs only under the Lumen
+build that produced it: the loader hashes the first bytes of every helper it would call and
+compares them with the producer's hash. On a mismatch (or when the JIT is off) the image's
+bytecode runs instead. `--exe` embeds the image into the same binary, so standalone
+executables always match.
+
+**WebAssembly.** The wasm backend compiles a function into a module over the engine's own
+memory and function table, with helper calls as `call_indirect` through table slots the
+running engine assigned. An AOT wasm module would need those helpers as named imports
+(and `symbol_addr` as imported globals, which the backend rejects today), plus an embedder
+that instantiates such modules against the engine's exports. That is a backend change in
+`lumen-codegen::wasm`, not a front-end one; it is not implemented.
+
+**Remaining.** Python native images (its prototypes come from code objects at run time;
+the native path needs the translation done at compile time). Native images that survive a
+rebuild need a stable helper table (as the legacy JavaScript path has) instead of
+anchor-relative helper addresses. The field-cache and language read/store fast paths could
+be made relocatable (cells and keys through symbols, as `GetField` on tables already is).
+JavaScript images move to the shared codec once the legacy compiler is gone.
 
 ## Ownership and shared formats
 

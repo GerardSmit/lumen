@@ -349,7 +349,7 @@ pub fn thunk(rt: &mut Runtime, m: MethodId) -> Result<Proto<Runtime>, String> {
     b.aux(m.0);
     b.abc(Op::Return, 0, 2, 0);
     b.reserve((nargs + 2).min(255) as u8);
-    b.finish(CilProto { method: m }).map_err(|e| format!("{name}: {e}"))
+    b.finish(CilProto { method: m, eh: Default::default() }).map_err(|e| format!("{name}: {e}"))
 }
 
 /// The `ext` handler of the async ops.

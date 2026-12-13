@@ -43,12 +43,35 @@ pub(crate) struct Hints<'a, V> {
     pub speculate: bool,
     /// `Lang::jit_call_epoch` (0: none).
     pub call_epoch: usize,
+    /// Code for an AOT image: no address of the prototype, its caches or this process is
+    /// embedded; each is a symbol (`symbol_addr` of an import id [`Rest::syms`] names), and
+    /// nothing is inlined from feedback.
+    pub aot: bool,
+}
+
+/// What an import id of an AOT compile ([`Hints::aot`]) names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sym {
+    /// A helper function or static data of this binary, at this address in the compiling process.
+    Code(usize),
+    /// The prototype.
+    Proto,
+    /// `Lang::jit_call_epoch`.
+    Epoch,
+    /// The inline cache cells of slot `n`.
+    Ic(u32),
+    /// The ways of call site `n` (`CallCell`s the loader allocates).
+    Site(u32),
 }
 
 /// Everything of a compile but the IR.
 pub(crate) struct Rest {
     /// Helper addresses by import id.
     pub externs: Vec<u64>,
+    /// With [`Hints::aot`]: what each import id names.
+    pub syms: Vec<Sym>,
+    /// Call sites (`Sym::Site`).
+    pub sites: u32,
     pub osr: Vec<u32>,
     /// `(exit pc, read pc)` of the exits after typed reads that got no number, sorted.
     pub read_guards: Vec<(u32, u32, u32)>,
@@ -106,6 +129,8 @@ struct Tr<'a, 'f, L: Lang> {
     /// Prototypes run in place of a call: held weakly so the address the code compares stays theirs.
     inlined: Vec<std::rc::Weak<Proto<L>>>,
     call_epoch: usize,
+    aot: bool,
+    syms: Vec<Sym>,
 }
 
 pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(Function, Rest), String> {
@@ -193,6 +218,8 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
         cells: Vec::new(),
         inlined: Vec::new(),
         call_epoch: h.call_epoch,
+        aot: h.aot,
+        syms: Vec::new(),
     };
     tr.reload();
     let entries = tr.entries();
@@ -207,6 +234,7 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
         fb,
         cells,
         inlined,
+        syms,
         ..
     } = tr;
     fb.finish();
@@ -220,6 +248,8 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
         func,
         Rest {
             externs,
+            syms,
+            sites: cells.len() as u32,
             osr,
             guarded,
             read_guards,
@@ -356,6 +386,9 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         let id = self.externs.len() as u32;
         self.externs.push(addr as u64);
+        if self.aot {
+            self.syms.push(Sym::Code(addr));
+        }
         let sig = Signature::new(params.to_vec(), ret.into_iter().collect());
         let f = self.fb.func.import_function(sig, id);
         self.funcs.push((addr, f));
@@ -2147,6 +2180,9 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// An [`ExtJit::LeafRead`]: the inline read, else the leaf, else the helper.
     fn ext_leaf_read(&mut self, pc: usize, insn: &Insn, writes: Option<(u8, u8)>, leaf: super::ExtLeaf, read: super::ExtRead) -> Result<(), String> {
+        if self.aot {
+            return self.ext_leaf_branch(pc, insn, writes, leaf, None);
+        }
         let slow = self.fb.create_block();
         let proto = self.p as *const Proto<L> as *const u8;
         let at = read.slot.and_then(|f| f(&mut self.fb, self.lang, proto, pc, slow));
@@ -2186,7 +2222,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// needs no release and `R(a)` holds a trivial value or a counted handle; else the helper.
     fn ext_store(&mut self, pc: usize, insn: &Insn, a: usize, store: super::ExtStore) -> Result<(), String> {
         let writes = Some((a as u8, 1));
-        if a >= self.n() {
+        if a >= self.n() || self.aot {
             return self.ext_call(pc, insn, writes, None);
         }
         self.boxed(a)?;
@@ -2260,7 +2296,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let used = uses_of::<L>(self.p, insn, self.n());
         self.sync_set(&used);
         let f = self.helper(leaf as usize, &[PTR, PTR, Type::I32, PTR], Some(Type::I32));
-        let proto = self.ptrc(self.p as *const Proto<L> as i64);
+        let proto = self.sym(Sym::Proto, self.p as *const Proto<L> as i64);
         let pcv = self.i32c(pc as i64);
         let s = self.slots();
         let r = self.fb.call_fn(f, &[self.lang, proto, pcv, s])[0];
@@ -2403,6 +2439,31 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.iconst(PTR, v)
     }
 
+    /// The address `live` that `s` names: a constant, or in an AOT compile its symbol.
+    fn sym(&mut self, s: Sym, live: i64) -> V {
+        if !self.aot {
+            return self.ptrc(live);
+        }
+        let id = match self.syms.iter().position(|&x| x == s) {
+            Some(i) => i as u32,
+            None => {
+                self.externs.push(live as u64);
+                self.syms.push(s);
+                self.externs.len() as u32 - 1
+            }
+        };
+        self.fb.symbol_addr(id)
+    }
+
+    /// The address of static data of this binary, as an `I64`.
+    fn static_addr(&mut self, addr: usize) -> V {
+        if self.aot {
+            self.sym(Sym::Code(addr), addr as i64)
+        } else {
+            self.i64c(addr as i64)
+        }
+    }
+
     /// Continue in a fresh block when `ok`, else jump to `bad`.
     fn guard_or(&mut self, ok: V, bad: Block) {
         let cont = self.fb.create_block();
@@ -2476,22 +2537,24 @@ impl<L: Lang> Tr<'_, '_, L> {
             let c = super::CallCell::<L>::site();
             let addr = c.as_ptr() as i64;
             self.cells.push(c);
-            addr
+            (self.cells.len() as u32 - 1, addr)
         });
         let (cl, cell) = match (site, L::JIT_RESOLVE) {
-            (Some(site), _) => {
+            (Some((site_n, site)), _) => {
                 let (c_key, c_closure, c_epoch) = (self.lay.c_key, self.lay.c_closure, self.lay.c_epoch);
                 let s = self.slots();
                 let word = self.fb.load(MemKind::I64, s, Self::roff(a) + PAYLOAD);
                 let now = (self.call_epoch != 0).then(|| {
-                    let ea = self.ptrc(self.call_epoch as i64);
+                    let ea = self.sym(Sym::Epoch, self.call_epoch as i64);
                     self.fb.load(MemKind::I32, ea, 0)
                 });
                 let have = self.fb.create_block();
                 let cl = self.fb.append_block_param(have, PTR);
                 let cell = self.fb.append_block_param(have, PTR);
                 for way in 0..super::CALL_WAYS {
-                    let cellp = self.ptrc(site + (way * std::mem::size_of::<super::CallCell<L>>()) as i64);
+                    let sitep = self.sym(Sym::Site(site_n), site);
+                    let wo = self.ptrc((way * std::mem::size_of::<super::CallCell<L>>()) as i64);
+                    let cellp = self.fb.binary(BinaryOp::Iadd, sitep, wo);
                     let key = self.fb.load(MemKind::I64, cellp, c_key);
                     let mut hit = self.fb.icmp(IntCC::Eq, word, key);
                     if let Some(now) = now {
@@ -2514,7 +2577,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                     Some(PTR),
                 );
                 let (rv, pcv) = (self.i32c(a as i64), self.i32c(pc as i64));
-                let sitep = self.ptrc(site);
+                let sitep = self.sym(Sym::Site(site_n), site);
                 let c = self.fb.call_fn(f, &[self.frame, sitep, rv, pcv])[0];
                 let z = self.ptrc(0);
                 let some = self.fb.icmp(IntCC::Ne, c, z);

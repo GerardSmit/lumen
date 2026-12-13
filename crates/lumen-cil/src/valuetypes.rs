@@ -66,15 +66,28 @@ impl State {
         }
         let base = self.chunks[self.cur].as_ptr() as usize + start;
         self.off = start + need;
+        let (end_cur, end_off) = (self.cur, self.off);
         // SAFETY: the chunk holds `start + need` bytes and is not moved while a frame uses it.
         unsafe {
             std::ptr::write_bytes((base + header) as *mut u8, 0, size);
             if header >= 8 {
                 (base as *mut u32).write(saved_cur as u32);
                 ((base + 4) as *mut u32).write(saved_off as u32);
+                ((base + 8) as *mut u32).write(end_cur as u32);
+                ((base + 12) as *mut u32).write(end_off as u32);
             }
         }
         Some(base + header)
+    }
+
+    /// Give back everything allocated after the frame block whose body is at `body`.
+    ///
+    /// # Safety
+    /// `body` came from `alloc` with a frame header.
+    unsafe fn trim(&mut self, body: usize) {
+        let base = body - FRAME_HEADER;
+        self.cur = ((base + 8) as *const u32).read() as usize;
+        self.off = ((base + 12) as *const u32).read() as usize;
     }
 
     /// Give back the frame block whose body is at `body`, and everything allocated after it.
@@ -165,7 +178,7 @@ impl Runtime {
         let (a, b, c) = (base + i.a(), base + i.b(), base + i.c());
         match i.opcode() {
             extops::FRAME => {
-                let t = TypeId(i.aux & !FRAME_HEAP);
+                let t = TypeId(i.aux & !FRAME_HEAP & !extops::FRAME_TRIM);
                 let (size, _) = self.struct_facts(t);
                 let anchor = if i.aux & FRAME_HEAP != 0 {
                     Value::Obj(alloc_object(&self.ts.ty(t).mt))
@@ -179,7 +192,12 @@ impl Runtime {
             }
             extops::FRAME_END => {
                 if let Value::Ptr(body) = *th.slot(a) {
-                    let (size, refs) = self.struct_facts(TypeId(i.aux & !FRAME_HEAP));
+                    if i.aux & extops::FRAME_TRIM != 0 {
+                        // SAFETY: the block of this frame is still allocated.
+                        unsafe { self.vt.trim(body) };
+                        return Ok(());
+                    }
+                    let (size, refs) = self.struct_facts(TypeId(i.aux & !FRAME_HEAP & !extops::FRAME_TRIM));
                     // SAFETY: the block of this frame is still allocated; its references are released once.
                     unsafe {
                         for &o in &refs {

@@ -88,6 +88,9 @@ impl Translator<'_> {
     }
 
     fn alloc_mem(&mut self, size: u32, refs: &[u32]) -> Result<u32> {
+        if self.filter.is_some() {
+            return Err("a struct temporary in an exception filter is not supported".into());
+        }
         if !self.has_frame {
             return Err(NEEDS_FRAME.into());
         }
@@ -179,7 +182,7 @@ impl Translator<'_> {
     }
 
     pub(super) fn setup_homes(&mut self, sc: &Scan, force: bool) -> Result<()> {
-        self.has_frame = force || sc.localloc > 0;
+        self.has_frame = force || sc.localloc > 0 || (self.filter.is_none() && !self.eh.regions.is_empty());
         let mut homes = Vec::with_capacity(self.nargs + self.locals.len());
         for a in 0..self.nargs {
             let (kind, ty) = (self.arg_kinds[a], self.arg_sig(a));
@@ -204,11 +207,23 @@ impl Translator<'_> {
         for pc in std::mem::take(&mut self.frame_end_pcs) {
             self.b.set_word(pc, ty.0);
         }
+        for pc in std::mem::take(&mut self.frame_trim_pcs) {
+            self.b.set_word(pc, ty.0 | extops::FRAME_TRIM);
+        }
         Ok(())
     }
 
+    pub(super) fn frame_trim(&mut self) {
+        if self.has_frame && self.filter.is_none() {
+            self.b.ext(extops::FRAME_END, self.anchor, 0, 0);
+            self.b.aux(0);
+            self.frame_trim_pcs.push(self.b.pc() - 1);
+            self.last_def = None;
+        }
+    }
+
     pub(super) fn frame_end(&mut self) {
-        if self.has_frame {
+        if self.has_frame && self.filter.is_none() {
             self.b.ext(extops::FRAME_END, self.anchor, 0, 0);
             self.b.aux(0);
             self.frame_end_pcs.push(self.b.pc() - 1);

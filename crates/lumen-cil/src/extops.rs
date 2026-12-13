@@ -97,6 +97,22 @@ pub const INITARR: u8 = 175;
 pub const ELEM_CHECKED: u32 = 1 << 8;
 /// `MDELEM` aux flag: a store rather than a load.
 pub const MD_SET: u32 = 1 << 16;
+/// P1-3 exceptions (`192..=207`).
+/// `throw`: `R(A)` is the exception (null: `NullReferenceException`). Starts a new stack trace.
+pub const THROW: u8 = 192;
+/// `rethrow`: `R(A)` is the exception of the enclosing catch; its stack trace is kept.
+pub const RETHROW: u8 = 193;
+/// The first instruction of a try region's catch entry (the `PushHandler` target): `R(A)` holds
+/// the exception, aux is the region index. Searches for a catching clause when the exception is
+/// new (first pass, running filters), then continues at the clause the second pass selects, or
+/// keeps unwinding.
+pub const EH_ENTER: u8 = 194;
+/// `endfinally` / `endfault`: `R(A)` is the finally's continuation (a `leave` target index, or
+/// -1 to keep unwinding `R(B)`), aux the finally index.
+pub const ENDFINALLY: u8 = 195;
+/// `endfilter` of a filter proto, before its `Return`: copies the filter's registers `0..aux`
+/// (the arguments and locals of the method it belongs to) back into the frame that owns them.
+pub const ENDFILTER: u8 = 196;
 /// `MDELEM` aux flag: the address of the element rather than its value.
 pub const MD_ADDR: u32 = 1 << 17;
 
@@ -105,8 +121,8 @@ pub const MD_ADDR: u32 = 1 << 17;
 ///
 /// | op | words | semantics |
 /// |---|---|---|
-/// | [`FRAME`] `A` | 2 | `R(A) =` the frame's storage anchor: a block on the thread's frame stack (or an object with [`FRAME_HEAP`]) of block type `aux`, zeroed |
-/// | [`FRAME_END`] `A` | 2 | release the frame stack down to the anchor `R(A)`, releasing the references of block type `aux` |
+/// | [`FRAME`] `A` | 2 | `R(A) =` the frame's storage anchor: a zeroed block of block type `aux` on the runtime's frame stack (an object with [`FRAME_HEAP`]) |
+/// | [`FRAME_END`] `A` | 2 | release the frame stack down to the anchor `R(A)` and the references of block type `aux`; with [`FRAME_TRIM`] only drop what deeper frames left (an exception was caught) |
 /// | [`LEA`] `A B` | 2 | `R(A) =` pointer to byte `aux` of the block anchored by `R(B)` |
 /// | [`COPY`] `A B` | 2 | copy the struct of type `aux` at `R(B)` to `R(A)`, counting and releasing the references |
 /// | [`ZERO`] `A` | 2 | zero the struct of type `aux` at `R(A)` |
@@ -118,7 +134,7 @@ pub const MD_ADDR: u32 = 1 << 17;
 /// | [`UNBOXV`] `A B` | 2 | `R(A) =` pointer to the value in box `R(B)` when it is of type `aux` |
 /// | [`RETV`] `A B` | 2 | `R(A) =` pointer to the return buffer holding a copy of the struct of type `aux` at `R(B)` |
 /// | [`TAKE`] `A B` | 2 | move the struct of type `aux` out of the return buffer `R(B)` into `R(A)` |
-/// | [`LDSFLDA`] `A` | 2 | `R(A) =` pointer to the struct held by static field `aux` |
+/// | [`LDSFLDA`] `A` | 2 | `R(A) =` pointer to the storage of static field `aux` |
 /// | [`LOCALLOC`] `A B` | 2 | `R(A) =` pointer to `R(B)` zeroed bytes released with the frame |
 /// | [`FNPTR`] `A B` | 2 | `R(A) =` the function a function pointer `R(B)` names |
 pub const FRAME: u8 = 176;
@@ -141,6 +157,8 @@ pub const FNPTR: u8 = 191;
 /// `FRAME` aux flag: the block is an object (kept alive by the anchor) rather than frame-stack
 /// memory, for bodies that are suspended and resumed out of order.
 pub const FRAME_HEAP: u32 = 1 << 31;
+/// `FRAME_END` aux flag: see [`FRAME_END`].
+pub const FRAME_TRIM: u32 = 1 << 30;
 
 /// P1-5 delegates and async (`224..=239`), documented in `delegates` and `async_rt`.
 pub const LDFTN: u8 = 224;
@@ -171,7 +189,7 @@ pub mod range {
 /// defines yet.
 pub const fn len(op: u8) -> usize {
     match op {
-        ARITH | CONV | CMP | LDSFLD | STSFLD => 2,
+        ARITH | CONV | CMP | LDSFLD | STSFLD | EH_ENTER | ENDFINALLY | ENDFILTER => 2,
         NEWOBJ | LDFLD | STFLD | LDVIRT | CASTCLASS | ISINST | NEWARR | LDELEM | STELEM | BOX | UNBOX | NEWMDARR | MDELEM | INITARR => 2,
         FRAME..=FNPTR => 2,
         LDFTN | LDVIRTFTN | NEWDELEGATE | AWAIT | ASYNC_START | ASYNC_RET | ASYNC_CALL => 2,
@@ -229,6 +247,11 @@ pub const fn name(op: u8) -> Option<&'static str> {
         ASYNC_START => "AsyncStart",
         ASYNC_RET => "AsyncRet",
         ASYNC_CALL => "AsyncCall",
+        THROW => "Throw",
+        RETHROW => "Rethrow",
+        EH_ENTER => "EhEnter",
+        ENDFINALLY => "EndFinally",
+        ENDFILTER => "EndFilter",
         TRAP => "Trap",
         _ => return None,
     })

@@ -83,8 +83,8 @@ fn thunk<N: Native<Cil>>(rt: &mut Runtime, args: &[Value]) -> R<Value> {
 }
 
 /// The managed exception a native raises, as the runtime represents thrown values.
-pub fn throw(_rt: &mut Runtime, type_name: &str, message: &str) -> Value {
-    Value::string(format!("{type_name}: {message}"))
+pub fn throw(rt: &mut Runtime, type_name: &str, message: &str) -> Value {
+    rt.exc(crate::runtime::RtExc::Other { type_name: type_name.into(), message: message.into() })
 }
 
 fn native_exception(kind: ErrorKind) -> &'static str {
