@@ -24,6 +24,20 @@ pub enum Step {
     Incomplete,
 }
 
+/// `std::str::from_utf8` with a vectorized check of valid input; invalid input is rechecked by
+/// std for its error position, so results are identical.
+#[inline]
+pub fn from_utf8(bytes: &[u8]) -> Result<&str, std::str::Utf8Error> {
+    // Short inputs are faster through std's scalar loop than the SIMD setup.
+    if bytes.len() < 32 {
+        return std::str::from_utf8(bytes);
+    }
+    match simdutf8::basic::from_utf8(bytes) {
+        Ok(s) => Ok(s),
+        Err(_) => std::str::from_utf8(bytes),
+    }
+}
+
 /// The malformed range for a UTF-8 error at `start` (`err_len` as `Utf8Error::error_len`);
 /// `None` when the input just ends early and more data may follow (`!final_`).
 fn utf8_malformed(
@@ -139,7 +153,7 @@ pub fn decode_utf8<E>(
 ) -> Result<usize, E> {
     let mut pos = 0;
     while pos < data.len() {
-        let (good, err_len) = match std::str::from_utf8(&data[pos..]) {
+        let (good, err_len) = match from_utf8(&data[pos..]) {
             Ok(s) => {
                 out.push_str(&spelling.text(s));
                 return Ok(data.len());

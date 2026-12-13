@@ -27,6 +27,9 @@ pub type NativeEntry = fn(&mut Runtime, &[Value]) -> Result<Value, Value>;
 pub struct MethodFn {
     pub method: MethodId,
     pub closure: OnceCell<Closure<Runtime>>,
+    /// An async method's own body (as its async callers run it) rather than its Task-returning
+    /// entry (`async_rt`).
+    pub body: bool,
 }
 
 pub struct NativeFn {
@@ -34,20 +37,25 @@ pub struct NativeFn {
     pub name: Rc<str>,
 }
 
+/// A closure the runtime made itself (an async continuation, a thread start): callable like a
+/// function, with the call's arguments.
+pub type OpFn = dyn Fn(&mut Runtime, &[Value]) -> Result<Value, Value>;
+
 pub enum ObjData {
     Fields(Box<[Value]>),
     /// A struct value (also a boxed struct): one value slot per instance field, a nested struct
     /// in an object of its own. The `ty` of the object is the struct type.
     Struct(Box<[Value]>),
-    Method(MethodFn),
-    Native(NativeFn),
-    Cell(Value),
     /// Unmanaged memory (`stackalloc`, address-taken blittable locals): zeroed, 8-byte aligned,
     /// never moved, so its address is the pointer's value.
     Raw(Box<[u64]>),
     /// Borrowed value slots owned elsewhere (the statics of a type), so a managed pointer can
     /// name them. The storage never moves and lives as long as the runtime.
     Slots(*mut Value, usize),
+    Method(MethodFn),
+    Native(NativeFn),
+    Cell(Value),
+    Op(Rc<OpFn>),
 }
 
 /// repr(C) with the method table first: the payload address of a managed object (what a
@@ -95,9 +103,8 @@ unsafe impl GcPayload for Obj {
                     c.proto.consts.iter().for_each(|x| val(x, v));
                 }
             }
-            ObjData::Native(_) => {}
+            ObjData::Native(_) | ObjData::Op(_) | ObjData::Raw(_) | ObjData::Slots(..) => {}
             ObjData::Cell(x) => val(x, v),
-            ObjData::Raw(_) | ObjData::Slots(..) => {}
         }
         None
     }
@@ -107,6 +114,7 @@ unsafe impl GcPayload for Obj {
             ObjData::Fields(f) | ObjData::Struct(f) => drop(std::mem::take(f)),
             ObjData::Method(m) => drop(m.closure.take()),
             ObjData::Native(_) => {}
+            ObjData::Op(f) => *f = Rc::new(|_, _| Ok(Value::Null)),
             ObjData::Cell(x) => *x = Value::Null,
             ObjData::Raw(_) | ObjData::Slots(..) => {}
         }

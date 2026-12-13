@@ -746,6 +746,11 @@ impl Runtime {
                         let r = is_null(th.slot(b));
                         th.set_slot(a, Value::bool(r));
                     }
+                    extops::ptr::FUNC => {
+                        let p = th.slot(b).as_integer().and_then(crate::delegates::FnPtr::decode).ok_or_else(|| self.exc(RtExc::InvalidProgram("calli through a value that is not a function pointer".into())))?;
+                        let f = crate::delegates::func_of(self, p)?;
+                        th.set_slot(a, f);
+                    }
                     _ => {
                         let r = are_same(th.slot(b), th.slot(c));
                         th.set_slot(a, Value::bool(r));

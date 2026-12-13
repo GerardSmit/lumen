@@ -538,19 +538,6 @@ impl Translator<'_> {
                     None => self.ext2(extops::LDSFLDA, dst, 0, 0, f.0),
                 }
             }
-            Ldftn => {
-                let Operand::Method(t) = ins.operand else { return Err("bad ldftn operand".into()) };
-                let target = self.rt.ts.resolve_callee(self.asm, t)?;
-                let (key, v) = match target {
-                    CallTarget::Method(m) => (format!("fn:{}", m.0), self.rt.method_value(m)),
-                    CallTarget::Icall { key, .. } => {
-                        let v = self.rt.icall_value(&key).ok_or_else(|| format!("missing internal call {key}"))?;
-                        (format!("icall:{key}"), v)
-                    }
-                };
-                let r = self.push_slot(Kind::Ptr)?;
-                self.load_const(r, key, v);
-            }
             Calli => {
                 let Operand::Sig(t) = ins.operand else { return Err("bad calli operand".into()) };
                 let a = self.rt.ts.universe.get(self.asm).clone();
@@ -585,6 +572,27 @@ impl Translator<'_> {
         Ok(true)
     }
 
+    /// Registers a suspended async body must not keep: pointers and ref-struct locals.
+    pub(super) fn ref_like_locals(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if !self.async_body {
+            return out;
+        }
+        for l in 0..self.locals.len() {
+            let ty = self.locals[l].clone();
+            let by_ref = match self.struct_type(&ty) {
+                Some(t) => self.rt.ts.instance_fields(t).iter().any(|(_, f)| matches!(f, SigType::ByRef(_))),
+                None => matches!(ty, SigType::Ptr(_)),
+            };
+            if by_ref {
+                if let Ok(r) = self.local_reg(l) {
+                    out.push(r);
+                }
+            }
+        }
+        out
+    }
+
     fn localloc_anchor(&mut self) -> Result<u8> {
         let k = self.next_anchor;
         self.next_anchor += 1;
@@ -594,6 +602,11 @@ impl Translator<'_> {
     fn calli(&mut self, sig: &crate::metadata::MethodSignature) -> Result<()> {
         let n = sig.arg_count();
         let (_f, rf) = self.pop()?;
+        let rf = {
+            let t = self.slot(self.stack.len() + n + 1)?;
+            self.ext2(extops::PTROP, t, rf, 0, ptr::FUNC);
+            t
+        };
         let ret = if sig.returns_value() { Some(kind_of(self.rt, self.asm, &sig.ret)?) } else { None };
         let mut args = Vec::with_capacity(n);
         for _ in 0..n {

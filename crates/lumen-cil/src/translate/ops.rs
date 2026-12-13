@@ -7,6 +7,12 @@ impl Translator<'_> {
         self.prologue()?;
         let n = self.body.insns.len();
         for i in 0..n {
+            if self.skip > 0 {
+                self.skip -= 1;
+                self.pc_of[i] = self.b.pc();
+                self.emitted[i] = true;
+                continue;
+            }
             let leader = self.leaders[i];
             if leader {
                 if self.reachable {
@@ -220,7 +226,7 @@ impl Translator<'_> {
         self.cond_jump_truth(target, scratch, true)
     }
 
-    fn call(&mut self, token: cildec::Token) -> Result<()> {
+    pub(super) fn call(&mut self, token: cildec::Token) -> Result<()> {
         let target = self.rt.ts.resolve_callee(self.asm, token)?;
         let (sig, sig_asm, func) = match target {
             CallTarget::Method(m) => {
@@ -232,8 +238,12 @@ impl Translator<'_> {
                 (sig, self.asm, (format!("icall:{key}"), v))
             }
         };
-        let n = sig.arg_count();
         let ret = if sig.returns_value() { Some(kind_of(self.rt, sig_asm, &sig.ret)?) } else { None };
+        self.emit_call(sig.arg_count(), func, ret)
+    }
+
+    /// The call window of a call of `func` with the top `n` stack entries as arguments.
+    pub(super) fn emit_call(&mut self, n: usize, func: (String, Value), ret: Option<Kind>) -> Result<()> {
         let mut args = Vec::with_capacity(n);
         for _ in 0..n {
             args.push(self.pop()?.1);
@@ -358,7 +368,9 @@ impl Translator<'_> {
             }
             Call => {
                 let Operand::Method(t) = ins.operand else { return Err("bad call operand".into()) };
-                self.call(t)?
+                if !self.p15_call(i, t)? {
+                    self.call(t)?
+                }
             }
             Ret => {
                 if self.returns {
@@ -486,6 +498,8 @@ impl Translator<'_> {
                 self.ext2(extops::STSFLD, r, 0, 0, f.0);
                 self.last_def = None;
             }
+            Newobj if self.value_insn(i, ins)? => {}
+            Ldftn | Ldvirtftn | Newobj | Callvirt => self.p15(ins)?,
             other => {
                 if !self.value_insn(i, ins)? {
                     return Err(format!("IL opcode {} is not supported yet", other.name()));

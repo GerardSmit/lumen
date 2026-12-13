@@ -182,6 +182,7 @@ pub fn compile_owned_aligned(
             srem_min_neg1: true,
             fcopysign: false,
             checked_i32: true,
+            checked_i64: false,
             js_to_i32: true,
         },
     );

@@ -56,6 +56,15 @@ pub const CMP: u8 = EXT_BASE + 5;
 pub const LDSFLD: u8 = EXT_BASE + 6;
 pub const STSFLD: u8 = EXT_BASE + 7;
 
+/// P1-5 delegates and async (`224..=239`), documented in `delegates` and `async_rt`.
+pub const LDFTN: u8 = 224;
+pub const LDVIRTFTN: u8 = 225;
+pub const NEWDELEGATE: u8 = 226;
+pub const AWAIT: u8 = 227;
+pub const ASYNC_START: u8 = 228;
+pub const ASYNC_RET: u8 = 229;
+pub const ASYNC_CALL: u8 = 230;
+
 // ---- P1-2: value types, pointers (176..=191) ----------------------------------------------
 //
 // Every op is two words (the aux word follows). `R(A)`, `R(B)`, `R(C)` are registers.
@@ -134,6 +143,8 @@ pub mod ptr {
     pub const IS_NULL: u32 = 4;
     /// `R(A) =` whether `R(B)` and `R(C)` are the same location.
     pub const ARE_SAME: u32 = 5;
+    /// `R(A) =` the function value of the tagged function pointer in `R(B)` (`calli`).
+    pub const FUNC: u32 = 6;
 }
 
 /// The debugger's trap (only in debugging twins; `lumen_vm::bytecode::debug::trap_op`).
@@ -157,6 +168,7 @@ pub mod range {
 pub const fn len(op: u8) -> usize {
     match op {
         ARITH | CONV | CMP | LDSFLD | STSFLD => 2,
+        LDFTN | LDVIRTFTN | NEWDELEGATE | AWAIT | ASYNC_START | ASYNC_RET | ASYNC_CALL => 2,
         LDIND..=LDELEMA => 2,
         _ => 1,
     }
@@ -173,6 +185,13 @@ pub const fn name(op: u8) -> Option<&'static str> {
         CMP => "Cmp",
         LDSFLD => "LdSFld",
         STSFLD => "StSFld",
+        LDFTN => "LdFtn",
+        LDVIRTFTN => "LdVirtFtn",
+        NEWDELEGATE => "NewDelegate",
+        AWAIT => "Await",
+        ASYNC_START => "AsyncStart",
+        ASYNC_RET => "AsyncRet",
+        ASYNC_CALL => "AsyncCall",
         LDIND => "LdInd",
         STIND => "StInd",
         LDOBJ => "LdObj",
