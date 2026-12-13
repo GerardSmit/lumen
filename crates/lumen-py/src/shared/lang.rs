@@ -131,7 +131,7 @@ impl Lang for Interp {
     }
 
     fn ext_target_aux(insn: &Insn) -> Option<usize> {
-        matches!(insn.opcode(), FOR_ITER | WITH_EXCEPT_END).then_some(1)
+        matches!(insn.opcode(), FOR_ITER | WITH_EXCEPT_END | YIELD_FROM | END_ASYNC_FOR).then_some(1)
     }
 
     fn jit_ext(insn: &Insn) -> ExtJit {
@@ -152,7 +152,8 @@ impl Lang for Interp {
                 writes: Some((a, b.max(1))),
                 branch: None,
             },
-            WITH_EXCEPT_END => ExtJit::Call { writes: Some((0, 255)), branch: Some(insn.aux as usize) },
+            WITH_EXCEPT_END | END_ASYNC_FOR => ExtJit::Call { writes: Some((0, 255)), branch: Some(insn.aux as usize) },
+            YIELD | YIELD_FROM => ExtJit::Deopt,
             _ => ExtJit::Call { writes: Some((0, 255)), branch: None },
         }
     }
@@ -234,7 +235,10 @@ impl Lang for Interp {
             None => (false, None),
         };
         if !inplace {
-            return self.binary_op(binop(op), &a, &b).map_err(err);
+            let r = self.binary_op(binop(op), &a, &b).map_err(err);
+            drop((a, b));
+            self.clear_dead(th);
+            return r;
         }
         // `local += x`: the local's own reference is released first, so a uniquely held `str`
         // grows in place (the legacy loop's `str_append_in_place`).
@@ -245,11 +249,17 @@ impl Lang for Interp {
                 return self.str_append_owned(a, &b).map_err(err);
             }
         }
-        self.inplace_op(binop(op), a, &b).map_err(err)
+        let r = self.inplace_op(binop(op), a, &b).map_err(err);
+        drop(b);
+        self.clear_dead(th);
+        r
     }
 
-    fn neg_slow(&mut self, _th: &mut Th, a: Value) -> Result<Value, Value> {
-        self.unary_op(UnOp::Neg, &a).map_err(err)
+    fn neg_slow(&mut self, th: &mut Th, a: Value) -> Result<Value, Value> {
+        let r = self.unary_op(UnOp::Neg, &a).map_err(err);
+        drop(a);
+        self.clear_dead(th);
+        r
     }
 
     #[inline(always)]
@@ -282,8 +292,11 @@ impl Lang for Interp {
         }
     }
 
-    fn compare_slow(&mut self, _th: &mut Th, op: CmpOp, a: Value, b: Value) -> Result<Value, Value> {
-        self.compare_op(pycmp(op), &a, &b).map_err(err)
+    fn compare_slow(&mut self, th: &mut Th, op: CmpOp, a: Value, b: Value) -> Result<Value, Value> {
+        let r = self.compare_op(pycmp(op), &a, &b).map_err(err);
+        drop((a, b));
+        self.clear_dead(th);
+        r
     }
 
     #[inline(always)]
@@ -309,8 +322,11 @@ impl Lang for Interp {
         }
     }
 
-    fn truthy_slow(&mut self, _th: &mut Th, v: Value) -> Result<bool, Value> {
-        self.truthy(&v).map_err(err)
+    fn truthy_slow(&mut self, th: &mut Th, v: Value) -> Result<bool, Value> {
+        let r = self.truthy(&v).map_err(err);
+        drop(v);
+        self.clear_dead(th);
+        r
     }
 
     fn len_slow(&mut self, _th: &mut Th, v: Value) -> Result<Value, Value> {
@@ -335,8 +351,11 @@ impl Lang for Interp {
         }
     }
 
-    fn get_index_slow(&mut self, _th: &mut Th, obj: Value, key: Value) -> Result<Value, Value> {
-        self.getitem(&obj, &key).map_err(err)
+    fn get_index_slow(&mut self, th: &mut Th, obj: Value, key: Value) -> Result<Value, Value> {
+        let r = self.getitem(&obj, &key).map_err(err);
+        drop((obj, key));
+        self.clear_dead(th);
+        r
     }
 
     #[inline(always)]
@@ -348,6 +367,7 @@ impl Lang for Interp {
                     let old = std::mem::replace(&mut l[j], val.clone());
                     drop(l);
                     drop(old);
+                    self.drain_pending();
                     return true;
                 }
             }
@@ -355,20 +375,27 @@ impl Lang for Interp {
         false
     }
 
-    fn set_index_slow(&mut self, _th: &mut Th, obj: Value, key: Value, val: Value) -> Result<(), Value> {
+    fn set_index_slow(&mut self, th: &mut Th, obj: Value, key: Value, val: Value) -> Result<(), Value> {
         self.setitem(&obj, key, val).map_err(err)?;
+        drop(obj);
+        self.clear_dead(th);
         self.drain_pending();
         Ok(())
     }
 
-    fn get_field_slow(&mut self, _th: &mut Th, obj: Value, name: &Value, _ic: &Cell<PyIc>) -> Result<Value, Value> {
+    fn get_field_slow(&mut self, th: &mut Th, obj: Value, name: &Value, _ic: &Cell<PyIc>) -> Result<Value, Value> {
         let Value::Obj(n) = name else { unreachable!("attribute names are str constants") };
-        self.get_attr(&obj, n).map_err(err)
+        let r = self.get_attr(&obj, n).map_err(err);
+        drop(obj);
+        self.clear_dead(th);
+        r
     }
 
-    fn set_field_slow(&mut self, _th: &mut Th, obj: Value, name: &Value, val: Value, _ic: &Cell<PyIc>) -> Result<(), Value> {
+    fn set_field_slow(&mut self, th: &mut Th, obj: Value, name: &Value, val: Value, _ic: &Cell<PyIc>) -> Result<(), Value> {
         let Value::Obj(n) = name else { unreachable!("attribute names are str constants") };
         self.set_attr(&obj, n, val).map_err(err)?;
+        drop(obj);
+        self.clear_dead(th);
         self.drain_pending();
         Ok(())
     }
@@ -443,16 +470,10 @@ impl Lang for Interp {
         let Value::Obj(o) = v else { return Callee::Other };
         match &o.kind {
             Kind::Function(f) => {
-                if let Some(c) = f.shared.ready() {
-                    if !monitored() {
-                        return Callee::Closure(c);
-                    }
-                    return Callee::Other;
-                }
                 if monitored() {
                     return Callee::Other;
                 }
-                match f.shared.closure(f) {
+                match f.shared.direct(f) {
                     Some(c) => Callee::Closure(c),
                     None => Callee::Other,
                 }
@@ -480,7 +501,7 @@ impl Lang for Interp {
             if let Kind::Method(m, this) = &fo.kind {
                 if let Value::Obj(mo) = m {
                     if let Kind::Function(mf) = &mo.kind {
-                        if !monitored() && mf.shared.closure(mf).is_some() {
+                        if !monitored() && mf.shared.direct(mf).is_some() {
                             // A bound method of a shared function: call the function with the
                             // instance as argument 0.
                             let first = call.first();
@@ -536,7 +557,12 @@ impl Lang for Interp {
     }
 
     fn ext(&mut self, th: &mut Th, cx: ExtCtx<'_, Self>) -> Result<ExtFlow<Value>, Value> {
-        self.run_ext(th, cx)
+        let dead = if cx.proto.data.dead.is_empty() { None } else { cx.proto.data.dead_at(cx.pc) };
+        let r = self.run_ext(th, cx);
+        if let (Some(regs), Ok(_)) = (dead, &r) {
+            self.clear_regs(th, regs);
+        }
+        r
     }
 
     fn vm_error(&mut self, e: VmError<'_, Value>) -> Value {
@@ -587,5 +613,38 @@ impl Lang for Interp {
     fn safepoint(&mut self, _th: &mut Th) -> Result<(), Value> {
         self.preempt();
         self.poll().map_err(err)
+    }
+}
+
+impl Interp {
+    /// Clear the stack registers the instruction in progress consumes for good
+    /// ([`PyProto::dead`]), so what they held is dropped where CPython drops it.
+    fn clear_dead(&mut self, th: &mut Th) {
+        let Some(f) = th.frames().next() else { return };
+        if f.proto.data.dead.is_empty() {
+            return;
+        }
+        let start = f.proto.insn_start(f.pc.saturating_sub(1));
+        if let Some(regs) = f.proto.data.dead_at(start) {
+            self.clear_regs(th, regs);
+        }
+    }
+
+    fn clear_regs(&mut self, th: &mut Th, regs: [u8; 3]) {
+        let mut any = false;
+        for r in regs {
+            if r == 255 {
+                continue;
+            }
+            if let Some(s) = th.frame_reg_mut(0, r as usize) {
+                if matches!(s, Value::Obj(_)) {
+                    drop(std::mem::take(s));
+                    any = true;
+                }
+            }
+        }
+        if any {
+            self.drain_pending();
+        }
     }
 }

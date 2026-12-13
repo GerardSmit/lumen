@@ -45,7 +45,7 @@ impl Interp {
         match &o.kind {
             Kind::Function(_f) => {
                 #[cfg(feature = "shared-loop")]
-                let (args, kw) = match self.try_call_shared(_f, args, kw) {
+                let (args, kw) = match self.try_call_shared(o, _f, args, kw) {
                     Ok(r) => return r,
                     Err(back) => back,
                 };
@@ -61,7 +61,7 @@ impl Interp {
                     match &fo.kind {
                         Kind::Function(_f) => {
                             #[cfg(feature = "shared-loop")]
-                            let (a, kw) = match self.try_call_shared(_f, a, kw) {
+                            let (a, kw) = match self.try_call_shared(fo, _f, a, kw) {
                                 Ok(r) => return r,
                                 Err(back) => back,
                             };
@@ -157,13 +157,13 @@ impl Interp {
         }
         let Value::Obj(o) = f else { return Err((args, kw)) };
         let r = match &o.kind {
-            Kind::Function(func) => self.try_call_shared(func, args, kw),
+            Kind::Function(func) => self.try_call_shared(o, func, args, kw),
             Kind::Method(Value::Obj(fo), this) => match &fo.kind {
-                Kind::Function(func) if func.shared.ready().is_some() => {
+                Kind::Function(func) if func.shared.closure(func).is_some() => {
                     let mut a = Vec::with_capacity(args.len() + 1);
                     a.push(this.clone());
                     a.extend(args);
-                    match self.try_call_shared(func, a, kw) {
+                    match self.try_call_shared(fo, func, a, kw) {
                         Ok(r) => Ok(r),
                         Err((mut a, kw)) => {
                             a.remove(0);
@@ -522,6 +522,13 @@ impl Interp {
 
     /// Calls the class-body function with `ns` as its local namespace.
     pub fn call_body(&mut self, func: &Obj, ns: &Obj) -> R<Value> {
+        #[cfg(feature = "shared-loop")]
+        if let Kind::Function(f) = &func.kind {
+            let code = f.code.borrow().clone();
+            if let Some(r) = self.try_run_ns(&code, &f.globals, ns, &f.closure) {
+                return r;
+            }
+        }
         let mut frame = self.bind_frame(func, Vec::new(), Vec::new())?;
         frame.names = Some(ns.clone());
         self.push_frame(frame)?;
@@ -560,6 +567,10 @@ impl Interp {
         let lumen_vm::exec::State::Suspended(frame) = state.state() else {
             return None;
         };
+        #[cfg(feature = "shared-loop")]
+        if frame.sh.is_some() {
+            return None;
+        }
         if !matches!(frame.code.ops.get(frame.pc), Some(Op::YieldFrom)) {
             return None;
         }
@@ -705,6 +716,10 @@ impl Interp {
         send: Option<Value>,
         throw: Option<Obj>,
     ) -> R<GenResult> {
+        #[cfg(feature = "shared-loop")]
+        if frame.sh.is_some() {
+            return self.resume_shared(g, frame, send, throw);
+        }
         let gd = match &g.kind {
             Kind::Generator(gd) => gd,
             _ => unreachable!(),
@@ -740,25 +755,31 @@ impl Interp {
             },
             Err(e) => {
                 gd.end();
-                let (stop, what) = match gd.kind {
-                    GenKind::Generator => ("StopIteration", "generator"),
-                    GenKind::Coroutine => ("StopIteration", "coroutine"),
-                    _ => ("StopAsyncIteration", "async generator"),
-                };
-                if self.exc_is(&e, stop) {
-                    let re = self.new_exc_str("RuntimeError", &format!("{} raised {}", what, stop));
-                    if let Kind::Exception(d) = &re.kind {
-                        let mut d = d.borrow_mut();
-                        d.cause = Some(e.clone());
-                        d.context = Some(e);
-                        d.suppress_context = true;
-                        d.ctx_set = true;
-                    }
-                    return Err(re);
-                }
-                Err(e)
+                Err(self.gen_escape(gd.kind, e))
             }
         }
+    }
+
+    /// An exception escaping a generator body: `StopIteration` (`StopAsyncIteration` from an
+    /// async generator) becomes `RuntimeError` (PEP 479).
+    pub(crate) fn gen_escape(&mut self, kind: GenKind, e: Obj) -> Obj {
+        let (stop, what) = match kind {
+            GenKind::Generator => ("StopIteration", "generator"),
+            GenKind::Coroutine => ("StopIteration", "coroutine"),
+            _ => ("StopAsyncIteration", "async generator"),
+        };
+        if !self.exc_is(&e, stop) {
+            return e;
+        }
+        let re = self.new_exc_str("RuntimeError", &format!("{} raised {}", what, stop));
+        if let Kind::Exception(d) = &re.kind {
+            let mut d = d.borrow_mut();
+            d.cause = Some(e.clone());
+            d.context = Some(e);
+            d.suppress_context = true;
+            d.ctx_set = true;
+        }
+        re
     }
 
     pub fn gen_throw(&mut self, g: &Obj, exc: Obj) -> R<GenResult> {
@@ -781,7 +802,10 @@ impl Interp {
                 Err(exc)
             }
             Some((mut frame, false)) => {
-
+                #[cfg(feature = "shared-loop")]
+                if frame.sh.is_some() {
+                    return self.throw_shared(g, frame, exc);
+                }
                 let at_yield_from = matches!(frame.code.ops.get(frame.pc), Some(Op::YieldFrom));
                 if at_yield_from {
                     let sub = frame.stack.last().cloned().unwrap_or(Value::None);
@@ -806,7 +830,7 @@ impl Interp {
         }
     }
 
-    fn throw_into_iter(&mut self, it: &Value, exc: Obj, is_close: bool) -> R<GenResult> {
+    pub(crate) fn throw_into_iter(&mut self, it: &Value, exc: Obj, is_close: bool) -> R<GenResult> {
         if let Value::Obj(o) = it {
             if matches!(o.kind, Kind::Generator(_)) {
                 return self.gen_throw(o, exc);

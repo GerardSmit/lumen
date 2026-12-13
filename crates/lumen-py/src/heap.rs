@@ -258,6 +258,12 @@ fn frame(fr: &Frame, visit: &mut dyn FnMut(&Obj)) {
     if let Some(f) = &fr.func {
         visit(f);
     }
+    #[cfg(feature = "shared-loop")]
+    if let Some(th) = &fr.sh {
+        for v in th.values() {
+            val(v, visit);
+        }
+    }
 }
 
 fn iter_state(st: &IterState, visit: &mut dyn FnMut(&Obj)) {

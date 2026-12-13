@@ -658,6 +658,10 @@ impl Interp {
         };
         if let Ok(mut st) = gd.state.try_borrow_mut() {
             if let Some(f) = st.frame_mut() {
+                #[cfg(feature = "shared-loop")]
+                if f.sh.is_some() {
+                    return self.shared_gen_frame_object(g, Some(f)).unwrap_or(Value::None);
+                }
                 if let Some(o) = &f.fobj {
                     return Value::Obj(o.clone());
                 }
@@ -677,6 +681,9 @@ impl Interp {
         });
         match running {
             Some(d) => self.frame_object(d),
+            #[cfg(feature = "shared-loop")]
+            None => self.shared_gen_frame_object(g, None).unwrap_or(Value::None),
+            #[cfg(not(feature = "shared-loop"))]
             None => Value::None,
         }
     }
