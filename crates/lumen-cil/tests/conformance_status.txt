@@ -77,16 +77,16 @@ enums/switch_and_arithmetic.cs skip not implemented yet (P1)
 enums/underlying_types.cs skip not implemented yet (P1)
 exceptions/aggregate_and_inner.cs skip not implemented yet (P1)
 exceptions/builtin_types.cs skip not implemented yet (P1)
-exceptions/checked_arith.cs skip not implemented yet (P1)
+exceptions/checked_arith.cs pass
 exceptions/custom_exceptions.cs skip not implemented yet (P1)
-exceptions/exception_in_ctor_and_property.cs skip not implemented yet (P1)
+exceptions/exception_in_ctor_and_property.cs pass
 exceptions/exception_properties.cs skip not implemented yet (P1)
 exceptions/filters.cs skip not implemented yet (P1)
 exceptions/finally_control_flow.cs skip not implemented yet (P1)
 exceptions/finally_order.cs pass
 exceptions/nested_try.cs pass
 exceptions/stack_unwinding_deep.cs skip not implemented yet (P1)
-exceptions/throw_expressions.cs skip not implemented yet (P1)
+exceptions/throw_expressions.cs pass
 game/behaviour_components.cs skip not implemented yet (P1)
 game/coroutines_iterators.cs skip not implemented yet (P1)
 game/deterministic_rng_loot.cs skip not implemented yet (P1)

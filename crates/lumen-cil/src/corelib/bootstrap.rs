@@ -113,7 +113,7 @@ fn free_pointer_array(p: usize, n: usize) {
 }
 
 /// The method `ty::name` of CoreLib with `arity` parameters.
-fn corelib_method(rt: &mut Runtime, namespace: &str, ty: &str, name: &str, arity: usize) -> Result<MethodId, String> {
+pub(crate) fn corelib_method(rt: &mut Runtime, namespace: &str, ty: &str, name: &str, arity: usize) -> Result<MethodId, String> {
     let asm = rt.ts.universe.assembly_named(CORELIB).ok_or_else(|| format!("{CORELIB} was not found in the framework search path"))?;
     let def = rt.ts.universe.find_in(asm, namespace, ty).ok_or_else(|| format!("{namespace}.{ty} is not in {CORELIB}"))?;
     let t = rt.ts.type_from_def(def)?;
@@ -130,36 +130,63 @@ fn call(rt: &mut Runtime, m: MethodId, args: &[Value]) -> Result<Value, String> 
     let f = rt.method_value(m);
     let th = rt.th;
     // SAFETY: the main thread outlives the call and nothing else holds a reference to it.
-    lumen_vm::bytecode::call1(rt, unsafe { &mut *th }, f, args).map_err(|e| match &e {
-        Value::Str(s) => s.as_str().to_string(),
-        other => format!("{other:?}"),
-    })
+    lumen_vm::bytecode::call1(rt, unsafe { &mut *th }, f, args).map_err(|e| rt.exception_text(&e))
 }
 
-/// Hand CoreLib its properties and command line. `AppContext.Setup(char**, char**, int)` first
-/// (it creates the data store `AppContext.TryGetSwitch` and every `GlobalizationMode` read go
-/// through), then `Environment.InitializeCommandLineArgs` when CoreLib has it.
-pub fn startup(rt: &mut Runtime, app: &Path) -> Result<(), String> {
-    let props = properties(app);
-    let (names, values): (Vec<String>, Vec<String>) = props.into_iter().unzip();
-    let setup = corelib_method(rt, "System", "AppContext", "Setup", 3)?;
-    let (pn, pv) = (pointer_array(&names), pointer_array(&values));
-    let r = call(rt, setup, &[Value::Ptr(pn), Value::Ptr(pv), Value::i4(names.len() as i32)]);
-    free_pointer_array(pn, names.len());
-    free_pointer_array(pv, values.len());
-    r?;
+/// The managed method `ty::name` taking `arity` parameters, or else one taking `fallback`.
+fn startup_method(rt: &mut Runtime, ty: &str, name: &str, arity: usize, fallback: usize) -> Result<(MethodId, usize), String> {
+    match corelib_method(rt, "System", ty, name, arity) {
+        Ok(m) => Ok((m, arity)),
+        Err(_) => corelib_method(rt, "System", ty, name, fallback).map(|m| (m, fallback)),
+    }
+}
 
-    if let Ok(init) = corelib_method(rt, "System", "Environment", "InitializeCommandLineArgs", 3) {
-        let exe = utf16_cstring(&app.to_string_lossy());
-        let argv = pointer_array(&[]);
-        let r = call(rt, init, &[Value::Ptr(exe), Value::i4(0), Value::Ptr(argv)]);
-        mem::free(exe);
-        mem::free(argv);
-        r?;
+fn check_exception_slot(slot: usize, what: &str) -> Result<(), String> {
+    // SAFETY: `slot` is the 8-byte cell the caller allocated for the callee's exception out-parameter.
+    if unsafe { mem::read::<usize>(slot) } != 0 {
+        return Err(format!("{what} threw"));
     }
     Ok(())
 }
 
+/// Hand CoreLib its properties and command line, the way the runtime host does:
+/// `AppContext.Setup` (it creates the data store `AppContext.TryGetSwitch` and every
+/// `GlobalizationMode` read go through), then `Environment.InitializeCommandLineArgs`. Both take a
+/// trailing exception out-pointer in the CoreCLR flavour.
+pub fn startup(rt: &mut Runtime, app: &Path) -> Result<(), String> {
+    let props = properties(app);
+    let (names, values): (Vec<String>, Vec<String>) = props.into_iter().unzip();
+    let (setup, arity) = startup_method(rt, "AppContext", "Setup", 4, 3)?;
+    let (pn, pv) = (pointer_array(&names), pointer_array(&values));
+    let exc = mem::malloc(8, 8, true);
+    let mut args = vec![Value::Ptr(pn), Value::Ptr(pv), Value::i4(names.len() as i32)];
+    if arity == 4 {
+        args.push(Value::Ptr(exc));
+    }
+    let r = call(rt, setup, &args);
+    free_pointer_array(pn, names.len());
+    free_pointer_array(pv, values.len());
+    let checked = r.and_then(|_| check_exception_slot(exc, "AppContext.Setup"));
+    mem::free(exc);
+    checked?;
+
+    if let Ok((init, arity)) = startup_method(rt, "Environment", "InitializeCommandLineArgs", 5, 3) {
+        let exe = utf16_cstring(&app.to_string_lossy());
+        let argv = pointer_array(&[]);
+        let (result, exc) = (mem::malloc(8, 8, true), mem::malloc(8, 8, true));
+        let mut args = vec![Value::Ptr(exe), Value::i4(0), Value::Ptr(argv)];
+        if arity == 5 {
+            args.extend([Value::Ptr(result), Value::Ptr(exc)]);
+        }
+        let r = call(rt, init, &args);
+        let checked = r.and_then(|_| check_exception_slot(exc, "Environment.InitializeCommandLineArgs"));
+        for p in [exe, argv, result, exc] {
+            mem::free(p);
+        }
+        checked?;
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;

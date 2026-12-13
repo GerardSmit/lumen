@@ -19,6 +19,7 @@ mod intrinsics;
 mod math;
 mod runtime;
 mod sys;
+mod threading;
 mod win;
 
 fn table() -> &'static Table {
@@ -29,6 +30,7 @@ fn table() -> &'static Table {
         math::install(&mut t);
         runtime::install(&mut t);
         sys::install(&mut t);
+        threading::install(&mut t);
         win::install(&mut t);
         t
     })
