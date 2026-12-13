@@ -41,7 +41,10 @@ pub struct PyProto {
     pub pcmap: Box<[u32]>,
     /// Arithmetic instructions (their pcs, sorted) with in-place semantics (`x += y`).
     pub inplace: Box<[u32]>,
-    pub nlocals: u8,
+    pub nlocals: u16,
+    /// Locals `0..low` are registers `0..low`; local `i >= low` is register `hi_base + i - low`.
+    pub low: u16,
+    pub hi_base: u16,
     pub cell_base: u8,
     pub ncells: u8,
     /// Constants up to here are the code's own (`co_consts`); names follow.
@@ -59,6 +62,15 @@ pub struct PyProto {
 }
 
 impl PyProto {
+    /// The register of local `i`.
+    pub fn local_reg(&self, i: usize) -> usize {
+        if i < self.low as usize {
+            i
+        } else {
+            self.hi_base as usize + i - self.low as usize
+        }
+    }
+
     pub fn legacy_pc(&self, pc: usize) -> usize {
         self.pcmap.get(pc).copied().unwrap_or(0) as usize
     }
@@ -468,7 +480,7 @@ impl Interp {
         };
         let mut fr = self.new_frame(code.clone(), globals_of(f.closure), ns, None, &[]);
         for (i, l) in fr.locals.iter_mut().enumerate() {
-            *l = match th.slot(f.base + i) {
+            *l = match th.slot(f.base + f.proto.data.local_reg(i)) {
                 Value::Unbound => None,
                 v => Some(v.clone()),
             };

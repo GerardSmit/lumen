@@ -467,6 +467,14 @@ fn op_use_kill<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> (RegSet, RegSet)
             k.insert(a + 3);
         }
         Op::ForGenLoop => u.insert(a + 3),
+        Op::MoveFrom => {
+            u.insert(insn.aux as usize);
+            k.insert(a);
+        }
+        Op::MoveTo => {
+            u.insert(a);
+            k.insert(insn.aux as usize);
+        }
     }
     (u, k)
 }

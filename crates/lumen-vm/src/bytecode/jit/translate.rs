@@ -100,6 +100,9 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
     if L::HAS_INT && spec.int_tag.is_none() {
         return Err("no integer tag".into());
     }
+    if p.max_stack > 256 {
+        return Err(format!("{} registers", p.max_stack));
+    }
     let mut widen = h.widen_pcs.clone();
     widen.sort_unstable();
     let assume = Assume {
@@ -1222,6 +1225,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 }
             }
             Op::TailCall | Op::Varargs | Op::Yield => self.exit(pc, EXIT_RESUME),
+            Op::MoveFrom | Op::MoveTo => return Err("wide register".into()),
             Op::ForNPrep if analyze::int_loop(&self.kv, a) && self.kind(a + 2) == Kind::Int => {
                 let lim = self.int_in(a, pc);
                 let step = self.int_in(a + 1, pc);
@@ -1943,7 +1947,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             let plain = self.fb.icmp(IntCC::Eq, bind, z8);
             self.guard_or(plain, slow);
         }
-        let ms = self.fb.load(MemKind::I32U8, p, p_max_stack);
+        let ms = self.fb.load(MemKind::I32U16, p, p_max_stack);
         let ext = self.fb.binary(BinaryOp::Iadd, nb, ms);
         let ext64 = self.fb.convert(ConvOp::Uext, Type::I64, ext);
         let slen = self.fb.load(MemKind::I64, th, t_slen);

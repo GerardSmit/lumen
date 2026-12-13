@@ -17,6 +17,9 @@ use crate::exec::IcPages;
 /// [`Proto::ics`].
 pub const IC_WAYS: usize = 4;
 
+/// The most registers a frame can have ([`Proto::max_stack`]).
+pub const MAX_REGS: usize = u16::MAX as usize;
+
 /// A compiled function: immutable once built (the IC cells and tier counters are interior
 /// state). Built only by [`Builder::finish`], which verifies every operand the dispatch loop
 /// reads unchecked.
@@ -38,8 +41,8 @@ pub struct Proto<L: Lang> {
     /// Every call runs `Lang::bind_args` first (`Builder::bind`), not only one whose argument
     /// count differs from `nparams`.
     pub bind: bool,
-    /// Registers the frame needs.
-    pub max_stack: u8,
+    /// Registers the frame needs (above 256 only through [`Op::MoveFrom`] / [`Op::MoveTo`]).
+    pub max_stack: u16,
     pub nupvals: u8,
     pub name: Rc<str>,
     pub data: L::ProtoData,
@@ -149,7 +152,7 @@ pub struct Builder<L: Lang> {
     vararg: bool,
     bind: bool,
     nupvals: u8,
-    reserve: u8,
+    reserve: u16,
     name: Rc<str>,
     locals: Vec<LocalVar>,
     upval_names: Vec<UpvalName>,
@@ -168,7 +171,7 @@ impl<L: Lang> Builder<L> {
             vararg,
             bind: false,
             nupvals: 0,
-            reserve: nparams,
+            reserve: nparams as u16,
             name: name.into(),
             locals: Vec::new(),
             upval_names: Vec::new(),
@@ -201,7 +204,13 @@ impl<L: Lang> Builder<L> {
     /// Make the frame at least `n` registers big (registers used only through `B == 0` /
     /// `C == 0` windows, or by extension ops).
     pub fn reserve(&mut self, n: u8) -> &mut Self {
-        self.reserve = self.reserve.max(n);
+        self.reserve_wide(n as usize)
+    }
+
+    /// [`Builder::reserve`] for frames of more than 256 registers (at most [`MAX_REGS`]); the
+    /// registers past 255 are reached through [`Op::MoveFrom`] / [`Op::MoveTo`].
+    pub fn reserve_wide(&mut self, n: usize) -> &mut Self {
+        self.reserve = self.reserve.max(n.min(MAX_REGS) as u16);
         self
     }
 
@@ -214,6 +223,11 @@ impl<L: Lang> Builder<L> {
     /// captured and assigned) while the pc is in `start..end`. Declare locals in source order;
     /// the n-th active one is what `getlocal(level, n)` reports.
     pub fn local(&mut self, name: &str, reg: u8, start: usize, end: usize, cell: bool) {
+        self.local_wide(name, reg as u16, start, end, cell);
+    }
+
+    /// [`Builder::local`] for a register past 255.
+    pub fn local_wide(&mut self, name: &str, reg: u16, start: usize, end: usize, cell: bool) {
         self.locals.push(LocalVar {
             name: name.into(),
             reg,
@@ -442,8 +456,8 @@ fn verify<L: Lang>(
     nupvals: u8,
     nics: u32,
     vararg: bool,
-    reserve: u8,
-) -> Result<(u8, Box<[u64]>), VerifyError> {
+    reserve: u16,
+) -> Result<(u16, Box<[u64]>), VerifyError> {
     let mut starts = vec![0u64; code.len().div_ceil(64)];
     let mut max: usize = reserve as usize;
     let mut targets: Vec<(usize, usize)> = Vec::new();
@@ -599,6 +613,10 @@ fn verify<L: Lang>(
                 }
                 targets.push((pc, i.target(pc).ok_or_else(|| err("branch before 0".into()))?));
             }
+            Op::MoveFrom | Op::MoveTo => {
+                reg(a);
+                reg(i.aux as usize);
+            }
             Op::Call | Op::Yield => {
                 reg(a);
                 if b > 0 {
@@ -649,13 +667,13 @@ fn verify<L: Lang>(
             });
         }
     }
-    if max > 255 {
+    if max > MAX_REGS {
         return Err(VerifyError {
             pc: 0,
-            msg: "more than 255 registers".into(),
+            msg: format!("more than {MAX_REGS} registers"),
         });
     }
-    Ok((max.max(1) as u8, starts.into()))
+    Ok((max.max(1) as u16, starts.into()))
 }
 
 impl<L: Lang> Proto<L> {

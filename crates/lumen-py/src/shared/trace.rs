@@ -112,6 +112,8 @@ pub(super) fn twin_data(p: &Proto<Interp>, map: &[usize]) -> PyProto {
         pcmap: pcmap.into(),
         inplace: d.inplace.iter().map(|&pc| own(pc as usize)).collect(),
         nlocals: d.nlocals,
+        low: d.low,
+        hi_base: d.hi_base,
         cell_base: d.cell_base,
         ncells: d.ncells,
         nconsts: d.nconsts,
@@ -368,9 +370,14 @@ impl Interp {
         // SAFETY: checked alive above; no loop reads these registers while a callback runs.
         let th = unsafe { &mut *(r.key.0 as *mut PyThread) };
         let k = th.depth().saturating_sub(r.key.1 + 1);
-        let Some(nl) = th.frames().nth(k).map(|f| f.proto.data.nlocals as usize) else { return };
+        let Some((nl, regs)) = th.frames().nth(k).map(|f| {
+            let d = &f.proto.data;
+            (d.nlocals as usize, (0..d.nlocals as usize).map(|i| d.local_reg(i)).collect::<Vec<_>>())
+        }) else {
+            return;
+        };
         for (i, l) in snap.locals.iter().enumerate().take(nl) {
-            if let Some(reg) = th.frame_reg_mut(k, i) {
+            if let Some(reg) = th.frame_reg_mut(k, regs[i]) {
                 let v = l.clone().unwrap_or(Value::Unbound);
                 if !reg.is(&v) || matches!(v, Value::Unbound) != matches!(reg, Value::Unbound) {
                     *reg = v;
