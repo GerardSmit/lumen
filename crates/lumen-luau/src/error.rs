@@ -41,6 +41,11 @@ impl LuauError {
         match &self.value {
             Value::Str(s) => String::from_utf8_lossy(s.as_bytes()).into_owned(),
             Value::Num(n) => crate::number::num_to_string(*n),
+            // A native error (`bind::native_error`) carries its text in `message`.
+            Value::Table(g) => match crate::obj::table(g).get_str(b"message") {
+                Value::Str(s) => String::from_utf8_lossy(s.as_bytes()).into_owned(),
+                _ => "(table error object)".to_string(),
+            },
             v => format!("({} error object)", v.type_name()),
         }
     }

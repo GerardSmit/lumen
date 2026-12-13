@@ -79,6 +79,17 @@ impl<T: Into<Data>> From<Option<T>> for Data {
     }
 }
 
+impl Data {
+    /// A number (`Int` or `Float`) as an `f64`.
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Data::Int(n) => Some(*n as f64),
+            Data::Float(x) => Some(*x),
+            _ => None,
+        }
+    }
+}
+
 impl From<Vec<Data>> for Data {
     fn from(v: Vec<Data>) -> Data {
         Data::List(v)

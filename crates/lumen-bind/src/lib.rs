@@ -62,8 +62,11 @@
 //!   class constants ([`Methods::constants`] is empty for it unless it implements it).
 //!
 //! Options: `name = ".."` (verbatim for every host), `rename(js = "..", py = "..")`,
-//! `only(js, ..)` / `skip(py, ..)` (rare), `coerce` (the host's lenient conversions), `async`
-//! (run off the script thread, return a promise; [`SpawnHost`] hosts only),
+//! `only(js, ..)` / `skip(py, ..)` (rare; on an op or member they remove it from the other hosts'
+//! expansion, so its bounds never apply there, through [`Host::Tag`] and [`hosts`]; an unknown
+//! host name is a compile error), `coerce` (the host's lenient conversions), `async` (owned
+//! arguments; [`SpawnHost`] decides: a promise in JS, an awaitable in Python, a plain result in
+//! Luau),
 //! `hint(py(key = "..", flag))`: opaque per-host data the macro passes through unread ([`Hints`]).
 //! Classes also take `module = ".."` (the public module), `generic` and `extends = Base`.
 //! `skip(host)` on a class keeps it usable as a value type while hiding it from that host's
@@ -71,8 +74,10 @@
 //!
 //! `extends = Base` makes the class a subclass of another `#[class]`: the struct must hold the
 //! base instance in a field named `base`, and receivers of the base's methods accept the
-//! subclass. The JS host links the class to the base class (prototype chain, `instanceof`);
-//! the Python host does not read it yet and uses `hint(py(base = ".."))` instead. Example: `DomPermissionStatus` (`extends = DomEventTarget`) in
+//! subclass. Every host links the class to the base class: JS through the prototype chain,
+//! Python through the type's base (unless `hint(py(base = ".."))` names another), Luau by
+//! installing the base's members ([`Inheritance::base_members`]). Hosts that store instances
+//! type-erased find the base part with [`class_view`] / [`class_view_mut`]. Example: `DomPermissionStatus` (`extends = DomEventTarget`) in
 //! `lumen-html-js/src/browser_services.rs`.
 //!
 //! The macros validate only the shape of a hint (`flag` or `key = "value"`); the keys are the
@@ -145,7 +150,9 @@
 //! `#[varargs] rest: Vec<T>` / `&[Value]` takes the remaining positional arguments,
 //! `#[varkw] kw: Vec<(String, T)>` the extra keywords. Injected (not script arguments):
 //! `&mut Ctx` (the engine context; ties the fn to the host whose `Host::Ctx` it is),
-//! `This<T>` (the receiver), `&State<T>` / `&mut State<T>` ([`StateHost`]).
+//! `This<T>` (the receiver), `&State<T>` / `&mut State<T>` ([`StateHost`]). A [`Callback`]
+//! parameter is a script function of any host ([`CallHost`]), called synchronously with
+//! neutral [`Data`] arguments.
 //!
 //! # Types
 //! Neutral types convert in every host through one definition each ([`convert`]): integers
@@ -218,8 +225,11 @@
 mod convert;
 mod desc;
 mod host;
+pub mod hosts;
+mod callback;
 mod record;
 mod trace;
+mod views;
 
 pub use convert::{
     CtorRet, Elem, Flag, FromArg, FromRest, FromVarKw, Index, IntoError, IntoRet, Lenient, NextRet,
@@ -238,6 +248,8 @@ pub use record::{Field, Kind, Pod, RecordHost, View, ViewMut, cast_slice, cast_s
 pub use lumen_common::bigint::BigInt;
 pub use lumen_common::native::{Data, ErrorKind, NativeError, NativeResult};
 pub use trace::{Trace, Visit};
+pub use callback::{CallHost, Callback};
+pub use views::{class_view, class_view_mut, register_class};
 
 /// Support for generated code. Not a stable API.
 #[doc(hidden)]

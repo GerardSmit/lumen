@@ -53,6 +53,101 @@ fn owner_of(opts: &Opts) -> String {
     }
 }
 
+/// The hosts lumen-bind knows by name and their `Host::Tag` types; every other host's tag is
+/// `hosts::Other`.
+const HOST_TAGS: &[(&str, &str)] = &[("js", "Js"), ("py", "Py"), ("luau", "Luau")];
+
+/// For each host tag, whether an item with these `only(..)` / `skip(..)` lists is exposed to it
+/// (`None`: no lists, exposed everywhere).
+fn host_filter(o: &Opts, span: Span) -> Res<Option<Vec<(&'static str, bool)>>> {
+    let (only, skip) = (o.list("only"), o.list("skip"));
+    if only.is_empty() && skip.is_empty() {
+        return Ok(None);
+    }
+    for h in only.iter().chain(&skip) {
+        if !HOST_TAGS.iter().any(|(n, _)| n == h) {
+            let known: Vec<&str> = HOST_TAGS.iter().map(|(n, _)| *n).collect();
+            return Err((span, format!("unknown host `{h}` (expected one of: {})", known.join(", "))));
+        }
+    }
+    let mut out: Vec<(&'static str, bool)> = HOST_TAGS
+        .iter()
+        .map(|(n, tag)| {
+            let n = n.to_string();
+            (*tag, (only.is_empty() || only.contains(&n)) && !skip.contains(&n))
+        })
+        .collect();
+    out.push(("Other", only.is_empty()));
+    Ok(Some(out))
+}
+
+/// A registration that a where-clause cannot express directly: under `#[cfg(..)]` and/or for
+/// some hosts only. The item registers through a private trait whose impls carry the gate.
+struct Gate<'a> {
+    name: String,
+    /// What `push` fills (`ModuleItems<H>`, `Vec<FnItem<H>>`).
+    out_ty: String,
+    cfgs: &'a [String],
+    hosts: Option<Vec<(&'static str, bool)>>,
+}
+
+impl Gate<'_> {
+    /// `(trait and impls, where-clause bound, push statement)`, or `None` when ungated.
+    fn emit(&self, bounds: &[String], pushes: &[String]) -> Option<(String, String, String)> {
+        if self.cfgs.is_empty() && self.hosts.is_none() {
+            return None;
+        }
+        let (gate, out) = (&self.name, &self.out_ty);
+        let pred = match self.cfgs.len() {
+            0 => None,
+            1 => Some(self.cfgs[0].clone()),
+            _ => Some(format!("all({})", self.cfgs.join(", "))),
+        };
+        let live = |tag: &str| {
+            let args = match tag {
+                "" => String::new(),
+                t => format!(", {B}::hosts::{t}"),
+            };
+            let mut s = String::new();
+            if let Some(p) = &pred {
+                s.push_str(&format!("#[cfg({p})]\n"));
+            }
+            s.push_str(&format!(
+                "#[allow(private_bounds, clippy::all)]\nimpl<H: {B}::Host> {gate}<H{args}> for () where {} {{ fn push(out: &mut {out}) {{ {} }} }}\n",
+                bounds.join(", "),
+                pushes.join("\n")
+            ));
+            if let Some(p) = &pred {
+                s.push_str(&format!(
+                    "#[cfg(not({p}))]\nimpl<H: {B}::Host> {gate}<H{args}> for () {{ fn push(_: &mut {out}) {{}} }}\n"
+                ));
+            }
+            s
+        };
+        let dead = |tag: &str| {
+            format!("impl<H: {B}::Host> {gate}<H, {B}::hosts::{tag}> for () {{ fn push(_: &mut {out}) {{}} }}\n")
+        };
+        match &self.hosts {
+            None => Some((
+                format!("trait {gate}<H: {B}::Host> {{ fn push(out: &mut {out}); }}\n{}", live("")),
+                format!("(): {gate}<H>"),
+                format!("<() as {gate}<H>>::push(out);"),
+            )),
+            Some(hosts) => {
+                let mut decl = format!("trait {gate}<H: {B}::Host, T> {{ fn push(out: &mut {out}); }}\n");
+                for (tag, exposed) in hosts {
+                    decl.push_str(&if *exposed { live(tag) } else { dead(tag) });
+                }
+                Some((
+                    decl,
+                    format!("(): {gate}<H, <H as {B}::Host>::Tag>"),
+                    format!("<() as {gate}<H, <H as {B}::Host>::Tag>>::push(out);"),
+                ))
+            }
+        }
+    }
+}
+
 fn expand_op(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
     let opts = parse_opts(attr)?;
     opts.check(FN_OPTS)?;
@@ -174,8 +269,8 @@ fn expand_class(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
         None => String::new(),
     };
     let base_impl = match opts.get("extends") {
-        Some(base) => format!("impl<H: {B}::Host> {B}::Inheritance<H> for {ty} where {base}: {B}::Methods<H> {{ fn base_class(ctx: &mut H::Ctx) -> Result<Option<H::Value>, H::Error> {{ H::class_object::<{base}>(ctx).map(Some) }} }}"),
-        None => format!("impl<H: {B}::Host> {B}::Inheritance<H> for {ty} {{ fn base_class(_: &mut H::Ctx) -> Result<Option<H::Value>, H::Error> {{ Ok(None) }} }}"),
+        Some(base) => format!("impl<H: {B}::Host> {B}::Inheritance<H> for {ty} where {base}: {B}::Methods<H> {{ fn base_class(ctx: &mut H::Ctx) -> Result<Option<H::Value>, H::Error> {{ {B}::register_class::<{ty}>(); H::class_object::<{base}>(ctx).map(Some) }} fn base_members(out: &mut ::std::vec::Vec<{B}::FnItem<H>>) {{ <{base} as {B}::Methods<H>>::base_members(out); <{base} as {B}::Methods<H>>::members(out); }} }}"),
+        None => format!("impl<H: {B}::Host> {B}::Inheritance<H> for {ty} {{ fn base_class(_: &mut H::Ctx) -> Result<Option<H::Value>, H::Error> {{ Ok(None) }} fn base_members(_: &mut ::std::vec::Vec<{B}::FnItem<H>>) {{}} }}"),
     };
     let code = format!(
         "impl {B}::Class for {ty} {{\n\
@@ -381,33 +476,44 @@ fn expand_methods(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
             scalar: format!("__scalar{n}"),
         };
         gen_items.push_str(&gen::gen(&spec)?);
-        members.push(format!("M{n}"));
+        members.push((format!("M{n}"), host_filter(&opts, sig.name_span)?));
     }
     let mut out: Vec<TokenTree> = toks[..body_idx].to_vec();
     let mut g = proc_macro::Group::new(Delimiter::Brace, new_body.into_iter().collect());
     g.set_span(body.span());
     out.push(TokenTree::Group(g));
     out.extend(toks[body_idx + 1..].iter().cloned());
-    let bounds = members
-        .iter()
-        .map(|m| format!("{modname}::{m}: {B}::Native<H>"))
-        .chain(
-            constants
-                .iter()
-                .map(|(_, _, ty)| format!("{ty}: {B}::IntoRet<H>")),
-        )
-        .collect::<Vec<_>>()
-        .join(", ");
-    let pushes = if members.is_empty() {
-        String::new()
-    } else {
-        let items = members
+    let mut bounds: Vec<String> = Vec::new();
+    let mut push_list: Vec<String> = Vec::new();
+    let mut gates = String::new();
+    for (m, hosts) in members {
+        let bound = format!("{modname}::{m}: {B}::Native<H>");
+        let push = format!("out.push({B}::FnItem::of::<{modname}::{m}>());");
+        let g = Gate {
+            name: format!("__BindGate_{self_ty}_{m}"),
+            out_ty: format!("::std::vec::Vec<{B}::FnItem<H>>"),
+            cfgs: &[],
+            hosts,
+        };
+        match g.emit(std::slice::from_ref(&bound), std::slice::from_ref(&push)) {
+            None => {
+                bounds.push(bound);
+                push_list.push(push);
+            }
+            Some((decl, bound, push)) => {
+                gates.push_str(&decl);
+                bounds.push(bound);
+                push_list.push(push);
+            }
+        }
+    }
+    bounds.extend(
+        constants
             .iter()
-            .map(|m| format!("{B}::FnItem::of::<{modname}::{m}>()"))
-            .collect::<Vec<_>>()
-            .join(",\n");
-        format!("out.extend_from_slice(&[\n{items}\n]);")
-    };
+            .map(|(_, _, ty)| format!("{ty}: {B}::IntoRet<H>")),
+    );
+    let bounds = bounds.join(", ");
+    let pushes = push_list.join("\n");
     let const_pushes = constants
         .iter()
         .map(|(shown, name, ty)| {
@@ -420,9 +526,11 @@ fn expand_methods(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
     let code = format!(
         "#[doc(hidden)]\n#[allow(non_snake_case, non_upper_case_globals, unused_imports, unused_mut, unused_variables, clippy::all)]\n\
          mod {modname} {{\nuse super::*;\n{gen_items}}}\n\
+         {gates}\n\
          #[allow(private_bounds)]\n\
          impl<H: {B}::Host> {B}::Methods<H> for {self_ty} where {self_ty}: {B}::Inheritance<H>, {bounds} {{\n\
            fn base_class(ctx: &mut H::Ctx) -> Result<Option<H::Value>, H::Error> {{ <Self as {B}::Inheritance<H>>::base_class(ctx) }}\n\
+           fn base_members(out: &mut ::std::vec::Vec<{B}::FnItem<H>>) {{ <Self as {B}::Inheritance<H>>::base_members(out) }}\n\
            fn members(out: &mut ::std::vec::Vec<{B}::FnItem<H>>) {{\n{pushes}\n}}\n\
            fn constants(out: &mut ::std::vec::Vec<{B}::ConstItem<H>>) {{\n{const_pushes}\n}}\n\
          }}\n"
@@ -640,30 +748,30 @@ fn expand_module(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
             }
             _ => {}
         }
-        if cfgs.is_empty() {
-            bounds.extend(ibounds);
-            pushes.extend(ipushes);
+        // Classes stay registered in every host (a hidden class is still a value type); ops
+        // named in `only` / `skip` leave the other hosts' expansion entirely.
+        let hosts = if kind == "op" {
+            let o = parse_opts(bind.args_ts())?;
+            host_filter(&o, bind.span)?
         } else {
-            // A where-clause cannot be cfg-gated, so a gated item registers through a per-item trait
-            // whose impl is gated instead.
-            let gate = format!("__BindGate{}", gates.len());
-            let pred = if cfgs.len() == 1 {
-                cfgs[0].clone()
-            } else {
-                format!("all({})", cfgs.join(", "))
-            };
-            gates.push(format!(
-                "trait {gate}<H: {B}::Host> {{ fn push(out: &mut {B}::ModuleItems<H>); }}\n\
-                 #[cfg({pred})]\n\
-                 #[allow(private_bounds, clippy::all)]\n\
-                 impl<H: {B}::Host> {gate}<H> for () where {} {{ fn push(out: &mut {B}::ModuleItems<H>) {{ {} }} }}\n\
-                 #[cfg(not({pred}))]\n\
-                 impl<H: {B}::Host> {gate}<H> for () {{ fn push(_: &mut {B}::ModuleItems<H>) {{}} }}\n",
-                ibounds.join(", "),
-                ipushes.join("\n")
-            ));
-            bounds.push(format!("(): {gate}<H>"));
-            pushes.push(format!("<() as {gate}<H>>::push(out);"));
+            None
+        };
+        let g = Gate {
+            name: format!("__BindGate{}", gates.len()),
+            out_ty: format!("{B}::ModuleItems<H>"),
+            cfgs: &cfgs,
+            hosts,
+        };
+        match g.emit(&ibounds, &ipushes) {
+            None => {
+                bounds.extend(ibounds);
+                pushes.extend(ipushes);
+            }
+            Some((decl, bound, push)) => {
+                gates.push(decl);
+                bounds.push(bound);
+                pushes.push(push);
+            }
         }
         new_body.extend(kept);
         new_body.extend(rest.iter().cloned());

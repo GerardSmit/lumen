@@ -132,20 +132,39 @@ pub fn native_error(it: &mut Interp, e: NativeError) -> Obj {
         ErrorKind::NotImplemented => "NotImplementedError",
         ErrorKind::Named(_) => "RuntimeError",
         ErrorKind::Os(errno) => {
-            let exc = it.os_error_errno(errno, None, None);
-            if !e.message.is_empty() {
-                it.set_exc_attr(&exc, "strerror", Value::str(&e.message));
-            }
-            set_props(it, &exc, e.props);
+            // An `io::Error` without an OS errno still has its POSIX code (`ENOENT`).
+            let errno = match (errno, e.code.as_deref()) {
+                (0, Some(code)) => lumen_os::errno::errno_of_code(code).unwrap_or(0),
+                (n, _) => n,
+            };
+            let exc = if errno == 0 {
+                it.new_exc_str("OSError", &e.message)
+            } else {
+                let exc = it.os_error_errno(errno, None, None);
+                if !e.message.is_empty() {
+                    it.set_exc_attr(&exc, "strerror", Value::str(&e.message));
+                }
+                exc
+            };
+            finish(it, &exc, e.code, e.props);
             return exc;
         }
     };
     let exc = it.new_exc_str(name, &e.message);
-    set_props(it, &exc, e.props);
+    finish(it, &exc, e.code, e.props);
     exc
 }
 
-fn set_props(it: &mut Interp, exc: &Obj, props: Vec<(std::borrow::Cow<'static, str>, Data)>) {
+/// `with_code` becomes the `code` attribute (as Node's `err.code`), then the extra properties.
+fn finish(
+    it: &mut Interp,
+    exc: &Obj,
+    code: Option<std::borrow::Cow<'static, str>>,
+    props: Vec<(std::borrow::Cow<'static, str>, Data)>,
+) {
+    if let Some(code) = code {
+        it.set_exc_attr(exc, "code", Value::str(&code));
+    }
     for (name, data) in props {
         if let Ok(v) = <Data as lumen_bind::IntoRet<super::PyHost>>::into_ret(data, it) {
             it.set_exc_attr(exc, &name, v);

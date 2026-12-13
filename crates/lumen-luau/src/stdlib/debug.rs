@@ -86,7 +86,7 @@ fn facts_of_value(f: &Value) -> Option<FnFacts> {
 pub mod debug {
     use super::*;
 
-    #[op]
+    #[op(coerce)]
     pub fn traceback(rt: &mut LuauCtx, #[varargs] args: &[Value]) -> LResult<Value> {
         let (co, rest) = match args.first() {
             Some(Value::Thread(g)) => (Some(g.clone()), &args[1..]),
@@ -115,7 +115,7 @@ pub mod debug {
         Ok(Value::str(out))
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn info(rt: &mut LuauCtx, #[varargs] args: &[Value]) -> LResult<Multi> {
         let (args, co) = match args.first() {
             Some(Value::Thread(g)) => (&args[1..], Some(g.clone())),

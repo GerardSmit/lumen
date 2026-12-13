@@ -50,13 +50,13 @@ fn field(t: &Table, key: &str, default: Option<i64>) -> LResult<i64> {
 pub mod os {
     use super::*;
 
-    #[op]
+    #[op(coerce)]
     pub fn clock() -> f64 {
         static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
         START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn time(t: Option<TableArg>) -> LResult<Value> {
         let Some(t) = t else { return Ok(Value::Num(now())) };
         let tb = table(&t.0);
@@ -69,12 +69,12 @@ pub mod os {
         Ok(timegm(year, month, day, hour, min, sec).map_or(Value::Nil, Value::Num))
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn difftime(a: f64, #[default(0.0)] b: f64) -> f64 {
         a.trunc() - b.trunc()
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn date(fmt: Option<&[u8]>, t: Option<f64>) -> LResult<Value> {
         let fmt = fmt.unwrap_or(b"%c");
         let t = t.map_or_else(now, f64::trunc) as i64;

@@ -165,63 +165,63 @@ pub mod math {
     #[constant(name = "tau")]
     pub const TAU: f64 = std::f64::consts::TAU;
 
-    #[op]
+    #[op(coerce)]
     pub fn abs(x: f64) -> f64 {
         x.abs()
     }
-    #[op]
+    #[op(coerce)]
     pub fn sin(x: f64) -> f64 {
         x.sin()
     }
-    #[op]
+    #[op(coerce)]
     pub fn sinh(x: f64) -> f64 {
         x.sinh()
     }
-    #[op]
+    #[op(coerce)]
     pub fn cos(x: f64) -> f64 {
         x.cos()
     }
-    #[op]
+    #[op(coerce)]
     pub fn cosh(x: f64) -> f64 {
         x.cosh()
     }
-    #[op]
+    #[op(coerce)]
     pub fn tan(x: f64) -> f64 {
         x.tan()
     }
-    #[op]
+    #[op(coerce)]
     pub fn tanh(x: f64) -> f64 {
         x.tanh()
     }
-    #[op]
+    #[op(coerce)]
     pub fn asin(x: f64) -> f64 {
         x.asin()
     }
-    #[op]
+    #[op(coerce)]
     pub fn acos(x: f64) -> f64 {
         x.acos()
     }
-    #[op]
+    #[op(coerce)]
     pub fn atan(x: f64) -> f64 {
         x.atan()
     }
-    #[op]
+    #[op(coerce)]
     pub fn atan2(y: f64, x: f64) -> f64 {
         y.atan2(x)
     }
-    #[op]
+    #[op(coerce)]
     pub fn ceil(x: f64) -> f64 {
         x.ceil()
     }
-    #[op]
+    #[op(coerce)]
     pub fn floor(x: f64) -> f64 {
         x.floor()
     }
-    #[op]
+    #[op(coerce)]
     pub fn fmod(a: f64, b: f64) -> f64 {
         a % b
     }
-    #[op]
+    #[op(coerce)]
     pub fn modf(x: f64) -> (f64, f64) {
         if x.is_infinite() {
             return (x, 0.0f64.copysign(x));
@@ -229,15 +229,15 @@ pub mod math {
         let ip = x.trunc();
         (ip, x - ip)
     }
-    #[op]
+    #[op(coerce)]
     pub fn sqrt(x: f64) -> f64 {
         x.sqrt()
     }
-    #[op]
+    #[op(coerce)]
     pub fn pow(a: f64, b: f64) -> f64 {
         a.powf(b)
     }
-    #[op]
+    #[op(coerce)]
     pub fn log(x: f64, base: Option<f64>) -> f64 {
         match base {
             None => x.ln(),
@@ -246,41 +246,41 @@ pub mod math {
             Some(b) => x.ln() / b.ln(),
         }
     }
-    #[op]
+    #[op(coerce)]
     pub fn log10(x: f64) -> f64 {
         x.log10()
     }
-    #[op]
+    #[op(coerce)]
     pub fn exp(x: f64) -> f64 {
         x.exp()
     }
-    #[op]
+    #[op(coerce)]
     pub fn deg(x: f64) -> f64 {
         x / (std::f64::consts::PI / 180.0)
     }
-    #[op]
+    #[op(coerce)]
     pub fn rad(x: f64) -> f64 {
         x * (std::f64::consts::PI / 180.0)
     }
-    #[op]
+    #[op(coerce)]
     pub fn frexp(x: f64) -> (f64, f64) {
         let (m, e) = super::frexp(x);
         (m, e as f64)
     }
-    #[op]
+    #[op(coerce)]
     pub fn ldexp(x: f64, e: i32) -> f64 {
         super::ldexp(x, e)
     }
-    #[op]
+    #[op(coerce)]
     pub fn min(x: f64, #[varargs] rest: &[Value]) -> LResult<f64> {
         min_max(x, rest, "min", |d, r| d < r)
     }
-    #[op]
+    #[op(coerce)]
     pub fn max(x: f64, #[varargs] rest: &[Value]) -> LResult<f64> {
         min_max(x, rest, "max", |d, r| d > r)
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn random(rt: &mut LuauCtx, #[varargs] args: &[Value]) -> LResult<f64> {
         let state = &mut rt.rng.0;
         let int = |v: &Value, n: usize| -> LResult<i32> {
@@ -317,18 +317,18 @@ pub mod math {
         }
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn randomseed(rt: &mut LuauCtx, seed: i32) {
         super::seed(rt, seed as i64 as u64);
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn noise(x: f64, y: Option<f64>, z: Option<f64>) -> f64 {
         let (x, y, z) = (x % 256.0, y.unwrap_or(0.0) % 256.0, z.unwrap_or(0.0) % 256.0);
         perlin(x as f32, y as f32, z as f32) as f64
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn clamp(v: f64, min: f64, max: f64) -> LResult<f64> {
         if min.partial_cmp(&max).is_none_or(|o| o.is_gt()) {
             return Err(LuauError::rt(
@@ -339,7 +339,7 @@ pub mod math {
         Ok(if r > max { max } else { r })
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn sign(v: f64) -> f64 {
         if v > 0.0 {
             1.0
@@ -350,17 +350,17 @@ pub mod math {
         }
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn round(v: f64) -> f64 {
         v.round()
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn map(x: f64, inmin: f64, inmax: f64, outmin: f64, outmax: f64) -> f64 {
         outmin + (x - inmin) * (outmax - outmin) / (inmax - inmin)
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn lerp(a: f64, b: f64, t: f64) -> f64 {
         if t == 1.0 {
             b
@@ -369,15 +369,15 @@ pub mod math {
         }
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn isnan(x: f64) -> bool {
         x.is_nan()
     }
-    #[op]
+    #[op(coerce)]
     pub fn isinf(x: f64) -> bool {
         x.is_infinite()
     }
-    #[op]
+    #[op(coerce)]
     pub fn isfinite(x: f64) -> bool {
         x.is_finite()
     }

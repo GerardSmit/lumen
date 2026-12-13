@@ -110,7 +110,7 @@ fn resolve(rt: &Runtime, name: &str) -> Option<std::path::PathBuf> {
 pub mod env {
     use super::*;
 
-    #[op]
+    #[op(coerce)]
     pub fn getfenv(rt: &mut LuauCtx, f: Option<Value>) -> LResult<Value> {
         let env = match target(rt, f, "getfenv")? {
             Target::Thread => rt.globals.clone(),
@@ -124,7 +124,7 @@ pub mod env {
         Ok(Value::Table(env))
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn setfenv(rt: &mut LuauCtx, f: Value, t: TableArg) -> LResult<Value> {
         table_mut(&t.0).safeenv = false;
         match target(rt, Some(f), "setfenv")? {
@@ -148,7 +148,7 @@ pub mod env {
         }
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn loadstring(rt: &mut LuauCtx, s: &[u8], chunkname: Option<String>) -> Multi {
         let name = chunkname.unwrap_or_else(|| String::from_utf8_lossy(s).into_owned());
         Multi(match rt.load(s, &name) {
@@ -157,8 +157,11 @@ pub mod env {
         })
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn require(rt: &mut LuauCtx, name: String) -> LResult<Value> {
+        if let Some(m) = crate::bind::native_module(rt, &name) {
+            return Ok(m);
+        }
         let Some(path) = resolve(rt, &name) else {
             return Err(LuauError::rt(format!("error requiring module '{name}': not found")));
         };
@@ -187,7 +190,7 @@ pub mod env {
         Ok(v)
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn collectgarbage(rt: &mut LuauCtx, opt: Option<String>, arg: Option<f64>) -> LResult<Value> {
         gc_option(rt, opt.as_deref().unwrap_or("collect"), arg.unwrap_or(0.0))
     }

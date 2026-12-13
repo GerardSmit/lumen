@@ -388,7 +388,7 @@ int_ret!(i8, u8, i16, u16, i32, u32, i64, u64, isize, usize, i128);
 impl<H: Host> IntoRet<H> for BigInt {
     const MAY_RUN: bool = false;
     fn into_ret(self, ctx: &mut H::Ctx) -> Result<H::Value, H::Error> {
-        Ok(H::from_bigint(ctx, self))
+        H::from_bigint(ctx, self)
     }
 }
 
@@ -591,6 +591,9 @@ impl<H: Host, T: Class, R: CtorRet<H, T>, E: IntoError<H>> CtorRet<H, T> for Res
 
 impl<H: Host> IntoError<H> for NativeError {
     fn into_error(self, ctx: &mut H::Ctx) -> H::Error {
+        if let Some(e) = crate::callback::take_pending::<H>(&self) {
+            return e;
+        }
         H::error(ctx, self)
     }
 }

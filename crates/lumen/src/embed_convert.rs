@@ -1637,6 +1637,7 @@ fn bind_slots<'c>(cx: &'c ArgCx<'_>, slots: &mut [Option<&'c Value>]) -> Result<
 
 impl Host for JsHost {
     const NAME: &'static str = "js";
+    type Tag = lumen_bind::hosts::Js;
     type Value = Value;
     type Error = Value;
     type Ctx = Interp;
@@ -1884,8 +1885,8 @@ impl Host for JsHost {
         }
     }
 
-    fn from_bigint(_: &mut Interp, n: BigInt) -> Value {
-        Value::BigInt(n)
+    fn from_bigint(_: &mut Interp, n: BigInt) -> Result<Value, Value> {
+        Ok(Value::BigInt(n))
     }
 
     #[inline]
@@ -2144,6 +2145,37 @@ impl SpawnHost for JsHost {
             let p = d.promise();
             ctx.reject_promise(&p, e);
             Ok(p)
+        })
+    }
+}
+
+impl lumen_bind::CallHost for JsHost {
+    fn check_callable(cx: &ArgCx<'_>, v: &Value, at: Slot) -> Result<(), Value> {
+        if v.is_callable() {
+            Ok(())
+        } else {
+            Err(cx.type_error(at, "must be a function"))
+        }
+    }
+
+    fn call_value(ctx: &mut Interp, f: &Value, args: Vec<Value>) -> Result<Value, Value> {
+        ctx.invoke(f.clone(), Value::Undefined, &args)
+    }
+
+    fn to_data(ctx: &mut Interp, v: &Value) -> Result<Data, Value> {
+        Ok(match v {
+            Value::Undefined | Value::Null | Value::Empty => Data::None,
+            Value::Bool(b) => Data::Bool(*b),
+            Value::Num(n) => Data::Float(*n),
+            Value::Str(s) => Data::Str(s.as_str().to_owned()),
+            Value::BigInt(b) => match b.to_i64() {
+                Some(n) => Data::Int(n),
+                None => return Err(ctx.make_error("RangeError", "BigInt result out of range")),
+            },
+            _ => match ctx.typed_array_bytes(v) {
+                Some(b) => Data::Bytes(b),
+                None => return Err(ctx.make_error("TypeError", "callback result is not a primitive or a byte array")),
+            },
         })
     }
 }
@@ -4479,6 +4511,9 @@ fn class_entry_erased(i: &mut Interp, ty: TypeId, ops: &ClassOps) -> (Value, Gc)
         _ if named_hooks.is_some() => Some((no_indexed_item as NativeFn, no_indexed_length as NativeFn, None)),
         _ => None,
     };
+    let indexed = indexed_entries.is_some();
+    let has_str = members.iter().any(|m| m.desc.role == Role::Proto("str"));
+    let mut has_value_of = false;
     if let Some((item, length, setter)) = indexed_entries {
         if !i.host_state.has::<IndexedClasses>() {
             i.host_state.put(IndexedClasses::default());
@@ -4578,7 +4613,9 @@ fn class_entry_erased(i: &mut Interp, ty: TypeId, ops: &ClassOps) -> (Value, Gc)
         let installed = !named_hook
             && match d.role {
                 Role::Constructor | Role::Function => false,
-                Role::Proto(p) => matches!(p, "iter" | "next" | "str" | "len"),
+                // The indexed handler serves these.
+                Role::Proto("getitem" | "setitem" | "indexof") => !indexed,
+                Role::Proto("float" | "int" | "index") => !std::mem::replace(&mut has_value_of, true),
                 _ => true,
             };
         if !installed {
@@ -4634,6 +4671,36 @@ fn class_entry_erased(i: &mut Interp, ty: TypeId, ops: &ClassOps) -> (Value, Gc)
                         .props
                         .insert(key, Property::builtin(Value::Obj(f)));
                 }
+            }
+            Role::Proto("repr") => {
+                let key = symbol_for_key(i, "nodejs.util.inspect.custom");
+                let f = i.make_native("[nodejs.util.inspect.custom]", 0, m.entry);
+                proto.borrow_mut().props.insert(key, Property::builtin(Value::Obj(f)));
+                if !has_str {
+                    i.def_method(&proto, "toString", 0, m.entry);
+                }
+            }
+            Role::Proto("float" | "int" | "index") => {
+                i.def_method(&proto, "valueOf", 0, m.entry);
+            }
+            Role::Proto(p @ ("aiter" | "exit")) => {
+                let (symbol, label) = if p == "aiter" {
+                    ("asyncIterator", "[Symbol.asyncIterator]")
+                } else {
+                    ("dispose", "[Symbol.dispose]")
+                };
+                let f = i.make_native(label, 0, m.entry);
+                if let Some(key) = crate::builtins::well_known_key(i, symbol) {
+                    proto.borrow_mut().props.insert(key, Property::builtin(Value::Obj(f)));
+                }
+                if p == "exit" {
+                    i.def_method(&proto, &js, d.min_pos as usize, m.entry);
+                }
+            }
+            // No JS mechanism (operators, hashing, truthiness, calls): an ordinary method under
+            // the derived name.
+            Role::Proto(p) if !matches!(p, "len") => {
+                i.def_method(&proto, &js, d.min_pos as usize, m.entry);
             }
             Role::Getter if d.hint("js", "symbol_for").is_some() => {
                 let description = d.hint("js", "symbol_for").unwrap_or_default();

@@ -233,7 +233,7 @@ fn protected(t: &Gc<Obj>) -> bool {
 pub mod table_lib {
     use super::*;
 
-    #[op]
+    #[op(coerce)]
     pub fn foreachi(rt: &mut LuauCtx, t: TableArg, f: FuncArg) -> LResult<Value> {
         let n = len(&t.0);
         for i in 1..=n {
@@ -247,7 +247,7 @@ pub mod table_lib {
         Ok(Value::Nil)
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn foreach(rt: &mut LuauCtx, t: TableArg, f: FuncArg) -> LResult<Value> {
         let mut k = Value::Nil;
         loop {
@@ -264,12 +264,12 @@ pub mod table_lib {
         }
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn getn(t: TableArg) -> f64 {
         len(&t.0) as f64
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn maxn(t: TableArg) -> f64 {
         let mut max = 0.0f64;
         for (k, v) in table(&t.0).entries() {
@@ -282,7 +282,7 @@ pub mod table_lib {
         max
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn insert(t: TableArg, #[varargs] args: &[Value]) -> LResult<()> {
         let n = len(&t.0);
         let (pos, v) = match args {
@@ -304,7 +304,7 @@ pub mod table_lib {
         seti(&t.0, pos, v)
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn remove(t: TableArg, pos: Option<i32>) -> LResult<Multi> {
         let n = len(&t.0);
         let pos = pos.map_or(n, |p| p as i64);
@@ -317,7 +317,7 @@ pub mod table_lib {
         Ok(Multi(vec![v]))
     }
 
-    #[op(name = "move")]
+    #[op(coerce, name = "move")]
     pub fn move_(a1: TableArg, f: i32, e: i32, t: i32, a2: Option<Value>) -> LResult<Value> {
         let dst = match a2 {
             None => a1.0.clone(),
@@ -351,7 +351,7 @@ pub mod table_lib {
         Ok(Value::Table(dst))
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn concat(
         rt: &mut LuauCtx,
         t: TableArg,
@@ -374,19 +374,19 @@ pub mod table_lib {
         Ok(ByteStr::from(out))
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn pack(#[varargs] args: &[Value]) -> Value {
         let mut t = Table::from_array(args.to_vec());
         t.set_str("n", Value::Num(args.len() as f64));
         new_table(t)
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn unpack(rt: &mut LuauCtx, t: TableArg, i: Option<i32>, j: Option<i32>) -> LResult<Multi> {
         unpack_range(rt, &t.0, i, j)
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn sort(rt: &mut LuauCtx, t: TableArg, comp: Option<Value>) -> LResult<()> {
         let n = len(&t.0);
         if table(&t.0).readonly {
@@ -418,7 +418,7 @@ pub mod table_lib {
         Ok(())
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn create(rt: &mut LuauCtx, size: i32, v: Option<Value>) -> LResult<Value> {
         if size < 0 {
             return Err(LuauError::rt("invalid argument #1 to 'create' (size out of range)"));
@@ -430,7 +430,7 @@ pub mod table_lib {
         })
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn find(rt: &mut LuauCtx, t: TableArg, needle: AnyArg, init: Option<i32>) -> LResult<Value> {
         let init = init.unwrap_or(1) as i64;
         if init < 1 {
@@ -452,7 +452,7 @@ pub mod table_lib {
         }
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn clear(t: TableArg) -> LResult<()> {
         let mut tb = table_mut(&t.0);
         if tb.readonly {
@@ -462,7 +462,7 @@ pub mod table_lib {
         Ok(())
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn freeze(t: TableArg) -> LResult<Value> {
         if table(&t.0).readonly {
             return Err(LuauError::rt("invalid argument #1 to 'freeze' (table is already frozen)"));
@@ -474,12 +474,12 @@ pub mod table_lib {
         Ok(Value::Table(t.0))
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn isfrozen(t: TableArg) -> bool {
         table(&t.0).readonly
     }
 
-    #[op]
+    #[op(coerce)]
     pub fn clone(t: TableArg) -> LResult<Value> {
         if protected(&t.0) {
             return Err(LuauError::rt("invalid argument #1 to 'clone' (table has a protected metatable)"));
