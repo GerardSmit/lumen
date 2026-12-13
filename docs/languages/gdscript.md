@@ -77,10 +77,10 @@ need the engine class library (nodes and the scene tree, `FileAccess`, `JSON`, `
 
 - The engine: scene tree, `Node` subclasses beyond the stub, resources, singletons (`OS`,
   `Engine`, `Time`, ...), `GDScript` script objects and reflection over them.
-- Several analyzer warnings (unused parameters, signals and private members, confusable
-  identifiers, unassigned variables, `MISSING_AWAIT`, ...) and some analyzer errors (abstract
+- Several analyzer warnings (confusable identifiers and local usage, unassigned variables,
+  `MISSING_AWAIT`, `INT_AS_ENUM_WITHOUT_MATCH`, ...) and some analyzer errors (abstract
   method checks, signature compatibility with native parents, `@export` type checks).
-- `Callable.create`, `is_instance_of`, `print_debug`, `type_convert`, `Expression`, `RegEx`.
+- `Callable.create`, `Vector2.from_angle`, `print_debug`, `type_convert`, `Expression`, `RegEx`.
 
 ## Performance
 
