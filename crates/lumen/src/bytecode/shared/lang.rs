@@ -190,8 +190,9 @@ impl Lang for JsLang {
             }
             ext::TO_KEY => return ExtJit::Pass { reg: a, tags: 1 << 4 | 1 << 6, // Num, Str
                 writes: range(a, 1) },
-            ext::LOAD_LOCAL | ext::LOAD_NAME => range(a, 1),
-            ext::LOAD_NAME_CALL => range(a, 2),
+            ext::LOAD_LOCAL => range(a, 1),
+            ext::LOAD_NAME => return ExtJit::Leaf { writes: range(a, 1), leaf: super::ext::name_leaf },
+            ext::LOAD_NAME_CALL => return ExtJit::Leaf { writes: range(a, 2), leaf: super::ext::name_leaf },
             ext::STORE_NAME => range(a, 1),
             op if (ext::BIT..ext::BIT_END).contains(&op) => {
                 const OPS: [Int32Op; 6] = [Int32Op::And, Int32Op::Or, Int32Op::Xor, Int32Op::Shl, Int32Op::Shr, Int32Op::UShr];

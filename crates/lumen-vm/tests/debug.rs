@@ -236,10 +236,8 @@ fn exception_events() {
     assert_eq!(kinds(&log.borrow()), vec![s("exc \"boom\" true", "thrower", 7)]);
 }
 
-#[test]
-fn pause_stops_a_running_loop() {
-    let mut toy = Toy::default();
-    // `function(n) local s = 0; for i = 1, n do s = s + i end; return s end` with lines.
+/// `function(n) local s = 0; for i = 1, n do s = s + i end; return s end` with lines.
+fn sum_lines() -> Rc<Proto<Toy>> {
     let mut b = Builder::<Toy>::new("sum", 1, false);
     b.line(1);
     b.load_int(1, 0).unwrap();
@@ -255,11 +253,39 @@ fn pause_stops_a_running_loop() {
     b.here(exit).unwrap();
     b.line(3);
     b.abc(Op::Return, 1, 2, 0);
-    let p = build(b);
+    build(b)
+}
+
+#[test]
+fn pause_stops_a_running_loop() {
+    let mut toy = Toy::default();
+    let p = sum_lines();
     let log = attach(&mut toy, &[]);
     debug::loaded(&mut toy, &p);
     toy.debug.pause_handle().pause();
     assert_eq!(run_fn(&mut toy, func(p), &[num(100000.0)]).unwrap(), vec![num(5000050000.0)]);
+    let l = log.borrow();
+    assert_eq!(l.len(), 1);
+    assert_eq!(l[0].0, "pause");
+}
+
+/// A pause reaches a loop running in native code through the thread's attention word: the loop
+/// exits at its header and the interpreter's next backedge moves it onto its twin.
+#[test]
+fn pause_stops_a_native_loop() {
+    let mut toy = Toy::default();
+    toy.jit = ToyJit(jit::JitMode::Eager);
+    let p = sum_lines();
+    let f = func(p.clone());
+    assert_eq!(run_fn(&mut toy, f.clone(), &[num(10.0)]).unwrap(), vec![num(55.0)]);
+    assert!(p.jit.has_code());
+    let log = attach(&mut toy, &[]);
+    debug::loaded(&mut toy, &p);
+    toy.debug.pause_handle().pause();
+    let mut th = Thread::new();
+    th.request_attention(debug::attn::DEBUG);
+    let r = call(&mut toy, &mut th, f, &[num(100000.0)]).unwrap();
+    assert_eq!(th.rets(r), &[num(5000050000.0)]);
     let l = log.borrow();
     assert_eq!(l.len(), 1);
     assert_eq!(l[0].0, "pause");

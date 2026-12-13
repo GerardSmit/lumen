@@ -13,7 +13,7 @@ use super::insn::{a_of, b_of, c_of, d_of, e_of, op_of, Insn};
 use super::jit::{self, JitMode, Outcome};
 use super::lang::{CallOther, Callee, ExtCtx, ExtFlow, IterStep, NativeCall, NativeRet, Site, VmError};
 use super::op::{ArithOp, CmpOp, Op, CMP_NEGATE, EXT_BASE};
-use super::debug::{on_break, poll, BreakFlow, BREAK};
+use super::debug::{attn, on_break, poll, BreakFlow, BREAK};
 use super::step;
 use super::thread::{Frame, Thread};
 use super::{Closure, Lang, Proto};
@@ -173,6 +173,7 @@ fn overflow<L: Lang>(lang: &mut L) -> L::Value {
 #[inline(never)]
 fn safepoint<L: Lang>(lang: &mut L, th: &mut Thread<L>, pc: usize) -> Result<(), L::Value> {
     step::slow_entry(th, pc);
+    th.attention &= !attn::POLL;
     lang.safepoint(th)
 }
 
@@ -552,7 +553,7 @@ fn dispatch_loop<L: Lang>(
                             load!();
                             continue;
                         }
-                        if L::SAFEPOINTS {
+                        if L::SAFEPOINTS || th.attention & attn::POLL != 0 {
                             // Already at the loop header, which may be pc 0: blame the header, not the
                             // instruction before the pc as `tri!` does.
                             if let Err(e) = safepoint(lang, th, pc!()) {
@@ -566,6 +567,19 @@ fn dispatch_loop<L: Lang>(
                         } else {
                             reload!();
                         }
+                    } else if th.attention != 0 {
+                        save!(pc!());
+                        if poll(lang, th) {
+                            load!();
+                            continue;
+                        }
+                        if th.attention & attn::POLL != 0 {
+                            if let Err(e) = safepoint(lang, th, pc!()) {
+                                pending = Some((e, (*proto!()).insn_start(pc!()), true));
+                                continue 'outer;
+                            }
+                        }
+                        reload!();
                     }
                 };
             }

@@ -156,6 +156,8 @@ pub struct Toy {
     pub hot_entries: u32,
     pub hot_backedges: u32,
     pub global_misses: u32,
+    /// `Lang::safepoint` calls.
+    pub safepoints: u32,
     pub jit: ToyJit,
     pub debug: lumen_vm::bytecode::debug::DebugSlot<Toy>,
 }
@@ -655,6 +657,11 @@ impl Lang for Toy {
 
     fn frame_pool(&mut self) -> Option<&mut FramePool<Value>> {
         Some(&mut self.pool)
+    }
+
+    fn safepoint(&mut self, _: &mut Thread<Self>) -> Result<(), Value> {
+        self.safepoints += 1;
+        Ok(())
     }
 }
 

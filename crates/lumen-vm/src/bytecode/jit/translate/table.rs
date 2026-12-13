@@ -88,7 +88,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// integral value, minus the array's base key (else to `slow`).
     fn array_index(&mut self, r: usize, base: i64, slow: Block) -> V {
         let b = self.i64c(base);
-        match (self.vars[r], self.kind(r)) {
+        match (self.var(r), self.kind(r)) {
             (Some(var), Kind::Int) => {
                 let i = self.fb.use_var(var);
                 self.fb.binary(BinaryOp::Isub, i, b)
@@ -329,7 +329,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let addr = self.element(&arr, h, idx, slow);
 
         let kind = self.kind(a);
-        let w = match (self.vars[a], kind) {
+        let w = match (self.var(a), kind) {
             (Some(var), Kind::Num) => {
                 let v = self.fb.use_var(var);
                 self.num_word(&arr, v)
@@ -543,7 +543,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let ent = self.field_entry(&fs, ic, h, insn.k(), slow);
         let o0 = self.fb.load(MemKind::I64, ent, fs.val);
         let o1 = self.fb.load(MemKind::I64, ent, fs.val + 8);
-        match (self.vars[a], self.kind(a)) {
+        match (self.var(a), self.kind(a)) {
             (Some(var), Kind::Num) => {
                 let v = self.fb.use_var(var);
                 self.fb.store(MemKind::F64, ent, v, fs.val + PAYLOAD);
@@ -654,7 +654,7 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// The `F64` number in register `r` (unboxed, or boxed with the number tag; else to `slow`).
     fn num_or(&mut self, r: usize, slow: Block) -> V {
-        match self.vars[r] {
+        match self.var(r) {
             Some(var) => self.fb.use_var(var),
             None => {
                 let t = self.tag(r);
