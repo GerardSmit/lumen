@@ -111,8 +111,17 @@ fn gdscript(_: &str, _: bool) -> Result<Vec<u8>, String> {
     Err("built without GDScript support".into())
 }
 
-fn python(path: &str, _native: bool) -> Result<Vec<u8>, String> {
-    Err(format!("{path}: Python AOT compilation is not implemented"))
+#[cfg(feature = "py")]
+fn python(path: &str, native: bool) -> Result<Vec<u8>, String> {
+    if native {
+        return Err(format!("{path}: Python native images are not implemented"));
+    }
+    lumen_py::vm::Interp::new().compile_image(path)
+}
+
+#[cfg(not(feature = "py"))]
+fn python(_: &str, _: bool) -> Result<Vec<u8>, String> {
+    Err("built without Python support".into())
 }
 
 /// Run an image embedded in a standalone executable when it belongs to a shared-VM language;
@@ -130,6 +139,12 @@ pub fn run_embedded(blob: &[u8], args: &[String]) -> Option<i32> {
         Language::JavaScript => None,
         #[cfg(feature = "luau")]
         Language::Luau => Some(lumen_luau::cli::run_image(blob, args)),
+        #[cfg(feature = "py")]
+        Language::Python => {
+            let mut it = lumen_py::vm::Interp::new();
+            it.set_argv(args);
+            Some(it.run_image(blob))
+        }
         #[cfg(feature = "gdscript")]
         Language::GDScript => Some(lumen_gdscript::cli::run_image(blob, Path::new("."))),
 
