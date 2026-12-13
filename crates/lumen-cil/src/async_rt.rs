@@ -331,11 +331,8 @@ impl Runtime {
     /// The process's unhandled exception, raised from where no caller can catch it.
     pub(crate) fn unhandled(&mut self, e: Value) {
         self.flush();
-        let msg = match &e {
-            Value::Str(s) => s.as_str().to_string(),
-            other => format!("{other:?}"),
-        };
-        (self.err_output)(&format!("Unhandled exception. {msg}\n"));
+        let text = self.unhandled_text(&e);
+        (self.err_output)(&format!("{text}\n"));
         std::process::exit(134);
     }
 }
