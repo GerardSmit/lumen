@@ -143,22 +143,24 @@ pub fn run_static_init(rt: &mut Runtime, class: &Value) {
     let (init, inner): (Option<Value>, Vec<Value>) = {
         let k = unsafe { class_ref(g) };
         let init = k.constants.get("@static_init").cloned();
-        let inner = k
-            .constants
-            .iter()
-            .filter(|(n, v)| matches!(v, Value::Class(c) if !n.starts_with('@') && unsafe { class_ref(c) }.outer.as_ref().is_some_and(|o| Gc::ptr_eq(o, g))))
-            .map(|(_, v)| v.clone())
-            .collect();
-        (init, inner)
+        (init, k.inner.iter().map(|c| Value::Class(c.clone())).collect())
     };
     if let Some(f) = init {
         let _ = rt.call_fn(&f, std::slice::from_ref(class));
     }
+    // Declaration order, except that a base initializes before the classes extending it.
+    let depth = |v: &Value| {
+        let Value::Class(c) = v else { return 0 };
+        let mut n = 0;
+        let mut b = unsafe { class_ref(c) }.base.clone();
+        while let Some(x) = b {
+            n += 1;
+            b = unsafe { class_ref(&x) }.base.clone();
+        }
+        n
+    };
     let mut inner = inner;
-    inner.sort_by_key(|v| match v {
-        Value::Class(c) => unsafe { class_ref(c) }.fields.len(),
-        _ => 0,
-    });
+    inner.sort_by_key(depth);
     for c in inner {
         run_static_init(rt, &c);
     }
@@ -387,6 +389,7 @@ impl<'r> Compiler<'r> {
                     let io = self.classes[iid].obj.clone();
                     if let ObjKind::Class(k) = &mut self.classes[id].obj.borrow_mut().kind {
                         k.constants.insert(iname.clone(), Value::Class(io.clone()));
+                        k.inner.push(io.clone());
                     }
                     self.classes[id].consts.insert(iname.clone(), ConstState::Done(Value::Class(io.clone()), TypeSpec::Meta(io)));
                     self.classes[id].declared.insert(iname, inner.line);

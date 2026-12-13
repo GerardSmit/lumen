@@ -73,6 +73,8 @@ pub struct ClassObj {
     pub init: Option<Value>,
     /// The class this one is declared in (inner classes).
     pub outer: Option<Gc<Obj>>,
+    /// Inner classes in declaration order.
+    pub inner: Vec<Gc<Obj>>,
     /// A host value class's operators and constructor live in its members.
     pub host: Option<Rc<crate::bind::HostClass>>,
     /// Native methods by name (native classes; inherited ones included).
@@ -109,6 +111,7 @@ impl ClassObj {
             signals,
             init: None,
             outer: None,
+            inner: Vec::new(),
             host: None,
             natives,
             instantiable: true,
