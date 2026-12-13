@@ -421,10 +421,23 @@ impl Runtime {
                 continue;
             };
             let md = self.ts.method(m);
-            let (owner, asm) = (md.owner, md.asm);
-            let params: Vec<String> = md.sig.params.iter().map(|p| clr_type_name(self, asm, p)).collect();
+            let (owner, asm, rid) = (md.owner, md.asm, md.rid);
+            let names = self.ts.universe.get(asm).param_names(rid);
+            let params: Vec<String> = md
+                .sig
+                .params
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let ty = clr_type_name(self, asm, p);
+                    match names.iter().find(|(seq, _)| *seq as usize == i + 1) {
+                        Some((_, n)) if !n.is_empty() => format!("{ty} {n}"),
+                        _ => ty,
+                    }
+                })
+                .collect();
             let name = md.name.to_string();
-            out.push_str(&format!("   at {}.{}({})", self.ts.ty(owner).name.replace('+', "+"), name, params.join(", ")));
+            out.push_str(&format!("   at {}.{}({})", self.ts.ty(owner).name, name, params.join(", ")));
         }
         out
     }
@@ -635,6 +648,25 @@ impl Runtime {
         }
     }
 
+    /// `Type: message` of an exception object without running managed code.
+    fn exception_summary(&mut self, v: &Value) -> String {
+        let name = Self::obj_type(v).map(|t| self.ts.ty(t).name.to_string()).unwrap_or_default();
+        let message = match self.exc_layout().map(|l| Self::get_slot(v, l.message)) {
+            Some(Value::Str(s)) => s.as_str().to_string(),
+            _ => format!("Exception of type '{name}' was thrown."),
+        };
+        format!("{name}: {message}")
+    }
+
+    /// How a debugger shows a value: exceptions as `Type: message`, other objects by type.
+    pub fn debug_text(&mut self, v: &Value) -> String {
+        let Some(ty) = Self::obj_type(v) else { return format!("{v:?}") };
+        match self.exc_layout() {
+            Some(l) if self.is_subclass(ty, l.ty) => self.exception_summary(v),
+            _ => self.ts.ty(ty).name.to_string(),
+        }
+    }
+
     /// `Exception.ToString()` as managed code computes it, or a rendering of the same shape
     /// (`Type: message`, inner exception, stack trace) when that cannot run.
     pub(crate) fn exception_text(&mut self, v: &Value) -> String {
@@ -647,13 +679,7 @@ impl Runtime {
         if let Some(s) = self.call_instance_string(v, "ToString") {
             return s;
         }
-        let ty = Self::obj_type(v);
-        let name = ty.map(|t| self.ts.ty(t).name.to_string()).unwrap_or_default();
-        let message = match self.exc_layout().map(|l| Self::get_slot(v, l.message)) {
-            Some(Value::Str(s)) => s.as_str().to_string(),
-            _ => format!("Exception of type '{name}' was thrown."),
-        };
-        let mut s = format!("{name}: {message}");
+        let mut s = self.exception_summary(v);
         let frames = self.trace_frames(v);
         if !frames.is_empty() {
             s.push('\n');

@@ -391,7 +391,7 @@ impl Lang for Runtime {
     }
 
     fn debug_repr(&mut self, v: &Value) -> String {
-        format!("{v:?}")
+        self.debug_text(v)
     }
 
     fn vm_error(&mut self, e: VmError<'_, Value>) -> Value {

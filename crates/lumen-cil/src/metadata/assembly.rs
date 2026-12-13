@@ -219,6 +219,22 @@ impl Assembly {
         self.method_def(rid).map(|r| self.str(r.name)).unwrap_or("?")
     }
 
+    /// The names of the parameters of `MethodDef` `rid` by 1-based position (0 is the return
+    /// value); a parameter without a `Param` row has no entry.
+    pub fn param_names(&self, rid: u32) -> Vec<(u16, &'static str)> {
+        let Ok(row) = self.method_def(rid) else { return Vec::new() };
+        let start = row.param_list.get();
+        let end = if rid < self.method_count() {
+            self.method_def(rid + 1).map(|r| r.param_list.get()).unwrap_or(start)
+        } else {
+            self.rows::<cildec::tables::ParamRow>(TableId::Param) + 1
+        };
+        (start..end.max(start))
+            .filter_map(|p| self.md.tables().param(p).ok())
+            .map(|p| (p.sequence, self.str(p.name)))
+            .collect()
+    }
+
     /// The type that declares `MethodDef` `rid`.
     pub fn method_owner(&self, rid: u32) -> Option<u32> {
         let (mut lo, mut hi) = (1u32, self.type_def_count());
