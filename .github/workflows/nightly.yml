@@ -6,7 +6,7 @@ name: Nightly
 #                                harness downloads this and reads the commit from target_commitish)
 #   lumen-cli-<target-triple>  — the Node/Deno-style runtime (event loop, fetch, node: compat, …)
 #                                that users grab to actually run programs
-# from https://github.com/lucid-softworks/lumen/releases/download/nightly/<asset>.
+# from https://github.com/GerardSmit/lumen/releases/download/nightly/<asset>.
 on:
   schedule:
     - cron: '0 3 * * *'

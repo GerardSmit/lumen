@@ -8,7 +8,7 @@ implementation — a scanner reading a ~3 MB source one `charCodeAt` at a time, 
 `slice`d out by the thousand, and the transformed source rebuilt through repeated string
 concatenation.
 
-That made it a perfect stress test: [issue #12](https://github.com/lucid-softworks/lumen/issues/12)
+That made it a perfect stress test: [issue #12](https://github.com/GerardSmit/lumen/issues/12)
 reported the benchmark below taking **55.8 minutes** on lumen.
 
 ## Running it

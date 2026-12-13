@@ -3,14 +3,14 @@
 # lumen installer. Downloads the prebuilt `lumen` runtime CLI for this platform from the GitHub
 # `nightly` release and installs it to ~/.lumen/bin.
 #
-#   curl -fsSL https://raw.githubusercontent.com/lucid-softworks/lumen/main/scripts/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/GerardSmit/lumen/main/scripts/install.sh | bash
 #
 # Environment overrides:
 #   LUMEN_INSTALL   install prefix (default: $HOME/.lumen); the binary lands in $LUMEN_INSTALL/bin
 #   LUMEN_RELEASE   release tag to pull from (default: nightly)
 set -euo pipefail
 
-REPO="lucid-softworks/lumen"
+REPO="GerardSmit/lumen"
 RELEASE="${LUMEN_RELEASE:-nightly}"
 INSTALL_DIR="${LUMEN_INSTALL:-$HOME/.lumen}"
 BIN_DIR="$INSTALL_DIR/bin"

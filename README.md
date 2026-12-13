@@ -19,7 +19,7 @@ file-descriptor interoperability and does not use `tokio`, `mio`, `rustyline` or
 `unsafe` is concentrated in the object heap (`lumen-vm`), the inline-cache and JIT fast paths,
 and the N-API addon loader's `dlopen` bridge.
 
-Extracted from, and used by, the [lucid-softworks/browser](https://github.com/lucid-softworks/browser)
+Extracted from, and used by, the [GerardSmit/browser](https://github.com/GerardSmit/browser)
 engine as its JS backend (`backend-lumen`), with full git history.
 
 ## Languages and status
@@ -93,7 +93,7 @@ Grab a nightly prebuilt runtime on macOS arm64/x86_64 or Linux x86_64/arm64 (tag
 also publish Windows x86_64 binaries):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/lucid-softworks/lumen/main/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/GerardSmit/lumen/main/scripts/install.sh | bash
 ```
 
 It installs the `lumen` CLI to `~/.lumen/bin` from the rolling `nightly` release

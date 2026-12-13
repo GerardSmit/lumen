@@ -7,14 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.1.3](https://github.com/lucid-softworks/lumen/compare/v0.1.2...v0.1.3) - 2026-07-27
+## [0.1.3](https://github.com/GerardSmit/lumen/compare/v0.1.2...v0.1.3) - 2026-07-27
 
 ### Added
 
 - *(lumen)* add cross-platform JIT backends
 - *(bun)* back jsc diagnostics with lumen heap
 - *(bun)* implement bun:ffi via a libffi-free trampoline
-- default to JIT tier and add a CLI help menu ([#17](https://github.com/lucid-softworks/lumen/pull/17))
+- default to JIT tier and add a CLI help menu ([#17](https://github.com/GerardSmit/lumen/pull/17))
 - *(lumen)* inline DestructureGuard and cached-absence prop reads
 - *(lumen)* depth-1 name ICs through fresh activations
 - *(lumen)* home captured once-per-call block lexicals in the activation
@@ -127,7 +127,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(lumen)* Crypto 531 -> ~3,300, composite past 1,000 — chain hygiene, dense pad, global name IC, JIT-to-JIT fast call
 - *(lumen)* 10x NavierStokes (1,041 -> 11,222) — register chains, name IC, element templates, loop tier-up
 
-## [0.1.2](https://github.com/lucid-softworks/lumen/compare/v0.1.1...v0.1.2) - 2026-07-08
+## [0.1.2](https://github.com/GerardSmit/lumen/compare/v0.1.1...v0.1.2) - 2026-07-08
 
 ### Added
 
@@ -182,7 +182,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(lumen)* dense array elements + in-place local updates — 186 on v8-v7 (from 167)
 - *(lumen)* +44% on the classic V8 suite — string fast paths, cached hoisting, leaner hot loops
 
-## [0.1.1](https://github.com/lucid-softworks/lumen/compare/v0.1.0...v0.1.1) - 2026-07-05
+## [0.1.1](https://github.com/GerardSmit/lumen/compare/v0.1.0...v0.1.1) - 2026-07-05
 
 ### Other
 

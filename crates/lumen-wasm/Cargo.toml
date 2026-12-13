@@ -1,4 +1,4 @@
-# WebAssembly bindings for the playground (https://lucid-softworks.github.io/lumen/). Not published;
+# WebAssembly bindings for the playground (https://gerardsmit.github.io/lumen/). Not published;
 # built by .github/workflows/pages.yml with wasm-pack.
 [package]
 name = "lumen-wasm"

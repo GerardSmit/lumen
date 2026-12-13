@@ -1,7 +1,7 @@
 name: Pages
 
 # Builds the playground (the lumen engine compiled to WebAssembly + the static page in site/) and
-# deploys it to GitHub Pages on every push to main: https://lucid-softworks.github.io/lumen/
+# deploys it to GitHub Pages on every push to main: https://gerardsmit.github.io/lumen/
 on:
   workflow_dispatch:
 
