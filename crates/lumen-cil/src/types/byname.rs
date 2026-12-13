@@ -55,6 +55,13 @@ impl TypeSystem {
         })
     }
 
+    /// Whether field `f` carries a custom attribute whose type is named `attribute`.
+    pub fn field_has_attribute(&self, f: FieldId, attribute: &str) -> bool {
+        let fd = self.field(f);
+        let asm = self.universe.get(fd.asm);
+        asm.attribute_types(cildec::Token::new(cildec::TableId::Field, fd.rid)).into_iter().any(|t| self.token_type_name(fd.asm, t).is_some_and(|n| n == attribute))
+    }
+
     /// Whether method `m` carries a custom attribute whose type is named `attribute`.
     pub fn method_has_attribute(&self, m: MethodId, attribute: &str) -> bool {
         let md = self.method(m);

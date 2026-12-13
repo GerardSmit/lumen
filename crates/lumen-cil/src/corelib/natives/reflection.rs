@@ -336,6 +336,53 @@ pub mod reflection {
         Ok(())
     }
 
+    #[op(rename(cil = "override System.RuntimeType::Box/1"))]
+    pub fn box_value(rt: &mut CilCtx, this: Value, data: Addr) -> Result<Value, Value> {
+        let t = receiver(rt, &this)?;
+        let obj = rt.new_object(t)?;
+        let size = rt.ts.ty(t).obj.size.get() as usize;
+        let refs = rt.ts.ty(t).mt.ref_offsets().to_vec();
+        if let Some(o) = obj_of(&obj) {
+            // SAFETY: `data` addresses a value of type `t`, and the new box has room for one.
+            unsafe { crate::valuetypes::copy_value(o.body() as usize, data.0, size, &refs) };
+        }
+        Ok(obj)
+    }
+
+    #[op(rename(cil = "QCall!RuntimeTypeHandle_GetRuntimeTypeFromHandleSlow"))]
+    pub fn runtime_type_from_handle(rt: &mut CilCtx, handle: Addr, out: Addr) -> Result<(), Value> {
+        let t = type_of_mt(rt, handle.0)?;
+        let v = rt.type_object(t)?;
+        set_out(out, &v);
+        Ok(())
+    }
+
+    #[op(rename(cil = "QCall!Array_CreateInstance"))]
+    pub fn array_create_instance(rt: &mut CilCtx, q: Addr, rank: i32, lengths: Addr, bounds: Addr, from_array_type: i32, out: Addr) -> Result<(), Value> {
+        let t = qcall_type(rt, q)?;
+        let elem = if from_array_type != 0 {
+            match rt.ts.ty(t).element {
+                Some(e) => e,
+                None => return rt.bad_program("Array.CreateInstance of a type that is not an array"),
+            }
+        } else {
+            t
+        };
+        let rank = rank.max(1) as usize;
+        // SAFETY: the caller passes `rank` lengths and, when non-null, `rank` lower bounds.
+        let dims: Vec<i64> = (0..rank).map(|i| unsafe { mem::read::<i32>(lengths.0 + 4 * i) } as i64).collect();
+        let lows: Vec<i32> = if bounds.0 == 0 { vec![0; rank] } else { (0..rank).map(|i| unsafe { mem::read::<i32>(bounds.0 + 4 * i) }).collect() };
+        let arr = if rank == 1 && lows[0] == 0 {
+            rt.new_array_of(elem, dims[0])?
+        } else {
+            let r = rt.ts.array_type(elem, rank as u32);
+            let at = rt.lift(r)?;
+            rt.new_md_array(at, &dims, &lows)?
+        };
+        set_out(out, &arr);
+        Ok(())
+    }
+
     #[op(rename(cil = "QCall!String_Intern"))]
     pub fn string_intern(rt: &mut CilCtx, handle: Addr) -> Result<(), Value> {
         let s = slot_value(handle);

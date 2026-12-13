@@ -294,6 +294,19 @@ impl Assembly {
             .collect()
     }
 
+    /// The constructor and the value blob of every custom attribute attached to `parent`.
+    pub fn attribute_blobs(&self, parent: Token) -> Vec<(Token, Vec<u8>)> {
+        let tables = self.md.tables();
+        let Ok(rids) = tables.custom_attributes(parent) else { return Vec::new() };
+        rids.into_iter()
+            .filter_map(|rid| {
+                let row = tables.custom_attribute(rid).ok()?;
+                let blob = self.md.blobs().get(row.value).ok()?;
+                Some((row.constructor, blob.to_vec()))
+            })
+            .collect()
+    }
+
     /// The type of the constructor of every custom attribute attached to `parent`.
     pub fn attribute_types(&self, parent: Token) -> Vec<Token> {
         let tables = self.md.tables();

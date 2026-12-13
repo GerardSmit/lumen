@@ -128,6 +128,8 @@ struct Translator<'a> {
     /// The callvirt EqualityComparer<T>.Equals (instruction index) a preceding get_Default call was folded into.
     devirt_equals: Option<usize>,
     homes: Vec<Home>,
+    /// Struct locals a load copies instead of aliasing: the ones written more than once or through an address.
+    copy_locals: Vec<bool>,
     has_frame: bool,
     /// Registers that keep the base objects of interior pointers alive (see `pin`).
     pin_base: usize,
@@ -262,6 +264,7 @@ impl<'a> Translator<'a> {
             skip: 0,
             devirt_equals: None,
             homes: Vec::new(),
+            copy_locals: Vec::new(),
             has_frame: false,
             anchor: anchor as u8,
             pin_base,

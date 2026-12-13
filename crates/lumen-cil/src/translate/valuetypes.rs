@@ -33,18 +33,31 @@ pub(super) struct Scan {
     pub addr_locals: Vec<bool>,
     pub addr_args: Vec<bool>,
     pub mutated_args: Vec<bool>,
+    /// How many `stloc`s write each local.
+    pub stores: Vec<u32>,
     pub localloc: usize,
 }
 
 pub(super) fn scan(body: &IlBody, nargs: usize) -> Scan {
     let nlocals = body.locals.len();
-    let mut s = Scan { addr_locals: vec![false; nlocals], addr_args: vec![false; nargs], mutated_args: vec![false; nargs], localloc: 0 };
+    let mut s = Scan { addr_locals: vec![false; nlocals], addr_args: vec![false; nargs], mutated_args: vec![false; nargs], stores: vec![0; nlocals], localloc: 0 };
     for f in &body.insns {
         let ins = &f.instruction;
         let var = match ins.operand {
             Operand::Var(v) => v as usize,
             _ => usize::MAX,
         };
+        let short_store = match ins.opcode {
+            OpCode::Stloc0 => Some(0),
+            OpCode::Stloc1 => Some(1),
+            OpCode::Stloc2 => Some(2),
+            OpCode::Stloc3 => Some(3),
+            OpCode::Stloc | OpCode::StlocS => Some(var),
+            _ => None,
+        };
+        if let Some(l) = short_store.filter(|&l| l < nlocals) {
+            s.stores[l] += 1;
+        }
         match ins.opcode {
             OpCode::Ldloca | OpCode::LdlocaS if var < nlocals => s.addr_locals[var] = true,
             OpCode::Ldarga | OpCode::LdargaS if var < nargs => s.addr_args[var] = true,
@@ -201,6 +214,7 @@ impl Translator<'_> {
             homes.push(self.home_for(kind, Some(&ty), sc.addr_locals[l], false, false)?);
         }
         self.homes = homes;
+        self.copy_locals = (0..self.locals.len()).map(|l| sc.addr_locals[l] || sc.stores[l] > 1).collect();
         Ok(())
     }
 
@@ -284,7 +298,13 @@ impl Translator<'_> {
                 let dst = self.push_slot(kind)?;
                 self.ext2(extops::LDIND, dst, r, 0, st as u32);
             }
-            Home::Mem { ty: Some(_), .. } => self.push_alias(Kind::Val, r),
+            Home::Mem { ty: Some(t), .. } => {
+                let reused = idx < self.nargs || self.copy_locals.get(idx - self.nargs).copied().unwrap_or(false);
+                if reused && self.filter.is_none() {
+                    return self.push_copy_of(r, t);
+                }
+                self.push_alias(Kind::Val, r)
+            }
         }
         Ok(())
     }

@@ -38,7 +38,7 @@ fn field_aux(rt: &mut CilCtx, t: TypeId, name: &str) -> R<u32> {
     }
 }
 
-fn set_named(rt: &mut CilCtx, obj: &Value, t: TypeId, name: &str, v: Value) -> R<()> {
+pub(super) fn set_named(rt: &mut CilCtx, obj: &Value, t: TypeId, name: &str, v: Value) -> R<()> {
     let aux = field_aux(rt, t, name)?;
     if let Value::Obj(g) = obj {
         write_field(g, aux, &v);
@@ -84,15 +84,9 @@ fn signature(rt: &mut CilCtx, m: MethodId) -> R<(Vec<TypeId>, TypeId)> {
     }
 }
 
-fn type_display(rt: &CilCtx, t: TypeId) -> String {
+pub(super) fn type_display(rt: &CilCtx, t: TypeId) -> String {
     let full = crate::corelib::objects::clr_name(rt, t, true);
     crate::corelib::objects::simple_name(&full).to_string()
-}
-
-fn empty_array(rt: &mut CilCtx, elem: &'static str) -> R<Value> {
-    let t = rt.ts.known_type(elem);
-    let t = rt.lift(t)?;
-    rt.new_array_of(t, 0)
 }
 
 fn store_elems(arr: &Value, values: &[Value]) {
@@ -386,18 +380,24 @@ pub mod methodinfo {
     }
 
     #[op(rename(cil = "override System.Reflection.RuntimeMethodInfo::GetCustomAttributes/1"))]
-    pub fn custom_attributes_all(rt: &mut CilCtx, _this: Value, _inherit: i32) -> Result<Value, Value> {
-        empty_array(rt, "System.Object")
+    pub fn custom_attributes_all(rt: &mut CilCtx, this: Value, _inherit: i32) -> Result<Value, Value> {
+        let m = method_of(rt, &this)?;
+        crate::corelib::natives::attributes::method_attributes(rt, m, None)
     }
 
     #[op(rename(cil = "override System.Reflection.RuntimeMethodInfo::GetCustomAttributes/2"))]
-    pub fn custom_attributes_of(rt: &mut CilCtx, _this: Value, _attribute: Value, _inherit: i32) -> Result<Value, Value> {
-        empty_array(rt, "System.Object")
+    pub fn custom_attributes_of(rt: &mut CilCtx, this: Value, attribute: Value, _inherit: i32) -> Result<Value, Value> {
+        let m = method_of(rt, &this)?;
+        let Some(w) = rt.type_of_type_object(&attribute) else { return rt.null_ref() };
+        crate::corelib::natives::attributes::method_attributes(rt, m, Some(w))
     }
 
     #[op(rename(cil = "override System.Reflection.RuntimeMethodInfo::IsDefined/2"))]
-    pub fn is_defined(_this: Value, _attribute: Value, _inherit: i32) -> bool {
-        false
+    pub fn is_defined(rt: &mut CilCtx, this: Value, attribute: Value, _inherit: i32) -> Result<bool, Value> {
+        let m = method_of(rt, &this)?;
+        let Some(w) = rt.type_of_type_object(&attribute) else { return rt.null_ref() };
+        let found = crate::corelib::natives::attributes::method_attributes(rt, m, Some(w))?;
+        Ok(obj_of(&found).is_some_and(|o| o.len() > 0))
     }
 
     #[op(rename(cil = "override System.RuntimeType::GetMethodImplCommon/7"))]
