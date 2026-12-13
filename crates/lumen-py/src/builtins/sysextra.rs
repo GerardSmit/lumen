@@ -534,14 +534,11 @@ impl Interp {
 
 // ---- frames -------------------------------------------------------------------------------------
 
-// A frame object. While its frame runs it finds the frame on the interpreter stack by `serial`
-// (or inside its suspended generator); a frame that finished moves into `dead`, so `f_locals`,
-// `f_trace` and tracebacks keep working. Frames only known from a traceback entry keep the
-// snapshot fields alone.
+// A frame object. A traced frame that runs is read and written through `sh`; any other frame
+// object holds a snapshot in `dead`, so `f_locals`, `f_trace` and tracebacks keep working.
+// Frames only known from a traceback entry keep the snapshot fields alone.
 #[lumen_bind::class(name = "frame")]
 pub struct FrameObj {
-    serial: u64,
-    gen: Option<WeakObj>,
     dead: Option<Box<Frame>>,
     back: Option<Value>,
     code: Rc<Code>,
@@ -552,7 +549,6 @@ pub struct FrameObj {
     trace_lines: bool,
     trace_opcodes: bool,
     /// A traced shared frame this object reads and writes while it runs.
-    #[cfg(feature = "shared-loop")]
     sh: Option<crate::shared::trace::ShRef>,
 }
 
@@ -572,18 +568,9 @@ fn frame_lasti(fr: &Frame) -> i64 {
     }
 }
 
-/// The generator or coroutine whose body is the executing frame `v`, else `None`.
-pub fn frame_generator(it: &Interp, v: &Value) -> Option<Value> {
-    let live = crate::builtins::native::with_opaque::<FrameObj, _>(v, |f| f.running_at(it))?;
-    let owner = it.frames.get(live?)?.generator.as_ref()?.upgrade()?;
-    Some(Value::Obj(owner))
-}
-
 impl FrameObj {
     fn of(f: &Frame) -> FrameObj {
         FrameObj {
-            serial: f.serial,
-            gen: f.generator.clone(),
             dead: None,
             back: None,
             code: f.code.clone(),
@@ -593,33 +580,16 @@ impl FrameObj {
             trace: f.trace.clone(),
             trace_lines: f.trace_lines,
             trace_opcodes: f.trace_opcodes,
-            #[cfg(feature = "shared-loop")]
             sh: None,
         }
     }
 
     /// Reads the frame this object stands for, wherever it currently lives.
     fn peek<X>(&self, it: &Interp, f: impl FnOnce(&Frame) -> X) -> Option<X> {
-        #[cfg(feature = "shared-loop")]
         if let Some(r) = self.sh {
             if it.traced_live(r) {
                 if let Some(snap) = it.traced_snapshot(r.key) {
                     return Some(f(&snap));
-                }
-            }
-            return self.dead.as_deref().map(f);
-        }
-        if let Some(fr) = it.frames.iter().rev().find(|fr| fr.serial == self.serial) {
-            return Some(f(fr));
-        }
-        if let Some(g) = self.gen.as_ref().and_then(|g| g.upgrade()) {
-            if let Kind::Generator(gd) = &g.kind {
-                if let Ok(st) = gd.state.try_borrow() {
-                    if let Some(fr) = st.frame() {
-                        if fr.serial == self.serial {
-                            return Some(f(&**fr));
-                        }
-                    }
                 }
             }
         }
@@ -627,8 +597,6 @@ impl FrameObj {
     }
 
     fn poke<X>(&mut self, it: &mut Interp, f: impl FnOnce(&mut Frame) -> X) -> Option<X> {
-        let serial = self.serial;
-        #[cfg(feature = "shared-loop")]
         if let Some(r) = self.sh {
             if it.traced_live(r) {
                 if let Some(mut snap) = it.traced_snapshot(r.key) {
@@ -637,45 +605,12 @@ impl FrameObj {
                     return Some(x);
                 }
             }
-            return self.dead.as_deref_mut().map(f);
-        }
-        if let Some(fr) = it.frames.iter_mut().rev().find(|fr| fr.serial == serial) {
-            return Some(f(fr));
-        }
-        if let Some(g) = self.gen.as_ref().and_then(|g| g.upgrade()) {
-            if let Kind::Generator(gd) = &g.kind {
-                if let Ok(mut st) = gd.state.try_borrow_mut() {
-                    if let Some(fr) = st.frame_mut() {
-                        if fr.serial == serial {
-                            return Some(f(&mut **fr));
-                        }
-                    }
-                }
-            }
         }
         self.dead.as_deref_mut().map(f)
-    }
-
-    /// The position on the interpreter stack of the frame while it is running.
-    fn running_at(&self, it: &Interp) -> Option<usize> {
-        it.frames.iter().rposition(|fr| fr.serial == self.serial)
     }
 }
 
 impl Interp {
-    /// The frame object of the frame at `depth` on the stack, the same one every time.
-    pub fn frame_object(&mut self, depth: usize) -> Value {
-        if let Some(o) = &self.frames[depth].fobj {
-            return Value::Obj(o.clone());
-        }
-        let data = FrameObj::of(&self.frames[depth]);
-        let v = new_opaque(&self.types.frame.clone(), data);
-        if let Value::Obj(o) = &v {
-            self.frames[depth].fobj = Some(o.clone());
-        }
-        v
-    }
-
     /// `gi_frame` / `cr_frame` / `ag_frame` of a generator that is not finished.
     pub fn gen_frame_object(&mut self, g: &Obj) -> Value {
         let Kind::Generator(gd) = &g.kind else {
@@ -683,52 +618,13 @@ impl Interp {
         };
         if let Ok(mut st) = gd.state.try_borrow_mut() {
             if let Some(f) = st.frame_mut() {
-                #[cfg(feature = "shared-loop")]
-                if f.sh.is_some() {
-                    return self.shared_gen_frame_object(g, Some(f)).unwrap_or(Value::None);
-                }
-                if let Some(o) = &f.fobj {
-                    return Value::Obj(o.clone());
-                }
-                f.generator = Some(Obj::downgrade(g));
-                let v = new_opaque(&self.types.frame, FrameObj::of(f));
-                if let Value::Obj(o) = &v {
-                    f.fobj = Some(o.clone());
-                }
-                return v;
+                return self.shared_gen_frame_object(g, Some(f)).unwrap_or(Value::None);
             }
         }
-        let running = self.frames.iter().rposition(|f| {
-            f.generator
-                .as_ref()
-                .and_then(|w| w.upgrade())
-                .is_some_and(|x| Obj::ptr_eq(&x, g))
-        });
-        match running {
-            Some(d) => self.frame_object(d),
-            #[cfg(feature = "shared-loop")]
-            None => self.shared_gen_frame_object(g, None).unwrap_or(Value::None),
-            #[cfg(not(feature = "shared-loop"))]
-            None => Value::None,
-        }
+        self.shared_gen_frame_object(g, None).unwrap_or(Value::None)
     }
 
-    /// The innermost of `frames` (a suspended thread's stack, outermost first) as a snapshot
-    /// chained to its callers through `f_back`.
-    pub fn frame_chain_snapshot(&self, frames: &[Frame]) -> Value {
-        let mut back = None;
-        for f in frames {
-            let mut data = FrameObj::of(f);
-            data.serial = 0;
-            data.gen = None;
-            data.back = back;
-            back = Some(new_opaque(&self.types.frame, data));
-        }
-        back.unwrap_or(Value::None)
-    }
-
-    /// A frame object over a frame that is not on the legacy stack (a shared frame's
-    /// snapshot), chained to `back`.
+    /// A frame object over a snapshot of a frame, chained to `back`.
     pub fn snapshot_frame_object(&self, fr: Frame, back: Option<Value>) -> Value {
         let mut data = FrameObj::of(&fr);
         data.back = back;
@@ -738,8 +634,6 @@ impl Interp {
 
     pub fn dead_frame_object(&self, code: Rc<Code>, globals: Obj, line: u32, lasti: u32) -> Value {
         let data = FrameObj {
-            serial: 0,
-            gen: None,
             dead: None,
             back: None,
             code,
@@ -749,7 +643,6 @@ impl Interp {
             trace: None,
             trace_lines: true,
             trace_opcodes: false,
-            #[cfg(feature = "shared-loop")]
             sh: None,
         };
         new_opaque(&self.types.frame, data)
@@ -757,16 +650,13 @@ impl Interp {
 }
 
 /// A live frame object over traced shared frame `r` (`snap`: its state now).
-#[cfg(feature = "shared-loop")]
 pub fn live_shared_frame(it: &mut Interp, snap: Frame, r: crate::shared::trace::ShRef) -> Value {
     let mut data = FrameObj::of(&snap);
-    data.serial = 0;
     data.sh = Some(r);
     new_opaque(&it.types.frame.clone(), data)
 }
 
 /// Traced shared frame object `fo` lost its frame: it keeps `snap`.
-#[cfg(feature = "shared-loop")]
 pub fn bury_shared_frame(fo: &Obj, snap: Option<Frame>) {
     with_opaque::<FrameObj, _>(&Value::Obj(fo.clone()), move |d| {
         d.sh = None;
@@ -778,18 +668,6 @@ pub fn bury_shared_frame(fo: &Obj, snap: Option<Frame>) {
         }
     });
 }
-
-/// Moves a frame that left the stack into its frame object (`back` is the frame below it).
-pub fn bury_frame(mut frame: Frame, back: Option<Value>) {
-    let Some(fo) = frame.fobj.take() else { return };
-    with_opaque::<FrameObj, _>(&Value::Obj(fo), move |d| {
-        d.line = frame_line(&frame) as u32;
-        d.lasti = frame.pc.saturating_sub(1) as u32;
-        d.back = back;
-        d.dead = Some(Box::new(frame));
-    });
-}
-
 /// The code object a frame object runs.
 pub fn frame_code(frame: &Value) -> Option<Rc<Code>> {
     with_opaque::<FrameObj, _>(frame, |d| d.code.clone())
@@ -850,15 +728,12 @@ impl FrameObj {
         let Value::Int(line) = value else {
             return Err(it.value_error("lineno must be an integer"));
         };
-        #[cfg(feature = "shared-loop")]
         if let Some(r) = self.sh {
             if it.traced_live(r) {
                 return it.traced_set_lineno(r, *line);
             }
-            return Err(it.value_error("f_lineno can only be set by a trace function"));
         }
-        let at = self.running_at(it);
-        crate::jump::set_lineno(it, at, *line)
+        Err(it.value_error("f_lineno can only be set by a trace function"))
     }
 
     #[getter]
@@ -868,14 +743,10 @@ impl FrameObj {
 
     #[getter]
     fn f_back(&self, it: &mut Interp) -> Value {
-        #[cfg(feature = "shared-loop")]
         if let Some(r) = self.sh {
             if it.traced_live(r) {
                 return it.traced_back(r.key);
             }
-        }
-        if let Some(d) = self.running_at(it) {
-            return it.legacy_back(d);
         }
         self.back.clone().unwrap_or(Value::None)
     }
@@ -957,15 +828,7 @@ impl FrameObj {
     /// F.clear(): clear most references held by the frame
     #[method(hint(py(text_signature = "")))]
     fn clear(&mut self, it: &mut Interp) -> R<()> {
-        if self.running_at(it).is_some() {
-            return Err(it.new_exc_str("RuntimeError", "cannot clear an executing frame"));
-        }
-        if let Some(g) = self.gen.as_ref().and_then(|g| g.upgrade()) {
-            it.gen_close(&g)?;
-        }
         self.poke(it, |fr| {
-            fr.stack.clear();
-            fr.blocks.clear();
             fr.locals.iter_mut().for_each(|l| *l = None);
             fr.trace = None;
         });
@@ -1140,7 +1003,6 @@ impl CodeType {
             doc: c.doc.clone(),
             pyobj: Default::default(),
             info: Default::default(),
-            #[cfg(feature = "shared-loop")]
             shared: Default::default(),
         };
         let obj = Object::new(Kind::Code(Rc::new(code)));

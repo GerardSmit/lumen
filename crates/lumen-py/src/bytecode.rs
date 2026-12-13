@@ -221,7 +221,6 @@ pub struct Code {
     /// Facts about the instruction stream computed on first use (tracing).
     pub info: OnceCell<CodeInfo>,
     /// The prototype on the shared loop (made on first use).
-    #[cfg(feature = "shared-loop")]
     pub shared: crate::shared::CodeSlot,
 }
 
