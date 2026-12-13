@@ -967,9 +967,17 @@ impl Builder {
                     self.visit_expr(&k.value);
                 }
             }
-            ExprKind::JoinedStr(parts) => {
+            ExprKind::JoinedStr(parts) | ExprKind::TemplateStr(parts) => {
                 for p in parts {
                     self.visit_expr(p);
+                }
+            }
+            ExprKind::Interpolation {
+                value, format_spec, ..
+            } => {
+                self.visit_expr(value);
+                if let Some(f) = format_spec {
+                    self.visit_expr(f);
                 }
             }
             ExprKind::FormattedValue {

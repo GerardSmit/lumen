@@ -696,6 +696,30 @@ impl Conv<'_> {
                     pos,
                 )
             }
+            ExprKind::TemplateStr(values) => {
+                let values = self.exprs(values)?;
+                self.at("TemplateStr", vec![("values", values)], pos)
+            }
+            ExprKind::Interpolation {
+                value,
+                str,
+                conversion,
+                format_spec,
+            } => {
+                let value = self.expr(value)?;
+                let conversion = Value::Int(conversion.map_or(-1, |c| c as i64));
+                let format_spec = self.opt_expr(format_spec.as_deref())?;
+                self.at(
+                    "Interpolation",
+                    vec![
+                        ("value", value),
+                        ("str", Value::str(str)),
+                        ("conversion", conversion),
+                        ("format_spec", format_spec),
+                    ],
+                    pos,
+                )
+            }
             ExprKind::Constant(k) => self.constant(k, pos),
             ExprKind::Attribute { value, attr, ctx } => {
                 let value = self.expr(value)?;

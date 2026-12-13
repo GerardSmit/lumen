@@ -1,0 +1,15 @@
+t'{x!z}' -> t-string: invalid conversion character 'z': expected 's', 'r', or 'a'
+t'{x!}' -> t-string: missing conversion character
+t'abc' 'd' -> cannot mix t-string literals with string or bytes literals
+'d' t'abc' -> cannot mix t-string literals with string or bytes literals
+t'abc' f'd' -> cannot mix t-string literals with string or bytes literals
+f'd' t'abc' -> cannot mix t-string literals with string or bytes literals
+b'x' t'y' -> cannot mix t-string literals with string or bytes literals
+t'}' -> t-string: single '}' is not allowed
+t'{}' -> t-string: valid expression required before '}'
+t' -> unterminated t-string literal (detected at line 1)
+t''' -> unterminated triple-quoted t-string literal (detected at line 1)
+TemplateStr(values=[Constant(value='a'), Interpolation(value=Name(id='b', ctx=Load()), str='b', conversion=114, format_spec=JoinedStr(values=[Constant(value='>'), FormattedValue(value=Name(id='w', ctx=Load()), conversion=-1)])), Constant(value='cde='), Interpolation(value=Name(id='e', ctx=Load()), str='e', conversion=114)])
+t'a{b!r:>{w}}cde={e!r}'
+Template(strings=('a', 'cde=', ''), interpolations=(Interpolation(1, 'b', 'r', '>5'), Interpolation(2, 'e', 'r', '')))
+TemplateStr(values=[Interpolation(value=Name(id='x', ctx=Load()), str='x', conversion=-1, format_spec=JoinedStr(values=[FormattedValue(value=Name(id='y', ctx=Load()), conversion=-1)]))])

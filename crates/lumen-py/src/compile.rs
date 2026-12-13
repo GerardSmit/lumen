@@ -1535,6 +1535,10 @@ impl<'a> Compiler<'a> {
                     self.emit(Op::BuildString(1));
                 }
             }
+            ExprKind::TemplateStr(parts) => self.template_str(parts)?,
+            ExprKind::Interpolation { .. } => {
+                return self.err("interpolation outside a t-string", e.pos.line);
+            }
             ExprKind::FormattedValue {
                 value,
                 conversion,
@@ -1663,6 +1667,46 @@ impl<'a> Compiler<'a> {
             self.emit(Op::BuildMap(pending));
             self.emit(Op::DictUpdate(1));
         }
+        Ok(())
+    }
+
+    /// A t-string: its strings tuple (a constant), then one `Interpolation` per field, then the
+    /// template.
+    fn template_str(&mut self, parts: &'a [Expr]) -> CResult<()> {
+        let mut strings = vec![String::new()];
+        let mut fields = Vec::new();
+        for p in parts {
+            match &p.kind {
+                ExprKind::Constant(Constant::Str(s)) => strings.last_mut().unwrap().push_str(s),
+                ExprKind::Interpolation { .. } => {
+                    fields.push(p);
+                    strings.push(String::new());
+                }
+                _ => return self.err("bad t-string part", p.pos.line),
+            }
+        }
+        let strings = strings.iter().map(|s| Value::str(s)).collect();
+        self.load_const(Value::tuple(strings));
+        for f in &fields {
+            let ExprKind::Interpolation { value, str, conversion, format_spec } = &f.kind else {
+                unreachable!()
+            };
+            self.expr(value)?;
+            self.load_const(Value::str(str));
+            match conversion {
+                Some(c) => self.load_const(Value::str(c.encode_utf8(&mut [0; 4]))),
+                None => self.load_const(Value::None),
+            }
+            match format_spec {
+                Some(spec) => self.expr(spec)?,
+                None => self.load_const(Value::str("")),
+            }
+            self.u().line = f.pos.line;
+            self.emit(Op::BuildTuple(4));
+            self.emit(Op::CallIntrinsic1(INTRINSIC1_INTERPOLATION));
+        }
+        self.emit(Op::BuildTuple(fields.len() as u32));
+        self.emit(Op::CallIntrinsic2(INTRINSIC2_TEMPLATE));
         Ok(())
     }
 
