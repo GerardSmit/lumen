@@ -34,7 +34,7 @@ toml = "0.8"
 [features]
 # The languages the CLI runs. JavaScript is always built; `js` only names it.
 js = []
-py = ["dep:lumen-py"]
+py = ["dep:lumen-py", "lumen-dap/python"]
 luau = ["dep:lumen-luau", "lumen-dap/luau"]
 default = ["js", "py", "luau", "typed", "crypto-openssl", "crypto-apple", "crypto-cng", "crypto-rustcrypto"]
 # `lumen typed` analysis modes (the engine's typed-tier checker); `--strip` works without it.

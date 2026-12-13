@@ -1,8 +1,10 @@
-//! `sys.settrace`, `sys.setprofile` and `sys.monitoring` on the shared loop, through
-//! `lumen_vm::bytecode::instrument`: while any tool listens, calls run each function's trap
-//! twin, whose `TRACE` op sits before every legacy op (and before every `Return`). The trap
-//! reports the call event at pc 0 (nothing else branches there), line and instruction events,
-//! and the return event before a `Return`; `throw_at` reports exceptions, `frame_unwind`
+//! `sys.settrace`, `sys.setprofile` and `sys.monitoring` on the shared loop, on the debugging
+//! twins of `lumen_vm::bytecode::debug`: Python's trap op is `Lang::DEBUG_TRAP`, so a tracer, a
+//! debugger (`debug::Debugger`, `lumen-dap`) or both share one trap op and one twin per
+//! prototype. Python adds traps before every legacy op (`Lang::debug_trap_at`) for instruction
+//! events. While a tool listens, calls run the twin. The trap first delivers Python's events
+//! (call at pc 0, line and instruction events, return before a `Return`, with `f_lineno` jumps),
+//! then the generic debugger's (`debug::trap_op`). `throw_at` reports exceptions, `frame_unwind`
 //! (`Lang::UNWIND_HOOK`) the return-on-unwind, the generator driver resume and yield events.
 //! The events themselves are delivered by `crate::trace` exactly as for legacy frames.
 //!
@@ -14,7 +16,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use lumen_vm::bytecode::instrument::instrument;
+use lumen_vm::bytecode::debug;
 use lumen_vm::bytecode::insn::abc;
 use lumen_vm::bytecode::{ExtCtx, ExtFlow, Op, Proto, Site, EXT_BASE};
 
@@ -26,6 +28,8 @@ use crate::vm::Interp;
 
 /// The trap op.
 pub const TRACE: u8 = EXT_BASE + 119;
+/// Its instruction word (`Lang::DEBUG_TRAP`).
+pub const TRAP_WORD: u32 = abc(TRACE, 0, 0, 0);
 
 /// A shared frame: its thread and its index from the thread's bottom frame.
 pub type TKey = (usize, usize);
@@ -40,6 +44,10 @@ pub struct TState {
     pub fobj: Option<Obj>,
     /// `f_lineno` was assigned: the legacy op to continue at.
     pub jump: Option<usize>,
+    /// The call event is being delivered (`f_lineno` is the first line).
+    entry: bool,
+    /// A line event is being delivered: the legacy op the line starts at.
+    at_line: Option<usize>,
 }
 
 #[derive(Default)]
@@ -58,57 +66,60 @@ pub struct ShRef {
 }
 
 impl CodeSlot {
-    /// The trap twin of `code`'s prototype, made on first use.
+    /// The debugging twin of `code`'s prototype (`lumen_vm::bytecode::debug::twin`).
     pub fn twin(code: &Rc<Code>) -> Option<&PyProtoRef> {
         code.shared
             .twin
             .get_or_init(|| {
                 let p = CodeSlot::proto(code)?;
-                match make_twin(p) {
-                    Ok(t) => Some(Rc::new(t)),
-                    Err(e) => {
-                        super::log_fallback(code, &format!("no trap twin: {e}"));
-                        None
-                    }
+                let t = debug::twin(p);
+                if t.is_none() {
+                    super::log_fallback(code, "no trap twin");
                 }
+                t.map(|t| t.proto.clone())
             })
             .as_ref()
     }
 }
 
-fn trapped(d: &PyProto, p: &Proto<Interp>, pc: usize) -> bool {
-    pc == 0 || d.pcmap.get(pc) != d.pcmap.get(pc - 1) || p.insn(pc).is_some_and(|i| i.op() == Some(Op::Return))
+/// `Lang::debug_trap_at`: the twin also traps before every legacy op (instruction events) and
+/// at pc 0 (the call event; nothing else branches there).
+pub(super) fn trap_at(p: &Proto<Interp>, pc: usize) -> bool {
+    let d = &p.data;
+    pc == 0 || d.pcmap.get(pc) != d.pcmap.get(pc - 1)
 }
 
-fn make_twin(p: &Proto<Interp>) -> Result<Proto<Interp>, String> {
+fn trapped(p: &Proto<Interp>, pc: usize) -> bool {
+    trap_at(p, pc) || p.is_line_start(pc) || p.insn(pc).is_some_and(|i| matches!(i.op(), Some(Op::Return | Op::TailCall)))
+}
+
+/// `Lang::twin_data`.
+pub(super) fn twin_data(p: &Proto<Interp>, map: &[usize]) -> PyProto {
     let d = &p.data;
     let n = p.code.len();
-    instrument(p, abc(TRACE, 0, 0, 0), |pc, _| trapped(d, p, pc), |map| {
-        let len = map[n];
-        let mut pcmap = vec![0u32; len.max(1)];
-        let starts: Vec<usize> = (0..n).filter(|&s| map[s] != usize::MAX).collect();
-        for (k, &s) in starts.iter().enumerate() {
-            let end = starts.get(k + 1).map_or(len, |&e| map[e]);
-            for w in pcmap.iter_mut().take(end).skip(map[s]) {
-                *w = d.pcmap[s];
-            }
+    let len = map[n];
+    let mut pcmap = vec![0u32; len.max(1)];
+    let starts: Vec<usize> = (0..n).filter(|&s| map[s] != usize::MAX).collect();
+    for (k, &s) in starts.iter().enumerate() {
+        let end = starts.get(k + 1).map_or(len, |&e| map[e]);
+        for w in pcmap.iter_mut().take(end).skip(map[s]) {
+            *w = d.pcmap[s];
         }
-        let own = |pc: usize| (map[pc] + trapped(d, p, pc) as usize) as u32;
-        PyProto {
-            code: d.code.clone(),
-            pcmap: pcmap.into(),
-            inplace: d.inplace.iter().map(|&pc| own(pc as usize)).collect(),
-            nlocals: d.nlocals,
-            cell_base: d.cell_base,
-            ncells: d.ncells,
-            nconsts: d.nconsts,
-            dead: d.dead.iter().map(|&(pc, r)| (own(pc as usize), r)).collect(),
-            gen: d.gen,
-            ns_at: d.ns_at,
-            twin: true,
-        }
-    })
-    .map_err(|e| e.to_string())
+    }
+    let own = |pc: usize| (map[pc] + trapped(p, pc) as usize) as u32;
+    PyProto {
+        code: d.code.clone(),
+        pcmap: pcmap.into(),
+        inplace: d.inplace.iter().map(|&pc| own(pc as usize)).collect(),
+        nlocals: d.nlocals,
+        cell_base: d.cell_base,
+        ncells: d.ncells,
+        nconsts: d.nconsts,
+        dead: d.dead.iter().map(|&(pc, r)| (own(pc as usize), r)).collect(),
+        gen: d.gen,
+        ns_at: d.ns_at,
+        twin: true,
+    }
 }
 
 /// The key of the innermost frame of `th`.
@@ -117,8 +128,23 @@ fn top_key(th: &PyThread) -> TKey {
 }
 
 impl Interp {
-    /// The `TRACE` op.
+    /// The trap op: Python's tracer, then the generic debugger.
     pub(super) fn trace_trap(&mut self, th: &mut PyThread, cx: &ExtCtx<'_, Interp>) -> Result<ExtFlow<Value>, Value> {
+        if self.mon.active {
+            let saved = th.swap_top_pc(cx.pc + 1);
+            let r = self.py_trap(th, cx);
+            th.swap_top_pc(saved);
+            if let ExtFlow::Jump(to) = r? {
+                return Ok(ExtFlow::Jump(to));
+            }
+        }
+        if self.sh.debug.attached() {
+            return debug::trap_op(self, th, cx);
+        }
+        Ok(ExtFlow::Next)
+    }
+
+    fn py_trap(&mut self, th: &mut PyThread, cx: &ExtCtx<'_, Interp>) -> Result<ExtFlow<Value>, Value> {
         let key = top_key(th);
         let Some(code) = cx.proto.data.code.upgrade() else { return Ok(ExtFlow::Next) };
         let lpc = cx.proto.data.legacy_pc(cx.pc);
@@ -127,9 +153,13 @@ impl Interp {
             let serial = self.sh.tr.serial;
             self.sh.tr.map.insert(
                 key,
-                TState { serial, trace: None, lines: true, opcodes: false, prev_line: 0, prev_lpc: usize::MAX, fobj: None, jump: None },
+                TState { serial, trace: None, lines: true, opcodes: false, prev_line: 0, prev_lpc: usize::MAX, fobj: None, jump: None, entry: true, at_line: None },
             );
-            self.shared_event(key, ev::PY_START, &code, 0, vec![Value::Int(0)])?;
+            let r = self.shared_event(key, ev::PY_START, &code, 0, vec![Value::Int(0)]);
+            if let Some(st) = self.sh.tr.map.get_mut(&key) {
+                st.entry = false;
+            }
+            r?;
         }
         let Some(st) = self.sh.tr.map.get_mut(&key) else { return Ok(ExtFlow::Next) };
         let next_op = cx.proto.insn(cx.pc + 1).and_then(|i| i.op());
@@ -139,11 +169,26 @@ impl Interp {
             let events = self.events_for(&code);
             if events & ev::LINE != 0 {
                 let cur = code.line_at(lpc);
-                let candidate = code.info().line_starts.get(lpc).copied().unwrap_or(false);
+                // Legacy ops that translate to no instruction (constants, folded loads) have no
+                // trap: a line starting at one of them starts at the next trapped op.
+                let pm = &cx.proto.data.pcmap;
+                let first = match cx.pc.checked_sub(1).map(|p| pm[p] as usize) {
+                    Some(prev) if prev < lpc => prev + 1,
+                    Some(_) => lpc,
+                    None => 0,
+                };
+                let starts = &code.info().line_starts;
+                let start = (first..=lpc).rev().find(|&l| starts.get(l).copied().unwrap_or(false));
+                let candidate = start.is_some();
                 let st = self.sh.tr.map.get_mut(&key).expect("trace state");
                 let prev = std::mem::replace(&mut st.prev_line, cur);
                 if lumen_common::lineno::line_event_due(candidate, prev, cur, back) {
-                    self.shared_event(key, ev::LINE, &code, 2 * lpc, vec![Value::Int(cur as i64)])?;
+                    st.at_line = Some(start.unwrap_or(lpc));
+                    let r = self.shared_event(key, ev::LINE, &code, 2 * lpc, vec![Value::Int(cur as i64)]);
+                    if let Some(st) = self.sh.tr.map.get_mut(&key) {
+                        st.at_line = None;
+                    }
+                    r?;
                     if let Some(to) = self.sh.tr.map.get_mut(&key).and_then(|s| s.jump.take()) {
                         return Ok(ExtFlow::Jump(legacy_to_shared(cx.proto, to)));
                     }
@@ -296,6 +341,11 @@ impl Interp {
             snap.trace = st.trace.clone();
             snap.trace_lines = st.lines;
             snap.trace_opcodes = st.opcodes;
+            if st.entry {
+                snap.pc = 0;
+            } else if let Some(l) = st.at_line {
+                snap.pc = l + 1;
+            }
         }
         Some(snap)
     }
@@ -365,7 +415,7 @@ impl Interp {
 
 /// The twin pc of legacy op `lpc`'s first instruction.
 fn legacy_to_shared(p: &Proto<Interp>, lpc: usize) -> usize {
-    (1..p.code.len()).find(|&pc| p.data.pcmap[pc] as usize == lpc && p.is_start(pc)).unwrap_or(0)
+    (1..p.code.len()).find(|&pc| p.data.pcmap[pc] as usize >= lpc && p.is_start(pc)).unwrap_or(0)
 }
 
 impl Interp {
@@ -425,4 +475,35 @@ impl Interp {
             }
         }
     }
+}
+
+impl Interp {
+    /// Install a debugger (`lumen_vm::bytecode::debug`); code that runs from now on is registered
+    /// with it as it is first called.
+    pub fn attach_debugger(&mut self, d: Box<dyn debug::Debugger<Interp>>) {
+        self.sh.debug.attach(d);
+        super::DEBUGGED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn detach_debugger(&mut self) -> Option<Box<dyn debug::Debugger<Interp>>> {
+        super::DEBUGGED.store(false, std::sync::atomic::Ordering::Relaxed);
+        debug::detach(self)
+    }
+
+    /// Tell the attached debugger about `code`'s prototype (`debug::loaded`), once.
+    pub(super) fn debug_register(&mut self, code: &Rc<Code>) {
+        if code.shared.seen.get() || !self.sh.debug.attached() {
+            return;
+        }
+        code.shared.seen.set(true);
+        if let Some(p) = CodeSlot::proto(code).cloned() {
+            debug::loaded(self, &p);
+        }
+    }
+}
+
+/// A debugger attached through its `DebugSlot` directly (`lumen-dap`): code is registered as it
+/// is first called while this is on.
+pub fn set_debugged(on: bool) {
+    super::DEBUGGED.store(on, std::sync::atomic::Ordering::Relaxed);
 }

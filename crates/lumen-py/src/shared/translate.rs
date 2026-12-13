@@ -1420,6 +1420,19 @@ impl Tr<'_> {
             self.b.set_word(at, pc as u32);
         }
         let words = self.b.pc();
+        // Variable tables for debuggers: locals, then the cells (a captured argument lives in its
+        // cell), for the whole function.
+        for (i, name) in code.varnames.iter().enumerate() {
+            if !code.cellvars.contains(name) {
+                self.b.local(name, i as u8, 0, words, false);
+            }
+        }
+        for (j, name) in code.cellvars.iter().chain(code.freevars.iter()).enumerate() {
+            self.b.local(name, (nlocals + j) as u8, 0, words, true);
+        }
+        let mut upvals = vec![lumen_vm::bytecode::debug::UpvalName { name: "__globals__".into(), cell: false }];
+        upvals.extend(code.freevars.iter().map(|n| lumen_vm::bytecode::debug::UpvalName { name: n.as_ref().into(), cell: true }));
+        self.b.upval_names(upvals);
         let mut pcmap = vec![0u32; words.max(1)];
         let runs = std::mem::take(&mut self.pcmap);
         for (j, &(start, legacy)) in runs.iter().enumerate() {

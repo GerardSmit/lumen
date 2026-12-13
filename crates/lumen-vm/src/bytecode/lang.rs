@@ -524,6 +524,12 @@ pub trait Lang: Sized + 'static {
         let _ = (p, map);
         unreachable!("twin_data without DEBUG_TRAP")
     }
+    /// More instructions of `p` to trap in its debugging twin, besides line starts and returns
+    /// (a language's own tracer reporting per-instruction events).
+    fn debug_trap_at(p: &Proto<Self>, pc: usize) -> bool {
+        let _ = (p, pc);
+        false
+    }
     /// Where the language keeps its debugger (see [`debug`](super::debug)); `None`: never debugged.
     #[inline(always)]
     fn debug_slot(&mut self) -> Option<&mut super::debug::DebugSlot<Self>> {

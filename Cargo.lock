@@ -1474,6 +1474,7 @@ name = "lumen-dap"
 version = "0.1.3"
 dependencies = [
  "lumen-luau",
+ "lumen-py",
  "lumen-vm",
  "serde_json",
 ]

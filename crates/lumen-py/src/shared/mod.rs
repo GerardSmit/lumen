@@ -13,6 +13,7 @@
 pub mod ext;
 mod gen;
 pub mod trace;
+pub use trace::set_debugged;
 mod lang;
 pub mod translate;
 
@@ -102,11 +103,22 @@ pub fn monitored() -> bool {
     MONITORED.load(Ordering::Relaxed)
 }
 
+/// A debugger (`lumen_vm::bytecode::debug`) is attached: calls of code it was not told about
+/// go through [`Interp::try_call_shared`], which registers it (`debug::loaded`).
+static DEBUGGED: AtomicBool = AtomicBool::new(false);
+
+#[inline(always)]
+pub fn debugged() -> bool {
+    DEBUGGED.load(Ordering::Relaxed)
+}
+
 /// The translated prototype of a code object, made on first use (`None`: it stays legacy).
 #[derive(Default)]
 pub struct CodeSlot {
     plain: OnceCell<Option<PyProtoRef>>,
     twin: OnceCell<Option<PyProtoRef>>,
+    /// Registered with the attached debugger.
+    seen: Cell<bool>,
 }
 
 impl CodeSlot {
@@ -249,6 +261,7 @@ pub struct State {
     /// Scratch for argument binding.
     bind_buf: Vec<Option<Value>>,
     pub tr: trace::Traces,
+    pub debug: lumen_vm::bytecode::debug::DebugSlot<Interp>,
 }
 
 /// A frame of the interleaved stack ([`Interp::py_frames`]).
@@ -296,6 +309,10 @@ impl Interp {
         if !enabled() {
             return Err((args, kw));
         }
+        if debugged() {
+            let code = func.code.borrow().clone();
+            self.debug_register(&code);
+        }
         let cl = if self.mon.active { func.shared.traced(func) } else { func.shared.closure(func) };
         let Some(cl) = cl else {
             return Err((args, kw));
@@ -313,6 +330,9 @@ impl Interp {
     pub(crate) fn try_run_ns(&mut self, code: &Rc<Code>, globals: &Obj, ns: &Obj, cells: &[Obj]) -> Option<R<Value>> {
         if !enabled() || cells.len() != code.freevars.len() {
             return None;
+        }
+        if debugged() {
+            self.debug_register(code);
         }
         let proto = if self.mon.active { CodeSlot::twin(code) } else { CodeSlot::proto(code) }?.clone();
         if proto.data.gen || proto.nparams != 0 {

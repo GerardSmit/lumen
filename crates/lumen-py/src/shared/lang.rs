@@ -465,11 +465,19 @@ impl Lang for Interp {
         Value::None
     }
 
+    /// A frame moved onto its debugging twin holds the twin closure in an opaque object.
+    fn new_closure_in(&mut self, _parent: &Closure<Self>, c: Closure<Self>) -> Value {
+        crate::builtins::native::new_opaque(&self.types.object.clone(), c)
+    }
+
     #[inline(always)]
     fn callee(v: &Value) -> Callee<'_, Self> {
         let Value::Obj(o) = v else { return Callee::Other };
         match &o.kind {
             Kind::Function(f) => {
+                if super::debugged() && !f.code.borrow().shared.seen.get() {
+                    return Callee::Other;
+                }
                 let c = if monitored() { f.shared.traced_direct(f) } else { f.shared.direct(f) };
                 match c {
                     Some(c) => Callee::Closure(c),
@@ -477,6 +485,11 @@ impl Lang for Interp {
                 }
             }
             Kind::Native(_) => Callee::Native,
+            // SAFETY: the box behind the cell lives as long as `v`; nothing replaces it.
+            Kind::Opaque(cell) => match unsafe { &*cell.as_ptr() }.downcast_ref::<Closure<Interp>>() {
+                Some(c) => Callee::Closure(c),
+                None => Callee::Other,
+            },
             _ => Callee::Other,
         }
     }
@@ -620,6 +633,28 @@ impl Lang for Interp {
             let e = e.clone();
             self.shared_raise(&at, &e, false);
         }
+    }
+
+    const DEBUG_TRAP: Option<u32> = Some(super::trace::TRAP_WORD);
+
+    fn twin_data(p: &lumen_vm::bytecode::Proto<Self>, map: &[usize]) -> PyProto {
+        super::trace::twin_data(p, map)
+    }
+
+    fn debug_trap_at(p: &lumen_vm::bytecode::Proto<Self>, pc: usize) -> bool {
+        super::trace::trap_at(p, pc)
+    }
+
+    #[inline(always)]
+    fn debug_slot(&mut self) -> Option<&mut lumen_vm::bytecode::debug::DebugSlot<Self>> {
+        Some(&mut self.sh.debug)
+    }
+
+    fn debug_repr(&mut self, v: &Value) -> String {
+        if matches!(v, Value::Unbound) {
+            return String::from("<unbound>");
+        }
+        self.repr_of(v).unwrap_or_else(|_| String::from("?"))
     }
 
     const UNWIND_HOOK: bool = true;

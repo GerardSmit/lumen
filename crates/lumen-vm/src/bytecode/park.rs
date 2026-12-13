@@ -77,4 +77,12 @@ impl<L: Lang> Thread<L> {
         }
         self.stack.get_mut(at)
     }
+
+    /// Record `pc` as the innermost frame's saved pc and return the previous one: an extension
+    /// op that exposes the frame (a tracer reading its line) saves its position first, as
+    /// `debug::trap_op` does. Restore the previous value before returning to the loop.
+    pub fn swap_top_pc(&mut self, pc: usize) -> usize {
+        let f = self.frames.last_mut().expect("a frame");
+        std::mem::replace(&mut f.pc, pc as u32) as usize
+    }
 }
