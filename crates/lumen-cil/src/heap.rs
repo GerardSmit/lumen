@@ -146,6 +146,7 @@ pub unsafe fn value_of_word(w: usize) -> Value {
     if w == 0 {
         Value::Null
     } else {
+        debug_assert!(w % 8 == 0 && w > 4096, "bad reference word {w:#x}");
         Gc::increment_strong_count(box_of(w));
         Value::Obj(Gc::from_raw(box_of(w)))
     }

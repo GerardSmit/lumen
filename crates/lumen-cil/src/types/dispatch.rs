@@ -177,16 +177,21 @@ impl TypeSystem {
     /// The methods of `t` that implement the virtual methods of interface `i`, in order.
     fn map_interface(&mut self, t: TypeId, i: TypeId, all: &[TypeId], explicit: &[(MethodId, MethodId)]) -> Result<Vec<MethodId>> {
         let imethods: Vec<MethodId> = self.ty(i).methods.iter().copied().filter(|&m| self.method(m).vslot.get().is_some()).collect();
+        let inherited = self.base_of(t).and_then(|b| self.ty(b).interface_map.iter().find(|(x, _)| *x == i).map(|(_, v)| v.clone()));
         let mut out = Vec::with_capacity(imethods.len());
-        for im in imethods {
+        for (k, im) in imethods.into_iter().enumerate() {
             let target = explicit
                 .iter()
                 .find(|(d, _)| *d == im)
                 .map(|(_, b)| *b)
                 .or_else(|| if self.ty(t).kind == TypeKind::SzArray && self.ty(i).generic_args.len() == 1 { self.array_helper_impl(t, im) } else { None })
                 .or_else(|| self.find_class_impl(t, im))
+                .or_else(|| inherited.as_ref().and_then(|v| v.get(k).copied()).filter(|&m| m != im))
                 .or_else(|| self.find_default_impl(i, im, all))
                 .unwrap_or(im);
+            if target == im && self.method(im).is_abstract() && std::env::var_os("LUMEN_CIL_DEBUG_DISPATCH").is_some() {
+                self.debug_unmapped(t, im);
+            }
             out.push(target);
         }
         Ok(out)
@@ -223,6 +228,21 @@ impl TypeSystem {
             self.instantiate_method(m, &[elem]).ok()
         } else {
             Some(m)
+        }
+    }
+
+    fn debug_unmapped(&self, t: TypeId, im: MethodId) {
+        let imd = self.method(im);
+        eprintln!("[unmapped {} in {}: ret {} params {:?}]", self.method_name(im), self.ty(t).name, self.canon(imd.asm, &imd.sig.ret), imd.sig.params.iter().map(|p| self.canon(imd.asm, p)).collect::<Vec<_>>());
+        let mut cur = Some(t);
+        while let Some(c) = cur {
+            for &m in &self.ty(c).methods {
+                let md = self.method(m);
+                if *md.name == *imd.name {
+                    eprintln!("  candidate {} virtual={} static={} ret {} params {:?}", self.method_name(m), md.is_virtual(), md.is_static(), self.canon(md.asm, &md.sig.ret), md.sig.params.iter().map(|p| self.canon(md.asm, p)).collect::<Vec<_>>());
+                }
+            }
+            cur = self.ty(c).base.get();
         }
     }
 
