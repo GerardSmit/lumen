@@ -126,9 +126,11 @@ pub(super) enum FirstFilter {
 }
 
 /// Compute the [`FirstFilter`] by ε-walking the program from its entry: through saves, jumps,
-/// splits, capture clears and marks, collecting the first thing each path does. Anything not
-/// modelled (assertions other than a leading start anchor, backrefs, lookarounds, inline flags,
-/// or an ε-reachable `Match` — an empty-matchable pattern) disables the filter.
+/// splits, capture clears and marks, collecting the first thing each path does. A successful
+/// zero-width assertion or lookaround consumes nothing, so the atom after it is still required
+/// at the same position; the matcher checks the assertion at each candidate. Anything not
+/// modelled (start anchors mixed with atoms, backrefs, atomic and conditional groups, inline
+/// flags, or an ε-reachable `Match` — an empty-matchable pattern) disables the filter.
 fn first_filter(prog: &[Inst], multiline: bool) -> FirstFilter {
     let mut atoms: Vec<Rep> = Vec::new();
     let mut asserts = 0usize;
@@ -141,7 +143,19 @@ fn first_filter(prog: &[Inst], multiline: bool) -> FirstFilter {
         }
         seen[pc] = true;
         match &prog[pc] {
-            Inst::Save(_) | Inst::ClearCaps(..) | Inst::SetMark(_) => stack.push(pc + 1),
+            Inst::Save(_)
+            | Inst::ClearCaps(..)
+            | Inst::Save(_)
+            | Inst::ClearCaps(..)
+            | Inst::SetMark(_)
+            | Inst::AssertEnd
+            | Inst::AssertEndText
+            | Inst::AssertStartLine
+            | Inst::AssertEndLine
+            | Inst::WordBoundary(..)
+            | Inst::Look { .. }
+            | Inst::LookBehind { .. }
+            | Inst::LookBack { .. } => stack.push(pc + 1),
             Inst::Jmp(t) => stack.push(*t),
             Inst::Split(a, b) => {
                 stack.push(*a);
