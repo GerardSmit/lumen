@@ -135,7 +135,8 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
     let mut fb = FunctionBuilder::new(&mut func);
     let entry = fb.create_entry_block();
     let frame = fb.block_params(entry)[0];
-    let ro = MemFlags::new(AliasClass::FRAME).readonly();
+    // The JIT frame and its interpreter context are always valid while the code runs.
+    let ro = MemFlags::new(AliasClass::FRAME).readonly().notrap();
     let consts = fb.load_with(PTR_MEM, frame, off::CONSTS, ro);
     let upvals = fb.load_with(PTR_MEM, frame, off::UPVALS, ro);
     let lay = layout::<L>();
@@ -1426,20 +1427,8 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// `l op r` on I64, wrapping, and whether it overflowed (I32 0 / 1). A product counts as
     /// overflowing unless both operands fit in 32 bits.
     fn checked_i64(&mut self, op: CheckedOp, l: V, r: V) -> (V, V) {
-        let zero = self.i64c(0);
-        let (z, neg) = match op {
-            CheckedOp::IaddOv => {
-                let z = self.fb.binary(BinaryOp::Iadd, l, r);
-                let a = self.fb.binary(BinaryOp::Bxor, l, z);
-                let b = self.fb.binary(BinaryOp::Bxor, r, z);
-                (z, self.fb.binary(BinaryOp::Band, a, b))
-            }
-            CheckedOp::IsubOv => {
-                let z = self.fb.binary(BinaryOp::Isub, l, r);
-                let a = self.fb.binary(BinaryOp::Bxor, l, r);
-                let b = self.fb.binary(BinaryOp::Bxor, l, z);
-                (z, self.fb.binary(BinaryOp::Band, a, b))
-            }
+        match op {
+            CheckedOp::IaddOv | CheckedOp::IsubOv => self.fb.checked_binary(op, l, r),
             CheckedOp::ImulOv => {
                 let z = self.fb.binary(BinaryOp::Imul, l, r);
                 let bias = self.i64c(1 << 31);
@@ -1453,10 +1442,9 @@ impl<L: Lang> Tr<'_, '_, L> {
                         Some(w) => self.fb.binary(BinaryOp::Bor, w, ne),
                     });
                 }
-                return (z, wide.expect("operands"));
+                (z, wide.expect("operands"))
             }
-        };
-        (z, self.fb.icmp(IntCC::Slt, neg, zero))
+        }
     }
 
     /// [`Tr::in_range`] on integers.

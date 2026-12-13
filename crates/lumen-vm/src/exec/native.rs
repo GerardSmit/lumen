@@ -50,7 +50,7 @@ pub struct Loaded {
 /// The function a generated entry is called through: `extern "C" fn(frame) -> exit word`.
 pub type Entry<F> = unsafe extern "C" fn(*mut F) -> u64;
 
-pub use backend::{config, generate, load, Config, Payload};
+pub use backend::{code_bytes, config, generate, load, Config, Payload};
 
 /// x86-64, AArch64 and 32-bit ARM Linux: machine code in executable memory. iOS forbids runtime
 /// code generation, so it keeps the interpreter.
@@ -106,6 +106,11 @@ mod backend {
         native::compile_owned_aligned(func, &cfg.native, loop_alignment)
     }
 
+    /// The machine code of p, before relocation.
+    pub fn code_bytes(p: &Payload) -> &[u8] {
+        &p.code
+    }
+
     /// Place `compiled` in executable memory, resolving import `id` with `resolve(id, addrs)`
     /// (`addrs[0]` is the function's own address). When executable memory is exhausted,
     /// `evict(bytes)` may free some (returning whether it did) and the load is retried.
@@ -158,6 +163,10 @@ mod backend {
         Ok(func)
     }
 
+    pub fn code_bytes(_p: &Payload) -> &[u8] {
+        &[]
+    }
+
     pub fn load(
         func: Payload,
         cfg: &Config,
@@ -198,6 +207,10 @@ mod backend {
 
     pub fn generate(func: lumen_codegen::Function, _cfg: &Config) -> Result<Payload, String> {
         Ok(func)
+    }
+
+    pub fn code_bytes(_p: &Payload) -> &[u8] {
+        &[]
     }
 
     pub fn load(

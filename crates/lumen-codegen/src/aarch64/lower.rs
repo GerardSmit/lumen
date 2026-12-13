@@ -457,6 +457,7 @@ mod softfloat_tests {
                 srem_min_neg1: true,
                 fcopysign: true,
                 checked_i32: false,
+                checked_i64: false,
                 js_to_i32: false,
             },
         );
@@ -1111,6 +1112,7 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi) -> Result<Lowered, String> {
             end: l.vc.insts.len(),
             succs: vec![1],
             loop_depth: 0,
+            cold: false,
         });
     }
 
@@ -1134,6 +1136,7 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi) -> Result<Lowered, String> {
             end: l.vc.insts.len(),
             succs,
             loop_depth: cfg.loop_depth[b.index()],
+            cold: false,
         });
     }
 
@@ -1814,9 +1817,10 @@ impl Lower<'_> {
                 } else {
                     Rrr::Subs
                 };
+                let size = size_of(self.ty(args[0]));
                 self.push(MInst::Rrr {
                     op,
-                    size: Size::S32,
+                    size,
                     dst,
                     a,
                     b,

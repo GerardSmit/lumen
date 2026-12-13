@@ -82,6 +82,93 @@ struct Emitter<'a> {
     code: Vec<u8>,
 }
 
+/// A result that needs a local, before [ssign_result_locals] picks it.
+const PENDING: Home = Home::Local(u32::MAX);
+
+/// Give every [PENDING] result a local. A value used outside its own block gets a local of
+/// its own; values used only in the block that defines them share locals of their type across
+/// blocks and wherever their live ranges in the block do not overlap, so a long function needs
+/// about as many locals as it has values live at once instead of one per value (fewer locals
+/// for engines to track and spill at every merge point, and a smaller module).
+fn assign_result_locals(
+    f: &Function,
+    cfg: &Cfg,
+    home: &mut [Home],
+    new_local: &mut dyn FnMut(Type) -> u32,
+) {
+    let nv = f.values.len();
+    let mut def_block = vec![None; nv];
+    for &b in &cfg.rpo {
+        for &inst in &f.blocks[b.index()].insts {
+            for &r in f.results(inst) {
+                def_block[r.index()] = Some(b);
+            }
+        }
+    }
+    let mut escapes = vec![false; nv];
+    for &b in &cfg.rpo {
+        for &inst in &f.blocks[b.index()].insts {
+            f.inst(inst).for_each_arg(|v| {
+                if def_block[v.index()] != Some(b) {
+                    escapes[v.index()] = true;
+                }
+            });
+        }
+    }
+    // The last instruction (index in its block) reading each value. An inline value is
+    // evaluated where it is used, so its operands are read there too.
+    let mut last = vec![0usize; nv];
+    let mut stack = Vec::new();
+    for &b in &cfg.rpo {
+        for (k, &inst) in f.blocks[b.index()].insts.iter().enumerate() {
+            f.inst(inst).for_each_arg(|v| stack.push(v));
+            while let Some(v) = stack.pop() {
+                last[v.index()] = last[v.index()].max(k);
+                if home[v.index()] == Home::Inline {
+                    if let ValueDef::Result(d, _) = f.values[v.index()].def {
+                        f.inst(d).for_each_arg(|a| stack.push(a));
+                    }
+                }
+            }
+        }
+    }
+    let mut pool: Vec<(Type, u32)> = Vec::new();
+    // Block-local values holding a pooled local: (last use, type, local).
+    let mut busy: Vec<(usize, Type, u32)> = Vec::new();
+    for &b in &cfg.rpo {
+        pool.extend(busy.drain(..).map(|(_, t, l)| (t, l)));
+        for (k, &inst) in f.blocks[b.index()].insts.iter().enumerate() {
+            // Reading happens before the result is written, so a value last read here frees
+            // its local for this instruction's result.
+            let mut i = 0;
+            while i < busy.len() {
+                if busy[i].0 <= k {
+                    let (_, t, l) = busy.swap_remove(i);
+                    pool.push((t, l));
+                } else {
+                    i += 1;
+                }
+            }
+            for &r in f.results(inst) {
+                if home[r.index()] != PENDING {
+                    continue;
+                }
+                let ty = f.value_type(r);
+                if escapes[r.index()] {
+                    home[r.index()] = Home::Local(new_local(ty));
+                    continue;
+                }
+                let l = match pool.iter().position(|&(t, _)| t == ty) {
+                    Some(at) => pool.swap_remove(at).1,
+                    None => new_local(ty),
+                };
+                home[r.index()] = Home::Local(l);
+                busy.push((last[r.index()].max(k), ty, l));
+            }
+        }
+    }
+}
+
 /// Compile one function to a code-section entry (locals and expression, without the size).
 pub(super) fn compile(
     f: &Function,
@@ -144,11 +231,15 @@ pub(super) fn compile(
                 {
                     Home::Inline
                 } else {
-                    new_local(f.value_type(r), &mut locals)
+                    PENDING
                 };
             }
         }
     }
+    assign_result_locals(f, &cfg, &mut home, &mut |ty| match new_local(ty, &mut locals) {
+        Home::Local(l) => l,
+        _ => unreachable!(),
+    });
 
     // Loop headers, merge nodes, reducibility.
     let rpo_of = |b: Block| cfg.rpo_index[b.index()];
