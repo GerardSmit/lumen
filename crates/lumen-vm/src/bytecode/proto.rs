@@ -1,7 +1,7 @@
 //! Function prototypes (code, constants, child prototypes, line table, IC cells, tier
 //! counters), closures, and the builder that assembles and verifies a prototype.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::rc::Rc;
 
@@ -48,6 +48,10 @@ pub struct Proto<L: Lang> {
     pub data: L::ProtoData,
     /// Local variable and upvalue names, breakpoints and the debugging twin.
     pub debug: DebugInfo<L>,
+    /// The context key this prototype was specialised for (0 for the base code); see
+    /// [`Proto::variant`].
+    pub ctx_key: u128,
+    variants: RefCell<Vec<(u128, Rc<Proto<L>>)>>,
     /// One bit per word: an instruction starts there.
     starts: Box<[u64]>,
 }
@@ -442,6 +446,8 @@ impl<L: Lang> Builder<L> {
             nupvals,
             name,
             data,
+            ctx_key: 0,
+            variants: RefCell::new(Vec::new()),
             starts,
         })
     }
@@ -711,7 +717,90 @@ impl<L: Lang> Proto<L> {
             nupvals: self.nupvals,
             name: self.name.clone(),
             data,
+            ctx_key: self.ctx_key,
+            variants: RefCell::new(Vec::new()),
             starts,
         })
     }
+
+    /// The most variants one prototype keeps; further keys run the base code.
+    pub const MAX_VARIANTS: usize = 16;
+
+    /// A copy of this prototype for context key `key`: same code, child prototypes and IC
+    /// layout, `overrides` (`(constant index, value)`) replacing constants, fresh tier and JIT
+    /// state. The JIT compiles it as an ordinary prototype, so each override is a constant the
+    /// compiler sees (a folded dictionary slot, a known value kind) and
+    /// [`Lang::jit_entry_reg`] can read `p.ctx_key` to declare parameter kinds.
+    pub fn specialize(
+        &self,
+        key: u128,
+        overrides: &[(u32, L::Value)],
+        data: L::ProtoData,
+    ) -> Result<Proto<L>, VerifyError> {
+        let mut consts = self.consts.to_vec();
+        for (k, v) in overrides {
+            match consts.get_mut(*k as usize) {
+                Some(c) => *c = v.clone(),
+                None => {
+                    return Err(VerifyError {
+                        pc: 0,
+                        msg: format!("variant constant {k} out of range"),
+                    })
+                }
+            }
+        }
+        let lines = self.lines.to_vec();
+        let mut p = self.with_code(self.code.to_vec(), lines, data)?;
+        p.consts = consts.into();
+        p.ctx_key = key;
+        Ok(p)
+    }
+
+    /// The variant of this (base) prototype for `key`, built by `make` on first use (it returns
+    /// the constant overrides and the variant's language data) and cached. The key is whatever
+    /// small context the language specialises on: an instantiation's type arguments, the kinds
+    /// of the arguments at a call site. After [`Proto::MAX_VARIANTS`] keys, or when `make`
+    /// declines (`None`), the base prototype itself is returned.
+    pub fn variant(
+        self: &Rc<Self>,
+        key: u128,
+        make: impl FnOnce() -> Option<(Vec<(u32, L::Value)>, L::ProtoData)>,
+    ) -> Rc<Proto<L>> {
+        if key == self.ctx_key {
+            return self.clone();
+        }
+        if let Some((_, p)) = self.variants.borrow().iter().find(|(k, _)| *k == key) {
+            return p.clone();
+        }
+        if self.variants.borrow().len() >= Self::MAX_VARIANTS {
+            return self.clone();
+        }
+        let Some((overrides, data)) = make() else { return self.clone() };
+        match self.specialize(key, &overrides, data) {
+            Ok(p) => {
+                let p = Rc::new(p);
+                self.variants.borrow_mut().push((key, p.clone()));
+                p
+            }
+            Err(_) => self.clone(),
+        }
+    }
+
+    /// The variants built so far, with their keys.
+    pub fn variants(&self) -> Vec<(u128, Rc<Proto<L>>)> {
+        self.variants.borrow().clone()
+    }
+}
+
+/// A context key from the kinds of `values`: the first byte of each value is its tag (the layout
+/// contract every `Lang::Value` follows), packed into a key, so a call site that passes ints
+/// and one that passes floats get different keys. At most 15 values count; the key is never 0.
+pub fn kind_key<V: crate::value::VmValue>(values: &[V]) -> u128 {
+    let mut key = 1u128;
+    for v in values.iter().take(15) {
+        // SAFETY: every value starts with its tag byte (the layout contract).
+        let tag = unsafe { *(v as *const V as *const u8) };
+        key = key << 8 | tag as u128;
+    }
+    key
 }
