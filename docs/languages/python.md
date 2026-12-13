@@ -22,7 +22,8 @@ the embedded stdlib), `trace.rs` and `watch.rs` (PEP 669 monitoring, tracing), `
 for the OS, `MemPlatform` / `MemFs` for in-memory use).
 
 The interpreter is also a library: `lumen_py::vm::Interp`, `run_main`. `tests/dual_lang.rs` binds
-one `lumen_bind` module into both this interpreter and the JS engine.
+one `lumen_bind` module into both this interpreter and the JS engine. Embedding is covered in
+[../embedding.md](../embedding.md#python), natives in [../bind.md](../bind.md).
 
 ## Use of lumen-vm and extensions
 

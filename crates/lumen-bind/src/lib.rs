@@ -156,6 +156,10 @@
 //! A host's own value types (JS `Value`, Python `Obj`) pass through for that host only.
 //!
 //! # Porting a hand-written native (Python `crates/lumen-py/src/builtins/*`)
+//!
+//! The user guide, with runnable examples for every host, is [`docs/bind.md`](../../../docs/bind.md);
+//! this section is the porting checklist.
+//!
 //! 1. Find the module's natives in its name table (`("floor", math_floor)`) and its
 //!    registration in `builtins/modules.rs`.
 //! 2. Wrap the module in `#[lumen_bind::module(name = "math")] pub mod math { use super::*; .. }`
