@@ -42,8 +42,8 @@ pub struct TState {
     prev_line: u32,
     prev_lpc: usize,
     pub fobj: Option<Obj>,
-    /// `f_lineno` was assigned: the legacy op to continue at.
-    pub jump: Option<usize>,
+    /// `f_lineno` was assigned: where to continue and what to unwind.
+    pub jump: Option<crate::jump::Plan>,
     /// The call event is being delivered (`f_lineno` is the first line).
     entry: bool,
     /// A line event is being delivered: the legacy op the line starts at.
@@ -189,8 +189,8 @@ impl Interp {
                         st.at_line = None;
                     }
                     r?;
-                    if let Some(to) = self.sh.tr.map.get_mut(&key).and_then(|s| s.jump.take()) {
-                        return Ok(ExtFlow::Jump(legacy_to_shared(cx.proto, to)));
+                    if let Some(plan) = self.sh.tr.map.get_mut(&key).and_then(|s| s.jump.take()) {
+                        return Ok(ExtFlow::Jump(self.apply_jump(th, cx.proto, plan)));
                     }
                 }
             }
@@ -379,6 +379,26 @@ impl Interp {
         }
     }
 
+    /// Moves the innermost frame as `plan` says: drops the stack slots the target does not
+    /// have (an `except` block's saved exception becomes the handled one again), re-roots the
+    /// handler stack on the blocks both positions share, and returns the target pc.
+    fn apply_jump(&mut self, th: &mut PyThread, p: &Proto<Interp>, plan: crate::jump::Plan) -> usize {
+        let sbase = p.data.cell_base as usize + p.data.ncells as usize;
+        for &(d, prev_exc) in plan.drop.iter().rev() {
+            let v = th.take_reg(sbase + d);
+            if prev_exc {
+                self.handled = v.as_obj().cloned();
+            }
+        }
+        let push: Vec<(usize, usize)> = plan
+            .push_blocks
+            .iter()
+            .map(|&(h, d)| (legacy_to_shared(p, h), sbase + d))
+            .collect();
+        th.reset_top_handlers(plan.keep_blocks, &push);
+        legacy_to_shared(p, plan.target)
+    }
+
     /// `frame.f_lineno = line` on traced frame `r` from its line event.
     pub(crate) fn traced_set_lineno(&mut self, r: ShRef, line: i64) -> R<()> {
         let event = self.mon.cur_event;
@@ -395,11 +415,8 @@ impl Interp {
             return Err(self.value_error("can only jump from a 'line' trace event"));
         }
         let plan = crate::jump::plan(self, &snap.code, snap.pc, line)?;
-        if !plan.in_place {
-            return Err(self.value_error("can't jump: the shared loop only jumps between statements outside blocks"));
-        }
         if let Some(st) = self.sh.tr.map.get_mut(&r.key) {
-            st.jump = Some(plan.target);
+            st.jump = Some(plan);
         }
         Ok(())
     }

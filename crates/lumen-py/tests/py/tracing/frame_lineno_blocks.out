@@ -1,0 +1,10 @@
+out_of_for [0, 'after'] None
+into_for ["ValueError: can't jump into the body of a for loop", 'before', 0, 1, 2, 'after'] None
+out_of_nested_for [(0, 0), 'after'] None
+out_of_with ['enter', 1, 'after'] None
+out_of_try [1, 'after', 'ValueError'] None
+into_try [1, 'caught', 'after'] None
+out_of_except ['caught', 'after'] None
+into_except ["ValueError: can't jump into an 'except' block as there's no exception", 0, 1, 'after'] None
+out_of_finally_body [1, 'after'] None
+for_in_try [0, 'after'] None
