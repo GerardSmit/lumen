@@ -738,6 +738,8 @@ fn float_mod_matches_fmod_to_the_bit() {
             assert!(same_bits(&x, &Ok(vec![num(a % k)])), "{a:?} % K {k:?}: {x:?}");
         }
     }
+}
+
 /// `f(n1, text, n2)`: a loop over `n1`, then a loop over `n2` whose register `R7` held `text`
 /// before the loop and takes numbers inside it.
 fn two_loops() -> Value {
