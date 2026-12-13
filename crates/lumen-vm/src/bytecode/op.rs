@@ -78,16 +78,18 @@ macro_rules! ops {
             /// Number of core opcodes.
             pub const COUNT: usize = Self::ALL.len();
 
+            const INFO: [OpInfo; Self::COUNT] = [
+                $(OpInfo {
+                    name: stringify!($name),
+                    format: Format::$fmt,
+                    aux: Aux::$aux,
+                    flags: 0 $(| flags::$flag)*,
+                },)*
+            ];
+
             #[inline]
             pub const fn info(self) -> OpInfo {
-                match self {
-                    $(Op::$name => OpInfo {
-                        name: stringify!($name),
-                        format: Format::$fmt,
-                        aux: Aux::$aux,
-                        flags: 0 $(| flags::$flag)*,
-                    },)*
-                }
+                Self::INFO[self as usize]
             }
         }
     };
