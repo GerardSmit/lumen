@@ -98,6 +98,9 @@ pub(crate) struct State {
     /// Idle threads (one per nested run).
     threads: Vec<JsThread>,
     frames: Vec<Frame>,
+    /// The innermost frame's environment (an `Env`'s bits, 0 with no frame), which native code
+    /// reads names under (see `lang::name_read`).
+    pub(crate) cur_env: usize,
     /// A non-throw completion travelling as the uncatchable `Empty` (see `JsLang::abrupt`).
     abrupt: Option<Abrupt>,
     /// The operand buffer of generic ops.
@@ -106,6 +109,27 @@ pub(crate) struct State {
     construct_next: bool,
     /// The debugger attached to JS on the shared loop (`debugger;` stops in it).
     pub(crate) debug: lumen_vm::bytecode::debug::DebugSlot<JsLang>,
+}
+
+impl State {
+    #[inline]
+    fn push_frame(&mut self, f: Frame) {
+        self.cur_env = env_bits(&f.env);
+        self.frames.push(f);
+    }
+
+    #[inline]
+    fn pop_frame(&mut self) -> Option<Frame> {
+        let f = self.frames.pop();
+        self.cur_env = self.frames.last().map_or(0, |f| env_bits(&f.env));
+        f
+    }
+}
+
+fn env_bits(e: &Env) -> usize {
+    const _: () = assert!(std::mem::size_of::<Env>() == std::mem::size_of::<usize>());
+    // SAFETY: an `Env` is one pointer; its bits are copied, not the count.
+    unsafe { std::mem::transmute_copy::<Env, usize>(e) }
 }
 
 /// The chunk's shared-loop function, translating it on first use.
@@ -143,7 +167,7 @@ pub(crate) fn run_frame(
     this_val: Value,
 ) -> Result<Value, Abrupt> {
     let mut th = i.vm_shared.threads.pop().unwrap_or_default();
-    i.vm_shared.frames.push(Frame::root(chunk, env.clone()));
+    i.vm_shared.push_frame(Frame::root(chunk, env.clone()));
     let args = slots.drain(..).chain(std::iter::once(this_val));
     let lang = JsLang::of(i);
     // SAFETY: the chunk owns `c` and outlives this call.
@@ -161,7 +185,7 @@ pub(crate) fn run_frame(
             .unwrap_or_else(|| Abrupt::Throw(Value::Undefined))),
         Err(e) => Err(Abrupt::Throw(e)),
     };
-    i.vm_shared.frames.pop();
+    i.vm_shared.pop_frame();
     i.vm_shared.threads.push(th);
     out
 }
@@ -370,7 +394,7 @@ pub(crate) fn enter_direct(i: &mut Interp, th: &mut JsThread, at: FrameEntry) ->
         slots[s as usize] = Value::Undefined;
     }
     args[ns] = this_val;
-    i.vm_shared.frames.push(Frame {
+    i.vm_shared.push_frame(Frame {
         chunk: chunk as *const Chunk,
         env: std::mem::ManuallyDrop::new(env),
         env_owned: true,
@@ -455,7 +479,7 @@ fn enter_plain(
         *v = Value::Undefined;
     }
     args[ns] = this_val;
-    i.vm_shared.frames.push(Frame {
+    i.vm_shared.push_frame(Frame {
         chunk: chunk as *const Chunk,
         env,
         env_owned: false,
@@ -478,7 +502,7 @@ pub(crate) fn leave_direct(i: &mut Interp, th: &mut JsThread, ret: Option<(usize
     if !i.vm_shared.frames.last().is_some_and(|f| f.direct) {
         return;
     }
-    let mut f = i.vm_shared.frames.pop().expect("a direct frame");
+    let mut f = i.vm_shared.pop_frame().expect("a direct frame");
     if f.construct {
         if let (Some((src, n)), Some((func, base))) = (ret, th.frame_func_base()) {
             // SAFETY: the frame's chunk outlives it.

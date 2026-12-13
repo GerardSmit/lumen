@@ -191,8 +191,8 @@ impl Lang for JsLang {
             ext::TO_KEY => return ExtJit::Pass { reg: a, tags: 1 << 4 | 1 << 6, // Num, Str
                 writes: range(a, 1) },
             ext::LOAD_LOCAL => range(a, 1),
-            ext::LOAD_NAME => return ExtJit::Leaf { writes: range(a, 1), leaf: super::ext::name_leaf },
-            ext::LOAD_NAME_CALL => return ExtJit::Leaf { writes: range(a, 2), leaf: super::ext::name_leaf },
+            ext::LOAD_NAME => return name_jit(range(a, 1), a),
+            ext::LOAD_NAME_CALL => return name_jit(range(a, 2), a + 1),
             ext::STORE_NAME => range(a, 1),
             op if (ext::BIT..ext::BIT_END).contains(&op) => {
                 const OPS: [Int32Op; 6] = [Int32Op::And, Int32Op::Or, Int32Op::Xor, Int32Op::Shl, Int32Op::Shr, Int32Op::UShr];
@@ -547,6 +547,56 @@ unsafe extern "C" fn resolve_direct(v: *const u8) -> *const u8 {
 
 // The IC layouts agree: a JS property site's ways are a shared IC slot's.
 const _: () = assert!(lumen_vm::bytecode::IC_WAYS == crate::bytecode::PROP_IC_WAYS);
+
+/// `ext::LOAD_NAME` / `LOAD_NAME_CALL` writing the value to `R(reg)`: the name cache's
+/// global entry inline, else the leaf.
+fn name_jit(writes: Option<(u8, u8)>, reg: u8) -> ExtJit {
+    #[cfg(feature = "jit")]
+    {
+        ExtJit::LeafRead {
+            writes,
+            leaf: super::ext::name_leaf,
+            read: lumen_vm::bytecode::jit::ExtRead { get: name_read, words: PackFns::of::<crate::value::JsPack>(), reg },
+        }
+    }
+    #[cfg(not(feature = "jit"))]
+    {
+        let _ = reg;
+        ExtJit::Leaf { writes, leaf: super::ext::name_leaf }
+    }
+}
+
+/// `ExtRead::get` of a name read whose cache resolves to the global object (or a static path
+/// to it): the entry's word, through the engine's name-cache emitter under the innermost
+/// frame's environment (`State::cur_env`).
+#[cfg(feature = "jit")]
+fn name_read(
+    fb: &mut lumen_codegen::FunctionBuilder<'_>,
+    lang: lumen_codegen::Value,
+    proto: *const u8,
+    pc: usize,
+    miss: lumen_codegen::Block,
+) -> Option<lumen_codegen::Value> {
+    use lumen_codegen::BinaryOp;
+    use std::mem::offset_of;
+    // SAFETY: the shared JIT passes a prototype of this language.
+    let p = unsafe { &*(proto as *const lumen_vm::bytecode::Proto<JsLang>) };
+    let chunk = p.data.chunk();
+    let c = match chunk.ops[*p.code.get(pc + 1)? as usize] {
+        crate::bytecode::Op::LoadName(_, c) | crate::bytecode::Op::LoadNameForCall(_, c) => c,
+        _ => return None,
+    };
+    if chunk.name_site_kind(c) != Some(true) {
+        return None;
+    }
+    let ptr = lumen_vm::exec::native::PTR;
+    let io = fb.iconst(ptr, offset_of!(JsLang, 0) as i64);
+    let interp = fb.binary(BinaryOp::Iadd, lang, io);
+    let eo = fb.iconst(ptr, (offset_of!(Interp, vm_shared) + offset_of!(super::State, cur_env)) as i64);
+    let envp = fb.binary(BinaryOp::Iadd, interp, eo);
+    let e = crate::bytecode::jit::build::glob_entry_ir(fb, chunk, envp, interp, c, miss)?;
+    Some(crate::bytecode::jit::layout::entry_word(fb, e, 0, miss))
+}
 
 /// `FieldNum::key`: the key constant names `length`.
 #[cfg(feature = "jit")]

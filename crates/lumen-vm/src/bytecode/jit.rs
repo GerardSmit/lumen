@@ -417,6 +417,33 @@ pub enum ExtJit {
     /// `Call { writes, branch: Some(branch) }` (a loop step whose fast path continues and whose
     /// exit takes the helper).
     LeafBranch { writes: Option<(u8, u8)>, leaf: ExtLeaf, branch: usize },
+    /// [`ExtJit::Leaf`] whose result the language can also read inline from its own caches
+    /// (see [`ExtRead`]): the inline read first, then the leaf, then the helper.
+    LeafRead { writes: Option<(u8, u8)>, leaf: ExtLeaf, read: ExtRead },
+}
+
+/// The inline read of an [`ExtJit::LeafRead`]: the op writes one value to `R(reg)` and the
+/// language's nil (`JitSpec::nil_tag`) to the other registers of its `writes`.
+#[derive(Clone, Copy)]
+pub struct ExtRead {
+    /// `get(fb, lang, proto, pc, miss)`: `lang` the `*mut L` value, `proto` the `*const
+    /// Proto<L>`. `Some` word (encoding `words`, borrowed) of the value, every guard branching to
+    /// `miss` and nothing written; `None`, emitting nothing, when the op has nothing to inline.
+    pub get: for<'f> fn(
+        &mut lumen_codegen::FunctionBuilder<'f>,
+        lumen_codegen::Value,
+        *const u8,
+        usize,
+        lumen_codegen::Block,
+    ) -> Option<lumen_codegen::Value>,
+    pub words: PackFns,
+    pub reg: u8,
+}
+
+impl std::fmt::Debug for ExtRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtRead").field("reg", &self.reg).finish_non_exhaustive()
+    }
 }
 
 /// `leaf(lang, proto, pc, regs) -> u32`: the fast path of the extension op at `pc` of `proto`

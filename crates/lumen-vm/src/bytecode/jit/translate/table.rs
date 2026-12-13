@@ -868,6 +868,19 @@ impl<L: Lang> Tr<'_, '_, L> {
         slow: Block,
         join: Block,
     ) -> Result<(), String> {
+        self.word_to(a, w, words, slow, join)?;
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        self.generic(pc, insn)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
+        Ok(())
+    }
+
+    /// Word `w` (encoding `words`, borrowed) into `R(a)`, then to `join`; a hole to `slow`.
+    pub(super) fn word_to(&mut self, a: usize, w: V, words: PackFns, slow: Block, join: Block) -> Result<(), String> {
         let lay = words.layout;
         let numb = self.fb.create_block();
         let other = self.fb.create_block();
@@ -884,14 +897,6 @@ impl<L: Lang> Tr<'_, '_, L> {
         let not_hole = self.fb.icmp(IntCC::Ne, w, hole);
         self.guard_or(not_hole, slow);
         self.store_word(words, a, w, join);
-
-        self.fb.switch_to_block(slow);
-        self.fb.mark_cold();
-        self.generic(pc, insn)?;
-        if !self.fb.is_filled() {
-            self.fb.jump(join, &[]);
-        }
-        self.fb.switch_to_block(join);
         Ok(())
     }
 
