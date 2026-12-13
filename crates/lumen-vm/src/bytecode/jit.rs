@@ -309,20 +309,43 @@ pub struct ElemSpec {
     pub words: PackFns,
 }
 
-/// Field reads (`GetField`) a language emits as IR from the site's inline cache
-/// (`Lang::JIT_FIELD`), for objects the generic [`TableSpec`] does not describe.
+/// Field access (`GetField` / `SetField`) a language emits as IR from the site's inline cache
+/// (`Lang::JIT_FIELD`), for objects the generic [`TableSpec`] does not describe. Every emitter
+/// gets the site's cache cells (`IC_WAYS` of them, stable for the prototype's life) and `obj`,
+/// the address of the receiver value (any tag); every guard it emits branches to `miss`,
+/// nothing is written before the last, and it emits nothing when it returns `None` / `false`
+/// (the cache holds nothing it can inline).
 #[derive(Clone, Copy)]
 pub struct IcFieldSpec<I: 'static> {
-    /// `get(fb, ic, obj, miss)`: `obj` the address of the receiver value (any tag). `Some` word
-    /// (encoding `words`, borrowed: nothing retained) of the field the cache state `ic` (the
-    /// site's first cell at compile time) resolves, every guard branching to `miss` and nothing
-    /// written before the last; `None`, emitting nothing, when the state has nothing to inline.
+    /// `get(fb, ways, obj, miss)`: the word (encoding `words`, borrowed: nothing retained) of
+    /// the field the cache resolves.
     pub get: for<'f> fn(
         &mut lumen_codegen::FunctionBuilder<'f>,
-        &I,
+        &[&Cell<I>],
         lumen_codegen::Value,
         lumen_codegen::Block,
     ) -> Option<lumen_codegen::Value>,
+    /// `slot(fb, ways, obj, miss)`: the address of the word of an existing field a store may
+    /// overwrite (the caller stores the new word and releases the old one).
+    pub slot: Option<
+        for<'f> fn(
+            &mut lumen_codegen::FunctionBuilder<'f>,
+            &[&Cell<I>],
+            lumen_codegen::Value,
+            lumen_codegen::Block,
+        ) -> Option<lumen_codegen::Value>,
+    >,
+    /// `add(fb, ways, obj, word, miss)`: add the field the cache records as a new one, holding
+    /// `word` (its reference is the caller's to take once the emitted code falls through).
+    pub add: Option<
+        for<'f> fn(
+            &mut lumen_codegen::FunctionBuilder<'f>,
+            &[&Cell<I>],
+            lumen_codegen::Value,
+            lumen_codegen::Value,
+            lumen_codegen::Block,
+        ) -> bool,
+    >,
     pub words: PackFns,
 }
 

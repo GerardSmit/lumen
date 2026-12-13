@@ -469,6 +469,8 @@ impl Lang for JsLang {
     #[cfg(feature = "jit")]
     const JIT_FIELD: Option<IcFieldSpec<crate::bytecode::IcState>> = Some(IcFieldSpec {
         get: field_get,
+        slot: Some(field_slot),
+        add: Some(field_add),
         words: PackFns::of::<crate::value::JsPack>(),
     });
 
@@ -531,12 +533,39 @@ fn elem_get(fb: &mut lumen_codegen::FunctionBuilder<'_>, obj: lumen_codegen::Val
 #[cfg(feature = "jit")]
 fn field_get(
     fb: &mut lumen_codegen::FunctionBuilder<'_>,
-    ic: &crate::bytecode::IcState,
+    ways: &[&Cell<IcState>],
     obj: lumen_codegen::Value,
     miss: lumen_codegen::Block,
 ) -> Option<lumen_codegen::Value> {
-    let ic = crate::bytecode::jit::layout::prop_ic_of(ic)?;
+    let ic = crate::bytecode::jit::layout::prop_ic_of(ways)?;
     Some(crate::bytecode::jit::layout::prop_word(fb, obj, &ic, miss))
+}
+
+#[cfg(feature = "jit")]
+fn field_slot(
+    fb: &mut lumen_codegen::FunctionBuilder<'_>,
+    ways: &[&Cell<IcState>],
+    obj: lumen_codegen::Value,
+    miss: lumen_codegen::Block,
+) -> Option<lumen_codegen::Value> {
+    let ic = crate::bytecode::jit::layout::prop_ic_of(ways).filter(|ic| ic.has_own())?;
+    Some(crate::bytecode::jit::layout::prop_word_ref(fb, obj, &ic, miss))
+}
+
+#[cfg(feature = "jit")]
+fn field_add(
+    fb: &mut lumen_codegen::FunctionBuilder<'_>,
+    ways: &[&Cell<IcState>],
+    obj: lumen_codegen::Value,
+    word: lumen_codegen::Value,
+    miss: lumen_codegen::Block,
+) -> bool {
+    let creates = crate::bytecode::jit::layout::create_ways(ways.iter().copied());
+    if creates.is_empty() {
+        return false;
+    }
+    crate::bytecode::jit::layout::prop_create(fb, obj, &creates, word, miss);
+    true
 }
 
 #[cfg(feature = "jit")]
