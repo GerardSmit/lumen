@@ -26,16 +26,7 @@ impl<'a> Reader<'a> {
     }
 
     fn varint(&mut self) -> Option<u32> {
-        let mut v = 0u32;
-        for shift in (0..35).step_by(7) {
-            let byte = *self.b.get(self.at)?;
-            self.at += 1;
-            v |= u32::from(byte & 0x7f) << shift;
-            if byte & 0x80 == 0 {
-                return Some(v);
-            }
-        }
-        None
+        u32::try_from(lumen_common::aot::read_varint(self.b, &mut self.at).ok()?).ok()
     }
 
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
