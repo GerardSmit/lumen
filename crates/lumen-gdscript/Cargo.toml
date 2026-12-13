@@ -1,0 +1,19 @@
+[package]
+name = "lumen-gdscript"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+lumen-bind = { path = "../lumen-bind" }
+lumen-common = { path = "../lumen-common" }
+lumen-os = { path = "../lumen-os" }
+lumen-vm = { path = "../lumen-vm" }
