@@ -898,10 +898,12 @@ pub(crate) fn prop_ic(chunk: &Chunk, cache: u32) -> Option<PropIc> {
     ic.nonempty()
 }
 
-/// The [`PropIc`] of one cache state.
-pub(crate) fn prop_ic_of(st: &crate::bytecode::IcState) -> Option<PropIc> {
+/// The [`PropIc`] of a site's cache cells.
+pub(crate) fn prop_ic_cells(cells: &[std::cell::Cell<crate::bytecode::IcState>]) -> Option<PropIc> {
     let mut ic = PropIc::default();
-    ic.add(st);
+    for c in cells {
+        ic.add(&c.get());
+    }
     ic.nonempty()
 }
 
@@ -1351,11 +1353,15 @@ pub(crate) struct CreateWay {
 
 /// The creation ways of set IC `cache` at compile time (see [`CreateWay`]).
 pub(crate) fn create_ic(chunk: &Chunk, cache: u32) -> Vec<CreateWay> {
+    create_ways((0..PROP_IC_WAYS).map_while(|k| chunk.caches.get_allocated(cache as usize + k)))
+}
+
+/// The creation ways (see [`CreateWay`]) of a set site's cache cells.
+pub(crate) fn create_ways<'a>(
+    cells: impl Iterator<Item = &'a std::cell::Cell<crate::bytecode::IcState>>,
+) -> Vec<CreateWay> {
     let mut ways: Vec<CreateWay> = Vec::new();
-    for k in 0..PROP_IC_WAYS {
-        let Some(cell) = chunk.caches.get_allocated(cache as usize + k) else {
-            break;
-        };
+    for cell in cells {
         let st = cell.get();
         if st.depth != crate::bytecode::IC_CREATE || ways.iter().any(|w| w.recv == st.recv_shape) {
             continue;
