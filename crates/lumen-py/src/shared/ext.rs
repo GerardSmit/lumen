@@ -654,6 +654,7 @@ impl Interp {
     }
 
     /// Pending weakref callbacks and watcher events run where the legacy loop runs them.
+    #[inline]
     pub(super) fn drain_pending(&mut self) {
         if crate::weak::has_pending() {
             self.run_weak_callbacks();
@@ -664,6 +665,7 @@ impl Interp {
     }
 
     /// CPython checks for signals when a native call returns.
+    #[inline]
     pub(super) fn after_native_call(&mut self) -> R<()> {
         if lumen_os::signal::any_pending() {
             crate::builtins::signalm::check(self)?;

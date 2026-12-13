@@ -8,7 +8,12 @@ use std::cell::Cell;
 use lumen_vm::bytecode::{
     ArithOp, CallOther, Callee, Closure, CmpOp, ExtCtx, ExtFlow, Lang, NativeCall, NativeRet, Site, Thread, VmError,
 };
+use lumen_vm::bytecode::jit::{ExtJit, JitMode, JitSpec, RcSpec, Truth};
+use lumen_vm::bytecode::Insn;
 use lumen_vm::exec::IcSlot;
+use lumen_vm::heap::GcBox;
+
+use super::ext::*;
 
 use super::{globals_of, monitored, PyProto};
 use crate::ast::{BinOp, CmpOp as PyCmp};
@@ -83,6 +88,70 @@ impl Lang for Interp {
     const HAS_INT: bool = true;
     const BIND_ARGS: bool = true;
     const SAFEPOINTS: bool = true;
+
+    // Tags: 0 Unbound, 1 None, 2 NotImplemented, 3 Ellipsis, 4 bool, 5 int, 6 float, 7 object.
+    const JIT: Option<JitSpec> = Some(JitSpec {
+        num_tag: 6,
+        nil_tag: 0,
+        trivial: 0x7f,
+        truth: &[
+            Truth::False,
+            Truth::False,
+            // `bool(NotImplemented)` raises.
+            Truth::Slow,
+            Truth::True,
+            Truth::Bool,
+            Truth::Nonzero,
+            Truth::Nonzero,
+            Truth::Slow,
+        ],
+        // `Div` raises on a zero divisor.
+        ieee: &[ArithOp::Add, ArithOp::Sub, ArithOp::Mul],
+        rc: Some(RcSpec {
+            tags: 1 << 7,
+            offset: GcBox::<Object>::STRONG_OFFSET as i32,
+            wide: false,
+            sticky: true,
+        }),
+        cell: None,
+        call: None,
+        int_tag: Some(5),
+    });
+
+    /// Off unless `LUMEN_VM_JIT` asks for it: native loops do not poll safepoints yet (GIL
+    /// hand-off, signals, interrupts), and extension ops called from native code cost more
+    /// than interpreted ones, which makes most Python loops slower.
+    fn jit_mode(&self) -> JitMode {
+        static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *SET.get_or_init(|| std::env::var_os("LUMEN_VM_JIT").is_some()) {
+            JitMode::from_env()
+        } else {
+            JitMode::Off
+        }
+    }
+
+    fn jit_ext(insn: &Insn) -> ExtJit {
+        let (op, a, b) = (insn.opcode(), insn.a() as u8, insn.b() as u8);
+        let one = |r: u8| ExtJit::Call { writes: Some((r, 1)), branch: None };
+        match op {
+            CHECK_BOUND | LIST_APPEND | SET_ADD | LIST_EXTEND | SET_UPDATE | DICT_UPDATE | DEL_SUBSCR => {
+                ExtJit::Call { writes: None, branch: None }
+            }
+            DISCARD | DEL_FAST | UNARY_POS | UNARY_INVERT | IS | IS_NOT | IN | NOT_IN | GET_ITER | LOAD_DEREF
+            | LOAD_ASSERTION_ERROR => one(a),
+            _ if (BIN_BASE..INPLACE_BASE + 16).contains(&op) => one(a),
+            FOR_ITER => ExtJit::Call {
+                writes: Some((a.min(b), a.abs_diff(b) + 1)),
+                branch: Some(insn.aux as usize),
+            },
+            BUILD_TUPLE | BUILD_LIST | BUILD_SET | BUILD_STRING | BUILD_SLICE => ExtJit::Call {
+                writes: Some((a, b.max(1))),
+                branch: None,
+            },
+            WITH_EXCEPT_END => ExtJit::Call { writes: Some((0, 255)), branch: Some(insn.aux as usize) },
+            _ => ExtJit::Call { writes: Some((0, 255)), branch: None },
+        }
+    }
 
     #[inline(always)]
     fn num(v: &Value) -> Option<f64> {
@@ -393,7 +462,7 @@ impl Lang for Interp {
         let f = th.slot(call.func).clone();
         let Value::Obj(fo) = &f else { unreachable!("natives are objects") };
         let Kind::Native(nd) = &fo.kind else { unreachable!("call_native on a non-native") };
-        let args = th.args(&call).to_vec();
+        let args: Vec<Value> = th.slots_mut(call.first(), call.nargs).iter_mut().map(std::mem::take).collect();
         self.drain_pending();
         let v = (nd.f)(self, &args, &[]).map_err(err)?;
         th.push(v);
@@ -423,7 +492,7 @@ impl Lang for Interp {
                 }
             }
         }
-        let args = th.args(&call).to_vec();
+        let args: Vec<Value> = th.slots_mut(call.first(), call.nargs).iter_mut().map(std::mem::take).collect();
         self.drain_pending();
         let v = self.call(&f, args, Vec::new()).map_err(err)?;
         th.push(v);
