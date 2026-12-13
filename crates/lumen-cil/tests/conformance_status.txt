@@ -55,10 +55,12 @@ corelib/math_fcalls.cs pass
 corelib/runtime_services.cs pass
 delegates/basic.cs skip not implemented yet (P1)
 delegates/begin_invoke_alternatives.cs skip not implemented yet (P1)
+delegates/closure_classes.cs pass
 delegates/closures.cs skip not implemented yet (P1)
 delegates/custom_delegate_types.cs skip not implemented yet (P1)
 delegates/events.cs skip not implemented yet (P1)
 delegates/func_composition.cs skip not implemented yet (P1)
+delegates/instance_and_virtual.cs pass
 delegates/lambda_forms.cs skip not implemented yet (P1)
 delegates/local_functions.cs skip not implemented yet (P1)
 delegates/method_groups_and_instance.cs skip not implemented yet (P1)
@@ -112,8 +114,8 @@ generics/generic_math_numbers.cs skip not implemented yet (P1)
 generics/generic_methods.cs skip not implemented yet (P1)
 generics/generic_struct.cs skip not implemented yet (P1)
 generics/generic_virtual_methods.cs skip not implemented yet (P1)
-generics/static_abstract_factory.cs pass
 generics/static_abstract.cs skip not implemented yet (P1)
+generics/static_abstract_factory.cs pass
 generics/static_per_instantiation.cs skip not implemented yet (P1)
 interfaces/basic.cs skip not implemented yet (P1)
 interfaces/default_methods.cs skip not implemented yet (P1)

@@ -292,6 +292,10 @@ impl Runtime {
             return inner;
         }
         let full = self.ts.ty(t).name.to_string();
+        if std::env::var_os("LUMEN_CIL_DEBUG_CCTOR").is_some() {
+            let s = self.exception_summary(&inner);
+            eprintln!("cctor of {full} failed: {s}");
+        }
         let wrapped = (|| {
             let tie_ty = self.corelib_type("System.TypeInitializationException")?;
             let v = self.new_exception("System.TypeInitializationException", &format!("The type initializer for '{full}' threw an exception."))?;
