@@ -354,10 +354,15 @@ fn op_use_kill<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> (RegSet, RegSet)
     let mut k = RegSet::default();
     let Some(op) = insn.op() else {
         match L::jit_ext(insn) {
-            ExtJit::Int32 { x, y, .. } | ExtJit::Equal { x, y, .. } => {
+            ExtJit::Int32 { dst, x, y, .. } | ExtJit::Equal { dst, x, y, .. } => {
                 u.insert(x as usize);
                 u.insert(y as usize);
+                // The op writes its result or throws.
+                k.insert(dst as usize);
                 return (u, k);
+            }
+            ExtJit::LeafRead { writes: Some((first, count)), .. } => {
+                k.range(first as usize, (first as usize + count as usize).min(n));
             }
             _ => {}
         }

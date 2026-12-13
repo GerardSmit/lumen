@@ -1011,6 +1011,9 @@ fn entry_failed<L: Lang>(th: &Thread<L>, p: &Proto<L>, native: &Native, entry: u
         let v = &th.stack[base + r as usize];
         let ok = analyze::kind_of::<L>(&spec, v) == kind;
         if !ok {
+            if log_enabled() {
+                eprintln!("[vm-jit] {}: entry {entry}: R{r} is not {kind:?}", p.name);
+            }
             wide[r as usize / 64] |= 1 << (r % 64);
         }
     }

@@ -315,6 +315,15 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
     /// Whether bit `tag` of `mask` is set.
     fn in_mask(&mut self, mask: u64, tag: V) -> V {
+        // The lowest tags, or one tag: a compare.
+        if mask != 0 && mask & (mask + 1) == 0 {
+            let k = self.i32c(mask.trailing_ones() as i64);
+            return self.fb.icmp(IntCC::Ult, tag, k);
+        }
+        if mask.count_ones() == 1 {
+            let k = self.i32c(mask.trailing_zeros() as i64);
+            return self.fb.icmp(IntCC::Eq, tag, k);
+        }
         let t = self.fb.convert(ConvOp::Uext, Type::I64, tag);
         let m = self.i64c(mask as i64);
         let sh = self.fb.binary(BinaryOp::Ushr, m, t);
@@ -619,12 +628,15 @@ impl<L: Lang> Tr<'_, '_, L> {
             let (mk, ty) = if rc.wide { (MemKind::I64, Type::I64) } else { (MemKind::I32, Type::I32) };
             let n = self.fb.load_with(mk, ptr, rc.offset, MemFlags::new(RC_CLASS));
             let one = self.fb.iconst(ty, 1);
-            let mut last = self.fb.icmp(IntCC::Ule, n, one);
-            if rc.sticky {
-                let max = self.fb.iconst(ty, -1);
-                let stuck = self.fb.icmp(IntCC::Eq, n, max);
-                last = self.fb.binary(BinaryOp::Bor, last, stuck);
-            }
+            let last = if rc.sticky {
+                // Not the last reference and not stuck: 2 <= n < max, one unsigned compare.
+                let two = self.fb.iconst(ty, 2);
+                let m = self.fb.binary(BinaryOp::Isub, n, two);
+                let span = self.fb.iconst(ty, -3);
+                self.fb.icmp(IntCC::Uge, m, span)
+            } else {
+                self.fb.icmp(IntCC::Ule, n, one)
+            };
             self.fb.brif(last, call, &[], dec, &[]);
             self.fb.switch_to_block(dec);
             let n1 = self.fb.binary(BinaryOp::Isub, n, one);
