@@ -153,6 +153,15 @@ impl Lang for JsLang {
         const NONE: (u8, u8) = (0, 0);
         let (a, b, c) = (insn.a() as u8, insn.b() as u8, insn.c() as u8);
         Some(match insn.opcode() {
+            // A virtual `arguments` op reads the count's slot and the parameters.
+            ext::OP_LEAF
+                if matches!(
+                    p.data.chunk().ops.get(insn.aux as usize),
+                    Some(crate::bytecode::Op::ArgsLen(..) | crate::bytecode::Op::ArgsGet(..))
+                ) =>
+            {
+                [(a, b), (0, p.data.s0 - 1)]
+            }
             ext::OP | ext::OP_LEAF | ext::OP_EXIT => [(a, b), (p.data.s0 - 1, 1)],
             ext::LOAD_LOCAL => [(b, 1), NONE],
             ext::LOOSE_EQ | ext::LOOSE_NE => [(b, 1), (c, 1)],

@@ -237,7 +237,14 @@ fn exits(op: &Op) -> bool {
 fn leafable(op: &Op) -> bool {
     matches!(
         op,
-        Op::InstanceOf(_) | Op::TypeofIs(..) | Op::MakeClosure(..) | Op::MakeRegExp(..) | Op::MakeArray(_) | Op::MakeObject(..)
+        Op::InstanceOf(_)
+            | Op::TypeofIs(..)
+            | Op::MakeClosure(..)
+            | Op::MakeRegExp(..)
+            | Op::MakeArray(_)
+            | Op::MakeObject(..)
+            | Op::ArgsLen(..)
+            | Op::ArgsGet(..)
     )
 }
 

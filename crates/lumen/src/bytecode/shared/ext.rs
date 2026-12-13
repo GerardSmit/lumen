@@ -292,14 +292,27 @@ fn generic(l: &mut JsLang, th: &mut JsThread, cx: &ExtCtx<'_, JsLang>) -> Result
 }
 
 /// `ExtJit::Leaf` of `ext::OP_LEAF`: the ops of `translate::leafable` when they neither throw
-/// nor run code (allocations, a cached `instanceof`); anything else declines.
+/// nor run code (allocations, a cached `instanceof`, a virtual `arguments` object's count and
+/// its elements below the count); anything else declines.
 pub(super) unsafe extern "C" fn op_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
     let i = &mut (*(lang as *mut JsLang)).0;
     let p = &*(proto as *const lumen_vm::bytecode::Proto<JsLang>);
     let (w, jpc) = (p.code[pc as usize], p.code[pc as usize + 1] as usize);
     let chunk = p.data.chunk();
+    let slots = regs as *const Value;
     let regs = (regs as *mut Value).add(lumen_vm::bytecode::insn::a_of(w));
     let v = match chunk.ops[jpc] {
+        Op::ArgsLen(s, _) => match &*slots.add(s as usize) {
+            Value::Num(n) => Value::Num(*n),
+            _ => return 1,
+        },
+        Op::ArgsGet(s, tag) => match (&*slots.add(s as usize), &*regs) {
+            (Value::Num(n), Value::Num(k)) if *k >= 0.0 && k < n && k.trunc() == *k => {
+                let base = (tag & !crate::bytecode::VIRT_REST) as usize;
+                (*slots.add(base + *k as usize)).clone()
+            }
+            _ => return 1,
+        },
         Op::InstanceOf(c) => match i.instanceof_ic_hit(&*regs, &*regs.add(1), chunk.caches.at(c as usize)) {
             Some(hit) => {
                 *regs.add(1) = Value::Undefined;
