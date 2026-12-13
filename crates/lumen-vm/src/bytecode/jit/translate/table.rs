@@ -354,6 +354,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.fb.jump(join, &[]);
             self.fb.switch_to_block(next);
         }
+        self.fb.mark_cold();
         let sc = self.scratch_addr();
         let f = self.helper(words.unpack as usize, &[Type::I64, PTR], None);
         self.fb.call_fn(f, &[w, sc]);
@@ -951,8 +952,9 @@ impl<L: Lang> Tr<'_, '_, L> {
             let miss = self.fb.create_block();
             let w = self.word_borrowed(fs.words, a, miss);
             if let Some(addr) = slot(&mut self.fb, cells, obj, miss) {
-                let old = self.fb.load(MemKind::I64, addr, 0);
-                self.fb.store(MemKind::I64, addr, w, 0);
+                let class = lumen_codegen::MemFlags::new(set.slot_class);
+                let old = self.fb.load_with(MemKind::I64, addr, 0, class);
+                self.fb.store_with(MemKind::I64, addr, w, 0, class);
                 self.retain_borrowed(fs.words, a);
                 self.release_word(old, fs.words, join);
             } else {
@@ -1035,7 +1037,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 self.fb.switch_to_block(hit);
                 let rc = self.spec.rc.expect("rc spec");
                 let (mk, ty) = if rc.wide { (MemKind::I64, Type::I64) } else { (MemKind::I32, Type::I32) };
-                let n = self.fb.load(mk, ptr, rc.offset);
+                let n = self.fb.load_with(mk, ptr, rc.offset, lumen_codegen::MemFlags::new(super::RC_CLASS));
                 let one = self.fb.iconst(ty, 1);
                 let mut last = self.fb.icmp(IntCC::Ule, n, one);
                 if rc.sticky {
@@ -1047,7 +1049,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 self.fb.brif(last, rel, &[], dec, &[]);
                 self.fb.switch_to_block(dec);
                 let n1 = self.fb.binary(BinaryOp::Isub, n, one);
-                self.fb.store(mk, ptr, n1, rc.offset);
+                self.fb.store_with(mk, ptr, n1, rc.offset, lumen_codegen::MemFlags::new(super::RC_CLASS));
                 self.fb.jump(join, &[]);
                 self.fb.switch_to_block(next);
             }

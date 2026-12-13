@@ -508,7 +508,12 @@ impl Lang for JsLang {
         get: field_get,
         words: PackFns::of::<crate::value::JsPack>(),
         num: Some(lumen_vm::bytecode::jit::FieldNum { key: length_key, get: length_get }),
-        set: Some(lumen_vm::bytecode::jit::FieldSet { num: field_set_num, slot: Some(field_slot), create: field_create }),
+        set: Some(lumen_vm::bytecode::jit::FieldSet {
+            num: field_set_num,
+            slot: Some(field_slot),
+            slot_class: crate::bytecode::jit::layout::VALUE_CLASS,
+            create: field_create,
+        }),
     });
 
     fn call_native(&mut self, _: &mut JsThread, _: NativeCall) -> Result<NativeRet, Value> {
@@ -659,7 +664,13 @@ fn name_jit(writes: Option<(u8, u8)>, reg: u8) -> ExtJit {
         ExtJit::LeafRead {
             writes,
             leaf: super::ext::name_leaf,
-            read: lumen_vm::bytecode::jit::ExtRead { get: name_read, words: PackFns::of::<crate::value::JsPack>(), reg },
+            read: lumen_vm::bytecode::jit::ExtRead {
+                get: name_read,
+                words: PackFns::of::<crate::value::JsPack>(),
+                slot: Some(binding_read),
+                slot_flags: crate::bytecode::jit::layout::binding_flags(),
+                reg,
+            },
         }
     }
     #[cfg(not(feature = "jit"))]
@@ -701,6 +712,35 @@ fn name_read(
     Some(crate::bytecode::jit::layout::entry_word(fb, e, 0, miss))
 }
 
+/// `ExtRead::slot` of a read of a captured binding or of a free name resolving to a scope
+/// binding: the binding's value through the chunk's caches under the innermost frame's
+/// environment (`State::cur_env`).
+#[cfg(feature = "jit")]
+fn binding_read(
+    fb: &mut lumen_codegen::FunctionBuilder<'_>,
+    lang: lumen_codegen::Value,
+    proto: *const u8,
+    pc: usize,
+    miss: lumen_codegen::Block,
+) -> Option<lumen_codegen::Value> {
+    use std::mem::offset_of;
+    // SAFETY: the shared JIT passes a prototype of this language.
+    let p = unsafe { &*(proto as *const lumen_vm::bytecode::Proto<JsLang>) };
+    let chunk = p.data.chunk();
+    let op = chunk.ops[*p.code.get(pc + 1)? as usize];
+
+    let ptr = lumen_vm::exec::native::PTR;
+    let eo = offset_of!(JsLang, 0) + offset_of!(Interp, vm_shared) + offset_of!(super::State, cur_env);
+    let eo = fb.iconst(ptr, eo as i64);
+    let envp = fb.binary(lumen_codegen::BinaryOp::Iadd, lang, eo);
+    match op {
+        crate::bytecode::Op::LoadCap(n) => crate::bytecode::jit::build::cap_value_ir(fb, chunk, envp, n, miss),
+        crate::bytecode::Op::LoadName(_, c) | crate::bytecode::Op::LoadNameForCall(_, c) => {
+            crate::bytecode::jit::build::name_value_ir(fb, chunk, envp, c, miss)
+        }
+        _ => None,
+    }
+}
 /// `FieldNum::key`: the key constant names `length`.
 #[cfg(feature = "jit")]
 fn length_key(proto: *const u8, k: usize) -> bool {
