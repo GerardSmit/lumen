@@ -16,13 +16,15 @@
 //! `Int` / `Num` kinds); `int32` and `native int` arithmetic, unsigned and checked forms,
 //! shifts, bit operations and conversions use the typed extension ops of `extops`.
 
+mod eh;
 mod stack;
 
 use std::collections::HashMap;
 
 use cildec::{Instruction, OpCode, Operand, TableId};
-use lumen_vm::bytecode::{Builder, Label, Op};
+use lumen_vm::bytecode::{Builder, Closure, Label, Lang, Op};
 
+use crate::exceptions::EhTables;
 use crate::extops::{self, conv, AOp, Cond};
 use crate::metadata::assembly::Result;
 use crate::metadata::{AsmId, IlBody, SigType};
@@ -37,22 +39,25 @@ pub use stack::Kind as StackKind;
 /// Language data on every prototype.
 pub struct CilProto {
     pub method: MethodId,
+    pub eh: EhTables,
 }
 
 /// Registers are 8-bit operands; frames this crate builds stay below this.
 const MAX_FRAME: usize = 250;
 
 pub fn translate(rt: &mut Runtime, method: MethodId) -> Result<lumen_vm::bytecode::Proto<Runtime>> {
-    let md = rt.ts.method(method);
-    let (asm_id, rid, name) = (md.asm, md.rid, format!("{}::{}", rt.ts.ty(md.owner).name, md.name));
+    let (asm_id, rid, name) = method_source(rt, method);
     let asm = rt.ts.universe.get(asm_id).clone();
     let body = IlBody::decode(&asm, rid)?.ok_or_else(|| format!("{name} has no IL body"))?;
-    if !body.handlers.is_empty() {
-        return Err(format!("{name}: exception handling is not supported yet (P1-3)"));
-    }
-    let mut t = Translator::new(rt, method, asm_id, body, &name)?;
+    let mut t = Translator::new(rt, method, asm_id, body, &name, None)?;
     t.run()?;
-    t.finish(&name)
+    let filters = t.build_filters(&name)?;
+    t.finish(&name, filters)
+}
+
+fn method_source(rt: &Runtime, method: MethodId) -> (AsmId, u32, String) {
+    let md = rt.ts.method(method);
+    (md.asm, md.rid, format!("{}::{}", rt.ts.ty(md.owner).name, md.name))
 }
 
 struct Translator<'a> {
@@ -79,6 +84,8 @@ struct Translator<'a> {
     max_window: usize,
     returns: bool,
     ret_kind: Option<Kind>,
+    eh: eh::Eh,
+    filter: Option<(usize, usize)>,
     async_body: bool,
     unhoisted: Vec<u8>,
     skip: usize,
@@ -104,7 +111,9 @@ fn kind_of(rt: &mut Runtime, asm: AsmId, t: &SigType) -> Result<Kind> {
 }
 
 impl<'a> Translator<'a> {
-    fn new(rt: &'a mut Runtime, mid: MethodId, asm: AsmId, body: IlBody, name: &str) -> Result<Self> {
+    /// `filter`: translate only the instructions `[start, end)` of a filter block, as a proto
+    /// taking the frame's arguments and locals and then the exception.
+    fn new(rt: &'a mut Runtime, mid: MethodId, asm: AsmId, body: IlBody, name: &str, filter: Option<(usize, usize)>) -> Result<Self> {
         let md = rt.ts.method(mid);
         let sig = md.sig.clone();
         let mut arg_kinds = Vec::new();
@@ -131,7 +140,8 @@ impl<'a> Translator<'a> {
         };
         let nargs = arg_kinds.len();
         let s = nargs + local_kinds.len();
-        let w = s + body.max_stack as usize + 2;
+        let eh = if filter.is_some() { eh::Eh::default() } else { eh::Eh::analyze(rt, asm, &body, s + body.max_stack as usize + 2)? };
+        let w = s + body.max_stack as usize + 2 + eh.reg_count();
         if w + 8 > MAX_FRAME {
             return Err(format!("{name}: frame too large ({w} registers); wide frames are not supported yet"));
         }
@@ -142,29 +152,43 @@ impl<'a> Translator<'a> {
             Vec::new()
         };
         let n = body.insns.len();
+        let nparams = if filter.is_some() { s + 1 } else { nargs };
+        let mut label_state = HashMap::new();
+        for (i, kinds) in eh.entry_states() {
+            if i < n {
+                label_state.insert(i, kinds);
+            }
+        }
+        let mut leaders = leaders;
+        for &i in label_state.keys() {
+            leaders[i] = true;
+        }
+        let stack = if filter.is_some() { vec![Ent { kind: Kind::Ref, loc: Loc::Slot }] } else { Vec::new() };
         Ok(Translator {
             rt,
             mid,
             asm,
-            b: Builder::new(name, nargs as u8, false),
+            b: Builder::new(name, nparams as u8, false),
             nargs,
             arg_kinds,
             locals: body.locals.clone(),
             local_kinds,
             s,
             w,
-            stack: Vec::new(),
+            stack,
             consts: HashMap::new(),
             leaders,
             pc_of: vec![0; n + 1],
             emitted: vec![false; n + 1],
             pending: Vec::new(),
-            label_state: HashMap::new(),
+            label_state,
             reachable: true,
             last_def: None,
             max_window: 0,
             returns: ret_kind.is_some(),
             ret_kind,
+            eh,
+            filter,
             async_body,
             unhoisted,
             skip: 0,
