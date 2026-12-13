@@ -1,5 +1,8 @@
+mod common;
+
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
 
@@ -35,10 +38,9 @@ fn cluster_fork_runs_real_worker_process() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
-        .arg(&script)
-        .output()
-        .expect("run cluster script");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lumen-cli"));
+    command.arg(&script);
+    let output = common::output_within(command, Duration::from_secs(60));
     let _ = std::fs::remove_dir_all(&dir);
 
     assert!(
