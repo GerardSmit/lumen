@@ -8,6 +8,7 @@ mod coro;
 mod frame;
 mod guard;
 mod ic;
+pub mod mem_class;
 pub mod native;
 pub mod tier;
 

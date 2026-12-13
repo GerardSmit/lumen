@@ -543,6 +543,49 @@ or `legacy`: the JS interpreter and JIT, unchanged and the default). Code:
   (`JIT_RESOLVE` resolves the callee in a leaf). Anything else runs through `Interp::call` in
   `Lang::call_other`.
 
+### Legacy JIT optimizations: shared-JIT status
+
+The legacy JS JIT (`crates/lumen/src/bytecode/jit/`) is the checklist: every mechanism it has
+moves into `lumen_vm::bytecode::jit` as generic code (a spec or hook the JS side fills), so the
+moved code is the only copy once legacy is deleted. Ordered roughly by v8-v7 payoff.
+
+| # | Legacy mechanism (where) | Shared JIT |
+|---|---|---|
+| 1 | Loop OSR at headers, whole-function code (`mod.rs`, `build.rs`) | yes |
+| 2 | Unboxed `Num`/`Bool` locals behind entry guards; speculative arithmetic guards, deopt and widening | yes |
+| 3 | Direct native-to-native calls on a frame stack (`call.rs`, shadow stack) | yes (slab frames, `ProtoJit::dentry`) |
+| 4 | Cheap call bookkeeping inline: lazy `fn_frames` record (`CallRec`, `sync_frames`), depth / GC poll / engine flags at the site | no: every call runs `h_enter` → `enter_direct` |
+| 5 | Return completed inline (result moved, slots dropped, record popped) | partial: fast return with `h_leave` → `leave_direct` |
+| 6 | Callee identity guard at the name load / call site; self-recursive calls of the code being compiled (`SELF_ID`) | partial: the resolve leaf runs per call (cached in the function object) |
+| 7 | General inlining of small callees with their frame kept (`inline_general.rs`) | no |
+| 8 | Inlining of pure arithmetic callees with `Math` probes and captured reads (`inline.rs`) | no |
+| 9 | Inlining of `this` methods, getters and setters on one shape (`inline_this.rs`) | no |
+| 10 | `new` through the constructor plan: one allocation helper plus plain stores (`new_plan.rs`) | partial: `NEW_PREP` runs the plan in a helper |
+| 11 | Feedback-typed element / property reads feeding unboxed arithmetic (`want_num`, `quick_num`) | yes: `num_reader` lookahead, exit after the read and widening of read and reader on non-numbers |
+| 12 | Dense-array element reads and number writes inline (`layout.rs` `elem_read` / `elem_write`) | yes (`JIT_ELEM`); non-number stores go through the helper |
+| 13 | Shape-guarded property loads from the IC, prototype chains (`prop_read`, `chain_read`) | yes (`JIT_FIELD`, first cache cell) |
+| 14 | Property stores inline, including appends along a transition (`prop_write`, `append_prop`) | yes: numbers over own fields and creations along a transition (`IcFieldSpec::set`, legacy `prop_set_num` / `prop_create`) |
+| 15 | Property and local update ops (`x.p++`, `update_prop`, `update_local`) | partial: locals only (`AddK` marks) |
+| 16 | Binding reads (name / capture caches, name paths, region caches) | partial: global-object names inline (`ExtJit::LeafRead`, `build::glob_entry_ir`); scope bindings and captures through the leaf |
+| 17 | Binding writes (`store_name_inline`, `store_cap`) | no: helper |
+| 18 | `===` / `==` inline, string equality inline (`strict_cmp`, `str_eq_inline`) | partial: `ExtJit::Equal` by tag/payload, strings in the helper |
+| 19 | `typeof x === "..."` and nullish tests inline (`typeof_is`, `nullish_inline`) | no |
+| 20 | Int32 bitwise and shift ops; int32 sums (`to_int32`, `int32_sum`) | partial: `ExtJit::Int32` (no int32 sums / kind) |
+| 21 | Number `%` inline (`num_mod`) | partial: `arith_num` through `h_num` |
+| 22 | `Math.*` intrinsics inline (`math_call`) | no |
+| 23 | `String.fromCharCode` / static string calls and forwarding wrappers (`str_static`, `inline_fwd.rs`) | no |
+| 24 | `.length` of arrays / strings / typed arrays inline | partial: arrays and strings (`IcFieldSpec::num`) |
+| 25 | String-keyed element access (`elem_get_str`, `elem_set_str`) | no |
+| 26 | Typed-array and `DataView` access, atomics, vector loops (`ta_access`, `dv_call`, `vector.rs`) | no |
+| 27 | Array / collection method fast calls (`arr_call`, `colm_*`) | no |
+| 28 | Destructuring, switch tables, template-literal caches inline | no (generic op) |
+| 29 | `try` handlers inside native code | yes (one web per register) |
+| 30 | `for…of` iterator steps inline (`iter_step`) | no (generic op) |
+| 31 | Alias classes for loads and stores (`mem.rs`), loop versioning / guard hoisting, the `i < a.length` bounds fact | partial: classes by address origin (`exec::mem_class`), loop versioning of the language emitters' guards; no bounds fact |
+| 32 | Safepoint budget at backedges; background compiles; executable-memory eviction | yes |
+| 33 | Cheap clones of non-number words read inline | yes (`store_word`): trivial tags, booleans and counted handles inline |
+| 34 | Generators / async bodies | no (legacy interpreter) |
+
 ### Dead once the shared loop is the default
 
 When the gate passes and `shared` becomes the default, these parts of `crates/lumen` become
