@@ -17,6 +17,8 @@
 //! shifts, bit operations and conversions use the typed extension ops of `extops`.
 
 mod eh;
+mod generic;
+pub use generic::NEEDS_EXACT;
 mod stack;
 
 use std::collections::HashMap;
@@ -26,6 +28,7 @@ use lumen_vm::bytecode::{Builder, Closure, Label, Lang, Op};
 
 use crate::exceptions::EhTables;
 use crate::extops::{self, conv, AOp, Cond};
+use crate::generics::GenericArgs;
 use crate::metadata::assembly::Result;
 use crate::metadata::{AsmId, IlBody, SigType};
 use crate::runtime::Runtime;
@@ -39,6 +42,10 @@ pub use stack::Kind as StackKind;
 /// Language data on every prototype.
 pub struct CilProto {
     pub method: MethodId,
+    /// `(constant index, lookup index)` of the operands that depend on a shared generic
+    /// parameter: the constant holds the lookup until a code variant replaces it with the
+    /// resolved value (`crate::generics::proto_for`).
+    pub lookups: Vec<(u32, u32)>,
     pub eh: EhTables,
 }
 
@@ -46,10 +53,16 @@ pub struct CilProto {
 const MAX_FRAME: usize = 250;
 
 pub fn translate(rt: &mut Runtime, method: MethodId) -> Result<lumen_vm::bytecode::Proto<Runtime>> {
+    translate_in(rt, method, GenericArgs::default())
+}
+
+/// Translate the IL of `method` for the generic context `args` (the canonical instantiation
+/// when code is shared, see `crate::generics`).
+pub fn translate_in(rt: &mut Runtime, method: MethodId, args: GenericArgs) -> Result<lumen_vm::bytecode::Proto<Runtime>> {
     let (asm_id, rid, name) = method_source(rt, method);
     let asm = rt.ts.universe.get(asm_id).clone();
     let body = IlBody::decode(&asm, rid)?.ok_or_else(|| format!("{name} has no IL body"))?;
-    let mut t = Translator::new(rt, method, asm_id, body, &name, None)?;
+    let mut t = Translator::new(rt, method, asm_id, body, &name, args, None)?;
     t.run()?;
     let filters = t.build_filters(&name)?;
     t.finish(&name, filters)
@@ -84,6 +97,7 @@ struct Translator<'a> {
     max_window: usize,
     returns: bool,
     ret_kind: Option<Kind>,
+    g: generic::GState,
     eh: eh::Eh,
     filter: Option<(usize, usize)>,
     async_body: bool,
@@ -105,7 +119,12 @@ fn kind_of(rt: &mut Runtime, asm: AsmId, t: &SigType) -> Result<Kind> {
             Some(u) => kind_of(rt, asm, &u)?,
             None => return Err("value types are not supported yet (P1-2)".into()),
         },
-        SigType::Var(_) | SigType::MVar(_) | SigType::GenericInst { .. } => return Err("generics are not supported yet (P1-4)".into()),
+        SigType::Type(t) => generic::kind_of_type(rt, *t)?,
+        SigType::GenericInst { .. } => {
+            let t = rt.ts.type_of_sig_in(asm, t, &GenericArgs::default())?;
+            generic::kind_of_type(rt, t)?
+        }
+        SigType::Var(_) | SigType::MVar(_) => return Err("unbound generic parameter".into()),
         SigType::Void | SigType::TypedRef => return Err(format!("{t:?} is not a value type of the stack")),
     })
 }
@@ -113,9 +132,10 @@ fn kind_of(rt: &mut Runtime, asm: AsmId, t: &SigType) -> Result<Kind> {
 impl<'a> Translator<'a> {
     /// `filter`: translate only the instructions `[start, end)` of a filter block, as a proto
     /// taking the frame's arguments and locals and then the exception.
-    fn new(rt: &'a mut Runtime, mid: MethodId, asm: AsmId, body: IlBody, name: &str, filter: Option<(usize, usize)>) -> Result<Self> {
+    fn new(rt: &'a mut Runtime, mid: MethodId, asm: AsmId, mut body: IlBody, name: &str, args: GenericArgs, filter: Option<(usize, usize)>) -> Result<Self> {
         let md = rt.ts.method(mid);
-        let sig = md.sig.clone();
+        let sig = std::rc::Rc::new(crate::generics::subst_method_sig(&md.sig, &args));
+        body.locals = body.locals.iter().map(|l| crate::generics::subst(l, &args)).collect();
         let mut arg_kinds = Vec::new();
         if sig.has_this {
             arg_kinds.push(Kind::Ref);
@@ -146,6 +166,7 @@ impl<'a> Translator<'a> {
             return Err(format!("{name}: frame too large ({w} registers); wide frames are not supported yet"));
         }
         let leaders = Self::find_leaders(&body);
+        let g = generic::GState::new(rt, asm, &body, args, &leaders);
         let unhoisted = if async_body {
             body.locals.iter().enumerate().filter(|(_, t)| matches!(t, SigType::ByRef(_))).map(|(i, _)| (nargs + i) as u8).collect()
         } else {
@@ -187,6 +208,7 @@ impl<'a> Translator<'a> {
             max_window: 0,
             returns: ret_kind.is_some(),
             ret_kind,
+            g,
             eh,
             filter,
             async_body,

@@ -492,6 +492,25 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
   x86-64 / AArch64 / ARM Linux, a module through the embedder's `WasmHost` on wasm32), and the
   background `worker` thread. The legacy JS JIT keeps its own stack-bytecode translator; JS on
   the shared loop (below) uses the shared JIT.
+- **Code variants** (`Proto::specialize` / `Proto::variant`, `kind_key`). One function can run as
+  several specialised copies chosen by a small *context key* (`u128`) the language supplies:
+  an instantiation's type arguments (CIL generics), the kinds of the arguments at a call site
+  (function splitting in a dynamic language). A variant is the base prototype with some
+  constants replaced (`overrides: (constant index, value)`) and `Proto::ctx_key` set; it has its
+  own tier counters, inline caches and `ProtoJit`, so the shared JIT compiles it as an
+  ordinary prototype and sees every override as a literal constant: a dictionary slot the base
+  code reads with `LoadK` is folded, and the value kinds that follow are known without guards.
+  Parameter kinds that the key fixes are declared through `Lang::jit_entry_reg(p, r, nargs)`,
+  which can read `p.ctx_key`. `Proto::variant(key, make)` is the cache: the first request
+  builds the variant (`make` returns the overrides and the variant's `ProtoData`, or `None` to
+  decline), later ones return the same `Rc`; after `Proto::MAX_VARIANTS` (16) keys, and for a
+  declined or invalid build, the base prototype is returned, so a megamorphic site runs one
+  shared body (CIL's canonical, dictionary-driven code is such a base). The key `0` is the base.
+  `kind_key(values)` packs the layout-contract tags of up to 15 values into a key. There is no
+  hook on the call path: the language chooses the variant where it creates the closure (CIL: the
+  closure of an exact instantiation) or, for call-site splitting, in `call_other` (return
+  `Callee::Other` for the generic closure, compute the key from the arguments, retry on the
+  variant). Tests: `crates/lumen-vm/tests/variants.rs` on the toy language.
 
 ### Debugging (`bytecode::debug`)
 

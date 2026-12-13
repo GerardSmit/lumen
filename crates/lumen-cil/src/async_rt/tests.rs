@@ -91,7 +91,7 @@ fn shape() -> Shape {
 }
 
 fn func(rt: &mut Runtime, b: Builder<Runtime>) -> Value {
-    let p = b.finish(CilProto { method: MethodId(0), eh: Default::default() }).expect("proto");
+    let p = b.finish(CilProto { method: MethodId(0), lookups: Vec::new(), eh: Default::default() }).expect("proto");
     rt.new_closure(Closure { proto: Rc::new(p), upvals: Box::new([]) })
 }
 

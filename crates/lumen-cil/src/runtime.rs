@@ -258,13 +258,17 @@ impl Runtime {
         if (md.is_static() || md.is_ctor()) && !self.ts.initialises_lazily(owner) {
             self.ensure_class_init(th, owner)?;
         }
-        let built = if !body && crate::async_rt::is_async(self, m) { crate::async_rt::thunk(self, m) } else { crate::translate::translate(self, m) };
+        let built = if !body && crate::async_rt::is_async(self, m) {
+            crate::async_rt::thunk(self, m).map(|p| (std::rc::Rc::new(p), Vec::new()))
+        } else {
+            crate::generics::proto_for(self, m)
+        };
         match built {
-            Ok(p) => {
+            Ok((p, upvals)) => {
                 if std::env::var_os("LUMEN_CIL_DISASM").is_some() {
                     eprintln!("== {}\n{}", self.ts.method_name(m), p.disassemble());
                 }
-                Ok(Closure { proto: std::rc::Rc::new(p), upvals: Box::new([]) })
+                Ok(Closure { proto: p, upvals: upvals.into() })
             }
             Err(e) => {
                 let name = self.ts.method_name(m);
