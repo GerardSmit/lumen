@@ -79,12 +79,10 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::{
-    activation, intern_name, ArithKind, CapInit, Chunk, CmpKind, NameIc, Op, TypeofKind,
-    UpdKind,
+    activation, intern_name, prim_const, ArithKind, CapInit, Chunk, CmpKind, NameIc, Op,
+    TypeofKind, UpdKind,
 };
 use crate::ast::Function;
-use crate::bigint::JsBigInt;
-use crate::value::Value;
 
 type R<T> = Result<T, String>;
 
@@ -533,6 +531,64 @@ impl StrTable {
     }
 }
 
+// ---- constants --------------------------------------------------------------------------------
+
+const CONST_TAGS: prim_const::Tags = prim_const::Tags {
+    undefined: 0,
+    empty: None,
+    null: 1,
+    false_: 2,
+    true_: 3,
+    num: 4,
+    str: 5,
+    bigint: 6,
+};
+
+/// Strings are string-table indices; numbers are the little-endian bits.
+struct ConstSink<'a> {
+    out: &'a mut Vec<u8>,
+    strings: &'a mut Strings,
+}
+
+impl prim_const::Sink for ConstSink<'_> {
+    fn tag(&mut self, tag: u8) {
+        self.out.push(tag);
+    }
+    fn num(&mut self, n: f64) {
+        self.out.extend_from_slice(&n.to_bits().to_le_bytes());
+    }
+    fn str(&mut self, s: &str) {
+        let i = self.strings.idx(s);
+        uv(self.out, i as u64);
+    }
+    fn sign(&mut self, negative: bool) {
+        self.out.push(negative as u8);
+    }
+}
+
+struct ConstSource<'a, 'b> {
+    r: &'a mut Rd<'b>,
+    strings: &'a StrTable,
+}
+
+impl prim_const::Source for ConstSource<'_, '_> {
+    fn tag(&mut self) -> R<u8> {
+        self.r.u8()
+    }
+    fn num(&mut self) -> R<f64> {
+        Ok(f64::from_bits(u64::from_le_bytes(
+            self.r.bytes(8)?.try_into().unwrap(),
+        )))
+    }
+    fn str(&mut self) -> R<&str> {
+        let i = self.r.uv()?;
+        self.strings.raw(i)
+    }
+    fn sign(&mut self) -> R<bool> {
+        Ok(self.r.u8()? != 0)
+    }
+}
+
 // ---- chunk encode -----------------------------------------------------------------------------
 
 /// Serialize one chunk. `fn_index` maps each inner function template (by `Rc` identity) to its
@@ -599,29 +655,7 @@ fn enc_chunk(
     }
     uv(out, consts.len() as u64);
     for c in consts {
-        match c {
-            Value::Undefined => out.push(0),
-            Value::Null => out.push(1),
-            Value::Bool(false) => out.push(2),
-            Value::Bool(true) => out.push(3),
-            Value::Num(n) => {
-                out.push(4);
-                out.extend_from_slice(&n.to_bits().to_le_bytes());
-            }
-            Value::Str(s) => {
-                out.push(5);
-                uv(out, strings.idx(s.as_str()) as u64);
-            }
-            Value::BigInt(b) => {
-                out.push(6);
-                out.push(b.is_negative() as u8);
-                let mag = if b.is_negative() { b.neg() } else { b.clone() };
-                uv(out, strings.idx(&mag.to_string_radix(16)) as u64);
-            }
-            Value::Empty | Value::Sym(_) | Value::Obj(_) => {
-                return Err("constant is not a primitive literal".into())
-            }
-        }
+        prim_const::encode(&mut ConstSink { out, strings }, &CONST_TAGS, c)?;
     }
     uv(out, names.len() as u64);
     for n in names {
@@ -709,27 +743,10 @@ fn dec_chunk(
     let n = r.len()?;
     let mut consts = Vec::with_capacity(n);
     for _ in 0..n {
-        consts.push(match r.u8()? {
-            0 => Value::Undefined,
-            1 => Value::Null,
-            2 => Value::Bool(false),
-            3 => Value::Bool(true),
-            4 => Value::Num(f64::from_bits(u64::from_le_bytes(
-                r.bytes(8)?.try_into().unwrap(),
-            ))),
-            5 => {
-                let i = r.uv()?;
-                Value::Str(strings.raw(i)?.into())
-            }
-            6 => {
-                let neg = r.u8()? != 0;
-                let i = r.uv()?;
-                let mag =
-                    JsBigInt::parse_radix(strings.raw(i)?, 16).ok_or("bytecode: bad bigint")?;
-                Value::BigInt(if neg { mag.neg() } else { mag })
-            }
-            t => return Err(format!("bytecode: bad const tag {t}")),
-        });
+        consts.push(prim_const::decode(
+            &mut ConstSource { r, strings },
+            &CONST_TAGS,
+        )?);
     }
     let n = r.len()?;
     let mut names = Vec::with_capacity(n);

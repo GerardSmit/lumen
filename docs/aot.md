@@ -184,9 +184,6 @@ and page-aligns code before the writable GOT. Its
 `encode_native` method writes the format-7 envelope. The
 `encode_native_with_locations` method embeds validated function-relative
 locations for local diagnostics. The
-`encode_native_stripped` method emits a blob without device line tables and a
-hash-bound host sidecar, validating each source location against that blob and
-requiring normalized relative source paths. The
 loader must preserve that relative virtual layout. XIP targets also align the
 code section's file offset to a target page.
 
@@ -197,8 +194,7 @@ import indices are checked against this table. The loader resolves every
 required import before allocating executable memory and reports the missing name.
 An optional `SEC_NATIVE_LINES` section carries versioned source names and
 function-relative locations; the container rejects paths or offsets outside
-the corresponding function. Stripped blobs omit the section and use the
-hash-bound host sidecar instead.
+the corresponding function.
 The loader retains embedded locations in owned memory, so `LoadedNative::source_at`
 can resolve a faulting PC without allocation.
 `lumen-bind` descriptors now expose a hash of their generated argument, result,
@@ -232,8 +228,7 @@ feature defaults on; `compiler` and `jit` control source/VM and JIT code separat
 The target now reports its page size and built-in module-table hash. Host
 linking uses the reported page size for the code/GOT boundary, and the mapping
 backend rejects a mismatch. Empty/parallel and versioned host Node catalogs
-have explicit table hashes; embedders freeze their ordered custom hash through
-`lumen::target::set_builtin_modules_hash` before the first target query.
+have explicit table hashes.
 
 `lumen-crypto::native_signature` signs exact native
 blob bytes with Ed25519 and verifies detached signatures against an allow-list.
@@ -264,9 +259,6 @@ also rechecks the signature policy. Inventory reports the highest accepted gener
 for each app as current or stale against the running target; it does not launch
 an app. An otherwise compatible blob is stale if its code/GOT mapping exceeds
 the device's current AOT reservation or violates page placement.
-The sidecar codec (`lumen-common`'s `hash` feature) stores sorted function/code-offset line
-entries and source names under the SHA-256 hash of the exact blob.
-Nothing produces or reads sidecars since the JavaScript native tier was deleted.
 
 `Engine::target_spec()` and `lumen::target::host()` report the linked engine.
 `native_fp = 0` means the engine has no format-7 loader of its own. AArch64 features come from host detection

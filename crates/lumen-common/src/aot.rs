@@ -17,15 +17,14 @@ pub const SEC_NATIVE_GOT_RELOCS: u32 = 10;
 pub const SEC_ASSETS: u32 = 12;
 
 pub mod assets;
-pub mod builtin_catalog;
+#[cfg(feature = "hash")]
+pub mod digest;
 pub mod fingerprint;
 pub mod got;
 pub mod install;
 pub mod native_data;
 pub mod native_lines;
 pub mod native_unwind;
-#[cfg(feature = "hash")]
-pub mod sidecar;
 pub mod vm_image;
 pub mod wire;
 
