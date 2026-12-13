@@ -12,6 +12,7 @@ use crate::bytecode::run::{finish_native, native, pop_return, suspend_values};
 use crate::bytecode::thread::{call_at, Thread};
 use crate::bytecode::{Closure, Lang, Proto};
 use crate::exec::{STATUS_OK, STATUS_THROW};
+use crate::value::VALUE_LAYOUT;
 
 /// Native-stack headroom below which calls from native code deopt (the interpreter then makes
 /// them in its own loop, without recursing).
@@ -96,14 +97,55 @@ pub(super) unsafe extern "C" fn h_drop<L: Lang>(f: *mut Frame<L>, r: u32) {
     *(*f).slots.offset(r as i32 as isize) = Default::default();
 }
 
-/// [`h_drop`] for the slots `base + i` of each bit `i` set in `mask`.
+/// [`h_drop`] for the slots `base + i` of each bit `i` set in `mask`. As native code releases
+/// inline: a trivial value only gets the nil tag, and a counted handle that is neither the last
+/// reference nor sticky a decrement; only the rest run the value's drop.
 pub(super) unsafe extern "C" fn h_drop_mask<L: Lang>(f: *mut Frame<L>, base: u32, mask: u64) {
+    let (trivial, rc, nil) = match L::JIT {
+        Some(s) => (s.trivial, s.rc, s.nil_tag),
+        None => (0, None, 0),
+    };
+    let slots = (*f).slots.add(base as usize);
     let mut m = mask;
     while m != 0 {
         let i = m.trailing_zeros();
         m &= m - 1;
-        *(*f).slots.add(base as usize + i as usize) = Default::default();
+        let v = slots.add(i as usize);
+        let tag = (v as *mut u8).add(VALUE_LAYOUT.tag_offset);
+        let t = *tag & 63;
+        if trivial >> t & 1 != 0 {
+            *tag = nil;
+            continue;
+        }
+        if let Some(rc) = rc {
+            if rc.tags >> t & 1 != 0 && release_shared(v as *const u8, rc) {
+                *tag = nil;
+                continue;
+            }
+        }
+        *v = Default::default();
     }
+}
+
+/// Drop one reference of the counted handle in value `v` when that leaves it alive and not
+/// sticky (the inline release of `Tr::drop_slot`); false, changing nothing, otherwise.
+#[inline(always)]
+unsafe fn release_shared(v: *const u8, rc: super::RcSpec) -> bool {
+    let at = (*(v.add(VALUE_LAYOUT.payload_offset) as *const *mut u8)).offset(rc.offset as isize);
+    if rc.wide {
+        let n = *(at as *const u64);
+        if n <= 1 || (rc.sticky && n == u64::MAX) {
+            return false;
+        }
+        *(at as *mut u64) = n - 1;
+    } else {
+        let n = *(at as *const u32);
+        if n <= 1 || (rc.sticky && n == u32::MAX) {
+            return false;
+        }
+        *(at as *mut u32) = n - 1;
+    }
+    true
 }
 
 /// Finish the return of the innermost frame, which exited with `word` (`EXIT_RETURN`) after a
