@@ -445,6 +445,44 @@ fn insn_pc_after(insn: &Insn) -> usize {
     insn.aux2 as usize
 }
 
+/// The pc of the instruction consuming the value a `GetIndex` / `GetField` at `pc` leaves in
+/// `R(A)` as a number: the first later instruction of its straight-line run that reads it
+/// (following moves), when that is arithmetic, a numeric comparison or an int32 extension op. Such a read is speculated to
+/// yield a number (an unboxed `Num` web); native code exits after the read when it does not.
+pub(crate) fn num_reader<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn, n: usize) -> Option<usize> {
+    let mut r = insn.a();
+    let mut q = pc + insn.len as usize;
+    for _ in 0..8 {
+        let i = p.insn(q)?;
+        let reads = uses(p, &i, n).contains(r);
+        match i.op() {
+            Some(Op::Move) if reads => r = i.a(),
+            Some(op) if reads => {
+                return matches!(
+                    op,
+                    Op::Add | Op::Sub | Op::Mul | Op::Div | Op::IDiv | Op::Mod | Op::Pow | Op::AddK | Op::SubK
+                        | Op::MulK | Op::DivK | Op::IDivK | Op::ModK | Op::PowK | Op::Neg | Op::Lt | Op::Le | Op::Gt
+                        | Op::Ge | Op::JumpIfLt | Op::JumpIfLe | Op::JumpIfGt | Op::JumpIfGe
+                )
+                .then_some(q);
+            }
+            Some(op) => {
+                if i.a() == r || op.info().flags & (flags::JUMP | flags::TERM | flags::CALL) != 0 {
+                    return None;
+                }
+            }
+            None => {
+                return match L::jit_ext(&i) {
+                    ExtJit::Int32 { x, y, .. } => (x as usize == r || y as usize == r).then_some(q),
+                    _ => None,
+                };
+            }
+        }
+        q += i.len as usize;
+    }
+    None
+}
+
 /// Registers an instruction reads (of an [`Analysis`]).
 pub(crate) fn uses<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> RegSet {
     use_kill(p, insn, n).0
@@ -532,6 +570,13 @@ fn writes<L: Lang>(
         Op::LoadK | Op::LoadKX => {
             let k = if op == Op::LoadK { insn.du() } else { insn.aux as usize };
             out.push((a, const_kind::<L>(spec, &p.consts[k])));
+        }
+        Op::GetIndex | Op::GetField
+            if speculate
+                && !widened
+                && num_reader(p, pc, insn, n).is_some_and(|q| widen.binary_search(&(q as u32)).is_err()) =>
+        {
+            out.push((a, Kind::Num))
         }
         Op::GetUpval | Op::GetUpvalCell | Op::NewCell | Op::GetCell | Op::NewClosure | Op::GetGlobal
         | Op::GetIndex | Op::GetField | Op::Len | Op::Concat => out.push((a, Kind::Boxed)),

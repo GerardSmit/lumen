@@ -564,7 +564,7 @@ moved code is the only copy once legacy is deleted. Ordered roughly by v8-v7 pay
 | 8 | Inlining of pure arithmetic callees with `Math` probes and captured reads (`inline.rs`) | no |
 | 9 | Inlining of `this` methods, getters and setters on one shape (`inline_this.rs`) | no |
 | 10 | `new` through the constructor plan: one allocation helper plus plain stores (`new_plan.rs`) | partial: `NEW_PREP` runs the plan in a helper |
-| 11 | Feedback-typed element / property reads feeding unboxed arithmetic (`want_num`, `quick_num`) | no |
+| 11 | Feedback-typed element / property reads feeding unboxed arithmetic (`want_num`, `quick_num`) | yes: `num_reader` lookahead, exit after the read and widening of read and reader on non-numbers |
 | 12 | Dense-array element reads and number writes inline (`layout.rs` `elem_read` / `elem_write`) | yes (`JIT_ELEM`); non-number stores go through the helper |
 | 13 | Shape-guarded property loads from the IC, prototype chains (`prop_read`, `chain_read`) | yes (`JIT_FIELD`, first cache cell) |
 | 14 | Property stores inline, including appends along a transition (`prop_write`, `append_prop`) | no |
@@ -577,16 +577,16 @@ moved code is the only copy once legacy is deleted. Ordered roughly by v8-v7 pay
 | 21 | Number `%` inline (`num_mod`) | partial: `arith_num` through `h_num` |
 | 22 | `Math.*` intrinsics inline (`math_call`) | no |
 | 23 | `String.fromCharCode` / static string calls and forwarding wrappers (`str_static`, `inline_fwd.rs`) | no |
-| 24 | `.length` of arrays / strings / typed arrays inline | no (property IC only) |
+| 24 | `.length` of arrays / strings / typed arrays inline | partial: arrays and strings (`IcFieldSpec::num`) |
 | 25 | String-keyed element access (`elem_get_str`, `elem_set_str`) | no |
 | 26 | Typed-array and `DataView` access, atomics, vector loops (`ta_access`, `dv_call`, `vector.rs`) | no |
 | 27 | Array / collection method fast calls (`arr_call`, `colm_*`) | no |
 | 28 | Destructuring, switch tables, template-literal caches inline | no (generic op) |
 | 29 | `try` handlers inside native code | yes (one web per register) |
 | 30 | `for…of` iterator steps inline (`iter_step`) | no (generic op) |
-| 31 | Alias classes for loads and stores (`mem.rs`), loop versioning / guard hoisting, the `i < a.length` bounds fact | partial: frame alias class only |
+| 31 | Alias classes for loads and stores (`mem.rs`), loop versioning / guard hoisting, the `i < a.length` bounds fact | partial: classes by address origin (`exec::mem_class`), loop versioning of the language emitters' guards; no bounds fact |
 | 32 | Safepoint budget at backedges; background compiles; executable-memory eviction | yes |
-| 33 | Cheap clones of non-number words read inline | no: `unpack_word` call |
+| 33 | Cheap clones of non-number words read inline | yes (`store_word`): trivial tags, booleans and counted handles inline |
 | 34 | Generators / async bodies | no (legacy interpreter) |
 
 ### Dead once the shared loop is the default

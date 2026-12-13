@@ -324,6 +324,19 @@ pub struct IcFieldSpec<I: 'static> {
         lumen_codegen::Block,
     ) -> Option<lumen_codegen::Value>,
     pub words: PackFns,
+    /// Fields read as a number computed from the receiver (JS `length`), see [`FieldNum`].
+    pub num: Option<FieldNum>,
+}
+
+/// A `GetField` key whose value the language computes as a number from the receiver's layout
+/// (an array's or a string's `length`).
+#[derive(Clone, Copy)]
+pub struct FieldNum {
+    /// `key(proto, k)`: whether constant `k` of the prototype (`*const Proto<L>`) is such a key.
+    pub key: fn(*const u8, usize) -> bool,
+    /// `get(fb, obj, miss)`: the `F64` value for the receiver at address `obj` (any tag), every
+    /// guard branching to `miss`.
+    pub get: for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, lumen_codegen::Value, lumen_codegen::Block) -> lumen_codegen::Value,
 }
 
 /// `Len` of a table whose `ok` fields are zero ([`TableSpec::len`]): `len(handle)` (it runs
@@ -531,6 +544,8 @@ pub(super) struct Native {
     osr: Vec<u32>,
     /// Pcs of speculation guards (their resume exits count toward widening), sorted.
     guarded: Vec<u32>,
+    /// `(exit pc, read pc)`: exits after typed reads, counted toward widening the read.
+    read_guards: Vec<(u32, u32, u32)>,
     /// Per entry: the unboxed registers live there and their kinds.
     entries: Vec<Vec<(u8, analyze::Kind)>>,
 }
@@ -722,11 +737,19 @@ pub(super) fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32) -> Outc
         EXIT_RESUME => {
             // SAFETY: as above.
             unsafe { th.frames.last_mut().unwrap_unchecked().pc = pc as u32 };
-            if code.is_some_and(|n| n.guarded.binary_search(&(pc as u32)).is_ok())
-                && note_deopt(&mut ip.jit.deopts.borrow_mut(), pc)
-            {
-                ip.jit.widen_pcs.borrow_mut().push(pc as u32);
-                retire(ip, "deopts");
+            let at = code.as_ref().and_then(|n| {
+                if n.guarded.binary_search(&(pc as u32)).is_ok() {
+                    return Some((pc, pc));
+                }
+                let k = n.read_guards.partition_point(|&(e, ..)| (e as usize) < pc);
+                n.read_guards.get(k).filter(|&&(e, ..)| e as usize == pc).map(|&(_, r, u)| (r as usize, u as usize))
+            });
+            // A typed read that saw a non-number also widens its reader, whose guards would fail next.
+            if let Some((at, reader)) = at {
+                if note_deopt(&mut ip.jit.deopts.borrow_mut(), at) {
+                    ip.jit.widen_pcs.borrow_mut().extend([at as u32, reader as u32]);
+                    retire(ip, "deopts");
+                }
             }
             Outcome::Resume
         }
@@ -929,6 +952,7 @@ fn install<L: Lang>(
                 entry: l.entry,
                 osr: rest.osr,
                 guarded: rest.guarded,
+                read_guards: rest.read_guards,
                 entries: rest.entries,
             })));
             if let Some(old) = old {

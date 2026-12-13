@@ -44,6 +44,8 @@ pub(crate) struct Rest {
     /// Helper addresses by import id.
     pub externs: Vec<u64>,
     pub osr: Vec<u32>,
+    /// `(exit pc, read pc)` of the exits after typed reads that got no number, sorted.
+    pub read_guards: Vec<(u32, u32, u32)>,
     pub guarded: Vec<u32>,
     pub entries: Vec<Vec<(u8, Kind)>>,
 }
@@ -87,6 +89,9 @@ struct Tr<'a, 'f, L: Lang> {
     externs: Vec<u64>,
     funcs: Vec<(usize, FuncRef)>,
     guarded: Vec<u32>,
+    read_guards: Vec<(u32, u32, u32)>,
+    /// The destination of the typed read being lowered (written boxed, then unboxed).
+    typed: Option<(usize, Block)>,
     speculate: bool,
 }
 
@@ -159,6 +164,8 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
         externs: Vec::new(),
         funcs: Vec::new(),
         guarded: Vec::new(),
+        read_guards: Vec::new(),
+        typed: None,
         speculate: h.speculate,
     };
     tr.reload();
@@ -168,13 +175,18 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
     let Tr {
         externs,
         mut guarded,
+        mut read_guards,
         an,
+        lay,
         fb,
         ..
     } = tr;
     fb.finish();
+    classify(&mut func, &lay);
     guarded.sort_unstable();
     guarded.dedup();
+    read_guards.sort_unstable();
+    read_guards.dedup();
     let osr = an.headers.iter().map(|&h| h as u32).collect();
     Ok((
         func,
@@ -182,9 +194,36 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
             externs,
             osr,
             guarded,
+            read_guards,
             entries,
         },
     ))
+}
+
+/// Reference counts of shared handles.
+const RC_CLASS: AliasClass = AliasClass(6);
+
+/// Alias classes by address origin: the unit's registers, constants and upvalues, its context
+/// and thread, everything else object memory (see `exec::mem_class`).
+fn classify(func: &mut Function, lay: &Layout) {
+    use crate::exec::mem_class::{Field, Origins};
+    let fields = [
+        Field { offset: off::SLOTS, class: AliasClass(10), notrap: true },
+        Field { offset: off::CONSTS, class: AliasClass(5), notrap: true },
+        Field { offset: off::UPVALS, class: AliasClass(12), notrap: true },
+        Field { offset: lay.jf_interp, class: AliasClass(9), notrap: true },
+        Field { offset: i32::MIN, class: AliasClass(13), notrap: true },
+    ];
+    crate::exec::mem_class::classify(
+        func,
+        &Origins {
+            header: AliasClass::FRAME,
+            fields: &fields,
+            derived: &[(3, lay.ctx_th, 4)],
+            marked: &[],
+            inward: 0,
+        },
+    );
 }
 
 impl<L: Lang> Tr<'_, '_, L> {
@@ -507,6 +546,9 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
     }
     fn boxed(&self, r: usize) -> Result<(), String> {
+        if self.typed.is_some_and(|(t, _)| t == r) {
+            return Ok(());
+        }
         match self.def_kind(r) {
             Kind::Boxed => Ok(()),
             _ => Err(format!("register {r}: a boxed value into an unboxed register")),
@@ -515,10 +557,15 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// Add one reference to the handle at `base + o` (an rc tag's payload).
     fn rc_inc(&mut self, base: V, o: i32) {
-        let rc = self.spec.rc.expect("rc spec");
         let ptr = self.fb.load(PTR_MEM, base, o + PAYLOAD);
+        self.rc_inc_ptr(ptr);
+    }
+
+    /// Add one reference to the counted handle `ptr`.
+    fn rc_inc_ptr(&mut self, ptr: V) {
+        let rc = self.spec.rc.expect("rc spec");
         let (mk, ty) = if rc.wide { (MemKind::I64, Type::I64) } else { (MemKind::I32, Type::I32) };
-        let n = self.fb.load(mk, ptr, rc.offset);
+        let n = self.fb.load_with(mk, ptr, rc.offset, MemFlags::new(RC_CLASS));
         let one = self.fb.iconst(ty, 1);
         let mut n1 = self.fb.binary(BinaryOp::Iadd, n, one);
         if rc.sticky {
@@ -526,7 +573,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             let wrapped = self.fb.icmp(IntCC::Eq, n1, zero);
             n1 = self.fb.select(wrapped, n, n1);
         }
-        self.fb.store(mk, ptr, n1, rc.offset);
+        self.fb.store_with(mk, ptr, n1, rc.offset, MemFlags::new(RC_CLASS));
     }
 
     /// Release the value a boxed register holds before it is overwritten with raw stores:
@@ -554,7 +601,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             let s = self.slots();
             let ptr = self.fb.load(PTR_MEM, s, idx * VS + PAYLOAD);
             let (mk, ty) = if rc.wide { (MemKind::I64, Type::I64) } else { (MemKind::I32, Type::I32) };
-            let n = self.fb.load(mk, ptr, rc.offset);
+            let n = self.fb.load_with(mk, ptr, rc.offset, MemFlags::new(RC_CLASS));
             let one = self.fb.iconst(ty, 1);
             let mut last = self.fb.icmp(IntCC::Ule, n, one);
             if rc.sticky {
@@ -565,7 +612,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.fb.brif(last, call, &[], dec, &[]);
             self.fb.switch_to_block(dec);
             let n1 = self.fb.binary(BinaryOp::Isub, n, one);
-            self.fb.store(mk, ptr, n1, rc.offset);
+            self.fb.store_with(mk, ptr, n1, rc.offset, MemFlags::new(RC_CLASS));
             self.fb.jump(cont, &[]);
         } else {
             self.fb.jump(call, &[]);
@@ -1002,11 +1049,13 @@ impl<L: Lang> Tr<'_, '_, L> {
                 }
                 self.fb.switch_to_block(join);
             }
+            Op::GetIndex | Op::GetField if self.def_kind(a) == Kind::Num => self.typed_read(pc, insn, next)?,
             Op::GetIndex if self.get_index_inlines(insn) => self.get_index_inline(pc, insn)?,
             Op::SetIndex if self.set_index_inlines(insn) => self.set_index_inline(pc, insn)?,
             Op::GetIndex if self.get_index_elem_inlines(insn) => self.get_index_elem(pc, insn)?,
             Op::SetIndex if self.set_index_elem_inlines(insn) => self.set_index_elem(pc, insn)?,
             Op::Len if self.len_inlines(insn) => self.len_inline(pc, insn)?,
+            Op::GetField if self.num_field_inlines(insn) => self.num_field_get(pc, insn, next)?,
             Op::GetField if self.get_field_inlines(insn) => self.get_field_inline(pc, insn)?,
             Op::GetField if self.ic_field_inlines(insn) => self.ic_field_get(pc, insn)?,
             Op::SetField if self.set_field_inlines(insn) => self.set_field_inline(pc, insn)?,

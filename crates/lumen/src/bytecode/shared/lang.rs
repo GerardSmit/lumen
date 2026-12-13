@@ -456,6 +456,7 @@ impl Lang for JsLang {
     const JIT_FIELD: Option<IcFieldSpec<crate::bytecode::IcState>> = Some(IcFieldSpec {
         get: field_get,
         words: PackFns::of::<crate::value::JsPack>(),
+        num: Some(lumen_vm::bytecode::jit::FieldNum { key: length_key, get: length_get }),
     });
 
     fn call_native(&mut self, _: &mut JsThread, _: NativeCall) -> Result<NativeRet, Value> {
@@ -546,3 +547,20 @@ unsafe extern "C" fn resolve_direct(v: *const u8) -> *const u8 {
 
 // The IC layouts agree: a JS property site's ways are a shared IC slot's.
 const _: () = assert!(lumen_vm::bytecode::IC_WAYS == crate::bytecode::PROP_IC_WAYS);
+
+/// `FieldNum::key`: the key constant names `length`.
+#[cfg(feature = "jit")]
+fn length_key(proto: *const u8, k: usize) -> bool {
+    // SAFETY: the shared JIT passes a prototype of this language.
+    let p = unsafe { &*(proto as *const lumen_vm::bytecode::Proto<JsLang>) };
+    match p.consts.get(k) {
+        Some(Value::Num(n)) => p.data.chunk().names.get(*n as usize).is_some_and(|s| &**s == "length"),
+        _ => false,
+    }
+}
+
+/// `FieldNum::get`: `length` of an array or an all-ASCII string (the engine's layout emitter).
+#[cfg(feature = "jit")]
+fn length_get(fb: &mut lumen_codegen::FunctionBuilder<'_>, obj: lumen_codegen::Value, miss: lumen_codegen::Block) -> lumen_codegen::Value {
+    crate::bytecode::jit::layout::length(fb, obj, miss)
+}
