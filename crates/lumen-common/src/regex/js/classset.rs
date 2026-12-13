@@ -12,6 +12,8 @@ use crate::regex::{CharClass, Node};
 pub(super) struct ClassSet {
     pub(super) ranges: Vec<(u32, u32)>,
     pub(super) strings: Vec<Vec<char>>,
+    /// Syntactic MayContainStrings: decides whether the set may be negated.
+    pub(super) may_strings: bool,
 }
 
 impl ClassSet {
@@ -35,6 +37,7 @@ impl ClassSet {
     pub(super) fn union(mut self, other: ClassSet) -> ClassSet {
         self.ranges.extend(other.ranges);
         self.strings.extend(other.strings);
+        self.may_strings |= other.may_strings;
         self.normalize();
         self
     }
@@ -51,6 +54,7 @@ impl ClassSet {
             }
         }
         self.strings.retain(|s| other.strings.contains(s));
+        self.may_strings &= other.may_strings;
         self.ranges = ranges;
         self.normalize();
         self
@@ -82,7 +86,7 @@ impl ClassSet {
 
     /// Complement over the full code-point space. A set containing strings may not be negated.
     pub(super) fn complement(mut self) -> Result<ClassSet, String> {
-        if !self.strings.is_empty() {
+        if self.may_strings || !self.strings.is_empty() {
             return Err("cannot negate a class set containing strings".into());
         }
         self.normalize();
@@ -105,6 +109,7 @@ impl ClassSet {
         ClassSet {
             ranges: vec![(c, c)],
             strings: Vec::new(),
+            may_strings: false,
         }
     }
 }
@@ -136,6 +141,7 @@ pub(super) fn builtin_class_set(b: char) -> ClassSet {
     let mut set = ClassSet {
         ranges: base,
         strings: Vec::new(),
+        may_strings: false,
     };
     if b.is_ascii_uppercase() {
         set = set.complement().unwrap();
@@ -153,16 +159,29 @@ pub(super) fn property_of_strings(name: &str) -> Option<ClassSet> {
     };
     match name {
         "Basic_Emoji" => {
-            // Emoji_Presentation singletons, plus (Emoji minus Emoji_Presentation) + FE0F.
+            // Emoji_Presentation singletons (minus regional indicators), plus (Emoji minus Emoji_Presentation) + FE0F.
             let ep = ClassSet {
                 ranges: ranges_of("Emoji_Presentation"),
                 strings: Vec::new(),
-            };
+                may_strings: false,
+            }
+            .subtract(ClassSet {
+                ranges: vec![(0x1F1E6, 0x1F1FF)],
+                strings: Vec::new(),
+                may_strings: false,
+            });
             let emoji = ClassSet {
                 ranges: ranges_of("Emoji"),
                 strings: Vec::new(),
+                may_strings: false,
             };
-            let text_only = emoji.subtract(ep.clone());
+            let text_only = emoji
+                .subtract(ep.clone())
+                .subtract(ClassSet {
+                    ranges: vec![(0x23, 0x23), (0x2A, 0x2A), (0x30, 0x39)],
+                    strings: Vec::new(),
+                    may_strings: false,
+                });
             let mut strings = Vec::new();
             for &(lo, hi) in &text_only.ranges {
                 for u in lo..=hi {
@@ -182,6 +201,7 @@ pub(super) fn property_of_strings(name: &str) -> Option<ClassSet> {
                 strings.push(vec![c, '\u{FE0F}', '\u{20E3}']);
             }
             Some(ClassSet {
+                may_strings: true,
                 ranges: Vec::new(),
                 strings,
             })
@@ -199,11 +219,13 @@ pub(super) fn property_of_strings(name: &str) -> Option<ClassSet> {
                 }
             }
             Some(ClassSet {
+                may_strings: true,
                 ranges: Vec::new(),
                 strings,
             })
         }
         "RGI_Emoji_Flag_Sequence" => Some(ClassSet {
+            may_strings: true,
             ranges: Vec::new(),
             strings: super::emoji::RGI_FLAG_SEQUENCES
                 .iter()
@@ -211,6 +233,7 @@ pub(super) fn property_of_strings(name: &str) -> Option<ClassSet> {
                 .collect(),
         }),
         "RGI_Emoji_ZWJ_Sequence" => Some(ClassSet {
+            may_strings: true,
             ranges: Vec::new(),
             strings: super::emoji::RGI_ZWJ_SEQUENCES
                 .iter()
@@ -222,6 +245,7 @@ pub(super) fn property_of_strings(name: &str) -> Option<ClassSet> {
             let mut set = ClassSet {
                 ranges: Vec::new(),
                 strings: Vec::new(),
+                may_strings: false,
             };
             for s in super::emoji::RGI_EMOJI_ALL {
                 let cs: Vec<char> = s.chars().collect();
@@ -245,6 +269,7 @@ pub(super) fn property_of_strings(name: &str) -> Option<ClassSet> {
                 v
             };
             Some(ClassSet {
+                may_strings: true,
                 ranges: Vec::new(),
                 strings: vec![mk("gbeng"), mk("gbsct"), mk("gbwls")],
             })
@@ -255,6 +280,7 @@ pub(super) fn property_of_strings(name: &str) -> Option<ClassSet> {
 
 /// A `\q{...}` alternative: a single char joins the ranges; longer sequences join the strings.
 pub(super) fn push_q_alternative(set: &mut ClassSet, alt: Vec<char>) {
+    set.may_strings |= alt.len() != 1;
     match alt.len() {
         0 => set.strings.push(Vec::new()),
         1 => set.ranges.push((alt[0] as u32, alt[0] as u32)),
@@ -263,22 +289,14 @@ pub(super) fn push_q_alternative(set: &mut ClassSet, alt: Vec<char>) {
 }
 
 /// Compile a computed class set: an alternation of its strings (longest first, so the greedy
-/// match prefers the longest sequence) plus a plain range class. Lone-surrogate ranges are
-/// dropped (input is scalar values).
+/// match prefers the longest sequence) plus a plain range class.
 pub(super) fn class_set_to_node(mut set: ClassSet) -> Node {
     set.normalize();
     let mut ranges: Vec<(u32, u32)> = Vec::new();
     for &(lo, hi) in &set.ranges {
-        let mut push = |a: u32, b: u32| {
-            if a <= b {
-                ranges.push((a, b));
-            }
-        };
-        if lo <= 0xD7FF && hi >= 0xE000 {
-            push(lo, 0xD7FF);
-            push(0xE000, hi);
-        } else if !(0xD800..=0xDFFF).contains(&lo) || !(0xD800..=0xDFFF).contains(&hi) {
-            push(lo.clamp(0, 0x10FFFF), hi.min(0x10FFFF));
+        let hi = hi.min(0x10FFFF);
+        if lo <= hi {
+            ranges.push((lo, hi));
         }
     }
     let mut class = CharClass::new();
@@ -289,16 +307,60 @@ pub(super) fn class_set_to_node(mut set: ClassSet) -> Node {
     }
     let mut strings = set.strings;
     strings.sort_by_key(|b| std::cmp::Reverse(b.len()));
+    let has_empty = strings.last().is_some_and(|s| s.is_empty());
     let mut alts: Vec<Node> = strings
         .into_iter()
-        .map(|cs| {
-            if cs.is_empty() {
-                Node::Empty
-            } else {
-                Node::Concat(cs.into_iter().map(|c| Node::Char(c as u32)).collect())
-            }
-        })
+        .filter(|cs| !cs.is_empty())
+        .map(|cs| Node::Concat(cs.into_iter().map(|c| Node::Char(c as u32)).collect()))
         .collect();
     alts.push(class);
+    if has_empty {
+        alts.push(Node::Empty);
+    }
     Node::Group(None, Box::new(Node::Alt(alts)))
+}
+
+impl ClassSet {
+    pub(super) fn contains(&self, c: u32) -> bool {
+        self.ranges
+            .binary_search_by(|&(lo, hi)| {
+                if c < lo {
+                    std::cmp::Ordering::Greater
+                } else if c > hi {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .is_ok()
+    }
+
+    /// Close the ranges under simple case folding (the `v`-flag `MaybeSimpleCaseFolding`), so a
+    /// complement or a set operation sees every case variant of a member as a member.
+    pub(super) fn fold_closed(mut self) -> ClassSet {
+        use crate::regex::fold_table::FOLD_ORBITS;
+        self.normalize();
+        let mut extra: Vec<(u32, u32)> = Vec::new();
+        let mut i = 0;
+        while i < FOLD_ORBITS.len() {
+            let canon = FOLD_ORBITS[i].0;
+            let mut j = i;
+            while j < FOLD_ORBITS.len() && FOLD_ORBITS[j].0 == canon {
+                j += 1;
+            }
+            let orbit = &FOLD_ORBITS[i..j];
+            if orbit.iter().any(|&(_, m)| self.contains(m)) {
+                extra.extend(orbit.iter().filter(|&&(_, m)| !self.contains(m)).map(|&(_, m)| (m, m)));
+            }
+            i = j;
+        }
+        self.ranges.extend(extra);
+        for s in &mut self.strings {
+            for c in s.iter_mut() {
+                *c = char::from_u32(crate::regex::fold_canon(*c as u32)).unwrap_or(*c);
+            }
+        }
+        self.normalize();
+        self
+    }
 }
