@@ -183,7 +183,7 @@ analyzer/warnings/enum_without_default_value.gd fail got: line 2: got "0", expec
 analyzer/warnings/get_node_without_onready.gd skip needs Godot engine classes
 analyzer/warnings/inference_with_variant.gd fail got: line 1: got "GDTEST_ANALYZER_ERROR", expected "GDTEST_OK"
 analyzer/warnings/lambda_shadowing_arg.gd pass
-analyzer/warnings/lambda_unused_arg.gd fail got: line 2: got "<end>", expected "~~ WARNING at line 2: (UNUSED_PARAMETER) The parameter \"unused\" is never used in the function \"<anonymous lambda>()\". If this is intended, prefix it with an underscore: \"_unused\"."
+analyzer/warnings/lambda_unused_arg.gd pass
 analyzer/warnings/missing_await.gd fail got: line 2: got "<end>", expected "~~ WARNING at line 7: (MISSING_AWAIT) \"await\" keyword might be desired because the expression is a coroutine."
 analyzer/warnings/non_tool_extends_tool.gd fail got: line 2: got "<end>", expected "~~ WARNING at line 1: (MISSING_TOOL) The base class script has the \"@tool\" annotation, but this script does not have it."
 analyzer/warnings/non_tool_extends_tool_ignored.gd pass
@@ -199,9 +199,9 @@ analyzer/warnings/shadowing.gd fail got: line 2: got "~~ WARNING at line 12: (SH
 analyzer/warnings/unsafe_call_argument.gd skip needs Godot engine classes
 analyzer/warnings/unsafe_cast.gd skip needs Godot engine classes
 analyzer/warnings/untyped_declaration.gd fail got: line 2: got "<end>", expected "~~ WARNING at line 6: (UNTYPED_DECLARATION) Parameter \"_arg\" has no static type."
-analyzer/warnings/unused_argument.gd fail got: line 2: got "<end>", expected "~~ WARNING at line 2: (UNUSED_PARAMETER) The parameter \"p_arg2\" is never used in the function \"function_with_unused_argument()\". If this is intended, prefix it with an underscore: \"_p_arg2\"."
+analyzer/warnings/unused_argument.gd pass
 analyzer/warnings/unused_constant.gd fail got: line 2: got "<end>", expected "~~ WARNING at line 2: (UNUSED_LOCAL_CONSTANT) The local constant \"UNUSED\" is declared but never used in the block. If this is intended, prefix it with an underscore: \"_UNUSED\"."
-analyzer/warnings/unused_identifiers_attribute_collision.gd fail got: line 3: got "<end>", expected "~~ WARNING at line 12: (UNUSED_LOCAL_CONSTANT) The local constant \"member\" is declared but never used in the block. If this is intended, prefix it with an underscore: \"_member\"."
+analyzer/warnings/unused_identifiers_attribute_collision.gd fail got: line 3: got "~~ WARNING at line 15: (UNUSED_PARAMETER) The parameter \"member\" is never used in the function \"test_parameter()\". If this is intended, prefix it with an underscore: \"_member\".", expected "~~ WARNING at line 12: (UNUSED_LOCAL_CONSTANT) The local constant \"member\" is declared but never used in the block. If this is intended, prefix it with an underscore: \"_member\"."
 analyzer/warnings/unused_private_class_variable.gd fail got: line 2: got "<end>", expected "~~ WARNING at line 3: (UNUSED_PRIVATE_CLASS_VARIABLE) The class variable \"_a\" is declared but never used in the class."
 analyzer/warnings/unused_signal.gd fail got: line 2: got "<end>", expected "~~ WARNING at line 11: (UNUSED_SIGNAL) The signal \"used_with_dynamic_name\" is declared but never explicitly used in the class."
 analyzer/warnings/unused_variable.gd pass
@@ -336,7 +336,7 @@ parser/features/multiline_if.gd pass
 parser/features/multiline_preload.gd fail got: line 1: got "GDTEST_ANALYZER_ERROR", expected "GDTEST_OK"
 parser/features/multiline_strings.gd pass
 parser/features/multiline_vector.gd pass
-parser/features/nested_arithmetic.gd fail got: line 2: got "2.718", expected "~~ WARNING at line 19: (INTEGER_DIVISION) Integer division. Decimal part will be discarded."
+parser/features/nested_arithmetic.gd pass
 parser/features/nested_array.gd pass
 parser/features/nested_dictionary.gd pass
 parser/features/nested_function_calls.gd pass

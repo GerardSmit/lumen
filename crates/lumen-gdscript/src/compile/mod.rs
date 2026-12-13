@@ -286,9 +286,6 @@ impl<'r> Compiler<'r> {
         if self.ignored.iter().any(|(c, a, b)| c.eq_ignore_ascii_case(code) && line >= *a && line <= *b) {
             return;
         }
-        if self.warnings.iter().any(|w| w.line == line && w.code == code && w.msg == msg) {
-            return;
-        }
         self.warnings.push(Warning { line, code, msg });
     }
 
@@ -1489,7 +1486,7 @@ impl<'r> Compiler<'r> {
         if !ret.is_variant() && !matches!(ret, TypeSpec::Void) && !lambda && !always_returns(&f.body) && !f.bodyless {
             self.error(f.line, "Not all code paths return a value.");
         }
-        self.warn_unused_locals();
+        self.warn_unused_params(f, lambda);
         Ok(())
     }
 
@@ -1661,7 +1658,22 @@ impl<'r> Compiler<'r> {
         "variable"
     }
 
-    fn warn_unused_locals(&mut self) {}
+    fn warn_unused_params(&mut self, f: &Func, lambda: bool) {
+        if f.bodyless {
+            return;
+        }
+        let fname = if lambda { f.name.as_deref().unwrap_or("<anonymous lambda>") } else { f.name.as_deref().unwrap_or("") }.to_string();
+        let unused: Vec<(Rc<str>, Line)> = f
+            .params
+            .iter()
+            .filter(|p| !p.name.starts_with('_'))
+            .filter(|p| self.f().locals.iter().any(|l| l.name == p.name && l.line == p.line && !l.used))
+            .map(|p| (p.name.clone(), p.line))
+            .collect();
+        for (n, line) in unused {
+            self.warn(line, "UNUSED_PARAMETER", format!("The parameter \"{n}\" is never used in the function \"{fname}()\". If this is intended, prefix it with an underscore: \"_{n}\"."));
+        }
+    }
 }
 
 fn what_word(w: &str) -> &str {

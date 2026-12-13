@@ -551,6 +551,8 @@ impl Compiler<'_> {
             self.warn(line, "INTEGER_DIVISION", "Integer division. Decimal part will be discarded.".into());
         }
         if let Some(v) = self.const_eval(whole, false) {
+            self.warn_folded_int_div(a);
+            self.warn_folded_int_div(b);
             return Ok(self.load_value(v, dst));
         }
         let scalar = |v: Option<Value>| v.is_some_and(|v| !matches!(v, Value::Array(_) | Value::Dict(_)));
@@ -1571,6 +1573,19 @@ impl Compiler<'_> {
         match t {
             TypeSpec::Enum(q) => Some(q),
             _ => None,
+        }
+    }
+}
+
+impl Compiler<'_> {
+    /// The `INTEGER_DIVISION` warnings of the operations inside a folded constant expression.
+    fn warn_folded_int_div(&mut self, e: &Expr) {
+        if let ExprKind::Binary(op, a, b) = &e.kind {
+            if *op == BinOp::Div && self.peek_type(a).is_int() && self.peek_type(b).is_int() {
+                self.warn(e.line, "INTEGER_DIVISION", "Integer division. Decimal part will be discarded.".into());
+            }
+            self.warn_folded_int_div(a);
+            self.warn_folded_int_div(b);
         }
     }
 }
