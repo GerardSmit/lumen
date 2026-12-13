@@ -67,11 +67,6 @@ pub(crate) fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
-/// The flag's address (a `bool` byte), read by JIT direct call sites.
-pub(crate) fn enabled_addr() -> usize {
-    ENABLED.as_ptr() as usize
-}
-
 /// Raise [`enabled`] before `src` runs when it could read `f.arguments` / `f.caller` (it mentions
 /// `.arguments` / `.caller`, or those names as computed string keys): every parse runs this, so the
 /// activation a script's first read is made from already records what the read needs.

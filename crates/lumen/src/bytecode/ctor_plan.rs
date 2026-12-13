@@ -529,36 +529,6 @@ pub(crate) fn plan_for(i: &mut Interp, c: &Gc) -> Option<Rc<CtorPlan>> {
     Some(plan)
 }
 
-/// The plan [`plan_for`] would return when it is already made (no side effects: for the JIT,
-/// which compiles `new` sites the interpreter has run).
-pub(crate) fn plan_ready(i: &Interp, c: &Gc) -> Option<Rc<CtorPlan>> {
-    if matches!(i.tier, super::Tier::Interp) {
-        return None;
-    }
-    let ptr = Gc::as_ptr(c) as usize;
-    if !i.proxies.is_empty() && i.proxies.contains_key(&ptr) {
-        return None;
-    }
-    if let Some((w, p)) = &i.plan_cache {
-        if w.as_ptr() as usize == ptr {
-            return Some(p.clone());
-        }
-    }
-    if let Some(ci) = i.class_info.get(&ptr) {
-        return match &ci.plan {
-            PlanState::Ready(p) => Some(p.clone()),
-            _ => None,
-        };
-    }
-    let func = match &c.borrow().call {
-        Callable::User(u) => u.func.clone(),
-        _ => return None,
-    };
-    i.ctor_plans
-        .get(&(Rc::as_ptr(&func) as usize))
-        .and_then(|(_, st)| st.clone())
-}
-
 #[inline(never)]
 fn plan_lookup(i: &mut Interp, c: &Gc, ptr: usize) -> Option<Rc<CtorPlan>> {
     if !i.proxies.is_empty() && i.proxies.contains_key(&ptr) {

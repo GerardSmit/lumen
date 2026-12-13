@@ -329,7 +329,6 @@ pub(crate) struct Sources {
     prune_at: usize,
 }
 
-
 impl Sources {
     fn entry(&mut self, src: &Src) -> &mut SourceInfo {
         let key = src.key();
@@ -918,11 +917,6 @@ impl Interp {
                 let g = f.upgrade()?;
                 let strict = match &g.borrow().call {
                     Callable::User(u) => u.func.is_strict,
-                    #[cfg(feature = "aot-native")]
-                    Callable::Aot(native) => {
-                        native.program.metadata.functions[native.function_index as usize].flags & 2
-                            != 0
-                    }
                     _ => return None,
                 };
                 let depth = self.fn_frames.len();

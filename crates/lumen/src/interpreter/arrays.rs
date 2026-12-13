@@ -33,22 +33,6 @@ impl Interp {
         ))
     }
 
-    /// [`Interp::make_array_iter`] of the `n` values at `vals`, *moved* out (the caller must
-    /// not drop them again): the JIT's array literals (one slab box up to ten elements, see
-    /// [`Object::alloc_array`]).
-    ///
-    /// # Safety
-    /// `vals` must point at `n` initialized values.
-    pub(crate) unsafe fn make_array_moved(&self, vals: *mut Value, n: usize) -> Value {
-        if n != 0 && !compact_arrays() {
-            return self.make_array_classic((0..n).map(|k| std::ptr::read(vals.add(k))).collect());
-        }
-        if n != 0 {
-            note_compact();
-        }
-        Value::Obj(Object::alloc_array(Some(self.array_proto.clone()), vals, n))
-    }
-
     /// The `RegExp.prototype.exec` match array: packed captures and the `index` / `input` /
     /// `groups` data properties, built in their final shape (no per-property transitions).
     pub(crate) fn make_exec_result(

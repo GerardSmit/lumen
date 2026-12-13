@@ -6,12 +6,13 @@ fn main() {
     println!("cargo:rerun-if-changed={}", source.display());
     let glue = fs::read_to_string(&source)
         .unwrap_or_else(|error| panic!("read {}: {error}", source.display()));
+    // A build without the compiler cannot load the blob; it gets an empty one.
     let blob = if env::var_os("CARGO_FEATURE_COMPILER").is_some() {
         lumen::precompiled::precompile_glue(&glue, "web-streams-glue")
+            .unwrap_or_else(|error| panic!("web streams glue failed to precompile: {error}"))
     } else {
-        lumen_aot::native::precompile_glue_for_build(&glue, "web-streams-glue")
-    }
-    .unwrap_or_else(|error| panic!("web streams glue failed to precompile: {error}"));
+        Vec::new()
+    };
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     fs::write(out.join("webstreams_browser.js"), glue).unwrap();
     fs::write(out.join("webstreams_browser.aot"), blob).unwrap();

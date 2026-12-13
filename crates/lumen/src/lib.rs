@@ -38,13 +38,7 @@ mod embed_clone;
 #[cfg(feature = "embed")]
 mod embed_realms;
 mod eval;
-#[cfg(feature = "compiler")]
-pub mod feedback;
-#[cfg(feature = "compiler")]
-pub mod heap_snapshot;
 mod native_ops;
-#[cfg(all(feature = "compiler", feature = "jit"))]
-mod snapshot_cjs;
 /// The engine's size-class caching allocator — allocation-bound workloads (one refcounted box
 /// per JS object/scope) run 15-30% faster than on the system allocator. NOT registered here: a
 /// library must not preempt an embedder's `#[global_allocator]` (the test262 runner caps
@@ -77,8 +71,6 @@ pub use modules::load_stats;
 mod numbering;
 /// Opt-in memory accounting (`LUMEN_MEM_STATS=1`).
 pub mod memstats;
-#[cfg(feature = "aot-native")]
-pub mod native_aot;
 #[cfg(feature = "compiler")]
 mod parser;
 #[cfg(not(feature = "compiler"))]
@@ -430,13 +422,6 @@ pub struct Engine {
 /// reclaim dead cycles before its thread-local heap teardown would leak live chunks.
 pub fn collect_disposed_realms() {
     collect_quiescent_realms();
-}
-
-/// Executable memory is short (an embedder's arena shared by several realms): ask every engine
-/// to release the JIT code it has not run recently at its next safe point. Callable from any
-/// thread; each engine frees only its own code, so no engine's running code is ever released.
-pub fn request_jit_trim() {
-    lumen_os::jitmem::request_exec_trim();
 }
 
 /// Release every lazily-parsed function body on this thread's heap now; a body is parsed again
@@ -808,25 +793,6 @@ impl Engine {
         bytes: std::sync::Arc<[u8]>,
     ) -> Result<Completion, ParseError> {
         self.load_precompiled(&Precompiled::from_bytes(bytes))
-    }
-
-    /// Load an authenticated native image and retain its code with its functions.
-    #[cfg(feature = "aot-native")]
-    pub fn load_native_owned(
-        &mut self,
-        bytes: std::sync::Arc<[u8]>,
-        signature: Option<[u8; 64]>,
-        allowed_keys: &[[u8; 32]],
-        allow_unsigned: bool,
-    ) -> Result<Completion, String> {
-        let value = native_aot::load_engine(
-            &mut self.interp,
-            bytes,
-            signature,
-            allowed_keys,
-            allow_unsigned,
-        )?;
-        Ok(Completion::Value(self.render(&value)))
     }
 
     /// Register a precompiled blob's modules with the realm without running anything, so a
@@ -1288,69 +1254,6 @@ impl Engine {
         &mut self.interp
     }
 
-    /// Load compiled-in bootstrap glue with the baseline, import-free glue contract.
-    #[cfg(feature = "aot-native")]
-    pub fn load_native_glue_value(&mut self, bytes: &'static [u8]) -> Result<embed::Value, String> {
-        native_aot::load_static_glue_engine(&mut self.interp, bytes)
-    }
-
-    /// Run static AOT bootstrap glue in a registered host realm without draining shared jobs.
-    #[cfg(feature = "aot-native")]
-    pub fn load_native_glue_value_in_host_realm(
-        &mut self,
-        realm: &embed::RealmHandle,
-        bytes: &'static [u8],
-    ) -> Result<Result<embed::Value, String>, embed::HostRealmScopeError> {
-        self.interp
-            .load_native_glue_value_in_host_realm(realm, bytes)
-    }
-
-    #[cfg(feature = "aot-native")]
-    pub fn validate_native_install(
-        &self,
-        bytes: &[u8],
-        additional_modules: &[&str],
-    ) -> Result<(), String> {
-        native_aot::validate_install(&self.interp, bytes, additional_modules)
-    }
-
-    /// Native entry value without rendering, so an embedder can await its promise.
-    #[cfg(feature = "aot-native")]
-    pub fn load_native_value_owned(
-        &mut self,
-        bytes: std::sync::Arc<[u8]>,
-        signature: Option<[u8; 64]>,
-        allowed_keys: &[[u8; 32]],
-        allow_unsigned: bool,
-    ) -> Result<embed::Value, String> {
-        native_aot::load_engine(
-            &mut self.interp,
-            bytes,
-            signature,
-            allowed_keys,
-            allow_unsigned,
-        )
-    }
-
-    /// Load process-linked code and its writable GOT without copying executable pages.
-    ///
-    /// # Safety
-    /// Code and GOT must remain valid for every resulting callable. GOT publication
-    /// must be serialized with all other loads of this same linked image.
-    #[cfg(feature = "aot-native")]
-    pub unsafe fn load_native_linked_value_owned(
-        &mut self,
-        bytes: std::sync::Arc<[u8]>,
-        code: *const u8,
-        code_len: usize,
-        got: *mut usize,
-        got_len: usize,
-    ) -> Result<embed::Value, String> {
-        unsafe {
-            native_aot::load_linked_engine(&mut self.interp, bytes, code, code_len, got, got_len)
-        }
-    }
-
     /// The realm's published global-this value, which may be a host-managed WindowProxy.
     pub fn global_this(&self) -> embed::Value {
         self.interp.global_this()
@@ -1359,67 +1262,6 @@ impl Engine {
     /// The realm's backing global object used for host installation and global bindings.
     pub fn global_object(&self) -> embed::Value {
         Value::Obj(self.interp.global.clone())
-    }
-
-    /// Register an embedder-provided module namespace before loading a native image.
-    /// Its identity is covered by the target's built-in module table hash.
-    pub fn register_native_module(
-        &mut self,
-        specifier: impl Into<String>,
-        namespace: embed::Value,
-    ) -> Result<(), &'static str> {
-        let specifier = specifier.into();
-        if specifier.is_empty() || !matches!(&namespace, Value::Obj(_)) {
-            return Err("native module requires a name and namespace object");
-        }
-        let catalog = target::host().builtin_modules_hash;
-        if catalog == target::EMPTY_BUILTIN_MODULES_HASH
-            || (catalog == target::PARALLEL_BUILTIN_MODULES_HASH && specifier != "lumen:parallel")
-        {
-            return Err("module is absent from the built-in native catalog");
-        }
-        if self.interp.modules.contains_key(&specifier) {
-            return Err("native module already registered");
-        }
-        self.interp.native_module_names.insert(specifier.clone());
-        self.interp.modules.insert(specifier, namespace);
-        Ok(())
-    }
-
-    /// Register one entry from an embedder-defined native binding catalog.
-    ///
-    /// # Safety
-    /// `address` must be a live function with the ABI identified by
-    /// `signature_hash` for every image loaded by this realm.
-    pub unsafe fn register_native_binding(
-        &mut self,
-        module: impl Into<String>,
-        name: impl Into<String>,
-        signature_hash: u64,
-        address: usize,
-    ) -> Result<(), &'static str> {
-        let module = module.into();
-        let name = name.into();
-        if module.is_empty() || name.is_empty() || signature_hash == 0 || address == 0 {
-            return Err("invalid native binding registration");
-        }
-        let catalog = target::host().builtin_modules_hash;
-        if catalog == target::EMPTY_BUILTIN_MODULES_HASH
-            || catalog == target::PARALLEL_BUILTIN_MODULES_HASH
-        {
-            return Err("native binding is absent from the built-in catalog");
-        }
-        if self
-            .interp
-            .native_bindings
-            .contains_key(&(module.clone(), name.clone()))
-        {
-            return Err("native binding already registered");
-        }
-        self.interp
-            .native_bindings
-            .insert((module, name), (signature_hash, address));
-        Ok(())
     }
 
     /// [`eval`](Engine::eval), but the completion comes back as real values (`Err` = the

@@ -469,8 +469,6 @@ pub enum Callable {
     NativeData(Rc<NativeCallable>),
     /// An interpreted function: its AST plus the lexical environment it closed over.
     User(Box<UserCallable>),
-    #[cfg(feature = "aot-native")]
-    Aot(Box<AotCallable>),
     /// The result of `Function.prototype.bind`.
     Bound(Box<BoundCallable>),
     /// A ShadowRealm wrapped function: `target` is a callable inside the sub-realm identified by
@@ -520,14 +518,6 @@ pub struct UserCallable {
     /// The shared-loop closure a call enters directly, once resolved (null: not yet, or not
     /// direct). See `bytecode::shared::direct_closure`.
     pub(crate) direct: std::cell::Cell<*const u8>,
-}
-
-#[cfg(feature = "aot-native")]
-#[derive(Clone)]
-pub struct AotCallable {
-    pub(crate) program: Rc<crate::native_aot::NativeProgram>,
-    pub(crate) function_index: u32,
-    pub(crate) env: Env,
 }
 
 #[derive(Clone)]
@@ -1279,7 +1269,6 @@ fn once_a_second(last: &'static std::thread::LocalKey<Cell<Option<std::time::Ins
         }
     })
 }
-
 
 /// A disposed-realm boundary will not immediately refill its empty parcel chunks.
 pub(crate) fn gc_trim_quiescent_heap() {

@@ -374,31 +374,6 @@ pub(crate) const SCOPE_VAR_BOUNDARY: u8 = 2;
 pub(crate) const SCOPE_CATCH_PARAM: u8 = 4;
 
 impl Scope {
-    #[cfg(feature = "aot-native")]
-    pub(crate) fn restore_snapshot_state(
-        &mut self,
-        parent: Option<Env>,
-        flags: u8,
-        with_object: Option<Value>,
-        lexical_names: Vec<Rc<str>>,
-    ) {
-        self.parent = parent;
-        self.vars.clear();
-        self.vars.set_scope_flags(flags);
-        self.rare = None;
-        if let Some(object) = with_object {
-            self.rare_mut().with_obj = Some(object);
-        }
-        if !lexical_names.is_empty() {
-            self.rare_mut().lexical_names = lexical_names;
-        }
-    }
-    #[cfg(feature = "compiler")]
-    pub(crate) fn snapshot_lexical_names(&self) -> &[Rc<str>] {
-        self.rare
-            .as_ref()
-            .map_or(&[], |rare| rare.lexical_names.as_slice())
-    }
     fn new(vars: VarMap, parent: Option<Env>, flags: u8, rare: Option<Box<ScopeRare>>) -> Scope {
         let mut s = Scope {
             vars,
@@ -925,14 +900,6 @@ pub struct Interp {
     /// may use a registered WindowProxy while name resolution still targets `global`.
     pub(crate) global_this: Value,
     pub(crate) global_env: Env,
-    #[cfg(feature = "aot-native")]
-    pub(crate) native_units: HashMap<[u8; 32], Vec<crate::native_aot::UnitState>>,
-    #[cfg(all(feature = "compiler", feature = "jit"))]
-    pub(crate) snapshot_cjs: Option<crate::snapshot_cjs::Units>,
-    #[cfg(all(feature = "compiler", feature = "jit"))]
-    pub(crate) snapshot_cjs_require: Option<Value>,
-    #[cfg(feature = "aot-native")]
-    pub(crate) native_tail_call: bool,
     pub(crate) object_proto: Gc,
     pub(crate) function_proto: Gc,
     pub(crate) array_proto: Gc,
@@ -1021,8 +988,6 @@ pub struct Interp {
     /// constructor object's pointer (`Rc::as_ptr(..) as usize`). Lets `construct`/`super` run field
     /// initializers without attaching engine data to the `Object` itself.
     pub(crate) class_info: crate::fasthash::FastMap<usize, ClassInfo>,
-    #[cfg(feature = "aot-native")]
-    pub(crate) native_classes: HashMap<usize, Rc<crate::native_aot::classes::NativeClass>>,
     /// Constructor templates of plain constructor functions, keyed by the `Function`'s address
     /// (kept alive by the entry). See [`crate::bytecode::ctor_plan`].
     pub(crate) ctor_plans: crate::fasthash::FastMap<
@@ -1072,10 +1037,6 @@ pub struct Interp {
     pub(crate) script_caches: Vec<(String, Rc<crate::snapshot::BodyCache>)>,
     /// Loaded module namespace objects, keyed by canonical specifier (for `import()` + caching).
     pub(crate) modules: crate::modules::SettingsModuleMap<Value>,
-    /// Names explicitly supplied by the host's fingerprinted native module table.
-    pub(crate) native_module_names: std::collections::HashSet<String>,
-    /// Host native bindings, keyed by the manifest's module and exported name.
-    pub(crate) native_bindings: std::collections::HashMap<(String, String), (u64, usize)>,
     /// Full module records (parsed body, environment, resolved export tables, evaluation status),
     /// keyed by canonical specifier. Drives the two-phase Instantiate/Evaluate module linking.
     pub(crate) module_recs: crate::modules::SettingsModuleMap<crate::modules::ModuleRec>,
@@ -2060,14 +2021,6 @@ impl Interp {
             html_dda: Vec::new(),
             global_this: Value::Obj(global.clone()),
             global_env,
-            #[cfg(feature = "aot-native")]
-            native_units: HashMap::new(),
-            #[cfg(all(feature = "compiler", feature = "jit"))]
-            snapshot_cjs: None,
-            #[cfg(all(feature = "compiler", feature = "jit"))]
-            snapshot_cjs_require: None,
-            #[cfg(feature = "aot-native")]
-            native_tail_call: false,
             object_proto,
             function_proto,
             array_proto,
@@ -2085,8 +2038,6 @@ impl Interp {
             unit_strs: [const { None }; 256],
             max_depth: MAX_EVAL_DEPTH,
             class_info: Default::default(),
-            #[cfg(feature = "aot-native")]
-            native_classes: HashMap::new(),
             ctor_plans: Default::default(),
             plan_cache: None,
             eval_fn: None,
@@ -2100,8 +2051,6 @@ impl Interp {
             classic_script_context: None,
             script_caches: Vec::new(),
             modules: Default::default(),
-            native_module_names: Default::default(),
-            native_bindings: Default::default(),
             module_recs: Default::default(),
             module_loader: None,
             async_module_import_handlers: Default::default(),
@@ -3758,75 +3707,6 @@ impl Interp {
             obj.borrow_mut().is_constructor = true;
         }
         (Value::Obj(obj), named_done || name.is_none())
-    }
-
-    #[cfg(feature = "aot-native")]
-    pub(crate) fn make_native_function(
-        &self,
-        program: Rc<crate::native_aot::NativeProgram>,
-        function_index: u32,
-        env: Env,
-    ) -> Value {
-        let function = &program.metadata.functions[function_index as usize];
-        let arrow = function.flags & 1 != 0;
-        let generator = function.flags & 4 != 0;
-        let asynchronous = function.flags & 8 != 0;
-        let method = function.flags & 16 != 0;
-        let prototype = match (arrow, asynchronous, generator) {
-            (false, false, true) => self.extra_protos.get("%GeneratorFunction.prototype%"),
-            (_, true, false) => self.extra_protos.get("%AsyncFunction.prototype%"),
-            (false, true, true) => self.extra_protos.get("%AsyncGeneratorFunction.prototype%"),
-            _ => None,
-        }
-        .cloned()
-        .unwrap_or_else(|| self.function_proto.clone());
-        let mut props = crate::value::Props::new();
-        props.insert(
-            crate::value::fn_key(0),
-            Property::data(Value::Num(function.length as f64), false, false, true),
-        );
-        props.insert(
-            crate::value::fn_key(1),
-            Property::data(Value::str(&function.name), false, false, true),
-        );
-        if function.flags & (1 | 2 | 4 | 8 | 16) == 0 {
-            for (key, property) in crate::bytecode::reflect::own_props(self)
-                .into_iter()
-                .flatten()
-            {
-                props.insert(key, property);
-            }
-        }
-        let has_prototype = !arrow && (generator || (!asynchronous && !method));
-        if has_prototype {
-            props.insert(
-                crate::value::fn_key(2),
-                Property::data(Value::Undefined, true, false, false),
-            );
-        }
-        let object = Object::new_with_parts(Some(prototype), props, Exotic::None);
-        if has_prototype {
-            let parent = match (generator, asynchronous) {
-                (true, false) => self.extra_protos.get("%GeneratorPrototype%"),
-                (true, true) => self.extra_protos.get("%AsyncGeneratorPrototype%"),
-                _ => None,
-            }
-            .cloned()
-            .unwrap_or_else(|| self.object_proto.clone());
-            let mut prototype_props = crate::value::Props::new();
-            if !generator {
-                prototype_props
-                    .insert(crate::value::fn_key(3), Property::builtin(Value::Undefined));
-            }
-            Self::attach_fn_prototype(&object, Some(&prototype_props), parent, !generator);
-        }
-        object.borrow_mut().is_constructor = !arrow && !method && !asynchronous && !generator;
-        object.borrow_mut().call = Callable::Aot(Box::new(crate::value::AotCallable {
-            program,
-            function_index,
-            env,
-        }));
-        Value::Obj(object)
     }
 
     /// Give function `f`, whose map holds the `prototype` placeholder, a fresh `.prototype` on
@@ -7383,44 +7263,6 @@ impl Interp {
                     self.call_user(&user.func, user.env.clone(), this, args, false, &obj)
                 }
             }
-            #[cfg(feature = "aot-native")]
-            Callable::Aot(native) => {
-                if self
-                    .native_classes
-                    .contains_key(&(Gc::as_ptr(&obj) as usize))
-                {
-                    return Err(self.throw(
-                        "TypeError",
-                        "Class constructor cannot be invoked without 'new'",
-                    ));
-                }
-                let depth = self.fn_frames.len();
-                let pointer = Gc::as_ptr(&obj) as usize;
-                self.fn_frames.push(FnFrame {
-                    fn_ptr: pointer,
-                    coro: self.cur_coro,
-                    caller_site: std::mem::replace(&mut self.cur_site, frames::NO_SITE),
-                    strict: native.program.metadata.functions[native.function_index as usize].flags
-                        & 2
-                        != 0,
-                    construct: false,
-                    extra: None,
-                });
-                let saved_tail = std::mem::replace(&mut self.native_tail_call, true);
-                let result = self.with_script_entry(|i| {
-                    crate::native_aot::call(
-                        i,
-                        &native.program,
-                        native.function_index,
-                        &native.env,
-                        this,
-                        args,
-                    )
-                });
-                self.native_tail_call = saved_tail;
-                self.pop_pushed_frame(depth, pointer);
-                result
-            }
             Callable::Bound(bound) => {
                 let mut all = bound.args.clone();
                 all.extend_from_slice(args);
@@ -9107,15 +8949,6 @@ impl Interp {
                 return Ok(result);
             }
         }
-        #[cfg(feature = "aot-native")]
-        if self
-            .native_classes
-            .contains_key(&(Gc::as_ptr(&obj) as usize))
-        {
-            return self.with_script_entry(|i| {
-                crate::native_aot::classes::construct(i, callee, args, new_target)
-            });
-        }
         let call = obj.borrow().call.clone();
         match call {
             Callable::Native(_) | Callable::NativeData(_) => {
@@ -9254,10 +9087,6 @@ impl Interp {
             | Callable::AccessorSet(_)
             | Callable::PropGet(_)
             | Callable::PropSet(_) => Err(self.throw("TypeError", "value is not a constructor")),
-            #[cfg(feature = "aot-native")]
-            Callable::Aot(_) => self.with_script_entry(|i| {
-                crate::native_aot::classes::construct(i, callee, args, new_target)
-            }),
         }
     }
 

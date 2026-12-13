@@ -4864,27 +4864,6 @@ fn install_array(it: &mut Interp) {
     install_array_rest(it, &ap);
 }
 
-/// `arr.push(v)` for one value when it is the whole effect of the call: an extensible
-/// ordinary Array with a writable whole-number `length` at its dense frontier and no elements
-/// on the array prototypes. Returns the new length, or hands `v` back (nothing changed).
-pub(crate) fn array_push_one(i: &Interp, o: &Gc, v: Value) -> Result<f64, Value> {
-    let Ok(mut b) = o.try_borrow_mut() else {
-        return Err(v);
-    };
-    if !matches!(b.exotic, Exotic::Array)
-        || !b.extensible
-        || !b.ic_plain.get()
-        || !b
-            .proto
-            .as_ref()
-            .is_some_and(|p| Gc::ptr_eq(p, &i.array_proto))
-        || !i.array_prototypes_unshadowed()
-    {
-        return Err(v);
-    }
-    b.props.push_array_element(v)
-}
-
 pub(crate) fn nf_array_push(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
     let o = arr_to_object(i, &this)?;
     i.materialize(&o);
@@ -8297,29 +8276,6 @@ pub(crate) enum StrFast {
     TrimEnd,
     ToUpperCase,
     ToLowerCase,
-}
-
-/// Which fast path, if any, native code `f` is (the optimizing tier calls [`str_fast`] for a
-/// site whose method is still the builtin, skipping the native call).
-pub(crate) fn str_fast_of(f: crate::value::NativeFn) -> Option<StrFast> {
-    let table: [(crate::value::NativeFn, StrFast); 12] = [
-        (nf_str_at, StrFast::At),
-        (nf_char_at, StrFast::CharAt),
-        (nf_str_starts_with, StrFast::StartsWith),
-        (nf_str_ends_with, StrFast::EndsWith),
-        (nf_str_includes, StrFast::Includes),
-        (nf_str_index_of, StrFast::IndexOf),
-        (nf_string_slice, StrFast::Slice),
-        (nf_str_trim, StrFast::Trim),
-        (nf_str_trim_start, StrFast::TrimStart),
-        (nf_str_trim_end, StrFast::TrimEnd),
-        (nf_str_to_upper_case, StrFast::ToUpperCase),
-        (nf_str_to_lower_case, StrFast::ToLowerCase),
-    ];
-    table
-        .iter()
-        .find(|(g, _)| *g as usize == f as usize)
-        .map(|&(_, k)| k)
 }
 
 /// The first index of `n` in `h`: a plain scan for a short search (`str::find`'s two-way

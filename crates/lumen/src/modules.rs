@@ -201,16 +201,6 @@ impl ModuleRec {
     pub(crate) fn environment(&self) -> &Env { &self.env }
 }
 
-#[cfg(feature = "compiler")]
-impl ModuleRec {
-    pub(crate) fn snapshot_ready(&self) -> bool {
-        self.evaluated && !self.evaluating && self.eval_error.is_none() && self.pending_async == 0
-    }
-    pub(crate) fn snapshot_env(&self) -> Env {
-        self.env.clone()
-    }
-}
-
 /// The origin of a local name that is an import binding (so re-exports resolve to the source).
 enum ImportOrigin {
     /// `import * as x from 'dep'` — resolves to `dep`'s namespace object.
@@ -936,13 +926,6 @@ impl Interp {
         }
     }
 
-    /// Build a module's `import.meta` object (`{ url, filename?, dirname? }`, extensible, no
-    /// prototype). For a file-backed module the `url` is a `file://` URL (as Node's is, so
-    /// `new URL(rel, import.meta.url)` resolves), and `filename`/`dirname` (Node 20.11+) are the
-    /// plain paths.
-    pub(crate) fn build_import_meta(&mut self,key:&str)->Value {
-        self.build_import_meta_with_base(key,key)
-    }
     fn build_import_meta_with_base(&mut self, key: &str, resolution_url: &str) -> Value {
         let meta = Object::new(None);
         let is_path = key.starts_with('/');

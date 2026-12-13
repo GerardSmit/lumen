@@ -578,7 +578,6 @@ fn enc_chunk(
         positions,
         inline_cbs: _, // runtime state; rescanned from the ops
         #[cfg(feature = "compiler")]
-            feedback_key: _,
         #[cfg(feature = "compiler")]
         shared: _,
     } = chunk;
@@ -855,7 +854,6 @@ fn dec_chunk(
         positions,
         inline_cbs: Default::default(),
         #[cfg(feature = "compiler")]
-        feedback_key: Default::default(),
         #[cfg(feature = "compiler")]
         shared: Default::default(),
     })

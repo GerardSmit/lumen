@@ -17,8 +17,6 @@ pub(crate) struct Realm {
     pub worker: Option<TaskHandle>,
     pub(crate) migration: Option<(CpuHint, Parcel)>,
     migration_reserved: bool,
-    #[cfg(feature = "aot-native")]
-    native_glue: Option<&'static [u8]>,
 }
 #[cfg(test)]
 impl Realm {
@@ -91,70 +89,6 @@ pub fn install_with_limits(engine: &mut Engine, host: Arc<dyn ParallelHost>, lim
             panic!("parallel installation: {name}: {message}")
         }
     }
-    #[cfg(feature = "aot-native")]
-    register_namespace(engine).unwrap_or_else(|error| panic!("parallel namespace: {error}"));
-}
-
-#[cfg(feature = "aot-native")]
-fn register_namespace(engine: &mut Engine) -> Result<(), String> {
-    let global = engine.interp.global_env.clone();
-    let lumen = engine
-        .interp
-        .get_var("Lumen", &global)
-        .map_err(|_| "parallel glue did not define Lumen".to_string())?;
-    let parallel = engine
-        .interp
-        .get_member(&lumen, "parallel")
-        .map_err(|_| "parallel glue did not define Lumen.parallel".to_string())?;
-    let namespace = Object::new_bare(None);
-    for name in ["run", "spawn"] {
-        let value = engine
-            .interp
-            .get_member(&parallel, name)
-            .map_err(|_| format!("parallel glue did not define {name}"))?;
-        namespace.borrow_mut().props.insert(
-            name,
-            crate::value::Property::data(value, false, true, false),
-        );
-    }
-    namespace.borrow_mut().extensible = false;
-    engine
-        .register_native_module("lumen:parallel", Value::Obj(namespace))
-        .map_err(str::to_string)
-}
-
-/// Load firmware-authenticated native glue after registering its Rust operations.
-#[cfg(feature = "aot-native")]
-pub fn install_native_with_limits(
-    engine: &mut Engine,
-    host: Arc<dyn ParallelHost>,
-    limits: Limits,
-    bytes: &'static [u8],
-) -> Result<(), String> {
-    if !register(engine, host, limits) {
-        return Ok(());
-    }
-    engine.interp.host_mut::<Realm>().unwrap().native_glue = Some(bytes);
-    let result = engine
-        .load_native_glue_value(bytes)
-        .map(|_| crate::Completion::Value(String::new()));
-    match result {
-        Ok(crate::Completion::Value(_)) => {
-            let result = register_namespace(engine);
-            if result.is_err() {
-                engine.interp.host_state.take::<Realm>();
-            }
-            result
-        }
-        Ok(crate::Completion::Throw { name, message }) => {
-            engine.interp.host_state.take::<Realm>();
-            Err(format!("parallel installation: {name}: {message}"))
-        }
-        Err(error) => {
-            engine.interp.host_state.take::<Realm>();
-            Err(error)
-        }
-    }
 }
 
 fn register(engine: &mut Engine, host: Arc<dyn ParallelHost>, limits: Limits) -> bool {
@@ -169,8 +103,6 @@ fn register(engine: &mut Engine, host: Arc<dyn ParallelHost>, limits: Limits) ->
         worker: None,
         migration: None,
         migration_reserved: false,
-        #[cfg(feature = "aot-native")]
-        native_glue: None,
     });
     for (name, length, function) in [
         ("__parallelStart", 5, start as crate::value::NativeFn),
@@ -300,10 +232,6 @@ fn start(interp: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Val
     interp.host_mut::<Realm>().unwrap().reservations -= 1;
     let parcel = parcel?;
     let link = Link::new(host.clone(), limits);
-    #[cfg(feature = "aot-native")]
-    {
-        *link.native_glue.lock().unwrap() = interp.host_mut::<Realm>().unwrap().native_glue.clone();
-    }
     let job = Job {
         jit_mode: interp.jit_mode,
         link: link.clone(),

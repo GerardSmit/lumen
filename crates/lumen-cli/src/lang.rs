@@ -103,9 +103,6 @@ const JS_SUBCOMMANDS: &[&str] = &[
     "inventory",
     "pack-install",
     "sign-native",
-    "symbolize-native",
-    "runtime-imports",
-    "record-profile",
     "render",
     "typed",
 ];

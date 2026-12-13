@@ -1,15 +1,11 @@
 //! Static runtime entry for linker-produced standalone apps. The data object
-//! supplies immutable blob boundary symbols; the native loader owns placement.
+//! supplies immutable blob boundary symbols around a precompiled bytecode bundle.
 
 use std::ffi::{c_char, CStr};
 
 unsafe extern "C" {
     static lumen_aot_blob_start: u8;
     static lumen_aot_blob_end: u8;
-    static lumen_aot_code_start: u8;
-    static lumen_aot_code_end: u8;
-    static mut lumen_aot_got_start: u8;
-    static lumen_aot_got_end: u8;
 }
 
 /// C runtime startup owns the argument buffers until this function returns.
@@ -74,44 +70,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
         &[],
         &args,
     );
-    if blob
-        .get(8..12)
-        .is_some_and(|bytes| bytes == 7u32.to_le_bytes())
-    {
-        let code = std::ptr::addr_of!(lumen_aot_code_start);
-        let code_end = std::ptr::addr_of!(lumen_aot_code_end);
-        let code_len = (code_end as usize)
-            .checked_sub(code as usize)
-            .ok_or("invalid linked code boundaries")?;
-        if code_len == 0 {
-            runtime.run_native_owned(blob.into())?;
-        } else {
-            let got = std::ptr::addr_of_mut!(lumen_aot_got_start);
-            let got_end = std::ptr::addr_of!(lumen_aot_got_end);
-            let got_bytes = (got_end as usize)
-                .checked_sub(got as usize)
-                .ok_or("invalid linked GOT boundaries")?;
-            if got as usize % std::mem::align_of::<usize>() != 0
-                || got_bytes % std::mem::size_of::<usize>() != 0
-            {
-                return Err("misaligned linked GOT".into());
-            }
-            unsafe {
-                runtime.run_native_linked(
-                    blob.into(),
-                    code,
-                    code_len,
-                    got.cast(),
-                    got_bytes / std::mem::size_of::<usize>(),
-                )
-            }?;
-        }
-    } else {
-        #[cfg(feature = "compiler")]
-        runtime.run_precompiled(&lumen::Precompiled::from_static(blob))?;
-        #[cfg(not(feature = "compiler"))]
-        return Err("the Aot standalone runtime requires a native payload".into());
-    }
+    runtime.run_precompiled(&lumen::Precompiled::from_static(blob))?;
     runtime.run_to_completion();
     Ok(runtime.finish_process())
 }

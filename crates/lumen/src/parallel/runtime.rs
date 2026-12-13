@@ -90,8 +90,6 @@ pub(crate) struct Link {
     pub parent_alive: AtomicBool,
     /// The scheduler timer that will hard-stop the task; cancelled when the task finishes.
     pub hard_stop_timer: Mutex<Option<lumen_os::sched::Timer>>,
-    #[cfg(feature = "aot-native")]
-    pub native_glue: Mutex<Option<&'static [u8]>>,
 }
 impl Link {
     pub(crate) fn new(host: Arc<dyn ParallelHost>, limits: Limits) -> Arc<Self> {
@@ -100,8 +98,6 @@ impl Link {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             host,
             limits,
-            #[cfg(feature = "aot-native")]
-            native_glue: Mutex::new(None),
             queues: Mutex::new(Queues::default()),
             interrupt: Arc::new(AtomicBool::new(false)),
             finished: AtomicBool::new(false),
@@ -341,20 +337,6 @@ impl Worker {
         configure(&mut engine);
         engine.set_jit_mode(job.jit_mode);
         engine.set_can_block(true);
-        #[cfg(feature = "aot-native")]
-        let native_glue = job.link.native_glue.lock().unwrap().clone();
-        #[cfg(feature = "aot-native")]
-        let installed = if let Some(bytes) = native_glue {
-            super::install_native_with_limits(
-                &mut engine,
-                job.link.host.clone(),
-                job.link.limits,
-                bytes,
-            )
-        } else {
-            install_worker_glue(&mut engine, &job.link)
-        };
-        #[cfg(not(feature = "aot-native"))]
         let installed = install_worker_glue(&mut engine, &job.link);
         if let Err(message) = installed {
             let error = engine.interp.make_error("EvalError", &message);

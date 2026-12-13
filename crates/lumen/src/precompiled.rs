@@ -114,12 +114,6 @@ use crate::interpreter::Interp;
 use crate::snapshot;
 use crate::value::Value;
 
-#[cfg(feature = "jit")]
-#[path = "precompiled/native_host.rs"]
-mod native_host;
-#[cfg(feature = "jit")]
-pub use native_host::{NativeSnapshotBaseline, NativeSnapshotFunctions, NativeUnit};
-
 /// The container format version (header + section table + manifest). Bump on any change.
 pub use lumen_common::aot::FORMAT_VERSION;
 /// The AST codec version units are encoded with.
@@ -276,12 +270,6 @@ pub struct CompiledUnit {
     deps: snapshot::Deps,
     /// The source's line table (stack-trace positions; see [`SEC_LINES`]).
     lines: Vec<u8>,
-    #[cfg(feature = "jit")]
-    native_funcs: Vec<std::rc::Rc<crate::ast::Function>>,
-    #[cfg(feature = "jit")]
-    native_body: Vec<Stmt>,
-    #[cfg(feature = "jit")]
-    native_source: std::rc::Rc<str>,
 }
 
 impl CompiledUnit {
@@ -381,12 +369,6 @@ impl CompiledUnit {
             (None, SectionStats::default())
         };
         Ok(CompiledUnit {
-            #[cfg(feature = "jit")]
-            native_funcs: unit.funcs,
-            #[cfg(feature = "jit")]
-            native_body: body,
-            #[cfg(feature = "jit")]
-            native_source: text.into(),
             kind,
             ast: unit.ast,
             bodies: unit.bodies,
@@ -402,66 +384,6 @@ impl CompiledUnit {
     /// What the bytecode precompile did (all zero when built without bytecode).
     pub fn bytecode_stats(&self) -> SectionStats {
         self.stats
-    }
-
-    /// Host-side native IR inputs, in the snapshot's stable function-table order.
-    /// A refused bytecode function is a build error, never a runtime fallback.
-    #[cfg(feature = "jit")]
-    pub fn native_chunks(&self) -> Result<Vec<std::rc::Rc<crate::bytecode::Chunk>>, String> {
-        self.native_funcs
-            .iter()
-            .enumerate()
-            .map(|(index, function)| {
-                if let Some(cached) = function.code.get() {
-                    return cached.clone().ok_or_else(|| {
-                        format!(
-                            "native compilation refused function {index}: {}",
-                            function.name.as_deref().unwrap_or("<anonymous>")
-                        )
-                    });
-                }
-                let chunk = crate::bytecode::compile(function);
-                let _ = function.code.set(chunk.clone());
-                chunk.ok_or_else(|| {
-                    let offset = match &function.source {
-                        crate::ast::FnSource::Range { start, .. } => *start,
-                        _ => 0,
-                    };
-                    format!(
-                        "native compilation refused function {index} {} at source offset {offset}",
-                        function.name.as_deref().unwrap_or("<anonymous>")
-                    )
-                })
-            })
-            .collect()
-    }
-
-    /// Compile the unit's top-level statements as host IR. Module binding and script
-    /// global semantics must be supplied by the native runtime before this may launch.
-    #[cfg(feature = "jit")]
-    pub fn native_entry_chunk(&self) -> Result<std::rc::Rc<crate::bytecode::Chunk>, String> {
-        crate::bytecode::compile(self.snapshot_cjs_function()?.as_ref())
-            .ok_or_else(|| "native compilation refused top-level statements".into())
-    }
-
-    #[cfg(feature = "jit")]
-    pub(crate) fn snapshot_cjs_function(
-        &self,
-    ) -> Result<std::rc::Rc<crate::ast::Function>, String> {
-        let mut function = native_host::synthetic(
-            native_host::entry_body(&self.native_body, &self.native_source)?,
-            "<entry>",
-            false,
-            self.kind == SourceKind::Module,
-            false,
-        );
-        std::rc::Rc::get_mut(&mut function).unwrap().is_async = self.native_entry_async();
-        Ok(function)
-    }
-
-    #[cfg(feature = "jit")]
-    pub fn native_entry_async(&self) -> bool {
-        self.kind == SourceKind::Module && crate::modules::body_has_tla(&self.native_body)
     }
 
     /// The encoded bytecode section's size in bytes (0 without one).

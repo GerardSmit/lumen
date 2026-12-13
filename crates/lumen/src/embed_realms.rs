@@ -841,19 +841,6 @@ impl Interp {
         .map_err(HostRealmEvalError::Scope)
     }
 
-    /// Load statically linked native extension glue in a target host realm.
-    #[cfg(feature = "aot-native")]
-    #[doc(hidden)]
-    pub fn load_native_glue_value_in_host_realm(
-        &mut self,
-        realm: &RealmHandle,
-        bytes: &'static [u8],
-    ) -> Result<Result<Value, String>, HostRealmScopeError> {
-        self.with_host_realm(realm, |ctx| {
-            crate::native_aot::load_static_glue_engine(ctx, bytes)
-        })
-    }
-
     /// Create a native stable-identity WindowProxy wrapping `target`.
     ///
     /// The proxy's property operations are not exposed to author JavaScript as a general Proxy.

@@ -1344,7 +1344,6 @@ dependencies = [
  "lumen-bind",
  "lumen-codegen",
  "lumen-common",
- "lumen-crypto",
  "lumen-os",
  "lumen-vm",
  "web-time",
@@ -1356,7 +1355,6 @@ version = "0.1.3"
 dependencies = [
  "lumen",
  "lumen-aot-macros",
- "lumen-codegen",
  "lumen-common",
  "lumen-runtime",
 ]
@@ -1590,7 +1588,6 @@ name = "lumen-html-js"
 version = "0.1.3"
 dependencies = [
  "lumen",
- "lumen-aot",
  "lumen-bind",
  "lumen-common",
  "lumen-host",
@@ -1657,7 +1654,6 @@ dependencies = [
  "libc",
  "libsqlite3-sys",
  "lumen",
- "lumen-aot",
  "lumen-bind",
  "lumen-codegen",
  "lumen-common",
@@ -1720,7 +1716,6 @@ name = "lumen-runtime"
 version = "0.1.3"
 dependencies = [
  "lumen",
- "lumen-aot",
  "lumen-bind",
  "lumen-common",
  "lumen-host",
@@ -1788,7 +1783,6 @@ version = "0.1.3"
 dependencies = [
  "js-sys",
  "lumen",
- "lumen-aot",
  "lumen-bind",
  "lumen-codegen",
  "lumen-common",
@@ -1804,7 +1798,6 @@ name = "lumen-webstreams"
 version = "0.1.3"
 dependencies = [
  "lumen",
- "lumen-aot",
  "lumen-host",
  "lumen-runtime",
 ]

@@ -158,7 +158,7 @@ pub fn host() -> TargetSpec {
     } else {
         panic!("AOT target description is unsupported on this architecture")
     };
-    let mut target = TargetSpec {
+    TargetSpec {
         lumen_version: lumen_common::aot::version_bytes(crate::precompiled::LUMEN_VERSION),
         bytecode_fp: if cfg!(feature = "compiler") {
             crate::precompiled::LAYOUT_FINGERPRINT
@@ -170,8 +170,8 @@ pub fn host() -> TargetSpec {
         abi,
         pointer_width,
         page_size: lumen_os::jitmem::host_page_size(),
-        // Compilerless images use the portable baseline so firmware-built
-        // native glue and uploaded apps share one reproducible ABI identity.
+        // Compilerless images use the portable baseline so prebuilt bundles share one
+        // reproducible ABI identity.
         features: if cfg!(feature = "compiler") {
             cpu_features()
         } else {
@@ -186,10 +186,5 @@ pub fn host() -> TargetSpec {
             Profile::Aot
         },
         code_placement: Placement::Ram,
-    };
-    #[cfg(feature = "aot-native")]
-    if crate::native_aot::compiler_ready() {
-        target.native_fp = crate::native_aot::fingerprint(&target);
     }
-    target
 }

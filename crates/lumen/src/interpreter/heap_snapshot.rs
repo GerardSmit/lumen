@@ -351,15 +351,6 @@ impl Interp {
         }
         let obj = |g: &Gc| Target::Obj(Gc::as_ptr(g));
         match &b.call {
-            #[cfg(feature = "aot-native")]
-            Callable::Aot(native) => {
-                out.push(Edge {
-                    kind: E_INTERNAL,
-                    name: Name::Static("context"),
-                    target: Target::Scope(Rc::as_ptr(&native.env)),
-                    owned: true,
-                });
-            }
             Callable::User(u) => {
                 out.push(Edge {
                     kind: E_INTERNAL,
@@ -475,25 +466,6 @@ impl Interp {
                 owned: true,
             });
         }
-        #[cfg(feature = "aot-native")]
-        if let Some(class) = self.native_classes.get(&ptr) {
-            out.push(Edge {
-                kind: E_INTERNAL,
-                name: Name::Static("field_context"),
-                target: Target::Scope(Rc::as_ptr(&class.env)),
-                owned: true,
-            });
-            class.visit_values(|value| {
-                if let Some(target) = value_target(value) {
-                    out.push(Edge {
-                        kind: E_INTERNAL,
-                        name: Name::Static("class_initializer"),
-                        target,
-                        owned: matches!(value, Value::Obj(_)),
-                    });
-                }
-            });
-        }
     }
 
     fn snapshot_node_name(&self, g: &Graph, n: u32) -> (u8, String, usize) {
@@ -603,23 +575,6 @@ impl Interp {
             }
         }
         drop(incoming);
-        #[cfg(feature = "aot-native")]
-        for unit in self.native_units.values().flatten() {
-            if let Some(&node) = g.scope_index.get(&(Rc::as_ptr(&unit.env) as usize)) {
-                if !g.roots.contains(&node) {
-                    g.roots.push(node);
-                }
-            }
-            for value in std::iter::once(&unit.namespace).chain(unit.evaluation.iter()) {
-                if let Value::Obj(namespace) = value {
-                    if let Some(&node) = g.object_index.get(&(Gc::as_ptr(namespace) as usize)) {
-                        if !g.roots.contains(&node) {
-                            g.roots.push(node);
-                        }
-                    }
-                }
-            }
-        }
         edge_counts[GC_ROOTS as usize] = g.roots.len() as u32;
         let node_count = g.node_count();
         let edge_total: u64 = edge_counts.iter().map(|&c| c as u64).sum();

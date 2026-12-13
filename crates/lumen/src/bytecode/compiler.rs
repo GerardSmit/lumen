@@ -1547,7 +1547,6 @@ fn compile_fresh_with(func: &Function, virt_ok: bool, escaped: &mut bool, force_
             && !func.is_async,
         positions,
         inline_cbs: Default::default(),
-        feedback_key: Default::default(),
         shared: Default::default(),
     }))
 }

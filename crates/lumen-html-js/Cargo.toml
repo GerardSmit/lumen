@@ -8,9 +8,8 @@ publish = false
 [features]
 default = ["bundled-fonts", "compiler"]
 # Select how build.rs precompiles the Performance Timeline glue (see `performance_extension`):
-# bytecode with `compiler`, a native AOT blob with `aot-native`, source evaluation with neither.
+# bytecode with `compiler`, source evaluation without it.
 compiler = []
-aot-native = ["dep:lumen-aot"]
 bundled-fonts = ["lumen-html-text/bundled-fonts", "lumen-html-image/bundled-fonts"]
 
 [dependencies]
@@ -26,7 +25,6 @@ tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "
 
 [build-dependencies]
 lumen = { path = "../lumen", default-features = false, features = ["compiler"] }
-lumen-aot = { path = "../lumen-aot", features = ["native"], optional = true }
 
 [dev-dependencies]
 lumen = { path = "../lumen", default-features = false, features = ["embed", "compiler"] }

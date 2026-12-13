@@ -314,7 +314,7 @@ pub fn install(engine: &mut Engine, extensions: &[Extension]) {
         } else if let Some(src) = ext.js_init {
             #[cfg(not(feature = "compiler"))]
             panic!(
-                "extension '{}' requires native initialization glue",
+                "extension '{}' initialization glue requires the compiler",
                 ext.name
             );
             #[cfg(feature = "compiler")]
@@ -450,38 +450,6 @@ fn install_realm_glue(
     let shared_source = extension
         .js_init
         .map(|source| shared_extension_source(ctx, extension, source));
-    let native_version = lumen_common::aot::NATIVE_FORMAT_VERSION.to_le_bytes();
-    let native = snapshot.filter(|bytes| bytes.get(8..12) == Some(native_version.as_slice()));
-
-    if let Some(blob) = native {
-        #[cfg(feature = "aot-native")]
-        {
-            let loaded = ctx.with_host_bootstrap_tier(|ctx| {
-                ctx.load_native_glue_value_in_host_realm(realm, blob)
-            });
-            let loaded = loaded.map_err(|error| error.to_string())?;
-            match loaded {
-                Ok(_) => return Ok(()),
-                Err(error) => {
-                    return Err(format!(
-                        "extension '{}' native glue failed: {error}",
-                        extension.name
-                    ));
-                }
-            }
-        }
-        #[cfg(not(feature = "aot-native"))]
-        {
-            #[cfg(feature = "compiler")]
-            if let Some(source) = shared_source.as_deref() {
-                return run_realm_source(ctx, realm, extension.name, source);
-            }
-            return Err(format!(
-                "extension '{}' native glue is unavailable",
-                extension.name
-            ));
-        }
-    }
 
     let Some(source) = shared_source.as_deref() else {
         if snapshot.is_some() {
@@ -526,7 +494,7 @@ fn install_realm_glue(
     {
         let _ = (ctx, realm, source);
         Err(format!(
-            "extension '{}' requires native initialization glue",
+            "extension '{}' initialization glue requires the compiler",
             extension.name
         ))
     }
@@ -546,19 +514,6 @@ fn run_realm_source(
         Ok(Err(thrown)) => Err(describe_realm_throw(ctx, extension, thrown)),
         Err(error) => Err(error.to_string()),
     }
-}
-
-#[cfg(not(feature = "compiler"))]
-fn run_realm_source(
-    _ctx: &mut Ctx,
-    _realm: &RealmHandle,
-    extension: &str,
-    _source: &str,
-) -> Result<(), String> {
-    Err(format!(
-        "extension '{}' requires native initialization glue",
-        extension
-    ))
 }
 
 fn describe_realm_throw(ctx: &mut Ctx, extension: &str, thrown: Value) -> String {
@@ -591,31 +546,15 @@ fn host_error_property(ctx: &mut Ctx, object: &Value, name: &str) -> Option<Stri
 
 /// Load build-produced extension glue in its recorded execution format.
 pub fn load_glue(engine: &mut Engine, blob: &'static [u8]) -> Result<Completion, ParseError> {
-    if blob.get(8..12) == Some(&lumen_common::aot::NATIVE_FORMAT_VERSION.to_le_bytes()[..]) {
-        #[cfg(feature = "aot-native")]
-        return engine
-            .load_native_glue_value(blob)
-            .map(|_| Completion::Value(String::new()))
-            .map_err(|message| ParseError {
-                message,
-                line: 1,
-                at_eof: false,
-            });
-        #[cfg(not(feature = "aot-native"))]
-        return Err(ParseError {
-            message: "native extension glue is unavailable in this runtime".into(),
-            line: 1,
-            at_eof: false,
-        });
-    }
     #[cfg(feature = "compiler")]
     {
         engine.load_precompiled(&lumen::Precompiled::from_static(blob))
     }
     #[cfg(not(feature = "compiler"))]
     {
+        let _ = (engine, blob);
         Err(ParseError {
-            message: "Aot initialization requires native glue".into(),
+            message: "extension glue is unavailable without the compiler".into(),
             line: 1,
             at_eof: false,
         })

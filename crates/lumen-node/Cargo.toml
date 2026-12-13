@@ -77,15 +77,13 @@ libc = "0.2"
 # Build-only: used by build.rs to parse the JS glue and emit its AST snapshot (no runtime dep).
 [build-dependencies]
 lumen = { path = "../lumen" }
-lumen-aot = { path = "../lumen-aot", features = ["native"] }
 
 # Optional builtins (all on by default). Embedders and mobile builds can turn them off with
 # `default-features = false` (through lumen-runtime's features of the same names).
 [features]
-default = ["compiler", "jit", "aot-native", "intl", "typed", "bun", "http2", "cluster", "dgram", "wasi", "crypto-openssl", "crypto-apple", "crypto-cng", "crypto-rustcrypto"]
+default = ["compiler", "jit", "intl", "typed", "bun", "http2", "cluster", "dgram", "wasi", "crypto-openssl", "crypto-apple", "crypto-cng", "crypto-rustcrypto"]
 compiler = ["lumen/compiler", "lumen-host/compiler"]
 jit = ["compiler", "lumen/jit", "lumen-host/jit"]
-aot-native = ["lumen/aot-native", "lumen-host/aot-native"]
 intl = ["lumen/intl", "lumen-host/intl"]
 typed = ["compiler", "lumen/typed", "lumen-host/typed"]
 parallel = ["lumen/parallel", "lumen-host/parallel"]

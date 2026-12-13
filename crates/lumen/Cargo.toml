@@ -17,8 +17,6 @@ lumen-os = { path = "../lumen-os" }
 web-time = "1"
 # The shared VM core; see docs/lumen-vm.md.
 lumen-vm = { path = "../lumen-vm" }
-# Ed25519 verification of signed native images (`aot-native`); no asymmetric backends needed.
-lumen-crypto = { path = "../lumen-crypto", default-features = false, features = ["signatures-only"], optional = true }
 # The language-neutral binding framework (`#[lumen_bind::op]`, `#[class]`, `#[module]`); the
 # JS host lives in `embed_convert`. Only pulled in by the `embed` feature.
 lumen-bind = { path = "../lumen-bind", optional = true }
@@ -28,10 +26,9 @@ lumen-common = { path = "../lumen-common", features = ["test-support"] }
 lumen-bind = { path = "../lumen-bind" }
 
 [features]
-default = ["compiler", "intl", "typed", "jit", "aot-native"]
+default = ["compiler", "intl", "typed", "jit"]
 compiler = []
 jit = ["compiler", "dep:lumen-codegen"]
-aot-native = ["dep:lumen-crypto"]
 # The typed tier's TypeScript/JSDoc analysis (`lumen::typescript::analyze`, the checker behind
 # `lumen typed`). TypeScript *syntax* is always parsed; this adds the type checker. Off for a
 # small build (release-small, mobile).

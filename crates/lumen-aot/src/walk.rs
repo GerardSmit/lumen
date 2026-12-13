@@ -16,9 +16,6 @@ pub struct Spec {
     pub extra_inputs: Vec<PathBuf>,
     pub assets: Vec<String>,
     pub asset_root: Option<PathBuf>,
-    pub trim_level: Option<String>,
-    pub keep: Vec<String>,
-    pub native_catalog: Option<Vec<(String, String, u64)>>,
     /// Classic scripts, run in this order before the entry module.
     pub scripts: Vec<PathBuf>,
     /// The entry ES module (evaluated by `load_precompiled`).
@@ -61,13 +58,10 @@ pub struct Spec {
 
 /// The finished blob and every file read to build it (for rebuild tracking).
 pub struct Bundle {
-    pub assets: Option<Vec<u8>>,
     pub blob: Vec<u8>,
     pub inputs: Vec<PathBuf>,
     pub warnings: Vec<String>,
     pub required_modules: Vec<String>,
-    pub links: Vec<(usize, String, usize)>,
-    pub entry: Option<usize>,
 }
 
 fn source_line_col(source: &str, offset: u32) -> (usize, usize) {
@@ -583,14 +577,6 @@ struct Built {
 }
 
 pub fn bundle(base: &Path, spec: &Spec) -> Result<Bundle, String> {
-    bundle_with(base, spec, &mut |_, _, _, _| Ok(()))
-}
-
-pub fn bundle_with(
-    base: &Path,
-    spec: &Spec,
-    visit: &mut impl FnMut(&str, SourceKind, &CompiledUnit, &Path) -> Result<(), String>,
-) -> Result<Bundle, String> {
     if spec.closed_world && !spec.walk {
         return Err("closed-world compilation requires module walking".into());
     }
@@ -681,7 +667,6 @@ pub fn bundle_with(
             "script{i}:{}",
             script.file_name().unwrap_or_default().to_string_lossy()
         );
-        visit(&label, SourceKind::Script, &unit, &path)?;
         out.add_compiled(&label, unit)?;
         inputs.push(path);
     }
@@ -811,8 +796,8 @@ pub fn bundle_with(
         }
 
         if spec.walk && !(kind == SourceKind::Module && file_kind != FileKind::Esm) {
-            // (specifier, mode, required): native closed-world mode resolves
-            // every literal dependency; bytecode mode keeps optional requires.
+            // (specifier, mode, required): closed-world mode resolves every
+            // literal dependency; otherwise optional requires are kept.
             let mut deps: Vec<(String, Mode, bool)> = Vec::new();
             for s in unit.imports() {
                 deps.push((s.clone(), Mode::Import, spec.closed_world || is_relative(s)));
@@ -922,24 +907,17 @@ pub fn bundle_with(
         if *kind == SourceKind::Module && entry.as_ref() == Some(path) {
             entry_rel = Some(rel.clone());
         }
-        visit(&rel, *kind, &b.unit, path)?;
         let i = out.add_compiled(&rel, b.unit)?;
         index.insert(b.node.clone(), i);
         pending_links.push((i, b.links));
     }
-    let mut resolved_links = Vec::new();
     for (from, links) in pending_links {
         for (s, target) in links {
             if let Some(&to) = index.get(&fix(&target)) {
                 out.link(from, &s, to)?;
-                resolved_links.push((from, s, to));
             }
         }
     }
-    let entry_index = entry
-        .as_ref()
-        .and_then(|path| index.get(&(path.clone(), SourceKind::Module)))
-        .copied();
     if let Some(e) = entry_rel {
         out.set_entry(&e)?;
     }
@@ -970,12 +948,9 @@ pub fn bundle_with(
     };
     Ok(Bundle {
         blob,
-        assets,
         inputs,
         warnings,
         required_modules: required_modules.into_iter().collect(),
-        links: resolved_links,
-        entry: entry_index,
     })
 }
 

@@ -5,11 +5,13 @@ fn main() {
         .join("../lumen-host/src/performance_timeline.js");
     println!("cargo:rerun-if-changed={}", source.display());
     let glue = fs::read_to_string(&source).expect("read shared Performance facade");
+    // A build without the compiler cannot load the blob; it gets an empty one.
     let blob = if env::var_os("CARGO_FEATURE_COMPILER").is_some() {
         lumen::precompiled::precompile_glue(&glue, "performance-timeline")
+            .unwrap_or_else(|error| panic!("Performance facade failed to precompile: {error}"))
     } else {
-        lumen_aot::native::precompile_glue_for_build(&glue, "performance-timeline")
-    }.unwrap_or_else(|error| panic!("Performance facade failed to precompile: {error}"));
+        Vec::new()
+    };
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     fs::write(out.join("performance_timeline.aot"), blob).unwrap();
     println!("cargo:rerun-if-changed=build.rs");

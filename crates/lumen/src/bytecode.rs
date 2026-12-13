@@ -953,103 +953,12 @@ pub struct Chunk {
     /// Inlined array-callback regions, scanned from `ops` on first use by a stack trace (see
     /// [`inline_callback`]).
     inline_cbs: std::cell::OnceCell<Box<[inline_callback::InlineRegion]>>,
-    #[cfg(feature = "compiler")]
-    feedback_key: std::cell::OnceCell<u64>,
     /// The shared-loop function translated from this chunk (`None`: it stays on this VM).
     #[cfg(feature = "compiler")]
     shared: std::cell::OnceCell<Option<Box<lumen_vm::bytecode::Closure<shared::JsLang>>>>,
 }
 
 impl Chunk {
-    #[cfg(feature = "compiler")]
-    pub(crate) fn native_equivalent(&self, other: &Self) -> bool {
-        let source_equal = |left: &crate::ast::FnSource, right: &crate::ast::FnSource| {
-            left.as_str()
-                .zip(right.as_str())
-                .is_some_and(|(left, right)| left == right)
-        };
-        self.debug_name == other.debug_name
-            && self.ops == other.ops
-            && self.names == other.names
-            && self.n_slots == other.n_slots
-            && self.slot_names == other.slot_names
-            && self.n_params == other.n_params
-            && self.arguments_slot == other.arguments_slot
-            && self.rest_slot == other.rest_slot
-            && self.virt_base == other.virt_base
-            && self.var_force_resets == other.var_force_resets
-            && self.cap_inits == other.cap_inits
-            && self.uses_this == other.uses_this
-            && self.env_this == other.env_this
-            && self.derived == other.derived
-            && self.reflect_args == other.reflect_args
-            && self.positions == other.positions
-            && self.caches.len() == other.caches.len()
-            && self.name_caches.len() == other.name_caches.len()
-            && self.obj_maps.len() == other.obj_maps.len()
-            && self.consts.len() == other.consts.len()
-            && self
-                .consts
-                .iter()
-                .zip(&other.consts)
-                .all(|(left, right)| match (left, right) {
-                    (Value::Undefined, Value::Undefined)
-                    | (Value::Empty, Value::Empty)
-                    | (Value::Null, Value::Null) => true,
-                    (Value::Bool(left), Value::Bool(right)) => left == right,
-                    (Value::Num(left), Value::Num(right)) => left.to_bits() == right.to_bits(),
-                    (Value::Str(left), Value::Str(right)) => left.as_str() == right.as_str(),
-                    (Value::BigInt(left), Value::BigInt(right)) => left == right,
-                    (Value::Sym(left), Value::Sym(right)) => Rc::ptr_eq(left, right),
-                    (Value::Obj(left), Value::Obj(right)) => Gc::ptr_eq(left, right),
-                    _ => false,
-                })
-            && self.funcs.len() == other.funcs.len()
-            && self.funcs.iter().zip(&other.funcs).all(|(left, right)| {
-                Rc::ptr_eq(left, right)
-                    || (source_equal(&left.source, &right.source)
-                        && left.name == right.name
-                        && left.is_arrow == right.is_arrow
-                        && left.is_method == right.is_method
-                        && left.is_strict == right.is_strict
-                        && left.is_generator == right.is_generator
-                        && left.is_async == right.is_async
-                        && left.is_fn_expr == right.is_fn_expr)
-            })
-            && self.classes.len() == other.classes.len()
-            && self
-                .classes
-                .iter()
-                .zip(&other.classes)
-                .all(|(left, right)| {
-                    Rc::ptr_eq(left, right) || source_equal(&left.source, &right.source)
-                })
-    }
-    #[cfg(feature = "compiler")]
-    pub(crate) fn feedback_key(&self) -> u64 {
-        *self.feedback_key.get_or_init(|| {
-            let mut key = crate::feedback::hash(self.debug_name.as_bytes(), lumen_common::fasthash::FNV1A64_OFFSET);
-            key = crate::feedback::hash(format!("{:?}", self.ops).as_bytes(), key);
-            for name in &self.names {
-                key = crate::feedback::hash(name.as_bytes(), key);
-            }
-            for value in &self.consts {
-                key =
-                    crate::feedback::hash(&crate::native_ops::value_kind(value).to_le_bytes(), key);
-                match value {
-                    Value::Num(n) => key = crate::feedback::hash(&n.to_bits().to_le_bytes(), key),
-                    Value::Bool(b) => key = crate::feedback::hash(&[u8::from(*b)], key),
-                    Value::Str(s) => key = crate::feedback::hash(s.to_string().as_bytes(), key),
-                    Value::BigInt(b) => {
-                        key = crate::feedback::hash(b.to_string_radix(10).as_bytes(), key)
-                    }
-                    _ => {}
-                }
-            }
-            key
-        })
-    }
-
     /// The source position of the call op at `pc` (`ast::NO_POS` if none is known).
     pub(crate) fn call_site_pos(&self, pc: usize) -> u32 {
         positions::lookup(&self.ops, &self.positions, pc)
@@ -1097,12 +1006,6 @@ impl Chunk {
     /// Whether calls need a real activation environment (captured locals / lexical `this`).
     fn makes_env(&self) -> bool {
         !self.cap_inits.is_empty() || self.env_this
-    }
-
-    /// Whether the frame is observable beyond its slots: an activation environment, or an
-    /// `arguments` object (which observes the call frame without needing an activation scope).
-    fn needs_env(&self) -> bool {
-        self.makes_env() || self.arguments_slot.is_some()
     }
 
     /// Build the activation environment for one call: a fresh scope under `env` holding exactly
@@ -1904,18 +1807,6 @@ pub(crate) fn call_error(i: &mut Interp, chunk: &Chunk, pc: usize, callee: &Valu
     }
 }
 
-/// [`call_error`] for native code's generic call helper: the call op is the one
-/// `Interp::cur_site` names in `chunk`.
-#[cold]
-pub(crate) fn site_call_error(i: &mut Interp, chunk: &Chunk, callee: &Value, e: Abrupt) -> Abrupt {
-    use crate::interpreter::frames::{site_pos, NO_SITE, SITE_PC};
-    let site = site_pos(i.cur_site);
-    if site == NO_SITE || site & SITE_PC == 0 {
-        return e;
-    }
-    call_error(i, chunk, (site & !SITE_PC) as usize, callee, e)
-}
-
 /// Leave the innermost [`InlineFrame`] (returned or unwound) and give back its recursion depth.
 fn leave_inline(i: &mut Interp, frames: &mut InlineFrames) {
     frames.live -= 1;
@@ -2345,39 +2236,6 @@ fn run_vm_frames<const ONE: bool>(
             stepped = true;
         }
         let op = ops[*pc];
-        // One plain thread-local load per op when no host profile is being recorded (always,
-        // outside `feedback::record`).
-        if !crate::feedback::recording() {
-        } else if matches!(
-            op,
-            Op::Add
-                | Op::Sub
-                | Op::Mul
-                | Op::Div
-                | Op::Mod
-                | Op::Lt
-                | Op::Le
-                | Op::Gt
-                | Op::Ge
-                | Op::EqEq
-                | Op::NotEq
-                | Op::StrictEq
-                | Op::StrictNotEq
-        ) {
-            let length = stack.len();
-            if length >= 2 {
-                crate::feedback::observe(
-                    || chunk.feedback_key(),
-                    *pc,
-                    &stack[length - 2],
-                    &stack[length - 1],
-                );
-            }
-        } else if matches!(op, Op::GetProp(..) | Op::GetMethod(..)) {
-            if let Some(value) = stack.last() {
-                crate::feedback::observe(|| chunk.feedback_key(), *pc, value, &Value::Undefined);
-            }
-        }
         *pc += 1;
         #[cfg(lumen_op_stats)]
         vm_regs::op_stat(&op);
@@ -2530,15 +2388,13 @@ fn run_vm_frames<const ONE: bool>(
             Op::LoadName(n, c) => {
                 let v = chunk.load_name_ic(i, env, n, c)?;
                 // `name.method(...)`: run the following GetMethod in this dispatch when its
-                // cache hits (single-stepping and feedback recording see the ops apart).
+                // cache hits (single-stepping sees the ops apart).
                 if let (false, Some(&Op::GetMethod(_, mc))) = (ONE, ops.get(*pc)) {
-                    if !crate::feedback::recording() {
-                        if let Some(m) = Interp::ic_data_hit(&v, chunk.caches.at(mc as usize)) {
-                            *pc += 1;
-                            stack.push(v);
-                            stack.push(m);
-                            continue;
-                        }
+                    if let Some(m) = Interp::ic_data_hit(&v, chunk.caches.at(mc as usize)) {
+                        *pc += 1;
+                        stack.push(v);
+                        stack.push(m);
+                        continue;
                     }
                 }
                 stack.push(v);
@@ -4229,65 +4085,6 @@ impl Chunk {
         }
         None
     }
-    /// [`Chunk::name_ic_hit`] of an object value, as its `Gc::as_ptr` (no clone): the JIT's
-    /// call-site guards compare it with the callee they were compiled for. `None` = a miss or
-    /// any other value (the caller takes the full path).
-    pub(crate) fn name_ic_obj_ptr(
-        &self,
-        i: &Interp,
-        env: &Env,
-        c: u32,
-    ) -> Option<*const crate::value::ObjCell> {
-        if c as usize >= self.name_caches.len() {
-            return None;
-        }
-        if let Some(p) = self.name_path_obj_ptr(i, env, c) {
-            return Some(p);
-        }
-        let ic = self.name_caches[c as usize].get();
-        let raw = Rc::as_ptr(env) as usize;
-        let bind = |bd: &crate::interpreter::Binding| match &bd.value {
-            Value::Obj(o) if bd.initialized => Some(crate::value::Gc::as_ptr(o)),
-            _ => None,
-        };
-        if ic.env == raw {
-            let b = env.borrow();
-            if b.vars.generation() != ic.gen {
-                return None;
-            }
-            // SAFETY: as in `name_ic_hit` (the generation proves the pointer live).
-            return bind(unsafe { &*(ic.binding as usize as *const crate::interpreter::Binding) });
-        }
-        if ic.env == raw | 1 {
-            if env.borrow().vars.generation() != ic.gen {
-                return None;
-            }
-            let g = i.global.borrow();
-            if !matches!(g.exotic, crate::value::Exotic::None)
-                || g.props.shape() != (ic.binding >> 32) as u32
-            {
-                return None;
-            }
-            return g.props.entry_at(ic.binding as u32 as usize)?.obj_ptr();
-        }
-        if ic.env & 2 != 0 {
-            let b = env.borrow();
-            if b.vars.generation() != ic.act_gen {
-                return None;
-            }
-            let p = b.parent.as_ref()?;
-            if Rc::as_ptr(p) as usize | 2 != ic.env {
-                return None;
-            }
-            let pb = p.borrow();
-            if pb.vars.generation() != ic.gen {
-                return None;
-            }
-            // SAFETY: as in `name_ic_hit`.
-            return bind(unsafe { &*(ic.binding as usize as *const crate::interpreter::Binding) });
-        }
-        None
-    }
 
     /// Depth-0 cache fill: the name resolves directly in `env` as a plain initialized binding —
     /// no `with` object on the scope, no live import redirect. When `env` *is* the global scope
@@ -5238,22 +5035,6 @@ fn template_chain<'a>(left: &'a Expr, right: &'a Expr) -> Option<Vec<&'a Expr>> 
     }
     rev.reverse();
     Some(rev)
-}
-
-/// `Op::Concat`: the Strings concatenated (a surrogate pair split across a seam is rejoined).
-pub(crate) fn concat_strs_fast(parts: &[Value]) -> Option<Value> {
-    let mut strs: Vec<&crate::lstr::LStr> = Vec::with_capacity(parts.len());
-    for p in parts {
-        match p {
-            Value::Str(s) => strs.push(s),
-            _ => return None,
-        }
-    }
-    let total: usize = strs.iter().map(|s| s.len()).sum();
-    if total > crate::interpreter::MAX_STR_LEN {
-        return None;
-    }
-    crate::lstr::LStr::concat_all(&strs).map(Value::Str)
 }
 
 pub(crate) fn concat_strs(i: &mut Interp, parts: &[Value]) -> Result<Value, Abrupt> {

@@ -31,13 +31,11 @@ rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"]
 
 [build-dependencies]
 lumen = { path = "../lumen", default-features = false, features = ["compiler"] }
-lumen-aot = { path = "../lumen-aot", features = ["native"] }
 
 [features]
-default = ["compiler", "jit", "aot-native", "intl", "typed"]
+default = ["compiler", "jit", "intl", "typed"]
 compiler = ["lumen-host/compiler"]
 jit = ["compiler", "lumen-host/jit"]
-aot-native = ["lumen-host/aot-native"]
 intl = ["lumen-host/intl"]
 typed = ["compiler", "lumen-host/typed"]
 parallel = ["lumen-host/parallel"]
