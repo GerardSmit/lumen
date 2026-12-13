@@ -5,7 +5,7 @@
 //! views of its arrays. Bytes search through `memchr`; the other widths use the compiler's
 //! vectorised iterator loops. Results are positions (`None` is .NET's -1).
 
-use crate::search;
+use lumen_common::search;
 
 /// An element type `SpanHelpers` is instantiated over (`byte`, `char`, `int`, ...).
 pub trait Elem: Copy + Eq + Ord {

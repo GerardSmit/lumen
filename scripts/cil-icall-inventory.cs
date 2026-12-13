@@ -119,7 +119,7 @@ static string IntrinsicPolicy(Entry e)
 static (string Area, int Tier, string Lumen) Classify(Row r)
 {
     string t = r.Type, n = r.Name;
-    string Math(string s) => "lumen_common::clr_math::" + s;
+    string Math(string s) => "corelib::math::" + s;
     if (t is "System.Math" or "System.MathF")
     {
         var f = n switch { "FusedMultiplyAdd" => "fma", "ModF" => "modf", "Log2" => "log2", _ => n.ToLowerInvariant() };
@@ -128,7 +128,7 @@ static (string Area, int Tier, string Lumen) Classify(Row r)
     if (t is "Interop+Globalization" or "Interop+JsGlobalization") return ("Globalization", 3, "");
     if (t == "Interop+Sys")
     {
-        string S(string s) => "lumen_os::sysnative::" + s;
+        string S(string s) => "corelib::sysnative::" + s;
         switch (n)
         {
             case "GetSystemTimeAsTicks": return ("Time", 1, S("system_time_ticks"));
@@ -437,28 +437,28 @@ pub struct HostEntry {
 
     public const string Tail = """
 pub static REPLACEMENTS: &[Replacement] = &[
-    Replacement { tier: Tier::T1, ty: "System.SpanHelpers", name: "IndexOfValueType", lumen: "lumen_common::clr_span::index_of" },
-    Replacement { tier: Tier::T1, ty: "System.SpanHelpers", name: "IndexOfChar", lumen: "lumen_common::clr_span::index_of" },
-    Replacement { tier: Tier::T1, ty: "System.SpanHelpers", name: "IndexOfAnyValueType", lumen: "lumen_common::clr_span::index_of_any2/3" },
-    Replacement { tier: Tier::T1, ty: "System.SpanHelpers", name: "IndexOfAnyExceptValueType", lumen: "lumen_common::clr_span::index_of_any_except" },
-    Replacement { tier: Tier::T1, ty: "System.SpanHelpers", name: "LastIndexOfValueType", lumen: "lumen_common::clr_span::last_index_of" },
-    Replacement { tier: Tier::T1, ty: "System.SpanHelpers", name: "ContainsValueType", lumen: "lumen_common::clr_span::index_of" },
-    Replacement { tier: Tier::T1, ty: "System.SpanHelpers", name: "CountValueType", lumen: "lumen_common::clr_span::count" },
-    Replacement { tier: Tier::T1, ty: "System.SpanHelpers", name: "IndexOf", lumen: "lumen_common::clr_span::index_of_seq" },
-    Replacement { tier: Tier::T1, ty: "System.SpanHelpers", name: "LastIndexOf", lumen: "lumen_common::clr_span::last_index_of_seq" },
-    Replacement { tier: Tier::T1, ty: "System.SpanHelpers", name: "SequenceEqual", lumen: "lumen_common::clr_span::sequence_equal" },
-    Replacement { tier: Tier::T1, ty: "System.SpanHelpers", name: "SequenceCompareTo", lumen: "lumen_common::clr_span::sequence_compare" },
-    Replacement { tier: Tier::T1, ty: "System.SpanHelpers", name: "CommonPrefixLength", lumen: "lumen_common::clr_span::common_prefix_len" },
+    Replacement { tier: Tier::T1, ty: "System.SpanHelpers", name: "IndexOfValueType", lumen: "corelib::span::index_of" },
+    Replacement { tier: Tier::T1, ty: "System.SpanHelpers", name: "IndexOfChar", lumen: "corelib::span::index_of" },
+    Replacement { tier: Tier::T1, ty: "System.SpanHelpers", name: "IndexOfAnyValueType", lumen: "corelib::span::index_of_any2/3" },
+    Replacement { tier: Tier::T1, ty: "System.SpanHelpers", name: "IndexOfAnyExceptValueType", lumen: "corelib::span::index_of_any_except" },
+    Replacement { tier: Tier::T1, ty: "System.SpanHelpers", name: "LastIndexOfValueType", lumen: "corelib::span::last_index_of" },
+    Replacement { tier: Tier::T1, ty: "System.SpanHelpers", name: "ContainsValueType", lumen: "corelib::span::index_of" },
+    Replacement { tier: Tier::T1, ty: "System.SpanHelpers", name: "CountValueType", lumen: "corelib::span::count" },
+    Replacement { tier: Tier::T1, ty: "System.SpanHelpers", name: "IndexOf", lumen: "corelib::span::index_of_seq" },
+    Replacement { tier: Tier::T1, ty: "System.SpanHelpers", name: "LastIndexOf", lumen: "corelib::span::last_index_of_seq" },
+    Replacement { tier: Tier::T1, ty: "System.SpanHelpers", name: "SequenceEqual", lumen: "corelib::span::sequence_equal" },
+    Replacement { tier: Tier::T1, ty: "System.SpanHelpers", name: "SequenceCompareTo", lumen: "corelib::span::sequence_compare" },
+    Replacement { tier: Tier::T1, ty: "System.SpanHelpers", name: "CommonPrefixLength", lumen: "corelib::span::common_prefix_len" },
     Replacement { tier: Tier::T1, ty: "System.SpanHelpers", name: "Fill", lumen: "slice::fill" },
     Replacement { tier: Tier::T1, ty: "System.SpanHelpers", name: "ClearWithoutReferences", lumen: "slice::fill(0)" },
     Replacement { tier: Tier::T1, ty: "System.SpanHelpers", name: "Reverse", lumen: "slice::reverse" },
     Replacement { tier: Tier::T1, ty: "System.SpanHelpers", name: "Memmove", lumen: "slice::copy_within" },
     Replacement { tier: Tier::T1, ty: "System.Buffer", name: "Memmove", lumen: "slice::copy_within" },
     Replacement { tier: Tier::T1, ty: "System.Buffer", name: "BlockCopy", lumen: "slice::copy_within" },
-    Replacement { tier: Tier::T1, ty: "System.Marvin", name: "ComputeHash32", lumen: "lumen_common::clr_hash::marvin32" },
-    Replacement { tier: Tier::T1, ty: "System.Text.Unicode.Utf8Utility", name: "TranscodeToUtf16", lumen: "lumen_common::clr_text::utf8_to_utf16" },
-    Replacement { tier: Tier::T1, ty: "System.Text.Unicode.Utf8Utility", name: "TranscodeToUtf8", lumen: "lumen_common::clr_text::utf16_to_utf8" },
-    Replacement { tier: Tier::T1, ty: "System.Text.Unicode.Utf8Utility", name: "GetIndexOfFirstInvalidUtf8Sequence", lumen: "lumen_common::clr_text::first_invalid_utf8" },
+    Replacement { tier: Tier::T1, ty: "System.Marvin", name: "ComputeHash32", lumen: "corelib::hash::marvin32" },
+    Replacement { tier: Tier::T1, ty: "System.Text.Unicode.Utf8Utility", name: "TranscodeToUtf16", lumen: "corelib::text::utf8_to_utf16" },
+    Replacement { tier: Tier::T1, ty: "System.Text.Unicode.Utf8Utility", name: "TranscodeToUtf8", lumen: "corelib::text::utf16_to_utf8" },
+    Replacement { tier: Tier::T1, ty: "System.Text.Unicode.Utf8Utility", name: "GetIndexOfFirstInvalidUtf8Sequence", lumen: "corelib::text::first_invalid_utf8" },
     Replacement { tier: Tier::T2, ty: "System.Number", name: "FormatDouble", lumen: "lumen_common::float::shortest" },
     Replacement { tier: Tier::T2, ty: "System.Number", name: "TryParseFloat", lumen: "lumen_common::float::format" },
 ];
@@ -508,7 +508,7 @@ mod tests {
     #[test]
     fn math_icalls_name_their_kernel() {
         for i in find("System.Math", "Sin").chain(find("System.MathF", "Sin")) {
-            assert!(i.lumen.starts_with("lumen_common::clr_math::"));
+            assert!(i.lumen.starts_with("corelib::math::"));
         }
     }
 }

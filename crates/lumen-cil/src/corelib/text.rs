@@ -3,7 +3,7 @@
 //! the input and output got and why it stopped. Malformed UTF-8 is handled per maximal subpart (one
 //! U+FFFD each), the same ranges `utf::step_utf8` reports for the other languages.
 
-use crate::utf::{step_utf8, Step};
+use lumen_common::utf::{step_utf8, Step};
 
 /// `System.Buffers.OperationStatus`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

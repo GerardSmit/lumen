@@ -3,12 +3,12 @@
 //! `System.Private.CoreLib` and `System.Console` call `SystemNative_*` entry points with their own
 //! stable numbering: PAL error codes, `OpenFlags`, a fixed `FileStatus` record, directory entry types
 //! and three clocks. A runtime that hosts .NET code (or anything else that speaks that ABI) maps each
-//! entry point onto [`crate::fs`], [`crate::proc`] and friends; this module is the translation of the
+//! entry point onto [`lumen_os::fs`], [`lumen_os::proc`] and friends; this module is the translation of the
 //! values, so the mapping is the same on every host. Values are from `pal_io.h`, `pal_time.h`,
 //! `pal_datetime.h` and `pal_error_common.h` of dotnet/runtime.
 
-use crate::errno::{self, FsError};
-use crate::fs::{flags, DirentKind, Stat};
+use lumen_os::errno::{self, FsError};
+use lumen_os::fs::{flags, DirentKind, Stat};
 use std::sync::OnceLock;
 use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -196,28 +196,11 @@ pub const PAL_SC_PAGESIZE: i32 = 2;
 pub fn sysconf(name: i32) -> Option<i64> {
     match name {
         PAL_SC_CLK_TCK => Some(100),
-        PAL_SC_PAGESIZE => Some(page_size()),
+        PAL_SC_PAGESIZE => Some(lumen_os::sysinfo::page_size() as i64),
         _ => None,
     }
 }
 
-#[cfg(unix)]
-fn page_size() -> i64 {
-    // SAFETY: sysconf takes a plain integer.
-    match unsafe { libc::sysconf(libc::_SC_PAGESIZE) } {
-        n if n > 0 => n as i64,
-        _ => 4096,
-    }
-}
-
-#[cfg(not(unix))]
-fn page_size() -> i64 {
-    if cfg!(target_arch = "wasm32") {
-        65536
-    } else {
-        4096
-    }
-}
 
 const TICKS_PER_SECOND: i64 = 10_000_000;
 const NANOS_PER_TICK: i64 = 100;
@@ -252,7 +235,7 @@ pub fn low_res_timestamp_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fs::Timespec;
+    use lumen_os::fs::Timespec;
 
     #[test]
     fn errors_round_trip_through_the_pal() {
