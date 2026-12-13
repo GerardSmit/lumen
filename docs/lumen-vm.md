@@ -404,7 +404,18 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
     the inline frame push a bound call runs `FrameLeaves::enter(lang, words, regs, nargs)` in
     place of `Lang::frame_enter`, and a native return runs `FrameLeaves::leave(lang, regs,
     ret)` in place of `frame_leave`; either declines (nonzero, nothing changed) to the generic
-    path. `ExtJit::LeafBranch`'s leaf may return 2: done, and take the branch.
+    path. `ExtJit::LeafBranch`'s leaf may return 2: done, and take the branch. An
+    `ExtJit::Store` whose inline store misses (or has none) tries `ExtStore::leaf` before the
+    helper.
+  - *Equality by tags.* `Lang::JIT_EQ: Option<EqSpec>` describes what `Lang::equals` decides
+    from tags and payload words: tags compared by payload (`identity`), tags whose values are
+    all equal (`unit`), tags never equal to another tag (`distinct`). `JumpIfEq` /
+    `JumpIfNe` of two boxed registers test such pairs inline after the number path
+    (`Tr::equal_by_tags`, sharing `equal_payloads` with `ExtJit::Equal`); other pairs take
+    `h_cmp`.
+  - *Fast returns and the top.* A fast return leaves `Thread::top` just above its results,
+    as the interpreter's return does. A native call in the callee had left it above the
+    caller's extent, which sent the caller's own return through the interpreter.
   - *Loose equality.* `ExtJit::Equal` also compares unboxed numbers and booleans inline, with
     each other or with a boxed operand (same tag: by payload; an `alike` tag: unequal). `ExtJit::Leaf { writes, leaf }` runs an extension op through a
     language leaf first (`ExtLeaf`: `leaf(lang, proto, pc, slots) -> u32`, registers synced to
@@ -602,8 +613,8 @@ or `legacy`: the JS interpreter and JIT, unchanged and the default). Code:
   | `LoadName LoadCap`, `LoadNameForCall`, `StoreNameCached StoreCap StoreCapInit` | ext `LOAD_NAME`, `LOAD_NAME_CALL`, `STORE_NAME` (the chunk's name / capture caches) |
   | `Call CallWithThis` | `Call A+1, argc+1, 2; Move A, A+1`: the receiver in the register below the callee (`Lang::CALL_RECEIVER`) |
   | `New` | ext `NEW_PREP` (a construct plan, or the instance for a direct construct with the window moved up one register), then the same `Call`; JIT: `ExtJit::LeafBranch` (`ext::new_leaf` does both without the helper when no collector poll is due and `prototype` is a data property) |
-  | `ApplyArgs` (`f.apply(t, arguments)` over virtual arguments) | ext `APPLY_PREP` (lays out `[t, f, args..]` and the count above the argument window, or runs the whole op), a compare chain on the count, one `Call` per count |
-  | `InstanceOf`, `TypeofIs`, `MakeClosure`, `MakeRegExp`, `MakeArray`, `MakeObject` | ext `OP_LEAF`: the generic op, which native code first tries in `ext::op_leaf` (a cached `instanceof`, the allocations) |
+  | `ApplyArgs` (`f.apply(t, arguments)` over virtual arguments) | ext `APPLY_PREP` (lays out `[t, f, args..]` and the count above the argument window, or runs the whole op), a compare chain on the count, one `Call` per count; JIT: `ExtJit::LeafBranch` (`ext::apply_leaf` does the layout without the helper) |
+  | `InstanceOf`, `TypeofIs`, `MakeClosure`, `MakeRegExp`, `MakeArray`, `MakeObject`, `ArgsLen`, `ArgsGet`, `UpdateNameCached` | ext `OP_LEAF`: the generic op, which native code first tries in `ext::op_leaf` (a cached `instanceof`, the allocations, a virtual `arguments` count or in-range element, `++` / `--` of a Number through the name cache) |
   | `Return ReturnUndef` | `Return` |
   | `PushHandler PopHandler` | core handlers (catch value in the handler's register) |
   | everything else | ext `OP` / `OP_SLOTS` / `OP_EXIT`: the JS interpreter's own arm for that op (`run_vm::<true>`, one step) on the stack registers |
@@ -659,7 +670,7 @@ moved code is the only copy once legacy is deleted. Ordered roughly by v8-v7 pay
 | 14 | Property stores inline, including appends along a transition (`prop_write`, `append_prop`) | yes: numbers and any other value over own fields, creations along a transition (`FieldSet::num` / `slot` / `create`, legacy `prop_set_num` / `prop_ref` / `prop_create`) |
 | 15 | Property and local update ops (`x.p++`, `update_prop`, `update_local`) | yes: `UpdateProp` is `GetField` + marked `AddK` / `SubK` + `SetField`; `UpdateElem` / `UpdateNameCached` are generic ops |
 | 16 | Binding reads (name / capture caches, name paths, region caches) | yes but name paths: reads of global-object names (`ExtRead::get`, `build::glob_entry_ir`), reads and stores of captures and of scope bindings of the environment or its parent (`ExtRead::slot` / `ExtJit::Store`, `build::cap_value_ir` / `name_value_ir` / `name_store_ir`); global-object stores, stores over a counted value and name paths through the op |
-| 17 | Binding writes (`store_name_inline`, `store_cap`) | no: helper |
+| 17 | Binding writes (`store_name_inline`, `store_cap`) | yes: `ExtJit::Store` inline over a binding (`binding_store`), else the name cache's write hit in a leaf (`ext::store_leaf`: global properties included), else the helper |
 | 18 | `===` / `==` inline, string equality inline (`strict_cmp`, `str_eq_inline`) | partial: `ExtJit::Equal` by tag/payload, unboxed operands included; strings in the helper |
 | 19 | `typeof x === "..."` and nullish tests inline (`typeof_is`, `nullish_inline`) | partial: `TypeofIs` is an `OP_LEAF` leaf call |
 | 20 | Int32 bitwise and shift ops; int32 sums (`to_int32`, `int32_sum`) | yes: `ExtJit::Int32`, integers kept in registers (`JitSpec::num_ints`); no int32 element kind |
