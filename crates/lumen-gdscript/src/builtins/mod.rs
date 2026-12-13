@@ -262,7 +262,7 @@ pub fn utility_info(name: &str) -> Option<(usize, Option<usize>, TypeSpec)> {
         "floorf" | "ceilf" | "roundf" | "absf" | "signf" | "sqrt" | "fmod" | "fposmod" | "randf" | "randf_range" | "wrapf" | "minf" | "maxf" | "clampf" | "snappedf"
         | "lerpf" | "deg_to_rad" | "rad_to_deg" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2" | "exp" | "log" | "pow" | "inverse_lerp" | "remap"
         | "ease" | "smoothstep" | "move_toward" | "lerp_angle" | "sinh" | "cosh" | "tanh" => (0, None, types::FLOAT),
-        "is_nan" | "is_inf" | "is_finite" | "is_zero_approx" | "is_equal_approx" | "is_instance_valid" | "is_same" | "type_exists" => (0, None, types::BOOL),
+        "is_nan" | "is_inf" | "is_finite" | "is_zero_approx" | "is_equal_approx" | "is_instance_valid" | "is_instance_of" | "is_same" | "type_exists" => (0, None, types::BOOL),
         "char" | "var_to_str" | "error_string" => (1, Some(1), types::STRING),
         _ => return None,
     })

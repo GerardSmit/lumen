@@ -14,7 +14,8 @@ fn num(x: f64) -> String {
 }
 
 fn div_zero(op: &str) -> NativeError {
-    NativeError::value_error(format!("Division by zero error in operator '{op}'."))
+    let what = if op == "%" { "Modulo" } else { "Division" };
+    NativeError::value_error(format!("{what} by zero error in operator '{op}'."))
 }
 
 fn hash_parts(parts: &[u64]) -> i64 {

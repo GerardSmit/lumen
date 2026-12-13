@@ -599,6 +599,18 @@ pub mod gd_utility {
         }
     }
     #[op]
+    pub fn is_instance_of(rt: &mut GdCtx, value: &Value, r#type: &Value) -> R<bool> {
+        let t = match r#type {
+            Value::Int(id) if (0..vt::NAMES.len() as i64).contains(id) => crate::types::TypeSpec::Builtin(*id),
+            Value::Class(c) => crate::types::TypeSpec::Object(c.clone()),
+            _ => return Err(err("Invalid type argument to is_instance_of(), use TYPE_* constants for built-in types.")),
+        };
+        if ops::is_freed(value) {
+            return Err(err("Left operand of 'is' is a previously freed instance."));
+        }
+        Ok(!(value.is_nil() && matches!(t, crate::types::TypeSpec::Object(_))) && ops::type_matches(rt, value, &t))
+    }
+    #[op]
     pub fn is_same(a: &Value, b: &Value) -> bool {
         match (a, b) {
             (Value::Object(_), _) | (Value::Array(_), _) | (Value::Dict(_), _) => a.identity() == b.identity() && a.tag() == b.tag(),

@@ -152,7 +152,7 @@ analyzer/features/static_method_builtin_type.gd pass
 analyzer/features/static_non_static_access.gd pass
 analyzer/features/subscript_self.gd fail got: line 1: got "GDTEST_ANALYZER_ERROR", expected "GDTEST_OK"
 analyzer/features/ternary_hard_infer.gd pass
-analyzer/features/type_test_usage.gd fail got: line 1: got "GDTEST_ANALYZER_ERROR", expected "GDTEST_OK"
+analyzer/features/type_test_usage.gd pass
 analyzer/features/typed_array_as_default_parameter.gd pass
 analyzer/features/typed_array_dont_make_literal_typed_with_weak_type.gd pass
 analyzer/features/typed_array_inferred_access_isnt_constant.gd pass
@@ -379,7 +379,7 @@ parser/warnings/enum_assign_int_without_casting.gd fail got: line 2: got "0", ex
 parser/warnings/incompatible_ternary.gd pass
 parser/warnings/integer_division.gd pass
 parser/warnings/match_default_not_at_end.gd pass
-parser/warnings/narrowing_conversion.gd fail got: line 2: got "<end>", expected "~~ WARNING at line 5: (NARROWING_CONVERSION) Narrowing conversion (float is converted to int and loses precision)."
+parser/warnings/narrowing_conversion.gd pass
 parser/warnings/return_value_discarded.gd fail got: line 3: got "~~ WARNING at line 7: (STANDALONE_EXPRESSION) Standalone expression (the line may have no effect).", expected "~~ WARNING at line 7: (RETURN_VALUE_DISCARDED) The function \"preload()\" returns a value that will be discarded if not used."
 parser/warnings/standalone_expression.gd fail got: line 2: got "~~ WARNING at line 17: (STANDALONE_EXPRESSION) Standalone expression (the line may have no effect).", expected "~~ WARNING at line 1: (STANDALONE_EXPRESSION) Standalone expression (the line may have no effect)."
 parser/warnings/standalone_ternary.gd pass
@@ -397,11 +397,11 @@ runtime/errors/callable_call_invalid_arg_type.gd fail got: line 2: got ">> SCRIP
 runtime/errors/compat_get_property_list.gd fail got: line 1: got "GDTEST_OK", expected "GDTEST_RUNTIME_ERROR"
 runtime/errors/constant_collections.gd fail got: line 2: got ">> SCRIPT ERROR at runtime/errors/constant_collections.gd:7 on subtest_constant_array(): Invalid assignment on read-only value (on base: 'Dictionary').", expected ">> ERROR: Condition \"_p->read_only\" is true. Returning: false"
 runtime/errors/construct_abstract_class.gd fail got: line 1: got "GDTEST_ANALYZER_ERROR", expected "GDTEST_RUNTIME_ERROR"
-runtime/errors/division_by_zero.gd fail got: line 2: got "~~ WARNING at line 3: (INTEGER_DIVISION) Integer division. Decimal part will be discarded.", expected ">> SCRIPT ERROR at runtime/errors/division_by_zero.gd:3 on subtest_int(): Division by zero error in operator '/'."
+runtime/errors/division_by_zero.gd pass
 runtime/errors/for_loop_iterator_type_not_match_specified.gd pass
 runtime/errors/invalid_cast.gd skip needs Godot engine classes
 runtime/errors/invalid_property_assignment.gd skip needs Godot engine classes
-runtime/errors/modulo_by_zero.gd fail got: line 3: got ">> SCRIPT ERROR at runtime/errors/modulo_by_zero.gd:8 on subtest_vector2i(): Division by zero error in operator '%'.", expected ">> SCRIPT ERROR at runtime/errors/modulo_by_zero.gd:8 on subtest_vector2i(): Modulo by zero error in operator '%'."
+runtime/errors/modulo_by_zero.gd pass
 runtime/errors/non_static_method_call_on_native_class.gd skip needs Godot engine classes
 runtime/errors/outer_class_constants.gd fail got: line 2: got ">> SCRIPT ERROR at runtime/errors/outer_class_constants.gd:8 on subtest_type_hard(): Invalid access to property or key 'OUTER_CONST' on a base object of type 'GDScript'.", expected "~~ WARNING at line 8: (UNSAFE_PROPERTY_ACCESS) The property \"OUTER_CONST\" is not present on the inferred type \"Inner\" (but may be present on a subtype)."
 runtime/errors/typed_array.gd fail got: line 2: got ">> SCRIPT ERROR at runtime/errors/typed_array.gd:10 on subtest_assign_basic_to_typed(): Trying to assign an array of type \"Array[Variant]\" to a variable of type \"Array[int]\".", expected "~~ WARNING at line 29: (UNSAFE_CALL_ARGUMENT) The argument 1 of the function \"expect_typed()\" requires the subtype \"Array[int]\" but the supertype \"Variant\" was provided."
@@ -456,7 +456,7 @@ runtime/features/gdscript_utility_implicit_conversion.gd fail got: line 1: got "
 runtime/features/getter_with_freed_object.gd pass
 runtime/features/lambda_bind_argument_count.gd pass
 runtime/features/lambda_captures.gd pass
-runtime/features/lambda_get_method.gd fail got: line 3: got "", expected "<anonymous lambda>"
+runtime/features/lambda_get_method.gd pass
 runtime/features/lambda_use_self.gd pass
 runtime/features/lua_assign.gd pass
 runtime/features/match_test_null.gd pass

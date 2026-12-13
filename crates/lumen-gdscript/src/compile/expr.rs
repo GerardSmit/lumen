@@ -547,7 +547,7 @@ impl Compiler<'_> {
         }
         let ta0 = self.peek_type(a);
         let tb0 = self.peek_type(b);
-        if op == BinOp::Div && ta0.is_int() && tb0.is_int() {
+        if op == BinOp::Div && ta0.is_int() && tb0.is_int() && !self.assign_op {
             self.warn(line, "INTEGER_DIVISION", "Integer division. Decimal part will be discarded.".into());
         }
         if let Some(v) = self.const_eval(whole, false) {
@@ -815,6 +815,9 @@ impl Compiler<'_> {
                 continue;
             }
             if let (Some(a), Some(b)) = (simple_builtin(t), simple_builtin(p)) {
+                if a == vt::FLOAT && b == vt::INT && !matches!(t, TypeSpec::Enum(_)) {
+                    self.warn(args[i].line, "NARROWING_CONVERSION", "Narrowing conversion (float is converted to int and loses precision).".into());
+                }
                 if a != b && !ops::can_convert_strict(a, b) && !(t.is_int() && p.is_int()) {
                     self.error(
                         args[i].line,

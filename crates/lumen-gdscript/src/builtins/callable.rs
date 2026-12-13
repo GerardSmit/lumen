@@ -131,6 +131,7 @@ pub mod callable_methods {
     #[op]
     pub fn get_method(c: CallableArg) -> Value {
         match callable(&c.0) {
+            Some(CallableObj::Lambda { name, .. }) if name.is_empty() => Value::name("<anonymous lambda>"),
             Some(CallableObj::Method { name, .. }) | Some(CallableObj::Lambda { name, .. }) | Some(CallableObj::Native { name, .. }) => Value::name(name.as_str()),
             Some(CallableObj::Bound { inner, .. }) | Some(CallableObj::Unbound { inner, .. }) => get_method(CallableArg(inner.clone())),
             _ => Value::name(""),
