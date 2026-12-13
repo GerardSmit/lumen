@@ -87,7 +87,7 @@ impl PyProto {
     }
 }
 
-/// Whether `LUMEN_PY_LOOP=shared` selects the shared loop.
+/// Whether Python runs on the shared loop: unless `LUMEN_PY_LOOP=legacy`.
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("LUMEN_PY_LOOP").as_deref() == Ok("shared"))
