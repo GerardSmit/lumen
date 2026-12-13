@@ -474,6 +474,7 @@ impl Lang for Runtime {
             }
             192..=207 => return self.eh_ext(th, cx),
             op if (extops::range::OBJECTS.0..=extops::range::OBJECTS.1).contains(&op) => self.ext_op(th, i, base)?,
+            extops::XFER | extops::ADOPT => self.pin_op(th, i, base)?,
             extops::LDFTN | extops::LDVIRTFTN | extops::NEWDELEGATE => crate::delegates::ext(self, th, cx)?,
             extops::AWAIT | extops::ASYNC_START => return crate::async_rt::ext(self, th, cx),
             extops::FRAME..=extops::FNPTR => self.exec_value_op(th, i, base)?,

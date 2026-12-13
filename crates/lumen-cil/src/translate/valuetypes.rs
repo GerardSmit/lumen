@@ -577,6 +577,7 @@ impl Translator<'_> {
                 }
                 let (e, b) = self.pop()?;
                 let aux = self.field_aux_of(f, e.kind)?;
+                self.pin(e, b);
                 let dst = self.push_slot(Kind::Ptr)?;
                 self.ext2(extops::ADDR, dst, b, 0, aux);
             }
@@ -607,7 +608,8 @@ impl Translator<'_> {
             Ldelema => {
                 let Operand::Type(_) = ins.operand else { return Err("bad ldelema operand".into()) };
                 let (_ei, ri) = self.pop()?;
-                let (_ea, ra) = self.pop()?;
+                let (ea, ra) = self.pop()?;
+                self.pin(ea, ra);
                 let dst = self.push_slot(Kind::Ptr)?;
                 self.ext2(extops::LDELEMA, dst, ra, ri, 0);
             }
@@ -644,7 +646,8 @@ impl Translator<'_> {
             Unbox => {
                 let Operand::Type(tok) = ins.operand else { return Err("bad unbox operand".into()) };
                 let Cls::Struct(t) = self.class_of_token(tok, true)? else { return Ok(false) };
-                let (_e, b) = self.pop()?;
+                let (e, b) = self.pop()?;
+                self.pin(e, b);
                 let dst = self.push_slot(Kind::Ptr)?;
                 self.ext2(extops::UNBOXV, dst, b, 0, t.0);
             }

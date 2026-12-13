@@ -156,6 +156,8 @@ impl Translator<'_> {
         }
         self.b.abc(Op::Call, w, (argc + 1) as u8, ret.is_some() as u8 + 1);
         self.last_def = None;
+        let owner = method.map(|m| self.rt.ts.method(m).owner);
+        self.adopt_pins(sig_asm, &sig, owner);
         match ret {
             Some(Kind::Val) => {
                 let t = self.struct_type_of(sig_asm, &sig.ret.clone())?;
@@ -276,6 +278,7 @@ impl Translator<'_> {
                 self.last_def = None;
             }
             ArrayOp::Address => {
+                self.pin(Ent { kind: Kind::Ref, loc: Loc::Slot }, first);
                 let dst = self.push_slot(Kind::Ptr)?;
                 let idx = self.reg(self.w + 2)?;
                 self.ext2(extops::MDELEM, dst, first, idx, rank as u32 | extops::MD_ADDR);

@@ -249,3 +249,4 @@ valuetypes/unsafe_locals.cs pass
 valuetypes/struct_equals_nullable.cs pass
 generics/reflection_generics.cs pass
 p1objects/format_boxed.cs pass
+p1objects/mixed_copies.cs pass

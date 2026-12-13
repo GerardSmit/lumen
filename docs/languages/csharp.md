@@ -211,6 +211,35 @@ Details are in the module docs of `valuetypes.rs` and `translate/valuetypes.rs`;
   a counted reference word.
 - Not done: unmanaged `calli`, struct temporaries inside exception filters, and everything that needs CoreLib's
   reflection (`EqualityComparer<T>.Default` goes through `Type.MakeGenericType`).
+
+## Interior pointers keep their object alive (P1-1)
+
+CoreCLR's GC reports interior pointers, so managed code may hold only `ref arr[i]` or a `Span<T>` over a temporary.
+Here a managed pointer stays a raw address (`Value::Ptr`; `Span<T>` and every struct-of-byref stay plain bytes and
+copy for free), and unmanaged `void*` / `fixed` pointers are untouched. The base object is kept alive by
+**frame-local pinning** (`translate/pins.rs`):
+
+- Where the translator forms an interior pointer (`ldflda`, `ldelema`, `unbox`, multi-dimensional `Address`,
+  `MemoryMarshal.GetArrayDataReference`) it first `Move`s the base reference into a *pin register* of the frame
+  (the registers between the anchor and the evaluation stack). A register is a counted reference, so the object lives
+  until the frame ends or the site runs again. A base that sits in the method's own argument or local register and
+  is not returned needs no pin.
+- A method whose signature can hand out a pointer (a `ref` result, a `ref struct` result or `this`, or a `ref struct`
+  or `ref` to one among its parameters) copies its pin registers to the runtime's transfer list when it returns
+  (`XFER`); every call of such a method adopts the list into a pin register of the caller (`ADOPT`). So `Span<T>`
+  returned from `AsSpan()`, `Slice()` or a `ref` getter keeps its array alive in the frame that holds the span,
+  through any depth of calls.
+- The number of pin registers is learned by translating twice (the first pass counts the sites, 16 at most; sites
+  beyond that share registers). Methods with no such site, and exception filters, have none and pay nothing.
+- The cost is one register move per site and one op per call of a pointer-returning method; `XFER` and `ADOPT` run
+  only for those methods.
+- Not covered: a pointer stored in a field of a heap object (only `ref struct`s hold pointers, and they live in
+  frames), and a pointer kept across an async suspension.
+
+Reference words are only ever counted from the GC map of the element type: `Buffer.Memmove<T>` over a type with
+references is a translator intrinsic (`COPY` with `ELEMS`), `Array.Copy` is a native over the array's element
+type, and `Buffer.BulkMoveWithWriteBarrierInternal`, which sees bytes only, is a plain move.
+
 ## Delegates and async (P1-5)
 
 Details are in the module docs of `delegates.rs` and `async_rt.rs`; the decisions:
