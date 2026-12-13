@@ -794,11 +794,9 @@ impl Compiler<'_> {
 
     fn check_arg_count(&mut self, n: &str, required: usize, total: usize, rest: bool, got: usize, line: Line) {
         if got < required {
-            let at = if required == total && !rest { "" } else { "at least " };
-            self.error(line, format!("Too few arguments for \"{n}()\" call. Expected {at}{required} but received {got}."));
+            self.error(line, format!("Too few arguments for \"{n}()\" call. Expected at least {required} but received {got}."));
         } else if got > total && !rest {
-            let at = if required == total { "" } else { "at most " };
-            self.error(line, format!("Too many arguments for \"{n}()\" call. Expected {at}{total} but received {got}."));
+            self.error(line, format!("Too many arguments for \"{n}()\" call. Expected at most {total} but received {got}."));
         }
     }
 

@@ -992,8 +992,8 @@ pub fn coerce(rt: &mut Runtime, v: Value, t: &TypeSpec, what: Coerce) -> R<Value
                     }
                     return Ok(new_array(out, Some(e.clone())));
                 }
-                let have = with_array(g, |a| a.elem.as_deref().map_or("Variant".to_string(), |t| t.name()));
-                return Err(err(what.typed_container_msg(&format!("Array[{have}]"), &t.name())));
+                let have = with_array(g, |a| a.elem.as_deref().map_or("Array".to_string(), |t| format!("Array[{}]", t.name())));
+                return Err(err(what.typed_container_msg(&have, &t.name())));
             }
         }
         TypeSpec::Dict(k, w) => {
@@ -1011,6 +1011,9 @@ pub fn coerce(rt: &mut Runtime, v: Value, t: &TypeSpec, what: Coerce) -> R<Value
                     return Ok(out);
                 }
                 let have = with_dict(g, |d| {
+                    if d.key.is_none() && d.val.is_none() {
+                        return "Dictionary".to_string();
+                    }
                     format!(
                         "Dictionary[{}, {}]",
                         d.key.as_deref().map_or("Variant".to_string(), |t| t.name()),

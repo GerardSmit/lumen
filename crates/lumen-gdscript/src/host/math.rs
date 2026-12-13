@@ -32,7 +32,7 @@ fn approx(a: f64, b: f64) -> bool {
 }
 
 macro_rules! float_vector {
-    ($m:ident, $name:ident, $lit:tt, $int:ident, $intmod:ident, [$($c:ident $set:ident $i:tt),+], $n:tt) => {
+    ($m:ident, $name:ident, $lit:tt, $int:ident, $intmod:ident, [$($c:ident $set:ident $i:tt),+], $n:tt, [$($dname:ident [$($dv:expr),+]),*]) => {
         #[lumen_bind::module(name = $lit)]
         pub mod $m {
             use super::*;
@@ -51,7 +51,7 @@ macro_rules! float_vector {
                 fn arr(&self) -> [f64; $n] {
                     [$(self.$c),+]
                 }
-                fn from_arr(a: [f64; $n]) -> Self {
+                const fn from_arr(a: [f64; $n]) -> Self {
                     $name { $($c: a[$i]),+ }
                 }
                 fn map(&self, f: impl Fn(f64) -> f64) -> Self {
@@ -84,6 +84,7 @@ macro_rules! float_vector {
             impl $name {
                 #[constant(name = "ZERO")]
                 const ZERO: $name = $name { $($c: 0.0),+ };
+                $(#[constant] const $dname: $name = $name::from_arr([$($dv),+]);)*
                 #[constant(name = "ONE")]
                 const ONE: $name = $name { $($c: 1.0),+ };
                 #[constant(name = "INF")]
@@ -295,7 +296,7 @@ macro_rules! float_vector {
 }
 
 macro_rules! int_vector {
-    ($m:ident, $name:ident, $lit:tt, $float:ident, $floatmod:ident, [$($c:ident $set:ident $i:tt),+], $n:tt) => {
+    ($m:ident, $name:ident, $lit:tt, $float:ident, $floatmod:ident, [$($c:ident $set:ident $i:tt),+], $n:tt, [$($dname:ident [$($dv:expr),+]),*]) => {
         #[lumen_bind::module(name = $lit)]
         pub mod $m {
             use super::*;
@@ -315,7 +316,7 @@ macro_rules! int_vector {
                 fn arr(&self) -> [i64; $n] {
                     [$(self.$c),+]
                 }
-                fn from_arr(a: [i64; $n]) -> Self {
+                const fn from_arr(a: [i64; $n]) -> Self {
                     $name { $($c: a[$i]),+ }
                 }
                 fn map(&self, f: impl Fn(i64) -> i64) -> Self {
@@ -342,6 +343,7 @@ macro_rules! int_vector {
             impl $name {
                 #[constant(name = "ZERO")]
                 const ZERO: $name = $name { $($c: 0),+ };
+                $(#[constant] const $dname: $name = $name::from_arr([$($dv),+]);)*
                 #[constant(name = "ONE")]
                 const ONE: $name = $name { $($c: 1),+ };
                 #[constant(name = "MIN")]
@@ -512,12 +514,12 @@ macro_rules! int_vector {
     };
 }
 
-float_vector!(vector2, Vector2, "Vector2", Vector2i, vector2i, [x set_x 0, y set_y 1], 2);
-float_vector!(vector3, Vector3, "Vector3", Vector3i, vector3i, [x set_x 0, y set_y 1, z set_z 2], 3);
-float_vector!(vector4, Vector4, "Vector4", Vector4i, vector4i, [x set_x 0, y set_y 1, z set_z 2, w set_w 3], 4);
-int_vector!(vector2i, Vector2i, "Vector2i", Vector2, vector2, [x set_x 0, y set_y 1], 2);
-int_vector!(vector3i, Vector3i, "Vector3i", Vector3, vector3, [x set_x 0, y set_y 1, z set_z 2], 3);
-int_vector!(vector4i, Vector4i, "Vector4i", Vector4, vector4, [x set_x 0, y set_y 1, z set_z 2, w set_w 3], 4);
+float_vector!(vector2, Vector2, "Vector2", Vector2i, vector2i, [x set_x 0, y set_y 1], 2, [LEFT [-1 as _, 0 as _], RIGHT [1 as _, 0 as _], UP [0 as _, -1 as _], DOWN [0 as _, 1 as _]]);
+float_vector!(vector3, Vector3, "Vector3", Vector3i, vector3i, [x set_x 0, y set_y 1, z set_z 2], 3, [LEFT [-1 as _, 0 as _, 0 as _], RIGHT [1 as _, 0 as _, 0 as _], UP [0 as _, 1 as _, 0 as _], DOWN [0 as _, -1 as _, 0 as _], FORWARD [0 as _, 0 as _, -1 as _], BACK [0 as _, 0 as _, 1 as _]]);
+float_vector!(vector4, Vector4, "Vector4", Vector4i, vector4i, [x set_x 0, y set_y 1, z set_z 2, w set_w 3], 4, []);
+int_vector!(vector2i, Vector2i, "Vector2i", Vector2, vector2, [x set_x 0, y set_y 1], 2, [LEFT [-1 as _, 0 as _], RIGHT [1 as _, 0 as _], UP [0 as _, -1 as _], DOWN [0 as _, 1 as _]]);
+int_vector!(vector3i, Vector3i, "Vector3i", Vector3, vector3, [x set_x 0, y set_y 1, z set_z 2], 3, [LEFT [-1 as _, 0 as _, 0 as _], RIGHT [1 as _, 0 as _, 0 as _], UP [0 as _, 1 as _, 0 as _], DOWN [0 as _, -1 as _, 0 as _], FORWARD [0 as _, 0 as _, -1 as _], BACK [0 as _, 0 as _, 1 as _]]);
+int_vector!(vector4i, Vector4i, "Vector4i", Vector4, vector4, [x set_x 0, y set_y 1, z set_z 2, w set_w 3], 4, []);
 
 /// Rectangles, colors, planes, quaternions, boxes, bases and transforms.
 #[lumen_bind::module(name = "shapes")]
