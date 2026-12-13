@@ -270,12 +270,16 @@ fn always_miss(fb: &mut FunctionBuilder, miss: Block) {
 
 /// Guard `v` holds an object whose cell is not mutably borrowed (`write`: not borrowed at all)
 /// and return its `Gc` handle word.
+///
+/// Loads of an object's own header fields and of its element storage's are `stable` (see
+/// `MemFlags`): the object's tag and the storage pointers they are reached through make them
+/// valid. Loads at an index (a slot map entry, a property's meta word) are not.
 fn object(fb: &mut FunctionBuilder, l: &Layout, v: IrValue, miss: Block, write: bool) -> IrValue {
     let tag = fb.load(MemKind::I32U8, v, 0);
     let is_obj = cmp_imm(fb, IntCC::Eq, Type::I32, tag, TAG_OBJ as i64);
     guard(fb, is_obj, miss);
     let gc = fb.load(PTR_MEM, v, VALUE_PAYLOAD);
-    let flag = fb.load_with(MemKind::I32U16, gc, l.borrow, super::mem::obj());
+    let flag = fb.load_with(MemKind::I32U16, gc, l.borrow, super::mem::obj().stable());
     let free = if write {
         cmp_imm(fb, IntCC::Eq, Type::I32, flag, 0)
     } else {
@@ -298,7 +302,7 @@ pub(crate) fn ic_plain_offset() -> Option<i32> {
 
 /// Guard the object's `exotic` byte is `kind` and its `ic_plain` byte is set.
 fn exotic_is(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, kinds: &[Exotic], miss: Block) {
-    let ex = fb.load_with(MemKind::I32U8, gc, l.exotic, super::mem::obj());
+    let ex = fb.load_with(MemKind::I32U8, gc, l.exotic, super::mem::obj().stable());
     let mut ok = None;
     for &k in kinds {
         let c = cmp_imm(fb, IntCC::Eq, Type::I32, ex, k as u8 as i64);
@@ -308,7 +312,7 @@ fn exotic_is(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, kinds: &[Exotic]
         });
     }
     // `ic_plain` is a bool byte: exactly 0 or 1.
-    let plain = fb.load_with(MemKind::I32U8, gc, l.ic_plain, super::mem::obj());
+    let plain = fb.load_with(MemKind::I32U8, gc, l.ic_plain, super::mem::obj().stable());
     let ok = fb.binary(BinaryOp::Band, ok.expect("at least one kind"), plain);
     guard(fb, ok, miss);
 }
@@ -342,7 +346,7 @@ pub(crate) fn is_num_bits(fb: &mut FunctionBuilder, bits: IrValue) -> IrValue {
 /// The sidecar `DenseBuffers` pointer, guarded non-null (no sidecar = no elements), with its
 /// tag bits masked off.
 fn dense(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, miss: Block) -> IrValue {
-    let d = fb.load_with(PTR_MEM, gc, l.elems, super::mem::obj());
+    let d = fb.load_with(PTR_MEM, gc, l.elems, super::mem::obj().stable());
     let present = cmp_imm(fb, IntCC::Ne, PTR, d, 0);
     guard(fb, present, miss);
     bin_imm(fb, BinaryOp::Band, PTR, d, !l.elems_tag)
@@ -370,7 +374,7 @@ fn element_prop(
 
     let packed = fb.create_block();
     let classic = fb.create_block();
-    let base = fb.load_with(PTR_MEM, d, l.packed_ptr, super::mem::dense());
+    let base = fb.load_with(PTR_MEM, d, l.packed_ptr, super::mem::dense().stable());
     let is_packed = cmp_imm(fb, IntCC::Ne, PTR, base, 0);
     fb.brif(is_packed, packed, &[], classic, &[]);
     fb.seal_block(packed);
@@ -378,7 +382,7 @@ fn element_prop(
 
     // Packed (in-box slots or a heap buffer), indexed directly.
     fb.switch_to_block(packed);
-    let len = fb.load_with(PTR_U32, d, l.packed_len, super::mem::dense());
+    let len = fb.load_with(PTR_U32, d, l.packed_len, super::mem::dense().stable());
     let inb = fb.icmp(IntCC::Ult, i, len);
     guard(fb, inb, miss);
     let p = scaled(fb, base, i, ELEM_SIZE);
@@ -388,25 +392,25 @@ fn element_prop(
 
     // Classic: `elems[i]` is the entries slot, or `NO_SLOT` for a hole.
     fb.switch_to_block(classic);
-    let c = fb.load_with(PTR_MEM, d, l.classic, super::mem::dense());
+    let c = fb.load_with(PTR_MEM, d, l.classic, super::mem::dense().stable());
     let has = cmp_imm(fb, IntCC::Ne, PTR, c, 0);
     guard(fb, has, miss);
     if owned {
-        let cap = fb.load_with(PTR_U32, gc, l.entries_cap, super::mem::obj());
+        let cap = fb.load_with(PTR_U32, gc, l.entries_cap, super::mem::obj().stable());
         let is_owned = cmp_imm(fb, IntCC::Ne, PTR, cap, 0);
         guard(fb, is_owned, miss);
     }
-    let elen = fb.load_with(PTR_MEM, c, l.elems_len, super::mem::dense());
+    let elen = fb.load_with(PTR_MEM, c, l.elems_len, super::mem::dense().stable());
     let inb = fb.icmp(IntCC::Ult, i, elen);
     guard(fb, inb, miss);
-    let eptr = fb.load_with(PTR_MEM, c, l.elems_ptr, super::mem::dense());
+    let eptr = fb.load_with(PTR_MEM, c, l.elems_ptr, super::mem::dense().stable());
     let at = scaled(fb, eptr, i, 4);
     let slot = fb.load_with(PTR_U32, at, 0, super::mem::dense());
     // Also rejects `NO_SLOT` (u32::MAX), which is never below a u32 entry count.
-    let nent = fb.load_with(PTR_U32, gc, l.entries_len, super::mem::obj());
+    let nent = fb.load_with(PTR_U32, gc, l.entries_len, super::mem::obj().stable());
     let inb = fb.icmp(IntCC::Ult, slot, nent);
     guard(fb, inb, miss);
-    let base = fb.load_with(PTR_MEM, gc, l.entries_ptr, super::mem::obj());
+    let base = fb.load_with(PTR_MEM, gc, l.entries_ptr, super::mem::obj().stable());
     let p = scaled(fb, base, slot, l.prop_size);
     let m = fb.load_with(PTR_MEM, p, l.prop_meta, super::mem::obj());
     let w = bin_imm(fb, BinaryOp::Iadd, PTR, p, l.prop_packed as i64);
@@ -701,8 +705,16 @@ pub(crate) fn elem_set_num(
         flags,
         !(MIRROR_ALL_I32 as i64),
     );
-    let new_flags = fb.select(exact, flags, cleared);
-    fb.store_with(MemKind::I32U8, c, new_flags, l.mirror_flags, super::mem::dense());
+    // The flag changes at most once per array: its store stays off the hot path, so a loop
+    // storing numbers writes no storage bookkeeping (and keeps its array guards hoistable).
+    let same = fb.icmp(IntCC::Eq, cleared, flags);
+    let keep = fb.binary(BinaryOp::Bor, exact, same);
+    let clear = fb.create_block();
+    fb.brif(keep, store, &[], clear, &[]);
+    fb.seal_block(clear);
+    fb.switch_to_block(clear);
+    fb.mark_cold();
+    fb.store_with(MemKind::I32U8, c, cleared, l.mirror_flags, super::mem::dense());
     fb.jump(store, &[]);
     fb.seal_block(store);
 
@@ -1554,6 +1566,15 @@ pub(crate) fn prop_set_num(
     guard(fb, droppable, miss);
     prop_put_num(fb, prop, n);
 }
+
+/// How a binding's value is read: environment memory, valid once the cache that names the
+/// binding was checked against its scope.
+pub(crate) fn binding_flags() -> lumen_codegen::ir::MemFlags {
+    super::mem::scope().stable()
+}
+
+/// The alias class of property and element value words.
+pub(crate) const VALUE_CLASS: lumen_codegen::ir::AliasClass = super::mem::VAL;
 
 /// The address of the value word of `v`'s own writable data property through the baked IC
 /// (the guards of [`prop_ref`]).

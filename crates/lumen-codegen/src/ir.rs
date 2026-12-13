@@ -414,6 +414,12 @@ pub struct MemFlags {
     /// The address is always dereferenceable, so the load may run where the program would not
     /// have run it (hoisted out of a conditional or ahead of a loop's first test).
     pub notrap: bool,
+    /// The address is dereferenceable wherever the values it is computed from are what the
+    /// branches leading to the load found them to be: no branch on something that changes
+    /// while the address stays the same is what makes it so (a field of an object whose kind
+    /// was checked, not an element whose index was). In a loop where the address is invariant,
+    /// the load may then run in the preheader once the invariant conditions leading to it hold.
+    pub stable: bool,
 }
 
 impl MemFlags {
@@ -421,6 +427,7 @@ impl MemFlags {
         class: AliasClass::UNKNOWN,
         readonly: false,
         notrap: false,
+        stable: false,
     };
 
     pub fn new(class: AliasClass) -> MemFlags {
@@ -440,6 +447,11 @@ impl MemFlags {
         self.notrap = true;
         self
     }
+
+    pub fn stable(mut self) -> MemFlags {
+        self.stable = true;
+        self
+    }
 }
 
 impl fmt::Display for MemFlags {
@@ -457,6 +469,9 @@ impl fmt::Display for MemFlags {
         }
         if self.notrap {
             write!(f, " notrap")?;
+        }
+        if self.stable {
+            write!(f, " stable")?;
         }
         Ok(())
     }
@@ -1087,6 +1102,8 @@ pub struct Function {
     func_effects: Vec<CallEffects>,
     /// Per-call-site effects, by instruction; they override `func_effects`.
     site_effects: Vec<Option<CallEffects>>,
+    /// Classes whose memory is an array of cells of a size (see [`Function::set_cell`]).
+    cells: Vec<(AliasClass, u8)>,
 }
 
 impl Function {
@@ -1180,6 +1197,18 @@ impl Function {
         }
     }
 
+    /// Memory of `class` is cells of `size` bytes (from the base its accesses are offsets of),
+    /// each one value: a store into a cell changes what the rest of it means (a tag over a
+    /// payload), so a load from the cell is not kept across it.
+    pub fn set_cell(&mut self, class: AliasClass, size: u8) {
+        self.cells.retain(|&(c, _)| c != class);
+        self.cells.push((class, size));
+    }
+
+    /// The cell size of `class` (1 without cells).
+    pub fn cell(&self, class: AliasClass) -> i64 {
+        self.cells.iter().find(|&&(c, _)| c == class).map_or(1, |&(_, n)| n.max(1) as i64)
+    }
     pub fn set_mem_flags(&mut self, inst: Inst, flags: MemFlags) {
         debug_assert!(
             flags.class.0 <= AliasClass::LAST,

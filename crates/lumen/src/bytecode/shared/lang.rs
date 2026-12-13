@@ -203,7 +203,7 @@ impl Lang for JsLang {
             ext::LOAD_LOCAL => range(a, 1),
             ext::LOAD_NAME => return name_jit(range(a, 1), a),
             ext::LOAD_NAME_CALL => return name_jit(range(a, 2), a + 1),
-            ext::STORE_NAME => range(a, 1),
+            ext::STORE_NAME => return store_jit(a),
             op if (ext::BIT..ext::BIT_END).contains(&op) => {
                 const OPS: [Int32Op; 6] = [Int32Op::And, Int32Op::Or, Int32Op::Xor, Int32Op::Shl, Int32Op::Shr, Int32Op::UShr];
                 return ExtJit::Int32 { op: OPS[(op - ext::BIT) as usize], dst: a, x: b, y: c };
@@ -250,7 +250,14 @@ impl Lang for JsLang {
     }
 
     fn arith_slow(&mut self, th: &mut JsThread, op: ArithOp, a: Value, b: Value) -> Result<Value, Value> {
-        let mark = th.frames().next().and_then(|f| f.proto.data.mark(f.pc));
+        // String + string: never an update op's increment.
+        if let (ArithOp::Add, Value::Str(x), Value::Str(y)) = (op, &a, &b) {
+            if x.len() + y.len() <= crate::interpreter::MAX_STR_LEN {
+                if let Some(s) = crate::lstr::LStr::concat_all(&[x, y]) {
+                    return Ok(Value::Str(s));
+                }
+            }
+        }        let mark = th.frames().next().and_then(|f| f.proto.data.mark(f.pc));
         if let Some(m) = mark {
             let kind = match m {
                 Mark::Inc => UpdKind::PreInc,
@@ -508,7 +515,12 @@ impl Lang for JsLang {
         get: field_get,
         words: PackFns::of::<crate::value::JsPack>(),
         num: Some(lumen_vm::bytecode::jit::FieldNum { key: length_key, get: length_get }),
-        set: Some(lumen_vm::bytecode::jit::FieldSet { num: field_set_num, slot: Some(field_slot), create: field_create }),
+        set: Some(lumen_vm::bytecode::jit::FieldSet {
+            num: field_set_num,
+            slot: Some(field_slot),
+            slot_class: crate::bytecode::jit::layout::VALUE_CLASS,
+            create: field_create,
+        }),
     });
 
     fn call_native(&mut self, _: &mut JsThread, _: NativeCall) -> Result<NativeRet, Value> {
@@ -659,7 +671,13 @@ fn name_jit(writes: Option<(u8, u8)>, reg: u8) -> ExtJit {
         ExtJit::LeafRead {
             writes,
             leaf: super::ext::name_leaf,
-            read: lumen_vm::bytecode::jit::ExtRead { get: name_read, words: PackFns::of::<crate::value::JsPack>(), reg },
+            read: lumen_vm::bytecode::jit::ExtRead {
+                get: name_read,
+                words: PackFns::of::<crate::value::JsPack>(),
+                slot: Some(binding_read),
+                slot_flags: crate::bytecode::jit::layout::binding_flags(),
+                reg,
+            },
         }
     }
     #[cfg(not(feature = "jit"))]
@@ -701,6 +719,81 @@ fn name_read(
     Some(crate::bytecode::jit::layout::entry_word(fb, e, 0, miss))
 }
 
+/// `ext::STORE_NAME` moving `R(reg)` into a binding: the chunk's caches inline, else the op.
+fn store_jit(reg: u8) -> ExtJit {
+    #[cfg(feature = "jit")]
+    {
+        let store = lumen_vm::bytecode::jit::ExtStore {
+            slot: binding_store,
+            flags: crate::bytecode::jit::layout::binding_flags(),
+        };
+        ExtJit::Store { reg, store }
+    }
+    #[cfg(not(feature = "jit"))]
+    {
+        ExtJit::Call { writes: Some((reg, 1)), branch: None }
+    }
+}
+
+/// `ExtStore::slot` of a store to an initialized captured binding or through a free name
+/// resolving to a scope binding (see [`binding_read`]).
+#[cfg(feature = "jit")]
+fn binding_store(
+    fb: &mut lumen_codegen::FunctionBuilder<'_>,
+    lang: lumen_codegen::Value,
+    proto: *const u8,
+    pc: usize,
+    miss: lumen_codegen::Block,
+) -> Option<lumen_codegen::Value> {
+    // SAFETY: the shared JIT passes a prototype of this language.
+    let p = unsafe { &*(proto as *const lumen_vm::bytecode::Proto<JsLang>) };
+    let chunk = p.data.chunk();
+    match chunk.ops[*p.code.get(pc + 1)? as usize] {
+        crate::bytecode::Op::StoreCap(n) => {
+            let envp = env_addr(fb, lang);
+            crate::bytecode::jit::build::cap_value_ir(fb, chunk, envp, n, miss)
+        }
+        crate::bytecode::Op::StoreNameCached(_, c) => {
+            let envp = env_addr(fb, lang);
+            crate::bytecode::jit::build::name_store_ir(fb, chunk, envp, c, miss)
+        }
+        _ => None,
+    }
+}
+
+/// The address of the innermost frame's environment (`State::cur_env`) off the `*mut JsLang`.
+#[cfg(feature = "jit")]
+fn env_addr(fb: &mut lumen_codegen::FunctionBuilder<'_>, lang: lumen_codegen::Value) -> lumen_codegen::Value {
+    use std::mem::offset_of;
+    let eo = offset_of!(JsLang, 0) + offset_of!(Interp, vm_shared) + offset_of!(super::State, cur_env);
+    let eo = fb.iconst(lumen_vm::exec::native::PTR, eo as i64);
+    fb.binary(lumen_codegen::BinaryOp::Iadd, lang, eo)
+}
+/// `ExtRead::slot` of a read of a captured binding or of a free name resolving to a scope
+/// binding: the binding's value through the chunk's caches under the innermost frame's
+/// environment (`State::cur_env`).
+#[cfg(feature = "jit")]
+fn binding_read(
+    fb: &mut lumen_codegen::FunctionBuilder<'_>,
+    lang: lumen_codegen::Value,
+    proto: *const u8,
+    pc: usize,
+    miss: lumen_codegen::Block,
+) -> Option<lumen_codegen::Value> {
+    // SAFETY: the shared JIT passes a prototype of this language.
+    let p = unsafe { &*(proto as *const lumen_vm::bytecode::Proto<JsLang>) };
+    let chunk = p.data.chunk();
+    let op = chunk.ops[*p.code.get(pc + 1)? as usize];
+
+    let envp = env_addr(fb, lang);
+    match op {
+        crate::bytecode::Op::LoadCap(n) => crate::bytecode::jit::build::cap_value_ir(fb, chunk, envp, n, miss),
+        crate::bytecode::Op::LoadName(_, c) | crate::bytecode::Op::LoadNameForCall(_, c) => {
+            crate::bytecode::jit::build::name_value_ir(fb, chunk, envp, c, miss)
+        }
+        _ => None,
+    }
+}
 /// `FieldNum::key`: the key constant names `length`.
 #[cfg(feature = "jit")]
 fn length_key(proto: *const u8, k: usize) -> bool {
