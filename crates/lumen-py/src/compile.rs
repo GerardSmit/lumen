@@ -197,29 +197,6 @@ pub(crate) fn const_value(c: &Constant) -> Value {
     }
 }
 
-fn has_annassign(body: &[Stmt]) -> bool {
-    body.iter().any(|s| match &s.kind {
-        StmtKind::AnnAssign { .. } => true,
-        StmtKind::If { body, orelse, .. }
-        | StmtKind::While { body, orelse, .. }
-        | StmtKind::For { body, orelse, .. } => has_annassign(body) || has_annassign(orelse),
-        StmtKind::With { body, .. } => has_annassign(body),
-        StmtKind::Try {
-            body,
-            handlers,
-            orelse,
-            finalbody,
-            ..
-        } => {
-            has_annassign(body)
-                || handlers.iter().any(|h| has_annassign(&h.body))
-                || has_annassign(orelse)
-                || has_annassign(finalbody)
-        }
-        _ => false,
-    })
-}
-
 fn docstring(body: &[Stmt]) -> Option<Rc<str>> {
     match body.first() {
         Some(Stmt {
@@ -1862,12 +1839,26 @@ impl<'a> Compiler<'a> {
         args: &'a [Expr],
         keywords: &'a [Keyword],
     ) -> CResult<()> {
-        self.expr(func)?;
         let has_star = args
             .iter()
             .any(|a| matches!(a.kind, ExprKind::Starred { .. }));
         let has_dstar = keywords.iter().any(|k| k.arg.is_none());
         let big = args.len() + keywords.len() > STACK_USE_GUIDELINE;
+        if let ExprKind::Attribute { value, attr, ctx: Ctx::Load } = &func.kind {
+            if !has_star && !has_dstar && !big && keywords.is_empty() {
+                self.expr(value)?;
+                let ai = self.attr_idx(attr);
+                self.u().line = func.pos.line;
+                self.emit(Op::LoadMethod(ai));
+                for a in args {
+                    self.expr(a)?;
+                }
+                self.u().line = e.pos.line;
+                self.emit(Op::CallMethod(args.len() as u32));
+                return Ok(());
+            }
+        }
+        self.expr(func)?;
         if !has_star && !has_dstar && !big {
             for a in args {
                 self.expr(a)?;

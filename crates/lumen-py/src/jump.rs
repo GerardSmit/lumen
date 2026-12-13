@@ -50,7 +50,9 @@ fn flow(op: Op, pc: usize, st: &State) -> Option<Vec<(usize, State)>> {
     let one = |s: State| Some(vec![(next, s)]);
     let eff = |s: &State, pops: usize, pushes: usize| s.clone().effect(pops, pushes).map(|s| vec![(next, s)]);
     match op {
-        Op::Nop | Op::SetupAnnotations | Op::LoadMethod(_) | Op::CallMethod(_) => one(s),
+        Op::Nop | Op::SetupAnnotations => one(s),
+        Op::LoadMethod(_) => eff(&s, 1, 2),
+        Op::CallMethod(n) => eff(&s, n as usize + 2, 1),
         Op::Pop => eff(&s, 1, 0),
         Op::Dup => {
             let k = *s.stack.last()?;

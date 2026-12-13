@@ -210,6 +210,8 @@ pub struct Interp {
     pub type_epoch: u64,
     /// Classes replaced by `__class__` assignment, kept alive (see `ClsCell::replace`).
     pub replaced_classes: Vec<Obj>,
+    /// The marker `LOAD_METHOD` pushes in place of a method when it found a plain attribute.
+    pub no_self: Obj,
     pub main_globals: Option<Obj>,
     pub exit_code: Option<i32>,
     pub start_ns: u64,
@@ -302,6 +304,7 @@ impl Interp {
             sources: BTreeMap::new(),
             type_epoch: 0,
             replaced_classes: Vec::new(),
+            no_self: Object::new(Kind::Instance),
             main_globals: None,
             exit_code: None,
             start_ns,
@@ -1031,7 +1034,33 @@ impl Interp {
                         self.flush_watchers();
                     }
                 }
-                Op::LoadMethod(_) | Op::CallMethod(_) => {}
+                Op::LoadMethod(i) => {
+                    let name = fr!().code.names[i as usize].clone();
+                    let obj = pop!();
+                    let (m, recv) = self.get_method(&obj, &name)?;
+                    push!(m);
+                    push!(recv);
+                }
+                Op::CallMethod(argc) => {
+                    if crate::weak::has_pending() {
+                        self.run_weak_callbacks();
+                    }
+                    if crate::watch::has_pending() {
+                        self.flush_watchers();
+                    }
+                    let fr = fr!();
+                    let at = fr.stack.len() - argc as usize - 1;
+                    let mut args: Vec<Value> = fr.stack.drain(at..).collect();
+                    let m = fr.stack.pop().unwrap();
+                    let f = if matches!(&m, Value::Obj(o) if Obj::ptr_eq(o, &self.no_self)) {
+                        args.remove(0)
+                    } else {
+                        m
+                    };
+                    if self.call_inline(&f, args, Vec::new())? {
+                        continue;
+                    }
+                }
                 Op::Subscr => {
                     let key = pop!();
                     let obj = pop!();

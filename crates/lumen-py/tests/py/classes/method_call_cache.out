@@ -1,0 +1,18 @@
+3 6 ('A', 4) 10 ('A', 6) 8
+101
+[1, 2, 3] ['a', 'b'] 4.0
+20
+'A' object has no attribute 'nope'
+'int' object is not callable
+A.m() missing 1 required positional argument: 'y'
+('foo', (1, 2))
+-3
+1 False X
+1 2
+['B.m', 'B.m', 'new B.m', 'S.m', 'inst m', 'new B.m']
+[1, 1, 2, 'prop', 2, 9]
+['AE', 'AE', 5, 'hook']
+new B.m
+after clear
+after clear
+[3, 1, 2, 0, 1, 2] ['A', 'B']

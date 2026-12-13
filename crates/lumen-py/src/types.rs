@@ -553,7 +553,7 @@ impl Interp {
         None
     }
 
-    fn hooks_of(&self, cls: &Obj) -> u8 {
+    pub(crate) fn hooks_of(&self, cls: &Obj) -> u8 {
         let td = match &cls.kind {
             Kind::Type(td) => td,
             _ => return 0,
@@ -733,6 +733,55 @@ impl Interp {
                 }
             }
         }
+    }
+
+    /// The method form of `LOAD_ATTR`: `(function, obj)` when `obj.name` would bind a function
+    /// or method descriptor found on the type, else `(no_self, obj.name)`; `CALL_METHOD` calls
+    /// the second item when the first is the `no_self` marker.
+    pub fn get_method(&mut self, obj: &Value, name: &Obj) -> R<(Value, Value)> {
+        if let Some(m) = self.method_descr(obj, name) {
+            return Ok((m, obj.clone()));
+        }
+        let v = self.get_attr(obj, name)?;
+        Ok((Value::Obj(self.no_self.clone()), v))
+    }
+
+    /// The function or method descriptor `obj.name` would bind (nothing in the instance dict
+    /// shadows it and the type has no attribute hooks).
+    pub fn method_descr(&mut self, obj: &Value, name: &Obj) -> Option<Value> {
+        if let Value::Obj(o) = obj {
+            if matches!(o.kind, Kind::Type(_) | Kind::Module | Kind::Super(..)) {
+                return None;
+            }
+        }
+        let cls = self.type_of(obj);
+        if self.hooks_of(&cls) != 0 {
+            return None;
+        }
+        let d = self.lookup_mro_name(&cls, name)?;
+        let is_method = match &d {
+            Value::Obj(f) => match &f.kind {
+                Kind::Function(_) => true,
+                Kind::Native(nd) => nd.method,
+                _ => false,
+            },
+            _ => false,
+        };
+        if !is_method {
+            return None;
+        }
+        if let Value::Obj(o) = obj {
+            if let Some(dd) = o.dict.borrow().as_ref() {
+                if dict_get_name(dd, name).is_some() {
+                    return None;
+                }
+            }
+        }
+        let nm = name.as_str_kind().unwrap_or("");
+        if nm.starts_with("__") || !matches!(self.special_attr(obj, nm), Ok(None)) {
+            return None;
+        }
+        Some(d)
     }
 
     fn call_getattr_hook(&mut self, obj: &Value, cls: &Obj, name: &Obj) -> R<Value> {

@@ -59,11 +59,11 @@ impl Interp {
             return Err(self.new_exc_str("RecursionError", "maximum recursion depth exceeded"));
         }
         th.set_max_depth((self.recursion_limit - depth) as u32);
-        self.sh.segs.push(Seg { py_depth: self.frames.len(), th: tp, gen: &**g as *const Object });
+        self.push_seg(tp, &**g as *const Object);
         if self.mon.active && th.parked_pc() != Some(0) {
             let event = if throw.is_some() { crate::trace::ev::PY_THROW } else { crate::trace::ev::PY_RESUME };
             if let Err(e) = self.shared_gen_event(th, event, None) {
-                self.sh.segs.pop();
+                self.pop_seg();
                 gd.park(Box::new(frame));
                 return Err(e);
             }
@@ -75,7 +75,7 @@ impl Interp {
                 let _ = self.shared_gen_event(th, crate::trace::ev::PY_YIELD, Some(v));
             }
         }
-        self.sh.segs.pop();
+        self.pop_seg();
         let out = match r {
             Ok(Exit::Suspend(Suspend::Yield(v) | Suspend::Await(v))) => {
                 gd.park(Box::new(frame));

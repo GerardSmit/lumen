@@ -8,11 +8,12 @@ use std::cell::Cell;
 use lumen_vm::bytecode::{
     ArithOp, CallOther, Callee, Closure, CmpOp, ExtCtx, ExtFlow, Lang, NativeCall, NativeRet, Site, Thread, VmError,
 };
-use lumen_vm::bytecode::jit::{ExtJit, JitMode, JitSpec, RcSpec, Truth};
+use lumen_vm::bytecode::jit::{CallSpec, ExtJit, JitMode, JitSpec, RcSpec, Truth};
 use lumen_vm::bytecode::Insn;
 use lumen_vm::exec::IcSlot;
 use lumen_vm::heap::GcBox;
 
+use super::attr_ic;
 use super::ext::*;
 
 use super::{globals_of, monitored, PyProto};
@@ -114,9 +115,13 @@ impl Lang for Interp {
             sticky: true,
         }),
         cell: None,
-        call: None,
+        // Function objects; `JIT_RESOLVE` finds their closures.
+        call: Some(CallSpec { tag: 7, kind: None, closure: || 0 }),
         int_tag: Some(5),
     });
+
+    const JIT_RESOLVE: Option<unsafe extern "C" fn(*const u8) -> *const u8> = Some(resolve_direct);
+    const JIT_FRAME_VISIBLE: bool = true;
 
     /// Off unless `LUMEN_VM_JIT` asks for it: native loops poll safepoints, but attribute,
     /// call and allocation-heavy code goes through extension-op helpers that cost more from
@@ -389,9 +394,50 @@ impl Lang for Interp {
         Ok(())
     }
 
-    fn get_field_slow(&mut self, th: &mut Th, obj: Value, name: &Value, _ic: &Cell<PyIc>) -> Result<Value, Value> {
+    #[inline]
+    fn get_field_fast(&mut self, obj: &Value, name: &Value, ic: &Cell<PyIc>) -> Option<Value> {
+        let (Value::Obj(o), Value::Obj(n)) = (obj, name) else { return None };
+        let kind = attr_ic::kind(ic);
+        if kind != attr_ic::DICT || !attr_ic::type_matches(self, o, ic) {
+            return None;
+        }
+        let d = o.dict.borrow();
+        dict_get_name(d.as_ref()?, n)
+    }
+
+    fn get_field_slow(&mut self, th: &mut Th, obj: Value, name: &Value, ic: &Cell<PyIc>) -> Result<Value, Value> {
         let Value::Obj(n) = name else { unreachable!("attribute names are str constants") };
         let r = self.get_attr(&obj, n).map_err(err);
+        if r.is_ok() {
+            attr_ic::fill_dict(self, &obj, n, ic);
+        }
+        drop(obj);
+        self.clear_dead(th);
+        r
+    }
+
+    #[inline]
+    fn method_pair_fast(&mut self, obj: &Value, name: &Value, ic: &Cell<PyIc>) -> Option<(Value, Value)> {
+        let (Value::Obj(o), Value::Obj(n)) = (obj, name) else { return None };
+        if attr_ic::kind(ic) != attr_ic::METHOD || !attr_ic::type_matches(self, o, ic) {
+            return None;
+        }
+        if let Some(d) = o.dict.borrow().as_ref() {
+            if dict_get_name(d, n).is_some() {
+                return None;
+            }
+        }
+        Some((Value::Obj(attr_ic::descr(ic)), obj.clone()))
+    }
+
+    fn method_pair_slow(&mut self, th: &mut Th, obj: Value, name: &Value, ic: &Cell<PyIc>) -> Result<(Value, Value), Value> {
+        let Value::Obj(n) = name else { unreachable!("attribute names are str constants") };
+        let r = self.get_method(&obj, n).map_err(err);
+        if let Ok((Value::Obj(m), _)) = &r {
+            if !Obj::ptr_eq(m, &self.no_self) {
+                attr_ic::fill_method(self, &obj, m, ic);
+            }
+        }
         drop(obj);
         self.clear_dead(th);
         r
@@ -529,6 +575,17 @@ impl Lang for Interp {
     fn call_other(&mut self, th: &mut Th, call: NativeCall) -> Result<CallOther, Value> {
         let f = th.slot(call.func).clone();
         if let Value::Obj(fo) = &f {
+            if Obj::ptr_eq(fo, &self.no_self) {
+                // `CALL_METHOD` of a plain attribute: drop the marker and call the attribute.
+                let first = call.first();
+                let n = call.nargs;
+                let s = th.slots_mut(first, n);
+                s.rotate_left(1);
+                let attr = std::mem::take(&mut s[n - 1]);
+                th.set_top(first + n - 1);
+                th.set_callee(&call, attr);
+                return Ok(CallOther::Retry { nargs: n - 1 });
+            }
             if let Kind::Method(m, this) = &fo.kind {
                 if let Value::Obj(mo) = m {
                     if let Kind::Function(mf) = &mo.kind {
@@ -718,5 +775,14 @@ impl Interp {
         if any {
             self.drain_pending();
         }
+    }
+}
+
+/// `Lang::JIT_RESOLVE`: the closure native code calls directly for the value at `v` (as
+/// [`Lang::callee`] finds it), or null.
+unsafe extern "C" fn resolve_direct(v: *const u8) -> *const u8 {
+    match Interp::callee(&*(v as *const Value)) {
+        Callee::Closure(c) => c as *const Closure<Interp> as *const u8,
+        _ => std::ptr::null(),
     }
 }

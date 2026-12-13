@@ -1148,7 +1148,8 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let n = self.n();
                 let mut s = RegSet::default();
                 let hi = if b == 0 { n } else { a + b };
-                for r in a - usize::from(L::CALL_RECEIVER && a > 0)..hi.min(n) {
+                let lo = if L::JIT_FRAME_VISIBLE { 0 } else { a - usize::from(L::CALL_RECEIVER && a > 0) };
+                for r in lo..hi.min(n) {
                     s.insert(r);
                 }
                 self.sync_set(&s);
@@ -1842,6 +1843,27 @@ impl<L: Lang> Tr<'_, '_, L> {
         };
         if check_params {
             self.guard_or(enough, slow);
+        }
+        if L::BIND_ARGS {
+            // The interpreter binds the arguments of a prototype that asks for it, or of a call
+            // with another count than its parameters: `h_call` does.
+            let exact = match nargs {
+                Some(n) => {
+                    let na = self.i32c(n as i64);
+                    self.fb.icmp(IntCC::Eq, np, na)
+                }
+                None => {
+                    let top = self.fb.load(MemKind::I64, th, self.lay.t_top);
+                    let top32 = self.fb.convert(ConvOp::Wrap, Type::I32, top);
+                    let na = self.fb.binary(BinaryOp::Isub, top32, nb);
+                    self.fb.icmp(IntCC::Eq, na, np)
+                }
+            };
+            self.guard_or(exact, slow);
+            let bind = self.fb.load(MemKind::I32U8, p, self.lay.p_bind);
+            let z8 = self.i32c(0);
+            let plain = self.fb.icmp(IntCC::Eq, bind, z8);
+            self.guard_or(plain, slow);
         }
         let ms = self.fb.load(MemKind::I32U8, p, p_max_stack);
         let ext = self.fb.binary(BinaryOp::Iadd, nb, ms);

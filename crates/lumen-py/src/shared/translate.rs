@@ -60,6 +60,8 @@ fn effect(op: &P, depth: i32) -> Result<Effect, String> {
         P::StoreFast(_) | P::StoreGlobal(_) | P::StoreDeref(_) => f(-1),
         P::DelFast(_) | P::DelGlobal(_) | P::DelDeref(_) => f(0),
         P::LoadAttr(_) => f(0),
+        P::LoadMethod(_) => f(1),
+        P::CallMethod(argc) => f(-(argc as i32) - 1),
         P::StoreAttr(_) => f(-2),
         P::DelAttr(_) => f(-1),
         P::Subscr => f(-1),
@@ -111,7 +113,6 @@ fn effect(op: &P, depth: i32) -> Result<Effect, String> {
         P::LoadName(_) | P::LoadClassDeref(_) | P::LoadLocals => f(1),
         P::StoreName(_) | P::ImportStar => f(-1),
         P::DelName(_) | P::SetupAnnotations | P::LoadFromDictOrDeref(_) | P::LoadFromDictOrGlobals(_) => f(0),
-        ref o => return Err(format!("op {o:?} is not translated")),
     })
 }
 
@@ -697,6 +698,29 @@ impl Tr<'_> {
                 self.b.keyed(Op::GetField, r, o, k);
                 self.kill(pc, &[o], Some(r));
                 self.push_def(pc);
+            }
+            P::LoadMethod(n) => {
+                let k = self.name_const(n);
+                let t = self.top(0);
+                let o = self.operand(t);
+                self.pop();
+                let a = self.reg(self.vs.len());
+                let pc = self.b.pc();
+                self.b.keyed(Op::Method, a, o, k);
+                if o != a + 1 {
+                    self.kill(pc, &[o], Some(a));
+                }
+                self.last_def = None;
+                self.push_reg(a);
+                self.push_reg(a + 1);
+            }
+            P::CallMethod(argc) => {
+                let n = argc as usize + 2;
+                let a = self.window(n);
+                self.pop_n(n);
+                self.b.abc(Op::Call, a, n as u8, 2);
+                self.last_def = None;
+                self.push_reg(a);
             }
             P::StoreAttr(n) => {
                 let k = self.name_const(n);
