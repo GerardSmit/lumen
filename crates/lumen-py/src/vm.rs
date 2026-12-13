@@ -37,6 +37,10 @@ pub struct Frame {
     pub jump_back: bool,
     /// The monitoring event announcing the frame's next run (`crate::trace::ENTRY_*`).
     pub entry: u8,
+    /// A generator body on the shared loop: its parked thread (the fields above then only
+    /// describe the code, globals and function).
+    #[cfg(feature = "shared-loop")]
+    pub sh: Option<Box<crate::shared::PyThread>>,
 }
 
 macro_rules! types {
@@ -432,6 +436,8 @@ impl Interp {
             prev_line: 0,
             jump_back: false,
             entry: crate::trace::ENTRY_START,
+            #[cfg(feature = "shared-loop")]
+            sh: None,
         }
     }
 
@@ -487,6 +493,10 @@ impl Interp {
 
     /// `run_code` for a code object with free variables bound to `closure`'s cells.
     pub fn run_code_closure(&mut self, code: Rc<Code>, globals: Obj, locals: Obj, closure: &[Obj]) -> R<Value> {
+        #[cfg(feature = "shared-loop")]
+        if let Some(r) = self.try_run_ns(&code, &globals, &locals, closure) {
+            return r;
+        }
         let frame = self.new_frame(code, globals, Some(locals), None, closure);
         self.push_frame(frame)?;
         let entry = self.frames.len() - 1;
@@ -1930,7 +1940,7 @@ impl Interp {
     }
 }
 
-fn cell_name(code: &Code, i: usize) -> String {
+pub(crate) fn cell_name(code: &Code, i: usize) -> String {
     if i < code.cellvars.len() {
         code.cellvars[i].to_string()
     } else {

@@ -1441,6 +1441,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             ExtJit::Pass { reg, tags, writes } => self.pass(pc, insn, reg as usize, tags, writes)?,
             ExtJit::Call { writes, branch } => self.ext_call(pc, insn, writes, branch)?,
             ExtJit::Leaf { writes, leaf } => self.ext_leaf(pc, insn, writes, leaf)?,
+            ExtJit::LeafBranch { writes, leaf, branch } => self.ext_leaf_branch(pc, insn, writes, leaf, branch)?,
         }
         Ok(())
     }
@@ -1623,6 +1624,12 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// An [`ExtJit::Leaf`]: the language's leaf, else the op's helper.
     fn ext_leaf(&mut self, pc: usize, insn: &Insn, writes: Option<(u8, u8)>, leaf: super::ExtLeaf) -> Result<(), String> {
+        self.ext_leaf_branch(pc, insn, writes, leaf, None)
+    }
+
+    /// An [`ExtJit::LeafBranch`] (`branch` set) or [`ExtJit::Leaf`]: the leaf, else the helper.
+    fn ext_leaf_branch(&mut self, pc: usize, insn: &Insn, writes: Option<(u8, u8)>, leaf: super::ExtLeaf, branch: impl Into<Option<usize>>) -> Result<(), String> {
+        let branch = branch.into();
         if let Some((first, count)) = writes {
             for r in first as usize..(first as usize + count as usize).min(self.n()) {
                 self.boxed(r)?;
@@ -1642,7 +1649,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.brif(done, join, &[], slow, &[]);
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
-        self.ext_call(pc, insn, writes, None)?;
+        self.ext_call(pc, insn, writes, branch)?;
         if !self.fb.is_filled() {
             self.fb.jump(join, &[]);
         }

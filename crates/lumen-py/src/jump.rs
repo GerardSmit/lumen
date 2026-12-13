@@ -245,6 +245,45 @@ fn check_move(source: &State, target: &State) -> Result<usize, &'static str> {
     Ok(common)
 }
 
+/// The first op of `line` and the stack states before op `pc - 1` (the source) and there, with
+/// the number of stack items the move keeps; errors as CPython words them.
+fn resolve(it: &mut Interp, code: &Code, pc: usize, line: i64) -> R<(usize, State, State, usize)> {
+    let first = code.lines.iter().copied().filter(|&l| l != 0).min().map_or(code.first_line, |m| m.min(code.first_line));
+    let last = code.lines.iter().copied().max().unwrap_or(code.first_line);
+    if line < first as i64 {
+        return Err(it.value_error(&format!("line {line} comes before the current code block")));
+    }
+    if line > last as i64 {
+        return Err(it.value_error(&format!("line {line} comes after the current code block")));
+    }
+    let Some(target) = lumen_common::lineno::first_instruction_at_or_after(&code.lines, line as u32) else {
+        return Err(it.value_error(&format!("line {line} comes after the current code block")));
+    };
+    let states = analyze(code);
+    let (Some(source), Some(dest)) = (states.get(pc.wrapping_sub(1)).and_then(|s| s.as_ref()), states.get(target).and_then(|s| s.as_ref())) else {
+        return Err(it.value_error("cannot find bytecode for specified line"));
+    };
+    match check_move(source, dest) {
+        Ok(keep) => Ok((target, source.clone(), dest.clone(), keep)),
+        Err(msg) => Err(it.value_error(msg)),
+    }
+}
+
+/// A checked `f_lineno` move for a frame whose stack lives elsewhere (the shared loop).
+pub struct Plan {
+    /// The legacy op to continue at.
+    pub target: usize,
+    /// The stack and the block stack stay as they are.
+    pub in_place: bool,
+}
+
+/// [`set_lineno`]'s checks for a frame at legacy `pc` (the op after the current one).
+pub fn plan(it: &mut Interp, code: &Code, pc: usize, line: i64) -> R<Plan> {
+    let (target, source, dest, keep) = resolve(it, code, pc, line)?;
+    let in_place = keep == source.stack.len() && keep == dest.stack.len() && source.blocks == dest.blocks;
+    Ok(Plan { target, in_place })
+}
+
 /// `frame.f_lineno = line`: `at` is the position of the frame on the interpreter stack when it
 /// is running.
 pub fn set_lineno(it: &mut Interp, at: Option<usize>, line: i64) -> R<()> {
@@ -263,25 +302,8 @@ pub fn set_lineno(it: &mut Interp, at: Option<usize>, line: i64) -> R<()> {
     if event != ev::LINE {
         return Err(it.value_error("can only jump from a 'line' trace event"));
     }
-    let first = code.lines.iter().copied().filter(|&l| l != 0).min().map_or(code.first_line, |m| m.min(code.first_line));
-    let last = code.lines.iter().copied().max().unwrap_or(code.first_line);
-    if line < first as i64 {
-        return Err(it.value_error(&format!("line {line} comes before the current code block")));
-    }
-    if line > last as i64 {
-        return Err(it.value_error(&format!("line {line} comes after the current code block")));
-    }
-    let Some(target) = lumen_common::lineno::first_instruction_at_or_after(&code.lines, line as u32) else {
-        return Err(it.value_error(&format!("line {line} comes after the current code block")));
-    };
-    let states = analyze(&code);
-    let (Some(source), Some(dest)) = (states.get(pc - 1).and_then(|s| s.as_ref()), states.get(target).and_then(|s| s.as_ref())) else {
-        return Err(it.value_error("cannot find bytecode for specified line"));
-    };
-    let keep = match check_move(source, dest) {
-        Ok(keep) => keep,
-        Err(msg) => return Err(it.value_error(msg)),
-    };
+    let (target, source, dest, keep) = resolve(it, &code, pc, line)?;
+    let (source, dest) = (&source, &dest);
     let mut restored = None;
     let frame = &mut it.frames[at];
     for slot in source.stack[keep..].iter().rev() {
