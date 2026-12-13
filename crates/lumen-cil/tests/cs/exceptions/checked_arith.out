@@ -1,0 +1,13 @@
+ovf add
+-2147483648
+ovf conv
+44
+ovf mul
+ovf d2i
+ovf neg2u
+ovf inc
+ovf neg
+ovf abs
+2147483648
+-1294967296
+ovf u2i

@@ -1,0 +1,11 @@
+Console.WriteLine(string.Join("|", "a b  c".Split(' ')));
+Console.WriteLine(string.Join("|", "a b  c".Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries)));
+Console.WriteLine(string.Join("|", "a,b;c".Split(',', ';')));
+Console.WriteLine(string.Join("|", "a--b--c".Split("--")));
+Console.WriteLine(string.Join("|", "a,b,c,d".Split(',', 2)));
+Console.WriteLine(string.Join("|", " x , y ".Split(',', StringSplitOptions.TrimEntries)));
+Console.WriteLine("l1\nl2\r\nl3".Split('\n').Length + " " + "l1\nl2\r\nl3".ReplaceLineEndings("/") + " " + new StringReader("a\nb\r\nc").ReadToEnd().Length);
+var r = new StringReader("one\ntwo\nthree"); string? line; int n = 0;
+while ((line = r.ReadLine()) != null) n += line.Length;
+Console.WriteLine(n);
+Console.WriteLine(string.Join(",", new[] { "a", null, "c" }));

@@ -1,0 +1,10 @@
+var n = Enumerable.Range(1, 10);
+Console.WriteLine(string.Join(",", n.Where(x => x % 2 == 0)));
+Console.WriteLine(string.Join(",", n.Select(x => x * x)));
+Console.WriteLine(string.Join(",", n.Where(x => x > 3).Select(x => x * 10).Take(3)));
+Console.WriteLine(string.Join(",", n.Select((x, i) => x * i).Skip(7)));
+Console.WriteLine(string.Join(",", new[] { "a", "bb" }.SelectMany(s => s.ToCharArray())));
+Console.WriteLine(string.Join(",", n.TakeWhile(x => x < 4)) + " " + string.Join(",", n.SkipWhile(x => x < 8)));
+Console.WriteLine(string.Join(",", n.Take(3)) + " " + string.Join(",", n.TakeLast(2)) + " " + string.Join(",", n.SkipLast(8)) + " " + string.Join(",", n.Take(2..4)));
+Console.WriteLine(string.Join(",", new[] { 1, 2 }.SelectMany(a => new[] { 10, 20 }, (a, b) => a + b)));
+Console.WriteLine(string.Join(",", new object[] { 1, "a", 2 }.OfType<int>()));

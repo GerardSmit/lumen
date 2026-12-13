@@ -1,0 +1,8 @@
+body
+dispose a
+after
+dispose b
+boom
+nested
+dispose d
+dispose c
