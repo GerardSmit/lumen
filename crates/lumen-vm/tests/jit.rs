@@ -654,3 +654,98 @@ fn poll_bits_reach_native_loops() {
         }
     }
 }
+
+/// `f(n1, text, n2)`: a loop over `n1`, then a loop over `n2` whose register `R7` held `text`
+/// before the loop and takes numbers inside it.
+fn two_loops() -> Value {
+    let mut b = Builder::<Toy>::new("two_loops", 3, false);
+    let one = b.konst(num(1.0));
+    b.load_int(3, 0).unwrap();
+    b.abc(Op::Move, 4, 0, 0);
+    b.load_int(5, 1).unwrap();
+    b.load_int(6, 1).unwrap();
+    let exit1 = b.jump(Op::ForNPrep, 4);
+    let body1 = b.pc();
+    b.abc(Op::Add, 3, 3, 6);
+    b.jump_to(Op::ForNLoop, 4, None, body1).unwrap();
+    b.here(exit1).unwrap();
+    b.abc(Op::Move, 7, 1, 0);
+    b.abc(Op::Move, 8, 2, 0);
+    b.load_int(9, 1).unwrap();
+    b.load_int(10, 1).unwrap();
+    let exit2 = b.jump(Op::ForNPrep, 8);
+    let body2 = b.pc();
+    b.abc(Op::AddK, 7, 10, one as u8);
+    b.abc(Op::Add, 3, 3, 7);
+    b.jump_to(Op::ForNLoop, 8, None, body2).unwrap();
+    b.here(exit2).unwrap();
+    b.abc(Op::Return, 3, 2, 0);
+    func(build(b))
+}
+
+/// A loop entry releases the slots of registers that are unboxed later, once and exactly.
+#[test]
+fn loop_entries_release_the_slots_of_registers_unboxed_later() {
+    let f = two_loops();
+    let text = Rc::new("kept".to_string());
+    let arg = Value::Str(text.clone());
+    let mut off = toy(JitMode::Off);
+    for n1 in [0.0, 7.0] {
+        let args = [num(n1), arg.clone(), num(10_000.0)];
+        let want = run_fn(&mut off, f.clone(), &args);
+        assert!(matches!(want, Ok(_)));
+        for mode in [JitMode::On, JitMode::Eager] {
+            let mut t = toy(mode);
+            assert_eq!(run_fn(&mut t, f.clone(), &args), want, "{mode:?} {n1}");
+        }
+    }
+    assert!(proto_of(&f).jit.has_code());
+    drop(arg);
+    assert_eq!(Rc::strong_count(&text), 1);
+}
+
+/// `throwing_loop` whose handler returns the accumulator and the index the throw left in
+/// registers the native code kept unboxed.
+fn throwing_loop_state() -> Value {
+    let mut b = Builder::<Toy>::new("throwing_loop_state", 2, false);
+    let err = b.konst(native(n_error));
+    let catch = b.jump(Op::PushHandler, 2);
+    b.load_int(3, 0).unwrap();
+    b.abc(Op::Move, 4, 0, 0);
+    b.load_int(5, 1).unwrap();
+    b.load_int(6, 1).unwrap();
+    let done = b.jump(Op::ForNPrep, 4);
+    let body = b.pc();
+    b.abc(Op::Add, 3, 3, 6);
+    let skip = b.cmp_jump(Op::JumpIfEq, 6, 1, true);
+    b.load_k(7, err);
+    b.abc(Op::Move, 8, 3, 0);
+    b.abc(Op::Call, 7, 2, 1);
+    b.here(skip).unwrap();
+    b.jump_to(Op::ForNLoop, 4, None, body).unwrap();
+    b.here(done).unwrap();
+    b.abc(Op::PopHandler, 0, 0, 0);
+    b.abc(Op::Return, 3, 2, 0);
+    b.here(catch).unwrap();
+    b.abc(Op::Move, 7, 3, 0);
+    b.abc(Op::Move, 8, 6, 0);
+    b.abc(Op::Return, 7, 3, 0);
+    func(build(b))
+}
+
+/// The shared helper-status exit writes the live unboxed registers back before the handler
+/// reads them.
+#[test]
+fn status_exits_restore_unboxed_registers() {
+    let f = throwing_loop_state();
+    let mut off = toy(JitMode::Off);
+    for mode in [JitMode::Eager, JitMode::On] {
+        let mut t = toy(mode);
+        for (n, k) in [(10.0, 4.0), (5000.0, 3000.0), (5000.0, -1.0)] {
+            let want = run_fn(&mut off, f.clone(), &[num(n), num(k)]);
+            assert!(want.is_ok());
+            assert_eq!(run_fn(&mut t, f.clone(), &[num(n), num(k)]), want, "{mode:?} {n} {k}");
+        }
+    }
+    assert!(proto_of(&f).jit.has_code());
+}
