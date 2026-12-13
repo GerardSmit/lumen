@@ -8030,6 +8030,12 @@ pub(crate) fn field_init_error(e: &Expr) -> Option<&'static str> {
     fi_expr(e, true)
 }
 
+/// A computed field name is evaluated in the enclosing context, so only a `super(...)` call is
+/// an early error there (`arguments` is the enclosing function's).
+pub(crate) fn computed_key_error(e: &Expr) -> Option<&'static str> {
+    fi_expr(e, false)
+}
+
 /// A `static { … }` block may not contain `arguments` or a `super(...)` call (the scan stops at
 /// nested ordinary functions and classes).
 pub(crate) fn static_block_error(func: &crate::ast::Function) -> Option<&'static str> {

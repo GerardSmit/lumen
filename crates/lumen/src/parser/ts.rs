@@ -2409,7 +2409,18 @@ impl Parser {
 
     fn can_follow_type_args(&self) -> bool {
         match self.cur() {
-            Tok::Punct(Punct::Lt | Punct::Gt | Punct::Plus | Punct::Minus) => false,
+            Tok::Punct(Punct::Assign) if self.cur_b() == self.prev_end_b() => false,
+            Tok::Punct(
+                Punct::Lt
+                | Punct::Gt
+                | Punct::GtEq
+                | Punct::Shr
+                | Punct::UShr
+                | Punct::ShrAssign
+                | Punct::UShrAssign
+                | Punct::Plus
+                | Punct::Minus,
+            ) => false,
             _ if self.nl_before() => true,
             Tok::Punct(p) => is_binary_punct(p.as_str()) || !starts_expr_punct(p.as_str()),
             Tok::Keyword(k) => matches!(k, Keyword::In | Keyword::Instanceof),

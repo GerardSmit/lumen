@@ -1187,7 +1187,10 @@ fn prologue_has_use_strict_in(toks: &TokVec, from: usize) -> bool {
         };
         let next = toks.get(i + 1);
         let semi = matches!(next.map(|t| &t.kind), Some(Tok::Punct(Punct::Semi)));
-        let asi = next.is_none_or(|t| t.nl_before() || matches!(t.kind, Tok::Punct(Punct::RBrace) | Tok::Eof));
+        let asi = next.is_none_or(|t| {
+            matches!(t.kind, Tok::Punct(Punct::RBrace) | Tok::Eof)
+                || (t.nl_before() && !continues_expression(&t.kind))
+        });
         if !semi && !asi {
             return false;
         }
@@ -1197,6 +1200,29 @@ fn prologue_has_use_strict_in(toks: &TokVec, from: usize) -> bool {
             return true;
         }
         i += if semi { 2 } else { 1 };
+    }
+}
+
+/// Whether a token after a complete expression continues it, so a line break before it does not
+/// end the statement.
+fn continues_expression(kind: &Tok) -> bool {
+    match kind {
+        Tok::Template(_) | Tok::Keyword(Keyword::In | Keyword::Instanceof) => true,
+        Tok::Punct(p) => !matches!(
+            p,
+            Punct::LBrace
+                | Punct::RBrace
+                | Punct::Semi
+                | Punct::Bang
+                | Punct::Tilde
+                | Punct::Inc
+                | Punct::Dec
+                | Punct::At
+                | Punct::Colon
+                | Punct::RParen
+                | Punct::RBracket
+        ),
+        _ => false,
     }
 }
 
@@ -1601,6 +1627,9 @@ impl Parser {
             }
             Tok::Keyword(Keyword::Function) => {
                 let f = self.parse_function(false, false, self.cur_start())?;
+                if f.name.is_none() {
+                    return self.err("function statement requires a name");
+                }
                 // An Annex B substatement-position function (`if (x) function f(){}`) binds in
                 // its own implicit block: its name never conflicts with enclosing declarations.
                 if !single_stmt {
@@ -1624,6 +1653,9 @@ impl Parser {
                 let start = self.cur_start();
                 self.advance();
                 let f = self.parse_function(true, false, start)?;
+                if f.name.is_none() {
+                    return self.err("function statement requires a name");
+                }
                 if !single_stmt {
                     if let Some(n) = &f.name {
                         self.declare_fn_decl(n, f.is_async, f.is_generator)?;
@@ -1633,9 +1665,10 @@ impl Parser {
             }
             Tok::Keyword(Keyword::Class) | Tok::Punct(Punct::At) => {
                 let c = self.parse_class()?;
-                if let Some(n) = &c.name {
-                    self.declare_lexical(n)?;
-                }
+                let Some(n) = &c.name else {
+                    return self.err("class declaration requires a name");
+                };
+                self.declare_lexical(n)?;
                 Ok(Stmt::ClassDecl(Rc::new(c)))
             }
             Tok::Keyword(Keyword::If) => self.parse_if(),
@@ -1776,7 +1809,7 @@ impl Parser {
                         Ok(f) => {
                             let declared = match &f.name {
                                 Some(n) => self.declare_fn_decl(n, false, false),
-                                None => Ok(()),
+                                None => self.err("function statement requires a name"),
                             };
                             declared.map(|_| Stmt::FuncDecl(self.rc_fn(f)))
                         }
@@ -1878,6 +1911,12 @@ impl Parser {
         if kind == DeclKind::Const && decls.iter().any(|(_, init)| init.is_none()) {
             return self.err("missing initializer in const declaration");
         }
+        if decls
+            .iter()
+            .any(|(pat, init)| init.is_none() && !matches!(pat, Pattern::Ident(_)))
+        {
+            return self.err("missing initializer in destructuring declaration");
+        }
         // `using`/`await using` bindings must be plain identifiers, each with an initializer.
         if matches!(kind, DeclKind::Using | DeclKind::AwaitUsing) {
             for (pat, init) in &decls {
@@ -1948,7 +1987,7 @@ impl Parser {
                 }
                 // `await`/`yield` are reserved as bindings inside async/generator bodies (and
                 // `await` inside a class static block).
-                if ((self.in_async || self.in_static_block) && name == "await")
+                if ((self.in_async || self.in_static_block || self.module) && name == "await")
                     || (self.in_generator && name == "yield")
                 {
                     return self.err(format!("'{name}' cannot be used as a binding here"));
@@ -2024,6 +2063,11 @@ impl Parser {
                     _ => return self.err("invalid shorthand destructuring target"),
                 };
                 self.check_shorthand_ident(&name)?;
+                if self.strict && is_strict_reserved_binding(&name) {
+                    return self.err(format!(
+                        "'{name}' cannot be used as a binding in strict mode"
+                    ));
+                }
                 let d = if self.eat_punct("=") {
                     Some(self.parse_assign()?)
                 } else {
@@ -2224,6 +2268,12 @@ impl Parser {
                     for n in &names {
                         self.declare_lexical(n)?;
                     }
+                } else if kind == DeclKind::Var {
+                    let mut names = Vec::new();
+                    pattern_names(&first, &mut names);
+                    for n in &names {
+                        self.declare_var(n, true)?;
+                    }
                 }
                 let right = if of {
                     self.parse_assign()?
@@ -2338,9 +2388,13 @@ impl Parser {
         // for-of LHS (ambiguity with an async arrow head); note it before parsing.
         let bare_async_head =
             matches!(self.cur(), Tok::Ident(w) if *w == "async") && !self.cur_escaped();
+        let let_head = matches!(self.cur(), Tok::Ident(w) if *w == "let") && !self.cur_escaped();
         let init_expr = self.parse_expr_no_in()?;
         if self.is_kw("in") || (self.is_ident_word("of") && !self.cur_escaped()) {
             let of = self.is_ident_word("of") && !self.cur_escaped();
+            if of && let_head {
+                return self.err("the left side of a for-of loop may not start with 'let'");
+            }
             self.advance();
             let right = if of {
                 self.parse_assign()?
@@ -2547,7 +2601,6 @@ impl Parser {
             }));
         }
         let mut specs = Vec::new();
-        let mut need_from = true;
         // `import source x from "spec"` — a source-phase import. `import source from "spec"` is
         // instead a *default* import named `source` (lookahead: `from` + a specifier string).
         if self.is_ident_word("source")
@@ -2588,8 +2641,8 @@ impl Parser {
         // Default binding.
         if matches!(self.cur(), Tok::Ident(_)) {
             specs.push(ImportSpec::Default(self.parse_binding_ident_name()?));
-            if !self.eat_punct(",") {
-                need_from = true;
+            if self.eat_punct(",") && !self.is_punct("*") && !self.is_punct("{") {
+                return self.err("expected '*' or '{' after the default import");
             }
         }
         if self.eat_punct("*") {
@@ -2599,6 +2652,7 @@ impl Parser {
             self.advance();
             while !self.is_punct("}") {
                 let imported_is_string = matches!(self.cur(), Tok::Str(_));
+                let imported_is_keyword = matches!(self.cur(), Tok::Keyword(_));
                 let imported = self.parse_module_export_name()?;
                 let local = if self.is_ident_word("as") {
                     if self.cur_escaped() {
@@ -2612,7 +2666,7 @@ impl Parser {
                     if imported_is_string {
                         return self.err("imported binding name must be an identifier");
                     }
-                    if is_strict_reserved_binding(&imported) {
+                    if imported_is_keyword || imported == "await" || is_strict_reserved_binding(&imported) {
                         return self.err(format!(
                             "'{imported}' cannot be used as a binding in strict mode"
                         ));
@@ -2626,10 +2680,14 @@ impl Parser {
             }
             self.expect_punct("}")?;
         }
-        let _ = need_from;
         self.expect_keyword_word("from")?;
         let (source, attr_type) = self.parse_module_specifier()?;
         self.consume_semicolon()?;
+        for spec in &specs {
+            if let ImportSpec::Default(n) | ImportSpec::Namespace(n) | ImportSpec::Named { local: n, .. } = spec {
+                self.declare_lexical(n)?;
+            }
+        }
         Ok(Stmt::Import(ImportDecl {
             source,
             specs,
@@ -2727,6 +2785,21 @@ impl Parser {
             return Ok(Stmt::ExportNamed { specs, source });
         }
         // export const/let/var/function/class …
+        if self.ts.is_none() {
+            let is_decl = match self.cur() {
+                Tok::Keyword(Keyword::Var | Keyword::Const | Keyword::Function | Keyword::Class) => true,
+                Tok::Ident(w) if w == "let" => true,
+                Tok::Ident(w) if w == "async" => {
+                    !self.cur_escaped()
+                        && matches!(self.peek_kind(1), Tok::Keyword(Keyword::Function))
+                        && !self.toks[self.pos + 1].nl_before()
+                }
+                _ => false,
+            };
+            if !is_decl {
+                return self.err("unexpected token after 'export'");
+            }
+        }
         let decl = self.parse_stmt()?;
         Ok(Stmt::ExportDecl(Box::new(decl)))
     }
@@ -2754,7 +2827,25 @@ impl Parser {
                 None
             };
             self.expect_punct("{")?;
-            let body = self.parse_block_body()?;
+            // A destructured catch parameter is lexical to the whole block, so even a `var` of
+            // the same name hoisting through it is a redeclaration (Annex B.3.4 spares only a
+            // plain identifier parameter).
+            let pattern_param = param.as_ref().is_some_and(|p| !matches!(p, Pattern::Ident(_)));
+            if pattern_param {
+                self.push_decl_scope();
+                let mut names = Vec::new();
+                if let Some(p) = &param {
+                    pattern_names(p, &mut names);
+                }
+                for n in &names {
+                    let _ = self.declare_lexical(n);
+                }
+            }
+            let body = self.parse_block_body();
+            if pattern_param {
+                self.pop_decl_scope();
+            }
+            let body = body?;
             // A catch parameter name can't be re-declared by a lexical (`let`/`const`/`class`) in the
             // catch block (a `var` of the same name is allowed — Annex B.3.4).
             if let Some(p) = &param {
@@ -2973,6 +3064,9 @@ impl Parser {
     fn parse_assign(&mut self) -> Result<Expr, ParseError> {
         // `yield` / `yield*` (only a keyword inside a generator body).
         if self.in_generator && self.is_ident_word("yield") {
+            if self.cur_escaped() {
+                return self.err("'yield' must not contain escape sequences");
+            }
             return self.parse_yield();
         }
         // Arrow functions: `ident =>` or `( ... ) =>`.
@@ -3059,11 +3153,12 @@ impl Parser {
                         // No LineTerminator is allowed between `yield` and `*` (ASI would split them).
         let delegate = !self.nl_before() && self.eat_punct("*");
         // A bare `yield` has no argument (before a line terminator or a token that can't start one).
-        let no_arg = (!delegate && self.nl_before())
-            || matches!(
-                self.cur(),
-                Tok::Punct(Punct::Semi | Punct::RParen | Punct::RBracket | Punct::RBrace | Punct::Comma | Punct::Colon) | Tok::Eof
-            );
+        let no_arg = !delegate
+            && (self.nl_before()
+                || matches!(
+                    self.cur(),
+                    Tok::Punct(Punct::Semi | Punct::RParen | Punct::RBracket | Punct::RBrace | Punct::Comma | Punct::Colon) | Tok::Eof
+                ));
         let arg = if no_arg {
             None
         } else {
@@ -3132,6 +3227,7 @@ impl Parser {
             {
                 return self.err("cannot mix '??' with '&&' or '||' without parentheses");
             }
+            let left_paren_in = left_paren;
             self.advance();
             self.chain_link()?;
             let next_min = if right_assoc { prec } else { prec + 1 };
@@ -3164,6 +3260,9 @@ impl Parser {
                 }
                 if let Expr::Ident(n) = &left {
                     if n.starts_with('#') {
+                        if left_paren_in {
+                            return self.err("a private name may not be parenthesized");
+                        }
                         left = Expr::PrivateIn {
                             name: n.clone(),
                             obj: Box::new(right),
@@ -3191,7 +3290,8 @@ impl Parser {
     fn binary_op(&self) -> Option<(&'static str, u8, bool, bool)> {
         let op = match self.cur() {
             Tok::Punct(p) => p.as_str(),
-            Tok::Keyword(Keyword::Instanceof) => "instanceof",
+            Tok::Keyword(Keyword::Instanceof) if !self.cur_escaped() => "instanceof",
+            Tok::Keyword(Keyword::In | Keyword::Instanceof) if self.cur_escaped() => return None,
             // `in` is not an operator in a `[NoIn]` context (the head of a `for` statement).
             Tok::Keyword(Keyword::In) if self.no_in => return None,
             Tok::Keyword(Keyword::In) => "in",
@@ -3417,6 +3517,12 @@ impl Parser {
                 expr = self.build_tagged_template(expr, (*parts).clone())?;
             } else if self.eat_punct("?.") {
                 had_optional = true;
+                if self.ts.is_some() && self.is_punct("<") {
+                    self.ts_type_args()?;
+                    if !self.is_punct("(") {
+                        return self.err("expected '(' after the type arguments of an optional call");
+                    }
+                }
                 if self.is_punct("(") {
                     let pos = self.call_pos();
                     let args = self.parse_args()?;
@@ -3484,6 +3590,9 @@ impl Parser {
                 // a UnaryExpression, not the MemberExpression that `new` requires.
                 if self.in_async && self.is_ident_word("await") && !self.cur_escaped() {
                     return self.err("'await' expression cannot be the operand of 'new'");
+                }
+                if self.is_kw("super") && matches!(self.peek_kind(1), Tok::Punct(Punct::LParen)) {
+                    return self.err("'super' call cannot be the operand of 'new'");
                 }
                 let callee = self.nested(Self::parse_member_expr)?;
                 if self.ts.is_some() {
@@ -4036,14 +4145,21 @@ impl Parser {
                 && !self.cur_escaped()
                 && !matches!(
                     self.peek_kind(1),
-                    Tok::Punct(Punct::Colon) | Tok::Punct(Punct::Comma) | Tok::Punct(Punct::RBrace) | Tok::Punct(Punct::LParen)
+                    Tok::Punct(Punct::Colon)
+                        | Tok::Punct(Punct::Comma)
+                        | Tok::Punct(Punct::RBrace)
+                        | Tok::Punct(Punct::LParen)
+                        | Tok::Punct(Punct::Assign)
                 )
             {
                 let is_get = self.is_ident_word("get");
                 self.advance();
                 let key = self.parse_prop_key()?;
                 self.reject_private_key(&key)?;
-                let func = self.parse_accessor_function(is_get, member_start)?;
+                let scall = std::mem::replace(&mut self.super_call_ok, false);
+                let func = self.parse_accessor_function(is_get, member_start);
+                self.super_call_ok = scall;
+                let func = func?;
                 props.push(if is_get {
                     PropDef::Getter {
                         key,
@@ -4074,7 +4190,7 @@ impl Parser {
             if is_async {
                 self.advance();
                 // `async` must be followed by the method name on the same line.
-                if self.nl_before() && !self.is_punct("*") {
+                if self.nl_before() {
                     return self.err("line terminator not allowed after 'async' in a method");
                 }
             }
@@ -4086,11 +4202,14 @@ impl Parser {
             }
             if self.at_params() {
                 // Method shorthand.
+                let scall = std::mem::replace(&mut self.super_call_ok, false);
                 let func = if is_async || is_generator {
-                    self.parse_method_function_kind(is_generator, is_async, member_start)?
+                    self.parse_method_function_kind(is_generator, is_async, member_start)
                 } else {
-                    self.parse_method_function(member_start)?
+                    self.parse_method_function(member_start)
                 };
+                self.super_call_ok = scall;
+                let func = func?;
                 // An object-literal method is never a derived constructor, so `super(...)` is illegal.
                 if let Some(msg) = crate::eval::method_super_call_error_full(&func) {
                     return self.err(msg);
@@ -4129,6 +4248,9 @@ impl Parser {
                 match &key {
                     PropKey::Ident(name) => {
                         self.check_shorthand_ident(name)?;
+                        if name == "arguments" && self.no_arguments_refs {
+                            return self.err("'arguments' is not allowed in a class field initializer");
+                        }
                         let ident = Expr::Ident(name.clone());
                         let value = if self.eat_punct("=") {
                             // CoverInitializedName: only valid when the literal is reinterpreted
@@ -4381,6 +4503,13 @@ impl Parser {
     }
 
     fn parse_class(&mut self) -> Result<Class, ParseError> {
+        let saved_no_in = std::mem::replace(&mut self.no_in, false);
+        let result = self.parse_class_inner();
+        self.no_in = saved_no_in;
+        result
+    }
+
+    fn parse_class_inner(&mut self) -> Result<Class, ParseError> {
         let mut class_start = self.cur_start();
         let first = self.pos;
         let mut decorators = self.parse_decorators()?;
@@ -4564,6 +4693,7 @@ impl Parser {
             let ssd = std::mem::take(&mut self.switch_depth);
             let slabels = std::mem::take(&mut self.labels);
             let sil = std::mem::take(&mut self.iter_labels);
+            self.next_scope_is_fn_boundary = true;
             let body = self.parse_block_body();
             self.in_generator = sg;
             self.in_async = sa;
@@ -4649,7 +4779,8 @@ impl Parser {
         }
         let is_async = self.is_ident_word("async")
             && !self.cur_escaped()
-            && !self.next_is_member_terminator(1);
+            && !self.next_is_member_terminator(1)
+            && !self.toks.get(self.pos + 1).is_some_and(|t| t.nl_before());
         if is_async {
             self.advance();
         }
@@ -4692,6 +4823,9 @@ impl Parser {
                 decorators,
             }])
         } else {
+            if kind != MemberKind::Method || is_async || is_generator {
+                return self.err("expected '(' after the method name");
+            }
             // Field declaration. A field initializer is a super-property context and function-like
             // code where `new.target` is valid (it evaluates to undefined).
             let value = if self.eat_punct("=") {
@@ -4707,7 +4841,9 @@ impl Parser {
                 // `await` stays reserved regardless.
                 let sasync = std::mem::replace(&mut self.in_async, false);
                 let sgen = std::mem::replace(&mut self.in_generator, false);
+                let ssb = std::mem::replace(&mut self.in_static_block, false);
                 let v = self.parse_assign();
+                self.in_static_block = ssb;
                 self.super_prop_ok = ssuper;
                 self.super_call_ok = scall;
                 self.allow_new_target = snt;
@@ -4829,7 +4965,9 @@ impl Parser {
         self.expect_punct("(")?;
         let saved_in_params = self.in_params;
         self.in_params = true;
+        let saved_no_in = std::mem::replace(&mut self.no_in, false);
         let result = self.parse_params_inner();
+        self.no_in = saved_no_in;
         self.in_params = saved_in_params;
         result
     }
@@ -5219,7 +5357,7 @@ impl Parser {
                         "'{name}' cannot be used as a binding in strict mode"
                     ));
                 }
-                if ((async_arrow || self.in_async || self.in_static_block) && name == "await")
+                if ((async_arrow || self.in_async || self.in_static_block || self.module) && name == "await")
                     || (self.in_generator && name == "yield")
                 {
                     return self.err(format!("'{name}' cannot be used as a binding here"));
@@ -5757,7 +5895,7 @@ fn validate_class(members: &[ClassMember]) -> Result<(), String> {
             }
             // A field's computed name and its initializer may not use `arguments` or `super()`.
             if let PropKey::Computed(e) = &m.key {
-                if let Some(msg) = crate::eval::field_init_error(e) {
+                if let Some(msg) = crate::eval::computed_key_error(e) {
                     return Err(msg.into());
                 }
             }

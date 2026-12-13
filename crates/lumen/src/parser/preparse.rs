@@ -650,10 +650,10 @@ impl<'a> Pre<'a> {
         self.advance();
         let mut names = Vec::new();
         loop {
-            self.binding_pattern(&mut names)?;
+            let simple = self.binding_pattern(&mut names)?;
             if self.eat_p("=") {
                 self.assign()?;
-            } else if kind == DeclKind::Const {
+            } else if kind == DeclKind::Const || !simple {
                 return None;
             }
             if !self.eat_p(",") {
@@ -674,7 +674,9 @@ impl<'a> Pre<'a> {
             let mut param = None;
             if self.eat_p("(") {
                 let mut names = Vec::new();
-                self.binding_pattern(&mut names)?;
+                if !self.binding_pattern(&mut names)? {
+                    return None;
+                }
                 self.expect_p(")")?;
                 if has_duplicate(&names) {
                     return None;
@@ -768,9 +770,7 @@ impl<'a> Pre<'a> {
             if self.is_kw("in") || self.is_word("of") {
                 let of = self.is_word("of");
                 self.advance();
-                if kind != DeclKind::Var {
-                    self.declare_names(kind, &names)?;
-                }
+                self.declare_names(kind, &names)?;
                 if of {
                     self.assign()?;
                 } else {
@@ -812,9 +812,13 @@ impl<'a> Pre<'a> {
             return self.finish_c_for();
         }
         let bare_async = self.is_word("async");
+        let let_head = self.is_word("let");
         let init = self.expr_no_in()?;
         if self.is_kw("in") || self.is_word("of") {
             let of = self.is_word("of");
+            if of && let_head {
+                return None;
+            }
             self.advance();
             if of {
                 self.assign()?;
@@ -857,7 +861,7 @@ impl<'a> Pre<'a> {
         };
         if name.starts_with('#')
             || (self.strict && is_strict_reserved_binding(name))
-            || (self.in_async && name == "await")
+            || ((self.in_async || self.module) && name == "await")
             || (self.in_generator && name == "yield")
         {
             return None;
@@ -925,6 +929,9 @@ impl<'a> Pre<'a> {
                     return None;
                 };
                 self.check_shorthand(&name)?;
+                if self.strict && is_strict_reserved_binding(&name) {
+                    return None;
+                }
                 names.push(name);
                 if self.eat_p("=") {
                     self.assign()?;
@@ -1128,11 +1135,12 @@ impl<'a> Pre<'a> {
         }
         self.advance();
         let delegate = !self.tok().nl_before() && self.eat_p("*");
-        let no_arg = (!delegate && self.tok().nl_before())
-            || matches!(
-                self.kind(),
-                Tok::Punct(Punct::Semi | Punct::RParen | Punct::RBracket | Punct::RBrace | Punct::Comma | Punct::Colon) | Tok::Eof
-            );
+        let no_arg = !delegate
+            && (self.tok().nl_before()
+                || matches!(
+                    self.kind(),
+                    Tok::Punct(Punct::Semi | Punct::RParen | Punct::RBracket | Punct::RBrace | Punct::Comma | Punct::Colon) | Tok::Eof
+                ));
         if !no_arg {
             self.nested(Self::assign)?;
         }
@@ -1356,7 +1364,7 @@ impl<'a> Pre<'a> {
                 return None;
             }
             let callee = self.nested(Self::member_expr)?;
-            if callee == K::OptChain {
+            if callee == K::OptChain || callee == K::Super {
                 return None;
             }
             let had_args = self.is_p("(");
@@ -1626,7 +1634,7 @@ impl<'a> Pre<'a> {
                 && !matches!(self.peek(1), Some(Tok::Punct(Punct::Colon | Punct::Comma | Punct::RBrace | Punct::LParen | Punct::Assign)));
             if is_async {
                 self.advance();
-                if self.tok().nl_before() && !self.is_p("*") {
+                if self.tok().nl_before() {
                     return None;
                 }
             }
@@ -1891,7 +1899,7 @@ impl<'a> Pre<'a> {
                 }
                 self.advance();
                 if (self.strict && is_strict_reserved_binding(&name))
-                    || ((async_arrow || self.in_async) && name == "await")
+                    || ((async_arrow || self.in_async || self.module) && name == "await")
                     || (self.in_generator && name == "yield")
                     || name.starts_with('#')
                 {
