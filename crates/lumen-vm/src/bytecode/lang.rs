@@ -471,6 +471,12 @@ pub trait Lang: Sized + 'static {
         let _ = (op, word);
         1
     }
+    /// The auxiliary word (1 or 2) of extension instruction `insn` that holds an absolute pc it
+    /// may continue at (`ExtFlow::Jump`), for [`instrument`](super::instrument) to relocate.
+    fn ext_target_aux(insn: &Insn) -> Option<usize> {
+        let _ = insn;
+        None
+    }
     /// Run an extension instruction.
     fn ext(&mut self, th: &mut Thread<Self>, cx: ExtCtx<'_, Self>) -> Result<ExtFlow<Self::Value>, Self::Value> {
         let _ = th;

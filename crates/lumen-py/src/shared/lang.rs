@@ -130,6 +130,10 @@ impl Lang for Interp {
         }
     }
 
+    fn ext_target_aux(insn: &Insn) -> Option<usize> {
+        matches!(insn.opcode(), FOR_ITER | WITH_EXCEPT_END).then_some(1)
+    }
+
     fn jit_ext(insn: &Insn) -> ExtJit {
         let (op, a, b) = (insn.opcode(), insn.a() as u8, insn.b() as u8);
         let one = |r: u8| ExtJit::Call { writes: Some((r, 1)), branch: None };

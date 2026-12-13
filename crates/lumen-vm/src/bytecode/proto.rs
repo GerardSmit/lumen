@@ -619,3 +619,42 @@ fn verify<L: Lang>(
     }
     Ok((max.max(1) as u8, starts.into()))
 }
+
+impl<L: Lang> Proto<L> {
+    /// A prototype like this one with other code, line table and data (constants, child
+    /// prototypes and IC slots shared or copied; fresh tier and JIT state), verified.
+    pub(super) fn with_code(
+        &self,
+        code: Vec<u32>,
+        lines: Vec<(u32, u32)>,
+        data: L::ProtoData,
+    ) -> Result<Proto<L>, VerifyError> {
+        let (max_stack, starts) = verify::<L>(
+            &code,
+            self.consts.len(),
+            &self.protos,
+            self.nupvals,
+            self.ic_count,
+            self.vararg,
+            self.max_stack,
+        )?;
+        Ok(Proto {
+            code: code.into(),
+            consts: self.consts.clone(),
+            protos: self.protos.clone(),
+            lines: lines.into(),
+            ics: IcPages::new(self.ic_count as usize * IC_WAYS),
+            ic_count: self.ic_count,
+            tier: TierCounters::default(),
+            jit: ProtoJit::default(),
+            nparams: self.nparams,
+            vararg: self.vararg,
+            bind: self.bind,
+            max_stack,
+            nupvals: self.nupvals,
+            name: self.name.clone(),
+            data,
+            starts,
+        })
+    }
+}
