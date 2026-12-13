@@ -1194,6 +1194,33 @@ impl<L: Lang> Tr<'_, '_, L> {
                     let z = self.fb.fcmp(cc, x, y);
                     return self.store_bool(a, z);
                 }
+                if !widened && self.int_mix(b, c) {
+                    self.boxed(a)?;
+                    let icc = icc(CmpOp::of(op).ok_or("cmp")?);
+                    let (fast, slow) = self.int_pair_split(b, c);
+                    let join = self.fb.create_block();
+                    self.fb.switch_to_block(fast);
+                    let (x, y) = (self.int_unguarded(b), self.int_unguarded(c));
+                    let z = self.fb.icmp(icc, x, y);
+                    self.store_bool(a, z)?;
+                    self.fb.jump(join, &[]);
+                    self.fb.switch_to_block(slow);
+                    if self.kind(b) == Kind::Boxed && self.kind(c) == Kind::Boxed {
+                        let (fast, slow) = self.num_pair_split(b, c);
+                        self.fb.switch_to_block(fast);
+                        let (x, y) = (self.num_unguarded(b), self.num_unguarded(c));
+                        let z = self.fb.fcmp(cc, x, y);
+                        self.store_bool(a, z)?;
+                        self.fb.jump(join, &[]);
+                        self.fb.switch_to_block(slow);
+                    }
+                    self.generic(pc, insn)?;
+                    if !self.fb.is_filled() {
+                        self.fb.jump(join, &[]);
+                    }
+                    self.fb.switch_to_block(join);
+                    return Ok(());
+                }
                 if widened || self.unboxed_other(b) || self.unboxed_other(c) {
                     return self.generic(pc, insn);
                 }
