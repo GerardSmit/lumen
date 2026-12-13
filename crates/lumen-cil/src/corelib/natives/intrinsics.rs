@@ -76,6 +76,22 @@ pub mod intrinsics {
         }
     }
 
+    #[op(rename(cil = "override System.SR::GetUsingResourceKeysSwitchValue()"))]
+    pub fn using_resource_keys() -> bool {
+        false
+    }
+
+    #[op(rename(cil = "override System.SR::GetResourceString(string)"))]
+    pub fn get_resource_string(rt: &mut CilCtx, key: Value) -> Result<Value, Value> {
+        let Some(chars) = crate::objects::chars_of(&key) else { return rt.null_ref() };
+        let name = String::from_utf16_lossy(chars);
+        let asm = rt.ts.universe.assembly_named(crate::corelib::framework::CORELIB).map(|a| rt.ts.universe.get(a).clone());
+        let text = asm.and_then(|a| crate::corelib::resources::corelib_strings(&a).get(&name).cloned());
+        match text {
+            Some(t) => rt.new_string(&t),
+            None => Ok(key),
+        }
+    }
 }
 
 pub fn install(table: &mut crate::bind::Table) {
