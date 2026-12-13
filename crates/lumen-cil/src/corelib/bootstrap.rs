@@ -149,11 +149,30 @@ fn check_exception_slot(slot: usize, what: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Run the static constructor of a framework type the translator does not trigger itself.
+fn init_type(rt: &mut Runtime, name: &'static str) -> Result<(), String> {
+    let t = rt.ts.known_type(name)?;
+    let th = rt.th;
+    // SAFETY: the main thread outlives the call and nothing else holds a reference to it.
+    rt.ensure_class_init(unsafe { &mut *th }, t).map_err(|e| rt.exception_text(&e))
+}
+
+/// `String.Empty` is set by the runtime in CoreCLR, not by a static constructor.
+fn set_string_empty(rt: &mut Runtime) -> Result<(), String> {
+    let t = rt.ts.known_type("System.String")?;
+    let f = rt.ts.static_field_named(t, "Empty").ok_or("System.String.Empty is missing")?;
+    let empty = rt.intern("").map_err(|e| rt.exception_text(&e))?;
+    rt.store_static(f, empty);
+    Ok(())
+}
+
 /// Hand CoreLib its properties and command line, the way the runtime host does:
 /// `AppContext.Setup` (it creates the data store `AppContext.TryGetSwitch` and every
 /// `GlobalizationMode` read go through), then `Environment.InitializeCommandLineArgs`. Both take a
 /// trailing exception out-pointer in the CoreCLR flavour.
 pub fn startup(rt: &mut Runtime, app: &Path) -> Result<(), String> {
+    init_type(rt, "System.String")?;
+    set_string_empty(rt)?;
     let props = properties(app);
     let (names, values): (Vec<String>, Vec<String>) = props.into_iter().unzip();
     let (setup, arity) = startup_method(rt, "AppContext", "Setup", 4, 3)?;
