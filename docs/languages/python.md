@@ -47,9 +47,11 @@ On the shared core today:
   compared through `OrderedMap::same_hash` (hashes are kept masked to 62 bits).
 - Strings and the execution helpers (`exec`) are used where the engine needs them.
 
-The shared register bytecode, loop and JIT run Python behind cargo feature `shared-loop` with
-`LUMEN_PY_LOOP=shared` (the stack VM stays the default until the legacy loop can go). The
-translation, attribute caches, tracing and the JIT status are described in
+The shared register bytecode, loop and JIT run Python by default (cargo feature `shared-loop`, a
+default feature; `LUMEN_PY_LOOP=legacy` selects the stack VM until the legacy loop can go). The
+JIT is on by default; `LUMEN_VM_JIT=0` (or `off`) runs everything interpreted, `eager` compiles
+every function at its first entry. The translation, attribute caches, tracing and the JIT
+status are described in
 [../lumen-vm.md](../lumen-vm.md#python-on-the-shared-loop), with the list of what still blocks
 removing the stack VM.
 
@@ -106,8 +108,6 @@ than the current VM. The heap and collector move was a replacement of Python's o
 - Modules without support: `_tkinter`, `_ctypes`, `_curses`, `_dbm`/`_gdbm`, `_sqlite3`, and
   platform modules that do not apply (`winreg`, `_winapi`, ...), as the CPython runner reports.
 - `dir_fd` is emulated through the directory path (racy); real `*at` calls are needed.
-- The JIT (shared loop only) is opt-in (`LUMEN_VM_JIT`): it is still slower than the
-  interpreter on attribute- and call-heavy code.
 
 ## CLI
 
