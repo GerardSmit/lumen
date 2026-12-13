@@ -309,7 +309,7 @@ pub struct ElemSpec {
     pub words: PackFns,
 }
 
-/// Field reads (`GetField`) a language emits as IR from the site's inline cache
+/// Field access (`GetField` / `SetField`) a language emits as IR from the site's inline cache
 /// (`Lang::JIT_FIELD`), for objects the generic [`TableSpec`] does not describe.
 #[derive(Clone, Copy)]
 pub struct IcFieldSpec<I: 'static> {
@@ -347,7 +347,16 @@ pub struct FieldSet<I: 'static> {
         lumen_codegen::Value,
         lumen_codegen::Block,
     ) -> bool,
-    /// `create(fb, cells, obj, word, miss)`: add the field as the cells' creation states
+    /// `slot(fb, cells, obj, miss)`: the address of the word of an existing field a store may
+    /// overwrite with any value (the caller stores the new word, then releases the old one).
+    pub slot: Option<
+        for<'f> fn(
+            &mut lumen_codegen::FunctionBuilder<'f>,
+            *const std::cell::Cell<I>,
+            lumen_codegen::Value,
+            lumen_codegen::Block,
+        ) -> Option<lumen_codegen::Value>,
+    >,    /// `create(fb, cells, obj, word, miss)`: add the field as the cells' creation states
     /// record, holding `word` (encoding [`IcFieldSpec::words`]; its reference moves in).
     pub create: for<'f> fn(
         &mut lumen_codegen::FunctionBuilder<'f>,
@@ -367,6 +376,84 @@ pub struct FieldNum {
     /// `get(fb, obj, miss)`: the `F64` value for the receiver at address `obj` (any tag), every
     /// guard branching to `miss`.
     pub get: for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, lumen_codegen::Value, lumen_codegen::Block) -> lumen_codegen::Value,
+}
+
+/// One way of the cache of a direct call site in native code (a site has [`CALL_WAYS`]): a
+/// callee value it resolved (its handle word, pinned by a clone so the word cannot come to
+/// name another object), that callee's closure and what the language keeps per site
+/// ([`Lang::jit_bind`]). A call whose callee has a cached word skips the resolve; any other
+/// value binds a way (`h_bind`).
+#[repr(C)]
+pub struct CallCell<L: Lang> {
+    /// The cached callee's handle word (0: nothing bound).
+    pub(super) key: u64,
+    pub(super) closure: *const super::Closure<L>,
+    /// `*Lang::jit_call_epoch()` when the cell was bound.
+    pub(super) epoch: u32,
+    /// In a site's first way: binds of the site so far; past [`CALL_REBINDS`] its ways stay
+    /// as they are (a megamorphic site resolves the other callees each call).
+    pub(super) rebinds: u32,
+    pub(super) words: [u64; CALL_WORDS],
+    pub(super) pin: L::Value,
+}
+
+/// Words a language keeps per bound call site ([`Lang::jit_bind`]).
+pub const CALL_WORDS: usize = 4;
+/// Rebinds after which a call site stops caching its callee.
+pub(super) const CALL_REBINDS: u32 = 16;
+
+/// Ways of a call site's cache.
+pub(super) const CALL_WAYS: usize = 4;
+
+impl<L: Lang> CallCell<L> {
+    /// The unbound ways of one site.
+    pub(super) fn site() -> Box<[Self; CALL_WAYS]> {
+        Box::new(std::array::from_fn(|_| CallCell {
+            key: 0,
+            closure: std::ptr::null(),
+            epoch: 0,
+            rebinds: 0,
+            words: [0; CALL_WORDS],
+            pin: Default::default(),
+        }))
+    }
+}
+
+/// The fast forms of a language's frame hooks for direct calls from native code
+/// (`Lang::JIT_FRAME`): leaf functions that do the common case and decline the rest.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameLeaves {
+    /// `enter(lang, words, regs, nargs) -> u32` for the frame native code just pushed at a
+    /// bound call site (`words`: the site's [`Lang::jit_bind`] words, `regs`: the frame's
+    /// register 0, the function value in the register below it, `nargs` arguments passed).
+    /// 0: it did all of `Lang::frame_enter`, and gave the parameters the call did not pass
+    /// the empty value. Nonzero: it changed nothing and the generic entry runs. It must not
+    /// run code, throw or move the register stack.
+    pub enter: unsafe extern "C" fn(*mut u8, *const u64, *mut u8, u32) -> u32,
+    /// `leave(lang, regs, ret) -> u32` for the innermost frame about to return in native code
+    /// (`regs`: its register 0; `ret`: the register holding its first result, which the leaf
+    /// may rewrite, or null when there is none or it is an unboxed number or boolean). 0: it
+    /// did all of `Lang::frame_leave`. Nonzero: it changed nothing and the interpreter
+    /// finishes the return.
+    pub leave: unsafe extern "C" fn(*mut u8, *mut u8, *mut u8) -> u32,
+    /// `(word, mask)`: a callee may run in place of its call (`Lang::CALL_FEEDBACK`) only at a
+    /// site whose bound word `word` has a bit of `mask` set. `None`: never.
+    pub inline: Option<(usize, u64)>,
+}
+
+/// What a callee's register holds at entry (`Lang::jit_entry_reg`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryReg {
+    /// The call's argument of this index.
+    Arg(usize),
+    /// The value in the register below the function (`Lang::CALL_RECEIVER`).
+    Receiver,
+    /// That value when it has this tag; a call with another receiver is made for real.
+    ReceiverTagged(u8),
+    /// The language's nil (`JitSpec::nil_tag`).
+    Nil,
+    /// Anything else: a callee reading it is not run in place.
+    Unknown,
 }
 
 /// `Len` of a table whose `ok` fields are zero ([`TableSpec::len`]): `len(handle)` (it runs
@@ -443,9 +530,9 @@ pub enum ExtJit {
     /// Try `leaf` first, a cheap fast path without the helper's set-up; when it returns
     /// nonzero the op runs like `Call { writes, branch: None }`. See [`ExtLeaf`].
     Leaf { writes: Option<(u8, u8)>, leaf: ExtLeaf },
-    /// [`ExtJit::Leaf`] for an op that may branch: when `leaf` declines, the op runs like
-    /// `Call { writes, branch: Some(branch) }` (a loop step whose fast path continues and whose
-    /// exit takes the helper).
+    /// [`ExtJit::Leaf`] for an op that may branch: `leaf` returns 0 having done the op and
+    /// continuing, 2 having done it and taking the branch; when it declines, the op runs like
+    /// `Call { writes, branch: Some(branch) }`.
     LeafBranch { writes: Option<(u8, u8)>, leaf: ExtLeaf, branch: usize },
     /// [`ExtJit::Leaf`] whose result the language can also read inline from its own caches
     /// (see [`ExtRead`]): the inline read first, then the leaf, then the helper.
@@ -609,6 +696,8 @@ pub(super) struct Native {
     read_guards: Vec<(u32, u32, u32)>,
     /// Per entry: the unboxed registers live there and their kinds.
     entries: Vec<Vec<(u8, analyze::Kind)>>,
+    /// The call-site caches the code reads (dropped with it).
+    _cells: Box<dyn std::any::Any>,
 }
 
 impl Native {
@@ -648,9 +737,83 @@ pub struct ProtoJit {
     /// directly, so it is kept until the prototype dies (at most `MAX_COMPILES` per prototype).
     old: RefCell<Vec<Rc<Native>>>,
     hint: hint::Hint,
+    /// `Lang::KIND_FEEDBACK`: per code word, the kinds ([`FB_NUM`] / [`FB_OTHER`]) the
+    /// instruction ending there produced in the interpreter.
+    fb: Box<[Cell<u8>]>,
+    /// `Lang::CALL_FEEDBACK`: per code word, the prototype the call instruction ending there
+    /// entered in the interpreter (0: none yet, [`CALLEE_MANY`]: more than one), allocated at
+    /// the first call; `callee_keep` holds a weak reference to each one recorded.
+    callees: std::cell::OnceCell<Box<[Cell<usize>]>>,
+    callee_keep: RefCell<Vec<(u32, std::rc::Weak<dyn std::any::Any>)>>,
+    words: u32,
 }
 
+const CALLEE_MANY: usize = 1;
+
+/// Feedback bits: the instruction produced a number / a value of another kind.
+pub(super) const FB_NUM: u8 = 1;
+pub(super) const FB_OTHER: u8 = 2;
+
 impl ProtoJit {
+    /// The JIT state of a prototype of `words` code words.
+    pub(super) fn new<L: Lang>(words: usize) -> ProtoJit {
+        ProtoJit {
+            fb: if L::KIND_FEEDBACK { vec![Cell::new(0); words].into() } else { Box::default() },
+            words: words as u32,
+            ..ProtoJit::default()
+        }
+    }
+
+    /// The kind feedback of the instruction whose last word is at `last`.
+    #[inline(always)]
+    pub(super) fn feedback(&self, last: usize) -> u8 {
+        self.fb.get(last).map_or(0, Cell::get)
+    }
+
+    /// Record that the instruction whose last word is at `last` produced `v`.
+    #[inline(always)]
+    pub(super) fn note_kind<L: Lang>(&self, last: usize, v: &L::Value) {
+        let (Some(spec), Some(c)) = (L::JIT, self.fb.get(last)) else { return };
+        // SAFETY: every value starts with its tag byte (the layout contract).
+        let tag = unsafe { *(v as *const L::Value as *const u8) };
+        c.set(c.get() | if tag == spec.num_tag { FB_NUM } else { FB_OTHER });
+    }
+
+    /// Record that the call instruction whose last word is at `last` entered `callee`.
+    #[inline(always)]
+    pub(super) fn note_callee<L: Lang>(&self, last: usize, callee: &Rc<super::Proto<L>>) {
+        let ptr = Rc::as_ptr(callee) as usize;
+        if self.callees.get().and_then(|t| t.get(last)).is_some_and(|c| c.get() == ptr) {
+            return;
+        }
+        self.note_callee_slow(last, ptr, Rc::downgrade(callee) as std::rc::Weak<dyn std::any::Any>);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn note_callee_slow(&self, last: usize, ptr: usize, weak: std::rc::Weak<dyn std::any::Any>) {
+        let table = self.callees.get_or_init(|| vec![Cell::new(0); self.words as usize].into());
+        let Some(c) = table.get(last) else { return };
+        if c.get() == 0 {
+            c.set(ptr);
+            self.callee_keep.borrow_mut().push((last as u32, weak));
+        } else {
+            c.set(CALLEE_MANY);
+        }
+    }
+
+    /// The one prototype the call instruction whose last word is at `last` entered.
+    pub(super) fn callee_at<L: Lang>(&self, last: usize) -> Option<Rc<super::Proto<L>>> {
+        let ptr = self.callees.get()?.get(last)?.get();
+        if ptr <= CALLEE_MANY {
+            return None;
+        }
+        let keep = self.callee_keep.borrow();
+        let (_, weak) = keep.iter().find(|(l, _)| *l as usize == last)?;
+        let rc = weak.upgrade()?.downcast::<super::Proto<L>>().ok()?;
+        (Rc::as_ptr(&rc) as usize == ptr).then_some(rc)
+    }
+
     /// Whether native code is installed.
     pub fn has_code(&self) -> bool {
         self.native.borrow().is_some()
@@ -848,6 +1011,9 @@ fn entry_failed<L: Lang>(th: &Thread<L>, p: &Proto<L>, native: &Native, entry: u
         let v = &th.stack[base + r as usize];
         let ok = analyze::kind_of::<L>(&spec, v) == kind;
         if !ok {
+            if log_enabled() {
+                eprintln!("[vm-jit] {}: entry {entry}: R{r} is not {kind:?}", p.name);
+            }
             wide[r as usize / 64] |= 1 << (r % 64);
         }
     }
@@ -919,6 +1085,7 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: 
         widen_pcs: j.widen_pcs.borrow().clone(),
         widen_regs: j.widen_regs.get(),
         speculate: !j.hint.eager.get(),
+        call_epoch: lang.jit_call_epoch() as usize,
     };
     let built = match translate::build(p, &hints) {
         Ok(b) => b,
@@ -1015,6 +1182,7 @@ fn install<L: Lang>(
                 guarded: rest.guarded,
                 read_guards: rest.read_guards,
                 entries: rest.entries,
+                _cells: rest.cells,
             })));
             if let Some(old) = old {
                 p.jit.old.borrow_mut().push(old);

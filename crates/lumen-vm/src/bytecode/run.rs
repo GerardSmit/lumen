@@ -674,6 +674,9 @@ fn dispatch_loop<L: Lang>(
                             match L::callee(&*th.stack.as_ptr().add(func)) {
                                 Callee::Closure(c) => {
                                     let c = c as *const Closure<L>;
+                                    if L::CALL_FEEDBACK {
+                                        (*proto!()).jit.note_callee::<L>(pc!() - 1, &(*c).proto);
+                                    }
                                     let nat = tri!(enter(lang, th, c, func, nargs, want));
                                     load!();
                                     if nat {
@@ -826,12 +829,18 @@ fn dispatch_loop<L: Lang>(
                     }
                     Op::GetIndex => {
                         tri!(step::get_index(lang, th, &mut regs, a_of(w), b_of(w), c_of(w), at!()));
+                        if L::KIND_FEEDBACK {
+                            (*proto!()).jit.note_kind::<L>(pc!() - 1, &*regs.add(a_of(w)));
+                        }
                     }
                     Op::SetIndex => tri!(step::set_index(lang, th, &mut regs, a_of(w), b_of(w), c_of(w), at!())),
                     Op::GetField => {
                         let (ki, ic) = keyic!();
                         let (name, icc) = (&k!(ki), (*proto!()).ic(ic));
                         tri!(step::get_field(lang, th, &mut regs, a_of(w), b_of(w), name, icc, at!()));
+                        if L::KIND_FEEDBACK {
+                            (*proto!()).jit.note_kind::<L>(pc!() - 1, &*regs.add(a_of(w)));
+                        }
                     }
                     Op::SetField => {
                         let (ki, ic) = keyic!();

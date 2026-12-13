@@ -146,7 +146,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     /// Whether word `w` holds a number (its bits above the payload are no tag).
-    fn word_is_num(&mut self, lay: PackLayoutInfo, w: V) -> V {
+    pub(super) fn word_is_num(&mut self, lay: PackLayoutInfo, w: V) -> V {
         let sh = self.i64c(lay.tag_shift as i64);
         let hi = self.fb.binary(BinaryOp::Ushr, w, sh);
         let m = self.i64c(0x7fff);
@@ -160,7 +160,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.num_word_of(a.words.layout, v)
     }
 
-    fn scratch_addr(&mut self) -> V {
+    pub(super) fn scratch_addr(&mut self) -> V {
         let o = self.fb.iconst(PTR, off::SCRATCH as i64);
         self.fb.binary(BinaryOp::Iadd, self.frame, o)
     }
@@ -294,7 +294,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.inline_handles_of(arr.words.layout)
     }
 
-    fn inline_handles_of(&self, lay: PackLayoutInfo) -> u64 {
+    pub(super) fn inline_handles_of(&self, lay: PackLayoutInfo) -> u64 {
         let Some(rc) = self.spec.rc else { return 0 };
         let by = lay.by_tag;
         let mut m = 0;
@@ -311,7 +311,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// what `a` held: payload-free trivial values, booleans and counted handles inline (the
     /// count taken before `a` is released, which may own the word's container), anything else
     /// through the encoding's `unpack`. Continues at `join`.
-    fn store_word(&mut self, words: PackFns, a: usize, w: V, join: Block) {
+    pub(super) fn store_word(&mut self, words: PackFns, a: usize, w: V, join: Block) {
         let lay = words.layout;
         let handles = self.inline_handles_of(lay);
         let bt = <L::Value as VmValue>::BOOL_TAG;
@@ -825,7 +825,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     /// The `F64` number in register `r` (unboxed, or boxed with the number tag; else to `slow`).
-    fn num_or(&mut self, r: usize, slow: Block) -> V {
+    pub(super) fn num_or(&mut self, r: usize, slow: Block) -> V {
         match self.var(r) {
             Some(var) => self.fb.use_var(var),
             None => {
@@ -947,19 +947,23 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             self.fb.switch_to_block(miss);
         }
+        if let Some(slot) = set.slot {
+            let miss = self.fb.create_block();
+            let w = self.word_borrowed(fs.words, a, miss);
+            if let Some(addr) = slot(&mut self.fb, cells, obj, miss) {
+                let old = self.fb.load(MemKind::I64, addr, 0);
+                self.fb.store(MemKind::I64, addr, w, 0);
+                self.retain_borrowed(fs.words, a);
+                self.release_word(old, fs.words, join);
+            } else {
+                self.fb.jump(miss, &[]);
+            }
+            self.fb.switch_to_block(miss);
+        }
         let miss = self.fb.create_block();
         let w = self.word_borrowed(fs.words, a, miss);
         if (set.create)(&mut self.fb, cells, obj, w, miss) {
-            if kind == Kind::Boxed {
-                let handles = self.inline_handles_of(fs.words.layout);
-                let t = self.tag(a);
-                let is_h = self.in_mask(handles, t);
-                let inc = self.fb.create_block();
-                self.fb.brif(is_h, inc, &[], join, &[]);
-                self.fb.switch_to_block(inc);
-                let s = self.slots();
-                self.rc_inc(s, Self::roff(a));
-            }
+            self.retain_borrowed(fs.words, a);
             self.fb.jump(join, &[]);
         } else {
             self.fb.jump(miss, &[]);
@@ -972,6 +976,87 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         self.fb.switch_to_block(join);
         Ok(())
+    }
+
+    /// Take the reference the stored word [`Tr::word_borrowed`] made of `R(r)` holds.
+    fn retain_borrowed(&mut self, words: PackFns, r: usize) {
+        if self.kind(r) != Kind::Boxed {
+            return;
+        }
+        let handles = self.inline_handles_of(words.layout);
+        let t = self.tag(r);
+        let is_h = self.in_mask(handles, t);
+        let inc = self.fb.create_block();
+        let cont = self.fb.create_block();
+        self.fb.brif(is_h, inc, &[], cont, &[]);
+        self.fb.switch_to_block(inc);
+        let s = self.slots();
+        self.rc_inc(s, Self::roff(r));
+        self.fb.jump(cont, &[]);
+        self.fb.switch_to_block(cont);
+    }
+    /// Release the value the overwritten word `old` held and continue at `join`: nothing for a
+    /// number, the hole, a boolean or a payload-free tag, an inline decrement of a shared
+    /// counted handle, else the encoding's `release`.
+    fn release_word(&mut self, old: V, words: PackFns, join: Block) {
+        let lay = words.layout;
+        let not_num = self.fb.create_block();
+        let isn = self.word_is_num(lay, old);
+        self.fb.brif(isn, join, &[], not_num, &[]);
+        self.fb.switch_to_block(not_num);
+        let pm = self.i64c(lay.payload_mask as i64);
+        let ptr = self.fb.binary(BinaryOp::Band, old, pm);
+        let hi = self.fb.binary(BinaryOp::Bxor, old, ptr);
+        let rel = self.fb.create_block();
+        let handles = self.inline_handles_of(lay);
+        let bt = <L::Value as VmValue>::BOOL_TAG;
+        let mut seen: Vec<u64> = Vec::new();
+        for pass in 0..2 {
+            for t in 0..lay.by_tag.len().min(64) {
+                let tagw = lay.by_tag[t];
+                let is_handle = handles >> t & 1 != 0;
+                let free = t as u8 == bt
+                    || tagw == lay.hole
+                    || (t as u8 != self.spec.num_tag && self.spec.trivial >> t & 1 != 0 && tagw != 0);
+                if (pass == 0) != is_handle || !(is_handle || free) || seen.contains(&tagw) {
+                    continue;
+                }
+                seen.push(tagw);
+                let next = self.fb.create_block();
+                let tw = self.i64c(tagw as i64);
+                let is = self.fb.icmp(IntCC::Eq, hi, tw);
+                if !is_handle {
+                    self.fb.brif(is, join, &[], next, &[]);
+                    self.fb.switch_to_block(next);
+                    continue;
+                }
+                let hit = self.fb.create_block();
+                self.fb.brif(is, hit, &[], next, &[]);
+                self.fb.switch_to_block(hit);
+                let rc = self.spec.rc.expect("rc spec");
+                let (mk, ty) = if rc.wide { (MemKind::I64, Type::I64) } else { (MemKind::I32, Type::I32) };
+                let n = self.fb.load(mk, ptr, rc.offset);
+                let one = self.fb.iconst(ty, 1);
+                let mut last = self.fb.icmp(IntCC::Ule, n, one);
+                if rc.sticky {
+                    let max = self.fb.iconst(ty, -1);
+                    let stuck = self.fb.icmp(IntCC::Eq, n, max);
+                    last = self.fb.binary(BinaryOp::Bor, last, stuck);
+                }
+                let dec = self.fb.create_block();
+                self.fb.brif(last, rel, &[], dec, &[]);
+                self.fb.switch_to_block(dec);
+                let n1 = self.fb.binary(BinaryOp::Isub, n, one);
+                self.fb.store(mk, ptr, n1, rc.offset);
+                self.fb.jump(join, &[]);
+                self.fb.switch_to_block(next);
+            }
+        }
+        self.fb.jump(rel, &[]);
+        self.fb.switch_to_block(rel);
+        let f = self.helper(words.release as usize, &[Type::I64], None);
+        self.fb.call_fn(f, &[old]);
+        self.fb.jump(join, &[]);
     }
 
     /// The word (encoding `words`) of `R(r)` without taking a reference: a number, nil, a

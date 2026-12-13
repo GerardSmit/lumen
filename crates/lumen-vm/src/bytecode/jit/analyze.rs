@@ -137,6 +137,12 @@ pub(crate) fn arith_int<L: Lang>(p: &Proto<L>, spec: &JitSpec, insn: &Insn, kind
     }
 }
 
+/// Whether the interpreter saw the read `insn` at `pc` (a `GetIndex` or `GetField`) produce
+/// something other than a number (`Lang::KIND_FEEDBACK`): such a read is not speculated on.
+fn read_mixed<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> bool {
+    L::KIND_FEEDBACK && p.jit.feedback(pc + insn.len as usize - 1) & super::FB_OTHER != 0
+}
+
 /// The integer `v` holds, if the JIT keeps integers unboxed.
 pub(crate) fn int_const<L: Lang>(spec: &JitSpec, v: &L::Value) -> Option<i64> {
     if L::HAS_INT && spec.int_tag.is_some() {
@@ -348,10 +354,15 @@ fn op_use_kill<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> (RegSet, RegSet)
     let mut k = RegSet::default();
     let Some(op) = insn.op() else {
         match L::jit_ext(insn) {
-            ExtJit::Int32 { x, y, .. } | ExtJit::Equal { x, y, .. } => {
+            ExtJit::Int32 { dst, x, y, .. } | ExtJit::Equal { dst, x, y, .. } => {
                 u.insert(x as usize);
                 u.insert(y as usize);
+                // The op writes its result or throws.
+                k.insert(dst as usize);
                 return (u, k);
+            }
+            ExtJit::LeafRead { writes: Some((first, count)), .. } => {
+                k.range(first as usize, (first as usize + count as usize).min(n));
             }
             _ => {}
         }
@@ -614,12 +625,13 @@ fn writes<L: Lang>(
         Op::GetIndex | Op::GetField
             if speculate
                 && !widened
+                && !read_mixed(p, pc, insn)
                 && num_reader(p, pc, insn, n).is_some_and(|q| widen.binary_search(&(q as u32)).is_err()) =>
         {
             out.push((a, Kind::Num))
         }
-        Op::GetUpval | Op::GetUpvalCell | Op::NewCell | Op::GetCell | Op::NewClosure | Op::GetGlobal
-        | Op::GetIndex | Op::GetField | Op::Len | Op::Concat => out.push((a, Kind::Boxed)),
+        Op::GetUpval | Op::GetUpvalCell | Op::NewCell | Op::GetCell | Op::NewClosure | Op::GetGlobal | Op::GetIndex | Op::GetField
+        | Op::Len | Op::Concat => out.push((a, Kind::Boxed)),
         Op::Method => boxed_range(out, a, a + 2),
         Op::Add | Op::Sub | Op::Mul | Op::Div | Op::IDiv | Op::Mod | Op::Pow | Op::AddK | Op::SubK
         | Op::MulK | Op::DivK | Op::IDivK | Op::ModK | Op::PowK | Op::Neg => {
