@@ -319,6 +319,7 @@ pub mod evalm {
             kwdefaults: RefCell::new(kwdefaults),
             closure,
             annotations: RefCell::new(None),
+            annotate: RefCell::new(None),
             type_params: RefCell::new(None),
             #[cfg(feature = "shared-loop")]
             shared: Default::default(),

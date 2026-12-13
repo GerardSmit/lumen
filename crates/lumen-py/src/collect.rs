@@ -95,7 +95,7 @@ pub fn defer_finalizer(o: &mut Object) -> bool {
     }
     let id = o.id.replace(0);
     let moved = Object {
-        cls: o.cls.take(),
+        cls: o.cls.take().into(),
         dict: RefCell::new(o.dict.get_mut().take()),
         id: Cell::new(id),
         gc: GcCell::new(),

@@ -379,6 +379,101 @@ impl FunctionType {
     }
 }
 
+// `function.__new__` (`types.FunctionType(code, globals, ...)`).
+#[lumen_bind::class(name = "function", hint(py(shared)))]
+pub struct FunctionNew;
+
+#[lumen_bind::methods]
+impl FunctionNew {
+    #[method(
+        name = "__new__",
+        hint(py(text_signature = "(code, globals, name=None, argdefs=None, closure=None, kwdefaults=None)"))
+    )]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        it: &mut Interp,
+        _cls: &Value,
+        #[kw] code: &Value,
+        #[kw] globals: &Value,
+        #[kw] name: Option<&Value>,
+        #[kw] argdefs: Option<&Value>,
+        #[kw] closure: Option<&Value>,
+        #[kw] kwdefaults: Option<&Value>,
+    ) -> R<Value> {
+        let arg_err = |it: &mut Interp, arg: &str, want: &str, v: &Value| {
+            let t = it.tp_name_of(v);
+            Err(it.type_error(&format!("function() argument '{arg}' must be {want}, not {t}")))
+        };
+        let nfree = match code {
+            Value::Obj(o) => match &o.kind {
+                Kind::Code(c) => c.freevars.len(),
+                _ => return arg_err(it, "code", "code", code),
+            },
+            _ => return arg_err(it, "code", "code", code),
+        };
+        let g = match globals {
+            Value::Obj(o) if matches!(o.kind, Kind::Dict(_)) => o.clone(),
+            _ => return arg_err(it, "globals", "dict", globals),
+        };
+        let name = name.filter(|v| !v.is_none());
+        if let Some(n) = name {
+            if n.as_str().is_none() {
+                return Err(it.type_error("arg 3 (name) must be None or string"));
+            }
+        }
+        let argdefs = argdefs.filter(|v| !v.is_none());
+        if argdefs.is_some_and(|d| d.tuple_items().is_none()) {
+            return Err(it.type_error("arg 4 (defaults) must be None or tuple"));
+        }
+        let closure = closure.filter(|v| !v.is_none());
+        let ncells = match closure {
+            Some(c) => match c.tuple_items() {
+                Some(items) => items.len(),
+                None => return Err(it.type_error("arg 5 (closure) must be tuple")),
+            },
+            None => 0,
+        };
+        if ncells != nfree {
+            let msg = if closure.is_none() {
+                format!("arg 5 (closure) must be tuple")
+            } else {
+                format!("closure is wrong size (expected {nfree}, got {ncells})")
+            };
+            return Err(it.type_error(&msg));
+        }
+        let kwdefaults = kwdefaults.filter(|v| !v.is_none());
+        if kwdefaults.is_some_and(|d| !matches!(d, Value::Obj(o) if matches!(o.kind, Kind::Dict(_)))) {
+            return Err(it.type_error("arg 6 (kwdefaults) must be None or dict"));
+        }
+        let f = it.make_function_in(
+            g,
+            code.clone(),
+            closure.cloned(),
+            None,
+            kwdefaults.cloned(),
+            argdefs.cloned(),
+        )?;
+        if let (Some(n), Value::Obj(fo)) = (name, &f) {
+            if let Kind::Function(fd) = &fo.kind {
+                *fd.name.borrow_mut() = n.as_str().unwrap_or("").into();
+            }
+        }
+        Ok(f)
+    }
+}
+
+// `cell.__new__` (`types.CellType(contents)`; no argument: an empty cell).
+#[lumen_bind::class(name = "cell", hint(py(shared)))]
+pub struct CellNew;
+
+#[lumen_bind::methods]
+impl CellNew {
+    #[method(name = "__new__", hint(py(text_signature = "(contents=<NULL>, /)")))]
+    fn new(_cls: &Value, contents: Option<&Value>) -> Value {
+        Value::Obj(Object::new(Kind::Cell(std::cell::RefCell::new(contents.cloned()))))
+    }
+}
+
 // `__repr__` of `getset_descriptor` and `member_descriptor`.
 #[lumen_bind::class(name = "descriptor", hint(py(shared)))]
 pub struct DescriptorRepr;
@@ -456,6 +551,9 @@ pub fn init(it: &mut Interp) {
     };
     let func = it.types.function.clone();
     install_getsets::<FunctionType>(it, &func, &["__globals__", "__closure__"]);
+    install_into::<FunctionNew>(&func, &["__new__"]);
+    let cell = it.types.cell.clone();
+    install_into::<CellNew>(&cell, &["__new__"]);
     super::objectm::install_getset_descriptors(it);
 }
 

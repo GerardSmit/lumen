@@ -300,7 +300,7 @@ fn iter_state(st: &IterState, visit: &mut dyn FnMut(&Obj)) {
 
 /// Calls `visit` once for every strong reference `o` holds to an object.
 pub fn traverse(o: &Object, visit: &mut dyn FnMut(&Obj)) {
-    if let Some(c) = &o.cls {
+    if let Some(c) = &*o.cls {
         visit(c);
     }
     if let Ok(d) = o.dict.try_borrow() {
@@ -362,6 +362,11 @@ pub fn traverse(o: &Object, visit: &mut dyn FnMut(&Obj)) {
                 val(v, visit);
             }
             if let Ok(a) = f.annotations.try_borrow() {
+                if let Some(a) = &*a {
+                    visit(a);
+                }
+            }
+            if let Ok(a) = f.annotate.try_borrow() {
                 if let Some(a) = &*a {
                     visit(a);
                 }
@@ -482,8 +487,9 @@ pub fn clear(o: &Object) {
             let defaults = f.defaults.try_borrow_mut().map(|mut b| std::mem::take(&mut *b)).unwrap_or_default();
             let kwdefaults = f.kwdefaults.try_borrow_mut().map(|mut b| std::mem::take(&mut *b)).unwrap_or_default();
             let ann = f.annotations.try_borrow_mut().ok().and_then(|mut b| b.take());
+            let annotate = f.annotate.try_borrow_mut().ok().and_then(|mut b| b.take());
             let params = f.type_params.try_borrow_mut().ok().and_then(|mut b| b.take());
-            drop((defaults, kwdefaults, ann, params));
+            drop((defaults, kwdefaults, ann, annotate, params));
         }
         Kind::Cell(c) => {
             let old = c.try_borrow_mut().ok().and_then(|mut b| b.take());

@@ -79,7 +79,7 @@ impl WeakRefData {
         let callback = args.get(1).cloned().unwrap_or(Value::None);
         if callback.is_none() && Obj::ptr_eq(cls, &type_object::<WeakRefData>(it)) {
             for r in weak::live_refs(&target) {
-                let reusable = matches!(&r.cls, Some(c) if Obj::ptr_eq(c, cls))
+                let reusable = matches!(&*r.cls, Some(c) if Obj::ptr_eq(c, cls))
                     && with_opaque::<WeakRefData, bool>(&Value::Obj(r.clone()), |d| {
                         d.callback.is_none()
                     })

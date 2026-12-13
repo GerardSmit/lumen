@@ -418,10 +418,21 @@ impl Lang for Interp {
     #[inline(always)]
     fn get_global_fast_in(&mut self, cl: &Closure<Self>, name: &Value, _ic: &Cell<PyIc>) -> Option<Value> {
         let (Some(Value::Obj(g)), Value::Obj(n)) = (cl.upvals.first(), name) else { return None };
+        if g.cls.is_some() {
+            return None;
+        }
         dict_get_name(g, n).or_else(|| dict_get_name(&self.builtins, n))
     }
 
-    fn get_global_slow_in(&mut self, th: &mut Th, _cl: &Closure<Self>, name: &Value, ic: &Cell<PyIc>) -> Result<Value, Value> {
+    fn get_global_slow_in(&mut self, th: &mut Th, cl: &Closure<Self>, name: &Value, ic: &Cell<PyIc>) -> Result<Value, Value> {
+        if let (Some(Value::Obj(g)), Value::Obj(n)) = (cl.upvals.first(), name) {
+            if g.cls.is_some() {
+                let g = g.clone();
+                if let Some(v) = self.load_global(&g, n).map_err(err)? {
+                    return Ok(v);
+                }
+            }
+        }
         self.get_global_slow(th, name, ic)
     }
 

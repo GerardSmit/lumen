@@ -128,9 +128,47 @@ unsafe impl lumen_vm::value::VmValue for Value {
 
 lumen_vm::assert_value_layout!(Value, num: Value::Float(-1.5), bool: Value::Bool(true));
 
+/// An object's class (`None`: the builtin type implied by its kind), replaceable by `__class__`
+/// assignment. Readers borrow it through `Deref`.
+pub struct ClsCell(std::cell::UnsafeCell<Option<Obj>>);
+
+impl ClsCell {
+    pub fn new(cls: Option<Obj>) -> ClsCell {
+        ClsCell(std::cell::UnsafeCell::new(cls))
+    }
+
+    /// Replaces the class and returns the old one, which the caller must keep alive for the
+    /// rest of the run: a borrow taken before the call may still be read.
+    pub fn replace(&self, cls: Option<Obj>) -> Option<Obj> {
+        // SAFETY: single-threaded; the slot stays at the same address and the old class
+        // outlives every borrow of it (see above).
+        unsafe { std::mem::replace(&mut *self.0.get(), cls) }
+    }
+}
+
+impl std::ops::Deref for ClsCell {
+    type Target = Option<Obj>;
+    fn deref(&self) -> &Option<Obj> {
+        // SAFETY: only `replace` writes, see there.
+        unsafe { &*self.0.get() }
+    }
+}
+
+impl std::ops::DerefMut for ClsCell {
+    fn deref_mut(&mut self) -> &mut Option<Obj> {
+        self.0.get_mut()
+    }
+}
+
+impl From<Option<Obj>> for ClsCell {
+    fn from(cls: Option<Obj>) -> ClsCell {
+        ClsCell::new(cls)
+    }
+}
+
 pub struct Object {
     /// `None` means the exact builtin type implied by `kind`.
-    pub cls: Option<Obj>,
+    pub cls: ClsCell,
     pub dict: RefCell<Option<Obj>>,
     /// Lazily assigned identity number; recycled on drop so that short-lived temporaries reuse
     /// ids the way CPython reuses addresses.
@@ -421,6 +459,8 @@ pub struct Function {
     pub name: RefCell<Rc<str>>,
     pub qualname: RefCell<Rc<str>>,
     pub annotations: RefCell<Option<Obj>>,
+    /// `__annotate__` (PEP 649): computes `__annotations__` on first access.
+    pub annotate: RefCell<Option<Obj>>,
     /// `__type_params__`; `None` means the empty tuple.
     pub type_params: RefCell<Option<Value>>,
     /// The function on the shared loop (made on its first call).
@@ -646,7 +686,7 @@ impl Object {
 
     pub fn new(kind: Kind) -> Obj {
         Object::alloc(Object {
-            cls: None,
+            cls: None.into(),
             dict: RefCell::new(None),
             id: Cell::new(0),
             gc: GcCell::new(),
@@ -656,7 +696,7 @@ impl Object {
 
     pub fn with_cls(cls: Obj, kind: Kind) -> Obj {
         Object::alloc(Object {
-            cls: Some(cls),
+            cls: Some(cls).into(),
             dict: RefCell::new(None),
             id: Cell::new(0),
             gc: GcCell::new(),
@@ -666,7 +706,7 @@ impl Object {
 
     pub fn with_dict(kind: Kind, dict: Obj) -> Obj {
         Object::alloc(Object {
-            cls: None,
+            cls: None.into(),
             dict: RefCell::new(Some(dict)),
             id: Cell::new(0),
             gc: GcCell::new(),

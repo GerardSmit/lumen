@@ -1,0 +1,9 @@
+B B 1 True
+S2 5
+TypeError __class__ assignment: 'S3' object layout differs from 'S2'
+TypeError __class__ assignment only supported for mutable types or ModuleType subclasses
+TypeError __class__ must be set to a class, not 'int' object
+plus 1006 1011 18
+42
+TypeError arg 5 (closure) must be tuple
+TypeError function() argument 'code' must be code, not int
