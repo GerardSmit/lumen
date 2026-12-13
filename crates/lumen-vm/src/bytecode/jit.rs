@@ -306,6 +306,10 @@ pub struct ElemSpec {
             lumen_codegen::Block,
         ),
     >,
+    /// `len(fb, obj, miss)`: the `Len` of the value at `obj` as an `F64`.
+    pub len: Option<
+        for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, lumen_codegen::Value, lumen_codegen::Block) -> lumen_codegen::Value,
+    >,
     pub words: PackFns,
 }
 

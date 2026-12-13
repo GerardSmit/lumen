@@ -411,6 +411,11 @@ impl T<'_> {
         self.b.load_k(dst, k);
     }
 
+    /// Whether name `n` is `length` (read with `Len`).
+    fn is_length(&self, n: u32) -> bool {
+        &*self.chunk.names[n as usize] == "length"
+    }
+
     fn name_key(&mut self, n: u32) -> u32 {
         if let Some(&k) = self.name_k.get(&n) {
             return k;
@@ -670,6 +675,13 @@ impl T<'_> {
                 let k = self.k(kk);
                 self.load_k(self.r(d + 1), k);
                 self.cmp_branch(kind, x, self.r(d + 1), pc, d, target as usize)?;
+            }
+            Op::GetProp(n, _) if self.is_length(n) => {
+                self.b.abc(V::Len, top(1), top(1), 0);
+            }
+            Op::GetPropLocal(s, n, _) if self.is_length(n) => {
+                let o = self.read_slot(s, self.r(d), pc);
+                self.b.abc(V::Len, self.r(d), o, 0);
             }
             Op::GetProp(n, _) => {
                 let k = self.name_key(n);

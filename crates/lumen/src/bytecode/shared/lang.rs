@@ -309,8 +309,11 @@ impl Lang for JsLang {
         Ok(self.0.to_boolean(&v))
     }
 
-    fn len_slow(&mut self, _: &mut JsThread, _: Value) -> Result<Value, Value> {
-        Err(self.vm_error(VmError::BadOp(lumen_vm::bytecode::Op::Len as u8)))
+    fn len_slow(&mut self, _: &mut JsThread, v: Value) -> Result<Value, Value> {
+        // SAFETY: the cell lives in the interpreter, which the read does not move.
+        let ic = unsafe { &*(&self.0.vm_shared.len_ic.0[0] as *const Cell<IcState>) };
+        let r = self.0.get_prop_ic(&v, "length", ic);
+        self.lift(r)
     }
 
     fn concat(&mut self, _: &mut JsThread, _: usize, _: usize) -> Result<Value, Value> {
@@ -472,6 +475,7 @@ impl Lang for JsLang {
     const JIT_ELEM: Option<ElemSpec> = Some(ElemSpec {
         get: elem_get,
         set_num: Some(elem_set_num),
+        len: Some(elem_len),
         words: PackFns::of::<crate::value::JsPack>(),
     });
 
@@ -575,6 +579,12 @@ fn field_add(
     }
     crate::bytecode::jit::layout::prop_create(fb, obj, &creates, word, miss);
     true
+}
+
+/// `ElemSpec::len`: `.length` of an array, a string or a typed array.
+#[cfg(feature = "jit")]
+fn elem_len(fb: &mut lumen_codegen::FunctionBuilder<'_>, obj: lumen_codegen::Value, miss: lumen_codegen::Block) -> lumen_codegen::Value {
+    crate::bytecode::jit::layout::length(fb, obj, miss)
 }
 
 #[cfg(feature = "jit")]

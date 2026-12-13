@@ -91,6 +91,15 @@ pub(super) fn call_epoch() -> *const u32 {
     CALL_EPOCH.as_ptr()
 }
 
+/// One property-cache site (its ways).
+pub(crate) struct LenIc(pub(crate) [std::cell::Cell<crate::bytecode::IcState>; crate::bytecode::PROP_IC_WAYS]);
+
+impl Default for LenIc {
+    fn default() -> Self {
+        LenIc(std::array::from_fn(|_| std::cell::Cell::new(crate::bytecode::IcState::EMPTY)))
+    }
+}
+
 /// The interpreter's shared-loop state.
 #[derive(Default)]
 pub(crate) struct State {
@@ -103,6 +112,8 @@ pub(crate) struct State {
     scratch: Vec<Value>,
     /// The next direct frame is a `[[Construct]]` (set by `ext::NEW_PREP`).
     construct_next: bool,
+    /// The property cache of `.length` reads that miss the inline path (`Len`).
+    len_ic: LenIc,
     /// The debugger attached to JS on the shared loop (`debugger;` stops in it).
     pub(crate) debug: lumen_vm::bytecode::debug::DebugSlot<JsLang>,
 }

@@ -1077,6 +1077,32 @@ impl<L: Lang> Tr<'_, '_, L> {
         Ok(())
     }
 
+    pub(super) fn len_elem_inlines(&self, insn: &Insn) -> bool {
+        L::JIT_ELEM.is_some_and(|e| e.len.is_some()) && self.kind(insn.b()) == Kind::Boxed
+    }
+
+    /// `Len a, b` through the language's emitter.
+    pub(super) fn len_elem(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
+        let len = L::JIT_ELEM.and_then(|e| e.len).ok_or("no len emitter")?;
+        let (a, b) = (insn.a(), insn.b());
+        self.boxed(a)?;
+        let slow = self.fb.create_block();
+        let join = self.fb.create_block();
+        let obj = self.slot_addr(b);
+        let n = len(&mut self.fb, obj, slow);
+        self.drop_reg(a);
+        self.raw_num(a, n);
+        self.fb.jump(join, &[]);
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        self.generic(pc, insn)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
+        Ok(())
+    }
+
     /// `SetIndex a, b, c` of a number through the language's element emitter.
     pub(super) fn set_index_elem(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
         let es = L::JIT_ELEM.ok_or("no elem spec")?;
