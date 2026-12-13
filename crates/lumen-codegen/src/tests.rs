@@ -5,13 +5,244 @@ fn env() -> BufferEnv {
     BufferEnv { mem: vec![0; 256] }
 }
 
+pub(crate) const VECTOR_OPS: [VectorOp; 27] = {
+    use VectorOp::*;
+    [
+        I32x4Add, I32x4Sub, I32x4Mul, I32x4Min, I32x4Max, I32x4Eq, I32x4Lt, F64x2Add, F64x2Sub,
+        F64x2Mul, F64x2Div, F64x2Min, F64x2Max, F64x2Eq, F64x2Lt, F32x4Add, F32x4Sub, F32x4Mul,
+        F32x4Div, F32x4Min, F32x4Max, F32x4Eq, F32x4Lt, And, AndNot, Or, Xor,
+    ]
+};
+
+pub(crate) fn f32x4(lanes: [f32; 4]) -> u128 {
+    lanes.iter().enumerate().fold(0, |v, (k, x)| v | (x.to_bits() as u128) << (32 * k))
+}
+
+/// Operand pairs covering signed-integer edges, signed zeros, NaNs and infinities in both float
+/// lane widths.
+pub(crate) fn vector_pairs() -> Vec<(u128, u128)> {
+    vec![
+        (
+            0x80000000_7fffffff_ffffffff_12345678u128,
+            0xffffffff_00000001_87654321_7fffffffu128,
+        ),
+        (0, u128::MAX),
+        (u128::MAX, u128::MAX),
+        (
+            (-0.0f64).to_bits() as u128 | (0.0f64.to_bits() as u128) << 64,
+            0.0f64.to_bits() as u128 | ((-0.0f64).to_bits() as u128) << 64,
+        ),
+        (
+            (f64::NAN.to_bits() as u128) << 64 | 1.25f64.to_bits() as u128,
+            2.0f64.to_bits() as u128 | (f64::INFINITY.to_bits() as u128) << 64,
+        ),
+        (
+            0x7ff0000000000001u128 | (3.0f64.to_bits() as u128) << 64,
+            4.0f64.to_bits() as u128 | (0x7ff8000000000001u128) << 64,
+        ),
+        (
+            f32x4([-0.0, 1.5, f32::NAN, f32::INFINITY]),
+            f32x4([0.0, -2.25, 3.0, f32::NEG_INFINITY]),
+        ),
+        (
+            f32x4([0.0, f32::MIN_POSITIVE, -1e30, 7.0]),
+            f32x4([-0.0, f32::NAN, 1e30, 7.0]),
+        ),
+    ]
+}
+
+/// Lane-wise equality, with any two NaNs equal in float lanes (their payloads may differ).
+pub(crate) fn same_lanes(op: VectorOp, actual: u128, expected: u128) -> bool {
+    let Some(lane) = op.lane().filter(|l| *l != Lane::I32) else {
+        return actual == expected;
+    };
+    (0..lane.count()).all(|k| {
+        let (x, y) = (eval::vextract(lane, k, actual), eval::vextract(lane, k, expected));
+        let nan = |b: u64| match lane {
+            Lane::F32 => f32::from_bits(b as u32).is_nan(),
+            _ => f64::from_bits(b).is_nan(),
+        };
+        x == y || (nan(x) && nan(y))
+    })
+}
+
+/// `fn(a, b, out)`: `*out = op(*a, *b)` on 16-byte vectors.
+pub(crate) fn vector_op_function(op: VectorOp) -> Function {
+    let mut f = Function::new("vector", Signature::new(vec![Type::I64; 3], vec![Type::I64]));
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let p = b.block_params(entry).to_vec();
+    let a = b.load(MemKind::V128, p[0], 0);
+    let c = b.load(MemKind::V128, p[1], 0);
+    let r = b.vector_binary(op, a, c);
+    b.store(MemKind::V128, p[2], r, 0);
+    let zero = b.iconst(Type::I64, 0);
+    b.ret(&[zero]);
+    b.finish();
+    verify::verify(&f).unwrap();
+    f
+}
+
+/// Splat, extract and constants: `fn(vector, scalars, out)`; `scalars` holds an F32 at 0, an
+/// I32 at 4 and an F64 at 8; every result goes to its own 16-byte slot of `out`.
+pub(crate) fn lane_ops_function() -> Function {
+    let mut f = Function::new("lanes", Signature::new(vec![Type::I64; 3], vec![Type::I64]));
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let p = b.block_params(entry).to_vec();
+    let v = b.load(MemKind::V128, p[0], 0);
+    let mut out = 0;
+    let mut put = |b: &mut FunctionBuilder, kind: MemKind, x| {
+        b.store(kind, p[2], x, out);
+        out += 16;
+    };
+    for (lane, kind, at) in [
+        (Lane::F32, MemKind::F32, 0),
+        (Lane::I32, MemKind::I32, 4),
+        (Lane::F64, MemKind::F64, 8),
+    ] {
+        let s = b.load(kind, p[1], at);
+        let splat = b.vsplat(lane, s);
+        put(&mut b, MemKind::V128, splat);
+        for idx in 0..lane.count() {
+            let x = b.vextract(lane, idx, v);
+            put(&mut b, kind, x);
+        }
+    }
+    for k in LANE_CONSTS {
+        let k = b.vconst(k);
+        put(&mut b, MemKind::V128, k);
+    }
+    let zero = b.iconst(Type::I64, 0);
+    b.ret(&[zero]);
+    b.finish();
+    verify::verify(&f).unwrap();
+    f
+}
+
+const LANE_CONSTS: [u128; 2] = [0x0123_4567_89ab_cdef_fedc_ba98_7654_3210, 0xffff_ffff_0000_0000];
+
+/// Inputs for [`lane_ops_function`].
+pub(crate) fn lane_ops_inputs() -> (u128, [u8; 16]) {
+    let v = f32x4([1.5, -2.0, f32::INFINITY, 0.25]);
+    let mut scalars = [0u8; 16];
+    scalars[..4].copy_from_slice(&3.75f32.to_bits().to_le_bytes());
+    scalars[4..8].copy_from_slice(&(-7i32).to_le_bytes());
+    scalars[8..].copy_from_slice(&(-0.5f64).to_bits().to_le_bytes());
+    (v, scalars)
+}
+
+/// What [`lane_ops_function`] stores into a 256-byte buffer filled with 0xa5.
+pub(crate) fn lane_ops_expected(v: u128, scalars: &[u8; 16]) -> Vec<u8> {
+    let mut out = vec![0xa5u8; 256];
+    let mut at = 0;
+    for (lane, offset, width) in [(Lane::F32, 0, 4), (Lane::I32, 4, 4), (Lane::F64, 8, 8)] {
+        let mut bits = [0u8; 8];
+        bits[..width].copy_from_slice(&scalars[offset..offset + width]);
+        let splat = eval::vsplat(lane, u64::from_le_bytes(bits));
+        out[at..at + 16].copy_from_slice(&splat.to_le_bytes());
+        at += 16;
+        for idx in 0..lane.count() {
+            let x = eval::vextract(lane, idx, v);
+            out[at..at + width].copy_from_slice(&x.to_le_bytes()[..width]);
+            at += 16;
+        }
+    }
+    for k in LANE_CONSTS {
+        out[at..at + 16].copy_from_slice(&k.to_le_bytes());
+        at += 16;
+    }
+    out
+}
+
+#[test]
+fn lane_ops_interpret_as_expected() {
+    let f = lane_ops_function();
+    let (v, scalars) = lane_ops_inputs();
+    let mut memory = BufferEnv { mem: vec![0xa5; 512] };
+    memory.mem[256..272].copy_from_slice(&v.to_le_bytes());
+    memory.mem[272..288].copy_from_slice(&scalars);
+    run(&f, &mut memory, &[256, 272, 0]).unwrap();
+    assert_eq!(memory.mem[..256], lane_ops_expected(v, &scalars)[..]);
+    aarch64::compile(&f, &aarch64::Config::host(None)).unwrap();
+}
+
+/// Runs each wasm module function `f{k}(a, b, out)` in Node (set `LUMEN_TEST_NODE` or put
+/// `node` on PATH) against a memory holding `input` at 0, returning the 256 bytes at `out`
+/// (pre-filled with 0xa5) per call. `None` when Node is unavailable.
+fn run_wasm_in_node(module: &[u8], calls: &[(u32, [u64; 3])], input: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let node = std::env::var("LUMEN_TEST_NODE").unwrap_or_else(|_| "node".into());
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let calls = calls
+        .iter()
+        .map(|(k, a)| format!("[{k},{}n,{}n,{}n]", a[0], a[1], a[2]))
+        .collect::<Vec<_>>()
+        .join(",");
+    let script = format!(
+        r#"const h=s=>Uint8Array.from(s.match(/../g)||[],x=>parseInt(x,16));
+const memory=new WebAssembly.Memory({{initial:1}});
+const table=new WebAssembly.Table({{initial:0,element:'anyfunc'}});
+const m=new WebAssembly.Module(h('{module}'));
+const e=new WebAssembly.Instance(m,{{env:{{memory,table}}}}).exports;
+const bytes=new Uint8Array(memory.buffer);
+for(const [k,a,b,o] of [{calls}]){{
+bytes.fill(0);bytes.set(h('{input}'),0);bytes.fill(0xa5,Number(o),Number(o)+256);
+e['f'+k](a,b,o);
+console.log(Buffer.from(bytes.subarray(Number(o),Number(o)+256)).toString('hex'));}}"#,
+        module = hex(module),
+        input = hex(input),
+    );
+    let output = std::process::Command::new(node).arg("-e").arg(script).output().ok()?;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = String::from_utf8(output.stdout).unwrap();
+    Some(
+        text.lines()
+            .map(|l| (0..l.len()).step_by(2).map(|i| u8::from_str_radix(&l[i..i + 2], 16).unwrap()).collect())
+            .collect(),
+    )
+}
+
+#[test]
+fn wasm_vectors_match_ir_in_node() {
+    let mut funcs: Vec<Function> = VECTOR_OPS.iter().map(|&op| vector_op_function(op)).collect();
+    funcs.push(lane_ops_function());
+    let module = wasm::compile_module(&funcs, &wasm::Config::default(), |_| None).unwrap();
+    let pairs = vector_pairs();
+    let mut input = Vec::new();
+    for (a, b) in &pairs {
+        input.extend_from_slice(&a.to_le_bytes());
+        input.extend_from_slice(&b.to_le_bytes());
+    }
+    let (v, scalars) = lane_ops_inputs();
+    let lanes_at = input.len() as u64;
+    input.extend_from_slice(&v.to_le_bytes());
+    input.extend_from_slice(&scalars);
+    let out = 4096u64;
+    let mut calls = Vec::new();
+    for k in 0..VECTOR_OPS.len() as u32 {
+        for p in 0..pairs.len() as u64 {
+            calls.push((k, [p * 32, p * 32 + 16, out]));
+        }
+    }
+    calls.push((VECTOR_OPS.len() as u32, [lanes_at, lanes_at + 16, out]));
+    let Some(results) = run_wasm_in_node(&module, &calls, &input) else {
+        eprintln!("node not found; wasm vector execution not checked");
+        return;
+    };
+    let mut results = results.into_iter();
+    for &op in &VECTOR_OPS {
+        for &(a, b) in &pairs {
+            let r = results.next().unwrap();
+            let actual = u128::from_le_bytes(r[..16].try_into().unwrap());
+            assert!(same_lanes(op, actual, eval::vector(op, a, b)), "{op:?}: {actual:x}");
+        }
+    }
+    assert_eq!(results.next().unwrap(), lane_ops_expected(v, &scalars));
+}
+
 #[test]
 fn vectors_preserve_high_lanes_through_optimization_and_backends() {
-    use VectorOp::*;
-    for op in [
-        I32x4Add, I32x4Mul, I32x4Min, I32x4Max, I32x4Eq, I32x4Lt, F64x2Add, F64x2Mul, F64x2Min,
-        F64x2Max, F64x2Eq, F64x2Lt, And, AndNot, Or,
-    ] {
+    for op in VECTOR_OPS {
         let mut f = Function::new("vector_memory", Signature::new(vec![Type::I64], vec![]));
         let mut b = FunctionBuilder::new(&mut f);
         let entry = b.create_entry_block();

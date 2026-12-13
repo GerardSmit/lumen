@@ -129,7 +129,7 @@ pub(crate) fn canonical(s: String) -> String {
 }
 
 pub fn utf8_decode(bytes: &[u8]) -> String {
-    if let Ok(s) = std::str::from_utf8(bytes) {
+    if let Ok(s) = utf::from_utf8(bytes) {
         return canonical(s.to_owned());
     }
     let mut out = String::with_capacity(bytes.len() + 8);
@@ -333,7 +333,7 @@ pub fn write(dst: &mut [u8], s: &str, enc: u32) -> usize {
 // ---- validation ---------------------------------------------------------------------------------
 
 pub fn is_utf8(bytes: &[u8]) -> bool {
-    std::str::from_utf8(bytes).is_ok()
+    utf::from_utf8(bytes).is_ok()
 }
 
 #[cfg(test)]

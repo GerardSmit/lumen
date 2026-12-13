@@ -549,7 +549,17 @@ impl<'a> Emitter<'a> {
             } => {
                 let d = self.r(*dst);
                 let rm = self.rm(*src);
-                if *opcode > 0xff {
+                if *opcode & super::inst::PACKED_PS != 0 {
+                    self.a.op(
+                        0,
+                        false,
+                        &[0x0f, *opcode as u8],
+                        d,
+                        rm,
+                        false,
+                        usize::from(imm.is_some()),
+                    );
+                } else if *opcode > 0xff {
                     self.a.op(
                         0x66,
                         false,
@@ -872,6 +882,15 @@ impl<'a> Emitter<'a> {
             MInst::XmmMov { dst, src, .. } => {
                 let (s, d) = (self.loc(*src), self.loc(*dst));
                 self.move_loc(s, d, RegClass::Float);
+            }
+            MInst::VConst { dst, lo, hi } => {
+                let d = self.r(*dst);
+                if *lo == 0 && *hi == 0 {
+                    self.xorps(d, d);
+                } else {
+                    let l = self.constant(*lo, *hi);
+                    self.a.op(0, false, &[0x0f, 0x10], d, RM::Rip(l), false, 0); // movups
+                }
             }
             MInst::XmmConst { double, dst, bits } => {
                 let d = self.r(*dst);

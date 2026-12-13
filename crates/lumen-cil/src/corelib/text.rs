@@ -3,7 +3,13 @@
 //! the input and output got and why it stopped. Malformed UTF-8 is handled per maximal subpart (one
 //! U+FFFD each), the same ranges `utf::step_utf8` reports for the other languages.
 
-use lumen_common::utf::{step_utf8, Step};
+use lumen_common::scan;
+use lumen_common::utf::{self, step_utf8, Step};
+
+/// Inputs shorter than this go through the scalar loop only.
+const VECTOR_MIN: usize = 32;
+/// The vector path's step, bounding the rescans around malformed input.
+const VECTOR_CHUNK: usize = 4096;
 
 /// `System.Buffers.OperationStatus`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,7 +33,37 @@ pub struct Transcoded {
 pub fn utf8_to_utf16(src: &[u8], dst: &mut [u16], replace: bool, is_final: bool) -> Transcoded {
     let (mut r, mut w) = (0, 0);
     let stop = |status, read, written| Transcoded { status, read, written };
+    let mut scalar_until = 0;
+    let mut units = Vec::new();
     while r < src.len() {
+        // Vector path: a well-formed run that surely fits (a UTF-8 byte yields at most one unit).
+        let room = (src.len() - r).min(dst.len() - w).min(VECTOR_CHUNK);
+        if r >= scalar_until && room >= VECTOR_MIN {
+            let chunk = &src[r..r + room];
+            let text = match utf::from_utf8(chunk) {
+                Ok(text) => text,
+                // SAFETY: the bytes before `valid_up_to` are well-formed.
+                Err(e) => unsafe { std::str::from_utf8_unchecked(&chunk[..e.valid_up_to()]) },
+            };
+            units.clear();
+            let mut at = 0;
+            while at < text.len() {
+                at += scan::utf8_bmp_prefix(&text[at..], &mut units);
+                if let Some(c) = text[at..].chars().next() {
+                    let mut pair = [0; 2];
+                    units.extend_from_slice(c.encode_utf16(&mut pair));
+                    at += c.len_utf8();
+                }
+            }
+            dst[w..w + units.len()].copy_from_slice(&units);
+            w += units.len();
+            r += text.len();
+            if text.len() < room {
+                // Stopped at a malformed or cut-off sequence: the scalar loop handles it.
+                scalar_until = r + 16;
+            }
+            continue;
+        }
         let (cp, n) = match step_utf8(src, r, is_final) {
             Step::Char(cp, n) => (cp, n),
             Step::Bad(m) if replace => (0xFFFD, m.end - m.start),
@@ -56,7 +92,22 @@ pub fn utf8_to_utf16(src: &[u8], dst: &mut [u16], replace: bool, is_final: bool)
 pub fn utf16_to_utf8(src: &[u16], dst: &mut [u8], replace: bool, is_final: bool) -> Transcoded {
     let (mut r, mut w) = (0, 0);
     let stop = |status, read, written| Transcoded { status, read, written };
+    let mut scalar_until = 0;
+    let mut text = String::new();
     while r < src.len() {
+        // Vector path: BMP units up to the next surrogate (at most three bytes each).
+        let room = (src.len() - r).min((dst.len() - w) / 3).min(VECTOR_CHUNK);
+        if r >= scalar_until && room >= VECTOR_MIN {
+            text.clear();
+            let n = scan::utf16_bmp_prefix(&src[r..r + room], &mut text);
+            dst[w..w + text.len()].copy_from_slice(text.as_bytes());
+            w += text.len();
+            r += n;
+            if n < room {
+                scalar_until = r + 16;
+            }
+            continue;
+        }
         let u = src[r] as u32;
         let (cp, n) = match u {
             0xD800..=0xDBFF => match src.get(r + 1) {
@@ -81,12 +132,15 @@ pub fn utf16_to_utf8(src: &[u16], dst: &mut [u8], replace: bool, is_final: bool)
 
 /// `Utf8Utility.GetIndexOfFirstInvalidUtf8Sequence`: where `src` stops being well-formed UTF-8.
 pub fn first_invalid_utf8(src: &[u8]) -> Option<usize> {
-    std::str::from_utf8(src).err().map(|e| e.valid_up_to())
+    utf::from_utf8(src).err().map(|e| e.valid_up_to())
 }
 
 /// The UTF-16 length of well-formed UTF-8 `src`, or `None` if it is malformed.
 pub fn utf16_len_of_utf8(src: &[u8]) -> Option<usize> {
-    Some(std::str::from_utf8(src).ok()?.chars().map(char::len_utf16).sum())
+    let text = utf::from_utf8(src).ok()?.as_bytes();
+    // One unit per lead byte, two for the four-byte leads (branch-free, so it vectorizes).
+    let leads = text.iter().filter(|&&b| b & 0xC0 != 0x80).count();
+    Some(leads + text.iter().filter(|&&b| b >= 0xF0).count())
 }
 
 #[cfg(test)]
@@ -142,6 +196,38 @@ mod tests {
         assert_eq!((t.status, &dst[..t.written]), (Status::Done, &b"a\xEF\xBF\xBD"[..]));
         let t = utf16_to_utf8(&[0x61, 0xD83D], &mut dst, false, false);
         assert_eq!((t.status, t.read, t.written), (Status::NeedMoreData, 1, 1));
+    }
+
+    #[test]
+    fn long_inputs_match_the_scalar_definitions() {
+        let pieces = ["abcdefgh", "é", "€", "😀", " ", "Ωmega", "\u{7ff}"];
+        for seed in 0..30usize {
+            let mut text = String::new();
+            for k in 0..(seed * 7 % 90 + 40) {
+                text.push_str(pieces[(k * 31 + seed * 17) % 7 / if k % 13 < 6 { 7 } else { 1 }]);
+            }
+            let mut bytes = text.clone().into_bytes();
+            let mut units: Vec<u16> = text.encode_utf16().collect();
+            assert_eq!(utf16_len_of_utf8(&bytes), Some(units.len()));
+            if seed % 3 != 0 {
+                let at = seed * 37 % bytes.len();
+                bytes[at] = 0xFF;
+                let at = seed * 41 % units.len();
+                units[at] = 0xDC00;
+            }
+            let (got, t) = to16(&bytes, true, true);
+            assert_eq!(t.status, Status::Done);
+            assert_eq!(got, String::from_utf8_lossy(&bytes).encode_utf16().collect::<Vec<_>>());
+            let (_, t) = to16(&bytes, false, true);
+            assert_eq!(t.read, first_invalid_utf8(&bytes).unwrap_or(bytes.len()));
+            let mut out = vec![0u8; units.len() * 3];
+            let t = utf16_to_utf8(&units, &mut out, true, true);
+            assert_eq!((t.status, &out[..t.written]), (Status::Done, String::from_utf16_lossy(&units).as_bytes()));
+            let mut small = vec![0u16; units.len() / 2];
+            let t = utf8_to_utf16(text.as_bytes(), &mut small, false, true);
+            assert_eq!(t.status, Status::DestinationTooSmall);
+            assert_eq!(&small[..t.written], &text.encode_utf16().collect::<Vec<_>>()[..t.written]);
+        }
     }
 
     #[test]

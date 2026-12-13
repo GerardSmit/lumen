@@ -639,8 +639,50 @@ impl<'a> Emitter<'a> {
                     And => 0x4e20_1c00,
                     AndNot => 0x4e60_1c00,
                     Or => 0x4ea0_1c00,
+                    Xor => 0x6e20_1c00,
+                    I32x4Sub => 0x6ea0_8400,
+                    F64x2Sub => 0x4ee0_d400,
+                    F64x2Div => 0x6e60_fc00,
+                    F32x4Add => 0x4e20_d400,
+                    F32x4Sub => 0x4ea0_d400,
+                    F32x4Mul => 0x6e20_dc00,
+                    F32x4Div => 0x6e20_fc00,
+                    F32x4Min => 0x4ea0_f400,
+                    F32x4Max => 0x4e20_f400,
+                    F32x4Eq => 0x4e20_e400,
+                    F32x4Lt => {
+                        std::mem::swap(&mut a, &mut b);
+                        0x6ea0_e400
+                    }
                 };
                 self.a.word(opcode | b << 16 | a << 5 | d);
+            }
+            MInst::VConst { dst, lo, hi } => {
+                let d = self.r(*dst) as u32;
+                self.a.mov_imm(X16, *lo);
+                self.a.word(0x9e67_0000 | (X16 as u32) << 5 | d); // fmov d, x16
+                if *hi != 0 {
+                    self.a.mov_imm(X16, *hi);
+                    self.a.word(0x4e18_1c00 | (X16 as u32) << 5 | d); // ins v.d[1], x16
+                }
+            }
+            MInst::VSplat { lane, dst, src } => {
+                let (d, s) = (self.r(*dst) as u32, self.r(*src) as u32);
+                let opcode = match lane {
+                    crate::ir::Lane::I32 => 0x4e04_0c00, // dup v.4s, w
+                    crate::ir::Lane::F32 => 0x4e04_0400, // dup v.4s, v.s[0]
+                    crate::ir::Lane::F64 => 0x4e08_0400, // dup v.2d, v.d[0]
+                };
+                self.a.word(opcode | s << 5 | d);
+            }
+            MInst::VExtract { lane, idx, dst, src } => {
+                let (d, s, i) = (self.r(*dst) as u32, self.r(*src) as u32, *idx as u32);
+                let word = match lane {
+                    crate::ir::Lane::I32 => 0x0e00_3c00 | (i << 3 | 4) << 16, // umov w, v.s[i]
+                    crate::ir::Lane::F32 => 0x5e00_0400 | (i << 3 | 4) << 16, // dup s, v.s[i]
+                    crate::ir::Lane::F64 => 0x5e00_0400 | (i << 4 | 8) << 16, // dup d, v.d[i]
+                };
+                self.a.word(word | s << 5 | d);
             }
             MInst::Args { regs, stack } => {
                 let moves = regs

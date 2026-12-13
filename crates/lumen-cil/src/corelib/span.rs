@@ -2,8 +2,9 @@
 //!
 //! The interpreter runs `SpanHelpers`' scalar fallback loops (`Vector128.IsHardwareAccelerated` is
 //! false), so a CIL runtime replaces the hot ones by these. They take slices; the runtime hands them
-//! views of its arrays. Bytes search through `memchr`; the other widths use the compiler's
-//! vectorised iterator loops. Results are positions (`None` is .NET's -1).
+//! views of its arrays. Bytes go through `search` (memchr) and `scan`, `char` through `scan`'s
+//! UTF-16 kernels; the other widths use the compiler's iterator loops. Results are positions
+//! (`None` is .NET's -1).
 
 use lumen_common::search;
 
@@ -20,6 +21,41 @@ pub trait Elem: Copy + Eq + Ord {
     /// `CompareTo` of two elements as .NET computes it: the difference for types narrower than
     /// `int`, the sign for the others.
     fn diff(a: Self, b: Self) -> i32;
+
+    fn find2(hay: &[Self], a: Self, b: Self) -> Option<usize> {
+        hay.iter().position(|x| *x == a || *x == b)
+    }
+
+    fn find3(hay: &[Self], a: Self, b: Self, c: Self) -> Option<usize> {
+        hay.iter().position(|x| *x == a || *x == b || *x == c)
+    }
+
+    fn rfind2(hay: &[Self], a: Self, b: Self) -> Option<usize> {
+        hay.iter().rposition(|x| *x == a || *x == b)
+    }
+
+    fn rfind3(hay: &[Self], a: Self, b: Self, c: Self) -> Option<usize> {
+        hay.iter().rposition(|x| *x == a || *x == b || *x == c)
+    }
+
+    /// A non-empty `needle` in `hay`.
+    fn find_seq(hay: &[Self], needle: &[Self]) -> Option<usize> {
+        let (&first, rest) = needle.split_first()?;
+        let last_start = hay.len().checked_sub(needle.len())?;
+        let mut from = 0;
+        while from <= last_start {
+            let at = from + Self::find(&hay[from..=last_start], first)?;
+            if hay[at + 1..at + needle.len()] == *rest {
+                return Some(at);
+            }
+            from = at + 1;
+        }
+        None
+    }
+
+    fn common_prefix(a: &[Self], b: &[Self]) -> usize {
+        a.iter().zip(b).take_while(|(x, y)| x == y).count()
+    }
 }
 
 macro_rules! elem_narrow {
@@ -28,7 +64,21 @@ macro_rules! elem_narrow {
 macro_rules! elem_wide {
     ($($t:ty),*) => {$(impl Elem for $t { fn diff(a: Self, b: Self) -> i32 { (a > b) as i32 - (a < b) as i32 } })*};
 }
-elem_narrow!(u16, i8, i16);
+elem_narrow!(i8, i16);
+
+impl Elem for u16 {
+    fn find(hay: &[u16], v: u16) -> Option<usize> {
+        lumen_common::scan::utf16_find(hay, &[v])
+    }
+
+    fn find_seq(hay: &[u16], needle: &[u16]) -> Option<usize> {
+        lumen_common::scan::utf16_find(hay, needle)
+    }
+
+    fn diff(a: u16, b: u16) -> i32 {
+        a as i32 - b as i32
+    }
+}
 elem_wide!(u32, u64, i32, i64);
 
 impl Elem for u8 {
@@ -42,6 +92,30 @@ impl Elem for u8 {
 
     fn diff(a: u8, b: u8) -> i32 {
         a as i32 - b as i32
+    }
+
+    fn find2(hay: &[u8], a: u8, b: u8) -> Option<usize> {
+        search::memchr2(a, b, hay)
+    }
+
+    fn find3(hay: &[u8], a: u8, b: u8, c: u8) -> Option<usize> {
+        search::memchr3(a, b, c, hay)
+    }
+
+    fn rfind2(hay: &[u8], a: u8, b: u8) -> Option<usize> {
+        search::memrchr2(a, b, hay)
+    }
+
+    fn rfind3(hay: &[u8], a: u8, b: u8, c: u8) -> Option<usize> {
+        search::memrchr3(a, b, c, hay)
+    }
+
+    fn find_seq(hay: &[u8], needle: &[u8]) -> Option<usize> {
+        search::find(hay, needle)
+    }
+
+    fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+        lumen_common::scan::common_prefix(a, b)
     }
 }
 
@@ -62,19 +136,19 @@ pub fn count<T: Elem>(hay: &[T], v: T) -> usize {
 }
 
 pub fn index_of_any2<T: Elem>(hay: &[T], a: T, b: T) -> Option<usize> {
-    hay.iter().position(|x| *x == a || *x == b)
+    T::find2(hay, a, b)
 }
 
 pub fn index_of_any3<T: Elem>(hay: &[T], a: T, b: T, c: T) -> Option<usize> {
-    hay.iter().position(|x| *x == a || *x == b || *x == c)
+    T::find3(hay, a, b, c)
 }
 
 pub fn last_index_of_any2<T: Elem>(hay: &[T], a: T, b: T) -> Option<usize> {
-    hay.iter().rposition(|x| *x == a || *x == b)
+    T::rfind2(hay, a, b)
 }
 
 pub fn last_index_of_any3<T: Elem>(hay: &[T], a: T, b: T, c: T) -> Option<usize> {
-    hay.iter().rposition(|x| *x == a || *x == b || *x == c)
+    T::rfind3(hay, a, b, c)
 }
 
 /// `IndexOfAny(values)` for any number of values.
@@ -102,22 +176,10 @@ pub fn index_of_any_in_range<T: Elem>(hay: &[T], low: T, high: T) -> Option<usiz
 
 /// `IndexOf(span, value)` for a sequence; the empty sequence is found at 0.
 pub fn index_of_seq<T: Elem>(hay: &[T], needle: &[T]) -> Option<usize> {
-    let Some((&first, rest)) = needle.split_first() else {
+    if needle.is_empty() {
         return Some(0);
-    };
-    if needle.len() > hay.len() {
-        return None;
     }
-    let last_start = hay.len() - needle.len();
-    let mut from = 0;
-    while from <= last_start {
-        let at = from + T::find(&hay[from..=last_start], first)?;
-        if hay[at + 1..at + needle.len()] == *rest {
-            return Some(at);
-        }
-        from = at + 1;
-    }
-    None
+    T::find_seq(hay, needle)
 }
 
 /// `LastIndexOf(span, value)` for a sequence; the empty sequence is found at `hay.len()`.
@@ -145,7 +207,7 @@ pub fn sequence_equal<T: Elem>(a: &[T], b: &[T]) -> bool {
 
 /// The length of the common prefix of `a` and `b` (`CommonPrefixLength`).
 pub fn common_prefix_len<T: Elem>(a: &[T], b: &[T]) -> usize {
-    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+    T::common_prefix(a, b)
 }
 
 /// `SequenceCompareTo`: the `CompareTo` of the first differing pair, else the length difference.
