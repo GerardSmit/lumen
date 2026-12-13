@@ -39,15 +39,15 @@ impl Mock {
 }
 
 impl Tasks for Mock {
-    fn is_completed(&self, _: &mut Runtime, t: &Value, _: AwaitKind) -> R<bool> {
+    fn is_completed(&self, _: &mut Runtime, t: &Value, _: Await) -> R<bool> {
         Ok(self.done.borrow().contains_key(&id(t)))
     }
 
-    fn outcome(&self, _: &mut Runtime, t: &Value, _: AwaitKind) -> R<Value> {
+    fn outcome(&self, _: &mut Runtime, t: &Value, _: Await) -> R<Value> {
         self.done.borrow().get(&id(t)).cloned().expect("completed")
     }
 
-    fn on_completed(&self, _: &mut Runtime, t: &Value, _: AwaitKind, k: Waiter) -> R<()> {
+    fn on_completed(&self, _: &mut Runtime, t: &Value, _: Await, k: Waiter) -> R<()> {
         self.waiters.borrow_mut().entry(id(t)).or_default().push(k);
         Ok(())
     }
