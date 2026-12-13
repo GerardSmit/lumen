@@ -1656,7 +1656,7 @@ fn install<L: Lang>(
     match loaded {
         Ok(l) => {
             if log_enabled() {
-                log(format_args!("{}: {} bytes, {} loop entries, {} words, heat {}", p.name, l.len, rest.osr.len(), p.code.len(), p.tier.calls.get().wrapping_add(p.tier.ticks.get())));
+                log(format_args!("{}: {} bytes at {:p}, {} loop entries, {} words, heat {}", p.name, l.len, l.start, rest.osr.len(), p.code.len(), p.tier.calls.get().wrapping_add(p.tier.ticks.get())));
             }
             let mut s = p.jit.starved.get();
             s.clear();

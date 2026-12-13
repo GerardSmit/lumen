@@ -719,20 +719,31 @@ pub(super) unsafe extern "C" fn enter_fast(lang: *mut u8, words: *const u64, reg
         i.in_async_gen_body = false;
     }
     for k in np.min(nargs)..nargs.max(ns) {
-        *regs.add(k) = Value::Undefined;
+        put(regs.add(k), Value::Undefined);
     }
     if w & SITE_VIRT != 0 {
         let chunk = &*chunk;
         let base = chunk.virt_base.expect("a virtual site");
         let s = chunk.arguments_slot.or(chunk.rest_slot).expect("virtual object slot");
-        *regs.add(s as usize) = Value::Num(nargs.saturating_sub(base as usize) as f64);
+        put(regs.add(s as usize), Value::Num(nargs.saturating_sub(base as usize) as f64));
     }
-    *regs.add(ns) = this_val;
+    put(regs.add(ns), this_val);
     // SAFETY: the function in the callee slot owns the environment for the whole call; the
     // frame borrows it (no `F_OWNED`).
     let env = std::mem::ManuallyDrop::new(Env::from_raw(envp as *const std::cell::RefCell<crate::interpreter::Scope>));
     i.vm_shared.push_frame(Frame { chunk, env, bits, saved_nt });
     0
+}
+
+/// Write `v` over register `p`, running the old value's drop glue only when it holds a count
+/// (the glue dispatches on the tag through an indirect jump; registers mostly hold trivial
+/// values here).
+#[inline(always)]
+unsafe fn put(p: *mut Value, v: Value) {
+    if !matches!(*p, Value::Undefined | Value::Empty | Value::Null | Value::Bool(_) | Value::Num(_)) {
+        std::ptr::drop_in_place(p);
+    }
+    std::ptr::write(p, v);
 }
 
 /// `FrameLeaves::leave`: [`leave_direct`] for a returning frame (a construct only when its
