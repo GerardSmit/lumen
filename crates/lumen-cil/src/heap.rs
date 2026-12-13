@@ -39,6 +39,8 @@ pub enum ObjData {
     Method(MethodFn),
     Native(NativeFn),
     Cell(Value),
+    /// The stack trace an exception carries in its `_stackTrace` field (`exceptions.rs`).
+    Trace(Vec<crate::exceptions::TraceFrame>),
 }
 
 /// repr(C) with the method table first: the payload address of a managed object (what a
@@ -86,7 +88,7 @@ unsafe impl GcPayload for Obj {
                     c.proto.consts.iter().for_each(|x| val(x, v));
                 }
             }
-            ObjData::Native(_) => {}
+            ObjData::Native(_) | ObjData::Trace(_) => {}
             ObjData::Cell(x) => val(x, v),
         }
         None
@@ -98,6 +100,7 @@ unsafe impl GcPayload for Obj {
             ObjData::Method(m) => drop(m.closure.take()),
             ObjData::Native(_) => {}
             ObjData::Cell(x) => *x = Value::Null,
+            ObjData::Trace(t) => t.clear(),
         }
     }
 

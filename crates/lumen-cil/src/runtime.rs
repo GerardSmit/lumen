@@ -19,16 +19,23 @@ pub type VmThread = lumen_vm::bytecode::Thread<Runtime>;
 /// The most nested calls before a stack overflow is raised.
 pub const MAX_DEPTH: u32 = DEFAULT_MAX_DEPTH;
 
-/// Exceptions the runtime itself raises. P1-3 turns each into an instance of the matching
-/// `System.*Exception` class; until then they travel as a string value naming the type.
+/// Exceptions the runtime itself raises; `Runtime::exc` (`exceptions.rs`) turns each into an
+/// instance of the matching `System.*Exception` class.
 #[derive(Clone, Debug)]
 pub enum RtExc {
     DivideByZero,
     Overflow,
     NullReference,
+    IndexOutOfRange,
+    /// `InvalidCastException` with CoreCLR's message (`Unable to cast object of type 'A' to type 'B'.`).
+    InvalidCast(String),
+    ArrayTypeMismatch,
+    OutOfMemory,
     InvalidProgram(String),
     StackOverflow,
     Internal(String),
+    /// Any other exception of CoreLib by full type name.
+    Other { type_name: &'static str, message: String },
 }
 
 impl RtExc {
@@ -37,9 +44,14 @@ impl RtExc {
             RtExc::DivideByZero => "System.DivideByZeroException",
             RtExc::Overflow => "System.OverflowException",
             RtExc::NullReference => "System.NullReferenceException",
+            RtExc::IndexOutOfRange => "System.IndexOutOfRangeException",
+            RtExc::InvalidCast(_) => "System.InvalidCastException",
+            RtExc::ArrayTypeMismatch => "System.ArrayTypeMismatchException",
+            RtExc::OutOfMemory => "System.OutOfMemoryException",
             RtExc::InvalidProgram(_) => "System.InvalidProgramException",
             RtExc::StackOverflow => "System.StackOverflowException",
             RtExc::Internal(_) => "System.ExecutionEngineException",
+            RtExc::Other { type_name, .. } => type_name,
         }
     }
 
@@ -48,7 +60,11 @@ impl RtExc {
             RtExc::DivideByZero => "Attempted to divide by zero.".into(),
             RtExc::Overflow => "Arithmetic operation resulted in an overflow.".into(),
             RtExc::NullReference => "Object reference not set to an instance of an object.".into(),
-            RtExc::InvalidProgram(m) | RtExc::Internal(m) => m.clone(),
+            RtExc::IndexOutOfRange => "Index was outside the bounds of the array.".into(),
+            RtExc::ArrayTypeMismatch => "Attempted to access an element as a type incompatible with the array.".into(),
+            RtExc::OutOfMemory => "Insufficient memory to continue the execution of the program.".into(),
+            RtExc::InvalidProgram(m) | RtExc::Internal(m) | RtExc::InvalidCast(m) => m.clone(),
+            RtExc::Other { message, .. } => message.clone(),
             RtExc::StackOverflow => "Stack overflow.".into(),
         }
     }
@@ -69,6 +85,7 @@ pub struct Runtime {
     pub(crate) th: *mut VmThread,
     main_th: *mut VmThread,
     pub debug: lumen_vm::bytecode::debug::DebugSlot<Runtime>,
+    pub(crate) eh: crate::exceptions::EhState,
 }
 
 impl Runtime {
@@ -85,6 +102,7 @@ impl Runtime {
             th: main,
             main_th: main,
             debug: Default::default(),
+            eh: Default::default(),
         }
     }
 
@@ -108,11 +126,6 @@ impl Runtime {
         unsafe { &mut *self.th }
     }
 
-    /// The runtime error as a thrown value.
-    pub fn exc(&mut self, e: RtExc) -> Value {
-        Value::string(format!("{}: {}", e.type_name(), e.message()))
-    }
-
     // ---- method values ------------------------------------------------------------------------
 
     /// The callable value of a method (created on first use; a managed method translates when
@@ -131,7 +144,10 @@ impl Runtime {
                     None => self.missing_native(&name),
                 }
             }
-            _ => Value::Func(alloc(NO_TYPE, ObjData::Method(MethodFn { method: m, closure: OnceCell::new() }))),
+            _ => match self.managed_override(m) {
+                Some(v) => v,
+                None => Value::Func(alloc(NO_TYPE, ObjData::Method(MethodFn { method: m, closure: OnceCell::new() }))),
+            },
         };
         self.funcs.insert(m, v.clone());
         v
@@ -208,7 +224,7 @@ impl Runtime {
             Ok(code) => code,
             Err(msg) => {
                 self.flush();
-                self.err(&format!("Unhandled exception. {msg}\n"));
+                self.err(&format!("{msg}\n"));
                 134
             }
         }
@@ -226,9 +242,9 @@ impl Runtime {
 
     pub fn run_entry(&mut self, asm: AsmId) -> Result<i32, String> {
         let a = self.ts.universe.get(asm).clone();
-        let token = a.entry_point().ok_or("the assembly has no entry point")?;
+        let token = a.entry_point().ok_or("lumen-cil: the assembly has no entry point")?;
         if token.table() != Some(cildec::TableId::MethodDef) {
-            return Err("unsupported entry point".into());
+            return Err("lumen-cil: unsupported entry point".into());
         }
         let m = self.ts.method_from_def(asm, token.rid())?;
         let f = self.method_value(m);
@@ -241,10 +257,11 @@ impl Runtime {
         self.flush();
         match r {
             Ok(v) => Ok(if returns { v.as_i4().unwrap_or(0) } else { 0 }),
-            Err(e) => Err(match &e {
-                Value::Str(s) => s.as_str().to_string(),
-                other => format!("{other:?}"),
-            }),
+            Err(e) => {
+                let text = self.unhandled_text(&e);
+                self.flush();
+                Err(text)
+            }
         }
     }
 }

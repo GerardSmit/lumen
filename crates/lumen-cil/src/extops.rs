@@ -56,6 +56,19 @@ pub const CMP: u8 = EXT_BASE + 5;
 pub const LDSFLD: u8 = EXT_BASE + 6;
 pub const STSFLD: u8 = EXT_BASE + 7;
 
+/// `throw`: `R(A)` is the exception (null: `NullReferenceException`). Starts a new stack trace.
+pub const THROW: u8 = 192;
+/// `rethrow`: `R(A)` is the exception of the enclosing catch; its stack trace is kept.
+pub const RETHROW: u8 = 193;
+/// The first instruction of a try region's catch entry (the `PushHandler` target): `R(A)` holds
+/// the exception, aux is the region index. Searches for a catching clause when the exception is
+/// new (first pass, running filters), then continues at the clause the second pass selects, or
+/// keeps unwinding.
+pub const EH_ENTER: u8 = 194;
+/// `endfinally` / `endfault`: `R(A)` is the finally's continuation (a `leave` target index, or
+/// -1 to keep unwinding `R(B)`), aux the finally index.
+pub const ENDFINALLY: u8 = 195;
+
 /// The debugger's trap (only in debugging twins; `lumen_vm::bytecode::debug::trap_op`).
 pub const TRAP: u8 = 254;
 
@@ -76,7 +89,7 @@ pub mod range {
 /// defines yet.
 pub const fn len(op: u8) -> usize {
     match op {
-        ARITH | CONV | CMP | LDSFLD | STSFLD => 2,
+        ARITH | CONV | CMP | LDSFLD | STSFLD | EH_ENTER | ENDFINALLY => 2,
         _ => 1,
     }
 }
@@ -92,6 +105,10 @@ pub const fn name(op: u8) -> Option<&'static str> {
         CMP => "Cmp",
         LDSFLD => "LdSFld",
         STSFLD => "StSFld",
+        THROW => "Throw",
+        RETHROW => "Rethrow",
+        EH_ENTER => "EhEnter",
+        ENDFINALLY => "EndFinally",
         TRAP => "Trap",
         _ => return None,
     })

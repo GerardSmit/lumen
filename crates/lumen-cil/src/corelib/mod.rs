@@ -56,7 +56,7 @@ pub fn lookup(key: &str) -> Option<NativeEntry> {
         "System.Console::Write(r4)" => |rt, a| raw(rt, display(&a[0], Show::R4)),
         "System.Console::Write(bool)" => |rt, a| raw(rt, display(&a[0], Show::Bool)),
         "System.Console::Write(char)" => |rt, a| raw(rt, display(&a[0], Show::Char)),
-        _ => return None,
+        _ => return crate::exceptions::lookup(key),
     })
 }
 

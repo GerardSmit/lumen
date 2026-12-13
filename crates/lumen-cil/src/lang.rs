@@ -380,6 +380,7 @@ impl Lang for Runtime {
                 let v = th.slot(a).clone();
                 self.ts.statics_of(owner).borrow_mut()[slot] = v;
             }
+            192..=207 => return self.eh_ext(th, cx),
             op => return Err(self.vm_error(VmError::BadOp(op))),
         }
         Ok(ExtFlow::Next)
@@ -403,5 +404,15 @@ impl Lang for Runtime {
         }
     }
 
-    fn throw_at(&mut self, _exc: &mut Value, _at: Site<'_, Self>) {}
+    fn throw_at(&mut self, exc: &mut Value, at: Site<'_, Self>) {
+        self.note_throw(exc, &at);
+    }
+
+    fn throw_event(&mut self, th: &VmThread, exc: &Value) -> Option<bool> {
+        self.debugger_throw(th, exc)
+    }
+
+    fn catchable(exc: &Value) -> bool {
+        crate::exceptions::catchable(exc)
+    }
 }
