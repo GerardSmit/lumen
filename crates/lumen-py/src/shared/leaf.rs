@@ -9,6 +9,11 @@ use crate::vm::Interp;
 
 /// `FOR_ITER` over a built-in list, tuple or range iterator that has an item left: the item into
 /// `R(a)`. Declines (the helper runs) for anything else, including the exhausted case.
+/// `ExtJit::Clear`'s poll: weakref callbacks or watcher events wait for the op's drain.
+pub(super) unsafe extern "C" fn pending() -> u32 {
+    (crate::weak::has_pending() || crate::watch::has_pending()) as u32
+}
+
 pub(super) unsafe extern "C" fn for_iter_leaf(_lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
     let p = &*(proto as *const Proto<Interp>);
     let w = p.code[pc as usize];

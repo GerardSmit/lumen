@@ -13,7 +13,7 @@
 
 use std::cell::Cell;
 
-use super::jit::{ElemSpec, EntryReg, ExtJit, FrameLeaves, IcFieldSpec, JitMode, JitSpec, SlotFieldSpec, TableSpec, CALL_WORDS};
+use super::jit::{ElemSpec, EntryReg, ExtJit, FrameLeaves, IcFieldSpec, JitMode, JitSpec, SlotSpec, TableSpec, CALL_WORDS};
 use super::op::{ArithOp, CmpOp, Op};
 use super::{Closure, Insn, Proto, Thread};
 use crate::exec::{IcSlot, Suspend};
@@ -508,6 +508,19 @@ pub trait Lang: Sized + 'static {
         let _ = (th, c, call);
         Ok(())
     }
+    /// Callees may fill missing positional parameters from defaults the function value carries
+    /// ([`Lang::fill_defaults`]).
+    const DEFAULTS: bool = false;
+    /// A fast hook (no code runs) for a call of function value `f` passing fewer arguments than
+    /// the parameters of a prototype without [`Proto::bind`]: write the values of the missing
+    /// parameters to `params` (the slots after the arguments, holding the empty value) and
+    /// return `true`, or return `false` having written nothing ([`Lang::bind_args`] runs). Only
+    /// called with [`Lang::DEFAULTS`]; the interpreter and native code's direct calls use it.
+    #[inline(always)]
+    fn fill_defaults(f: &Self::Value, params: &mut [Self::Value]) -> bool {
+        let _ = (f, params);
+        false
+    }
 
     // ---- generic for --------------------------------------------------------------------
 
@@ -582,6 +595,13 @@ pub trait Lang: Sized + 'static {
     #[inline]
     fn throw_at(&mut self, exc: &mut Self::Value, at: Site<'_, Self>) {
         let _ = (exc, at);
+    }
+    /// The debugger's exception event for a throw raised by an instruction: `Some(uncaught)`
+    /// reports it (the default asks whether any handler is active), `None` stays silent (a
+    /// language that continues an unwind it already reported).
+    fn throw_event(&mut self, th: &Thread<Self>, exc: &Self::Value) -> Option<bool> {
+        let _ = exc;
+        Some(th.catcher().is_none())
     }
     /// Whether handlers may catch `exc` (an engine termination may not).
     #[inline]
@@ -658,9 +678,15 @@ pub trait Lang: Sized + 'static {
     /// to `JIT_TABLE` or their helpers.
     const JIT_ELEM: Option<ElemSpec> = None;
     /// Code a call or helper runs may read the calling frame's registers (Python's `locals()`,
-    /// `sys._getframe().f_locals`): native code writes every unboxed register back before it,
-    /// not only the operands.
+    /// `sys._getframe().f_locals`): native code writes the unboxed registers such code can see
+    /// ([`Lang::jit_visible`]) back before it, not only the operands.
     const JIT_FRAME_VISIBLE: bool = false;
+    /// With [`Lang::JIT_FRAME_VISIBLE`]: frame introspection reads registers `0..n` of `p` (a
+    /// language's named locals; the default, every register). The others hold temporaries
+    /// only the instructions themselves read.
+    fn jit_visible(p: &Proto<Self>) -> usize {
+        p.max_stack as usize
+    }
     /// Native code runs the fast hook of a `GetField`, `SetField`, `Method`, `GetIndex`,
     /// `SetIndex` or `GetGlobal` it does not inline in a leaf first, with only the op's operands
     /// written back (fast hooks run no code), and its helper only when the hook declines: for
@@ -668,9 +694,14 @@ pub trait Lang: Sized + 'static {
     const JIT_FAST_HOOKS: bool = false;
     /// Field reads the language emits as IR from the site cache (see [`IcFieldSpec`]).
     const JIT_FIELD: Option<IcFieldSpec<Self::Ic>> = None;
-    /// Field reads and stores the language emits as IR from the site cache over fields that
-    /// hold `Self::Value`s (see [`SlotFieldSpec`]); tried after `JIT_TABLE` and `JIT_FIELD`.
-    const JIT_SLOT_FIELD: Option<SlotFieldSpec<Self::Ic>> = None;
+    /// Field reads and stores over memory the language finds from the site cache (see
+    /// [`SlotSpec`]): reads tried after `JIT_TABLE` and `JIT_FIELD`, stores of any value over an
+    /// existing field after `JIT_TABLE` and `FieldSet::num`.
+    const JIT_SLOT_FIELD: Option<SlotSpec<Self::Ic>> = None;
+    /// `GetGlobal` reads of memory the language finds from the site cache (see [`SlotSpec`];
+    /// the emitter's `obj` is the running closure's upvalue array), tried before the fast-hook
+    /// leaf.
+    const JIT_SLOT_GLOBAL: Option<SlotSpec<Self::Ic>> = None;
     /// The closure native code calls directly for the value at the address (a function value
     /// of `JitSpec::call`'s tag), or null for "make the call through the interpreter's
     /// semantics": for languages whose closures sit at no fixed offset from the handle. It

@@ -119,7 +119,25 @@ pub fn run_command(cmd: Command) -> i32 {
     }
     set_arg_table(&mut rt, &arg0, &cmd.args);
     let script_args: Vec<Value> = cmd.args.iter().map(Value::str).collect();
-    let r = rt.load(&src, &chunk).and_then(|f| rt.run_main(f, &script_args));
+    let loaded = if lumen_common::aot::vm_image::is_vm_image(&src) {
+        rt.load_image(&src).map(|(f, _)| f)
+    } else {
+        rt.load(&src, &chunk)
+    };
+    let r = loaded.and_then(|f| rt.run_main(f, &script_args));
+    finish(&rt, r.map(drop))
+}
+
+/// Run an image (embedded in a standalone executable): `args[0]` is the program, the rest its
+/// arguments.
+pub fn run_image(image: &[u8], args: &[String]) -> i32 {
+    let mut rt = Runtime::new();
+    install_cli_extensions(&mut rt);
+    let arg0 = args.first().cloned().unwrap_or_default();
+    let rest = args.get(1..).unwrap_or_default();
+    set_arg_table(&mut rt, &arg0, rest);
+    let script_args: Vec<Value> = rest.iter().map(Value::str).collect();
+    let r = rt.load_image(image).and_then(|(f, _)| rt.run_main(f, &script_args));
     finish(&rt, r.map(drop))
 }
 

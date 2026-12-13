@@ -851,7 +851,7 @@ pub(super) fn on_throw<L: Lang>(lang: &mut L, th: &mut Thread<L>, exc: &L::Value
     if !lang.debug_slot().is_some_and(|s| s.hook.is_some() && s.trace & trace::EXCEPTION != 0) {
         return;
     }
-    let uncaught = th.catcher().is_none();
+    let Some(uncaught) = lang.throw_event(th, exc) else { return };
     let saved = th.frames.last().map(|f| f.pc);
     if let Some(f) = th.frames.last_mut() {
         f.pc = pc as u32;

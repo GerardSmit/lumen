@@ -47,7 +47,7 @@ impl Universe {
         if let Some(dir) = main.parent() {
             self.add_search_dir(dir.to_path_buf());
         }
-        if let Some(fw) = framework_dir(main) {
+        if let Some(fw) = crate::corelib::framework::locate(main) {
             self.add_search_dir(fw);
         }
     }
@@ -86,7 +86,12 @@ impl Universe {
         }
         let file = format!("{name}.dll");
         let found = self.search.iter().map(|d| d.join(&file)).find(|p| p.is_file());
-        match found.and_then(|p| self.load_file(&p).ok()) {
+        let loaded = found.and_then(|p| self.load_file(&p).ok());
+        let loaded = loaded.or_else(|| {
+            let facade = name != crate::corelib::framework::CORELIB && (name.starts_with("System.") || name == "netstandard" || name == "mscorlib");
+            facade.then(|| self.assembly_named(crate::corelib::framework::CORELIB)).flatten()
+        });
+        match loaded {
             Some(id) => {
                 self.by_name.insert(name.to_string(), id);
                 Some(id)
@@ -134,17 +139,25 @@ impl Universe {
         if let Some(rid) = a.find_type(namespace, name) {
             return Some(DefRef { asm, rid });
         }
-        let fwd = a.forwarder(namespace, name)?;
-        match fwd.table()? {
+        let forwarded = a.forwarder(namespace, name).and_then(|fwd| match fwd.table()? {
             TableId::AssemblyRef => {
                 let target = self.assembly_ref(asm, fwd.rid())?;
-                if target == asm {
-                    return None;
-                }
-                self.find_in(target, namespace, name)
+                (target != asm).then(|| self.find_in(target, namespace, name)).flatten()
             }
             _ => None,
+        });
+        forwarded.or_else(|| self.find_in_corelib(asm, namespace, name))
+    }
+
+    /// The type in `System.Private.CoreLib` when a reference assembly or facade (`System.Runtime`,
+    /// `netstandard`, or one whose forwarders ILLink removed) does not hold or forward it.
+    fn find_in_corelib(&mut self, from: AsmId, namespace: &str, name: &str) -> Option<DefRef> {
+        let core = self.assembly_named(crate::corelib::framework::CORELIB)?;
+        if core == from {
+            return None;
         }
+        let rid = self.get(core).find_type(namespace, name)?;
+        Some(DefRef { asm: core, rid })
     }
 }
 

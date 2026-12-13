@@ -51,16 +51,26 @@ collections/list_basic.cs skip not implemented yet (P1)
 collections/list_enumeration_modification.cs skip not implemented yet (P1)
 collections/queue_stack.cs skip not implemented yet (P1)
 collections/sorted_dictionary.cs skip not implemented yet (P1)
+corelib/math_fcalls.cs pass
+corelib/runtime_services.cs pass
 delegates/basic.cs skip not implemented yet (P1)
 delegates/begin_invoke_alternatives.cs skip not implemented yet (P1)
+delegates/closure_classes.cs pass
 delegates/closures.cs skip not implemented yet (P1)
 delegates/custom_delegate_types.cs skip not implemented yet (P1)
 delegates/events.cs skip not implemented yet (P1)
 delegates/func_composition.cs skip not implemented yet (P1)
+delegates/instance_and_virtual.cs pass
 delegates/lambda_forms.cs skip not implemented yet (P1)
 delegates/local_functions.cs skip not implemented yet (P1)
 delegates/method_groups_and_instance.cs skip not implemented yet (P1)
 delegates/multicast.cs skip not implemented yet (P1)
+delegates/static_method_groups.cs pass
+ehcore/catch_basic.cs pass
+ehcore/filter_locals.cs pass
+ehcore/finally_order.cs pass
+ehcore/rethrow_filter.cs pass
+ehcore/type_init.cs pass
 enums/attributes_names.cs skip not implemented yet (P1)
 enums/basic.cs skip not implemented yet (P1)
 enums/dictionary_keys.cs skip not implemented yet (P1)
@@ -69,16 +79,16 @@ enums/switch_and_arithmetic.cs skip not implemented yet (P1)
 enums/underlying_types.cs skip not implemented yet (P1)
 exceptions/aggregate_and_inner.cs skip not implemented yet (P1)
 exceptions/builtin_types.cs skip not implemented yet (P1)
-exceptions/checked_arith.cs skip not implemented yet (P1)
+exceptions/checked_arith.cs pass
 exceptions/custom_exceptions.cs skip not implemented yet (P1)
-exceptions/exception_in_ctor_and_property.cs skip not implemented yet (P1)
+exceptions/exception_in_ctor_and_property.cs pass
 exceptions/exception_properties.cs skip not implemented yet (P1)
 exceptions/filters.cs skip not implemented yet (P1)
 exceptions/finally_control_flow.cs skip not implemented yet (P1)
-exceptions/finally_order.cs skip not implemented yet (P1)
-exceptions/nested_try.cs skip not implemented yet (P1)
+exceptions/finally_order.cs pass
+exceptions/nested_try.cs pass
 exceptions/stack_unwinding_deep.cs skip not implemented yet (P1)
-exceptions/throw_expressions.cs skip not implemented yet (P1)
+exceptions/throw_expressions.cs pass
 game/behaviour_components.cs skip not implemented yet (P1)
 game/coroutines_iterators.cs skip not implemented yet (P1)
 game/deterministic_rng_loot.cs skip not implemented yet (P1)
@@ -93,6 +103,10 @@ game/vec_entities_update.cs skip not implemented yet (P1)
 generics/constraints.cs skip not implemented yet (P1)
 generics/covariance.cs skip not implemented yet (P1)
 generics/default_and_typeof.cs skip not implemented yet (P1)
+generics/ga_generic_math.cs pass
+generics/ga_methods.cs pass
+generics/ga_statics.cs pass
+generics/ga_typeof_fold.cs pass
 generics/generic_class.cs skip not implemented yet (P1)
 generics/generic_constraints_interfaces_mix.cs skip not implemented yet (P1)
 generics/generic_interface_dispatch.cs skip not implemented yet (P1)
@@ -101,12 +115,12 @@ generics/generic_methods.cs skip not implemented yet (P1)
 generics/generic_struct.cs skip not implemented yet (P1)
 generics/generic_virtual_methods.cs skip not implemented yet (P1)
 generics/static_abstract.cs skip not implemented yet (P1)
-generics/static_abstract_factory.cs skip not implemented yet (P1)
+generics/static_abstract_factory.cs pass
 generics/static_per_instantiation.cs skip not implemented yet (P1)
 interfaces/basic.cs skip not implemented yet (P1)
 interfaces/default_methods.cs skip not implemented yet (P1)
-interfaces/diamond_default.cs skip not implemented yet (P1)
-interfaces/explicit_impl.cs skip not implemented yet (P1)
+interfaces/diamond_default.cs pass
+interfaces/explicit_impl.cs pass
 interfaces/icomparable_sort.cs skip not implemented yet (P1)
 interfaces/idisposable_pattern.cs skip not implemented yet (P1)
 interfaces/ienumerable_custom.cs skip not implemented yet (P1)
@@ -138,7 +152,7 @@ objects/ctor_order.cs skip not implemented yet (P1)
 objects/finalizer_dispose.cs skip not implemented yet (P1)
 objects/generic_base_and_curiously_recurring.cs skip not implemented yet (P1)
 objects/inheritance_protected_base_calls.cs skip not implemented yet (P1)
-objects/new_slot_hiding.cs skip not implemented yet (P1)
+objects/new_slot_hiding.cs pass
 objects/null_handling.cs skip not implemented yet (P1)
 objects/object_initializers_and_this.cs skip not implemented yet (P1)
 objects/object_methods.cs skip not implemented yet (P1)
@@ -147,7 +161,7 @@ objects/properties.cs skip not implemented yet (P1)
 objects/sealed_override_tostring_formatting.cs skip not implemented yet (P1)
 objects/static_vs_instance.cs skip not implemented yet (P1)
 objects/type_tests.cs skip not implemented yet (P1)
-objects/virtual_dispatch.cs skip not implemented yet (P1)
+objects/virtual_dispatch.cs pass
 p0/arith_bitops.cs pass
 p0/arith_checked_ops.cs pass
 p0/arith_comparisons.cs pass

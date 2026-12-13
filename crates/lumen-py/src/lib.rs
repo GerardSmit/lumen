@@ -23,6 +23,7 @@ pub mod fmath;
 pub mod frozen;
 pub mod collect;
 pub mod heap;
+pub mod image;
 pub mod import;
 pub mod iter;
 pub mod jump;

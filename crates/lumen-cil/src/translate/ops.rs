@@ -4,10 +4,29 @@ use super::*;
 
 impl Translator<'_> {
     pub(super) fn run(&mut self) -> Result<()> {
-        self.prologue()?;
         let n = self.body.insns.len();
-        for i in 0..n {
+        let (first, end) = self.filter.unwrap_or((0, n));
+        if self.filter.is_none() {
+            self.prologue()?;
+        }
+        for i in first..end {
+            if self.skip > 0 {
+                self.skip -= 1;
+                self.pc_of[i] = self.b.pc();
+                self.emitted[i] = true;
+                continue;
+            }
+            if self.filter.is_none() && self.eh.in_filter(i) {
+                self.pc_of[i] = self.b.pc();
+                self.emitted[i] = true;
+                continue;
+            }
             let leader = self.leaders[i];
+            if self.g.plan.dead[i] {
+                self.pc_of[i] = self.b.pc();
+                self.emitted[i] = true;
+                continue;
+            }
             if leader {
                 if self.reachable {
                     self.flush()?;
@@ -30,10 +49,13 @@ impl Translator<'_> {
             }
             let ins = self.body.insns[i].clone();
             self.b.line(ins.first_offset);
+            if self.filter.is_none() {
+                self.emit_pushes(i)?;
+            }
             self.insn(i, &ins.instruction).map_err(|e| format!("{e} (IL_{:04x} {})", ins.instruction.offset, ins.instruction.opcode.name()))?;
         }
-        self.pc_of[n] = self.b.pc();
-        self.emitted[n] = true;
+        self.pc_of[end] = self.b.pc();
+        self.emitted[end] = true;
         if self.reachable {
             return Err("method falls off the end of its body".into());
         }
@@ -42,7 +64,30 @@ impl Translator<'_> {
             let pc = self.pc_of[target];
             self.b.patch(l, pc).map_err(|e| e.to_string())?;
         }
+        if self.filter.is_none() {
+            self.emit_stubs()?;
+        }
         Ok(())
+    }
+
+    pub(super) fn build_filters(&mut self, name: &str) -> Result<Vec<Value>> {
+        let mut out = Vec::new();
+        for (k, range) in self.eh.filter_ranges().into_iter().enumerate() {
+            let md = self.rt.ts.method(self.mid);
+            let (asm_id, rid) = (md.asm, md.rid);
+            let asm = self.rt.ts.universe.get(asm_id).clone();
+            let body = IlBody::decode(&asm, rid)?.ok_or("filter of a method without a body")?;
+            let fname = format!("{name}#filter{k}");
+            let mut t = Translator::new(&mut *self.rt, self.mid, asm_id, body, &fname, self.g.args.clone(), Some(range))?;
+            t.run()?;
+            if t.g.uses_ctx {
+                return Err(format!("filter of a shared instantiation: {NEEDS_EXACT}"));
+            }
+            let p = t.finish(&fname, Vec::new())?;
+            let v = self.rt.new_closure(Closure { proto: std::rc::Rc::new(p), upvals: Box::new([]) });
+            out.push(v);
+        }
+        Ok(out)
     }
 
     fn prologue(&mut self) -> Result<()> {
@@ -64,7 +109,8 @@ impl Translator<'_> {
         Ok(())
     }
 
-    pub(super) fn finish(mut self, name: &str) -> Result<lumen_vm::bytecode::Proto<Runtime>> {
+    pub(super) fn finish(mut self, name: &str, filters: Vec<Value>) -> Result<lumen_vm::bytecode::Proto<Runtime>> {
+        let eh = self.eh_tables(filters);
         let end = self.b.pc();
         for i in 0..self.nargs {
             let r = self.arg_reg(i)?;
@@ -75,8 +121,11 @@ impl Translator<'_> {
             self.b.local(&format!("local{i}"), r, 0, end, false);
         }
         self.b.reserve((self.w + 2 + self.max_window).min(255) as u8);
+        if self.g.uses_ctx {
+            self.b.upvals(1);
+        }
         let mid = self.mid;
-        self.b.finish(CilProto { method: mid }).map_err(|e| format!("{name}: {e}"))
+        self.b.finish(CilProto { method: mid, lookups: std::mem::take(&mut self.g.lookup_consts), eh }).map_err(|e| format!("{name}: {e}"))
     }
 
     fn load_arg(&mut self, i: usize) -> Result<()> {
@@ -122,7 +171,7 @@ impl Translator<'_> {
         self.label_state.entry(target).or_insert(k);
     }
 
-    fn jump(&mut self, i: usize, target: usize) -> Result<()> {
+    pub(super) fn jump(&mut self, i: usize, target: usize) -> Result<()> {
         self.note_target(target);
         let back = target <= i;
         let l = self.b.jump(if back { Op::JumpBack } else { Op::Jump }, 0);
@@ -223,20 +272,8 @@ impl Translator<'_> {
         self.cond_jump_truth(target, scratch, true)
     }
 
-    fn call(&mut self, token: cildec::Token) -> Result<()> {
-        let target = self.rt.ts.resolve_callee(self.asm, token)?;
-        let (sig, sig_asm, func) = match target {
-            CallTarget::Method(m) => {
-                let md = self.rt.ts.method(m);
-                (md.sig.clone(), md.asm, (format!("fn:{}", m.0), self.rt.method_value(m)))
-            }
-            CallTarget::Icall { key, sig } => {
-                let v = self.rt.icall_value(&key).ok_or_else(|| format!("missing internal call {key}"))?;
-                (sig, self.asm, (format!("icall:{key}"), v))
-            }
-        };
-        let n = sig.arg_count();
-        let ret = if sig.returns_value() { Some(kind_of(self.rt, sig_asm, &sig.ret)?) } else { None };
+    /// The call window of a call of `func` with the top `n` stack entries as arguments.
+    pub(super) fn emit_call(&mut self, n: usize, func: (String, Value), ret: Option<Kind>, dynamic: Option<u32>) -> Result<()> {
         let mut args = Vec::with_capacity(n);
         for _ in 0..n {
             args.push(self.pop()?.1);
@@ -244,7 +281,10 @@ impl Translator<'_> {
         args.reverse();
         self.max_window = self.max_window.max(n + 1);
         let w = self.reg(self.w)?;
-        self.load_const(w, func.0, func.1);
+        match dynamic {
+            Some(idx) => self.emit_lookup(w, idx),
+            None => self.load_const(w, func.0, func.1),
+        }
         for (j, r) in args.iter().enumerate() {
             let dst = self.reg(self.w + 1 + j)?;
             self.b.abc(Op::Move, dst, *r, 0);
@@ -258,18 +298,24 @@ impl Translator<'_> {
         Ok(())
     }
 
-    fn static_field(&mut self, token: cildec::Token) -> Result<(FieldId, Kind)> {
-        if token.table() != Some(TableId::Field) {
+    /// The static field a token names: its id (or the lookup index of one that depends on a
+    /// shared generic parameter), whether that is a lookup, and its kind.
+    fn static_field(&mut self, token: cildec::Token) -> Result<(u32, bool, Kind)> {
+        if !matches!(token.table(), Some(TableId::Field | TableId::MemberRef)) {
             return Err("fields of other assemblies are not supported yet (P1-1)".into());
         }
-        let f = self.rt.ts.field_from_def(self.asm, token.rid())?;
+        let f = self.rt.ts.resolve_field_token(self.asm, token, &self.g.args)?;
+        let dynamic = self.dynamic_field(f, token);
         let fd = self.rt.ts.field(f);
         if !fd.is_static() {
             return Err("instance fields are not supported yet (P1-1)".into());
         }
         let (asm, ty) = (fd.asm, fd.ty.clone());
         let kind = kind_of(self.rt, asm, &ty)?;
-        Ok((f, kind))
+        Ok(match dynamic {
+            Some(idx) => (self.lookup_const(idx), true, kind),
+            None => (f.0, false, kind),
+        })
     }
 
     fn insn(&mut self, i: usize, ins: &Instruction) -> Result<()> {
@@ -280,6 +326,9 @@ impl Translator<'_> {
                 _ => Err("missing variable operand".to_string()),
             }
         };
+        if self.apply_fold(i, ins)? {
+            return Ok(());
+        }
         match ins.opcode {
             Nop | Break => {}
             Ldarg0 => self.load_arg(0)?,
@@ -360,8 +409,9 @@ impl Translator<'_> {
                 let Operand::String(t) = ins.operand else { return Err("bad ldstr operand".into()) };
                 let asm = self.rt.ts.universe.get(self.asm).clone();
                 let s = asm.user_string(t);
+                let v = self.rt.intern(&s).map_err(|_| "System.String is not available".to_string())?;
                 let r = self.push_slot(Kind::Ref)?;
-                self.load_const(r, format!("str:{s}"), Value::string(s));
+                self.load_const(r, format!("str:{s}"), v);
             }
             Dup => {
                 let top = *self.stack.last().ok_or("dup on an empty stack")?;
@@ -377,9 +427,16 @@ impl Translator<'_> {
             Pop => {
                 self.pop()?;
             }
+            Call | Callvirt if self.body.insns[i].prefixes.constrained.is_some() => {
+                let Operand::Method(t) = ins.operand else { return Err("bad call operand".into()) };
+                let c = self.body.insns[i].prefixes.constrained.unwrap_or(t);
+                self.constrained_call(t, c)?
+            }
             Call => {
                 let Operand::Method(t) = ins.operand else { return Err("bad call operand".into()) };
-                self.call(t)?
+                if !self.p15_call(i, t)? {
+                    self.call_site(t, super::objects::CallMode::Call)?
+                }
             }
             Ret => {
                 if self.returns {
@@ -489,18 +546,31 @@ impl Translator<'_> {
             ConvOvfUUn => self.convert(conv::U | conv::OVF | conv::UN, Kind::NI)?,
             Ldsfld => {
                 let Operand::Field(t) = ins.operand else { return Err("bad ldsfld operand".into()) };
-                let (f, kind) = self.static_field(t)?;
+                let (f, dynamic, kind) = self.static_field(t)?;
                 let r = self.push_slot(kind)?;
-                self.ext2(extops::LDSFLD, r, 0, 0, f.0);
+                self.ext2(if dynamic { crate::generics::GLDSFLD } else { extops::LDSFLD }, r, 0, 0, f);
             }
             Stsfld => {
                 let Operand::Field(t) = ins.operand else { return Err("bad stsfld operand".into()) };
-                let (f, _) = self.static_field(t)?;
+                let (f, dynamic, _) = self.static_field(t)?;
                 let (_e, r) = self.pop()?;
-                self.ext2(extops::STSFLD, r, 0, 0, f.0);
+                self.ext2(if dynamic { crate::generics::GSTSFLD } else { extops::STSFLD }, r, 0, 0, f);
                 self.last_def = None;
             }
-            other => return Err(format!("IL opcode {} is not supported yet", other.name())),
+            Leave | LeaveS => {
+                let t = self.branch_target(ins)?;
+                self.leave(i, t)?
+            }
+            Endfinally => self.endfinally(i)?,
+            Endfilter => self.endfilter()?,
+            Throw => self.throw()?,
+            Rethrow => self.rethrow(i)?,
+            Ldftn | Ldvirtftn | Newobj | Callvirt if self.p15(ins)? => {}
+            other => {
+                if !self.object_insn(i, ins)? {
+                    return Err(format!("IL opcode {} is not supported yet", other.name()));
+                }
+            }
         }
         Ok(())
     }

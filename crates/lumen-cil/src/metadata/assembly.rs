@@ -32,6 +32,24 @@ pub fn parse_method_sig(bytes: &[u8]) -> Result<MethodSignature> {
     Ok(MethodSignature::from_cildec(&m))
 }
 
+/// A generic parameter declaration (`GenericParam` row with its constraints).
+#[derive(Clone, Debug)]
+pub struct GenericParamInfo {
+    pub number: u32,
+    pub flags: u16,
+    pub name: &'static str,
+    pub constraints: Vec<Token>,
+}
+
+impl GenericParamInfo {
+    pub const VARIANCE_MASK: u16 = 0x0003;
+    pub const COVARIANT: u16 = 0x0001;
+    pub const CONTRAVARIANT: u16 = 0x0002;
+    pub const REFERENCE_TYPE: u16 = 0x0004;
+    pub const VALUE_TYPE: u16 = 0x0008;
+    pub const DEFAULT_CTOR: u16 = 0x0010;
+}
+
 pub struct Assembly {
     pub id: AsmId,
     pub name: String,
@@ -41,6 +59,7 @@ pub struct Assembly {
     by_name: OnceCell<HashMap<(&'static str, &'static str), u32>>,
     nested: OnceCell<(HashMap<u32, u32>, HashMap<(u32, &'static str), u32>)>,
     forwarders: OnceCell<HashMap<(&'static str, &'static str), Token>>,
+    pub(super) objects: OnceCell<super::objects::ObjIndex>,
 }
 
 /// A `TypeRef` row, decoded.
@@ -77,6 +96,7 @@ impl Assembly {
             by_name: OnceCell::new(),
             nested: OnceCell::new(),
             forwarders: OnceCell::new(),
+            objects: OnceCell::new(),
         })
     }
 
@@ -215,8 +235,37 @@ impl Assembly {
         self.md.tables().method_def(rid).map_err(err("MethodDef"))
     }
 
+    /// The `(module, entry point)` of a P/Invoke method (`[DllImport]`, and CoreLib's
+    /// `[LibraryImport]` QCalls, whose module is `QCall`).
+    pub fn pinvoke(&self, rid: u32) -> Option<(&'static str, &'static str)> {
+        let map = self.md.tables().impl_map_of(Token::new(TableId::MethodDef, rid)).ok()??;
+        let module = self.md.tables().module_ref(map.import_scope.get()).ok()?;
+        Some((self.str(module.name), self.str(map.import_name)))
+    }
+
+    /// Attributes of a `TypeDef`.
+    pub fn type_flags(&self, rid: u32) -> u32 {
+        self.type_def(rid).map(|r| r.flags).unwrap_or(0)
+    }
+
     pub fn method_name(&self, rid: u32) -> &'static str {
         self.method_def(rid).map(|r| self.str(r.name)).unwrap_or("?")
+    }
+
+    /// The names of the parameters of `MethodDef` `rid` by 1-based position (0 is the return
+    /// value); a parameter without a `Param` row has no entry.
+    pub fn param_names(&self, rid: u32) -> Vec<(u16, &'static str)> {
+        let Ok(row) = self.method_def(rid) else { return Vec::new() };
+        let start = row.param_list.get();
+        let end = if rid < self.method_count() {
+            self.method_def(rid + 1).map(|r| r.param_list.get()).unwrap_or(start)
+        } else {
+            self.rows::<cildec::tables::ParamRow>(TableId::Param) + 1
+        };
+        (start..end.max(start))
+            .filter_map(|p| self.md.tables().param(p).ok())
+            .map(|p| (p.sequence, self.str(p.name)))
+            .collect()
     }
 
     /// The type that declares `MethodDef` `rid`.
@@ -294,6 +343,26 @@ impl Assembly {
 
     pub fn user_string(&self, token: cildec::UserStringToken) -> String {
         self.md.user_strings().get(token).map(|s| s.to_string_lossy()).unwrap_or_default()
+    }
+
+    // ---- generics ---------------------------------------------------------------------------
+
+    /// The generic parameters a TypeDef or MethodDef token declares, in order.
+    pub fn generic_params(&self, owner: Token) -> Vec<GenericParamInfo> {
+        let tables = self.md.tables();
+        let Ok(rids) = tables.generic_params(owner) else { return Vec::new() };
+        rids.into_iter()
+            .filter_map(|rid| {
+                let row = tables.generic_param(rid).ok()?;
+                let constraints = tables
+                    .generic_param_constraints(cildec::Rid::<cildec::marker::GenericParam>::new(rid))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|c| tables.generic_param_constraint(c).ok().map(|r| r.constraint))
+                    .collect();
+                Some(GenericParamInfo { number: row.number as u32, flags: row.flags, name: self.str(row.name), constraints })
+            })
+            .collect()
     }
 
     // ---- references -------------------------------------------------------------------------
