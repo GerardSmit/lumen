@@ -399,7 +399,7 @@ impl Translator<'_> {
                 let v = self.rt.type_object(t).map_err(|_| "System.Type is not available".to_string())?;
                 let r = self.push_slot(Kind::Ref)?;
                 self.load_const(r, format!("type:{}", t.0), v);
-                self.skip_next = i + 1;
+                self.skip = 1;
                 Ok(())
             }
             (Some(TableId::Field), Some("InitializeArray")) => {
@@ -407,7 +407,7 @@ impl Translator<'_> {
                 let (_e, r) = self.pop()?;
                 self.ext2(extops::INITARR, r, 0, 0, f.0);
                 self.last_def = None;
-                self.skip_next = i + 1;
+                self.skip = 1;
                 Ok(())
             }
             _ => Err("ldtoken is only supported as typeof(T) and array data (P1-2)".into()),

@@ -98,6 +98,11 @@ pub struct Emitter<'a> {
     traps: Option<&'a TrapConfig>,
     pub a: Asm,
     blocks: Vec<Label>,
+    /// Where a branch to each block really goes: through blocks that hold nothing but a jump
+    /// without arguments (split critical edges, emptied blocks) to the first that does more.
+    fwd: Vec<usize>,
+    /// The block emitted after the current one (fallthrough target).
+    next: usize,
     trap_labels: Vec<(u32, Label)>,
     consts: Vec<(u64, u64, Label)>,
     tables: Vec<(Label, Vec<usize>)>,
@@ -126,6 +131,32 @@ impl<'a> Emitter<'a> {
     ) -> Emitter<'a> {
         let mut a = Asm::new(short);
         let blocks = (0..code.blocks.len()).map(|_| a.new_label()).collect();
+        let hop = |b: usize| {
+            let vb = &code.blocks[b];
+            match &code.insts[vb.start..vb.end] {
+                [MInst::Jmp { target, args }] if args.is_empty() && vb.params.is_empty() => {
+                    Some(*target)
+                }
+                _ => None,
+            }
+        };
+        let fwd = (0..code.blocks.len())
+            .map(|b| {
+                let mut t = b;
+                for _ in 0..code.blocks.len() {
+                    match hop(t) {
+                        Some(n) if n != b => t = n,
+                        _ => break,
+                    }
+                }
+                // A cycle of empty blocks (an empty infinite loop) stays as it is.
+                if hop(t).is_some() {
+                    b
+                } else {
+                    t
+                }
+            })
+            .collect();
         Emitter {
             code,
             alloc,
@@ -134,6 +165,8 @@ impl<'a> Emitter<'a> {
             traps,
             a,
             blocks,
+            fwd,
+            next: 0,
             trap_labels: Vec::new(),
             consts: Vec::new(),
             tables: Vec::new(),
@@ -350,8 +383,17 @@ impl<'a> Emitter<'a> {
         mut self,
     ) -> Result<(Vec<u8>, Vec<bool>, Vec<Reloc>, Vec<Reloc>, Vec<u8>, Vec<u8>), String> {
         self.prologue();
-        for bi in 0..self.code.blocks.len() {
+        let nb = self.code.blocks.len();
+        // Forwarding blocks emit nothing: every branch to one goes to its destination, and a
+        // block falls through only into the next block that is emitted.
+        let skip: Vec<bool> = (0..nb).map(|b| b != 0 && self.fwd[b] != b).collect();
+        for bi in 0..nb {
             let l = self.blocks[bi];
+            if skip[bi] {
+                self.a.bind(l);
+                continue;
+            }
+            self.next = (bi + 1..nb).find(|&b| !skip[b]).unwrap_or(nb);
             if self.alignment > 1
                 && self.code.blocks.iter().enumerate().any(|(from, block)| {
                     from >= bi
@@ -372,7 +414,14 @@ impl<'a> Emitter<'a> {
             let b = &self.code.blocks[bi];
             for i in b.start..b.end {
                 let inst = &self.code.insts[i];
+                let alloc = self.alloc;
+                let saves = match alloc.call_saves.binary_search_by_key(&(i as u32), |s| s.0) {
+                    Ok(k) => &alloc.call_saves[k].1[..],
+                    Err(_) => &[],
+                };
+                self.save_regs(saves, true);
                 self.inst(inst, bi)?;
+                self.save_regs(saves, false);
             }
         }
         // Out-of-line trap stubs: unwind to the entry trampoline with the trap code.
@@ -391,7 +440,7 @@ impl<'a> Emitter<'a> {
             self.a.align(4, 0xcc);
             self.a.bind(table);
             for t in targets {
-                let tl = self.blocks[t];
+                let tl = self.blocks[self.fwd[t]];
                 self.a.table_entry(tl, table);
             }
         }
@@ -508,6 +557,19 @@ impl<'a> Emitter<'a> {
         self.cfi.reset();
     }
 
+    /// Store (store) or reload the registers a cold call saves, in the call save area.
+    fn save_regs(&mut self, regs: &[PReg], store: bool) {
+        for (k, r) in regs.iter().enumerate() {
+            let slot = self.frame.slot(self.alloc.save_slots + k as u32);
+            match (r.class, store) {
+                (RegClass::Int, true) => self.a.mov_store(true, r.hw, slot),
+                (RegClass::Int, false) => self.a.mov_load(true, r.hw, slot),
+                (RegClass::Float, true) => self.a.op(0xf2, false, &[0x0f, 0x11], r.hw, slot, false, 0),
+                (RegClass::Float, false) => self.a.op(0xf2, false, &[0x0f, 0x10], r.hw, slot, false, 0),
+            }
+        }
+    }
+
     fn inst(&mut self, inst: &MInst, bi: usize) -> Result<(), String> {
         if let MInst::Store {
             kind,
@@ -549,7 +611,17 @@ impl<'a> Emitter<'a> {
             } => {
                 let d = self.r(*dst);
                 let rm = self.rm(*src);
-                if *opcode > 0xff {
+                if *opcode & super::inst::PACKED_PS != 0 {
+                    self.a.op(
+                        0,
+                        false,
+                        &[0x0f, *opcode as u8],
+                        d,
+                        rm,
+                        false,
+                        usize::from(imm.is_some()),
+                    );
+                } else if *opcode > 0xff {
                     self.a.op(
                         0x66,
                         false,
@@ -671,6 +743,10 @@ impl<'a> Emitter<'a> {
             MInst::Test { size, a, b } => {
                 let (ra, rb) = (self.r(*a), self.r(*b));
                 self.a.op(0, size.w(), &[0x85], rb, RM::Reg(ra), false, 0);
+            }
+            MInst::Bt { size, base, bit } => {
+                let (rb, ri) = (self.r(*base), self.r(*bit));
+                self.a.op(0, size.w(), &[0x0f, 0xa3], ri, RM::Reg(rb), false, 0);
             }
             MInst::Imul { size, dst, src } => {
                 let d = self.r(*dst);
@@ -873,6 +949,15 @@ impl<'a> Emitter<'a> {
                 let (s, d) = (self.loc(*src), self.loc(*dst));
                 self.move_loc(s, d, RegClass::Float);
             }
+            MInst::VConst { dst, lo, hi } => {
+                let d = self.r(*dst);
+                if *lo == 0 && *hi == 0 {
+                    self.xorps(d, d);
+                } else {
+                    let l = self.constant(*lo, *hi);
+                    self.a.op(0, false, &[0x0f, 0x10], d, RM::Rip(l), false, 0); // movups
+                }
+            }
             MInst::XmmConst { double, dst, bits } => {
                 let d = self.r(*dst);
                 if *bits == 0 {
@@ -893,6 +978,16 @@ impl<'a> Emitter<'a> {
                 let d = self.r(*dst);
                 let rm = self.rm(*src);
                 self.sse(*double, *op as u8, d, rm);
+            }
+            MInst::XmmAluConst {
+                op,
+                double,
+                dst,
+                bits,
+            } => {
+                let d = self.r(*dst);
+                let l = self.constant(*bits, 0);
+                self.sse(*double, *op as u8, d, RM::Rip(l));
             }
             MInst::XmmSqrt { double, dst, src } => {
                 let d = self.r(*dst);
@@ -1069,8 +1164,9 @@ impl<'a> Emitter<'a> {
                     })
                     .collect();
                 self.parallel(moves);
-                if *target != bi + 1 {
-                    let l = self.blocks[*target];
+                let ti = self.fwd[*target];
+                if ti != self.next {
+                    let l = self.blocks[ti];
                     self.a.jmp(l);
                 }
             }
@@ -1079,19 +1175,25 @@ impl<'a> Emitter<'a> {
                 taken,
                 not_taken,
             } => {
-                let (t, n) = (self.blocks[*taken], self.blocks[*not_taken]);
-                if taken == not_taken {
-                    if *taken != bi + 1 {
+                let next = self.next;
+                let (ti, ni) = (self.fwd[*taken], self.fwd[*not_taken]);
+                let (t, n) = (self.blocks[ti], self.blocks[ni]);
+                if ti == ni {
+                    if ti != next {
                         self.a.jmp(t);
                     }
-                } else if *not_taken == bi + 1 {
+                } else if ni == next {
                     self.jcc_to(*cc, t);
-                } else if *taken == bi + 1 {
+                } else if ti == next {
                     self.jcc_to(cc.invert(), n);
                 } else {
                     self.jcc_to(*cc, t);
                     self.a.jmp(n);
                 }
+            }
+            MInst::JccTo { cc, target } => {
+                let l = self.blocks[self.fwd[*target]];
+                self.jcc_to(*cc, l);
             }
             MInst::BrTable {
                 index,
@@ -1100,7 +1202,7 @@ impl<'a> Emitter<'a> {
             } => {
                 let i = self.r(*index);
                 self.a.alu_imm(false, 7, RM::Reg(i), targets.len() as i32);
-                let dl = self.blocks[*default];
+                let dl = self.blocks[self.fwd[*default]];
                 self.a.jcc(CC::AE.code(), dl);
                 let table = self.a.new_label();
                 // lea r11, [rip + table]; movsxd r10, [r11 + i*4]; add r10, r11; jmp r10

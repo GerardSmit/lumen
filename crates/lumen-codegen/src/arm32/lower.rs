@@ -294,6 +294,7 @@ pub fn lower(
             end: l.vc.insts.len(),
             succs: vec![1],
             loop_depth: 0,
+            cold: false,
         });
     }
 
@@ -317,6 +318,7 @@ pub fn lower(
             end: l.vc.insts.len(),
             succs,
             loop_depth: cfg.loop_depth[b.index()],
+            cold: false,
         });
     }
 
@@ -968,7 +970,11 @@ impl Lower<'_> {
         }
         match data {
             InstData::Prefetch { .. } => {}
-            InstData::Vzero | InstData::VectorBinary { .. } => {
+            InstData::Vzero
+            | InstData::VectorBinary { .. }
+            | InstData::Vconst { .. }
+            | InstData::Vsplat { .. }
+            | InstData::Vextract { .. } => {
                 return Err("arm32: vectors are unsupported".into())
             }
             InstData::SymbolAddr { .. } => {

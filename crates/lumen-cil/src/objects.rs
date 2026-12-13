@@ -109,6 +109,20 @@ pub fn field_parts(aux: u32) -> (usize, Store, bool) {
     ((aux & 0x3f_ffff) as usize, Store::from_u8(((aux >> 22) & 0xf) as u8), aux & FIELD_FROM_PTR != 0)
 }
 
+/// Read the field `aux` ([`field_aux`]) of the object `g`.
+pub fn read_field(g: &Gc<Obj>, aux: u32) -> Value {
+    let (off, st, _) = field_parts(aux);
+    // SAFETY: `aux` came from the layout of the object's type.
+    unsafe { load((payload(g).ref_addr() + off) as *const u8, st) }
+}
+
+/// Write the field `aux` ([`field_aux`]) of the object `g`.
+pub fn write_field(g: &Gc<Obj>, aux: u32, v: &Value) {
+    let (off, st, _) = field_parts(aux);
+    // SAFETY: as for `read_field`.
+    unsafe { store((payload(g).ref_addr() + off) as *mut u8, st, v) }
+}
+
 /// The object a stack value refers to, if it is a managed object.
 #[inline(always)]
 pub fn obj_of(v: &Value) -> Option<&Obj> {
@@ -178,6 +192,20 @@ impl Runtime {
     }
 
     /// A zeroed array of element type `elem` (single-dimensional, created on demand).
+    /// An `object[]` holding `items`.
+    pub fn new_object_array(&mut self, items: &[Value]) -> R<Value> {
+        let object = self.ts.known_type("System.Object");
+        let object = self.lift(object)?;
+        let arr = self.new_array_of(object, items.len() as i64)?;
+        if let Some(o) = obj_of(&arr) {
+            for (i, v) in items.iter().enumerate() {
+                // SAFETY: `i < len` and the elements are references.
+                unsafe { store(o.body().add(i * 8), Store::Ref, v) };
+            }
+        }
+        Ok(arr)
+    }
+
     pub fn new_array_of(&mut self, elem: TypeId, len: i64) -> R<Value> {
         let r = self.ts.array_type(elem, 0);
         let t = self.lift(r)?;

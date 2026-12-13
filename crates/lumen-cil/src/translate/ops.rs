@@ -7,13 +7,13 @@ impl Translator<'_> {
         self.prologue()?;
         let n = self.body.insns.len();
         for i in 0..n {
-            let leader = self.leaders[i];
-            if i == self.skip_next {
-                self.skip_next = usize::MAX;
+            if self.skip > 0 {
+                self.skip -= 1;
                 self.pc_of[i] = self.b.pc();
                 self.emitted[i] = true;
                 continue;
             }
+            let leader = self.leaders[i];
             if leader {
                 if self.reachable {
                     self.flush()?;
@@ -229,6 +229,29 @@ impl Translator<'_> {
         self.cond_jump_truth(target, scratch, true)
     }
 
+    /// The call window of a call of `func` with the top `n` stack entries as arguments.
+    pub(super) fn emit_call(&mut self, n: usize, func: (String, Value), ret: Option<Kind>) -> Result<()> {
+        let mut args = Vec::with_capacity(n);
+        for _ in 0..n {
+            args.push(self.pop()?.1);
+        }
+        args.reverse();
+        self.max_window = self.max_window.max(n + 1);
+        let w = self.reg(self.w)?;
+        self.load_const(w, func.0, func.1);
+        for (j, r) in args.iter().enumerate() {
+            let dst = self.reg(self.w + 1 + j)?;
+            self.b.abc(Op::Move, dst, *r, 0);
+        }
+        self.b.abc(Op::Call, w, (n + 1) as u8, ret.is_some() as u8 + 1);
+        self.last_def = None;
+        if let Some(k) = ret {
+            let dst = self.push_slot(k)?;
+            self.mov(dst, w);
+        }
+        Ok(())
+    }
+
     fn static_field(&mut self, token: cildec::Token) -> Result<(FieldId, Kind)> {
         let f = self.rt.ts.field_from_token(self.asm, token)?;
         let fd = self.rt.ts.field(f);
@@ -348,7 +371,9 @@ impl Translator<'_> {
             }
             Call => {
                 let Operand::Method(t) = ins.operand else { return Err("bad call operand".into()) };
-                self.call_site(t, super::objects::CallMode::Call)?
+                if !self.p15_call(i, t)? {
+                    self.call_site(t, super::objects::CallMode::Call)?
+                }
             }
             Ret => {
                 if self.returns {
@@ -469,6 +494,7 @@ impl Translator<'_> {
                 self.ext2(extops::STSFLD, r, 0, 0, f.0);
                 self.last_def = None;
             }
+            Ldftn | Ldvirtftn | Newobj | Callvirt if self.p15(ins)? => {}
             other => {
                 if !self.object_insn(i, ins)? {
                     return Err(format!("IL opcode {} is not supported yet", other.name()));

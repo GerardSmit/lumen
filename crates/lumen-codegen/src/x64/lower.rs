@@ -156,6 +156,29 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
         }
     }
     let mut sunk = vec![false; nv];
+    // An overflow flag consumed by the next instruction that emits code: the arithmetic is
+    // emitted at the consumer, which tests OF directly (`add; jo`).
+    for &b in &cfg.rpo {
+        let insts = &f.blocks[b.index()].insts;
+        for (k, &i) in insts.iter().enumerate() {
+            if !matches!(f.inst(i), InstData::CheckedBinary { .. }) {
+                continue;
+            }
+            let flag = f.results(i)[1];
+            let next = insts[k + 1..].iter().copied().find(|&n| {
+                !matches!(
+                    f.inst(n),
+                    InstData::Iconst { .. } | InstData::F32const { .. } | InstData::F64const { .. }
+                )
+            });
+            if uses[flag.index()] == 1
+                && next.is_some_and(|n| matches!(f.inst(n),
+                    InstData::Brif { cond, .. } | InstData::TrapIf { cond, .. } if *cond == flag))
+            {
+                sunk[flag.index()] = true;
+            }
+        }
+    }
     for &b in &cfg.rpo {
         for &i in &f.blocks[b.index()].insts {
             let [r] = f.results(i) else { continue };
@@ -179,6 +202,30 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
             sunk[r.index()] = ok;
         }
     }
+    // A branch on `a | b` or `a & b` of two compares tests and branches twice instead of
+    // materializing both (see the `Brif` lowering).
+    for &b in &cfg.rpo {
+        let Some(t) = f.terminator(b) else { continue };
+        let InstData::Brif { cond, .. } = *f.inst(t) else { continue };
+        if let Some([x, y]) = two_compares(f, cond, &uses, &inst_block, b) {
+            sunk[cond.index()] = true;
+            sunk[x.index()] = true;
+            sunk[y.index()] = true;
+        }
+    }
+    // `((k >> s) & 1) ==/!= 0` feeding a sunk compare becomes `bt k, s` (see `bit_test`).
+    for &b in &cfg.rpo {
+        for &i in &f.blocks[b.index()].insts {
+            let [r] = f.results(i) else { continue };
+            if !sunk[r.index()] {
+                continue;
+            }
+            if let Some((band, shift)) = bit_test_parts(f, i, &uses, &inst_block, b) {
+                sunk[band.index()] = true;
+                sunk[shift.index()] = true;
+            }
+        }
+    }
 
     let entry = f.entry();
     let pre_entry = !cfg.preds[entry.index()].is_empty();
@@ -195,6 +242,13 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
                 .collect(),
         ),
     );
+    // Slow paths: their calls save live caller-saved registers instead of keeping values out of
+    // them (16-byte vectors would need wider save slots, so not with vectors).
+    let cold = if f.values.iter().any(|v| v.ty == Type::V128) {
+        vec![false; f.blocks.len()]
+    } else {
+        crate::cfg::marked_cold(f, cfg, &order)
+    };
     let mut bmap = vec![usize::MAX; f.blocks.len()];
     for (i, &b) in order.iter().enumerate() {
         bmap[b.index()] = i + pre_entry as usize;
@@ -229,6 +283,7 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
             end: l.vc.insts.len(),
             succs: vec![1],
             loop_depth: 0,
+            cold: false,
         });
     }
 
@@ -252,6 +307,7 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
             end: l.vc.insts.len(),
             succs,
             loop_depth: cfg.loop_depth[b.index()],
+            cold: cold[b.index()],
         });
     }
 
@@ -260,6 +316,87 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
         outgoing: l.outgoing,
         has_traps: l.has_traps,
     })
+}
+
+/// The two single-use compares `cond = x & y` / `x | y` combines, all in block `b`.
+fn two_compares(
+    f: &Function,
+    cond: Value,
+    uses: &[u32],
+    inst_block: &[Option<Block>],
+    b: Block,
+) -> Option<[Value; 2]> {
+    let local = |v: Value| match f.values[v.index()].def {
+        ValueDef::Result(i, 0) if uses[v.index()] == 1 && inst_block[i.index()] == Some(b) => {
+            Some(f.inst(i))
+        }
+        _ => None,
+    };
+    let InstData::Binary {
+        op: BinaryOp::Band | BinaryOp::Bor,
+        args: [x, y],
+    } = *local(cond)?
+    else {
+        return None;
+    };
+    let is_cmp = |v: Value| {
+        matches!(
+            local(v),
+            Some(InstData::IntCmp { .. } | InstData::FloatCmp { .. })
+        )
+    };
+    (x != y && is_cmp(x) && is_cmp(y)).then_some([x, y])
+}
+
+/// The single-use `band = shift & 1` and `shift = k >> s` (Ushr) of a compare `cmp` of the
+/// form `band ==/!= 0`, all in block `b`: the values a `bt` replaces.
+fn bit_test_parts(
+    f: &Function,
+    cmp: Inst,
+    uses: &[u32],
+    inst_block: &[Option<Block>],
+    b: Block,
+) -> Option<(Value, Value)> {
+    let InstData::IntCmp {
+        cc: IntCC::Eq | IntCC::Ne,
+        args: [x, zero],
+    } = *f.inst(cmp)
+    else {
+        return None;
+    };
+    let def = |v: Value| match f.values[v.index()].def {
+        ValueDef::Result(i, 0) if uses[v.index()] == 1 && inst_block[i.index()] == Some(b) => {
+            Some(f.inst(i))
+        }
+        _ => None,
+    };
+    let is_const = |v: Value, k: i64| {
+        matches!(f.values[v.index()].def, ValueDef::Result(i, 0)
+            if matches!(f.inst(i), InstData::Iconst { imm, .. } if *imm == k))
+    };
+    if !is_const(zero, 0) {
+        return None;
+    }
+    let InstData::Binary {
+        op: BinaryOp::Band,
+        args: [l, r],
+    } = *def(x)?
+    else {
+        return None;
+    };
+    let shift = if is_const(r, 1) {
+        l
+    } else if is_const(l, 1) {
+        r
+    } else {
+        return None;
+    };
+    match def(shift)? {
+        InstData::Binary {
+            op: BinaryOp::Ushr, ..
+        } => Some((x, shift)),
+        _ => None,
+    }
 }
 
 /// Loop rotation by layout: a loop header that ends in a conditional branch moves to just after
@@ -274,10 +411,21 @@ fn rotate_loops(f: &Function, cfg: &Cfg, mut order: Vec<Block>) -> Vec<Block> {
         f.terminator(b)
             .is_some_and(|t| matches!(f.inst(t), InstData::Jump { dest } if dest.block == h))
     };
+    // A header that only jumps on to its sole successor's test (the test block has no other
+    // predecessor) rotates together with that block.
+    let test_of = |h: Block| -> Option<Block> {
+        if is_brif(h) {
+            return Some(h);
+        }
+        let t = f.terminator(h)?;
+        let InstData::Jump { dest } = f.inst(t) else { return None };
+        let next = dest.block;
+        (next != h && cfg.preds[next.index()] == [h] && is_brif(next)).then_some(next)
+    };
     let headers: Vec<Block> = order
         .iter()
         .copied()
-        .filter(|&h| h != f.entry() && is_brif(h))
+        .filter(|&h| h != f.entry() && test_of(h).is_some())
         .collect();
     for h in headers {
         let pos = |order: &[Block], b: Block| order.iter().position(|&x| x == b);
@@ -297,8 +445,20 @@ fn rotate_loops(f: &Function, cfg: &Cfg, mut order: Vec<Block>) -> Vec<Block> {
         if lp <= hp || !is_jump_to(l, h) {
             continue;
         }
+        let test = test_of(h).expect("rotation candidate");
+        if test == h {
+            order.remove(hp);
+            order.insert(lp, h);
+            continue;
+        }
+        // The pair moves only when the test block directly follows the header.
+        if pos(&order, test) != Some(hp + 1) || lp <= hp + 1 {
+            continue;
+        }
+        order.remove(hp + 1);
         order.remove(hp);
-        order.insert(lp, h);
+        order.insert(lp - 1, h);
+        order.insert(lp, test);
     }
     order
 }
@@ -444,6 +604,18 @@ impl Lower<'_> {
 
     fn int_cmp(&mut self, cc: IntCC, a: Value, b: Value) -> CC {
         let size = size_of(self.ty(a));
+        if self.sunk[a.index()] {
+            // `((k >> s) & 1) cc 0`, with `a` and the shift sunk by `bit_test_parts`.
+            if let Some(InstData::Binary { args: [l, r], .. }) = self.def(a).cloned() {
+                let shift = if self.iconst(r) == Some(1) { l } else { r };
+                if let Some(InstData::Binary { args: [k, s], .. }) = self.def(shift).cloned() {
+                    let base = self.use_val(k);
+                    let bit = self.use_val(s);
+                    self.push(MInst::Bt { size, base, bit });
+                    return if cc == IntCC::Ne { CC::B } else { CC::AE };
+                }
+            }
+        }
         if self.imm(b, size) == Some(0) {
             let r = self.use_val(a);
             self.push(MInst::Test { size, a: r, b: r });
@@ -498,8 +670,38 @@ impl Lower<'_> {
 
     /// Set the flags for `cond != 0` and return the condition to test. Nothing that clobbers
     /// flags may be emitted between this and the consumer.
+    /// `result = args[0] op args[1]`, leaving OF set on signed overflow.
+    fn checked(&mut self, op: CheckedOp, args: [Value; 2], result: Value) {
+        let size = size_of(self.ty(args[0]));
+        let dst = self.vreg(result);
+        if op == CheckedOp::ImulOv {
+            let src = self.use_val(args[1]);
+            self.copy_into(dst, args[0]);
+            self.push(MInst::Imul { size, dst, src });
+            return;
+        }
+        let src = self.reg_imm(args[1], size);
+        self.copy_into(dst, args[0]);
+        self.push(MInst::Alu {
+            op: if op == CheckedOp::IaddOv {
+                AluOp::Add
+            } else {
+                AluOp::Sub
+            },
+            size,
+            dst,
+            src,
+        });
+    }
+
     fn cond(&mut self, cond: Value) -> CC {
         if self.sunk[cond.index()] {
+            if let ValueDef::Result(i, 1) = self.f.values[cond.index()].def {
+                if let InstData::CheckedBinary { op, args } = *self.f.inst(i) {
+                    self.checked(op, args, self.f.results(i)[0]);
+                    return CC::O;
+                }
+            }
             match self.def(cond).cloned() {
                 Some(InstData::IntCmp { cc, args }) => return self.int_cmp(cc, args[0], args[1]),
                 Some(InstData::FloatCmp { cc, args }) => {
@@ -621,6 +823,59 @@ impl Lower<'_> {
             InstData::VectorBinary { op, args } => {
                 self.vector(*op, args[0], args[1], res[0]);
             }
+            InstData::Vconst { lo, hi } => {
+                let dst = self.vreg(res[0]);
+                self.push(MInst::VConst { dst, lo: *lo, hi: *hi });
+            }
+            InstData::Vsplat { lane, arg } => {
+                let dst = self.vreg(res[0]);
+                let src = self.use_val(*arg);
+                let value = self.fresh(Type::V128);
+                match lane {
+                    Lane::I32 => self.push(MInst::GprToXmm {
+                        size: Size::S32,
+                        dst: value,
+                        src,
+                    }),
+                    _ => self.push(MInst::XmmMov {
+                        double: true,
+                        dst: value,
+                        src,
+                    }),
+                }
+                // PSHUFD broadcasting lane 0 (or lanes 0-1 for F64).
+                let imm = if *lane == Lane::F64 { 0x44 } else { 0 };
+                self.packed(0x70, Some(imm), value, value);
+                self.push(MInst::XmmMov {
+                    double: true,
+                    dst,
+                    src: value,
+                });
+            }
+            InstData::Vextract { lane, idx, arg } => {
+                let dst = self.vreg(res[0]);
+                let src = self.use_val(*arg);
+                let value = self.vector_copy(src);
+                let imm = match lane {
+                    Lane::F64 => [0x44, 0xee][*idx as usize],
+                    _ => *idx * 0x55,
+                };
+                if imm != 0 {
+                    self.packed(0x70, Some(imm), value, value);
+                }
+                match lane {
+                    Lane::I32 => self.push(MInst::XmmToGpr {
+                        size: Size::S32,
+                        dst,
+                        src: value,
+                    }),
+                    _ => self.push(MInst::XmmMov {
+                        double: true,
+                        dst,
+                        src: value,
+                    }),
+                }
+            }
             InstData::Iconst { .. } | InstData::F32const { .. } | InstData::F64const { .. } => {}
             InstData::SymbolAddr { id } => {
                 let dst = self.vreg(res[0]);
@@ -629,26 +884,10 @@ impl Lower<'_> {
             InstData::Unary { op, arg } => self.unary(*op, *arg, res[0])?,
             InstData::Binary { op, args } => self.binary(*op, args[0], args[1], res[0])?,
             InstData::CheckedBinary { op, args } => {
-                let dst = self.vreg(res[0]);
-                let src = self.use_val(args[1]);
-                self.copy_into(dst, args[0]);
-                match op {
-                    CheckedOp::ImulOv => self.push(MInst::Imul {
-                        size: Size::S32,
-                        dst,
-                        src,
-                    }),
-                    _ => self.push(MInst::Alu {
-                        op: if *op == CheckedOp::IaddOv {
-                            AluOp::Add
-                        } else {
-                            AluOp::Sub
-                        },
-                        size: Size::S32,
-                        dst,
-                        src: RegImm::Reg(src),
-                    }),
+                if self.sunk[res[1].index()] {
+                    return Ok(());
                 }
+                self.checked(*op, *args, res[0]);
                 let flag = self.vreg(res[1]);
                 self.push(MInst::Setcc {
                     cc: CC::O,
@@ -800,11 +1039,32 @@ impl Lower<'_> {
                 if !then.args.is_empty() || !else_.args.is_empty() {
                     return Err("x64: brif with arguments (critical edges not split)".into());
                 }
-                let cc = self.cond(*cond);
+                let (taken, not_taken) = (self.bmap[then.block.index()], self.bmap[else_.block.index()]);
+                let combined = match self.def(*cond).cloned() {
+                    Some(InstData::Binary { op, args }) if self.sunk[cond.index()] => Some((op, args)),
+                    _ => None,
+                };
+                let cond = match combined {
+                    Some((op, [x, y])) => {
+                        // `x | y`: taken when x holds; `x & y`: not taken unless x holds.
+                        let cc = self.cond(x);
+                        self.push(if op == BinaryOp::Bor {
+                            MInst::JccTo { cc, target: taken }
+                        } else {
+                            MInst::JccTo {
+                                cc: cc.invert(),
+                                target: not_taken,
+                            }
+                        });
+                        y
+                    }
+                    None => *cond,
+                };
+                let cc = self.cond(cond);
                 self.push(MInst::Jcc {
                     cc,
-                    taken: self.bmap[then.block.index()],
-                    not_taken: self.bmap[else_.block.index()],
+                    taken,
+                    not_taken,
                 });
             }
             InstData::BrTable {
@@ -906,28 +1166,40 @@ impl Lower<'_> {
             F64x2Mul => self.packed(0x59, None, value, b),
             F64x2Eq => self.packed(0xc2, Some(0), value, b),
             F64x2Lt => self.packed(0xc2, Some(1), value, b),
-            F64x2Min | F64x2Max => {
+            F64x2Sub => self.packed(0x5c, None, value, b),
+            F64x2Div => self.packed(0x5e, None, value, b),
+            F32x4Add => self.packed(PACKED_PS | 0x58, None, value, b),
+            F32x4Sub => self.packed(PACKED_PS | 0x5c, None, value, b),
+            F32x4Mul => self.packed(PACKED_PS | 0x59, None, value, b),
+            F32x4Div => self.packed(PACKED_PS | 0x5e, None, value, b),
+            F32x4Eq => self.packed(PACKED_PS | 0xc2, Some(0), value, b),
+            F32x4Lt => self.packed(PACKED_PS | 0xc2, Some(1), value, b),
+            I32x4Sub => self.packed(0xfa, None, value, b),
+            F64x2Min | F64x2Max | F32x4Min | F32x4Max => {
                 // MINPD/MAXPD do not implement the IR's NaN and signed-zero rules.
+                let ps = if matches!(op, F32x4Min | F32x4Max) { PACKED_PS } else { 0 };
+                let min = matches!(op, F64x2Min | F32x4Min);
                 let less = self.vector_copy(a);
-                self.packed(0xc2, Some(1), less, b);
-                value = if op == F64x2Min {
+                self.packed(ps | 0xc2, Some(1), less, b);
+                value = if min {
                     self.vector_select(less, a, b)
                 } else {
                     self.vector_select(less, b, a)
                 };
                 let equal = self.vector_copy(a);
-                self.packed(0xc2, Some(0), equal, b);
+                self.packed(ps | 0xc2, Some(0), equal, b);
                 let zeros = self.vector_copy(a);
-                self.packed(if op == F64x2Min { 0xeb } else { 0xdb }, None, zeros, b);
+                self.packed(if min { 0xeb } else { 0xdb }, None, zeros, b);
                 value = self.vector_select(equal, zeros, value);
                 let unordered = self.vector_copy(a);
-                self.packed(0xc2, Some(3), unordered, b);
+                self.packed(ps | 0xc2, Some(3), unordered, b);
                 let sum = self.vector_copy(a);
-                self.packed(0x58, None, sum, b);
+                self.packed(ps | 0x58, None, sum, b);
                 value = self.vector_select(unordered, sum, value);
             }
             And => self.packed(0xdb, None, value, b),
             Or => self.packed(0xeb, None, value, b),
+            Xor => self.packed(0xef, None, value, b),
             AndNot => {
                 value = self.vector_copy(b);
                 self.packed(0xdf, None, value, a);
@@ -1029,6 +1301,35 @@ impl Lower<'_> {
         let size = size_of(ty);
         let double = ty == Type::F64;
         let dst = self.vreg(r);
+        // `dst = a + b` / `a ± imm` as one three-operand `lea`: no copy of `a` when it stays
+        // live, and no read-modify-write of a spilled destination.
+        if matches!(op, Iadd | Isub) && ty.is_int() {
+            let (x, y) = if self.iconst(a).is_some() && op == Iadd { (b, a) } else { (a, b) };
+            let disp = match (op, self.imm(y, size)) {
+                (Iadd, Some(i)) => Some(Some(i)),
+                (Isub, Some(i)) if i != i32::MIN => Some(Some(-i)),
+                (Iadd, None) if self.iconst(y).is_none() && self.iconst(x).is_none() => Some(None),
+                _ => None,
+            };
+            if let (Some(disp), None) = (disp, self.iconst(x)) {
+                let base = self.use_val(x);
+                let (index, disp) = match disp {
+                    Some(d) => (None, d),
+                    None => (Some(self.use_val(y)), 0),
+                };
+                self.push(MInst::Lea {
+                    size,
+                    dst,
+                    addr: Amode {
+                        base,
+                        index,
+                        scale: 0,
+                        disp,
+                    },
+                });
+                return Ok(());
+            }
+        }
         match op {
             Iadd | Isub | Band | Bor | Bxor => {
                 let (a, b) =
@@ -1135,6 +1436,38 @@ impl Lower<'_> {
                     Fmul => XmmOp::Mul,
                     _ => XmmOp::Div,
                 };
+                let fconst = |l: &Self, v: Value| match l.def(v) {
+                    Some(InstData::F64const { bits }) => Some(*bits),
+                    Some(InstData::F32const { bits }) => Some(*bits as u64),
+                    _ => None,
+                };
+                // A constant operand is read from the pool by the instruction itself.
+                let nan = |bits: u64| {
+                    if double {
+                        f64::from_bits(bits).is_nan()
+                    } else {
+                        f32::from_bits(bits as u32).is_nan()
+                    }
+                };
+                // (Swapping keeps the result except for which NaN payload wins.)
+                let (a, b) = if matches!(op, Fadd | Fmul)
+                    && fconst(self, b).is_none()
+                    && fconst(self, a).is_some_and(|k| !nan(k))
+                {
+                    (b, a)
+                } else {
+                    (a, b)
+                };
+                if let (Some(bits), None) = (fconst(self, b), fconst(self, a)) {
+                    self.copy_into(dst, a);
+                    self.push(MInst::XmmAluConst {
+                        op: xop,
+                        double,
+                        dst,
+                        bits,
+                    });
+                    return Ok(());
+                }
                 let src = self.use_val(b);
                 self.copy_into(dst, a);
                 self.push(MInst::XmmAlu {

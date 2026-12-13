@@ -37,7 +37,8 @@ wrapper keeps every use behind `metadata/`, so replacing it touches one director
 | `extops.rs`, `arith.rs` | extension-op table and the numeric semantics of ECMA-335 III |
 | `lang.rs`, `runtime.rs` | `impl Lang for Runtime`; type system, method values, `.cctor` running, output, entry point |
 | `corelib/` | temporary internal-call table (`Console.Write` / `WriteLine`), .NET double formatting, `icalls_inventory` (generated, data only) |
-| `exceptions.rs`, `generics.rs`, `delegates.rs`, `async_rt.rs`, `bind.rs` | documented stubs: the module each P1 area fills |
+| `delegates.rs`, `async_rt.rs`, `translate/p15.rs` | P1-5, see *Delegates and async* below |
+| `exceptions.rs`, `generics.rs`, `bind.rs` | documented stubs: the module each P1 area fills |
 
 ## Value model
 
@@ -84,7 +85,7 @@ materialised at joins, so all paths agree. Backward-branch targets get an empty 
 | `176..=191` | P1-2 value types and pointers |
 | `192..=207` | P1-3 exceptions |
 | `208..=223` | P1-4 generics |
-| `224..=239` | P1-5 delegates and async |
+| `224..=239` | P1-5 delegates and async: `LDFTN` 224, `LDVIRTFTN` 225, `NEWDELEGATE` 226, `AWAIT` 227, `ASYNC_START` 228 (229, 230 reserved) |
 | `240..=247` | P1-6 corelib intrinsics |
 | `248..=253` | P1-7 tests |
 | `254` | debugger trap; `255` is the VM's `BREAK` |
@@ -131,6 +132,38 @@ MethodTable), so the value model matches CoreCLR's managed view:
 - JIT: `Lang::JIT` is `None`. The tags are laid out for it (`R8` number, `I8` integer); the work is `JitSpec`,
   `jit_ext` lowering for the `int32` ops and the loop shape above (P2).
 
+## Delegates and async (P1-5)
+
+Details are in the module docs of `delegates.rs` and `async_rt.rs`; the decisions:
+
+- **Delegates are CoreLib's own objects.** .NET 11 unified delegates into `Delegate` (`_helperObject`, `_target`,
+  `_methodPtr`, `_methodPtrAux`, `_extraData`; the multicast list is a `Wrapper[]` in `_helperObject`), so the runtime
+  fills those fields by name and CoreLib code reads them unchanged. `ldftn` pushes a `native int` function pointer
+  (`delegates::FnPtr`: method id, registered native, or a marker); `newobj` of a delegate type is the op
+  `NEWDELEGATE` (and the runtime-implemented `.ctor` native serves a generic `newobj`); `callvirt D::Invoke` puts the
+  delegate in the callee slot and `Lang::call_other` rewrites the window (prepending `_target` for a closed
+  delegate) and retries, so Invoke adds no native frame and a coroutine can suspend across it. Multicast runs its
+  list in a native loop. Until arrays of structs exist, `CombineImpl`, `RemoveImpl`, `Equals`, `HasSingleTarget`,
+  `Target` and `TryGetAt` are replaced by natives over an internal list object (`delegates::replacement`).
+  `BeginInvoke` / `EndInvoke` throw `PlatformNotSupportedException`, as on .NET Core.
+- **Runtime async on coroutines.** An async method has an *entry* (`method_value`: starts a coroutine over the body
+  with `ASYNC_START` and returns the `Task`) and a *body* (the IL, returning the unwrapped value). `call M; call
+  AsyncHelpers.Await` (also through `ConfigureAwait`) in an async body calls the body directly: the callee's frames sit
+  on the caller's coroutine thread and a suspension parks them all. `AWAIT` is the `AsyncHelpers.Await*` family: a
+  completed task is read in place (state flags, `m_result`; no call, no suspension), an incomplete one suspends the
+  coroutine (`ExtFlow::Suspend`) after a continuation `Action` was registered on it, and the task's completion resumes
+  it (`Resume::Next` with the result, `Resume::Throw` with the exception at the suspension point). By-ref locals are
+  cleared after every await of an async body; ref-struct and pinned locals join `Translator::unhoisted`.
+  Everything that touches a `Task` is behind `async_rt::Tasks`: `CoreTasks` drives CoreLib's objects, the unit
+  tests drive the coroutine, scheduler and await logic with a mock.
+- **Threads: single-threaded, one run queue.** CoreCLR's `PortableThreadPool` wants real threads; Lumen has one
+  thread of IL (wasm has none). Work CoreLib would hand to the pool, and `Thread.StartInternal` (a coroutine,
+  `Runtime::spawn`), go on one queue (`Runtime::enqueue`) that runs when code waits (`Runtime::run_until`: task
+  waits, joins, sleeps, `Monitor.Wait`) or the host's event loop turns; a wait with an empty queue is a deadlock
+  error instead of a hang. Nothing runs in parallel, so `Interlocked` and `Monitor` are plain operations.
+- **Not done yet** (each waits on another area): `Task<T>` and `ValueTask` creation (generics and value types), the
+  `ThreadPoolWorkQueue.Enqueue`, `Thread.StartInternal`, `Monitor.Wait` and `WaitHandle` natives that feed the queue
+  (the corelib wiring), `GetInvocationList` on a multicast delegate (arrays), `calli` (decodes with `FnPtr::decode`).
 ## Tests
 
 `tests/conformance.rs` builds each `tests/cs/<area>/<name>.cs` with the SDK (`tests/corpus/Prog.csproj`, net11.0;

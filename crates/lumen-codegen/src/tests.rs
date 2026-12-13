@@ -5,13 +5,244 @@ fn env() -> BufferEnv {
     BufferEnv { mem: vec![0; 256] }
 }
 
+pub(crate) const VECTOR_OPS: [VectorOp; 27] = {
+    use VectorOp::*;
+    [
+        I32x4Add, I32x4Sub, I32x4Mul, I32x4Min, I32x4Max, I32x4Eq, I32x4Lt, F64x2Add, F64x2Sub,
+        F64x2Mul, F64x2Div, F64x2Min, F64x2Max, F64x2Eq, F64x2Lt, F32x4Add, F32x4Sub, F32x4Mul,
+        F32x4Div, F32x4Min, F32x4Max, F32x4Eq, F32x4Lt, And, AndNot, Or, Xor,
+    ]
+};
+
+pub(crate) fn f32x4(lanes: [f32; 4]) -> u128 {
+    lanes.iter().enumerate().fold(0, |v, (k, x)| v | (x.to_bits() as u128) << (32 * k))
+}
+
+/// Operand pairs covering signed-integer edges, signed zeros, NaNs and infinities in both float
+/// lane widths.
+pub(crate) fn vector_pairs() -> Vec<(u128, u128)> {
+    vec![
+        (
+            0x80000000_7fffffff_ffffffff_12345678u128,
+            0xffffffff_00000001_87654321_7fffffffu128,
+        ),
+        (0, u128::MAX),
+        (u128::MAX, u128::MAX),
+        (
+            (-0.0f64).to_bits() as u128 | (0.0f64.to_bits() as u128) << 64,
+            0.0f64.to_bits() as u128 | ((-0.0f64).to_bits() as u128) << 64,
+        ),
+        (
+            (f64::NAN.to_bits() as u128) << 64 | 1.25f64.to_bits() as u128,
+            2.0f64.to_bits() as u128 | (f64::INFINITY.to_bits() as u128) << 64,
+        ),
+        (
+            0x7ff0000000000001u128 | (3.0f64.to_bits() as u128) << 64,
+            4.0f64.to_bits() as u128 | (0x7ff8000000000001u128) << 64,
+        ),
+        (
+            f32x4([-0.0, 1.5, f32::NAN, f32::INFINITY]),
+            f32x4([0.0, -2.25, 3.0, f32::NEG_INFINITY]),
+        ),
+        (
+            f32x4([0.0, f32::MIN_POSITIVE, -1e30, 7.0]),
+            f32x4([-0.0, f32::NAN, 1e30, 7.0]),
+        ),
+    ]
+}
+
+/// Lane-wise equality, with any two NaNs equal in float lanes (their payloads may differ).
+pub(crate) fn same_lanes(op: VectorOp, actual: u128, expected: u128) -> bool {
+    let Some(lane) = op.lane().filter(|l| *l != Lane::I32) else {
+        return actual == expected;
+    };
+    (0..lane.count()).all(|k| {
+        let (x, y) = (eval::vextract(lane, k, actual), eval::vextract(lane, k, expected));
+        let nan = |b: u64| match lane {
+            Lane::F32 => f32::from_bits(b as u32).is_nan(),
+            _ => f64::from_bits(b).is_nan(),
+        };
+        x == y || (nan(x) && nan(y))
+    })
+}
+
+/// `fn(a, b, out)`: `*out = op(*a, *b)` on 16-byte vectors.
+pub(crate) fn vector_op_function(op: VectorOp) -> Function {
+    let mut f = Function::new("vector", Signature::new(vec![Type::I64; 3], vec![Type::I64]));
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let p = b.block_params(entry).to_vec();
+    let a = b.load(MemKind::V128, p[0], 0);
+    let c = b.load(MemKind::V128, p[1], 0);
+    let r = b.vector_binary(op, a, c);
+    b.store(MemKind::V128, p[2], r, 0);
+    let zero = b.iconst(Type::I64, 0);
+    b.ret(&[zero]);
+    b.finish();
+    verify::verify(&f).unwrap();
+    f
+}
+
+/// Splat, extract and constants: `fn(vector, scalars, out)`; `scalars` holds an F32 at 0, an
+/// I32 at 4 and an F64 at 8; every result goes to its own 16-byte slot of `out`.
+pub(crate) fn lane_ops_function() -> Function {
+    let mut f = Function::new("lanes", Signature::new(vec![Type::I64; 3], vec![Type::I64]));
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let p = b.block_params(entry).to_vec();
+    let v = b.load(MemKind::V128, p[0], 0);
+    let mut out = 0;
+    let mut put = |b: &mut FunctionBuilder, kind: MemKind, x| {
+        b.store(kind, p[2], x, out);
+        out += 16;
+    };
+    for (lane, kind, at) in [
+        (Lane::F32, MemKind::F32, 0),
+        (Lane::I32, MemKind::I32, 4),
+        (Lane::F64, MemKind::F64, 8),
+    ] {
+        let s = b.load(kind, p[1], at);
+        let splat = b.vsplat(lane, s);
+        put(&mut b, MemKind::V128, splat);
+        for idx in 0..lane.count() {
+            let x = b.vextract(lane, idx, v);
+            put(&mut b, kind, x);
+        }
+    }
+    for k in LANE_CONSTS {
+        let k = b.vconst(k);
+        put(&mut b, MemKind::V128, k);
+    }
+    let zero = b.iconst(Type::I64, 0);
+    b.ret(&[zero]);
+    b.finish();
+    verify::verify(&f).unwrap();
+    f
+}
+
+const LANE_CONSTS: [u128; 2] = [0x0123_4567_89ab_cdef_fedc_ba98_7654_3210, 0xffff_ffff_0000_0000];
+
+/// Inputs for [`lane_ops_function`].
+pub(crate) fn lane_ops_inputs() -> (u128, [u8; 16]) {
+    let v = f32x4([1.5, -2.0, f32::INFINITY, 0.25]);
+    let mut scalars = [0u8; 16];
+    scalars[..4].copy_from_slice(&3.75f32.to_bits().to_le_bytes());
+    scalars[4..8].copy_from_slice(&(-7i32).to_le_bytes());
+    scalars[8..].copy_from_slice(&(-0.5f64).to_bits().to_le_bytes());
+    (v, scalars)
+}
+
+/// What [`lane_ops_function`] stores into a 256-byte buffer filled with 0xa5.
+pub(crate) fn lane_ops_expected(v: u128, scalars: &[u8; 16]) -> Vec<u8> {
+    let mut out = vec![0xa5u8; 256];
+    let mut at = 0;
+    for (lane, offset, width) in [(Lane::F32, 0, 4), (Lane::I32, 4, 4), (Lane::F64, 8, 8)] {
+        let mut bits = [0u8; 8];
+        bits[..width].copy_from_slice(&scalars[offset..offset + width]);
+        let splat = eval::vsplat(lane, u64::from_le_bytes(bits));
+        out[at..at + 16].copy_from_slice(&splat.to_le_bytes());
+        at += 16;
+        for idx in 0..lane.count() {
+            let x = eval::vextract(lane, idx, v);
+            out[at..at + width].copy_from_slice(&x.to_le_bytes()[..width]);
+            at += 16;
+        }
+    }
+    for k in LANE_CONSTS {
+        out[at..at + 16].copy_from_slice(&k.to_le_bytes());
+        at += 16;
+    }
+    out
+}
+
+#[test]
+fn lane_ops_interpret_as_expected() {
+    let f = lane_ops_function();
+    let (v, scalars) = lane_ops_inputs();
+    let mut memory = BufferEnv { mem: vec![0xa5; 512] };
+    memory.mem[256..272].copy_from_slice(&v.to_le_bytes());
+    memory.mem[272..288].copy_from_slice(&scalars);
+    run(&f, &mut memory, &[256, 272, 0]).unwrap();
+    assert_eq!(memory.mem[..256], lane_ops_expected(v, &scalars)[..]);
+    aarch64::compile(&f, &aarch64::Config::host(None)).unwrap();
+}
+
+/// Runs each wasm module function `f{k}(a, b, out)` in Node (set `LUMEN_TEST_NODE` or put
+/// `node` on PATH) against a memory holding `input` at 0, returning the 256 bytes at `out`
+/// (pre-filled with 0xa5) per call. `None` when Node is unavailable.
+fn run_wasm_in_node(module: &[u8], calls: &[(u32, [u64; 3])], input: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let node = std::env::var("LUMEN_TEST_NODE").unwrap_or_else(|_| "node".into());
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let calls = calls
+        .iter()
+        .map(|(k, a)| format!("[{k},{}n,{}n,{}n]", a[0], a[1], a[2]))
+        .collect::<Vec<_>>()
+        .join(",");
+    let script = format!(
+        r#"const h=s=>Uint8Array.from(s.match(/../g)||[],x=>parseInt(x,16));
+const memory=new WebAssembly.Memory({{initial:1}});
+const table=new WebAssembly.Table({{initial:0,element:'anyfunc'}});
+const m=new WebAssembly.Module(h('{module}'));
+const e=new WebAssembly.Instance(m,{{env:{{memory,table}}}}).exports;
+const bytes=new Uint8Array(memory.buffer);
+for(const [k,a,b,o] of [{calls}]){{
+bytes.fill(0);bytes.set(h('{input}'),0);bytes.fill(0xa5,Number(o),Number(o)+256);
+e['f'+k](a,b,o);
+console.log(Buffer.from(bytes.subarray(Number(o),Number(o)+256)).toString('hex'));}}"#,
+        module = hex(module),
+        input = hex(input),
+    );
+    let output = std::process::Command::new(node).arg("-e").arg(script).output().ok()?;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = String::from_utf8(output.stdout).unwrap();
+    Some(
+        text.lines()
+            .map(|l| (0..l.len()).step_by(2).map(|i| u8::from_str_radix(&l[i..i + 2], 16).unwrap()).collect())
+            .collect(),
+    )
+}
+
+#[test]
+fn wasm_vectors_match_ir_in_node() {
+    let mut funcs: Vec<Function> = VECTOR_OPS.iter().map(|&op| vector_op_function(op)).collect();
+    funcs.push(lane_ops_function());
+    let module = wasm::compile_module(&funcs, &wasm::Config::default(), |_| None).unwrap();
+    let pairs = vector_pairs();
+    let mut input = Vec::new();
+    for (a, b) in &pairs {
+        input.extend_from_slice(&a.to_le_bytes());
+        input.extend_from_slice(&b.to_le_bytes());
+    }
+    let (v, scalars) = lane_ops_inputs();
+    let lanes_at = input.len() as u64;
+    input.extend_from_slice(&v.to_le_bytes());
+    input.extend_from_slice(&scalars);
+    let out = 4096u64;
+    let mut calls = Vec::new();
+    for k in 0..VECTOR_OPS.len() as u32 {
+        for p in 0..pairs.len() as u64 {
+            calls.push((k, [p * 32, p * 32 + 16, out]));
+        }
+    }
+    calls.push((VECTOR_OPS.len() as u32, [lanes_at, lanes_at + 16, out]));
+    let Some(results) = run_wasm_in_node(&module, &calls, &input) else {
+        eprintln!("node not found; wasm vector execution not checked");
+        return;
+    };
+    let mut results = results.into_iter();
+    for &op in &VECTOR_OPS {
+        for &(a, b) in &pairs {
+            let r = results.next().unwrap();
+            let actual = u128::from_le_bytes(r[..16].try_into().unwrap());
+            assert!(same_lanes(op, actual, eval::vector(op, a, b)), "{op:?}: {actual:x}");
+        }
+    }
+    assert_eq!(results.next().unwrap(), lane_ops_expected(v, &scalars));
+}
+
 #[test]
 fn vectors_preserve_high_lanes_through_optimization_and_backends() {
-    use VectorOp::*;
-    for op in [
-        I32x4Add, I32x4Mul, I32x4Min, I32x4Max, I32x4Eq, I32x4Lt, F64x2Add, F64x2Mul, F64x2Min,
-        F64x2Max, F64x2Eq, F64x2Lt, And, AndNot, Or,
-    ] {
+    for op in VECTOR_OPS {
         let mut f = Function::new("vector_memory", Signature::new(vec![Type::I64], vec![]));
         let mut b = FunctionBuilder::new(&mut f);
         let entry = b.create_entry_block();
@@ -167,6 +398,7 @@ fn checked_i32_keeps_both_results_through_optimization_and_legalization() {
                 fcopysign: true,
                 js_to_i32: true,
                 checked_i32: false,
+                checked_i64: false,
             },
         );
         verify::verify(&portable).unwrap();
@@ -199,6 +431,343 @@ fn checked_i32_keeps_both_results_through_optimization_and_legalization() {
             }
         }
     }
+}
+
+#[test]
+fn checked_i64_add_sub_match_overflowing_arithmetic_natively_and_legalized() {
+    for op in [CheckedOp::IaddOv, CheckedOp::IsubOv] {
+        // Returns the wrapped result, or the result with bit 0 flipped on overflow: both the
+        // value and the flag are observable.
+        let mut f = Function::new("checked64", Signature::new(vec![Type::I64; 2], vec![Type::I64]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let args = b.block_params(entry).to_vec();
+        let (value, overflow) = b.checked_binary(op, args[0], args[1]);
+        let flag = b.convert(ConvOp::Uext, Type::I64, overflow);
+        let result = b.binary(BinaryOp::Bxor, value, flag);
+        b.ret(&[result]);
+        b.finish();
+        verify::verify(&f).unwrap();
+        let mut optimized = f.clone();
+        opt::optimize(&mut optimized);
+        let mut portable = optimized.clone();
+        legalize::legalize(
+            &mut portable,
+            legalize::Legal {
+                from_u64: true,
+                to_uint: true,
+                to_int_sat: true,
+                srem_min_neg1: true,
+                fcopysign: true,
+                js_to_i32: true,
+                checked_i32: false,
+                checked_i64: false,
+            },
+        );
+        verify::verify(&portable).unwrap();
+        assert!(!portable
+            .layout
+            .iter()
+            .flat_map(|b| &portable.blocks[b.index()].insts)
+            .any(|i| matches!(portable.inst(*i), InstData::CheckedBinary { .. })));
+        wasm::compile_module(&[optimized.clone()], &wasm::Config::default(), |_| None).unwrap();
+        aarch64::compile(&optimized, &aarch64::Config::host(None)).unwrap();
+        #[cfg(target_arch = "x86_64")]
+        let native = {
+            let code = x64::compile(&optimized, &x64::Config::host(None)).unwrap();
+            jitmem::ExecMemory::new(&code.code).unwrap()
+        };
+        let vals = [i64::MIN, i64::MIN + 1, -(1 << 40), -1, 0, 1, 1 << 40, i64::MAX];
+        for a in vals {
+            for b in vals {
+                let (value, overflow) = match op {
+                    CheckedOp::IaddOv => a.overflowing_add(b),
+                    _ => a.overflowing_sub(b),
+                };
+                let expected = vec![value as u64 ^ overflow as u64];
+                for function in [&f, &optimized, &portable] {
+                    assert_eq!(run(function, &mut env(), &[a as u64, b as u64]).unwrap(), expected);
+                }
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    let call: unsafe extern "C" fn(i64, i64) -> u64 =
+                        std::mem::transmute(native.as_ptr());
+                    assert_eq!(call(a, b), expected[0], "{op:?} {a} {b}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn dce_drops_unused_loads_that_cannot_trap_only() {
+    let mut f = Function::new("loads", Signature::new(vec![Type::I64], vec![Type::I64]));
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let p = b.block_params(entry)[0];
+    let safe = MemFlags::new(AliasClass::FRAME).readonly().notrap();
+    b.load_with(MemKind::I64, p, 8, safe);
+    b.load(MemKind::I64, p, 16);
+    let used = b.load_with(MemKind::I64, p, 24, safe);
+    b.ret(&[used]);
+    b.finish();
+    opt::optimize(&mut f);
+    let offsets: Vec<i32> = f
+        .layout
+        .iter()
+        .flat_map(|b| &f.blocks[b.index()].insts)
+        .filter_map(|&i| match f.inst(i) {
+            InstData::Load { offset, .. } => Some(*offset),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(offsets, vec![16, 24]);
+}
+
+/// `brif (flag ^ 1)` branches on the flag itself with the targets swapped.
+#[test]
+fn negated_boolean_branches_are_inverted() {
+    let mut f = Function::new("inv", Signature::new(vec![Type::I32; 2], vec![Type::I32]));
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let p = b.block_params(entry).to_vec();
+    let lt = b.icmp(IntCC::Slt, p[0], p[1]);
+    let one = b.iconst(Type::I32, 1);
+    let not = b.binary(BinaryOp::Bxor, lt, one);
+    let yes = b.create_block();
+    let no = b.create_block();
+    b.brif(not, yes, &[], no, &[]);
+    b.switch_to_block(yes);
+    let k = b.iconst(Type::I32, 10);
+    b.ret(&[k]);
+    b.switch_to_block(no);
+    let k = b.iconst(Type::I32, 20);
+    b.ret(&[k]);
+    b.finish();
+    let original = f.clone();
+    opt::optimize(&mut f);
+    assert!(!f
+        .layout
+        .iter()
+        .flat_map(|b| &f.blocks[b.index()].insts)
+        .any(|&i| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Bxor, .. })));
+    for (x, y) in [(1u64, 2u64), (2, 1), (3, 3)] {
+        assert_eq!(run(&f, &mut env(), &[x, y]).unwrap(), run(&original, &mut env(), &[x, y]).unwrap());
+    }
+}
+
+/// Legalized I64 overflow checks against a constant operand (one compare) stay exact.
+#[test]
+fn checked_i64_with_a_constant_legalizes_exactly() {
+    for op in [CheckedOp::IaddOv, CheckedOp::IsubOv] {
+        for k in [1i64, -1, 7, -7, i64::MAX, i64::MIN] {
+            for const_first in [false, true] {
+                let mut f = Function::new("k64", Signature::new(vec![Type::I64], vec![Type::I64]));
+                let mut b = FunctionBuilder::new(&mut f);
+                let entry = b.create_entry_block();
+                let x = b.block_params(entry)[0];
+                let c = b.iconst(Type::I64, k);
+                let (l, r) = if const_first { (c, x) } else { (x, c) };
+                let (value, overflow) = b.checked_binary(op, l, r);
+                let flag = b.convert(ConvOp::Uext, Type::I64, overflow);
+                let result = b.binary(BinaryOp::Bxor, value, flag);
+                b.ret(&[result]);
+                b.finish();
+                let mut portable = f.clone();
+                legalize::legalize(
+                    &mut portable,
+                    legalize::Legal {
+                        from_u64: true,
+                        to_uint: true,
+                        to_int_sat: true,
+                        srem_min_neg1: true,
+                        fcopysign: true,
+                        js_to_i32: true,
+                        checked_i32: false,
+                        checked_i64: false,
+                    },
+                );
+                verify::verify(&portable).unwrap();
+                for v in [i64::MIN, i64::MIN + 3, -8, -1, 0, 1, 8, i64::MAX - 3, i64::MAX] {
+                    let (a, c) = if const_first { (k, v) } else { (v, k) };
+                    let (value, o) = match op {
+                        CheckedOp::IaddOv => a.overflowing_add(c),
+                        _ => a.overflowing_sub(c),
+                    };
+                    let want = vec![value as u64 ^ o as u64];
+                    assert_eq!(run(&portable, &mut env(), &[v as u64]).unwrap(), want, "{op:?} {a} {c}");
+                }
+            }
+        }
+    }
+}
+
+/// A random structured program over two I64 and two F64 variables per class pair: straight
+/// code with overlapping temporaries, diamonds and small counted loops; returns an I64 digest.
+fn random_structured(seed: u64) -> Function {
+    struct R(u64);
+    impl R {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+    fn stmts(b: &mut FunctionBuilder, r: &mut R, iv: &[Variable], fv: &[Variable], depth: u32) {
+        for _ in 0..2 + r.below(4) {
+            match r.below(if depth < 3 { 6 } else { 4 }) {
+                0 | 1 => {
+                    let mut temps = vec![b.use_var(iv[r.below(4) as usize])];
+                    for _ in 0..1 + r.below(5) {
+                        let x = temps[r.below(temps.len() as u64) as usize];
+                        let y = if r.below(3) == 0 {
+                            b.iconst(Type::I64, r.below(1000) as i64 - 500)
+                        } else {
+                            b.use_var(iv[r.below(4) as usize])
+                        };
+                        let op = [BinaryOp::Iadd, BinaryOp::Isub, BinaryOp::Imul, BinaryOp::Bxor, BinaryOp::Band]
+                            [r.below(5) as usize];
+                        temps.push(b.binary(op, x, y));
+                    }
+                    let last = *temps.last().unwrap();
+                    let other = temps[r.below(temps.len() as u64) as usize];
+                    let v = b.binary(BinaryOp::Bxor, last, other);
+                    b.def_var(iv[r.below(4) as usize], v);
+                }
+                2 => {
+                    let x = b.use_var(fv[r.below(2) as usize]);
+                    let y = b.use_var(fv[r.below(2) as usize]);
+                    let op = [BinaryOp::Fadd, BinaryOp::Fsub, BinaryOp::Fmul][r.below(3) as usize];
+                    let t = b.binary(op, x, y);
+                    let half = b.f64const(0.5);
+                    let t2 = b.binary(BinaryOp::Fmul, t, half);
+                    let i0 = b.use_var(iv[0]);
+                    let i = b.convert(ConvOp::FromSint, Type::F64, i0);
+                    let t3 = b.binary(BinaryOp::Fadd, t2, i);
+                    b.def_var(fv[r.below(2) as usize], t3);
+                }
+                3 => {
+                    let f = b.use_var(fv[r.below(2) as usize]);
+                    let i = b.convert(ConvOp::ToSintSat, Type::I64, f);
+                    let x = b.use_var(iv[r.below(4) as usize]);
+                    let v = b.binary(BinaryOp::Iadd, i, x);
+                    b.def_var(iv[r.below(4) as usize], v);
+                }
+                4 => {
+                    let x = b.use_var(iv[r.below(4) as usize]);
+                    let y = b.use_var(iv[r.below(4) as usize]);
+                    let c = b.icmp(IntCC::Slt, x, y);
+                    let (t, e, j) = (b.create_block(), b.create_block(), b.create_block());
+                    b.brif(c, t, &[], e, &[]);
+                    b.seal_block(t);
+                    b.seal_block(e);
+                    b.switch_to_block(t);
+                    stmts(b, r, iv, fv, depth + 1);
+                    b.jump(j, &[]);
+                    b.switch_to_block(e);
+                    stmts(b, r, iv, fv, depth + 1);
+                    b.jump(j, &[]);
+                    b.seal_block(j);
+                    b.switch_to_block(j);
+                }
+                _ => {
+                    let counter = b.declare_var(Type::I64);
+                    let zero = b.iconst(Type::I64, 0);
+                    b.def_var(counter, zero);
+                    let (h, body, exit) = (b.create_block(), b.create_block(), b.create_block());
+                    b.jump(h, &[]);
+                    b.switch_to_block(h);
+                    let c = b.use_var(counter);
+                    let n = b.iconst(Type::I64, 1 + r.below(5) as i64);
+                    let more = b.icmp(IntCC::Slt, c, n);
+                    b.brif(more, body, &[], exit, &[]);
+                    b.seal_block(body);
+                    b.switch_to_block(body);
+                    stmts(b, r, iv, fv, depth + 1);
+                    let c = b.use_var(counter);
+                    let one = b.iconst(Type::I64, 1);
+                    let c1 = b.binary(BinaryOp::Iadd, c, one);
+                    b.def_var(counter, c1);
+                    b.jump(h, &[]);
+                    b.seal_block(h);
+                    b.seal_block(exit);
+                    b.switch_to_block(exit);
+                }
+            }
+        }
+    }
+    let mut f = Function::new("structured", Signature::new(vec![Type::I64, Type::F64], vec![Type::I64]));
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let p = b.block_params(entry).to_vec();
+    let iv: Vec<Variable> = (0..4).map(|_| b.declare_var(Type::I64)).collect();
+    let fv: Vec<Variable> = (0..2).map(|_| b.declare_var(Type::F64)).collect();
+    for (k, &v) in iv.iter().enumerate() {
+        let c = b.iconst(Type::I64, k as i64 * 977 + 1);
+        let x = b.binary(BinaryOp::Imul, p[0], c);
+        b.def_var(v, x);
+    }
+    for &v in &fv {
+        b.def_var(v, p[1]);
+    }
+    let mut r = R(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    stmts(&mut b, &mut r, &iv, &fv, 0);
+    let mut acc = b.use_var(iv[0]);
+    for &v in &iv[1..] {
+        let x = b.use_var(v);
+        acc = b.binary(BinaryOp::Bxor, acc, x);
+    }
+    for &v in &fv {
+        let x = b.use_var(v);
+        let i = b.convert(ConvOp::ToSintSat, Type::I64, x);
+        acc = b.binary(BinaryOp::Iadd, acc, i);
+    }
+    b.ret(&[acc]);
+    b.seal_all_blocks();
+    b.finish();
+    f
+}
+
+/// Writes random structured programs as wasm modules with the interpreter's results to
+/// `LUMEN_WASM_EXEC_DIR`, for `node scripts/wasm-exec-check.js <dir>` (nothing in-tree runs the
+/// wasm backend's output).
+#[test]
+fn wasm_modules_for_differential_execution() {
+    let Some(dir) = std::env::var_os("LUMEN_WASM_EXEC_DIR") else { return };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let inputs: [(i64, f64); 4] = [(3, 1.5), (-7, -2.25), (1 << 40, 1e10), (0, f64::NAN)];
+    for seed in 1..=200u64 {
+        let mut f = random_structured(seed);
+        verify::verify(&f).unwrap();
+        if seed % 2 == 0 {
+            opt::optimize(&mut f);
+        }
+        let module = wasm::compile_module(&[f.clone()], &wasm::Config::default(), |_| None).unwrap();
+        std::fs::write(dir.join(format!("{seed}.wasm")), module).unwrap();
+        let mut lines = String::new();
+        for (a, x) in inputs {
+            let out = run(&f, &mut env(), &[a as u64, x.to_bits()]).unwrap()[0] as i64;
+            lines.push_str(&format!("{a} {} {out}\n", x.to_bits()));
+        }
+        std::fs::write(dir.join(format!("{seed}.txt")), lines).unwrap();
+    }
+}
+
+#[test]
+fn checked_i64_multiply_is_rejected() {
+    let mut f = Function::new("mul64", Signature::new(vec![Type::I64; 2], vec![Type::I64]));
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let args = b.block_params(entry).to_vec();
+    let (value, _) = b.checked_binary(CheckedOp::ImulOv, args[0], args[1]);
+    b.ret(&[value]);
+    b.finish();
+    assert!(verify::verify(&f).is_err());
 }
 
 /// sum = 0; for i in 0..n { sum += i * k } ; return sum   (k is a loop invariant constant)
