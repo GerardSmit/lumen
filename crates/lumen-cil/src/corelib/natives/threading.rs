@@ -361,6 +361,102 @@ pub mod threading {
     #[op(rename(cil = "QCall!ThreadNative_SetIsBackground"))]
     pub fn set_background(_handle: Value, _on: i32) {}
 
+    #[op(rename(cil = "System.Runtime.InteropServices.GCHandle::_InternalAlloc"))]
+    pub fn gc_handle_alloc(obj: Value, _kind: i32) -> isize {
+        let slot = crate::corelib::mem::malloc(8, 8, true);
+        store_ref(slot, &obj);
+        slot as isize
+    }
+
+    #[op(rename(cil = "QCall!GCHandle_InternalAllocWithGCTransition"))]
+    pub fn gc_handle_alloc_qcall(obj: Addr, _kind: i32) -> isize {
+        let v = load_ref(handle_slot(obj));
+        gc_handle_alloc(v, 0)
+    }
+
+    #[op(rename(cil = "QCall!QCall_GetGCHandleForTypeHandle"))]
+    pub fn gc_handle_for_type_handle(handle: Addr, _kind: i32) -> isize {
+        let _ = handle;
+        gc_handle_alloc(Value::Null, 0)
+    }
+    #[op(rename(cil = "System.Runtime.InteropServices.GCHandle::_InternalFree"))]
+    pub fn gc_handle_free(handle: isize) -> bool {
+        let slot = handle as usize;
+        store_ref(slot, &Value::Null);
+        crate::corelib::mem::free(slot);
+        true
+    }
+
+    #[op(rename(cil = "QCall!GCHandle_InternalFreeWithGCTransition"))]
+    pub fn gc_handle_free_qcall(handle: isize) {
+        gc_handle_free(handle);
+    }
+
+    #[op(rename(cil = "System.Runtime.InteropServices.GCHandle::InternalSet"))]
+    pub fn gc_handle_set(handle: isize, obj: Value) {
+        store_ref(handle as usize, &obj);
+    }
+
+    #[op(rename(cil = "System.Runtime.InteropServices.GCHandle::InternalCompareExchange"))]
+    pub fn gc_handle_compare_exchange(handle: isize, obj: Value, comparand: Value) -> Value {
+        let current = load_ref(handle as usize);
+        if crate::heap::ref_word(&current) == crate::heap::ref_word(&comparand) {
+            store_ref(handle as usize, &obj);
+        }
+        current
+    }
+
+    #[op(rename(cil = "System.Runtime.DependentHandle::InternalAlloc"))]
+    pub fn dependent_alloc(target: Value, dependent: Value) -> isize {
+        let h = crate::corelib::mem::malloc(16, 8, true);
+        store_ref(h, &target);
+        store_ref(h + 8, &dependent);
+        h as isize
+    }
+
+    #[op(rename(cil = "System.Runtime.DependentHandle::InternalGetTarget"))]
+    pub fn dependent_target(handle: isize) -> Value {
+        load_ref(handle as usize)
+    }
+
+    #[op(rename(cil = "System.Runtime.DependentHandle::InternalGetDependent"))]
+    pub fn dependent_dependent(handle: isize) -> Value {
+        load_ref(handle as usize + 8)
+    }
+
+    #[op(rename(cil = "System.Runtime.DependentHandle::InternalGetTargetAndDependent"))]
+    pub fn dependent_target_and_dependent(handle: isize, dependent: Addr) -> Value {
+        store_ref(dependent.0, &load_ref(handle as usize + 8));
+        load_ref(handle as usize)
+    }
+
+    #[op(rename(cil = "System.Runtime.DependentHandle::InternalSetTarget"))]
+    pub fn dependent_set_target(handle: isize, target: Value) {
+        store_ref(handle as usize, &target);
+    }
+
+    #[op(rename(cil = "System.Runtime.DependentHandle::InternalSetDependent"))]
+    pub fn dependent_set_dependent(handle: isize, dependent: Value) {
+        store_ref(handle as usize + 8, &dependent);
+    }
+
+    #[op(rename(cil = "System.Runtime.DependentHandle::InternalFree"))]
+    pub fn dependent_free(handle: isize) {
+        store_ref(handle as usize, &Value::Null);
+        store_ref(handle as usize + 8, &Value::Null);
+        crate::corelib::mem::free(handle as usize);
+    }
+
+    #[op(rename(cil = "QCall!DependentHandle_InternalAllocWithGCTransition"))]
+    pub fn dependent_alloc_qcall(target: Addr, dependent: Addr) -> isize {
+        dependent_alloc(load_ref(handle_slot(target)), load_ref(handle_slot(dependent)))
+    }
+
+    #[op(rename(cil = "QCall!DependentHandle_InternalFreeWithGCTransition"))]
+    pub fn dependent_free_qcall(handle: isize) {
+        dependent_free(handle);
+    }
+
     #[op(rename(cil = "QCall!GCInterface_AllocateNewArray"))]
     pub fn allocate_new_array(rt: &mut CilCtx, array_type: isize, length: i32, _flags: i32, out: Addr) -> R<()> {
         // SAFETY: `array_type` is the `MethodTable*` of an array type.

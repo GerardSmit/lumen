@@ -16,9 +16,9 @@ use crate::bind::Table;
 use crate::heap::NativeEntry;
 
 mod exception;
-mod gchandle;
 mod intrinsics;
 mod math;
+mod methodinfo;
 mod reflection;
 mod runtime;
 mod sys;
@@ -31,9 +31,9 @@ fn table() -> &'static Table {
     TABLE.get_or_init(|| {
         let mut t = Table::new();
         exception::install(&mut t);
-        gchandle::install(&mut t);
         intrinsics::install(&mut t);
         math::install(&mut t);
+        methodinfo::install(&mut t);
         reflection::install(&mut t);
         runtime::install(&mut t);
         sys::install(&mut t);

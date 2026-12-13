@@ -83,7 +83,7 @@ fn cor_element(rt: &mut CilCtx, t: TypeId, signature: bool) -> i32 {
     }
 }
 
-fn type_of_mt(rt: &mut CilCtx, p: usize) -> R<TypeId> {
+pub(super) fn type_of_mt(rt: &mut CilCtx, p: usize) -> R<TypeId> {
     match rt.type_of_handle(&Value::NInt(p as i64)) {
         Some(t) => Ok(t),
         None => rt.null_ref(),
@@ -101,7 +101,7 @@ fn qcall_type(rt: &mut CilCtx, q: Addr) -> R<TypeId> {
 }
 
 /// Store `v` into the object slot an `ObjectHandleOnStack` points at.
-fn set_out(out: Addr, v: &Value) {
+pub(super) fn set_out(out: Addr, v: &Value) {
     if out.0 == 0 {
         return;
     }
@@ -110,6 +110,15 @@ fn set_out(out: Addr, v: &Value) {
         let slot = mem::read::<usize>(out.0);
         store(slot as *mut u8, Store::Ref, v);
     }
+}
+
+/// The object an `ObjectHandleOnStack` / `StringHandleOnStack` refers to.
+fn slot_value(h: Addr) -> Value {
+    if h.0 == 0 {
+        return Value::Null;
+    }
+    // SAFETY: the struct's word is the address of a managed reference slot.
+    unsafe { crate::heap::value_of_word(mem::read::<usize>(mem::read::<usize>(h.0))) }
 }
 
 fn arg_exception(rt: &mut CilCtx, message: impl Into<String>) -> Value {
@@ -130,7 +139,7 @@ fn contains_generic_parameters(rt: &CilCtx, t: TypeId) -> bool {
 }
 
 /// The types a `Type[]` holds.
-fn types_of_array(rt: &mut CilCtx, arr: &Value) -> R<Vec<TypeId>> {
+pub(super) fn types_of_array(rt: &mut CilCtx, arr: &Value) -> R<Vec<TypeId>> {
     let Some(o) = obj_of(arr) else { return rt.null_ref() };
     let mut out = Vec::with_capacity(o.len());
     for i in 0..o.len() {
@@ -157,7 +166,7 @@ fn instantiate(rt: &mut CilCtx, def: TypeId, args: &[TypeId]) -> R<TypeId> {
 }
 
 /// A `Type[]` (or `RuntimeType[]`) of the type objects of `types`.
-fn type_array(rt: &mut CilCtx, types: &[TypeId], runtime_elements: bool) -> R<Value> {
+pub(super) fn type_array(rt: &mut CilCtx, types: &[TypeId], runtime_elements: bool) -> R<Value> {
     let elem = rt.ts.known_type(if runtime_elements { "System.RuntimeType" } else { "System.Type" });
     let elem = rt.lift(elem)?;
     let arr = rt.new_array_of(elem, types.len() as i64)?;
@@ -195,7 +204,7 @@ pub(crate) fn create_default_instance(rt: &mut CilCtx, t: TypeId) -> R<Value> {
 }
 
 /// The type a `RuntimeType` receiver stands for.
-fn receiver(rt: &mut CilCtx, this: &Value) -> R<TypeId> {
+pub(super) fn receiver(rt: &mut CilCtx, this: &Value) -> R<TypeId> {
     match rt.type_of_type_object(this) {
         Some(t) => Ok(t),
         None => rt.bad_program("not a runtime type"),
@@ -325,6 +334,22 @@ pub mod reflection {
             set_out(names, &arr);
         }
         Ok(())
+    }
+
+    #[op(rename(cil = "QCall!String_Intern"))]
+    pub fn string_intern(rt: &mut CilCtx, handle: Addr) -> Result<(), Value> {
+        let s = slot_value(handle);
+        let Some(chars) = crate::objects::chars_of(&s).map(<[u16]>::to_vec) else { return Ok(()) };
+        let v = rt.intern_u16(&chars)?;
+        set_out(handle, &v);
+        Ok(())
+    }
+
+    #[op(rename(cil = "QCall!String_IsInterned"))]
+    pub fn string_is_interned(rt: &mut CilCtx, handle: Addr) {
+        let s = slot_value(handle);
+        let found = crate::objects::chars_of(&s).and_then(|c| rt.objs.interned.get(c).cloned());
+        set_out(handle, &found.unwrap_or(Value::Null));
     }
 
     #[op(rename(cil = "System.RuntimeTypeHandle::InternalAllocNoChecks_FastPath"))]
