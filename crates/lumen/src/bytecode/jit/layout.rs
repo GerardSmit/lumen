@@ -1555,6 +1555,17 @@ pub(crate) fn prop_set_num(
     prop_put_num(fb, prop, n);
 }
 
+/// The address of the value word of `v`'s own writable data property through the baked IC
+/// (the guards of [`prop_ref`]).
+pub(crate) fn prop_word_ref(fb: &mut FunctionBuilder, v: IrValue, ic: &PropIc, miss: Block) -> IrValue {
+    let Some(l) = layout() else {
+        always_miss(fb, miss);
+        return fb.iconst(PTR, 0);
+    };
+    let prop = prop_ref_l(fb, l, v, ic, miss);
+    let o = fb.iconst(PTR, l.prop_packed as i64);
+    fb.binary(BinaryOp::Iadd, prop, o)
+}
 /// The `Property` of `v`'s own writable data property through the baked IC, with every guard
 /// a store to it needs except on the old value (see [`prop_set_num`]); misses otherwise.
 pub(crate) fn prop_ref(fb: &mut FunctionBuilder, v: IrValue, ic: &PropIc, miss: Block) -> IrValue {

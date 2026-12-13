@@ -1,0 +1,511 @@
+# Expected status of the vendored Godot test scripts (`tests/conformance.rs`):
+# `path pass|fail|skip reason`.
+analyzer/errors/abstract_methods.gd fail got: line 3: got "<end>", expected ">> ERROR at line 14: Class \"Test2\" must implement \"AbstractClass.some_func()\" and other inherited abstract methods or be marked as \"@abstract\"."
+analyzer/errors/annotation_non_constant_parameter.gd fail got: line 1: got "GDTEST_OK", expected "GDTEST_ANALYZER_ERROR"
+analyzer/errors/assign_constant.gd pass
+analyzer/errors/assign_to_read_only_property.gd skip needs Godot engine classes
+analyzer/errors/asymmetric_assignment_bad.gd fail got: line 2: got ">> ERROR at line 2: Value of type \"Color\" cannot be assigned to a variable of type \"String\".", expected ">> ERROR at line 2: Cannot assign a value of type \"Color\" as \"String\"."
+analyzer/errors/await_signal_no_infer.gd fail got: line 1: got "GDTEST_OK", expected "GDTEST_ANALYZER_ERROR"
+analyzer/errors/bitwise_float.gd pass
+analyzer/errors/call_not_existing_static_method.gd pass
+analyzer/errors/compat_get_property_list.gd fail got: line 1: got "GDTEST_OK", expected "GDTEST_ANALYZER_ERROR"
+analyzer/errors/compile_time_errors.gd fail got: line 1: got "GDTEST_RUNTIME_ERROR", expected "GDTEST_ANALYZER_ERROR"
+analyzer/errors/constant_collections.gd pass
+analyzer/errors/constant_subscript_type.gd fail got: line 1: got "GDTEST_OK", expected "GDTEST_ANALYZER_ERROR"
+analyzer/errors/construct_abstract_class.gd pass
+analyzer/errors/constructor_call_type.gd fail got: line 1: got "GDTEST_OK", expected "GDTEST_ANALYZER_ERROR"
+analyzer/errors/cyclic_reference.gd fail got: line 3: got ">> ERROR at line 1: Could not resolve member \"ENUM_VALUE_0\": Cyclic reference.", expected ">> ERROR at line 1: Enum values must be constant."
+analyzer/errors/dictionary_duplicate_key.gd pass
+analyzer/errors/dictionary_string_stringname_equivalent.gd pass
+analyzer/errors/enum_declaration_and_usage.gd skip needs Godot engine classes
+analyzer/errors/enum_type_checking.gd fail got: line 3: got ">> ERROR at line 19: Cannot assign a value of type \"enum_type_checking.gd.MyOtherEnum\" as \"enum_type_checking.gd.MyEnum\".", expected ">> ERROR at line 9: Cannot assign a value of type enum_type_checking.gd.MyOtherEnum to variable \"class_var_1\" with specified type enum_type_checking.gd.MyEnum."
+analyzer/errors/export_node_in_non_node_derived_class.gd fail got: line 1: got "GDTEST_OK", expected "GDTEST_ANALYZER_ERROR"
+analyzer/errors/for_loop_inferred_type.gd fail got: line 3: got "<end>", expected ">> ERROR at line 18: Expression is of type \"int\" so it can't be of type \"String\"."
+analyzer/errors/for_loop_wrong_specified_type.gd fail got: line 4: got "<end>", expected ">> ERROR at line 7: Cannot have an element of type \"int\" in an array of type \"Array[String]\"."
+analyzer/errors/free_self.gd fail got: line 1: got "GDTEST_OK", expected "GDTEST_ANALYZER_ERROR"
+analyzer/errors/function_signature_compatibility.gd fail got: line 4: got ">> ERROR at line 21: The function signature doesn't match the parent. Parent signature is \"f4(int) -> int\".", expected ">> ERROR at line 20: The function signature doesn't match the parent. Parent signature is \"f3(int = <default>) -> int\"."
+analyzer/errors/get_node_shorthand.gd skip needs Godot engine classes
+analyzer/errors/incompatible_assignment.gd pass
+analyzer/errors/inferring_with_weak_type.gd fail got: line 2: got ">> ERROR at line 9: Cannot infer the type of \"local_inferred\" variable because the value doesn't have a set type.", expected ">> ERROR at line 2: Cannot infer the type of \"member_inferred\" variable because the value doesn't have a set type."
+analyzer/errors/inner_base.gd fail got: line 6: got ">> ERROR at line 22: Cyclic inheritance.", expected ">> ERROR at line 18: Classes can not inherit from their own members."
+analyzer/errors/invalid_array_index.gd pass
+analyzer/errors/invalid_cast.gd fail got: line 3: got "<end>", expected ">> ERROR at line 4: Invalid cast. Cannot convert from \"int\" to \"Node\"."
+analyzer/errors/invalid_concatenation.gd pass
+analyzer/errors/invalid_constant.gd pass
+analyzer/errors/invalid_identifier.gd pass
+analyzer/errors/invalid_inheritance.gd skip needs Godot engine classes
+analyzer/errors/invalid_instantiation.gd skip needs Godot engine classes
+analyzer/errors/invalid_member_usage.gd fail got: line 3: got ">> ERROR at line 13: Function \"CONSTANT()\" not found in base self.", expected ">> ERROR at line 13: Member \"CONSTANT\" is not a function."
+analyzer/errors/invalid_return.gd fail got: line 3: got "<end>", expected ">> ERROR at line 4: Constructor cannot have an explicit return type."
+analyzer/errors/leading_number_separator.gd pass
+analyzer/errors/local_const_as_type.gd fail got: line 2: got ">> ERROR at line 4: Could not find type \"EnumType\" in the current scope.", expected ">> ERROR at line 4: Local constant \"EnumType\" is not resolved at this point."
+analyzer/errors/match.gd fail got: line 2: got ">> ERROR at line 5: Expression in match pattern must be a constant expression, an identifier, or an attribute access (\"A.B\").", expected ">> ERROR at line 7: Expression in match pattern must be a constant expression, an identifier, or an attribute access (\"A.B\")."
+analyzer/errors/missing_argument.gd pass
+analyzer/errors/not_found_member.gd skip needs Godot engine classes
+analyzer/errors/not_found_type.gd pass
+analyzer/errors/object_invalid_constructor.gd pass
+analyzer/errors/onready_within_non_node.gd pass
+analyzer/errors/onready_within_non_node_inner_class.gd pass
+analyzer/errors/outer_class_lookup.gd pass
+analyzer/errors/params_default_forward_reference.gd fail got: line 2: got ">> ERROR at line 9: Identifier \"nondefault2\" not declared in the current scope.", expected ">> ERROR at line 8: Identifier \"defc\" not declared in the current scope."
+analyzer/errors/prints_base_type_not_found.gd pass
+analyzer/errors/properties.gd fail got: line 4: got ">> ERROR at line 19: Value of type \"int\" cannot be assigned to a variable of type \"String\".", expected ">> ERROR at line 13: Function with return type \"int\" cannot be used as getter for a property of type \"String\"."
+analyzer/errors/redefine_constant.gd pass
+analyzer/errors/shadowing.gd fail got: line 1: got "GDTEST_OK", expected "GDTEST_ANALYZER_ERROR"
+analyzer/errors/static_access_non_static.gd fail got: line 3: got ">> ERROR at line 12: Cannot call non-static function \"non_static_func()\" from the static function \"<anonymous lambda>()\".", expected ">> ERROR at line 12: Cannot call non-static function \"non_static_func()\" from the static function \"@static_var_12_setter()\"."
+analyzer/errors/static_var_export_annotation.gd pass
+analyzer/errors/super_nonexistent_base_method.gd pass
+analyzer/errors/ternary_weak_infer.gd fail got: line 1: got "GDTEST_OK", expected "GDTEST_ANALYZER_ERROR"
+analyzer/errors/typed_array.gd fail got: line 1: got "GDTEST_RUNTIME_ERROR", expected "GDTEST_ANALYZER_ERROR"
+analyzer/errors/typed_dictionary.gd fail got: line 1: got "GDTEST_RUNTIME_ERROR", expected "GDTEST_ANALYZER_ERROR"
+analyzer/errors/typehint_non_const.gd fail got: line 2: got ">> ERROR at line 7: Could not find type \"ItemStatic\" under base \"UserDef\".", expected ">> ERROR at line 7: Member \"ItemStatic\" under base \"UserDef\" is not a valid type."
+analyzer/errors/untyped_override_return_incompatible_type.gd fail got: line 1: got "GDTEST_OK", expected "GDTEST_ANALYZER_ERROR"
+analyzer/errors/untyped_override_untyped_return.gd fail got: line 1: got "GDTEST_OK", expected "GDTEST_ANALYZER_ERROR"
+analyzer/errors/use_value_of_void_function.gd skip needs Godot engine classes
+analyzer/errors/utility_functions.gd fail got: line 1: got "GDTEST_RUNTIME_ERROR", expected "GDTEST_ANALYZER_ERROR"
+analyzer/errors/variable_overloads_superclass_function.gd fail got: line 1: got "GDTEST_OK", expected "GDTEST_ANALYZER_ERROR"
+analyzer/errors/variadic_functions.gd fail got: line 4: got "<end>", expected ">> ERROR at line 15: The rest parameter type must be \"Array\", but \"int\" is specified."
+analyzer/errors/virtual_super_not_implemented.gd pass
+analyzer/features/allow_get_node_with_onready.gd skip needs Godot engine classes
+analyzer/features/allow_void_function_to_return_void.gd pass
+analyzer/features/annotation_constant_expression_parameters.gd pass
+analyzer/features/array_string_stringname_equivalent.gd pass
+analyzer/features/as.gd pass
+analyzer/features/assert_literal_false.gd pass
+analyzer/features/assign_to_native_enum_property.gd skip needs Godot engine classes
+analyzer/features/assignments_with_untyped.gd pass
+analyzer/features/assymetric_assignment_good.gd pass
+analyzer/features/auto_inferred_type_dont_error.gd skip needs Godot engine classes
+analyzer/features/await_type_inference.gd pass
+analyzer/features/await_with_signals_no_warning.gd fail got: line 1: got "GDTEST_RUNTIME_ERROR", expected "GDTEST_OK"
+analyzer/features/base_outer_resolution.gd fail got: line 1: got "GDTEST_ANALYZER_ERROR", expected "GDTEST_OK"
+analyzer/features/boolean_operators_for_all_types.gd fail got: line 1: got "GDTEST_ANALYZER_ERROR", expected "GDTEST_OK"
+analyzer/features/call_self_get_name.gd fail got: line 1: got "GDTEST_ANALYZER_ERROR", expected "GDTEST_OK"
+analyzer/features/call_static_builtin_function.gd pass
+analyzer/features/cast_enum_to_int.gd pass
+analyzer/features/cast_non_null.gd pass
+analyzer/features/class_from_parent.gd pass
+analyzer/features/class_inference_is_weak.gd pass
+analyzer/features/const_array_and_dictionary_constructors.gd fail got: line 1: got "GDTEST_ANALYZER_ERROR", expected "GDTEST_OK"
+analyzer/features/const_conversions.gd pass
+analyzer/features/constant_expressions.gd fail got: line 1: got "GDTEST_ANALYZER_ERROR", expected "GDTEST_OK"
+analyzer/features/constants_from_parent.gd pass
+analyzer/features/default_arg_convertable.gd pass
+analyzer/features/enum_access_types.gd pass
+analyzer/features/enum_as_const.gd pass
+analyzer/features/enum_assign_enum_to_int_typed_var.gd pass
+analyzer/features/enum_assign_int_cast_to_same_enum.gd pass
+analyzer/features/enum_assign_other_enum_cast_to_same_enum.gd pass
+analyzer/features/enum_assign_same_enum.gd pass
+analyzer/features/enum_duplicate_into_dict.gd pass
+analyzer/features/enum_from_base.gd pass
+analyzer/features/enum_from_outer.gd pass
+analyzer/features/enum_function_typecheck.gd pass
+analyzer/features/enum_is_treated_as_int.gd pass
+analyzer/features/enum_named_no_shadow.gd pass
+analyzer/features/enum_native_access_types.gd skip needs Godot engine classes
+analyzer/features/enum_type_is_treated_as_dictionary.gd pass
+analyzer/features/enum_typecheck_inner_class.gd pass
+analyzer/features/enum_unnamed_depend.gd pass
+analyzer/features/enum_value_from_parent.gd pass
+analyzer/features/enums_in_range_call.gd pass
+analyzer/features/export_enum_as_dictionary.gd fail got: line 2: got "var test_1: Variant", expected "var test_1: Dictionary"
+analyzer/features/extend_abstract_class.gd skip needs Godot engine classes
+analyzer/features/external_enum_as_constant.gd pass
+analyzer/features/external_inner_class_as_constant.gd pass
+analyzer/features/external_parser.gd pass
+analyzer/features/for_loop_on_variant.gd pass
+analyzer/features/for_range_usage.gd pass
+analyzer/features/function_match_parent_signature_with_default_dict_void.gd pass
+analyzer/features/function_match_parent_signature_with_extra_parameters.gd pass
+analyzer/features/function_param_type_contravariance.gd skip needs Godot engine classes
+analyzer/features/function_return_type_covariance.gd skip needs Godot engine classes
+analyzer/features/getter_return_type.gd pass
+analyzer/features/global_builtin_and_native_enums.gd skip needs Godot engine classes
+analyzer/features/global_enums.gd fail got: line 1: got "GDTEST_ANALYZER_ERROR", expected "GDTEST_OK"
+analyzer/features/hard_variants.gd fail got: line 1: got "GDTEST_ANALYZER_ERROR", expected "GDTEST_OK"
+analyzer/features/infer_type_on_string_format.gd pass
+analyzer/features/inferred_return_type.gd pass
+analyzer/features/inheritance_signature_check_no_meta.gd pass
+analyzer/features/inner_class_access_from_inside.gd pass
+analyzer/features/inner_class_as_return_type.gd fail got: line 1: got "GDTEST_ANALYZER_ERROR", expected "GDTEST_OK"
+analyzer/features/lambda_cyclic_ref_body.gd pass
+analyzer/features/lambda_typed.gd pass
+analyzer/features/local_const_as_type.gd fail got: line 1: got "GDTEST_ANALYZER_ERROR", expected "GDTEST_OK"
+analyzer/features/local_inference_is_weak.gd pass
+analyzer/features/lookup_class.gd fail got: line 1: got "GDTEST_ANALYZER_ERROR", expected "GDTEST_OK"
+analyzer/features/lookup_signal.gd pass
+analyzer/features/native_typed_assign_null.gd skip needs Godot engine classes
+analyzer/features/null_initializer.gd pass
+analyzer/features/onready_on_inner_class_with_non_node_outer.gd pass
+analyzer/features/out_of_order.gd pass
+analyzer/features/out_of_order_external.gd fail got: line 1: got "GDTEST_ANALYZER_ERROR", expected "GDTEST_OK"
+analyzer/features/preload_constant_types_are_inferred.gd pass
+analyzer/features/preload_cyclic_reference.gd fail got: line 1: got "GDTEST_ANALYZER_ERROR", expected "GDTEST_OK"
+analyzer/features/preload_script_native_type.gd fail got: line 1: got "GDTEST_RUNTIME_ERROR", expected "GDTEST_OK"
+analyzer/features/property_functions.gd pass
+analyzer/features/property_inline.gd pass
+analyzer/features/return_conversions.gd pass
+analyzer/features/return_variant_typed.gd pass
+analyzer/features/script_typed_assign_null.gd skip needs Godot engine classes
+analyzer/features/static_method_builtin_type.gd pass
+analyzer/features/static_non_static_access.gd pass
+analyzer/features/subscript_self.gd fail got: line 1: got "GDTEST_ANALYZER_ERROR", expected "GDTEST_OK"
+analyzer/features/ternary_hard_infer.gd pass
+analyzer/features/type_test_usage.gd pass
+analyzer/features/typed_array_as_default_parameter.gd pass
+analyzer/features/typed_array_dont_make_literal_typed_with_weak_type.gd pass
+analyzer/features/typed_array_inferred_access_isnt_constant.gd pass
+analyzer/features/typed_array_usage.gd fail got: line 1: got "GDTEST_RUNTIME_ERROR", expected "GDTEST_OK"
+analyzer/features/typed_array_with_custom_class.gd pass
+analyzer/features/typed_dictionary_as_default_parameter.gd pass
+analyzer/features/typed_dictionary_inferred_access_isnt_constant.gd pass
+analyzer/features/typed_dictionary_usage.gd fail got: line 1: got "GDTEST_RUNTIME_ERROR", expected "GDTEST_OK"
+analyzer/features/typed_dictionary_with_custom_class.gd skip needs Godot engine classes
+analyzer/features/unassigned_builtin_typed.gd pass
+analyzer/features/untyped_override_return_compatible_type.gd skip needs Godot engine classes
+analyzer/features/use_preload_script_as_type.gd fail got: line 1: got "GDTEST_ANALYZER_ERROR", expected "GDTEST_OK"
+analyzer/features/vararg_call.gd pass
+analyzer/features/variant_arg_in_virtual_method.gd pass
+analyzer/features/virtual_method_implemented.gd pass
+analyzer/features/warning_ignore_targets.gd fail got: line 2: got "~~ WARNING at line 14: (NARROWING_CONVERSION) Narrowing conversion (float is converted to int and loses precision).", expected "~~ WARNING at line 3: (CONFUSABLE_IDENTIFIER) The identifier \"my_vАr\" has misleading characters and might be confused with something else."
+analyzer/features/warning_ignore_warnings.gd skip needs Godot engine classes
+analyzer/features/weak_initializer.gd pass
+analyzer/warnings/cast_enum_bad_enum.gd fail got: line 2: got "2", expected "~~ WARNING at line 5: (INT_AS_ENUM_WITHOUT_MATCH) Cannot cast 2 as Enum \"cast_enum_bad_enum.gd.MyEnum\": no enum member has matching value."
+analyzer/warnings/cast_enum_bad_int.gd fail got: line 2: got "2", expected "~~ WARNING at line 4: (INT_AS_ENUM_WITHOUT_MATCH) Cannot cast 2 as Enum \"cast_enum_bad_int.gd.MyEnum\": no enum member has matching value."
+analyzer/warnings/confusable_capture_reassignment.gd fail got: line 4: got "~~ WARNING at line 16: (CONFUSABLE_CAPTURE_REASSIGNMENT) Reassigning lambda capture does not modify the outer local variable \"array_assign\".", expected "~~ WARNING at line 15: (CONFUSABLE_CAPTURE_REASSIGNMENT) Reassigning lambda capture does not modify the outer local variable \"vector\"."
+analyzer/warnings/confusable_local_declaration.gd fail got: line 2: got "1", expected "~~ WARNING at line 3: (CONFUSABLE_LOCAL_DECLARATION) The variable \"a\" is declared below in the parent block."
+analyzer/warnings/confusable_local_usage.gd fail got: line 2: got "~~ WARNING at line 5: (SHADOWED_VARIABLE) The local variable \"a\" is shadowing an already-declared variable at line 1 in the current class.", expected "~~ WARNING at line 4: (CONFUSABLE_LOCAL_USAGE) The identifier \"a\" will be shadowed below in the block."
+analyzer/warnings/confusable_local_usage_initializer.gd fail got: line 2: got "~~ WARNING at line 5: (SHADOWED_VARIABLE) The local variable \"a\" is shadowing an already-declared variable at line 1 in the current class.", expected "~~ WARNING at line 4: (CONFUSABLE_LOCAL_USAGE) The identifier \"a\" will be shadowed below in the block."
+analyzer/warnings/confusable_local_usage_loop.gd fail got: line 2: got "~~ WARNING at line 6: (SHADOWED_VARIABLE) The local variable \"a\" is shadowing an already-declared variable at line 1 in the current class.", expected "~~ WARNING at line 5: (CONFUSABLE_LOCAL_USAGE) The identifier \"a\" will be shadowed below in the block."
+analyzer/warnings/confusable_temporary_modification.gd skip needs Godot engine classes
+analyzer/warnings/enum_without_default_value.gd fail got: line 2: got "0", expected "~~ WARNING at line 4: (ENUM_VARIABLE_WITHOUT_DEFAULT) The variable \"has_no_zero\" has an enum type and does not set an explicit default value. The default will be set to \"0\"."
+analyzer/warnings/get_node_without_onready.gd skip needs Godot engine classes
+analyzer/warnings/inference_with_variant.gd fail got: line 1: got "GDTEST_ANALYZER_ERROR", expected "GDTEST_OK"
+analyzer/warnings/lambda_shadowing_arg.gd pass
+analyzer/warnings/lambda_unused_arg.gd pass
+analyzer/warnings/missing_await.gd fail got: line 2: got "<end>", expected "~~ WARNING at line 7: (MISSING_AWAIT) \"await\" keyword might be desired because the expression is a coroutine."
+analyzer/warnings/non_tool_extends_tool.gd fail got: line 2: got "<end>", expected "~~ WARNING at line 1: (MISSING_TOOL) The base class script has the \"@tool\" annotation, but this script does not have it."
+analyzer/warnings/non_tool_extends_tool_ignored.gd pass
+analyzer/warnings/onready_with_cast.gd skip needs Godot engine classes
+analyzer/warnings/onready_with_export.gd fail got: line 2: got "warn", expected "~~ WARNING at line 3: (ONREADY_WITH_EXPORT) \"@onready\" will set the default value after \"@export\" takes effect and will override it."
+analyzer/warnings/overriding_native_method.gd fail got: line 2: got "warn", expected "~~ WARNING at line 4: (NATIVE_METHOD_OVERRIDE) The method \"get()\" overrides a method from native class \"Object\". This won't be called by the engine and may not work as expected."
+analyzer/warnings/redundant_await.gd fail got: line 4: got "~~ WARNING at line 45: (REDUNDANT_AWAIT) \"await\" keyword is unnecessary because the expression isn't a coroutine nor a signal.", expected "~~ WARNING at line 32: (REDUNDANT_AWAIT) \"await\" keyword is unnecessary because the expression isn't a coroutine nor a signal."
+analyzer/warnings/shadowed_constant.gd pass
+analyzer/warnings/shadowed_global_identifier.gd pass
+analyzer/warnings/shadowed_variable_class.gd pass
+analyzer/warnings/shadowed_variable_function.gd pass
+analyzer/warnings/shadowing.gd fail got: line 2: got "~~ WARNING at line 12: (SHADOWED_GLOBAL_IDENTIFIER) The variable \"Array\" has the same name as a built-in type.", expected "~~ WARNING at line 6: (SHADOWED_GLOBAL_IDENTIFIER) The variable \"print_debug\" has the same name as a built-in function."
+analyzer/warnings/unsafe_call_argument.gd skip needs Godot engine classes
+analyzer/warnings/unsafe_cast.gd skip needs Godot engine classes
+analyzer/warnings/untyped_declaration.gd fail got: line 2: got "<end>", expected "~~ WARNING at line 6: (UNTYPED_DECLARATION) Parameter \"_arg\" has no static type."
+analyzer/warnings/unused_argument.gd pass
+analyzer/warnings/unused_constant.gd pass
+analyzer/warnings/unused_identifiers_attribute_collision.gd pass
+analyzer/warnings/unused_private_class_variable.gd pass
+analyzer/warnings/unused_signal.gd pass
+analyzer/warnings/unused_variable.gd pass
+analyzer/warnings/unused_variable_assigned.gd fail got: line 2: got "<end>", expected "~~ WARNING at line 4: (UNUSED_PARAMETER) The parameter \"param\" is never used in the function \"param_test()\". If this is intended, prefix it with an underscore: \"_param\"."
+analyzer/warnings/unused_variable_pattern_guard.gd pass
+parser/errors/annotation_deprecated.gd pass
+parser/errors/annotation_experimental.gd pass
+parser/errors/annotation_extra_comma.gd pass
+parser/errors/annotation_inapplicable.gd pass
+parser/errors/annotation_tutorial.gd pass
+parser/errors/annotation_unrecognized.gd pass
+parser/errors/array_consecutive_commas.gd pass
+parser/errors/assignment_2_equal_signs.gd pass
+parser/errors/assignment_3_equal_signs.gd pass
+parser/errors/assignment_empty_assignee.gd pass
+parser/errors/assignment_in_if.gd pass
+parser/errors/assignment_in_var.gd pass
+parser/errors/assignment_in_var_if.gd pass
+parser/errors/assignment_without_identifier.gd pass
+parser/errors/bad_continue_in_lambda.gd pass
+parser/errors/bad_r_string_1.gd pass
+parser/errors/bad_r_string_2.gd pass
+parser/errors/bad_r_string_3.gd pass
+parser/errors/binary_complement_without_argument.gd pass
+parser/errors/boolean_negation_without_argument.gd pass
+parser/errors/boolean_negation_without_argument_using_bang.gd pass
+parser/errors/brace_syntax.gd pass
+parser/errors/class_name_after_annotation.gd pass
+parser/errors/constant_conflicts_variable.gd pass
+parser/errors/default_value_in_function_call.gd pass
+parser/errors/dollar_assignment_bug_53696.gd pass
+parser/errors/double_dictionary_comma.gd pass
+parser/errors/double_dot.gd pass
+parser/errors/duplicate_icon.gd pass
+parser/errors/duplicate_tool.gd pass
+parser/errors/export_enum_wrong_array_type.gd fail got: line 1: got "GDTEST_OK", expected "GDTEST_ANALYZER_ERROR"
+parser/errors/export_enum_wrong_type.gd fail got: line 1: got "GDTEST_OK", expected "GDTEST_ANALYZER_ERROR"
+parser/errors/export_godot3_syntax.gd pass
+parser/errors/export_godot3_syntax_with_args.gd pass
+parser/errors/export_tool_button_requires_tool_mode.gd fail got: line 1: got "GDTEST_RUNTIME_ERROR", expected "GDTEST_ANALYZER_ERROR"
+parser/errors/function_conflicts_constant.gd pass
+parser/errors/function_conflicts_variable.gd pass
+parser/errors/identifier_similar_to_keyword.gd pass
+parser/errors/invalid_escape_sequence.gd pass
+parser/errors/invalid_identifier_number.gd pass
+parser/errors/invalid_identifier_string.gd pass
+parser/errors/invalid_ternary_operator.gd pass
+parser/errors/lambda_no_continue_on_new_line.gd pass
+parser/errors/lambda_standalone.gd pass
+parser/errors/lambda_without_colon.gd pass
+parser/errors/match_guard_with_assignment.gd pass
+parser/errors/match_multiple_variable_binds_in_branch.gd pass
+parser/errors/missing_closing_expr_paren.gd pass
+parser/errors/missing_colon.gd pass
+parser/errors/missing_expression_after_ternary_else.gd pass
+parser/errors/missing_paren_after_args.gd pass
+parser/errors/mistaken_decrement_operator.gd pass
+parser/errors/mistaken_increment_operator.gd pass
+parser/errors/mixing_tabs_spaces.textonly.gd pass
+parser/errors/multiple_number_separators.gd pass
+parser/errors/multiple_number_separators_after_decimal.gd pass
+parser/errors/nothing_after_dollar.gd pass
+parser/errors/redefine_keyword.gd pass
+parser/errors/redefine_local_constant_with_keyword.gd pass
+parser/errors/static_constructor_not_static.gd pass
+parser/errors/static_constructor_returning_something.gd pass
+parser/errors/subscript_without_index.gd pass
+parser/errors/unexpected_token_in_class_body.gd pass
+parser/errors/variable_conflicts_constant.gd pass
+parser/errors/variable_conflicts_for_variable.gd pass
+parser/errors/variable_conflicts_function.gd pass
+parser/errors/variable_conflicts_variable.gd pass
+parser/errors/variadic_func_params_after_rest.gd pass
+parser/errors/variadic_func_rest_after_rest.gd pass
+parser/errors/variadic_func_rest_with_default.gd pass
+parser/errors/variadic_func_static_init.gd pass
+parser/errors/vcs_conflict_marker.gd pass
+parser/errors/warning_ignore_extra_start.gd pass
+parser/errors/warning_ignore_restore_without_start.gd pass
+parser/errors/wrong_value_after_dollar.gd pass
+parser/errors/wrong_value_after_dollar_slash.gd pass
+parser/errors/yield_instead_of_await.gd pass
+parser/features/advanced_expression_matching.gd pass
+parser/features/allow_id_similar_to_keyword_in_ascii.gd pass
+parser/features/allowed_keywords_as_identifiers.gd fail got: line 2: got "~~ WARNING at line 6: (SHADOWED_GLOBAL_IDENTIFIER) The variable \"PI\" has the same name as a global constant.", expected "match"
+parser/features/annotations.gd fail got: line 2: got "var test_1: Variant = null", expected "var test_1: int = null"
+parser/features/array.gd pass
+parser/features/arrays_dictionaries_nested_const.gd pass
+parser/features/basic_expression_matching.gd pass
+parser/features/bitwise_operators.gd pass
+parser/features/class.gd pass
+parser/features/class_inheritance.gd pass
+parser/features/class_inheritance_access.gd fail got: line 1: got "GDTEST_RUNTIME_ERROR", expected "GDTEST_OK"
+parser/features/class_name.gd pass
+parser/features/concatenation.gd pass
+parser/features/constants.gd pass
+parser/features/continuation_lines_comments.bin.gd pass
+parser/features/dictionary.gd pass
+parser/features/dictionary_lua_style.gd pass
+parser/features/dictionary_mixed_syntax.gd pass
+parser/features/dollar_and_percent_get_node.gd skip needs Godot engine classes
+parser/features/dollar_node_paths.gd skip needs Godot engine classes
+parser/features/enum.gd pass
+parser/features/export_arrays.gd fail got: line 2: got "var test_dir: Array[String]", expected "var test_dir: Array"
+parser/features/export_enum.gd fail got: line 2: got "var test_untyped: Variant = null", expected "var test_untyped: int = null"
+parser/features/export_variable.gd skip needs Godot engine classes
+parser/features/float_notation.gd pass
+parser/features/for_range.gd pass
+parser/features/function_default_parameter_type_inference.gd pass
+parser/features/function_many_parameters.gd pass
+parser/features/good_continue_in_lambda.gd pass
+parser/features/if_after_lambda.gd pass
+parser/features/in.gd pass
+parser/features/is_not_operator.gd pass
+parser/features/lambda_callable.gd pass
+parser/features/lambda_capture_callable.gd pass
+parser/features/lambda_default_parameter_capture.gd pass
+parser/features/lambda_ends_with_new_line.gd pass
+parser/features/lambda_named_callable.gd pass
+parser/features/match.gd pass
+parser/features/match_array.gd pass
+parser/features/match_bind_unused.gd pass
+parser/features/match_dictionary.gd pass
+parser/features/match_multiple_patterns_with_array.gd pass
+parser/features/match_multiple_variable_binds_in_pattern.gd pass
+parser/features/match_with_variables.gd pass
+parser/features/mixed_indentation_on_blank_lines.gd pass
+parser/features/multiline_arrays.gd pass
+parser/features/multiline_assert.gd pass
+parser/features/multiline_dictionaries.gd pass
+parser/features/multiline_if.gd pass
+parser/features/multiline_preload.gd fail got: line 1: got "GDTEST_ANALYZER_ERROR", expected "GDTEST_OK"
+parser/features/multiline_strings.gd pass
+parser/features/multiline_vector.gd pass
+parser/features/nested_arithmetic.gd pass
+parser/features/nested_array.gd pass
+parser/features/nested_dictionary.gd pass
+parser/features/nested_function_calls.gd pass
+parser/features/nested_if.gd pass
+parser/features/nested_match.gd pass
+parser/features/nested_parentheses.gd pass
+parser/features/number_literals_with_sign.gd pass
+parser/features/number_separators.gd pass
+parser/features/operator_assign.gd pass
+parser/features/property_setter_getter.gd pass
+parser/features/r_strings.gd pass
+parser/features/reserved_keywords_as_attribute.gd pass
+parser/features/semicolon_as_end_statement.gd pass
+parser/features/semicolon_as_terminator.gd pass
+parser/features/signal_declaration.gd pass
+parser/features/single_line_declaration.gd pass
+parser/features/space_indentation.gd pass
+parser/features/static_typing.gd pass
+parser/features/str_preserves_case.gd pass
+parser/features/string_formatting.gd pass
+parser/features/super.gd pass
+parser/features/trailing_comma_in_function_args.gd pass
+parser/features/truthiness.gd pass
+parser/features/typed_arrays.gd pass
+parser/features/typed_dictionaries.gd pass
+parser/features/unicode_identifiers.gd pass
+parser/features/unnamed_enums_outer_conflicts.gd pass
+parser/features/variable_declaration.gd pass
+parser/features/vector_inf.gd pass
+parser/features/warning_ignore_regions.gd pass
+parser/features/while.gd pass
+parser/warnings/assert_always_true.gd pass
+parser/warnings/confusable_identifier.gd skip needs Godot engine classes
+parser/warnings/deprecated_operators.gd pass
+parser/warnings/empty_file.norun.gd pass
+parser/warnings/empty_file_comment.norun.gd pass
+parser/warnings/empty_file_newline.norun.gd pass
+parser/warnings/empty_file_newline_comment.norun.gd pass
+parser/warnings/enum_assign_int_without_casting.gd fail got: line 2: got "0", expected "~~ WARNING at line 5: (INT_AS_ENUM_WITHOUT_CAST) Integer used when an enum value is expected. If this is intended, cast the integer to the enum type using the \"as\" keyword."
+parser/warnings/incompatible_ternary.gd pass
+parser/warnings/integer_division.gd pass
+parser/warnings/match_default_not_at_end.gd pass
+parser/warnings/narrowing_conversion.gd pass
+parser/warnings/return_value_discarded.gd fail got: line 3: got "~~ WARNING at line 7: (STANDALONE_EXPRESSION) Standalone expression (the line may have no effect).", expected "~~ WARNING at line 7: (RETURN_VALUE_DISCARDED) The function \"preload()\" returns a value that will be discarded if not used."
+parser/warnings/standalone_expression.gd fail got: line 2: got "~~ WARNING at line 17: (STANDALONE_EXPRESSION) Standalone expression (the line may have no effect).", expected "~~ WARNING at line 1: (STANDALONE_EXPRESSION) Standalone expression (the line may have no effect)."
+parser/warnings/standalone_ternary.gd pass
+parser/warnings/static_called_on_instance.gd fail got: line 1: got "GDTEST_RUNTIME_ERROR", expected "GDTEST_OK"
+parser/warnings/unassigned_variable.gd fail got: line 2: got "<null>", expected "~~ WARNING at line 3: (UNASSIGNED_VARIABLE) The variable \"unassigned\" is used before being assigned a value."
+parser/warnings/unassigned_variable_op_assign.gd fail got: line 2: got "<end>", expected "~~ WARNING at line 4: (UNASSIGNED_VARIABLE_OP_ASSIGN) The variable \"__\" is modified with the compound-assignment operator \"+=\" but was not previously initialized."
+parser/warnings/unreachable_code_after_return.gd pass
+parser/warnings/unreachable_code_after_return_bug_55154.gd pass
+runtime/errors/array_bad_index.gd pass
+runtime/errors/assign_freed_instance.gd skip needs Godot engine classes
+runtime/errors/assign_to_read_only_property.gd skip needs Godot engine classes
+runtime/errors/bad_conversion_for_default_parameter.gd pass
+runtime/errors/callable_call_after_free_object.gd skip needs Godot engine classes
+runtime/errors/callable_call_invalid_arg_type.gd fail got: line 2: got ">> SCRIPT ERROR at runtime/errors/callable_call_invalid_arg_type.gd:3 on test(): Invalid type in function 'load' in base '@GlobalScope'. Cannot convert argument 1 from Array to String.", expected ">> SCRIPT ERROR at runtime/errors/callable_call_invalid_arg_type.gd:3 on test(): Invalid type in function '@GDScript::load (Callable)'. Cannot convert argument 1 from Array to String."
+runtime/errors/compat_get_property_list.gd fail got: line 1: got "GDTEST_OK", expected "GDTEST_RUNTIME_ERROR"
+runtime/errors/constant_collections.gd fail got: line 2: got ">> SCRIPT ERROR at runtime/errors/constant_collections.gd:7 on subtest_constant_array(): Invalid assignment on read-only value (on base: 'Dictionary').", expected ">> ERROR: Condition \"_p->read_only\" is true. Returning: false"
+runtime/errors/construct_abstract_class.gd fail got: line 1: got "GDTEST_ANALYZER_ERROR", expected "GDTEST_RUNTIME_ERROR"
+runtime/errors/division_by_zero.gd pass
+runtime/errors/for_loop_iterator_type_not_match_specified.gd pass
+runtime/errors/invalid_cast.gd skip needs Godot engine classes
+runtime/errors/invalid_property_assignment.gd skip needs Godot engine classes
+runtime/errors/modulo_by_zero.gd pass
+runtime/errors/non_static_method_call_on_native_class.gd skip needs Godot engine classes
+runtime/errors/outer_class_constants.gd fail got: line 2: got ">> SCRIPT ERROR at runtime/errors/outer_class_constants.gd:8 on subtest_type_hard(): Invalid access to property or key 'OUTER_CONST' on a base object of type 'GDScript'.", expected "~~ WARNING at line 8: (UNSAFE_PROPERTY_ACCESS) The property \"OUTER_CONST\" is not present on the inferred type \"Inner\" (but may be present on a subtype)."
+runtime/errors/typed_array.gd fail got: line 2: got ">> SCRIPT ERROR at runtime/errors/typed_array.gd:10 on subtest_assign_basic_to_typed(): Trying to assign an array of type \"Array\" to a variable of type \"Array[int]\".", expected "~~ WARNING at line 29: (UNSAFE_CALL_ARGUMENT) The argument 1 of the function \"expect_typed()\" requires the subtype \"Array[int]\" but the supertype \"Variant\" was provided."
+runtime/errors/typed_dictionary.gd fail got: line 2: got ">> SCRIPT ERROR at runtime/errors/typed_dictionary.gd:16 on subtest_assign_basic_to_typed(): Trying to assign a dictionary of type \"Dictionary\" to a variable of type \"Dictionary[int, int]\".", expected "~~ WARNING at line 45: (UNSAFE_CALL_ARGUMENT) The argument 1 of the function \"expect_typed()\" requires the subtype \"Dictionary[int, int]\" but the supertype \"Variant\" was provided."
+runtime/errors/untyped_override_return_incompatible_value.gd fail got: line 1: got "GDTEST_OK", expected "GDTEST_RUNTIME_ERROR"
+runtime/errors/untyped_override_return_incompatible_value_coroutine.gd fail got: line 2: got ">> SCRIPT ERROR at runtime/errors/untyped_override_return_incompatible_value_coroutine.gd:29 on test(): Trying to assign value of type 'String' to a variable of type 'bool'.", expected ">> SCRIPT ERROR at runtime/errors/untyped_override_return_incompatible_value_coroutine.gd:20 on B.bool_coroutine(): Trying to return a value of type \"String\" from a function whose return type is \"bool\"."
+runtime/errors/use_value_of_void_function.gd skip needs Godot engine classes
+runtime/errors/utility_functions.gd pass
+runtime/features/abstract_methods.gd pass
+runtime/features/argument_count.gd skip needs Godot engine classes
+runtime/features/array_implicit_conversions.gd fail got: line 2: got "[[1]]", expected "Array[PackedInt32Array]([PackedInt32Array(1)])"
+runtime/features/array_string_stringname_equivalent.gd pass
+runtime/features/arrays_arent_shared.gd pass
+runtime/features/assign_member_with_operation.gd skip needs Godot engine classes
+runtime/features/assign_operator.gd pass
+runtime/features/await_on_void.gd pass
+runtime/features/await_signal_with_parameters.gd pass
+runtime/features/await_with_overwritten_coroutine.gd fail got: line 2: got "~~ WARNING at line 2: (UNUSED_SIGNAL) The signal \"release_bool\" is declared but never explicitly used in the class.", expected "~~ WARNING at line 21: (REDUNDANT_AWAIT) \"await\" keyword is unnecessary because the expression isn't a coroutine nor a signal."
+runtime/features/await_without_coroutine.gd pass
+runtime/features/builtin_method_as_callable.gd fail got: line 1: got "GDTEST_RUNTIME_ERROR", expected "GDTEST_OK"
+runtime/features/call_native_static_base_method_runtime.gd skip needs Godot engine classes
+runtime/features/call_native_static_method.gd skip needs Godot engine classes
+runtime/features/callv_readonly_array.gd pass
+runtime/features/chain_assignment_works.gd pass
+runtime/features/compare_builtin_equals_null.gd skip needs Godot engine classes
+runtime/features/compare_builtin_not_equals_null.gd skip needs Godot engine classes
+runtime/features/compare_null_equals_builtin.gd skip needs Godot engine classes
+runtime/features/compare_null_not_equals_builtin.gd skip needs Godot engine classes
+runtime/features/const_class_reference.gd pass
+runtime/features/constants_are_read_only.gd pass
+runtime/features/conversion_for_default_parameter.gd pass
+runtime/features/conversion_member_variable.gd pass
+runtime/features/conversions_from_native_members.gd fail got: line 1: got "GDTEST_ANALYZER_ERROR", expected "GDTEST_OK"
+runtime/features/coroutine_clearing.gd fail got: line 6: got "subtest_order end", expected "LocalOwner predelete"
+runtime/features/ctor_as_callable.gd skip needs Godot engine classes
+runtime/features/default_set_beforehand.gd pass
+runtime/features/dictionaries_arent_shared.gd pass
+runtime/features/dictionary_string_stringname_equivalent.gd pass
+runtime/features/does_not_override_temp_values.gd fail got: line 1: got "GDTEST_RUNTIME_ERROR", expected "GDTEST_OK"
+runtime/features/duplicate_resource.gd fail got: line 1: got "GDTEST_RUNTIME_ERROR", expected "GDTEST_OK"
+runtime/features/emit_after_await.gd pass
+runtime/features/emit_one_shot_is_non_recursive.gd pass
+runtime/features/export_group_no_name_conflict_with_properties.gd fail got: line 5: got "var test_2: int = 0", expected "@export_category(\"test_1\")"
+runtime/features/first_class_callable_and_signal.gd skip needs Godot engine classes
+runtime/features/for_loop_iterator_object.gd fail got: line 1: got "GDTEST_RUNTIME_ERROR", expected "GDTEST_OK"
+runtime/features/for_loop_iterator_specified_types.gd fail got: line 1: got "GDTEST_ANALYZER_ERROR", expected "GDTEST_OK"
+runtime/features/for_loop_iterator_types.gd fail got: line 2: got "false", expected "true"
+runtime/features/for_range.gd pass
+runtime/features/free_is_callable.gd pass
+runtime/features/gdscript.gd fail got: line 1: got "GDTEST_ANALYZER_ERROR", expected "GDTEST_OK"
+runtime/features/gdscript_utility_implicit_conversion.gd fail got: line 1: got "GDTEST_ANALYZER_ERROR", expected "GDTEST_OK"
+runtime/features/getter_with_freed_object.gd pass
+runtime/features/lambda_bind_argument_count.gd pass
+runtime/features/lambda_captures.gd pass
+runtime/features/lambda_get_method.gd pass
+runtime/features/lambda_use_self.gd pass
+runtime/features/lua_assign.gd pass
+runtime/features/match_test_null.gd pass
+runtime/features/match_with_pattern_guards.gd pass
+runtime/features/member_info.gd fail got: line 1: got "GDTEST_ANALYZER_ERROR", expected "GDTEST_OK"
+runtime/features/member_info_abstract_methods.gd fail got: line 1: got "GDTEST_ANALYZER_ERROR", expected "GDTEST_OK"
+runtime/features/member_info_inheritance.gd fail got: line 1: got "GDTEST_ANALYZER_ERROR", expected "GDTEST_OK"
+runtime/features/metatypes.gd skip needs Godot engine classes
+runtime/features/native_static_method_as_callable.gd skip needs Godot engine classes
+runtime/features/object_constructor.gd pass
+runtime/features/object_iterators.gd skip needs Godot engine classes
+runtime/features/onready_base_before_subclass.gd fail got: line 2: got "<end>", expected "a"
+runtime/features/parameter_shadowing.gd pass
+runtime/features/params_default_values.gd pass
+runtime/features/property_with_operator_assignment.gd pass
+runtime/features/range_large_ints.gd pass
+runtime/features/range_optimized_in_for_has_int_iterator.gd pass
+runtime/features/range_returns_ints.gd pass
+runtime/features/recursion.gd pass
+runtime/features/release_at_end_of_statement.gd fail got: line 3: got "    end of statement", expected "    TestRefCounted released"
+runtime/features/reset_local_var_on_exit_block.gd fail got: line 2: got "3", expected "1"
+runtime/features/reset_unassigned_variables_in_loops.gd pass
+runtime/features/reset_uninit_local_vars.gd pass
+runtime/features/self_destruction.gd pass
+runtime/features/set_does_not_leak.gd skip needs Godot engine classes
+runtime/features/setter_chain_shared_types.gd fail got: line 9: got "prop1 setter <Inner>", expected "==="
+runtime/features/setter_chain_shared_types_2.gd fail got: line 6: got "set b [2]", expected "get b"
+runtime/features/simple_setter_chain_call_setter.gd pass
+runtime/features/single_underscore_node_name.gd skip needs Godot engine classes
+runtime/features/standalone_calls_do_not_write_to_nil.gd fail got: line 1: got "GDTEST_RUNTIME_ERROR", expected "GDTEST_OK"
+runtime/features/static_access_via_instance.gd fail got: line 1: got "GDTEST_ANALYZER_ERROR", expected "GDTEST_OK"
+runtime/features/static_constructor.gd pass
+runtime/features/static_func_as_callable.gd pass
+runtime/features/static_method_as_callable.gd pass
+runtime/features/static_variables.gd fail got: line 1: got "GDTEST_RUNTIME_ERROR", expected "GDTEST_OK"
+runtime/features/static_variables_2.gd pass
+runtime/features/static_variables_load.gd pass
+runtime/features/static_variables_other.gd pass
+runtime/features/string_stringname_equivalent.gd pass
+runtime/features/stringify.gd skip needs Godot engine classes
+runtime/features/type_casting.gd skip needs Godot engine classes
+runtime/features/typed_argument_is_null.gd skip needs Godot engine classes
+runtime/features/typed_array_concatenation.gd pass
+runtime/features/typed_array_implicit_cast_param.gd fail got: line 1: got "GDTEST_RUNTIME_ERROR", expected "GDTEST_OK"
+runtime/features/typed_array_init_with_untyped_in_literal.gd pass
+runtime/features/typed_assignment.gd fail got: line 2: got "~~ WARNING at line 8: (NARROWING_CONVERSION) Narrowing conversion (float is converted to int and loses precision).", expected "~~ WARNING at line 6: (NARROWING_CONVERSION) Narrowing conversion (float is converted to int and loses precision)."
+runtime/features/typed_dictionary_implicit_cast_param.gd fail got: line 1: got "GDTEST_RUNTIME_ERROR", expected "GDTEST_OK"
+runtime/features/typed_dictionary_init_with_untyped_in_literal.gd pass
+runtime/features/untyped_override_return_compatible_value_coroutine.gd pass
+runtime/features/use_conversion_assign_with_variant_value.gd pass
+runtime/features/utility_func_as_callable.gd pass
+runtime/features/variadic_functions.gd fail got: line 1: got "GDTEST_ANALYZER_ERROR", expected "GDTEST_OK"

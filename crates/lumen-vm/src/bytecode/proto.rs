@@ -427,6 +427,7 @@ impl<L: Lang> Builder<L> {
         let (max_stack, starts) = verify::<L>(&code, consts.len(), &protos, nupvals, ics, vararg, reserve)?;
         Ok(Proto {
             debug: DebugInfo::new(locals, upval_names),
+            jit: ProtoJit::new::<L>(code.len()),
             code: Code::new(code),
             consts: consts.into(),
             protos: protos.into(),
@@ -434,7 +435,6 @@ impl<L: Lang> Builder<L> {
             ics: IcPages::new(ics as usize * IC_WAYS),
             ic_count: ics,
             tier: TierCounters::default(),
-            jit: ProtoJit::default(),
             nparams,
             vararg,
             bind,
@@ -696,6 +696,7 @@ impl<L: Lang> Proto<L> {
         )?;
         Ok(Proto {
             debug: DebugInfo::default(),
+            jit: ProtoJit::new::<L>(code.len()),
             code: Code::new(code),
             consts: self.consts.clone(),
             protos: self.protos.clone(),
@@ -703,7 +704,6 @@ impl<L: Lang> Proto<L> {
             ics: IcPages::new(self.ic_count as usize * IC_WAYS),
             ic_count: self.ic_count,
             tier: TierCounters::default(),
-            jit: ProtoJit::default(),
             nparams: self.nparams,
             vararg: self.vararg,
             bind: self.bind,

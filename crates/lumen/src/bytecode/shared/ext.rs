@@ -15,6 +15,7 @@ pub(super) fn run(l: &mut JsLang, th: &mut JsThread, cx: ExtCtx<'_, JsLang>) -> 
     let base = cx.base;
     match cx.insn.opcode() {
         ext::NEW_PREP => new_prep(l, th, &cx),
+        ext::APPLY_PREP => apply_prep(l, th, &cx),
         ext::LOAD_LOCAL => {
             let v = th.slot(base + b).clone();
             if matches!(v, Value::Empty) {
@@ -97,6 +98,82 @@ fn new_prep(l: &mut JsLang, th: &mut JsThread, cx: &ExtCtx<'_, JsLang>) -> Resul
         }
         Err(e) => Err(l.abrupt(e)),
     }
+}
+
+/// `ext::APPLY_PREP`: lay out a plain `f.apply(t, <virtual arguments>)` for the call that
+/// follows, or run the op here and skip the calls.
+fn apply_prep(l: &mut JsLang, th: &mut JsThread, cx: &ExtCtx<'_, JsLang>) -> Result<ExtFlow<Value>, Value> {
+    let chunk = cx.proto.data.chunk();
+    let jpc = cx.insn.aux as usize;
+    let Op::ApplyArgs(s, tag) = chunk.ops[jpc] else { unreachable!("not an ApplyArgs") };
+    let (at, base) = (cx.insn.a(), cx.insn.c());
+    let w = chunk.n_params - base;
+    let regs = th.slots_mut(cx.base, cx.proto.max_stack as usize);
+    if let (true, Value::Num(n)) =
+        (crate::bytecode::is_apply_intrinsic(&regs[at + 1]) && regs[at].is_callable(), &regs[s as usize])
+    {
+        let n = *n as usize;
+        if n <= w {
+            regs.swap(at, at + 2);
+            regs.swap(at + 1, at + 2);
+            for k in 0..w {
+                regs[at + 2 + k] = if k < n { regs[base + k].clone() } else { Value::Undefined };
+            }
+            regs[at + 2 + w] = Value::Num(n as f64);
+            return Ok(ExtFlow::Next);
+        }
+    }
+    l.0.cur_site = SITE_PC | jpc as u32;
+    let fat = [std::mem::take(&mut regs[at]), std::mem::take(&mut regs[at + 1]), std::mem::take(&mut regs[at + 2])];
+    match crate::bytecode::virt_apply(&mut l.0, &regs[..chunk.n_slots], s, tag, &fat) {
+        Ok(v) => {
+            regs[at] = v;
+            Ok(ExtFlow::Jump(cx.insn.aux2 as usize))
+        }
+        Err(e) => {
+            let e = crate::bytecode::call_error(&mut l.0, chunk, jpc, &fat[1], e);
+            Err(l.abrupt(e))
+        }
+    }
+}
+
+/// `ExtJit::LeafBranch` of `ext::NEW_PREP`: [`new_prep`] when no collector poll is due and
+/// the construct neither runs code nor throws (a planned constructor, or a direct one whose
+/// `prototype` is a data property); anything else declines.
+pub(super) unsafe extern "C" fn new_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
+    let i = &mut (*(lang as *mut JsLang)).0;
+    let p = &*(proto as *const lumen_vm::bytecode::Proto<JsLang>);
+    let w = p.code[pc as usize];
+    let (a, argc) = (lumen_vm::bytecode::insn::a_of(w), lumen_vm::bytecode::insn::b_of(w) as usize);
+    let tick = i.gc_tick.wrapping_add(1);
+    if tick & crate::interpreter::GC_CALL_POLL_MASK == 0
+        || i.terminating
+        || lumen_common::buffer::gc_pressure()
+        || (crate::cpuprof::pending() && i.cpu_prof.is_some())
+    {
+        return 1;
+    }
+    let regs = (regs as *mut Value).add(a);
+    let callee = &*regs;
+    if let Some((plan, proto)) = ctor_plan::planned(i, callee, callee) {
+        i.gc_tick = tick;
+        i.cur_site = SITE_PC | p.code[pc as usize + 1];
+        let v = plan.instantiate(proto, std::slice::from_raw_parts(regs.add(1), argc));
+        for k in 1..=argc {
+            *regs.add(k) = Value::Undefined;
+        }
+        *regs = Value::Obj(v);
+        return 2;
+    }
+    let Some(inst) = super::direct_instance_plain(i, callee) else { return 1 };
+    i.cur_site = SITE_PC | p.code[pc as usize + 1];
+    std::ptr::drop_in_place(regs.add(argc + 1));
+    for k in (0..=argc).rev() {
+        std::ptr::write(regs.add(k + 1), std::ptr::read(regs.add(k)));
+    }
+    std::ptr::write(regs, Value::Obj(inst));
+    i.vm_shared.construct_next = true;
+    0
 }
 
 /// Binding reads and writes by name or capture (`ext::LOAD_NAME`, `LOAD_NAME_CALL`,
@@ -193,6 +270,54 @@ fn generic(l: &mut JsLang, th: &mut JsThread, cx: &ExtCtx<'_, JsLang>) -> Result
     };
     l.0.vm_shared.scratch = stack;
     flow
+}
+
+/// `ExtJit::Leaf` of `ext::OP_LEAF`: the ops of `translate::leafable` when they neither throw
+/// nor run code (allocations, a cached `instanceof`); anything else declines.
+pub(super) unsafe extern "C" fn op_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
+    let i = &mut (*(lang as *mut JsLang)).0;
+    let p = &*(proto as *const lumen_vm::bytecode::Proto<JsLang>);
+    let (w, jpc) = (p.code[pc as usize], p.code[pc as usize + 1] as usize);
+    let chunk = p.data.chunk();
+    let regs = (regs as *mut Value).add(lumen_vm::bytecode::insn::a_of(w));
+    let v = match chunk.ops[jpc] {
+        Op::InstanceOf(c) => match i.instanceof_ic_hit(&*regs, &*regs.add(1), chunk.caches.at(c as usize)) {
+            Some(hit) => {
+                *regs.add(1) = Value::Undefined;
+                Value::Bool(hit)
+            }
+            None => return 1,
+        },
+        Op::TypeofIs(kind, negated) => Value::Bool((crate::bytecode::TypeofKind::of(i, &*regs) == kind) != negated),
+        Op::MakeClosure(fidx, name_n) => {
+            let Some(f) = i.vm_shared.frames.last() else { return 1 };
+            // SAFETY: the frame's environment outlives the op (see `names`).
+            let env = &*(&*f.env as *const crate::interpreter::Env);
+            crate::bytecode::make_closure(i, chunk, fidx, name_n, env)
+        }
+        Op::MakeRegExp(body, flags) => {
+            match i.make_regexp_literal(&chunk.names[body as usize], &chunk.names[flags as usize]) {
+                Ok(v) => v,
+                Err(_) => return 1,
+            }
+        }
+        Op::MakeArray(n) => {
+            let vals = std::slice::from_raw_parts_mut(regs, n as usize);
+            i.make_array_iter(vals.iter_mut().map(std::mem::take))
+        }
+        Op::MakeObject(start, count, tidx) => {
+            let keys = &chunk.names[start as usize..start as usize + count as usize];
+            let vals = std::slice::from_raw_parts_mut(regs, count as usize).iter_mut().map(std::mem::take);
+            if tidx != u32::MAX {
+                i.make_plain_object_templated(&chunk.obj_maps[tidx as usize], keys, vals)
+            } else {
+                i.make_plain_object_vm(keys, vals.collect())
+            }
+        }
+        _ => return 1,
+    };
+    *regs = v;
+    0
 }
 
 /// `ExtJit::Leaf` of `ext::LOAD_NAME` / `LOAD_NAME_CALL`: a binding read that hits the chunk's

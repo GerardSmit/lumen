@@ -1684,6 +1684,9 @@ pub(crate) fn inline_callee(i: &Interp, callee: &Value) -> Option<InlineCallee> 
 /// class construction runs field initializers and `super` machinery on the ordinary path).
 #[inline]
 pub(crate) fn inline_ctor(i: &Interp, callee: &Value) -> Option<InlineCallee> {
+    if !is_inline_ctor(i, callee) {
+        return None;
+    }
     let Value::Obj(o) = callee else {
         return None;
     };
@@ -1691,10 +1694,30 @@ pub(crate) fn inline_ctor(i: &Interp, callee: &Value) -> Option<InlineCallee> {
     let crate::value::Callable::User(u) = &b.call else {
         return None;
     };
-    let f = &u.func;
-    let Some(Some(chunk)) = f.code.get() else {
-        return None;
+    let chunk = u.func.code.get()?.as_ref()?;
+    Some(InlineCallee {
+        chunk: chunk.clone(),
+        env: u.env.clone(),
+        strict: u.func.is_strict,
+        arrow: false,
+        class_fields: false,
+    })
+}
+
+/// Whether [`inline_ctor`] accepts `callee`.
+#[inline]
+pub(crate) fn is_inline_ctor(i: &Interp, callee: &Value) -> bool {
+    let Value::Obj(o) = callee else {
+        return false;
     };
+    let b = o.borrow();
+    let crate::value::Callable::User(u) = &b.call else {
+        return false;
+    };
+    let f = &u.func;
+    if !matches!(f.code.get(), Some(Some(_))) {
+        return false;
+    }
     if f.is_arrow
         || f.is_method
         || f.is_generator
@@ -1703,22 +1726,12 @@ pub(crate) fn inline_ctor(i: &Interp, callee: &Value) -> Option<InlineCallee> {
         || matches!(i.tier, Tier::Interp)
         || i.multi_realm()
     {
-        return None;
+        return false;
     }
     let key = Gc::as_ptr(o) as usize;
-    if (!i.class_info.is_empty() && i.class_info.contains_key(&key))
+    !((!i.class_info.is_empty() && i.class_info.contains_key(&key))
         || (!i.proxies.is_empty() && i.proxies.contains_key(&key))
-        || u.env.borrow().under_with()
-    {
-        return None;
-    }
-    Some(InlineCallee {
-        chunk: chunk.clone(),
-        env: u.env.clone(),
-        strict: f.is_strict,
-        arrow: false,
-        class_fields: false,
-    })
+        || u.env.borrow().under_with())
 }
 
 /// The value the innermost inline frame's caller receives for its body's completion `v`: for a
@@ -2022,7 +2035,7 @@ fn tail_window(
 /// TypeError the tree-walker throws instead, naming the callee expression as written.
 #[cold]
 #[inline(never)]
-fn call_error(i: &mut Interp, chunk: &Chunk, pc: usize, callee: &Value, e: Abrupt) -> Abrupt {
+pub(crate) fn call_error(i: &mut Interp, chunk: &Chunk, pc: usize, callee: &Value, e: Abrupt) -> Abrupt {
     if callee.is_callable() {
         return e;
     }
@@ -5346,6 +5359,17 @@ pub(crate) fn virt_get(
     i.get_member(&o, &k)
 }
 
+/// Whether `v` is the intrinsic `Function.prototype.apply`.
+pub(crate) fn is_apply_intrinsic(v: &Value) -> bool {
+    match v {
+        Value::Obj(o) => o.try_borrow().is_ok_and(|b| {
+            matches!(&b.call, crate::value::Callable::Native(fp)
+                if *fp as usize == crate::builtins::nf_function_apply as crate::value::NativeFn as usize)
+        }),
+        _ => false,
+    }
+}
+
 /// [`Op::ApplyArgs`] over `[f, apply, t]`.
 pub(crate) fn virt_apply(
     i: &mut Interp,
@@ -5355,14 +5379,7 @@ pub(crate) fn virt_apply(
     fat: &[Value],
 ) -> Result<Value, Abrupt> {
     let (f, apply, t) = (&fat[0], &fat[1], &fat[2]);
-    let intrinsic = match apply {
-        Value::Obj(o) => o.try_borrow().is_ok_and(|b| {
-            matches!(&b.call, crate::value::Callable::Native(fp)
-                if *fp as usize == crate::builtins::nf_function_apply as crate::value::NativeFn as usize)
-        }),
-        _ => false,
-    };
-    if let (true, Value::Num(n)) = (intrinsic && f.is_callable(), &slots[s as usize]) {
+    if let (true, Value::Num(n)) = (is_apply_intrinsic(apply) && f.is_callable(), &slots[s as usize]) {
         let base = (tag & !VIRT_REST) as usize;
         let vals: Vec<Value> = slots[base..base + *n as usize].to_vec();
         return i.call(f.clone(), t.clone(), &vals);

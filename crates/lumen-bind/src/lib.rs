@@ -232,7 +232,7 @@ mod trace;
 mod views;
 
 pub use convert::{
-    CtorRet, Elem, Flag, FromArg, FromRest, FromVarKw, Index, IntoError, IntoRet, Lenient, NextRet,
+    CtorRet, Either, Elem, Flag, FromArg, FromRest, FromVarKw, Index, IntoError, IntoRet, Lenient, NextRet,
     OneOrNumberPair, Passed,
 };
 pub use desc::{

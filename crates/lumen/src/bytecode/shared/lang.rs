@@ -145,18 +145,20 @@ impl Lang for JsLang {
     }
 
     const CALL_RECEIVER: bool = true;
+    const KIND_FEEDBACK: bool = true;
 
     fn jit_ext_reads(p: &lumen_vm::bytecode::Proto<Self>, insn: &Insn) -> Option<[(u8, u8); 2]> {
         const NONE: (u8, u8) = (0, 0);
         let (a, b, c) = (insn.a() as u8, insn.b() as u8, insn.c() as u8);
         Some(match insn.opcode() {
-            ext::OP | ext::OP_EXIT => [(a, b), (p.data.s0 - 1, 1)],
+            ext::OP | ext::OP_LEAF | ext::OP_EXIT => [(a, b), (p.data.s0 - 1, 1)],
             ext::LOAD_LOCAL => [(b, 1), NONE],
             ext::LOOSE_EQ | ext::LOOSE_NE => [(b, 1), (c, 1)],
             op if (ext::BIT..ext::BIT_END).contains(&op) => [(b, 1), (c, 1)],
             ext::LOAD_NAME | ext::LOAD_NAME_CALL => [NONE, NONE],
             ext::STORE_NAME => [(a, 1), NONE],
             ext::NEW_PREP => [(a, b.saturating_add(1)), NONE],
+            ext::APPLY_PREP => [(a, 3), (0, p.data.s0 - 1)],
             _ => return None,
         })
     }
@@ -169,11 +171,19 @@ impl Lang for JsLang {
         };
         let writes = match insn.opcode() {
             ext::OP => range(a, c as u16),
+            ext::OP_LEAF => return ExtJit::Leaf { writes: range(a, b.max(c) as u16), leaf: super::ext::op_leaf },
             ext::OP_SLOTS => range(0, a as u16 + c as u16),
-            ext::NEW_PREP => {
+            ext::APPLY_PREP => {
                 return ExtJit::Call {
-                    writes: range(a, b as u16 + 2),
+                    writes: Some((a, 255 - a)),
                     branch: Some(insn.aux2 as usize),
+                }
+            }
+            ext::NEW_PREP => {
+                return ExtJit::LeafBranch {
+                    writes: range(a, b as u16 + 2),
+                    leaf: super::ext::new_leaf,
+                    branch: insn.aux2 as usize,
                 }
             }
             ext::LOOSE_EQ | ext::LOOSE_NE => {
@@ -445,6 +455,47 @@ impl Lang for JsLang {
 
     const JIT_RESOLVE: Option<unsafe extern "C" fn(*const u8) -> *const u8> = Some(resolve_direct);
 
+    const JIT_FRAME: Option<lumen_vm::bytecode::jit::FrameLeaves> = Some(lumen_vm::bytecode::jit::FrameLeaves {
+        enter: super::enter_fast,
+        leave: super::leave_fast,
+        inline: Some((2, super::SITE_INLINE)),
+    });
+
+    const CALL_FEEDBACK: bool = true;
+
+    fn jit_entry_reg(p: &lumen_vm::bytecode::Proto<Self>, r: usize, nargs: usize) -> lumen_vm::bytecode::jit::EntryReg {
+        use super::translate::{FN_ARROW, FN_PLAIN, FN_STRICT};
+        use lumen_vm::bytecode::jit::EntryReg;
+        let flags = p.data.fn_flags.get();
+        let chunk = p.data.chunk();
+        if flags & FN_PLAIN == 0 {
+            return EntryReg::Unknown;
+        }
+        if r < chunk.n_params {
+            return if r < nargs { EntryReg::Arg(r) } else { EntryReg::Nil };
+        }
+        if r < chunk.n_slots {
+            return EntryReg::Nil;
+        }
+        if r > chunk.n_slots || flags & FN_ARROW != 0 {
+            return EntryReg::Unknown;
+        }
+        // A sloppy function's `this` is its receiver only when that is an object.
+        if flags & FN_STRICT != 0 {
+            EntryReg::Receiver
+        } else {
+            EntryReg::ReceiverTagged(8)
+        }
+    }
+
+    fn jit_bind(&mut self, callee: &Value, caller: &lumen_vm::bytecode::Proto<Self>, pc: usize) -> [u64; 4] {
+        super::bind_site(&self.0, callee, caller, pc)
+    }
+
+    fn jit_call_epoch(&self) -> *const u32 {
+        super::call_epoch()
+    }
+
     #[cfg(feature = "jit")]
     const JIT_ELEM: Option<ElemSpec> = Some(ElemSpec {
         get: elem_get,
@@ -457,7 +508,7 @@ impl Lang for JsLang {
         get: field_get,
         words: PackFns::of::<crate::value::JsPack>(),
         num: Some(lumen_vm::bytecode::jit::FieldNum { key: length_key, get: length_get }),
-        set: Some(lumen_vm::bytecode::jit::FieldSet { num: field_set_num, create: field_create }),
+        set: Some(lumen_vm::bytecode::jit::FieldSet { num: field_set_num, slot: Some(field_slot), create: field_create }),
     });
 
     fn call_native(&mut self, _: &mut JsThread, _: NativeCall) -> Result<NativeRet, Value> {
@@ -465,7 +516,7 @@ impl Lang for JsLang {
     }
 
     fn ext_len(op: u8, _: u32) -> usize {
-        if op == ext::NEW_PREP {
+        if op == ext::NEW_PREP || op == ext::APPLY_PREP {
             3
         } else {
             2
@@ -550,6 +601,17 @@ fn field_set_num(
     true
 }
 
+/// `FieldSet::slot`: the value word of the own writable property the site's ways resolve.
+#[cfg(feature = "jit")]
+fn field_slot(
+    fb: &mut lumen_codegen::FunctionBuilder<'_>,
+    cells: *const Cell<crate::bytecode::IcState>,
+    obj: lumen_codegen::Value,
+    miss: lumen_codegen::Block,
+) -> Option<lumen_codegen::Value> {
+    let ic = crate::bytecode::jit::layout::prop_ic_cells(site_cells(cells)).filter(|ic| ic.has_own())?;
+    Some(crate::bytecode::jit::layout::prop_word_ref(fb, obj, &ic, miss))
+}
 /// `FieldSet::create`: the engine's property creation over the site's creation ways.
 #[cfg(feature = "jit")]
 fn field_create(

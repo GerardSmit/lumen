@@ -1372,6 +1372,7 @@ dependencies = [
  "lumen-common",
  "lumen-crypto",
  "lumen-dap",
+ "lumen-gdscript",
  "lumen-host",
  "lumen-html",
  "lumen-html-image",
@@ -1494,6 +1495,16 @@ version = "0.1.3"
 dependencies = [
  "lumen",
  "lumen-runtime",
+]
+
+[[package]]
+name = "lumen-gdscript"
+version = "0.1.3"
+dependencies = [
+ "lumen-bind",
+ "lumen-common",
+ "lumen-os",
+ "lumen-vm",
 ]
 
 [[package]]

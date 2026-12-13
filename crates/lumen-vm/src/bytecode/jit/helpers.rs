@@ -146,6 +146,36 @@ pub(super) unsafe extern "C" fn h_enter<L: Lang>(f: *mut Frame<L>, jf: *mut Fram
     }
 }
 
+/// Bind a way of the call site cache `site` to the callee in register `reg` (the `Call` at
+/// `pc`): the closure native code calls directly for it, or null when the call takes the
+/// generic path. The bound way's address is left in the frame's scratch word, 0 when the site
+/// has stopped rebinding (the call only resolves).
+pub(super) unsafe extern "C" fn h_bind<L: Lang>(f: *mut Frame<L>, site: *mut super::CallCell<L>, reg: u32, pc: u32) -> *const u8 {
+    let (lang, _) = parts(f);
+    let v = &*(*f).slots.add(reg as usize);
+    let cl = match L::callee(v) {
+        Callee::Closure(c) => c as *const Closure<L>,
+        _ => return std::ptr::null(),
+    };
+    let scratch = &mut (*f).tail.scratch as *mut [f64; 2] as *mut usize;
+    let binds = (*site).rebinds;
+    if binds >= super::CALL_REBINDS {
+        *scratch = 0;
+        return cl as *const u8;
+    }
+    (*site).rebinds = binds + 1;
+    let c = &mut *site.add(binds as usize % super::CALL_WAYS);
+    *scratch = c as *mut super::CallCell<L> as usize;
+    c.key = 0;
+    c.words = lang.jit_bind(v, proto(f), pc as usize);
+    c.pin = v.clone();
+    c.closure = cl;
+    let e = lang.jit_call_epoch();
+    c.epoch = if e.is_null() { 0 } else { *e };
+    c.key = *((v as *const L::Value as *const u8).add(crate::value::VALUE_LAYOUT.payload_offset) as *const u64);
+    cl as *const u8
+}
+
 /// A loop header's poll (the thread's attention word nonzero, or the safepoint budget spent),
 /// the frame's pc at the header. A debugger's pause or step-into exits to the interpreter at the
 /// header (status 2: `EXIT_RESUME`), its next backedge moving the frames onto their twins;
@@ -520,5 +550,6 @@ pub(super) unsafe extern "C" fn h_drop_words<L: Lang>(w0: u64, w1: u64) {
 pub(super) type HDropWords = unsafe extern "C" fn(u64, u64);
 
 /// `h_enter`.
+pub(super) type HBind<L> = unsafe extern "C" fn(*mut Frame<L>, *mut super::CallCell<L>, u32, u32) -> *const u8;
 pub(super) type HEnter<L> = unsafe extern "C" fn(*mut Frame<L>, *mut Frame<L>, u32) -> u32;
 

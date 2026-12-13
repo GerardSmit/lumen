@@ -270,6 +270,26 @@ impl<'a, H: Host, T: FromArg<'a, H> + Default> FromArg<'a, H> for Lenient<T> {
     }
 }
 
+/// One of two parameter types, for overloads (`v * 2.0`, `v * other_vector`): `Left` when the
+/// argument converts to `A`, else `B` (whose error reports a mismatch). `A`'s failed
+/// conversion is discarded, as [`Lenient`] discards it, so `A` should be a type that converts
+/// without running script code (a `#[class]` reference, a number in a non-coercing host).
+pub enum Either<A, B> {
+    Left(A),
+    Right(B),
+}
+
+impl<'a, H: Host, A: FromArg<'a, H>, B: FromArg<'a, H>> FromArg<'a, H> for Either<A, B> {
+    fn from_arg(cx: &'a H::Cx<'_>, v: &'a H::Value, at: Slot) -> Result<Self, H::Error> {
+        match A::from_arg(cx, v, at) {
+            Ok(a) => Ok(Either::Left(a)),
+            Err(_) => B::from_arg(cx, v, at).map(Either::Right),
+        }
+    }
+}
+
+impl<A, B> Elem for Either<A, B> {}
+
 /// A flag that is true only for the host's own `true` / `True`: never fails, and never applies
 /// the host's truthiness coercion, even under `#[op(coerce)]` (`bool` does).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

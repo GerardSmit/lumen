@@ -24,6 +24,8 @@ pub(crate) mod ext {
     pub(crate) const OP_SLOTS: u8 = EXT_BASE + 1;
     /// [`OP`] for an op that may jump or return (native code exits to the interpreter).
     pub(crate) const OP_EXIT: u8 = EXT_BASE + 2;
+    /// [`OP`] for an op native code first tries in a leaf (see [`super::leafable`]).
+    pub(crate) const OP_LEAF: u8 = EXT_BASE + 3;
     /// `R(A) = R(B)` with the TDZ check of slot `B`.
     pub(crate) const LOAD_LOCAL: u8 = EXT_BASE + 5;
     /// `R(A) = R(B) == R(C)` / `!=` (loose).
@@ -48,6 +50,12 @@ pub(crate) mod ext {
     pub(crate) const TO_KEY: u8 = BIT_END + 4;
     /// `debugger;`: stop in an attached debugger.
     pub(crate) const DEBUGGER: u8 = BIT_END + 5;
+    /// `ApplyArgs` at the aux pc over `[f, apply, t]` at `R(A..A+3)`, three words (the JS pc,
+    /// then the pc that skips the calls that follow): a plain `f.apply(t, <virtual arguments>)`
+    /// becomes `[t, f, args..]` (the whole argument window, undefined past the count) with the
+    /// count in the register above the window, for the `Call` of that count; anything else
+    /// runs here, its result in `R(A)`. `B` is the count's slot, `C` the first argument's.
+    pub(crate) const APPLY_PREP: u8 = BIT_END + 6;
 }
 
 /// The bitwise operators of [`ext::BIT`]`..`, in opcode order.
@@ -225,6 +233,14 @@ fn exits(op: &Op) -> bool {
     matches!(op, Op::SwitchLK(..) | Op::DerivedReturn | Op::Throw | Op::IterAbortL(_))
 }
 
+/// Ops run by [`ext::OP_LEAF`]: `ext::op_leaf` has a fast path for them.
+fn leafable(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::InstanceOf(_) | Op::TypeofIs(..) | Op::MakeClosure(..) | Op::MakeRegExp(..) | Op::MakeArray(_) | Op::MakeObject(..)
+    )
+}
+
 /// Ops run by [`ext::OP_SLOTS`]: they may write slots.
 fn writes_slots(op: &Op) -> bool {
     !crate::bytecode::op_slots(op).is_empty()
@@ -310,9 +326,19 @@ pub(crate) fn translate(chunk: &Chunk) -> Result<Proto<JsLang>, Bail> {
     let (depth, max) = depths(chunk)?;
     let ns = chunk.n_slots;
     let s0 = ns + 1;
-    // Two scratch registers above the deepest stack.
-    if s0 + max as usize + 2 > 250 {
-        return Err(format!("{} registers", s0 + max as usize + 2));
+    // Two scratch registers above the deepest stack, or the argument window of an `ApplyArgs`.
+    let window = chunk
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::ApplyArgs(_, tag) => Some(chunk.n_params.saturating_sub((tag & !crate::bytecode::VIRT_REST) as usize)),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    let max = max.max(2) as usize + window.max(2);
+    if s0 + max > 250 {
+        return Err(format!("{} registers", s0 + max));
     }
     let nparams = u8::try_from(ns + 1).map_err(|_| "too many slots".to_string())?;
     let mut tdz = vec![false; ns];
@@ -322,7 +348,7 @@ pub(crate) fn translate(chunk: &Chunk) -> Result<Proto<JsLang>, Bail> {
         }
     }
     let mut b = Builder::<JsLang>::new(&chunk.debug_name, nparams, false);
-    b.reserve((s0 + max as usize + 2) as u8);
+    b.reserve((s0 + max) as u8);
     let k = [
         b.konst(Value::Num(1.0)),
         b.konst(Value::Num(0.0)),
@@ -462,6 +488,8 @@ impl T<'_> {
             ext::OP_EXIT
         } else if writes_slots(&op) {
             ext::OP_SLOTS
+        } else if leafable(&op) {
+            ext::OP_LEAF
         } else {
             ext::OP
         };
@@ -538,6 +566,32 @@ impl T<'_> {
                             self.b.abc(V::Move, dst, s, 0);
                         }
                     }
+                }
+            }
+            Op::UpdateProp(n, _, kind) => {
+                let k = self.name_key(n);
+                let (obj, old, new) = (top(1), self.r(d), self.r(d + 1));
+                let (inc, mark) = match kind {
+                    UpdKind::PreInc | UpdKind::PostInc | UpdKind::IncDiscard => (V::AddK, Mark::Inc),
+                    UpdKind::PreDec | UpdKind::PostDec | UpdKind::DecDiscard => (V::SubK, Mark::Dec),
+                };
+                self.b.keyed(V::GetField, old, obj, k);
+                let post = matches!(kind, UpdKind::PostInc | UpdKind::PostDec);
+                if post {
+                    self.b.abc(V::SubK, old, old, K_ZERO);
+                    self.mark(Mark::ToNumeric);
+                }
+                self.b.abc(inc, new, old, K_ONE);
+                self.mark(mark);
+                self.b.keyed(V::SetField, new, obj, k);
+                match kind {
+                    UpdKind::PostInc | UpdKind::PostDec => {
+                        self.b.abc(V::Move, obj, old, 0);
+                    }
+                    UpdKind::PreInc | UpdKind::PreDec => {
+                        self.b.abc(V::Move, obj, new, 0);
+                    }
+                    UpdKind::IncDiscard | UpdKind::DecDiscard => {}
                 }
             }
             Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod => {
@@ -717,6 +771,40 @@ impl T<'_> {
                 self.b.aux(after as u32);
                 self.call(a, argc as u8, pc);
                 debug_assert_eq!(self.b.pc(), after);
+            }
+            Op::ApplyArgs(s, tag)
+                if s < 250 && ((tag & !crate::bytecode::VIRT_REST) as usize) <= self.chunk.n_params =>
+            {
+                let base = tag & !crate::bytecode::VIRT_REST;
+                let w = (self.chunk.n_params - base as usize) as u8;
+                let a = top(3);
+                let (count, tmp) = (a + 2 + w, a + 3 + w);
+                let jump_len = if V::Jump.info().aux == lumen_vm::bytecode::Aux::One { 2 } else { 1 };
+                let skip = self.b.pc() + 3 + jump_len;
+                self.b.ext(ext::APPLY_PREP, a, s as u8, base as u8);
+                self.b.aux(pc as u32);
+                self.b.aux(skip as u32);
+                let dispatch = self.b.jump(V::Jump, 0);
+                if self.b.pc() != skip {
+                    return Err("ApplyArgs layout".into());
+                }
+                let mut ends = vec![self.b.jump(V::Jump, 0)];
+                self.b.here(dispatch).map_err(|e| e.to_string())?;
+                let mut arms = Vec::new();
+                for k in 0..w {
+                    let kk = self.b.konst(Value::Num(k as f64));
+                    self.load_k(tmp, kk);
+                    arms.push(self.b.cmp_jump(V::JumpIfEq, count, tmp, false));
+                }
+                self.call(a, w, pc);
+                for (k, arm) in arms.into_iter().enumerate() {
+                    ends.push(self.b.jump(V::Jump, 0));
+                    self.b.here(arm).map_err(|e| e.to_string())?;
+                    self.call(a, k as u8, pc);
+                }
+                for l in ends {
+                    self.b.here(l).map_err(|e| e.to_string())?;
+                }
             }
             Op::ToPropKeyLocal(_) => self.ext(ext::TO_KEY, top(1), 1, 1, pc),
             Op::Return => {

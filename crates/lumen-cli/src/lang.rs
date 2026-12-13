@@ -9,6 +9,7 @@ pub enum Lang {
     Js,
     Py,
     Luau,
+    Gd,
 }
 
 impl Lang {
@@ -17,6 +18,7 @@ impl Lang {
             Lang::Js => "JavaScript",
             Lang::Py => "Python",
             Lang::Luau => "Luau",
+            Lang::Gd => "GDScript",
         }
     }
 
@@ -25,6 +27,7 @@ impl Lang {
             "js" | "javascript" | "ts" | "typescript" | "node" => Lang::Js,
             "py" | "python" | "python3" => Lang::Py,
             "luau" | "lua" => Lang::Luau,
+            "gd" | "gdscript" => Lang::Gd,
             _ => return None,
         })
     }
@@ -38,6 +41,7 @@ impl Lang {
             "js" | "mjs" | "cjs" | "ts" | "mts" | "cts" | "jsx" | "tsx" => Lang::Js,
             "py" => Lang::Py,
             "luau" | "lua" => Lang::Luau,
+            "gd" => Lang::Gd,
             _ => return None,
         })
     }
@@ -125,12 +129,12 @@ fn scan(input: &[String], mut lang: Option<Lang>) -> Result<Scan, String> {
                     input
                         .get(i)
                         .map(String::as_str)
-                        .ok_or("--lang requires an argument (js|py|luau)")?
+                        .ok_or("--lang requires an argument (js|py|luau|gd)")?
                 }
             };
             lang = Some(
                 Lang::parse(value)
-                    .ok_or_else(|| format!("unknown language '{value}' (js|py|luau)"))?,
+                    .ok_or_else(|| format!("unknown language '{value}' (js|py|luau|gd)"))?,
             );
             i += 1;
             continue;
@@ -233,6 +237,7 @@ pub fn select(args: &[String]) -> Result<Selection, String> {
                 args.insert(0, "--repl".to_string());
             }
         }
+        Lang::Gd => {}
     }
     Ok(Selection::Run { lang, args })
 }
@@ -255,6 +260,9 @@ pub fn compiled_in() -> Vec<&'static str> {
     if cfg!(feature = "luau") {
         v.push("luau");
     }
+    if cfg!(feature = "gdscript") {
+        v.push("gd");
+    }
     v
 }
 
@@ -264,17 +272,18 @@ pub fn version_text(version: &str) -> String {
 
 pub fn help_text(lang: Lang) -> String {
     let mut s = format!(
-        "usage: lumen-cli [--lang js|py|luau] [options] [script [args...] | -e code | - [args...]]
+        "usage: lumen-cli [--lang js|py|luau|gd] [options] [script [args...] | -e code | - [args...]]
 
   lumen-cli script.ext [args...]   run a script; the extension picks the language
                                    (.js .mjs .cjs .ts .mts .cts .jsx .tsx: js, .py: py,
-                                   .luau .lua: luau), else its #! line, else js
+                                   .luau .lua: luau, .gd: gd), else its #! line, else js
   lumen-cli -e code [args...]      evaluate a string (-c too with --lang py)
   lumen-cli - [args...]            run standard input
   lumen-cli [repl]                 interactive prompt (stdin a terminal), else run stdin
   lumen-cli dap [--lang luau] [--tcp host:port]
                                    Debug Adapter Protocol server (docs/debugging.md)
-  --lang js|py|luau                choose the language (aliases: javascript, ts, python, lua);
+  --lang js|py|luau|gd             choose the language (aliases: javascript, ts, python, lua,
+                                   gdscript);
                                    applies to -e, stdin and the prompt too (default js)
   -h, --help                       this help;  --version  the version and languages
 
@@ -301,6 +310,12 @@ Python (--lang py): -c command, -m module [args], -X int_max_str_digits=N,
 Luau (--lang luau): --disasm script (print the bytecode); script arguments are `...` and `arg`
 "
         }
+        Lang::Gd => {
+            "
+GDScript (--lang gd): runs the script's `main()` (or `test()`) function; --godot-test root
+  script.gd runs a script as Godot's GDScript test runner does
+"
+        }
     });
     s
 }
@@ -321,6 +336,7 @@ mod tests {
     fn extension_picks_the_language() {
         assert_eq!(run(&["a.py", "x"]).0, Lang::Py);
         assert_eq!(run(&["a.lua"]).0, Lang::Luau);
+        assert_eq!(run(&["a.gd"]).0, Lang::Gd);
         assert_eq!(run(&["a.tsx"]).0, Lang::Js);
         assert_eq!(run(&["--tier=interp", "a.mjs"]).0, Lang::Js);
     }
