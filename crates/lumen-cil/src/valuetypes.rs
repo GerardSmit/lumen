@@ -281,6 +281,26 @@ impl Runtime {
         }
     }
 
+    /// The hasValue and alue offsets and the type argument of Nullable<T> when 	 is one.
+    fn nullable_parts(&mut self, t: TypeId) -> R<Option<(usize, usize, TypeId)>> {
+        if self.ts.ty(t).mt.flags & crate::types::method_table::flags::CATEGORY_MASK != crate::types::method_table::flags::CATEGORY_NULLABLE {
+            return Ok(None);
+        }
+        let inner = self.ts.ty(t).generic_args[0];
+        let r = self.ts.ensure_layout(inner);
+        self.lift(r)?;
+        let (mut has_value, mut value) = (0, 0);
+        for f in self.ts.ty(t).fields.clone() {
+            let fd = self.ts.field(f);
+            match &*fd.name {
+                "hasValue" => has_value = fd.offset as usize,
+                "value" => value = fd.offset as usize,
+                _ => {}
+            }
+        }
+        Ok(Some((has_value, value, inner)))
+    }
+
     /// Release the blocks above `body` on the stack of `key`: the frames an exception unwound
     /// through without running their epilogue.
     fn unwind_frames(&mut self, key: usize, body: usize) {
@@ -457,6 +477,20 @@ impl Runtime {
             extops::BOXV => {
                 let src = self.target(&th.slot(b).clone())?;
                 let t = TypeId(i.aux);
+                if let Some((has_value, value, inner)) = self.nullable_parts(t)? {
+                    // SAFETY: `src` holds a `Nullable<T>`.
+                    let present = unsafe { crate::corelib::mem::read::<u8>(src + has_value) } != 0;
+                    if !present {
+                        th.set_slot(a, Value::Null);
+                        return Ok(());
+                    }
+                    let (size, refs) = self.struct_facts(inner);
+                    let g = alloc_object(&self.ts.ty(inner).mt);
+                    // SAFETY: the box has room for a `T`; `src + value` holds one.
+                    unsafe { copy_value(payload(&g).body() as usize, src + value, size, &refs) };
+                    th.set_slot(a, Value::Obj(g));
+                    return Ok(());
+                }
                 let (size, refs) = self.struct_facts(t);
                 let g = alloc_object(&self.ts.ty(t).mt);
                 // SAFETY: the box has room for the struct; `src` holds one.
@@ -465,10 +499,31 @@ impl Runtime {
             }
             extops::UNBOXV => {
                 let v = th.slot(b).clone();
+                let t = TypeId(i.aux);
+                if let Some((has_value, value, inner)) = self.nullable_parts(t)? {
+                    let (size, _) = self.struct_facts(t);
+                    let words = size.div_ceil(8).max(1);
+                    self.vt.retbuf.clear();
+                    self.vt.retbuf.resize(words, 0);
+                    let buf = self.vt.retbuf.as_mut_ptr() as usize;
+                    if !v.is_null() {
+                        if self.type_of_value(&v) != Some(inner) {
+                            return Err(self.cast_failure(&v, inner));
+                        }
+                        let (isize, _) = self.struct_facts(inner);
+                        let o = obj_of(&v).expect("a managed box");
+                        // SAFETY: the buffer holds the nullable; the box holds a `T`.
+                        unsafe {
+                            crate::corelib::mem::write::<u8>(buf + has_value, 1);
+                            crate::corelib::mem::copy(buf + value, o.body() as usize, isize);
+                        }
+                    }
+                    th.set_slot(a, Value::Ptr(buf));
+                    return Ok(());
+                }
                 if v.is_null() {
                     return self.null_ref();
                 }
-                let t = TypeId(i.aux);
                 if self.type_of_value(&v) != Some(t) {
                     return Err(self.cast_failure(&v, t));
                 }

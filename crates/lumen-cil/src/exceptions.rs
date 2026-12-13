@@ -248,7 +248,7 @@ impl Runtime {
         }
     }
 
-    fn obj_type(v: &Value) -> Option<TypeId> {
+    pub(crate) fn obj_type(v: &Value) -> Option<TypeId> {
         match v {
             // SAFETY: only the type handle is read.
             Value::Obj(g) => Some(unsafe { payload(g) }.type_id()).filter(|&t| t != NO_TYPE),

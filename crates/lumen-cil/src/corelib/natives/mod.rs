@@ -20,6 +20,7 @@ mod math;
 mod runtime;
 mod sys;
 mod threading;
+mod valuetype;
 mod win;
 
 fn table() -> &'static Table {
@@ -31,6 +32,7 @@ fn table() -> &'static Table {
         runtime::install(&mut t);
         sys::install(&mut t);
         threading::install(&mut t);
+        valuetype::install(&mut t);
         win::install(&mut t);
         t
     })
