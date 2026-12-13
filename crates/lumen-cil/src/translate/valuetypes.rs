@@ -875,6 +875,9 @@ impl Translator<'_> {
         self.load_const(w, format!("fn:{}", m.0), func);
         self.b.abc(Op::Call, w, (n + 2) as u8, 1);
         self.last_def = None;
+        if let Some(p) = self.rt.ts.prim_of_type(owner) {
+            self.ldind(Store::of_prim(p))?;
+        }
         Ok(true)
     }
 

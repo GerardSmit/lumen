@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::bind::{throw, Addr, CilCtx};
 use crate::corelib::bootstrap::corelib_method;
+use crate::runtime::Runtime;
 use crate::value::Value;
 
 type R<T> = Result<T, Value>;
@@ -97,6 +98,102 @@ fn wait(rt: &mut CilCtx, handles: &[isize], all: bool, ms: u32) -> R<u32> {
     }
 }
 
+/// The reference slot an `ObjectHandleOnStack` (a pointer to a managed local) argument names.
+fn handle_slot(h: Addr) -> usize {
+    // SAFETY: the struct is `ObjectHandleOnStack { void* _ptr }` and `_ptr` addresses a live local.
+    unsafe { crate::corelib::mem::read::<usize>(h.0) }
+}
+
+fn store_ref(slot: usize, v: &Value) {
+    let w = crate::heap::ref_word(v);
+    // SAFETY: `slot` is a reference slot that owns one count of what it holds; `w` is null or live.
+    unsafe {
+        if w != 0 {
+            crate::heap::retain_word(w);
+        }
+        let old = crate::corelib::mem::read::<usize>(slot);
+        crate::corelib::mem::write::<usize>(slot, w);
+        if old != 0 {
+            crate::heap::release_word(old);
+        }
+    }
+}
+
+fn load_ref(slot: usize) -> Value {
+    // SAFETY: as in `store_ref`.
+    unsafe { crate::heap::value_of_word(crate::corelib::mem::read::<usize>(slot)) }
+}
+
+thread_local! {
+    static MAIN_THREAD: RefCell<Option<Value>> = const { RefCell::new(None) };
+    static CURRENT_THREAD: RefCell<Option<Value>> = const { RefCell::new(None) };
+}
+
+/// Store `value` in the field `name` of the `Thread` object `obj` (an `int` or a `nint` field).
+fn set_thread_field(rt: &mut CilCtx, obj: &Value, name: &str, value: i64) {
+    let Some(t) = Runtime::obj_type(obj) else { return };
+    let found = rt.ts.ty(t).fields.iter().copied().find(|&f| &*rt.ts.field(f).name == name).map(|f| (rt.ts.field(f).offset as usize, rt.ts.field(f).store));
+    if let (Some((off, store)), Some(o)) = (found, crate::objects::obj_of(obj)) {
+        let at = o.body() as usize + off;
+        // SAFETY: `at` is the field of a live `Thread` object, `store.size()` bytes wide.
+        unsafe {
+            match store.size() {
+                4 => crate::corelib::mem::write::<i32>(at, value as i32),
+                _ => crate::corelib::mem::write::<i64>(at, value),
+            }
+        }
+    }
+}
+
+thread_local! {
+    static NEXT_NATIVE_THREAD: Cell<i64> = const { Cell::new(0x100) };
+    static NATIVE_THREADS: RefCell<HashMap<i64, Value>> = RefCell::new(HashMap::new());
+}
+
+/// Give a `Thread` object the native-thread handle the managed code checks for.
+fn attach_native_thread(rt: &mut CilCtx, obj: &Value) {
+    let id = NEXT_NATIVE_THREAD.with(|n| n.replace(n.get() + 8));
+    NATIVE_THREADS.with(|n| n.borrow_mut().insert(id, obj.clone()));
+    set_thread_field(rt, obj, "_DONT_USE_InternalThread", id);
+}
+
+/// The `System.Threading.Thread` object of the one running thread, created on first use.
+fn main_thread(rt: &mut CilCtx) -> R<Value> {
+    if let Some(t) = MAIN_THREAD.with(|m| m.borrow().clone()) {
+        return Ok(t);
+    }
+    let r = rt.ts.known_type("System.Threading.Thread");
+    let t = rt.lift(r)?;
+    let obj = rt.new_object(t)?;
+    set_thread_field(rt, &obj, "_managedThreadId", 1);
+    attach_native_thread(rt, &obj);
+    MAIN_THREAD.with(|m| *m.borrow_mut() = Some(obj.clone()));
+    Ok(obj)
+}
+/// The reference stored in the field `name` of the object `obj`.
+fn ref_field(rt: &mut CilCtx, obj: &Value, name: &str) -> Value {
+    let Some(t) = Runtime::obj_type(obj) else { return Value::Null };
+    let off = rt.ts.ty(t).fields.iter().copied().find(|&f| &*rt.ts.field(f).name == name).map(|f| rt.ts.field(f).offset as usize);
+    match (off, crate::objects::obj_of(obj)) {
+        (Some(off), Some(o)) => load_ref(o.body() as usize + off),
+        _ => Value::Null,
+    }
+}
+
+/// What the runtime does on a new thread: run the `StartHelper` the managed `Thread` was given.
+fn run_thread_body(rt: &mut CilCtx, thread: &Value) -> R<()> {
+    let helper = ref_field(rt, thread, "_startHelper");
+    let Some(ht) = Runtime::obj_type(&helper) else { return Ok(()) };
+    let run = rt.ts.ty(ht).methods.iter().copied().find(|&m| &*rt.ts.method(m).name == "Run" && rt.ts.method(m).sig.params.is_empty());
+    let Some(run) = run else { return rt.bad_program("Thread.StartHelper.Run is missing") };
+    let f = rt.method_value(run);
+    let previous = CURRENT_THREAD.with(|c| c.replace(Some(thread.clone())));
+    let th = rt.th;
+    // SAFETY: the main thread outlives every queued item.
+    let r = lumen_vm::bytecode::call1(rt, unsafe { &mut *th }, f, &[helper]).map(|_| ());
+    CURRENT_THREAD.with(|c| *c.borrow_mut() = previous);
+    r
+}
 /// Queue one dispatch of the managed thread-pool work queue unless one is already queued.
 fn request_dispatch(rt: &mut CilCtx) -> R<()> {
     if WORKER_REQUESTED.with(|r| r.replace(true)) {
@@ -222,13 +319,132 @@ pub mod threading {
     }
 
     #[op(rename(cil = "QCall!ThreadNative_Start"))]
-    pub fn start_thread(rt: &mut CilCtx, _handle: Value, _stack: i32, _priority: i32, _pool: i32, _name: Addr, thread: Value) -> R<i32> {
-        let start = corelib_method(rt, "System.Threading", "Thread", "StartCallback", 1).map_err(|e| throw(rt, "System.InvalidProgramException", &e))?;
-        let f = rt.method_value(start);
-        rt.spawn(f, vec![thread]);
+    pub fn start_thread(rt: &mut CilCtx, handle: Addr, _stack: i32, _priority: i32, _pool: i32, _name: Addr, thread: Addr) -> R<i32> {
+        let _ = thread;
+        // SAFETY: `ThreadHandle` is a struct holding the native-thread handle `attach_native_thread` stored.
+        let id = unsafe { crate::corelib::mem::read::<i64>(handle.0) };
+        let Some(thread) = NATIVE_THREADS.with(|n| n.borrow().get(&id).cloned()) else { return Ok(0) };
+        rt.enqueue(Box::new(move |rt| run_thread_body(rt, &thread)));
         Ok(1)
     }
+    #[op(rename(cil = "QCall!ThreadNative_GetCurrentThread"))]
+    pub fn current_thread(rt: &mut CilCtx, out: Addr) -> R<()> {
+        let t = match CURRENT_THREAD.with(|c| c.borrow().clone()) {
+            Some(t) => t,
+            None => main_thread(rt)?,
+        };
+        store_ref(handle_slot(out), &t);
+        Ok(())
+    }
 
+    #[op(rename(cil = "QCall!ThreadNative_Initialize"))]
+    pub fn initialize_thread(rt: &mut CilCtx, thread: Addr) {
+        let obj = load_ref(handle_slot(thread));
+        attach_native_thread(rt, &obj);
+    }
+
+    #[op(rename(cil = "QCall!ThreadNative_GetThreadState"))]
+    pub fn thread_state(_handle: Value) -> i32 {
+        0
+    }
+
+    #[op(rename(cil = "QCall!ThreadNative_GetIsBackground"))]
+    pub fn is_background(_handle: Value) -> i32 {
+        0
+    }
+
+    #[op(rename(cil = "QCall!ThreadNative_SetIsBackground"))]
+    pub fn set_background(_handle: Value, _on: i32) {}
+
+    #[op(rename(cil = "System.Runtime.InteropServices.GCHandle::_InternalAlloc"))]
+    pub fn gc_handle_alloc(obj: Value, _kind: i32) -> isize {
+        let slot = crate::corelib::mem::malloc(8, 8, true);
+        store_ref(slot, &obj);
+        slot as isize
+    }
+
+    #[op(rename(cil = "QCall!GCHandle_InternalAllocWithGCTransition"))]
+    pub fn gc_handle_alloc_qcall(obj: Addr, _kind: i32) -> isize {
+        let v = load_ref(handle_slot(obj));
+        gc_handle_alloc(v, 0)
+    }
+
+    #[op(rename(cil = "System.Runtime.InteropServices.GCHandle::_InternalFree"))]
+    pub fn gc_handle_free(handle: isize) -> bool {
+        let slot = handle as usize;
+        store_ref(slot, &Value::Null);
+        crate::corelib::mem::free(slot);
+        true
+    }
+
+    #[op(rename(cil = "QCall!GCHandle_InternalFreeWithGCTransition"))]
+    pub fn gc_handle_free_qcall(handle: isize) {
+        gc_handle_free(handle);
+    }
+
+    #[op(rename(cil = "System.Runtime.InteropServices.GCHandle::InternalSet"))]
+    pub fn gc_handle_set(handle: isize, obj: Value) {
+        store_ref(handle as usize, &obj);
+    }
+
+    #[op(rename(cil = "System.Runtime.InteropServices.GCHandle::InternalCompareExchange"))]
+    pub fn gc_handle_compare_exchange(handle: isize, obj: Value, comparand: Value) -> Value {
+        let current = load_ref(handle as usize);
+        if crate::heap::ref_word(&current) == crate::heap::ref_word(&comparand) {
+            store_ref(handle as usize, &obj);
+        }
+        current
+    }
+
+    #[op(rename(cil = "System.Runtime.CompilerServices.MethodTable::GetPrimitiveCorElementType"))]
+    pub fn primitive_cor_element_type(rt: &mut CilCtx, this: Addr) -> i32 {
+        // SAFETY: `this` is the address of a live `MethodTable` record.
+        let id = unsafe { (*(this.0 as *const crate::types::MethodTable)).type_id };
+        use crate::types::Prim;
+        match rt.ts.prim_of_type(crate::types::TypeId(id)) {
+            Some(Prim::Bool) => 2,
+            Some(Prim::Char) => 3,
+            Some(Prim::I1) => 4,
+            Some(Prim::U1) => 5,
+            Some(Prim::I2) => 6,
+            Some(Prim::U2) => 7,
+            Some(Prim::I4) => 8,
+            Some(Prim::U4) => 9,
+            Some(Prim::I8) => 10,
+            Some(Prim::U8) => 11,
+            Some(Prim::R4) => 12,
+            Some(Prim::R8) => 13,
+            Some(Prim::IntPtr) => 24,
+            Some(Prim::UIntPtr) => 25,
+            None => 0,
+        }
+    }
+
+    #[op(rename(cil = "QCall!TypeHandle_GetCorElementType"))]
+    pub fn type_handle_cor_element_type(rt: &mut CilCtx, handle: Addr) -> i32 {
+        // SAFETY: `QCallTypeHandle` is `{ void* _ptr; IntPtr _handle }`, the handle being the `MethodTable*`.
+        let mt = unsafe { crate::corelib::mem::read::<usize>(handle.0 + 8) };
+        if mt == 0 {
+            return 0;
+        }
+        primitive_cor_element_type(rt, Addr(mt))
+    }
+
+    #[op(rename(cil = "QCall!GCInterface_AllocateNewArray"))]
+    pub fn allocate_new_array(rt: &mut CilCtx, array_type: isize, length: i32, _flags: i32, out: Addr) -> R<()> {
+        // SAFETY: `array_type` is the `MethodTable*` of an array type.
+        let id = unsafe { (*(array_type as *const crate::types::MethodTable)).type_id };
+        let arr = rt.new_array(crate::types::TypeId(id), i64::from(length))?;
+        store_ref(handle_slot(out), &arr);
+        Ok(())
+    }
+    #[op(rename(cil = "override System.Threading.Thread::Join(i4)"))]
+    pub fn join(rt: &mut CilCtx, _this: Value, _timeout_ms: i32) -> R<bool> {
+        while let Some(r) = rt.run_queue_item() {
+            r?;
+        }
+        Ok(true)
+    }
     #[op(rename(cil = "override System.Threading.ThreadPool::EnsureWorkerRequested()"))]
     pub fn ensure_worker_requested(rt: &mut CilCtx) -> R<()> {
         request_dispatch(rt)
@@ -264,3 +480,4 @@ mod tests {
         assert_eq!(signalled(isize::MAX), None);
     }
 }
+

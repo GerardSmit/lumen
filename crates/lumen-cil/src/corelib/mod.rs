@@ -29,11 +29,11 @@ pub mod text;
 pub use format::{format_r4, format_r8};
 pub use natives::exit_code;
 
-static LEGACY_CONSOLE: AtomicBool = AtomicBool::new(true);
+static LEGACY_CONSOLE: AtomicBool = AtomicBool::new(false);
 
 /// Whether the P0 `Console` natives override the framework's `Console`.
 pub fn legacy_console() -> bool {
-    LEGACY_CONSOLE.load(Ordering::Relaxed) && std::env::var_os("LUMEN_CIL_REAL_CONSOLE").is_none()
+    LEGACY_CONSOLE.load(Ordering::Relaxed) || std::env::var_os("LUMEN_CIL_LEGACY_CONSOLE").is_some()
 }
 
 pub fn set_legacy_console(on: bool) {
