@@ -384,6 +384,9 @@ impl TypeSystem {
     }
 
     fn layout_type(&mut self, t: TypeId) -> Result<()> {
+        fn placed_one<T>(items: &[T]) -> bool {
+            items.len() == 1
+        }
         let kind = self.ty(t).kind;
         let Some(def) = self.ty(t).def else { return Ok(()) };
         if matches!(kind, TypeKind::ByRef | TypeKind::Pointer | TypeKind::GenericParam { .. }) {
@@ -445,6 +448,15 @@ impl TypeSystem {
             fd.store = store;
         }
 
+        if let Some(n) = asm.inline_array_len(def.rid).filter(|_| is_value && placed_one(&items)) {
+            let elem = cursor;
+            let first = refs.clone();
+            for k in 1..n {
+                refs.extend(first.iter().map(|r| r + k * elem));
+            }
+            cursor = elem * n;
+        }
+
         let has_refs = !refs.is_empty();
         let size = if is_value {
             let natural = align_up(cursor, max_align);
@@ -453,6 +465,9 @@ impl TypeSystem {
         } else {
             align_up(cursor, 8)
         };
+        if std::env::var_os("LUMEN_CIL_DEBUG_LAYOUT").is_some() {
+            eprintln!("[layout {} size {size} refs {refs:?} kind {layout_kind}]", self.ty(t).name);
+        }
         let is_string = &*self.ty(t).name == "System.String" && asm.name == CORELIB;
         let is_prim = self.ty(t).obj.prim.get().is_some();
         let parent: *const super::MethodTable = base.map_or(std::ptr::null(), |b| &*self.ty(b).mt);

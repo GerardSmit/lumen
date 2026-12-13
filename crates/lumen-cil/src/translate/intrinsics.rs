@@ -76,6 +76,23 @@ impl Translator<'_> {
                 };
                 self.push_const_i4(bitwise as i32)?;
             }
+            ("System.Buffer", "Memmove") if targs.len() == 1 => {
+                if !self.size_and_refs(targs[0])?.1 {
+                    return Ok(false);
+                }
+                let desc = match self.class_of_type(targs[0])? {
+                    Cls::Struct(t) => t,
+                    Cls::Scalar(st) => {
+                        let refs: &[u32] = if st == Store::Ref { &[0] } else { &[] };
+                        self.rt.ts.frame_type(st.size() as u32, refs)
+                    }
+                };
+                let (_en, n) = self.pop()?;
+                let (_es, src) = self.pop()?;
+                let (_ed, dst) = self.pop()?;
+                self.ext2(extops::COPY, dst, src, n, extops::ELEMS | desc.0);
+                self.last_def = None;
+            }
             (MARSHAL, "GetArrayDataReference") if targs.len() == 1 => {
                 let (_e, arr) = self.pop()?;
                 let dst = self.push_slot(Kind::Ptr)?;

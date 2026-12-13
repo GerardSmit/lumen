@@ -98,6 +98,8 @@ fn type_name_of(rt: &mut Runtime, t: &Value) -> Result<crate::types::TypeId, Val
 /// The natives for non-virtual and static members.
 pub fn lookup(key: &str) -> Option<NativeEntry> {
     Some(match key {
+        "System.Array::Copy(?,?,i4)" | "System.Array::Copy(?,?,i8)" => |rt, a| array_copy(rt, &a[0], 0, &a[1], 0, &a[2]),
+        "System.Array::Copy(?,i4,?,i4,i4)" | "System.Array::Copy(?,i8,?,i8,i8)" => |rt, a| array_copy(rt, &a[0], int_arg(&a[1]), &a[2], int_arg(&a[3]), &a[4]),
         "System.String::get_Length()" => |_, a| Ok(Value::i4(obj_of(&a[0]).map_or(0, |o| o.len()) as i32)),
         "System.String::get_Chars(i4)" => |rt, a| {
             let c = str_arg(rt, &a[0])?;
@@ -333,4 +335,70 @@ pub fn replacement(key: &str) -> Option<NativeEntry> {
         "System.RuntimeType::GetHashCode()" => |_, a| Ok(Value::i4(obj_of(&a[0]).map_or(0, |o| o.hash_code()))),
         _ => return None,
     })
+}
+
+fn arg_error(rt: &mut Runtime, ty: &str, message: &str) -> Value {
+    rt.exc(RtExc::Other { type_name: ty.into(), message: message.into() })
+}
+
+/// `Array.Copy` of one-dimensional arrays: references moved are counted, and a copy between
+/// arrays of different reference types checks each element.
+fn array_copy(rt: &mut Runtime, src: &Value, src_index: i64, dst: &Value, dst_index: i64, len: &Value) -> Result<Value, Value> {
+    let len = len.as_integer().unwrap_or(0);
+    let (Some(so), Some(dobj)) = (obj_of(src).filter(|o| o.is_managed()), obj_of(dst).filter(|o| o.is_managed())) else {
+        let which = if src.is_null() { "sourceArray" } else { "destinationArray" };
+        return Err(arg_error(rt, "System.ArgumentNullException", &format!("Value cannot be null. (Parameter '{which}')")));
+    };
+    let (smt, dmt) = (so.method_table(), dobj.method_table());
+    if !matches!(smt.shape, Shape::SzArray | Shape::MdArray) || !matches!(dmt.shape, Shape::SzArray | Shape::MdArray) {
+        return Err(arg_error(rt, "System.ArgumentException", "The object must be an array."));
+    }
+    if smt.rank != dmt.rank {
+        return Err(arg_error(rt, "System.RankException", "Source and destination arrays must have the same number of dimensions."));
+    }
+    if len < 0 {
+        return Err(arg_error(rt, "System.ArgumentOutOfRangeException", "Non-negative number required. (Parameter 'length')"));
+    }
+    if src_index < 0 {
+        return Err(arg_error(rt, "System.ArgumentOutOfRangeException", "Number was less than the array's lower bound in the first dimension. (Parameter 'sourceIndex')"));
+    }
+    if dst_index < 0 {
+        return Err(arg_error(rt, "System.ArgumentOutOfRangeException", "Number was less than the array's lower bound in the first dimension. (Parameter 'destinationIndex')"));
+    }
+    if src_index + len > so.len() as i64 {
+        return Err(arg_error(rt, "System.ArgumentException", "Source array was not long enough. Check the source index, length, and the array's lower bounds. (Parameter 'sourceArray')"));
+    }
+    if dst_index + len > dobj.len() as i64 {
+        return Err(arg_error(rt, "System.ArgumentException", "Destination array was not long enough. Check the destination index and length, and the array's lower bounds. (Parameter 'destinationArray')"));
+    }
+    let (n, si, di) = (len as usize, src_index as usize, dst_index as usize);
+    let (ssz, dsz) = (smt.component_size(), dmt.component_size());
+    // SAFETY: the ranges were checked against both lengths.
+    let (sp, dp) = unsafe { (so.body().add(si * ssz) as usize, dobj.body().add(di * dsz) as usize) };
+    let (st, dt) = (so.type_id(), dobj.type_id());
+    if std::ptr::eq(smt, dmt) {
+        let refs = smt.ref_offsets().to_vec();
+        // SAFETY: same element layout, both ranges valid.
+        unsafe { crate::valuetypes::copy_elements(dp, sp, n, ssz, &refs) };
+        return Ok(Value::Null);
+    }
+    let (es, ed) = (rt.ts.ty(st).element, rt.ts.ty(dt).element);
+    let (Some(es), Some(ed)) = (es, ed) else { return rt.bad_program("Array.Copy of arrays without element types") };
+    if rt.ts.is_value_type(es) || rt.ts.is_value_type(ed) {
+        return rt.bad_program(format!("Array.Copy between {} and {} is not supported", rt.ts.ty(st).name, rt.ts.ty(dt).name));
+    }
+    let checked = !rt.ts.is_assignable(es, ed);
+    let forward = dp < sp || dp >= sp + n * 8;
+    for k in 0..n {
+        let e = if forward { k } else { n - 1 - k };
+        // SAFETY: `e < n`, both ranges hold references.
+        unsafe {
+            let v = crate::objects::load((sp + e * 8) as *const u8, crate::types::Store::Ref);
+            if checked && !v.is_null() && !rt.is_instance(&v, ed) {
+                return Err(rt.exc(RtExc::ArrayTypeMismatch));
+            }
+            crate::objects::store((dp + e * 8) as *mut u8, crate::types::Store::Ref, &v);
+        }
+    }
+    Ok(Value::Null)
 }
