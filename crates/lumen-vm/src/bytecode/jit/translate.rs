@@ -1401,6 +1401,8 @@ impl<L: Lang> Tr<'_, '_, L> {
                     s.insert(x as usize);
                     s.insert(y as usize);
                 }
+                // A checked move copies its source's kind (`analyze::writes`), as `Op::Move` does.
+                ExtJit::Move { src, .. } => s.insert(src as usize),
                 // The registers it leaves as they are keep their kinds.
                 ExtJit::Pass { reg, writes, .. } => {
                     s.insert(reg as usize);

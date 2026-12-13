@@ -1017,3 +1017,24 @@ fn checked_read_in_a_loop_before_its_store_throws() {
     assert_eq!(both(&f, &[num(0.0)]), Ok(vec![Value::Native(hole_fn)]));
     assert_eq!(both(&f, &[num(3.0)]), uninitialized());
 }
+
+/// `f(n)`: `i = 0; while checked(i) < n do i = checked(i) + 1 end; return i`: the counter is an
+/// integer (`JitSpec::num_ints`), and a checked read of it moves it as one.
+#[test]
+fn checked_read_of_an_integer_counter_compiles() {
+    let mut b = Builder::<Toy>::new("checked_counter", 1, false);
+    let one = b.konst(num(1.0));
+    b.load_int(1, 0).unwrap();
+    let head = b.pc();
+    b.ext(EXT_CHECKED, 2, 1, 0);
+    let exit = b.cmp_jump(Op::JumpIfGe, 2, 0, false);
+    b.ext(EXT_CHECKED, 2, 1, 0);
+    b.abc(Op::AddK, 1, 2, one as u8);
+    b.jump_to(Op::JumpBack, 0, None, head).unwrap();
+    b.here(exit).unwrap();
+    b.abc(Op::Return, 1, 2, 0);
+    let f = func(build(b));
+    assert_eq!(both(&f, &[num(0.0)]), Ok(vec![num(0.0)]));
+    assert_eq!(both(&f, &[num(5000.0)]), Ok(vec![num(5000.0)]));
+    assert!(proto_of(&f).jit.has_code());
+}
