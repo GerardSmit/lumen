@@ -4,7 +4,9 @@
 //! [`lumen_codegen::ffi::call_thunk`]; the arguments go to it as one 8-byte slot each, so the C
 //! calling convention (register classes, Win64 positions, stack slots) is the code generator's
 //! business. A `JSCallback` is a C function made by [`lumen_codegen::ffi::callback_thunk`] that
-//! forwards its arguments to one dispatcher with the callback's registry id baked in.
+//! forwards its arguments to one dispatcher with the callback's registry id baked in. Where code
+//! cannot be generated at run time (iOS), both come from `lumen_codegen::ffi`'s precompiled set,
+//! which bounds how many JSCallbacks of one signature shape can be alive at once.
 //!
 //! # What is real
 //! - `dlopen`/`dlsym` via [`crate::dylib::DynLib`] (the same loader N-API uses).
@@ -16,7 +18,7 @@
 //!
 //! # What honestly throws
 //! - Struct-by-value and varargs (no register-class lowering exists here).
-//! - `JSCallback` invoked from a foreign thread, or on a target without native thunks.
+//! - `JSCallback` invoked from a foreign thread, or on a target without native calls (32-bit, wasm).
 //! - `cc` (runtime C compilation) and `viewSource`.
 //!
 //! # Safety

@@ -1,7 +1,8 @@
 //! P/Invoke into real native libraries: the `[DllImport]` methods of application assemblies
 //! (and the ones `[LibraryImport]` generates), unmanaged `calli`, delegates passed to native code
-//! and `[UnmanagedCallersOnly]` entry points. Desktop only (Windows, Linux, macOS on x86-64 and
-//! AArch64); elsewhere every import throws `DllNotFoundException`.
+//! and `[UnmanagedCallersOnly]` entry points, on Windows and every Unix (Linux, Android, macOS,
+//! iOS) on x86-64 and AArch64; on iOS the thunks are `lumen_codegen::ffi`'s precompiled ones.
+//! Elsewhere (wasm, 32-bit) every import throws `DllNotFoundException`.
 //!
 //! CoreLib's own imports (`QCall`, `libSystem.Native`, the framework's `kernel32` calls) stay on
 //! Lumen's natives (`corelib::natives`); this module only binds imports of non-framework
@@ -12,8 +13,8 @@
 //!
 //! Probing for `[DllImport("name")]`: the directory of the importing assembly, then the system
 //! search path, trying (when `name` has no suffix) `name.dll` and `name` on Windows,
-//! `libname.so`, `name.so`, `libname`, `name` on Linux and `libname.dylib`, `name.dylib`,
-//! `libname`, `name` on macOS (`libc` is the C library itself, as in CoreCLR). On Windows an
+//! `libname.so`, `name.so`, `libname`, `name` on Linux and Android, and `libname.dylib`,
+//! `name.dylib`, `libname`, `name` on Apple targets (`libc` is the C library itself, as in CoreCLR). On Windows an
 //! entry point that is not `ExactSpelling` is also looked up with the `A`/`W` suffix of its
 //! `CharSet`.
 
@@ -87,7 +88,7 @@ pub struct State {
 
 /// Whether this build can call native libraries.
 pub fn supported() -> bool {
-    lumen_codegen::ffi::supported() && cfg!(any(windows, target_os = "linux", target_os = "macos"))
+    lumen_codegen::ffi::supported() && cfg!(any(windows, unix))
 }
 
 fn throw(rt: &mut Runtime, type_name: &str, message: &str) -> Value {
@@ -210,9 +211,16 @@ fn library_candidates(name: &str) -> Vec<String> {
     }
     if name == "libc" {
         // As in CoreCLR's PAL: `libc` is the C library itself, not the `libc.so` linker script.
-        return vec![if cfg!(target_os = "macos") { "/usr/lib/libc.dylib" } else { "libc.so.6" }.to_string()];
+        return vec![if cfg!(target_vendor = "apple") {
+            "/usr/lib/libc.dylib"
+        } else if cfg!(target_os = "android") {
+            "libc.so"
+        } else {
+            "libc.so.6"
+        }
+        .to_string()];
     }
-    let suffix = if cfg!(target_os = "macos") { ".dylib" } else { ".so" };
+    let suffix = if cfg!(target_vendor = "apple") { ".dylib" } else { ".so" };
     let has_suffix = lower.ends_with(suffix) || lower.contains(".so.");
     let file = Path::new(name).file_name().and_then(|f| f.to_str()).unwrap_or(name);
     let prefixed = |n: &str| match Path::new(name).parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -371,7 +379,7 @@ mod tests {
         if cfg!(windows) {
             assert_eq!(c, vec!["steam_api64.dll".to_string(), "steam_api64".to_string()]);
             assert_eq!(library_candidates("kernel32.dll"), vec!["kernel32.dll".to_string()]);
-        } else if cfg!(target_os = "macos") {
+        } else if cfg!(target_vendor = "apple") {
             assert_eq!(c[0], "libsteam_api64.dylib");
         } else {
             assert_eq!(c, vec!["libsteam_api64.so", "steam_api64.so", "libsteam_api64", "steam_api64"]);
