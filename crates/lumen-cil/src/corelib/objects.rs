@@ -175,7 +175,7 @@ pub fn lookup(key: &str) -> Option<NativeEntry> {
             rt.type_object(t)
         },
         "System.Object::MemberwiseClone()" => |rt, a| rt.clone_object(&a[0]),
-        "System.Runtime.CompilerServices.RuntimeHelpers::GetHashCode(object)" => |_, a| Ok(Value::i4(obj_of(&a[0]).map_or(0, |o| o.hash_code()))),
+        "System.Runtime.CompilerServices.RuntimeHelpers::TryGetHashCode(object)" | "System.Runtime.CompilerServices.RuntimeHelpers::GetHashCode(object)" =>|_, a| Ok(Value::i4(obj_of(&a[0]).map_or(0, |o| o.hash_code()))),
         "System.Array::get_Length()" => |rt, a| Ok(Value::i4(array_obj(rt, &a[0])?.len() as i32)),
         "System.Array::get_LongLength()" => |rt, a| Ok(Value::I8(array_obj(rt, &a[0])?.len() as i64)),
         "System.Array::get_Rank()" => |rt, a| {

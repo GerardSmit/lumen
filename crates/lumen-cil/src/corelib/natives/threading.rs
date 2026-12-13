@@ -244,6 +244,11 @@ pub mod threading {
         .is_some() as i32
     }
 
+    #[op(rename(cil = "kernel32!CreateIoCompletionPort"))]
+    pub fn create_io_completion_port(_file: isize, _existing: isize, _key: usize, _threads: i32) -> isize {
+        create(Sync::Event { manual: true, set: false })
+    }
+
     #[op(rename(cil = "kernel32!CreateSemaphoreExW"))]
     pub fn create_semaphore(_attrs: Addr, initial: i32, max: i32, _name: Addr, _flags: u32, _access: u32) -> isize {
         create(Sync::Semaphore { count: initial, max })
@@ -394,6 +399,52 @@ pub mod threading {
             store_ref(handle as usize, &obj);
         }
         current
+    }
+
+    #[op(rename(cil = "System.Runtime.DependentHandle::InternalAlloc"))]
+    pub fn dependent_alloc(target: Value, dependent: Value) -> isize {
+        let h = crate::corelib::mem::malloc(16, 8, true);
+        store_ref(h, &target);
+        store_ref(h + 8, &dependent);
+        h as isize
+    }
+
+    #[op(rename(cil = "System.Runtime.DependentHandle::InternalGetTarget"))]
+    pub fn dependent_target(handle: isize) -> Value {
+        load_ref(handle as usize)
+    }
+
+    #[op(rename(cil = "System.Runtime.DependentHandle::InternalGetDependent"))]
+    pub fn dependent_dependent(handle: isize) -> Value {
+        load_ref(handle as usize + 8)
+    }
+
+    #[op(rename(cil = "System.Runtime.DependentHandle::InternalGetTargetAndDependent"))]
+    pub fn dependent_target_and_dependent(handle: isize, dependent: Addr) -> Value {
+        store_ref(dependent.0, &load_ref(handle as usize + 8));
+        load_ref(handle as usize)
+    }
+
+    #[op(rename(cil = "System.Runtime.DependentHandle::InternalSetTarget"))]
+    pub fn dependent_set_target(handle: isize, target: Value) {
+        store_ref(handle as usize, &target);
+    }
+
+    #[op(rename(cil = "System.Runtime.DependentHandle::InternalSetDependent"))]
+    pub fn dependent_set_dependent(handle: isize, dependent: Value) {
+        store_ref(handle as usize + 8, &dependent);
+    }
+
+    #[op(rename(cil = "System.Runtime.DependentHandle::InternalFree"))]
+    pub fn dependent_free(handle: isize) {
+        store_ref(handle as usize, &Value::Null);
+        store_ref(handle as usize + 8, &Value::Null);
+        crate::corelib::mem::free(handle as usize);
+    }
+
+    #[op(rename(cil = "QCall!DependentHandle_InternalFree"))]
+    pub fn dependent_free_qcall(handle: isize) {
+        dependent_free(handle);
     }
 
     #[op(rename(cil = "System.Runtime.CompilerServices.MethodTable::GetPrimitiveCorElementType"))]

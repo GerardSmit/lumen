@@ -685,9 +685,11 @@ impl Translator<'_> {
             return Ok(None);
         }
         self.rt.ts.ensure_dispatch(ct)?;
-        let target = self.rt.ts.virtual_target(ct, m)?;
-        if self.rt.ts.method(target).owner == ct {
-            return Ok(Some(target));
+        if self.rt.ts.method(m).vslot.get().is_some() {
+            let target = self.rt.ts.virtual_target(ct, m)?;
+            if self.rt.ts.method(target).owner == ct {
+                return Ok(Some(target));
+            }
         }
         match self.class_of(ct)? {
             Cls::Struct(t) => self.ext2(extops::BOXV, scratch, *this, 0, t.0),

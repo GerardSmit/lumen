@@ -142,12 +142,17 @@ pub struct Shape {
 
 /// Everything the driver needs from `Task`s, so it can be tested without CoreLib running.
 pub trait Tasks {
-    fn is_completed(&self, rt: &mut Runtime, awaited: &Value, kind: AwaitKind) -> R<bool>;
+    /// The awaited value as the driver tracks it: a `ValueTask` becomes the `Task` behind it, so
+    /// the source of a value task is consumed once. `Task`s and awaiters stay as they are.
+    fn normalize(&self, _rt: &mut Runtime, awaited: Value, kind: Await) -> R<(Value, Await)> {
+        Ok((awaited, kind))
+    }
+    fn is_completed(&self, rt: &mut Runtime, awaited: &Value, kind: Await) -> R<bool>;
     /// The result of a completed awaitable (`Null` for the non-generic kinds), or its exception.
-    fn outcome(&self, rt: &mut Runtime, awaited: &Value, kind: AwaitKind) -> R<Value>;
+    fn outcome(&self, rt: &mut Runtime, awaited: &Value, kind: Await) -> R<Value>;
     /// Call `k` (once) when `awaited` completes: inline from the completing code, or later from
     /// the run queue.
-    fn on_completed(&self, rt: &mut Runtime, awaited: &Value, kind: AwaitKind, k: Rc<dyn Fn(&mut Runtime)>) -> R<()>;
+    fn on_completed(&self, rt: &mut Runtime, awaited: &Value, kind: Await, k: Rc<dyn Fn(&mut Runtime)>) -> R<()>;
     fn completed(&self, rt: &mut Runtime, shape: &Shape, v: Value) -> R<Value>;
     fn faulted(&self, rt: &mut Runtime, shape: &Shape, e: Value) -> R<Value>;
     fn pending(&self, rt: &mut Runtime, shape: &Shape) -> R<Value>;
@@ -162,13 +167,38 @@ pub struct State {
     queue: VecDeque<Work>,
     bodies: HashMap<MethodId, Value>,
     /// The kind of the await that is suspending (read by the driver right after the suspension).
-    pending_kind: Option<AwaitKind>,
+    pending_kind: Option<Await>,
     trampoline: Option<crate::delegates::FnPtr>,
 }
 
 impl Default for State {
     fn default() -> Self {
         State { tasks: Rc::new(CoreTasks), queue: VecDeque::new(), bodies: HashMap::new(), pending_kind: None, trampoline: None }
+    }
+}
+
+/// What an `AWAIT` waits for, with the type of the awaited value (that of the awaiter for
+/// [`AwaitKind::Awaiter`], of the struct for the `ValueTask` family).
+#[derive(Clone, Copy, Debug)]
+pub struct Await {
+    pub kind: AwaitKind,
+    pub ty: TypeId,
+}
+
+impl Await {
+    const KIND_BITS: u32 = 4;
+
+    pub fn encode(self) -> u32 {
+        self.kind as u32 | (self.ty.0 << Self::KIND_BITS)
+    }
+
+    pub fn decode(aux: u32) -> Option<Await> {
+        let kind = AwaitKind::from_u32(aux & ((1 << Self::KIND_BITS) - 1))?;
+        Some(Await { kind, ty: TypeId(aux >> Self::KIND_BITS) })
+    }
+
+    fn of(kind: AwaitKind) -> Await {
+        Await { kind, ty: TypeId(0) }
     }
 }
 
@@ -259,7 +289,7 @@ fn drive(rt: &mut Runtime, op: &Rc<AsyncOp>, signal: Resume<Value>) -> Suspend<V
 }
 
 fn park(rt: &mut Runtime, op: &Rc<AsyncOp>, awaited: Value) -> R<()> {
-    let kind = rt.asy.pending_kind.take().unwrap_or(AwaitKind::Task);
+    let kind = rt.asy.pending_kind.take().unwrap_or(Await::of(AwaitKind::Task));
     let tasks = rt.asy.tasks.clone();
     let (op2, awaited2) = (op.clone(), awaited.clone());
     let k: Rc<dyn Fn(&mut Runtime)> = Rc::new(move |rt| {
@@ -367,12 +397,13 @@ pub fn ext(rt: &mut Runtime, th: &mut VmThread, cx: ExtCtx<'_, Runtime>) -> R<Ex
             Ok(ExtFlow::Next)
         }
         extops::AWAIT => {
-            let kind = AwaitKind::from_u32(i.aux).ok_or_else(|| rt.exc(RtExc::InvalidProgram("unknown await kind".into())))?;
+            let kind = Await::decode(i.aux).ok_or_else(|| rt.exc(RtExc::InvalidProgram("unknown await kind".into())))?;
             let awaited = th.slot(base + i.b()).clone();
             if awaited.is_null() {
                 return Err(rt.exc(RtExc::NullReference));
             }
             let tasks = rt.asy.tasks.clone();
+            let (awaited, kind) = tasks.normalize(rt, awaited, kind)?;
             if tasks.is_completed(rt, &awaited, kind)? {
                 let v = tasks.outcome(rt, &awaited, kind)?;
                 th.set_slot(base + i.a(), v);
@@ -431,11 +462,22 @@ fn core_type(rt: &mut Runtime, ns: &str, name: &str) -> R<TypeId> {
 }
 
 impl CoreTasks {
-    fn plain_task(rt: &mut Runtime, kind: AwaitKind, v: &Value) -> R<Value> {
-        match kind {
+    fn plain_task(rt: &mut Runtime, kind: Await, v: &Value) -> R<Value> {
+        match kind.kind {
             AwaitKind::Task | AwaitKind::TaskOfT => Ok(v.clone()),
-            _ => Err(rt.exc(RtExc::InvalidProgram(format!("awaiting a {kind:?} needs value types (P1-2)")))),
+            k => Err(rt.exc(RtExc::InvalidProgram(format!("awaiting a {k:?} that was not normalized")))),
         }
+    }
+
+    fn method_of(rt: &mut Runtime, ty: TypeId, name: &str, params: usize) -> R<MethodId> {
+        rt.ts.method_named(ty, name, params).ok_or_else(|| rt.exc(RtExc::InvalidProgram(format!("{}::{name} not found", rt.ts.ty(ty).name))))
+    }
+
+    fn call_method(rt: &mut Runtime, m: MethodId, args: &[Value]) -> R<Value> {
+        let f = rt.method_value(m);
+        let th = rt.th;
+        // SAFETY: `th` is the thread the caller runs on; the call nests on it.
+        lumen_vm::bytecode::call1(rt, unsafe { &mut *th }, f, args)
     }
 
     fn task_type(rt: &mut Runtime, shape: &Shape) -> R<TypeId> {
@@ -460,25 +502,68 @@ impl CoreTasks {
 }
 
 impl Tasks for CoreTasks {
-    fn is_completed(&self, rt: &mut Runtime, awaited: &Value, kind: AwaitKind) -> R<bool> {
+    fn normalize(&self, rt: &mut Runtime, awaited: Value, kind: Await) -> R<(Value, Await)> {
+        let (task, of_t) = match kind.kind {
+            AwaitKind::ValueTask | AwaitKind::ValueTaskOfT => {
+                let m = Self::method_of(rt, kind.ty, "AsTask", 0)?;
+                (Self::call_method(rt, m, &[awaited])?, kind.kind.has_result())
+            }
+            AwaitKind::ConfiguredTask | AwaitKind::ConfiguredTaskOfT => {
+                let Value::Ptr(p) = awaited else { return Err(rt.exc(RtExc::NullReference)) };
+                // SAFETY: `p` points at a `ConfiguredTaskAwaitable`, whose first field is the task.
+                (unsafe { crate::objects::load(p as *const u8, crate::types::Store::Ref) }, kind.kind.has_result())
+            }
+            AwaitKind::ConfiguredValueTask => {
+                let ty = core_type(rt, "System.Threading.Tasks", "ValueTask")?;
+                let m = Self::method_of(rt, ty, "AsTask", 0)?;
+                (Self::call_method(rt, m, &[awaited])?, false)
+            }
+            AwaitKind::ConfiguredValueTaskOfT => {
+                return Err(rt.exc(RtExc::InvalidProgram("awaiting a ConfiguredValueTaskAwaitable<T> is not supported".into())));
+            }
+            AwaitKind::Task | AwaitKind::TaskOfT | AwaitKind::Awaiter => return Ok((awaited, kind)),
+        };
+        let kind = Await::of(if of_t { AwaitKind::TaskOfT } else { AwaitKind::Task });
+        Ok((task, kind))
+    }
+
+    fn is_completed(&self, rt: &mut Runtime, awaited: &Value, kind: Await) -> R<bool> {
+        if kind.kind == AwaitKind::Awaiter {
+            let m = Self::method_of(rt, kind.ty, "get_IsCompleted", 0)?;
+            return Ok(Self::call_method(rt, m, std::slice::from_ref(awaited))?.as_i4().unwrap_or(0) != 0);
+        }
         let t = Self::plain_task(rt, kind, awaited)?;
         Ok(field(rt, &t, "m_stateFlags")?.as_i4().unwrap_or(0) & TASK_COMPLETED_MASK != 0)
     }
 
-    fn outcome(&self, rt: &mut Runtime, awaited: &Value, kind: AwaitKind) -> R<Value> {
+    fn outcome(&self, rt: &mut Runtime, awaited: &Value, kind: Await) -> R<Value> {
+        if kind.kind == AwaitKind::Awaiter {
+            let m = Self::method_of(rt, kind.ty, "GetResult", 0)?;
+            Self::call_method(rt, m, std::slice::from_ref(awaited))?;
+            return Ok(Value::Null);
+        }
         let t = Self::plain_task(rt, kind, awaited)?;
         if field(rt, &t, "m_stateFlags")?.as_i4().unwrap_or(0) & TASK_RAN_TO_COMPLETION == 0 {
             let aw = core_type(rt, "System.Runtime.CompilerServices", "TaskAwaiter")?;
             call_named(rt, aw, "ValidateEnd", 2, &[t.clone(), Value::i4(0)])?;
         }
-        if kind.has_result() {
+        if kind.kind.has_result() {
             field(rt, &t, "m_result")
         } else {
             Ok(Value::Null)
         }
     }
 
-    fn on_completed(&self, rt: &mut Runtime, awaited: &Value, kind: AwaitKind, k: Rc<dyn Fn(&mut Runtime)>) -> R<()> {
+    fn on_completed(&self, rt: &mut Runtime, awaited: &Value, kind: Await, k: Rc<dyn Fn(&mut Runtime)>) -> R<()> {
+        if kind.kind == AwaitKind::Awaiter {
+            let action = continuation_action(rt, k)?;
+            let m = match rt.ts.method_named(kind.ty, "UnsafeOnCompleted", 1) {
+                Some(m) => m,
+                None => Self::method_of(rt, kind.ty, "OnCompleted", 1)?,
+            };
+            Self::call_method(rt, m, &[awaited.clone(), action])?;
+            return Ok(());
+        }
         let t = Self::plain_task(rt, kind, awaited)?;
         let action = continuation_action(rt, k)?;
         let tt = core_type(rt, "System.Threading.Tasks", "Task")?;

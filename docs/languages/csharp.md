@@ -240,9 +240,8 @@ Details are in the module docs of `delegates.rs` and `async_rt.rs`; the decision
   `Runtime::spawn`), go on one queue (`Runtime::enqueue`) that runs when code waits (`Runtime::run_until`: task
   waits, joins, sleeps, `Monitor.Wait`) or the host's event loop turns; a wait with an empty queue is a deadlock
   error instead of a hang. Nothing runs in parallel, so `Interlocked` and `Monitor` are plain operations.
-- **Not done yet** (each waits on another area): `Task<T>` and `ValueTask` creation (generics and value types), the
-  `ThreadPoolWorkQueue.Enqueue`, `Thread.StartInternal`, `Monitor.Wait` and `WaitHandle` natives that feed the queue
-  (the corelib wiring), `GetInvocationList` on a multicast delegate (arrays), `calli` (decodes with `FnPtr::decode`).
+- **Awaiting.** `AWAIT` normalizes its operand (Tasks::normalize): a `ValueTask` becomes the `Task` behind it (`AsTask`), a`ConfiguredTaskAwaitable` its task; any other awaiter is driven through `get_IsCompleted`, `UnsafeOnCompleted`/`OnCompleted` and `GetResult` on its own type, which the translator encodes in the op's aux word (`async_rt::Await`).
+- **Not done yet**: `ConfiguredValueTaskAwaitable<T>`, `calli` (decodes with `FnPtr::decode`), and the failures that wait on other areas (`Span<__Canon>` constructor in shared generics, `QCall_GetGCHandleForTypeHandle`, `try` start-branch in `CancellationTokenSource`, `Delegate.Method` reflection).
 ## Tests
 
 `tests/conformance.rs` builds each `tests/cs/<area>/<name>.cs` with the SDK (`tests/corpus/Prog.csproj`, net11.0;
