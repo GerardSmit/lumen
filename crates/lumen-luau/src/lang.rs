@@ -45,6 +45,51 @@ pub struct ProtoInfo {
     pub main: bool,
     /// The name was inferred from where the function is stored (upstream records no name).
     pub hinted: bool,
+    /// `@native` (or a `--!native` module): native code is asked for at load.
+    pub native: bool,
+    /// The tags (bit per `Value` tag) each parameter's bytecode type admits (0: any); native
+    /// code guards them at entry.
+    pub param_masks: Box<[u64]>,
+}
+
+/// The `Value` tags a parameter of bytecode type `t` may have in native code (0: any), as
+/// upstream's entry checks (`buildArgumentTypeChecks`) test them.
+fn param_mask(t: crate::compile::ParamType) -> u64 {
+    use crate::compile::BcType;
+    let m: u64 = match t.ty {
+        BcType::Any => return 0,
+        BcType::Nil => 1 << 0,
+        BcType::Boolean => 1 << 1,
+        BcType::Number => 1 << 2,
+        BcType::Vector => 1 << 3,
+        BcType::String => 1 << 4,
+        BcType::Table => 1 << 5,
+        BcType::Function => 1 << 6,
+        BcType::Userdata | BcType::Tagged(_) => 1 << 7,
+        BcType::Thread => 1 << 9,
+        BcType::Buffer => 1 << 10,
+    };
+    if t.optional {
+        m | 1
+    } else {
+        m
+    }
+}
+
+/// Apply the native-code hints of `p` and its nested prototypes: parameter guards, and native
+/// code for `@native` functions, a `--!native` module, or `all` (compiled now, as upstream's
+/// `CodeGen::compile` does when a module loads).
+fn native_hints(rt: &mut Runtime, p: &Proto<Runtime>, all: bool) {
+    if !p.data.param_masks.is_empty() {
+        p.set_param_guards(p.data.param_masks.clone());
+    }
+    if all || p.data.native {
+        p.request_native();
+        bc::jit::compile_now(rt, p);
+    }
+    for c in p.protos.iter() {
+        native_hints(rt, c, all);
+    }
 }
 
 /// An inline-cache cell: the hash position (plus one) a string key was last found at.
@@ -136,6 +181,8 @@ impl CompileTarget for Runtime {
             builtin: false,
             main: info.main,
             hinted: info.hinted,
+            native: info.native,
+            param_masks: info.param_types.iter().map(|t| param_mask(*t)).collect(),
         }
     }
 }
@@ -159,6 +206,8 @@ fn builtin_data() -> ProtoInfo {
         builtin: true,
         main: false,
         hinted: false,
+        native: false,
+        param_masks: Box::new([]),
     }
 }
 
@@ -377,6 +426,7 @@ impl Runtime {
         if table(&env).safeenv {
             self.resolve_imports(&mut p, &env);
         }
+        native_hints(self, &p, self.native_all);
         Ok(new_function(p, Vec::new(), Some(env)))
     }
 
@@ -917,7 +967,7 @@ impl Lang for Runtime {
     fn jit_ext(insn: &bc::Insn) -> ExtJit {
         let a = insn.a() as u8;
         let writes = match insn.opcode() {
-            extops::NEW_TABLE | extops::TO_STRING | extops::GET_IMPORT | extops::NEW_CLASS => Some((a, 1)),
+            extops::NEW_TABLE | extops::TO_STRING | extops::GET_IMPORT | extops::NEW_CLASS | extops::GET_UDATA_FIELD => Some((a, 1)),
             extops::GET_PRIVATE => Some((a, 2)),
             extops::SET_LIST | extops::CLASS_METHOD | extops::SET_PRIVATE => None,
             _ => return ExtJit::Deopt,
@@ -1517,6 +1567,24 @@ impl Lang for Runtime {
                     th.set_slot(r(i.a()), v);
                 }
             }
+            extops::GET_UDATA_FIELD => {
+                self.th = th;
+                let obj = th.slot(r(i.b())).clone();
+                let key = cx.proto.consts[i.aux as usize].clone();
+                let hooked = match (self.userdata_access, &key) {
+                    (Some(hook), Value::Str(k)) if th.native_caller() => {
+                        let ty = self.compile_opts.userdata_types.get(i.c()).cloned().unwrap_or_default();
+                        hook(self, &ty, &obj, k.as_bytes())
+                    }
+                    _ => None,
+                };
+                let v = match hooked {
+                    Some(v) => v,
+                    None => ops::index(self, &obj, &key),
+                };
+                let v = self.lr(v)?;
+                th.set_slot(r(i.a()), v);
+            }
             extops::NEW_CLASS | extops::CLASS_METHOD | extops::GET_PRIVATE | extops::SET_PRIVATE => {
                 self.th = th;
                 return crate::class::ext(self, th, &cx).map_err(|e| self.raise(e));
@@ -1665,6 +1733,18 @@ impl Runtime {
     /// The method name of the `__namecall` call running (`lua_namecallatom`).
     pub fn namecall_atom(&self) -> Option<&ByteStr> {
         self.namecall.as_ref()
+    }
+
+    /// Whether the Luau function calling the running native is running native code
+    /// (`luaG_isnative(L, 1)`).
+    pub fn caller_is_native(&self) -> bool {
+        self.thread().native_caller()
+    }
+
+    /// Whether functions can run as native code: the shared JIT has a backend and is not off
+    /// (`luau_codegen_supported()` with code generation enabled).
+    pub fn codegen_supported(&self) -> bool {
+        bc::jit::supported(self)
     }
 }
 

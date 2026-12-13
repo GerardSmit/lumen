@@ -67,6 +67,79 @@ pub struct FuncInfo<'a> {
     pub upvals: Vec<Rc<str>>,
     /// Parameter names, by register.
     pub params: Vec<Rc<str>>,
+    /// The bytecode type of each parameter; empty when type information is off or every
+    /// parameter is `Any`.
+    pub param_types: Vec<ParamType>,
+}
+
+/// A bytecode type (upstream `LuauBytecodeType`), as the type information of a function's
+/// parameters records it: what native code may assume, guarded at its entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BcType {
+    Any,
+    Nil,
+    Boolean,
+    Number,
+    String,
+    Table,
+    Function,
+    Thread,
+    Userdata,
+    Vector,
+    Buffer,
+    /// A userdata of the host type [`Options::userdata_types`]`[i]`.
+    Tagged(u8),
+}
+
+/// A parameter's bytecode type; `optional` also admits `nil`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParamType {
+    pub ty: BcType,
+    pub optional: bool,
+}
+
+impl ParamType {
+    const ANY: ParamType = ParamType { ty: BcType::Any, optional: false };
+
+    /// Upstream `getType` once the parser resolved aliases and generics.
+    fn of(t: &TypeAnn, userdata_types: &[Rc<str>]) -> ParamType {
+        let ty = match t {
+            TypeAnn::Any => BcType::Any,
+            TypeAnn::Nil => BcType::Nil,
+            TypeAnn::Boolean => BcType::Boolean,
+            TypeAnn::Number => BcType::Number,
+            TypeAnn::String => BcType::String,
+            TypeAnn::Thread => BcType::Thread,
+            TypeAnn::Buffer => BcType::Buffer,
+            TypeAnn::Vector => BcType::Vector,
+            TypeAnn::Table => BcType::Table,
+            TypeAnn::Function => BcType::Function,
+            TypeAnn::Host(n) => match userdata_types.iter().position(|u| u == n) {
+                Some(i) => BcType::Tagged(i as u8),
+                None => BcType::Userdata,
+            },
+            TypeAnn::Union(members) => {
+                let mut optional = false;
+                let mut ty: Option<ParamType> = None;
+                for m in members {
+                    let et = ParamType::of(m, userdata_types);
+                    if et.ty == BcType::Nil && !et.optional {
+                        optional = true;
+                    } else if ty.is_none() {
+                        ty = Some(et);
+                    } else if ty != Some(et) {
+                        return ParamType::ANY;
+                    }
+                }
+                return match ty {
+                    None => ParamType::ANY,
+                    Some(t) if t.ty == BcType::Any => ParamType::ANY,
+                    Some(t) => ParamType { ty: t.ty, optional: t.optional || optional },
+                };
+            }
+        };
+        ParamType { ty, optional: false }
+    }
 }
 
 /// The members of a class declaration, as upstream's class shape constant lists them.
@@ -101,11 +174,18 @@ pub struct Options {
     pub tail_calls: bool,
     /// Count how often statements (1) and expressions too (2) run, for `getcoverage` (`lua_CompileOptions::coverageLevel`).
     pub coverage_level: u8,
+    /// 1: record the parameter types of every function (`lua_CompileOptions::typeInfoLevel`);
+    /// 0: only in `--!native` modules.
+    pub type_info_level: u8,
+    /// Host userdata type names that parameter annotations may name
+    /// (`lua_CompileOptions::userdataTypes`): a field read of such a parameter asks the host
+    /// first in native code ([`extops::GET_UDATA_FIELD`]).
+    pub userdata_types: Vec<Rc<str>>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { tail_calls: false, coverage_level: 0 }
+        Options { tail_calls: false, coverage_level: 0, type_info_level: 0, userdata_types: Vec::new() }
     }
 }
 
@@ -126,8 +206,12 @@ pub fn compile_with<L: CompileTarget>(
         cell: vec![false; chunk.upvals.len()],
         konst: vec![None; chunk.upvals.len()],
     };
+    let mut opts = opts.clone();
+    if chunk.attrs.iter().any(|a| &**a == "native") {
+        opts.type_info_level = opts.type_info_level.max(1);
+    }
     let shapes = crate::shape::analyze(chunk);
-    compile_func::<L>(chunk, chunk_name, chunk_name, opts, &shapes, &up, true)
+    compile_func::<L>(chunk, chunk_name, chunk_name, &opts, &shapes, &up, true)
 }
 
 /// Parse and compile source text.
@@ -316,6 +400,32 @@ impl<'a, L: CompileTarget> Func<'a, L> {
         }))
     }
 
+    /// The parameters' bytecode types (empty: no type information).
+    fn param_types(&self) -> Vec<ParamType> {
+        if self.opts.type_info_level == 0 {
+            return Vec::new();
+        }
+        let tys: Vec<ParamType> =
+            self.f.param_types.iter().map(|t| ParamType::of(t, &self.opts.userdata_types)).collect();
+        if tys.iter().all(|t| *t == ParamType::ANY) {
+            return Vec::new();
+        }
+        tys
+    }
+
+    /// The host userdata type of local `id`: a parameter annotated with one of
+    /// `Options::userdata_types` and never assigned.
+    fn udata_param(&self, id: LocalId) -> Option<u8> {
+        if self.opts.type_info_level == 0 || self.opts.userdata_types.is_empty() || self.f.locals[id as usize].assigned {
+            return None;
+        }
+        let i = self.f.params.iter().position(|&p| p == id)?;
+        match ParamType::of(self.f.param_types.get(i)?, &self.opts.userdata_types) {
+            ParamType { ty: BcType::Tagged(t), optional: false } => Some(t),
+            _ => None,
+        }
+    }
+
     fn run(mut self) -> R<Rc<Proto<L>>> {
         let f = self.f;
         if f.params.len() > 255 {
@@ -363,6 +473,7 @@ impl<'a, L: CompileTarget> Func<'a, L> {
                 .iter()
                 .map(|&p| f.locals[p as usize].name.clone())
                 .collect(),
+            param_types: self.param_types(),
         };
         let data = L::proto_data(&info);
         match self.b.finish(data) {
@@ -742,12 +853,24 @@ impl<'a, L: CompileTarget> Func<'a, L> {
                 self.b.keyed(Op::GetGlobal, t, 0, k);
             }
             ExprKind::Index(o, k) => {
+                let udata = match o.kind {
+                    ExprKind::Local(id) => self.udata_param(id),
+                    _ => None,
+                };
                 let o = self.expr_any(o)?;
                 match self.const_of(k) {
                     Some(Const::Str(s)) => {
                         let k = self.kstr(&s);
                         self.at(e.line);
-                        self.b.keyed(Op::GetField, t, o, k);
+                        match udata {
+                            Some(ty) => {
+                                self.b.ext(extops::GET_UDATA_FIELD, t, o, ty);
+                                self.b.aux(k);
+                            }
+                            None => {
+                                self.b.keyed(Op::GetField, t, o, k);
+                            }
+                        }
                     }
                     _ => {
                         let k = self.expr_any(k)?;

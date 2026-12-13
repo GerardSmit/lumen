@@ -113,7 +113,17 @@ pub struct Runtime {
     pub compile_opts: crate::compile::Options,
     /// `require` resolves relative to this directory.
     pub script_dir: Option<std::path::PathBuf>,
+    /// Field reads of parameters typed as host userdata in native code
+    /// ([`crate::extops::GET_UDATA_FIELD`]): `(type name, object, key)` to the value, or `None`
+    /// for an ordinary read (upstream's codegen `userdataAccess` hook).
+    pub userdata_access: Option<UserdataAccess>,
+    /// Ask for native code of every function of the chunks loaded from now on, as upstream's
+    /// `CodeGen::compile` of a whole module does.
+    pub native_all: bool,
 }
+
+/// [`Runtime::userdata_access`].
+pub type UserdataAccess = fn(&mut Runtime, &str, &Value, &[u8]) -> Option<LResult<Value>>;
 
 /// The name natives use for the runtime (`lumen_bind` recognizes `&mut ...Ctx` parameters).
 pub type LuauCtx = Runtime;
@@ -181,6 +191,8 @@ impl Runtime {
             bufs: Vec::new(),
             lib: None,
             compile_opts: crate::compile::Options::default(),
+            userdata_access: None,
+            native_all: false,
             script_dir: None,
         };
         crate::stdlib::math::seed(&mut rt, 0);

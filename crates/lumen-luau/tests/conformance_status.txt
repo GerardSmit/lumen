@@ -1,5 +1,6 @@
 # Expected status of the vendored conformance scripts (`tests/conformance.rs`):
-# `name pass|fail|skip reason` (skip: upstream runs the script only with native code generation).
+# `name pass|fail|skip reason`. The native-only scripts (`native`, `native_types`,
+# `native_atomic_calls`) are reported skipped when the JIT is off, as upstream skips them without codegen.
 apicalls pass
 assert pass
 attrib pass
@@ -34,9 +35,9 @@ literals pass
 locals pass
 math pass
 move pass
-native skip upstream runs it only when native code generation is supported and enabled (`if (!codegen || !luau_codegen_supported()) return;`); every is_native() check needs it
-native_atomic_calls skip upstream runs it only with native code generation (members have no metatable fallback, so they only work natively)
-native_types skip upstream runs it only when native code generation is supported and enabled; every is_native() check needs it
+native pass
+native_atomic_calls pass
+native_types pass
 native_userdata pass
 ndebug_upvalues pass
 pcall pass

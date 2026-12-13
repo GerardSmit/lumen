@@ -96,10 +96,11 @@ pub(crate) fn kind_of<L: Lang>(spec: &JitSpec, v: &L::Value) -> Kind {
 }
 
 /// Whether arithmetic op `insn` at `pc` takes the inline numeric path (operand guards, a number
-/// result): not widened, no boolean operand, a numeric constant.
-pub(crate) fn arith_numeric<L: Lang>(p: &Proto<L>, insn: &Insn, kinds: &[Kind], widened: bool) -> bool {
+/// result): not widened, no boolean operand, a numeric constant. Without `speculate` only operands
+/// known to be numbers qualify (no guard can fail).
+pub(crate) fn arith_numeric<L: Lang>(p: &Proto<L>, insn: &Insn, kinds: &[Kind], widened: bool, speculate: bool) -> bool {
     let Some(op) = insn.op() else { return false };
-    let num_ok = |k: Kind| !matches!(k, Kind::Bool | Kind::Int);
+    let num_ok = |k: Kind| !matches!(k, Kind::Bool | Kind::Int) && (speculate || k != Kind::Boxed);
     if widened || !num_ok(kinds[insn.b()]) {
         return false;
     }
@@ -328,6 +329,7 @@ fn writes<L: Lang>(
     spec: &JitSpec,
     kinds: &[Kind],
     widen: &[u32],
+    speculate: bool,
     live_out: &RegSet,
     out: &mut Vec<(usize, Kind)>,
 ) {
@@ -382,7 +384,7 @@ fn writes<L: Lang>(
             }
             let k = if arith_int(p, spec, insn, kinds, widened) {
                 Kind::Int
-            } else if arith_numeric(p, insn, kinds, widened) {
+            } else if arith_numeric(p, insn, kinds, widened, speculate) {
                 Kind::Num
             } else {
                 Kind::Boxed
@@ -438,6 +440,8 @@ pub(crate) struct Assume<'a, V> {
     pub header: Option<usize>,
     pub widen_pcs: &'a [u32],
     pub widen_regs: RegSet,
+    /// Guard operands of unknown kinds as numbers (`arith_numeric`).
+    pub speculate: bool,
 }
 
 pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: &Assume<'_, L::Value>) -> Result<Analysis, String> {
@@ -574,7 +578,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: &Assume<'_,
         let mut next = base.clone();
         for (k, (pc, i)) in insns.iter().enumerate() {
             w.clear();
-            writes(p, *pc, i, spec, &kinds, assume.widen_pcs, &live_out[k], &mut w);
+            writes(p, *pc, i, spec, &kinds, assume.widen_pcs, assume.speculate, &live_out[k], &mut w);
             for &(r, kind) in &w {
                 if r < n {
                     next[r] = next[r].join(kind);
