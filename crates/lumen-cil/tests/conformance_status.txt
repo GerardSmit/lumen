@@ -5,31 +5,31 @@ arrays/array_of_structs_sorting.cs skip not implemented yet (P1)
 arrays/covariance_and_defaults.cs skip not implemented yet (P1)
 arrays/index_range.cs skip not implemented yet (P1)
 arrays/multidim_jagged.cs skip not implemented yet (P1)
-async/async_enumerable.cs skip not implemented yet (P1)
-async/async_lambda_closure.cs skip not implemented yet (P1)
-async/async_state_machine_locals.cs skip not implemented yet (P1)
-async/async_void_and_event.cs skip not implemented yet (P1)
+async/async_enumerable.cs pass
+async/async_lambda_closure.cs pass
+async/async_state_machine_locals.cs pass
+async/async_void_and_event.cs pass
 async/cancellation.cs skip not implemented yet (P1)
-async/completed_task.cs skip not implemented yet (P1)
-async/continuations_order.cs skip not implemented yet (P1)
-async/custom_awaiter.cs skip not implemented yet (P1)
+async/completed_task.cs pass
+async/continuations_order.cs pass
+async/custom_awaiter.cs pass
 async/exceptions.cs skip not implemented yet (P1)
 async/lock_semaphore.cs skip not implemented yet (P1)
 async/ra_basic.cs skip not implemented yet (P1)
-async/ra_exceptions.cs skip not implemented yet (P1)
-async/ra_loops_and_locals.cs skip not implemented yet (P1)
-async/ra_recursion.cs skip not implemented yet (P1)
-async/ra_tcs.cs skip not implemented yet (P1)
-async/ra_valuetask_generic.cs skip not implemented yet (P1)
-async/recursion_deep.cs skip not implemented yet (P1)
-async/sync_context_free_ordering.cs skip not implemented yet (P1)
-async/task_run_result.cs skip not implemented yet (P1)
-async/tcs.cs skip not implemented yet (P1)
+async/ra_exceptions.cs pass
+async/ra_loops_and_locals.cs pass
+async/ra_recursion.cs pass
+async/ra_tcs.cs pass
+async/ra_valuetask_generic.cs pass
+async/recursion_deep.cs pass
+async/sync_context_free_ordering.cs pass
+async/task_run_result.cs pass
+async/tcs.cs pass
 async/threads_join.cs skip not implemented yet (P1)
-async/try_finally_await.cs skip not implemented yet (P1)
-async/valuetask.cs skip not implemented yet (P1)
+async/try_finally_await.cs pass
+async/valuetask.cs pass
 async/when_all_any.cs skip not implemented yet (P1)
-async/yield_resume.cs skip not implemented yet (P1)
+async/yield_resume.cs pass
 boxing/boxed_in_collections.cs skip not implemented yet (P1)
 boxing/enum_boxing.cs skip not implemented yet (P1)
 boxing/identity.cs skip not implemented yet (P1)
@@ -57,15 +57,15 @@ corelib/threads_handles.cs pass
 delegates/basic.cs skip not implemented yet (P1)
 delegates/begin_invoke_alternatives.cs skip not implemented yet (P1)
 delegates/closure_classes.cs pass
-delegates/closures.cs skip not implemented yet (P1)
+delegates/closures.cs pass
 delegates/custom_delegate_types.cs pass
-delegates/events.cs skip not implemented yet (P1)
+delegates/events.cs pass
 delegates/func_composition.cs skip not implemented yet (P1)
 delegates/instance_and_virtual.cs pass
 delegates/lambda_forms.cs skip not implemented yet (P1)
-delegates/local_functions.cs skip not implemented yet (P1)
+delegates/local_functions.cs pass
 delegates/method_groups_and_instance.cs pass
-delegates/multicast.cs skip not implemented yet (P1)
+delegates/multicast.cs pass
 delegates/static_method_groups.cs pass
 ehcore/catch_basic.cs pass
 ehcore/dispatch_info.cs pass
