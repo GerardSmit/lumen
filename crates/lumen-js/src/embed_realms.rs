@@ -2806,4 +2806,32 @@ mod tests {
             second_parent_id
         );
     }
+
+    /// Captured loop-head bindings run block-env ops on the generic path; none of them may keep
+    /// a count on the frame's environment (and through it the realm) after the call.
+    #[test]
+    fn block_env_ops_do_not_pin_a_retired_realm() {
+        let scripts = [
+            "(function(){ for (let i = 0; i < 0; i++) { () => i; } })()",
+            "(function(){ for (let i = 0; i < 3; i++) { () => i; } })()",
+            "(function(){ for (const x of [1, 2]) { () => x; } })()",
+            "'use strict'; (function(){ const fs = []; for (let i = 0; i < 2; i++) fs.push(() => i); return fs; })()",
+        ];
+        for src in scripts {
+            let mut engine = Engine::new();
+            let ctx = engine.ctx();
+            let realm = ctx.create_host_realm();
+            let global = realm.global();
+            let weak_global = ctx.weak_value(&global).expect("realm global");
+            ctx.with_host_realm(&realm, |ctx| {
+                ctx.eval_in_realm(&global, src).unwrap_or_else(|_| panic!("{src}"));
+            })
+            .expect("enter child realm");
+            ctx.dispose_host_realm(&realm).expect("retire child realm");
+            drop(global);
+            drop(realm);
+            ctx.collect_garbage();
+            assert!(weak_global.upgrade().is_none(), "retired realm retained after {src}");
+        }
+    }
 }

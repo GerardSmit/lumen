@@ -287,7 +287,9 @@ fn generic(l: &mut JsLang, th: &mut JsThread, cx: &ExtCtx<'_, JsLang>) -> Result
     let (a, pops) = (cx.insn.a(), cx.insn.b());
     let ns = chunk.n_slots;
     let s0 = data.s0 as usize;
-    let env = l.0.vm_shared.frames.last().expect("a JS frame runs").env.clone();
+    // `Env::clone`, not `.clone()`: the frame's field is a `ManuallyDrop`, whose clone would
+    // never release its count.
+    let env = crate::interpreter::Env::clone(&l.0.vm_shared.frames.last().expect("a JS frame runs").env);
     let mut stack = std::mem::take(&mut l.0.vm_shared.scratch);
     stack.clear();
     let regs = th.slots_mut(cx.base, cx.proto.max_stack as usize);
