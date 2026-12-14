@@ -6,6 +6,7 @@ import argparse
 import concurrent.futures as cf
 import copy
 import hashlib
+import json
 import os
 import re
 import subprocess
@@ -252,7 +253,15 @@ def execute(t, lang, sources, cfgs, slot='p', pool=None):
         runs = {}
         if ref.status == 'ok':
             for name, env in cfgs:
-                runs[name] = run_lumen(t, lang, targets[i], env)
+                r = run_lumen(t, lang, targets[i], env)
+                if r.status == 'timeout' and kind_of(ref, r) and not getattr(t, 'no_confirm', False):
+                    # Confirm a hang with a longer limit: the tree-walking tier can be 200x slower.
+                    slow = copy.copy(t)
+                    slow.timeout = t.timeout * 6
+                    r2 = run_lumen(slow, lang, targets[i], env)
+                    if r2.status != 'timeout':
+                        r = r2
+                runs[name] = r
         return Outcome(sources[i], ref, runs)
 
     own = pool is None
@@ -282,6 +291,7 @@ def err_sig(r):
         ln = ln.strip()
         if ln:
             ln = re.sub(r'\S*prog\.\w+', 'PROG', ln)
+            ln = re.sub(r'\b(on|in) [A-Za-z_]\w*\(\)', r'\1 FN()', ln)
             return re.sub(r'\d+', '#', ln)[:200]
     return ''
 
@@ -328,13 +338,16 @@ def blocks(lines):
             break
         if CLOSE.match(s):
             continue
+        while j > i + 1 and not lines[j - 1].strip():
+            j -= 1
         res.append((i, j))
     return res
 
 
 def minimize(t, lang, src, cfg, cfg_env, kind, sig, pool, slot, max_tests=1500, max_secs=1200, base_secs=None):
+    t = copy.copy(t)
+    t.no_confirm = True
     if base_secs is not None and kind != 'timeout':
-        t = copy.copy(t)
         t.timeout = min(t.timeout, max(3.0, 4 * base_secs))
     cache = {}
     t0 = time.time()
@@ -377,6 +390,7 @@ def minimize(t, lang, src, cfg, cfg_env, kind, sig, pool, slot, max_tests=1500, 
                 break
             size = max(1, len(units) // gran)
             spans = [(units[i][0], units[min(i + size, len(units)) - 1][1]) for i in range(0, len(units), size)]
+            spans = [s for s in spans if not any(KEEP.match(lines[j].strip()) and indent(lines[j]) == levels[depth] for j in range(*s))]
             spans.sort(key=lambda s: s[0] - s[1])
             hit = None
             for k in range(0, len(spans), max(2, t.jobs)):
@@ -411,40 +425,224 @@ def minimize(t, lang, src, cfg, cfg_env, kind, sig, pool, slot, max_tests=1500, 
     return '\n'.join(lines) + '\n', tests
 
 
-# ---- corpus ----------------------------------------------------------------------------------
+# ---- signatures, records, corpus -------------------------------------------------------------
 
-def header(lang, o, diverging):
+KIND_LABEL = {'stdout': 'wrong-output', 'error': 'lumen-error', 'timeout': 'timeout'}
+
+
+def kind_label(kind, r):
+    if kind == 'crash':
+        return 'crash: ' + (err_sig(r) or f'exit {r.rc}')
+    return KIND_LABEL[kind]
+
+
+def signature(lang, o):
+    """(lang, diverging configs, kind): wrong-output | lumen-error | crash: <first message line> | timeout."""
+    f = findings(o)
+    kinds = sorted(set(kind_label(k, o.runs[c]) for c, k in f.items()))
+    return (lang, tuple(sorted(f)), ' + '.join(kinds))
+
+
+def sig_id(sig):
+    return hashlib.sha1(repr(sig).encode()).hexdigest()[:10]
+
+
+_INFO = {}
+
+
+def cached(key, fn):
+    if key not in _INFO:
+        try:
+            _INFO[key] = fn()
+        except Exception as e:  # noqa: BLE001 - a missing tool only loses metadata
+            _INFO[key] = f'unknown ({e})'
+    return _INFO[key]
+
+
+def first_line(cmd, cwd=None):
+    p = subprocess.run(cmd, capture_output=True, timeout=60, cwd=cwd, stdin=subprocess.DEVNULL)
+    text = (p.stdout or p.stderr).decode('utf-8', 'replace').strip()
+    return text.splitlines()[0] if text else ''
+
+
+def ref_info(t, lang):
+    def version():
+        if lang == 'js':
+            return 'node ' + first_line([t.node, '--version'])
+        if lang == 'py':
+            return first_line([t.python, '--version'])
+        if lang == 'luau':
+            return 'Luau CLI (' + Path(t.luau).name + ')'
+        if lang == 'gd':
+            return 'Godot ' + first_line([t.godot, '--headless', '--version'])
+        return '.NET SDK ' + first_line([t.dotnet, '--version'])
+    return cached(('ref', lang), version)
+
+
+def lumen_info(t):
+    def info():
+        commit = first_line(['git', 'rev-parse', 'HEAD'], cwd=ROOT)
+        dirty = bool(first_line(['git', 'status', '--porcelain', '--untracked-files=no'], cwd=ROOT))
+        st = os.stat(t.lumen)
+        return {'binary': Path(t.lumen).name, 'version': first_line([t.lumen, '--version']),
+                'binary_mtime': time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(st.st_mtime)),
+                'git_commit': commit + (' (dirty tree)' if dirty else ''), 'git_branch': first_line(['git', 'rev-parse', '--abbrev-ref', 'HEAD'], cwd=ROOT)}
+    return cached('lumen', info)
+
+
+def origin_text(origin):
+    if 'seed' in origin:
+        dis = ''.join(f' --disable {d}' for d in origin.get('disable') or [])
+        return f'gen.py seed {origin["seed"]} (crosstest.py gen --lang {origin["lang"]} --seed {origin["seed"]}{dis})'
+    if 'template' in origin:
+        return f'template {origin["template"]} N={origin["depth"]} ITERS={origin["iters"]}'
+    return f'file {origin.get("file", "?")}'
+
+
+def portable(cmd):
+    out = [Path(cmd[0]).name]
+    for a in cmd[1:]:
+        a = str(a)
+        out.append(Path(a).relative_to(ROOT).as_posix() if a.startswith(str(ROOT)) else a)
+    return out
+
+
+def record(t, lang, o, origin, sig, count, path):
+    cfg_env = dict(configs(lang))
+    first = sig[1][0]
+    rel = path.relative_to(ROOT).as_posix()
+    return {
+        'signature': {'lang': sig[0], 'configs': list(sig[1]), 'kind': sig[2]},
+        'id': path.stem,
+        'count': count,
+        'origin': origin,
+        'diverging': {c: {'env': cfg_env[c], 'status': o.runs[c].status, 'kind': findings(o)[c],
+                          'stdout': o.runs[c].out.split('\n')[:40], 'stderr': err_sig(o.runs[c])}
+                      for c in sig[1]},
+        'reference': {'runtime': ref_info(t, lang), 'command': portable(t.ref_cmd(lang, Target('<file>'))),
+                      'stdout': o.ref.out.split('\n')[:40]},
+        'lumen': lumen_info(t),
+        'first_config': first,
+        'repro': f'python3 -B scripts/crosstest/crosstest.py repro {rel}',
+        'updated': time.strftime('%Y-%m-%dT%H:%M:%S'),
+    }
+
+
+def header(lang, rec):
     c = COMMENT[lang]
-    first = diverging[0]
-    r = o.runs[first]
-    kinds = sorted(set(k for _, k in diverging_kinds(o)))
-    lines = [f'{c} crosstest: {lang} {"/".join(kinds)} divergence; diverging configs: {", ".join(diverging)}',
+    first = rec['first_config']
+    d = rec['diverging'][first]
+    env = ' '.join(f'{k}={v}' for k, v in d['env'].items()) or '(no LUMEN_* variables)'
+    lines = [f'{c} crosstest: {rec["signature"]["kind"]} on {", ".join(rec["signature"]["configs"])} ({rec["count"]} program(s) seen)',
+             f'{c} origin: {origin_text(rec["origin"])}',
+             f'{c} config {first}: {env}',
+             f'{c} reference: {rec["reference"]["runtime"]}',
+             f'{c} lumen: {rec["lumen"]["version"]}, tree {rec["lumen"]["git_commit"]}, binary built {rec["lumen"]["binary_mtime"]}',
+             f'{c} repro: {rec["repro"]}',
              f'{c} expected (reference):']
-    lines += [f'{c} | {ln}' for ln in o.ref.out.split('\n')[:30]]
-    lines.append(f'{c} actual ({first}, {r.status}):')
-    lines += [f'{c} | {ln}' for ln in r.out.split('\n')[:30]]
-    sig = err_sig(r)
-    if r.status != 'ok' and sig:
-        lines.append(f'{c} stderr ({first}): {sig}')
+    lines += [f'{c} | {ln}' for ln in rec['reference']['stdout'][:30]]
+    lines.append(f'{c} actual ({first}, {d["status"]}):')
+    lines += [f'{c} | {ln}' for ln in d['stdout'][:30]]
+    if d['status'] != 'ok' and d['stderr']:
+        lines.append(f'{c} stderr ({first}): {d["stderr"]}')
     return '\n'.join(lines) + '\n'
 
 
-def diverging_kinds(o):
-    return sorted(findings(o).items())
+def strip_header(lang, src):
+    c = COMMENT[lang] + ' '
+    lines = src.split('\n')
+    i = 0
+    if lines and lines[0].startswith(c + 'crosstest:'):
+        while i < len(lines) and lines[i].startswith(c):
+            i += 1
+    return '\n'.join(lines[i:])
 
 
-def archive(lang, o):
-    diverging = [c for c, _ in diverging_kinds(o)]
-    body = o.src
-    h = hashlib.sha1(body.encode()).hexdigest()[:10]
+def archive(t, lang, o, origin, count):
+    """Store the example of o's signature: one file pair per signature, the smallest example kept,
+    the count accumulated. Files are overwritten in place."""
+    sig = signature(lang, o)
     d = CORPUS / lang
     d.mkdir(parents=True, exist_ok=True)
-    p = d / f'{h}{EXT[lang]}'
-    p.write_text(header(lang, o, diverging) + body, encoding='utf-8', newline='\n')
-    return p
+    sid = sig_id(sig)
+    path, side = d / f'{sid}{EXT[lang]}', d / f'{sid}.json'
+    body = strip_header(lang, o.src)
+    total = count
+    if side.exists():
+        old = json.loads(side.read_text(encoding='utf-8'))
+        total += old.get('count', 0)
+        old_body = strip_header(lang, path.read_text(encoding='utf-8')) if path.exists() else None
+        if old_body is not None and len(old_body.splitlines()) <= len(body.splitlines()):
+            old['count'] = total
+            old['updated'] = time.strftime('%Y-%m-%dT%H:%M:%S')
+            side.write_text(json.dumps(old, indent=2) + '\n', encoding='utf-8', newline='\n')
+            path.write_text(header(lang, old) + old_body, encoding='utf-8', newline='\n')
+            return path, old
+    rec = record(t, lang, o, origin, sig, total, path)
+    side.write_text(json.dumps(rec, indent=2) + '\n', encoding='utf-8', newline='\n')
+    path.write_text(header(lang, rec) + body, encoding='utf-8', newline='\n')
+    return path, rec
 
 
-# ---- reporting / triage ----------------------------------------------------------------------
+# ---- run report ------------------------------------------------------------------------------
+
+class Report:
+    def __init__(self, cmd, argv):
+        self.cmd, self.argv = cmd, argv
+        self.langs = {}          # lang -> {'programs', 'ref_fail', 'diverging', 'per_config': {cfg: n}}
+        self.sigs = []           # dicts: sig, count, path, src, rec, raw
+
+    def lang(self, lg):
+        return self.langs.setdefault(lg, {'programs': 0, 'ref_fail': 0, 'diverging': 0, 'per_config': {}})
+
+    def add_outcomes(self, lg, outs, cfgs):
+        s = self.lang(lg)
+        for c, _ in cfgs:
+            s['per_config'].setdefault(c, 0)
+        for o in outs:
+            s['programs'] += 1
+            if o.ref.status != 'ok':
+                s['ref_fail'] += 1
+            elif findings(o):
+                s['diverging'] += 1
+                for c in findings(o):
+                    s['per_config'][c] += 1
+
+    def write(self, t):
+        out = [f'# crosstest report', '',
+               f'Command: `crosstest.py {" ".join(self.argv)}`  ',
+               f'Finished: {time.strftime("%Y-%m-%d %H:%M:%S")}  ',
+               f'Lumen: {lumen_info(t)["version"]}, tree {lumen_info(t)["git_commit"]}, binary `{t.lumen}`', '',
+               '## Totals', '', '| language | reference | programs | reference failures | diverging | per config |',
+               '|---|---|---|---|---|---|']
+        for lg, s in self.langs.items():
+            pc = ', '.join(f'{c} {n}' for c, n in s['per_config'].items())
+            out.append(f'| {lg} | {ref_info(t, lg)} | {s["programs"]} | {s["ref_fail"]} | {s["diverging"]} | {pc} |')
+        out += ['', f'## Signatures ({len(self.sigs)})', '']
+        if not self.sigs:
+            out.append('No divergences.')
+        for e in sorted(self.sigs, key=lambda e: -e['count']):
+            lg, cfgs, kind = e['sig']
+            out += [f'### {lg}: {kind} on {", ".join(cfgs)}', '',
+                    f'{e["count"]} program(s) in this run. Example: {e.get("origin_text", "")}  ']
+            if e.get('path'):
+                rel = Path(e['path']).relative_to(ROOT).as_posix()
+                out += [f'Archived: `{rel}`  ', f'Repro: `python3 -B scripts/crosstest/crosstest.py repro {rel}`', '']
+            else:
+                out += [f'Raw program: `{e["raw"]}` (not minimized)', '']
+            if e.get('src'):
+                fence = {'js': 'js', 'py': 'python', 'luau': 'lua', 'gd': 'gdscript', 'cs': 'csharp'}[lg]
+                out += [f'```{fence}', e['src'].rstrip('\n'), '```', '']
+            if e.get('expected') is not None:
+                out += ['Expected (reference):', '```', '\n'.join(e['expected'][:30]), '```',
+                        f'Actual ({e["first"]}, {e["status"]}):', '```', '\n'.join(e['actual'][:30]) + (f'\n{e["stderr"]}' if e.get('stderr') else ''), '```', '']
+        p = ROOT / 'tests' / 'crosstest' / 'report.md'
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text('\n'.join(out) + '\n', encoding='utf-8', newline='\n')
+        print(f'report: {p}')
+
+
+# ---- triage ----------------------------------------------------------------------------------
 
 def save_raw(t, lang, tag, src):
     d = t.work / 'findings' / lang
@@ -454,37 +652,47 @@ def save_raw(t, lang, tag, src):
     return p
 
 
-def triage(t, lang, items, cfgs, pool, args, label):
-    """items: list of (tag, Outcome) with findings. Minimizes one per bucket and archives."""
+def triage(t, lang, items, cfgs, pool, args, label, report):
+    """items: (tag, Outcome, origin) with findings. Buckets them by signature, minimizes the
+    smallest of each bucket and archives it (one file per signature)."""
     buckets = {}
-    for tag, o in items:
-        f = findings(o)
-        first = min(f, key=lambda c: [n for n, _ in cfgs].index(c))
-        r = o.runs[first]
-        key = (tuple(sorted(f)), f[first], err_sig(r) if f[first] in ('error', 'crash') else '')
-        buckets.setdefault(key, []).append((tag, o, first))
+    for tag, o, origin in items:
+        buckets.setdefault(signature(lang, o), []).append((tag, o, origin))
     archived = []
-    for key, members in sorted(buckets.items(), key=lambda kv: -len(kv[1])):
-        tag, o, first = members[0]
+    order = [n for n, _ in cfgs]
+    for sig, members in sorted(buckets.items(), key=lambda kv: -len(kv[1])):
+        members.sort(key=lambda m: len(m[1].src))
+        tag, o, origin = members[0]
         raw = save_raw(t, lang, tag, o.src)
-        kind = key[1]
-        print(f'  [{label} {lang}] {len(members)} program(s): {kind} on {", ".join(key[0])}  (e.g. {raw})', flush=True)
+        entry = {'sig': sig, 'count': len(members), 'raw': str(raw), 'origin_text': origin_text(origin)}
+        report.sigs.append(entry)
+        print(f'  [{label} {lang}] {len(members)} program(s): {sig[2]} on {", ".join(sig[1])}  (e.g. {raw})', flush=True)
         if args.no_minimize:
             continue
-        for tag, o, first in members[:args.per_bucket]:
-            env = dict(cfgs)[first]
-            sig = err_sig(o.runs[first])
+        for tag, o, origin in members[:args.per_bucket]:
+            f = findings(o)
+            first = min(f, key=order.index)
+            kind = f[first]
             base = max([o.ref.secs] + [r.secs for r in o.runs.values()])
-            small, n = minimize(t, lang, o.src, first, env, kind, sig, pool, slot='m',
-                                max_tests=args.max_tests, base_secs=base)
+            small, n = minimize(t, lang, o.src, first, dict(cfgs)[first], kind, err_sig(o.runs[first]), pool,
+                                slot='m', max_tests=args.max_tests, base_secs=base)
             fin = execute(t, lang, [small], cfgs, slot='m', pool=pool)[0]
             if not findings(fin):
                 print(f'    minimized program no longer diverges ({n} tests); kept raw {raw}', flush=True)
                 continue
+            fsig = signature(lang, fin)
+            ff = findings(fin)
+            ffirst = min(ff, key=order.index)
+            entry.update(src=small, first=ffirst, status=fin.runs[ffirst].status, expected=fin.ref.out.split('\n'),
+                         actual=fin.runs[ffirst].out.split('\n'),
+                         stderr=err_sig(fin.runs[ffirst]) if fin.runs[ffirst].status != 'ok' else '')
+            if fsig != sig:
+                print(f'    minimized program diverges as: {fsig[2]} on {", ".join(fsig[1])}', flush=True)
             if args.no_archive:
                 p = save_raw(t, lang, tag + '-min', small)
             else:
-                p = archive(lang, fin)
+                p, _ = archive(t, lang, fin, origin, len(members))
+                entry['path'] = str(p)
             archived.append(p)
             print(f'    minimized in {n} tests: {len(small.splitlines())} lines -> {p}', flush=True)
     return archived
@@ -496,7 +704,7 @@ def langs_of(arg):
     return gen.LANGS if arg == 'all' else arg.split(',')
 
 
-def cmd_fuzz(t, args):
+def cmd_fuzz(t, args, report):
     langs = langs_of(args.lang)
     pool = cf.ThreadPoolExecutor(t.jobs)
     per_lang = {lg: [] for lg in langs}
@@ -512,19 +720,20 @@ def cmd_fuzz(t, args):
         chunk = args.chunk if lg != 'cs' else max(args.chunk, 150)
         for k in range(0, len(seeds), chunk):
             part = seeds[k:k + chunk]
-            srcs = [render.render(gen.generate(s, lg)) for s in part]
+            srcs = [render.render(gen.generate(s, lg, args.disable)) for s in part]
             outs = execute(t, lg, srcs, cfgs, slot=f'f{k // chunk % 2}', pool=pool)
+            report.add_outcomes(lg, outs, cfgs)
             for s, o in zip(part, outs):
                 if o.ref.status != 'ok':
                     reffail.append((s, o))
                 elif findings(o):
-                    hits.append((f'seed{s}', o))
+                    hits.append((f'seed{s}', o, {'seed': s, 'lang': lg, 'disable': args.disable}))
             print(f'[fuzz {lg}] {min(k + chunk, len(seeds))}/{len(seeds)} programs, {len(hits)} diverging, '
                   f'{len(reffail)} reference failures, {time.time() - t0:.0f}s', flush=True)
         for s, o in reffail[:5]:
             p = save_raw(t, lg, f'reffail-seed{s}', o.src)
             print(f'  reference failed ({o.ref.status}): {p}: {err_sig(o.ref)[:160]}')
-        archived = triage(t, lg, hits, cfgs, pool, args, 'fuzz') if hits else []
+        archived = triage(t, lg, hits, cfgs, pool, args, 'fuzz', report) if hits else []
         totals[lg] = (len(seeds), len(hits), len(reffail), len(archived))
     pool.shutdown()
     print('summary:')
@@ -544,36 +753,37 @@ def load_templates(lang):
     return out
 
 
-def cmd_stress(t, args):
+def cmd_stress(t, args, report):
     pool = cf.ThreadPoolExecutor(t.jobs)
     bad_total = 0
     for lg in langs_of(args.lang):
         cfgs = configs(lg, args.configs)
-        tags, srcs = [], []
+        metas, srcs = [], []
         for name, depths, iters, src in load_templates(lg):
             for dep in depths:
-                tags.append(f'{name}-n{dep}')
+                metas.append((f'{name}-n{dep}', {'template': name, 'depth': dep, 'iters': iters}))
                 srcs.append(src.replace('__N__', str(dep)).replace('__ITERS__', str(iters)))
         if not srcs:
             continue
         t0 = time.time()
         outs = execute(t, lg, srcs, cfgs, slot='s', pool=pool)
+        report.add_outcomes(lg, outs, cfgs)
         hits = []
-        for tag, o in zip(tags, outs):
+        for (tag, origin), o in zip(metas, outs):
             if o.ref.status != 'ok':
                 print(f'  [stress {lg}] {tag}: reference failed ({o.ref.status}): {err_sig(o.ref)[:200]}')
             elif findings(o):
-                hits.append((tag, o))
+                hits.append((tag, o, origin))
                 print(f'  [stress {lg}] {tag}: ' + ', '.join(f'{c}={k}' for c, k in sorted(findings(o).items())))
         print(f'[stress {lg}] {len(srcs)} programs, {len(hits)} diverging, {time.time() - t0:.0f}s', flush=True)
         bad_total += len(hits)
         if hits:
-            triage(t, lg, hits, cfgs, pool, args, 'stress')
+            triage(t, lg, hits, cfgs, pool, args, 'stress', report)
     pool.shutdown()
     return 1 if bad_total else 0
 
 
-def cmd_replay(t, args):
+def cmd_replay(t, args, report):
     pool = cf.ThreadPoolExecutor(t.jobs)
     still = fixed = broken = 0
     for lg in langs_of(args.lang):
@@ -598,41 +808,52 @@ def cmd_replay(t, args):
     return 1 if still or broken else 0
 
 
-def cmd_check(t, args):
-    """Run files on the reference and every config; print status, time and the first difference."""
+def cmd_repro(t, args, report):
+    """Rerun files on the reference and every config; print status, time and a diff per divergence."""
+    import difflib
     pool = cf.ThreadPoolExecutor(t.jobs)
     bad = 0
     for f in args.files:
         lg = LANG_OF_EXT[Path(f).suffix]
         cfgs = configs(lg, args.configs)
         o = execute(t, lg, [Path(f).read_text(encoding='utf-8')], cfgs, slot='c', pool=pool)[0]
-        print(f'{f}: reference {o.ref.status} {o.ref.secs:.2f}s {err_sig(o.ref)[:200] if o.ref.status != "ok" else ""}')
+        print(f'{f}: reference ({ref_info(t, lg)}) {o.ref.status} {o.ref.secs:.2f}s {err_sig(o.ref)[:200] if o.ref.status != "ok" else ""}')
         for cfg, r in o.runs.items():
             k = kind_of(o.ref, r)
             bad += bool(k)
-            line = f'  {cfg:11} {r.status:8} {r.secs:6.2f}s {k or ""}'
-            if k == 'stdout':
-                a, b = o.ref.out.split('\n'), r.out.split('\n')
-                i = next((i for i in range(max(len(a), len(b))) if (a[i:i + 1] or ['<end>']) != (b[i:i + 1] or ['<end>'])), 0)
-                line += f'  line {i + 1}: expected {(a[i:i + 1] or ["<end>"])[0]!r}, got {(b[i:i + 1] or ["<end>"])[0]!r}'
-            elif k:
-                line += '  ' + err_sig(r)[:200]
-            print(line)
+            env = ' '.join(f'{a}={b}' for a, b in dict(cfgs)[cfg].items())
+            print(f'  {cfg:11} {r.status:8} {r.secs:6.2f}s {kind_label(k, r) if k else "same"}  [{env}]')
+            if k == 'stdout' or (k and r.out != o.ref.out):
+                diff = difflib.unified_diff(o.ref.out.split('\n'), r.out.split('\n'), 'reference', cfg, lineterm='', n=1)
+                for ln in list(diff)[:args.diff_lines]:
+                    print('      ' + ln)
+            if k and r.status != 'ok':
+                print('      stderr: ' + err_sig(r)[:300])
     pool.shutdown()
     return 1 if bad else 0
 
 
-def cmd_minimize(t, args):
+def cmd_minimize(t, args, report):
     """Minimize and archive the divergences of given files (e.g. raw findings)."""
     pool = cf.ThreadPoolExecutor(t.jobs)
     for f in args.files:
         lg = LANG_OF_EXT[Path(f).suffix]
         cfgs = configs(lg, args.configs)
-        o = execute(t, lg, [Path(f).read_text(encoding='utf-8')], cfgs, slot='c', pool=pool)[0]
+        src = Path(f).read_text(encoding='utf-8')
+        o = execute(t, lg, [src], cfgs, slot='c', pool=pool)[0]
+        report.add_outcomes(lg, [o], cfgs)
         if o.ref.status != 'ok' or not findings(o):
             print(f'{f}: no divergence (reference {o.ref.status})')
             continue
-        triage(t, lg, [(Path(f).stem, o)], cfgs, pool, args, 'minimize')
+        origin, count = {'file': f}, 1
+        m = re.match(r'seed(\d+)', Path(f).stem)
+        side = Path(f).with_suffix('.json')
+        if side.exists():
+            old = json.loads(side.read_text(encoding='utf-8'))
+            origin, count = old.get('origin', origin), old.get('count', 1)
+        elif m:
+            origin = {'seed': int(m.group(1)), 'lang': lg}
+        triage(t, lg, [(Path(f).stem, o, origin)] * count, cfgs, pool, args, 'minimize', report)
     pool.shutdown()
 
 
@@ -650,26 +871,37 @@ def main():
     common.add_argument('--no-archive', action='store_true', help='write minimized findings to the work dir only')
     common.add_argument('--per-bucket', type=int, default=1, help='programs minimized per distinct divergence')
     common.add_argument('--max-tests', type=int, default=1500, help='minimizer budget per finding')
+    common.add_argument('--no-report', action='store_true', help='do not rewrite tests/crosstest/report.md')
     f = sub.add_parser('fuzz', parents=[common])
     f.add_argument('--seed', type=int, default=1)
     f.add_argument('--count', type=int, default=100)
     f.add_argument('--chunk', type=int, default=96)
+    f.add_argument('--disable', action='append', default=[], choices=['class'], help='generator feature to leave out')
     sub.add_parser('stress', parents=[common])
     sub.add_parser('replay', parents=[common])
-    ck = sub.add_parser('check', parents=[common], help='run files on the reference and every config')
-    ck.add_argument('files', nargs='+')
+    for name in ('repro', 'check'):
+        ck = sub.add_parser(name, parents=[common], help='rerun files on the reference and every config, with diffs')
+        ck.add_argument('files', nargs='+')
+        ck.add_argument('--diff-lines', type=int, default=40)
     mn = sub.add_parser('minimize', parents=[common], help='minimize and archive divergent files')
     mn.add_argument('files', nargs='+')
     g = sub.add_parser('gen', parents=[common], help='print one generated program')
     g.add_argument('--seed', type=int, default=1)
+    g.add_argument('--disable', action='append', default=[], choices=['class'])
     args = ap.parse_args()
     if args.cmd == 'gen':
         if args.lang == 'all':
             args.lang = 'js'
-        sys.stdout.write(render.render(gen.generate(args.seed, args.lang)))
+        sys.stdout.write(render.render(gen.generate(args.seed, args.lang, args.disable)))
         return 0
     t = Tools(args)
-    return {'fuzz': cmd_fuzz, 'stress': cmd_stress, 'replay': cmd_replay, 'check': cmd_check, 'minimize': cmd_minimize}[args.cmd](t, args) or 0
+    report = Report(args.cmd, sys.argv[1:])
+    cmds = {'fuzz': cmd_fuzz, 'stress': cmd_stress, 'replay': cmd_replay, 'repro': cmd_repro, 'check': cmd_repro,
+            'minimize': cmd_minimize}
+    rc = cmds[args.cmd](t, args, report) or 0
+    if args.cmd in ('fuzz', 'stress') and not args.no_report:
+        report.write(t)
+    return rc
 
 
 if __name__ == '__main__':

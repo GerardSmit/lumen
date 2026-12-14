@@ -80,6 +80,7 @@ class Program:
         self.local_globals = True
         self.js_var = False
         self.klass = None       # {'m': method expr over fields x, y and param a}
+        self.cksum = False      # fold values into a running checksum printed at a few points
 
 
 def lit(v):
@@ -164,7 +165,8 @@ def wchoice(r, opts):
 
 
 class Gen:
-    def __init__(self, seed, lang):
+    def __init__(self, seed, lang, disable=()):
+        self.disable = set(disable)
         self.r = random.Random(seed)
         self.lang = lang
         self.caps = CAPS[lang]
@@ -520,7 +522,23 @@ class Gen:
             c.scopes[-1] = scope
             c.sizes = sizes
             return []
+        if self.p.cksum and not c.pure:
+            out = self.fold(out)
         return out
+
+    def fold(self, stmts):
+        """Checksum mode: int outputs and some assignments fold into a running checksum instead."""
+        res = []
+        for s in stmts:
+            if s.k == 'out' and s.a[0].ty == 'int':
+                res.append(S('chk', s.a[0]))
+                continue
+            res.append(s)
+            if s.k == 'let' and s.a[1] == 'int' and self.r.random() < 0.5:
+                res.append(S('chk', var(s.a[0])))
+            elif s.k == 'set' and s.a[1].ty == 'int' and self.r.random() < 0.5:
+                res.append(S('chk', X('gvar', 'int', [s.a[0]], VB, 0) if s.a[2] else var(s.a[0])))
+        return res
 
     def st_let(self, c):
         x = fit(self.gen_int(c))
@@ -1098,7 +1116,8 @@ class Gen:
         p.local_fns = r.random() < 0.6
         p.local_globals = r.random() < 0.7
         p.js_var = r.random() < 0.3
-        if r.random() < (0.25 if self.lang == 'gd' else 0.6):
+        p.cksum = r.random() < 0.5
+        if r.random() < (0.25 if self.lang == 'gd' else 0.6) and 'class' not in self.disable:
             mc = Ctx(None, 100, pure=True)
             mc.method = True
             mc.declare('a', 'int')
@@ -1143,13 +1162,17 @@ class Gen:
         r.shuffle(probes)
         for f in probes:
             main += self.probe(c, f)
+            if p.cksum:
+                main.append(S('outck'))
             if r.random() < 0.4:
                 main += self.stmt(c)
         for _ in range(r.randint(2, 6)):
             main += self.stmt(c)
+        if p.cksum:
+            main.append(S('outck'))
         p.main = main
         return p
 
 
-def generate(seed, lang):
-    return Gen(seed, lang).generate()
+def generate(seed, lang, disable=()):
+    return Gen(seed, lang, disable).generate()

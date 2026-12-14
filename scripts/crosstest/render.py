@@ -116,6 +116,12 @@ class Base:
     def s_set(self, lvl, n, e, is_global):
         self.ln(lvl, f'{self.subst.get(n, n)} = {self.x(e)}{self.SEMI}')
 
+    def s_chk(self, lvl, e):
+        self.ln(lvl, f'{self.H.get("chk", "chk")}({self.x(e)}){self.SEMI}')
+
+    def s_outck(self, lvl):
+        self.ln(lvl, f'{self.H["out"]}(cks){self.SEMI}')
+
     def s_setf(self, lvl, o, f, e):
         self.ln(lvl, f'{o}.{f} = {self.x(e)}{self.SEMI}')
 
@@ -269,6 +275,8 @@ class JS(Brace):
         if self.p.strict:
             self.ln(0, "'use strict';")
         self.ln(0, 'function out(x) { console.log(String(x)); }')
+        self.ln(0, 'let cks = 7;')
+        self.ln(0, f'function chk(x) {{ cks = (((cks * 31 + x) % {M}) + {M}) % {M}; }}')
         self.ln(0, 'function nz(x) { return x === 0 ? 1 : x; }')
         self.ln(0, 'function fmodi(a, b) { const r = a % b; return r !== 0 && (r < 0) !== (b < 0) ? r + b : r; }')
         self.ln(0, f'function lsum(a) {{ let h = 7; for (let i = 0; i < a.length; i++) {{ h = (((h * 31 + a[i]) % {M}) + {M}) % {M}; }} return h; }}')
@@ -311,7 +319,7 @@ class JS(Brace):
 
 class CS(Brace):
     INT = 'long'
-    H = {'out': 'Out', 'nz': 'Nz', 'lsum': 'Lsum'}
+    H = {'out': 'Out', 'nz': 'Nz', 'lsum': 'Lsum', 'chk': 'Chk'}
     TY = {'int': 'long', 'bool': 'bool', 'str': 'string', 'fn': 'Func<long, long>', 'obj': 'K'}
 
     def klass(self, m):
@@ -404,6 +412,8 @@ class CS(Brace):
             'static class P {',
             '  static void Out(long x) { Console.WriteLine(x); }',
             '  static void Out(string x) { Console.WriteLine(x); }',
+            '  static long cks = 7;',
+            f'  static void Chk(long x) {{ cks = (((cks * 31 + x) % {M}) + {M}) % {M}; }}',
             '  static long Nz(long x) { return x == 0 ? 1 : x; }',
             '  static long Fdiv(long a, long b) { long q = a / b; if (a % b != 0 && ((a < 0) != (b < 0))) q--; return q; }',
             '  static long Fmod(long a, long b) { long r = a % b; if (r != 0 && ((r < 0) != (b < 0))) r += b; return r; }',
@@ -559,6 +569,10 @@ class PY(Indent):
             '    pass',
             'def out(x):',
             '    print(x)',
+            'cks = 7',
+            'def chk(x):',
+            '    global cks',
+            f'    cks = (cks * 31 + x) % {M}',
             'def nz(x):',
             '    return 1 if x == 0 else x',
             'def tdivi(a, b):',
@@ -670,6 +684,9 @@ class GD(Indent):
             'extends RefCounted',
             'func out(x):',
             '\tprint(x)',
+            'var cks = 7',
+            'func chk(x):',
+            f'\tcks = (((cks * 31 + x) % {M}) + {M}) % {M}',
             'func nz(x):',
             '\treturn 1 if x == 0 else x',
             'func fdivi(a, b):',
@@ -847,6 +864,8 @@ class LUAU(Base):
         for s in [
             'local function out(x) if x == 0 then print(0) else print(x) end end',
             'local function istr(x) if x == 0 then return "0" end return tostring(x) end',
+            'local cks = 7',
+            f'local function chk(x) cks = (cks * 31 + x) % {M} end',
             'local function nz(x) if x == 0 then return 1 end return x end',
             'local function tdivi(a, b) local q = math.abs(a) // math.abs(b) if (a < 0) ~= (b < 0) then q = -q end return q end',
             'local function tmodi(a, b) return a - b * tdivi(a, b) end',
