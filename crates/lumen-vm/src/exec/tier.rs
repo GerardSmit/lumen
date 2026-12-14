@@ -48,6 +48,11 @@ pub const STATUS_THROW: u32 = 1;
 /// 0 (see the header invariant on [`JitFrame`]).
 pub const SAFEPOINT_BUDGET: i64 = 1 << 12;
 
+/// Function entries between safepoints ([`Lang::SAFEPOINTS`](crate::bytecode::Lang::SAFEPOINTS)):
+/// a thread's entry budget, counted down by the interpreter's calls and native code's prologues,
+/// so recursion without loops still polls.
+pub const ENTRY_BUDGET: i32 = 1 << 10;
+
 // ---- the frame header ------------------------------------------------------------------------
 
 /// The frame native code runs against: a fixed header, then the language's tail `T`. Field

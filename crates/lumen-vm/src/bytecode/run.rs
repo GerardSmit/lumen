@@ -46,6 +46,14 @@ pub(super) unsafe fn enter<L: Lang>(
     if over_depth(depth, th.max_depth, &mut th.limit) {
         return Err(overflow(lang));
     }
+    if L::SAFEPOINTS {
+        th.entry_budget -= 1;
+        if th.entry_budget <= 0 || th.attention & attn::POLL != 0 {
+            entry_safepoint(lang, th)?;
+        }
+    } else if th.attention & attn::POLL != 0 {
+        entry_safepoint(lang, th)?;
+    }
     let np = p.nparams as usize;
     let nargs = if L::BIND_ARGS && (p.bind || nargs != np) {
         if L::DEFAULTS && !p.bind && !p.vararg && nargs < np && fill_defaults(th, func, nargs, np, p.max_stack as usize) {
@@ -193,6 +201,16 @@ fn overflow<L: Lang>(lang: &mut L) -> L::Value {
 #[inline(never)]
 fn safepoint<L: Lang>(lang: &mut L, th: &mut Thread<L>, pc: usize) -> Result<(), L::Value> {
     step::slow_entry(th, pc);
+    th.attention &= !attn::POLL;
+    lang.safepoint(th)
+}
+
+/// The safepoint of a call about to enter a frame (the caller's pc saved past the call, its
+/// arguments in place): recursion without loops polls here.
+#[cold]
+#[inline(never)]
+fn entry_safepoint<L: Lang>(lang: &mut L, th: &mut Thread<L>) -> Result<(), L::Value> {
+    th.entry_budget = crate::exec::tier::ENTRY_BUDGET;
     th.attention &= !attn::POLL;
     lang.safepoint(th)
 }

@@ -34,6 +34,7 @@ pub(super) struct Layout {
     pub t_jtop: i32,
     pub t_jend: i32,
     pub t_attention: i32,
+    pub t_entry_budget: i32,
     pub ctx_th: i32,
     pub ctx_lang: i32,
     /// `Closure`: the prototype's `Rc` word and the upvalues' data pointer.
@@ -109,6 +110,7 @@ pub(super) fn layout<L: Lang>() -> Layout {
         t_jtop: i(th_jit + offset_of!(Slab<L>, top)),
         t_jend: i(th_jit + offset_of!(Slab<L>, end)),
         t_attention: i(offset_of!(Thread<L>, attention)),
+        t_entry_budget: i(offset_of!(Thread<L>, entry_budget)),
         ctx_th: i(offset_of!(Ctx<L>, th)),
         ctx_lang: i(offset_of!(Ctx<L>, lang)),
         cl_proto: i(offset_of!(Closure<L>, proto)),

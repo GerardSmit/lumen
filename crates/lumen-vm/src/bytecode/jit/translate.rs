@@ -13,7 +13,7 @@ use crate::bytecode::insn::Insn;
 use crate::bytecode::op::{ArithOp, CmpOp, Op, CMP_NEGATE};
 use crate::bytecode::{Lang, Proto};
 use crate::exec::native::{HANDLE_AS_I64, PTR, PTR_MEM, U32_AS_PTR};
-use crate::exec::tier::{exit, SAFEPOINT_BUDGET, EXIT_ENTRY_FAIL, EXIT_RESUME, EXIT_RETURN, EXIT_THROW};
+use crate::exec::tier::{exit, ENTRY_BUDGET, SAFEPOINT_BUDGET, EXIT_ENTRY_FAIL, EXIT_RESUME, EXIT_RETURN, EXIT_THROW};
 use crate::value::{VmValue, VALUE_LAYOUT};
 use std::rc::Rc;
 
@@ -1283,6 +1283,9 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.fb.brif(bad, fail, &[], cont, &[]);
             self.fb.switch_to_block(cont);
         }
+        if e == 0 {
+            self.entry_poll();
+        }
         self.goto(pc);
         self.fb.switch_to_block(fail);
         self.fb.mark_cold();
@@ -1321,6 +1324,37 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         let st = self.call_pc(helpers::h_poll::<L> as helpers::H1<L> as usize, pc, None);
         self.status(st, pc);
+        self.fb.jump(cont, &[]);
+        self.fb.switch_to_block(cont);
+    }
+
+    /// The function entry's safepoint, while the thread's attention word is nonzero or
+    /// (`Lang::SAFEPOINTS`) every `ENTRY_BUDGET` entries of the thread: recursion without loops
+    /// polls too. The registers are still in their slots, so nothing is written back.
+    fn entry_poll(&mut self) {
+        let lay = layout::<L>();
+        let bits = self.fb.load(MemKind::I32, self.th, lay.t_attention);
+        let zero = self.i32c(0);
+        let mut due = self.fb.icmp(IntCC::Ne, bits, zero);
+        if L::SAFEPOINTS {
+            let b = self.fb.load(MemKind::I32, self.th, lay.t_entry_budget);
+            let one = self.i32c(1);
+            let b1 = self.fb.binary(BinaryOp::Isub, b, one);
+            self.fb.store(MemKind::I32, self.th, b1, lay.t_entry_budget);
+            let out = self.fb.icmp(IntCC::Sle, b1, zero);
+            due = self.fb.binary(BinaryOp::Bor, due, out);
+        }
+        let slow = self.fb.create_block();
+        let cont = self.fb.create_block();
+        self.fb.brif(due, slow, &[], cont, &[]);
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        if L::SAFEPOINTS {
+            let full = self.i32c(ENTRY_BUDGET as i64);
+            self.fb.store(MemKind::I32, self.th, full, lay.t_entry_budget);
+        }
+        let st = self.call_pc(helpers::h_poll::<L> as helpers::H1<L> as usize, 0, None);
+        self.status(st, 0);
         self.fb.jump(cont, &[]);
         self.fb.switch_to_block(cont);
     }
