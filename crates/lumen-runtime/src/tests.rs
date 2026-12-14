@@ -4616,7 +4616,7 @@ fn node_path_and_os_builtins() {
         if cfg!(windows) {
             [
                 "a\\c .gz q",
-                "\\a\\b true false",
+                "/a/b true false",
                 "string string true",
                 "true",
             ]
@@ -5116,16 +5116,22 @@ fn bun_hash_matches_bun_through_the_glue() {
 #[test]
 fn node_url_module_uses_native_url_classes() {
     let (mut rt, out, err) = test_runtime();
+    // Windows file URLs carry a drive (`file:///tmp/x` is not absolute there, as in Node).
+    let (file_url, file_path, file_line) = if cfg!(windows) {
+        ("file:///C:/tmp/a%20b", "C:\\\\tmp\\\\a b", "C:\\tmp\\a b file:///C:/tmp/a%20b")
+    } else {
+        ("file:///tmp/a%20b", "/tmp/a b", "/tmp/a b file:///tmp/a%20b")
+    };
     eval_ok(
         &mut rt,
-        r#"
+        &r#"
         const url = require('url');
         const util = require('util');
         const buffer = require('buffer');
         console.log(url.URL === URL, url.URLSearchParams === URLSearchParams);
         console.log(url.domainToASCII('español.com'), url.domainToUnicode('xn--espaol-zwa.com'));
         console.log(url.format(new URL('https://a:b@測試.com/p?q=1#h'), { fragment: false, unicode: true, auth: false, search: false }));
-        console.log(url.fileURLToPath('file:///tmp/a%20b'), url.pathToFileURL('/tmp/a b').href);
+        console.log(url.fileURLToPath('FILE_URL'), url.pathToFileURL('FILE_PATH').href);
         console.log(util.inspect(new URL('http://u@a.com:81/p?x=1#f')).split('\n')[0]);
         console.log(util.inspect(new URLSearchParams('a=1&b=2')));
         console.log(util.inspect(new URLSearchParams('a=1').keys()));
@@ -5136,7 +5142,9 @@ fn node_url_module_uses_native_url_classes() {
         console.log(buffer.resolveObjectURL(id) === undefined);
         try { new URL('bad'); } catch (e) { console.log(e.code, e.input); }
         try { url.fileURLToPath('http://a/'); } catch (e) { console.log(e.code); }
-        "#,
+        "#
+        .replace("FILE_URL", file_url)
+        .replace("FILE_PATH", file_path),
     );
     assert!(err.lines().is_empty(), "stderr: {:?}", err.lines());
     assert_eq!(
@@ -5145,7 +5153,7 @@ fn node_url_module_uses_native_url_classes() {
             "true true",
             "xn--espaol-zwa.com español.com",
             "https://測試.com/p",
-            "/tmp/a b file:///tmp/a%20b",
+            file_line,
             "URL {",
             "URLSearchParams { 'a' => '1', 'b' => '2' }",
             "URLSearchParams Iterator { 'a' }",

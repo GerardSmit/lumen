@@ -1371,7 +1371,7 @@ fn error_positions_and_messages() {
     assert!(err("def f[](): pass").contains("invalid syntax"));
     assert!(err("def f[*Ts: int](): pass").contains("cannot use bound with TypeVarTuple"));
     assert!(err("class C[**P: int]: pass").contains("cannot use bound with ParamSpec"));
-    assert!(err("x = t'a'").contains("t-strings"));
+    assert!(err("x = t'{}'").contains("t-string: valid expression required before '}'"));
 }
 
 #[test]
