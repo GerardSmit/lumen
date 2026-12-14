@@ -143,6 +143,16 @@ struct Keys {
     next: usize,
     by_key: HashMap<usize, u64>,
     by_token: HashMap<u64, usize>,
+    /// Notify mode: sockets whose registration was removed and whose removal packet has not
+    /// arrived yet, with the key they were registered under. Until it arrives the kernel still
+    /// holds the registration and refuses to enable the socket again (`EINVAL`, under any key).
+    /// An entry can outlive its socket (a closed socket's handle value is reused), so it only
+    /// explains a refusal; it never holds back a registration the kernel accepts.
+    removing: HashMap<usize, usize>,
+    /// Notify mode: registrations the kernel refused while their socket was in `removing` (an
+    /// HTTP connection upgraded to a WebSocket registers its socket again at once), enabled when
+    /// the removal packet arrives.
+    deferred: HashMap<usize, (usize, Interest)>,
 }
 
 impl Keys {
@@ -282,7 +292,22 @@ impl IocpBackend {
 
     fn arm(&self, key: usize, socket: usize, interest: Interest) -> Result<(), SchedError> {
         match &self.mode {
-            Mode::Notify(f) => notify(*f, self.port, socket, key, OP_ENABLE, filter_of(interest)),
+            Mode::Notify(f) => match notify(*f, self.port, socket, key, OP_ENABLE, filter_of(interest)) {
+                Ok(()) => {
+                    // Whatever removal was recorded for this handle is over (or belonged to a
+                    // closed socket whose handle value was reused).
+                    lock(&self.keys).removing.remove(&socket);
+                    Ok(())
+                }
+                Err(error) => {
+                    let mut keys = lock(&self.keys);
+                    if keys.removing.contains_key(&socket) {
+                        keys.deferred.insert(socket, (key, interest));
+                        return Ok(());
+                    }
+                    Err(error)
+                }
+            },
             Mode::Poll(fb) => {
                 fb.arm(key, socket, interest);
                 Ok(())
@@ -327,7 +352,16 @@ impl Backend for IocpBackend {
         let Ok(socket) = socket_of(src) else { return };
         match &self.mode {
             Mode::Notify(f) => {
-                let _ = notify(*f, self.port, socket, key, OP_REMOVE, 0);
+                {
+                    let mut keys = lock(&self.keys);
+                    if keys.deferred.get(&socket).is_some_and(|(k, _)| *k == key) {
+                        keys.deferred.remove(&socket);
+                        return;
+                    }
+                }
+                if notify(*f, self.port, socket, key, OP_REMOVE, 0).is_ok() {
+                    lock(&self.keys).removing.insert(socket, key);
+                }
             }
             Mode::Poll(fb) => fb.remove(key),
         }
@@ -354,7 +388,7 @@ impl Backend for IocpBackend {
             }
             return Err(io_error(err));
         }
-        let keys = lock(&self.keys);
+        let mut keys = lock(&self.keys);
         let mut woken = false;
         for entry in &buf[..removed as usize] {
             if entry.key == WAKE_KEY {
@@ -362,6 +396,19 @@ impl Backend for IocpBackend {
                 continue;
             }
             if entry.bytes & EVENT_REMOVE != 0 {
+                // The kernel let go of the registration: a registration waiting for that is
+                // enabled now (or, if that fails, reported ready so its owner sees the error).
+                let socket = keys.removing.iter().find(|(_, key)| **key == entry.key).map(|(s, _)| *s);
+                if let Some(socket) = socket {
+                    keys.removing.remove(&socket);
+                    if let (Some((key, interest)), Mode::Notify(f)) = (keys.deferred.remove(&socket), &self.mode) {
+                        if notify(*f, self.port, socket, key, OP_ENABLE, filter_of(interest)).is_err() {
+                            if let Some(&token) = keys.by_key.get(&key) {
+                                out.push((token, Ready::READ | Ready::WRITE));
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             let Some(&token) = keys.by_key.get(&entry.key) else { continue };
@@ -550,6 +597,32 @@ mod tests {
         ($name:ident, $make:path) => {
             mod $name {
                 use super::*;
+
+                /// A socket handed from one watcher to the next (an HTTP connection upgraded to a
+                /// WebSocket) is registered again right after its old registration is dropped.
+                #[test]
+                fn a_socket_registers_again_after_its_registration_is_dropped() {
+                    let poller = $make();
+                    let (a, mut b) = tcp_pair();
+                    let src = Source::Socket(a.as_raw_socket() as usize);
+                    let (_c1, wake1) = counter();
+                    let first = poller.register(src, Interest::READ, wake1).unwrap();
+                    drop(first);
+                    let (count, wake) = counter();
+                    let reg = poller.register(src, Interest::READ, wake).unwrap();
+                    b.write_all(b"x").unwrap();
+                    // The old registration's removal may take a turn of its own.
+                    let mut ran = 0;
+                    for _ in 0..3 {
+                        ran += poller.turn(Some(LONG)).unwrap();
+                        if ran > 0 {
+                            break;
+                        }
+                    }
+                    assert_eq!(ran, 1);
+                    assert_eq!(count.load(SeqCst), 1);
+                    assert!(reg.take_ready().contains(Ready::READ));
+                }
 
                 #[test]
                 fn socket_read_readiness() {
