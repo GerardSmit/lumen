@@ -444,8 +444,10 @@ class ChildProcess extends EventEmitter {
 
   _onexit(code, signalNumber) {
     let signal = signalNumber === null ? null : SIGNAL_NAMES[signalNumber] ?? `SIG${signalNumber}`;
-    // Windows has no signals: libuv reports a process it killed by the signal it was sent.
-    if (signal === null && this._killSignal !== undefined && process.platform === "win32") {
+    // Windows has no signals: libuv reports a process it killed by the signal it was sent. Child
+    // realms (stand-in pids from 2^30, `lumen_host::REALM_PID_BASE`) deliver signals themselves
+    // and report their own exit.
+    if (signal === null && this._killSignal !== undefined && process.platform === "win32" && !(this.pid >= 0x40000000)) {
       code = null;
       signal = this._killSignal;
     }

@@ -281,7 +281,9 @@ impl RealmLauncher for ChildRealms {
                 let exit = match (exit, signal) {
                     (RealmExit::Exited(code), None) => ChildRealmExit::Exited(code),
                     // Crossing the heap ceiling is an abort, as an out-of-memory process is.
-                    (RealmExit::HeapLimit, _) => ChildRealmExit::Signalled(6),
+                    (RealmExit::HeapLimit, _) => {
+                        ChildRealmExit::Signalled(lumen_os::signal::number("SIGABRT").unwrap_or(6))
+                    }
                     (RealmExit::Exited(_) | RealmExit::Terminated, Some(signal)) => {
                         ChildRealmExit::Signalled(signal)
                     }
