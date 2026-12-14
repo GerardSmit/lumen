@@ -109,6 +109,8 @@ pub struct Runtime {
     pub vt: crate::valuetypes::State,
     pub pinv: crate::pinvoke::State,
     interrupt: Option<lumen_common::limits::InterruptHandle>,
+    /// The arguments `Main(string[] args)` receives.
+    pub args: Vec<String>,
 }
 
 impl Runtime {
@@ -135,6 +137,7 @@ impl Runtime {
             vt: Default::default(),
             pinv: Default::default(),
             interrupt: None,
+            args: Vec::new(),
         }
     }
 
@@ -431,7 +434,15 @@ impl Runtime {
         let f = self.method_value(m);
         let takes_args = !self.ts.method(m).sig.params.is_empty();
         let returns = self.ts.method(m).sig.returns_value();
-        let args: Vec<Value> = if takes_args { vec![Value::Null] } else { Vec::new() };
+        let args: Vec<Value> = if takes_args {
+            let strings = self.args.clone();
+            match self.new_string_array(&strings) {
+                Ok(a) => vec![a],
+                Err(e) => return Err(self.unhandled_text(&e)),
+            }
+        } else {
+            Vec::new()
+        };
         let th = self.th;
         // SAFETY: the main thread outlives the call and nothing else holds a reference to it.
         let r = lumen_vm::bytecode::call1(self, unsafe { &mut *th }, f, &args);

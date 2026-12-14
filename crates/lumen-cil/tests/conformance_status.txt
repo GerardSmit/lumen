@@ -51,6 +51,7 @@ collections/list_basic.cs pass
 collections/list_enumeration_modification.cs pass
 collections/queue_stack.cs pass
 collections/sorted_dictionary.cs pass
+corelib/main_args.cs pass
 corelib/math_fcalls.cs pass
 corelib/runtime_services.cs pass
 corelib/threads_handles.cs pass

@@ -42,6 +42,7 @@ fn run_with(args: &[String], timeout_ms: Option<u64>) -> i32 {
         },
         [path, ..] if !path.starts_with('-') => {
             let mut rt = Runtime::new(Universe::new());
+            rt.args = args[1..].to_vec();
             let watchdog = Watchdog::limit_ms(timeout_ms).map(|ms| {
                 let handle = InterruptHandle::new();
                 rt.set_interrupt(handle.clone());

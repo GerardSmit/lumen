@@ -243,6 +243,21 @@ impl Runtime {
         Ok(arr)
     }
 
+    /// A `string[]` holding `items`.
+    pub fn new_string_array(&mut self, items: &[String]) -> R<Value> {
+        let string = self.ts.known_type("System.String");
+        let string = self.lift(string)?;
+        let arr = self.new_array_of(string, items.len() as i64)?;
+        for (i, s) in items.iter().enumerate() {
+            let v = self.new_string(s)?;
+            if let Some(o) = obj_of(&arr) {
+                // SAFETY: `i < len` and the elements are references.
+                unsafe { store(o.body().add(i * 8), Store::Ref, &v) };
+            }
+        }
+        Ok(arr)
+    }
+
     pub fn new_array_of(&mut self, elem: TypeId, len: i64) -> R<Value> {
         let r = self.ts.array_type(elem, 0);
         let t = self.lift(r)?;
