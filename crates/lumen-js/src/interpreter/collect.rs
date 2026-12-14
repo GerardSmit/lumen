@@ -134,6 +134,8 @@ struct JsCollect<'a> {
     vm_realms: bool,
     /// `LUMEN_GC_RETAIN`: report the retainers of ArrayBuffers at least this large.
     retain_min: Option<usize>,
+    /// `LUMEN_GC_RETAIN_REALMS`: report the retainers of collectable realms that stay alive.
+    retain_realms: bool,
     // Held until the garbage is released: a garbage object must not be freed before its
     // side-table entries are evicted.
     removed: Vec<(Value, Value)>,
@@ -192,7 +194,7 @@ impl JsCollect<'_> {
 
 impl CollectHost<Object> for JsCollect<'_> {
     fn record_parents(&self) -> bool {
-        self.retain_min.is_some()
+        self.retain_min.is_some() || self.retain_realms
     }
 
     fn reset_scratch(&mut self) {
@@ -464,6 +466,9 @@ impl CollectHost<Object> for JsCollect<'_> {
     fn weak_pass(&mut self, m: &Marker<Object>) {
         if let (Some(min), Some(parents)) = (self.retain_min, m.parents()) {
             self.interp.gc_dump_retainers(min, parents);
+        }
+        if let (true, Some(parents)) = (self.retain_realms, m.parents()) {
+            self.interp.gc_dump_realm_retainers(parents);
         }
         let interp = &mut *self.interp;
         // Realms whose global died go with their objects (held until the sweep is over).
@@ -765,6 +770,7 @@ impl Interp {
             weak_live: Vec::new(),
             vm_realms: false,
             retain_min: std::env::var("LUMEN_GC_RETAIN").ok().and_then(|v| v.parse::<usize>().ok()),
+            retain_realms: std::env::var_os("LUMEN_GC_RETAIN_REALMS").is_some(),
             removed: Vec::new(),
             dead_scopes: Vec::new(),
             dead_realms: Vec::new(),
@@ -800,6 +806,26 @@ impl Interp {
     /// Debug: `LUMEN_GC_RETAIN=<bytes>` prints, for every live ArrayBuffer of at least that many
     /// bytes, the chain of holders that kept it reachable in the last mark (first-found path).
     fn gc_dump_retainers(&self, min: usize, parents: &FastMap<usize, usize>) {
+        for (ptr, store) in self.array_buffers.iter() {
+            if store.len() >= min {
+                eprintln!("[gc-retain] ArrayBuffer {ptr:#x} {} bytes", store.len());
+                Self::gc_dump_chain(*ptr, parents);
+            }
+        }
+    }
+
+    /// `LUMEN_GC_RETAIN_REALMS=1`: the retainers of every collectable realm's global that is
+    /// still reachable.
+    fn gc_dump_realm_retainers(&self, parents: &FastMap<usize, usize>) {
+        for (k, r) in self.realms.iter() {
+            if r.collectable && r.global.gc_marked() {
+                eprintln!("[gc-retain] realm {k} global {:#x}", Gc::as_ptr(&r.global) as usize);
+                Self::gc_dump_chain(Gc::as_ptr(&r.global) as usize, parents);
+            }
+        }
+    }
+
+    fn gc_dump_chain(start: usize, parents: &FastMap<usize, usize>) {
         fn describe_obj(p: usize) -> String {
             // SAFETY: a marked object is alive and nothing is released during marking.
             let o = ManuallyDrop::new(unsafe { Gc::from_raw(p as *const ObjCell) });
@@ -816,12 +842,8 @@ impl Interp {
                 _ => format!("{kind} {p:#x} keys={keys:?}"),
             }
         }
-        for (ptr, store) in self.array_buffers.iter() {
-            if store.len() < min {
-                continue;
-            }
-            eprintln!("[gc-retain] ArrayBuffer {ptr:#x} {} bytes", store.len());
-            let mut cur = *ptr;
+        {
+            let mut cur = start;
             for _ in 0..80 {
                 let Some(&parent) = parents.get(&cur) else {
                     eprintln!("[gc-retain]   <- root (external strong reference)");
