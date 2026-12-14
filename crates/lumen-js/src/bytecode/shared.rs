@@ -514,7 +514,7 @@ fn enter_plain(
 /// [`enter_direct`] (`bytecode::leave_frame`'s); a `[[Construct]]` frame returning a
 /// non-object returns its instance.
 pub(crate) fn leave_direct(i: &mut Interp, th: &mut JsThread, ret: Option<(usize, usize)>) {
-    if !i.vm_shared.frames.last().is_some_and(|f| f.bits & F_DIRECT != 0) {
+    if !in_direct_frame(i) {
         return;
     }
     let f = i.vm_shared.pop_frame().expect("a direct frame");
@@ -536,6 +536,11 @@ pub(crate) fn leave_direct(i: &mut Interp, th: &mut JsThread, ret: Option<(usize
         i.trace_exit(i.fn_frames.len());
     }
     leave_state(i, f);
+}
+
+#[inline]
+pub(crate) fn in_direct_frame(i: &Interp) -> bool {
+    i.vm_shared.frames.last().is_some_and(|f| f.bits & F_DIRECT != 0)
 }
 
 /// Put back the engine state direct frame `f` (popped) saved when it was entered.

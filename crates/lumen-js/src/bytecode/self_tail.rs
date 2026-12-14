@@ -153,6 +153,20 @@ mod tests {
         assert_eq!(run(src, Tier::Bytecode), want);
     }
 
+    #[test]
+    fn deep_tail_calls_from_direct_frames_return_their_value() {
+        let src = "'use strict';
+            function finite(v) { return Number.isFinite(v) && Number.isFinite(Math.fround(v)); }
+            function deep(n) {
+                if (n === 0) return [finite(2), finite(), finite('x'), typeof String].join();
+                const r = deep(n - 1);
+                return r;
+            }
+            [deep(10), deep(120)].join('|')";
+        let want = "true,false,false,function|true,false,false,function";
+        assert_eq!(run(src, Tier::Bytecode), want);
+    }
+
     /// Positions the spec excludes (a `try` block, for-of) and sloppy code keep ordinary calls
     /// (bytecode tier only: the tree-walker would need the deep native stack of a runner thread).
     /// The recursion runs to the engine's depth ceiling (`MAX_EVAL_DEPTH`), which assumes the
