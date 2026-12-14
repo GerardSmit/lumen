@@ -24,6 +24,7 @@ impl Write for Captured {
 }
 
 #[test]
+#[cfg_attr(not(unix), ignore = "node:tls is only built on Unix")]
 fn tls_server_accepts_verified_client_and_exchanges_data() {
     support::on_engine_stack(tls_server_accepts_verified_client_and_exchanges_data_body);
 }
@@ -117,6 +118,7 @@ fn tls_server_accepts_verified_client_and_exchanges_data_body() {
 }
 
 #[test]
+#[cfg_attr(not(unix), ignore = "node:tls is only built on Unix")]
 fn tls_client_upgrades_a_paused_tcp_socket() {
     support::on_engine_stack(tls_client_upgrades_a_paused_tcp_socket_body);
 }

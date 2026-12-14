@@ -23,6 +23,7 @@ impl Write for Captured {
 }
 
 #[test]
+#[cfg_attr(not(unix), ignore = "node:tls is only built on Unix")]
 fn secure_client_negotiates_h2_with_node_server() {
     support::on_engine_stack(secure_client_negotiates_h2_with_node_server_body);
 }

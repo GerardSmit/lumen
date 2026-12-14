@@ -45,8 +45,12 @@ fn filesystem_router_matches_nextjs_pages_and_reloads() {
         err: Box::new(Captured::default()),
     });
     let canonical_dir = std::fs::canonicalize(&dir).unwrap();
-    let directory = canonical_dir
-        .to_string_lossy()
+    // Windows canonical paths are verbatim (`\\?\C:\...`), which Node's fs (and so the router's
+    // realpath) rejects; scripts see the ordinary drive path.
+    let canonical = canonical_dir.to_string_lossy();
+    let directory = canonical
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&canonical)
         .replace('\\', "\\\\")
         .replace('"', "\\\"");
     let source = format!(

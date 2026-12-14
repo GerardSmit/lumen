@@ -24,11 +24,15 @@ fn open_in_editor_spawns_configured_editor() {
         out: Box::new(out.clone()),
         err: Box::new(Captured::default()),
     });
-    let source = r#"
-      Bun.openInEditor(".", { editor: "/usr/bin/true", line: 4, column: 2 });
+    // Any program that exits at once stands in for the editor.
+    let editor = if cfg!(windows) { "where.exe" } else { "/usr/bin/true" };
+    let source = format!(
+        r#"
+      Bun.openInEditor(".", {{ editor: "{editor}", line: 4, column: 2 }});
       console.log("opened");
-    "#;
-    match runtime.eval(source).unwrap() {
+    "#
+    );
+    match runtime.eval(&source).unwrap() {
         Completion::Value(_) => {}
         Completion::Throw { name, message } => panic!("uncaught {name}: {message}"),
     }

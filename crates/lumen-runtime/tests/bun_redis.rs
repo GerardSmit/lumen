@@ -145,6 +145,7 @@ fn redis_convenience_methods_encode_arguments_and_convert_results() {
 }
 
 #[test]
+#[cfg_attr(not(unix), ignore = "node:tls is only built on Unix")]
 fn redis_client_connects_over_tls() {
     if Command::new("openssl").arg("version").output().is_err()
         || Command::new("node").arg("--version").output().is_err()

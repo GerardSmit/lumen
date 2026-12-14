@@ -702,7 +702,7 @@ fn subprocesses_start_through_the_spawner_in_the_realm_cwd() {
         .to_string();
     assert_eq!(
         Path::new(&printed).canonicalize().ok(),
-        Some(scratch.0.clone()),
+        scratch.0.canonicalize().ok(),
         "stdout: {}",
         ran.stdout
     );
