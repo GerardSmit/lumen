@@ -1288,7 +1288,6 @@ pub fn read_stdin_fd(ctx: &mut Ctx, buf: &mut [u8]) -> std::io::Result<usize> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .read(buf),
         None => {
-            #[cfg(unix)]
             wait_stdin_readable(ctx)?;
             std::io::stdin().read(buf)
         }
@@ -1297,9 +1296,7 @@ pub fn read_stdin_fd(ctx: &mut Ctx, buf: &mut [u8]) -> std::io::Result<usize> {
 
 /// Block until fd 0 has data (or hangs up), watching the realm's interrupt: a `read` on a pipe
 /// nobody writes to cannot be cancelled, so it is only entered once it will not block.
-#[cfg(unix)]
 fn wait_stdin_readable(ctx: &mut Ctx) -> std::io::Result<()> {
-    use lumen_os::poll::{poll, PollFd, POLLIN};
     if ctx.interrupt_for_host().is_none() {
         return Ok(());
     }
@@ -1310,8 +1307,7 @@ fn wait_stdin_readable(ctx: &mut Ctx) -> std::io::Result<()> {
                 "realm terminated",
             ));
         }
-        // An error (EINTR, EBADF) falls through to the read, which reports it.
-        if poll(&mut [PollFd::new(0, POLLIN)], 20) != Ok(0) {
+        if lumen_os::poll::stdin_ready(20) {
             return Ok(());
         }
     }

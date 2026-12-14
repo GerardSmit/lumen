@@ -218,3 +218,84 @@ pub(crate) mod win {
 }
 
 pub use imp::*;
+
+/// Whether a read of the process's stdin would not block, waiting up to `timeout_ms`. A read of
+/// a pipe nobody writes to cannot be cancelled, so callers that must stay interruptible wait here
+/// in short slices first. Errors and end of input count as ready: the read then reports them.
+pub fn stdin_ready(timeout_ms: u32) -> bool {
+    #[cfg(unix)]
+    {
+        poll(&mut [PollFd::new(0, POLLIN)], timeout_ms as i32) != Ok(0)
+    }
+    #[cfg(windows)]
+    {
+        stdin_win::ready(timeout_ms)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = timeout_ms;
+        true
+    }
+}
+
+#[cfg(windows)]
+mod stdin_win {
+    use std::ffi::c_void;
+
+    const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+    const FILE_TYPE_CHAR: u32 = 2;
+    const FILE_TYPE_PIPE: u32 = 3;
+    const WAIT_TIMEOUT: u32 = 0x102;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(which: u32) -> *mut c_void;
+        fn GetFileType(h: *mut c_void) -> u32;
+        fn PeekNamedPipe(
+            h: *mut c_void,
+            buf: *mut c_void,
+            size: u32,
+            read: *mut u32,
+            avail: *mut u32,
+            left: *mut u32,
+        ) -> i32;
+        fn WaitForSingleObject(h: *mut c_void, ms: u32) -> u32;
+    }
+
+    pub(super) fn ready(timeout_ms: u32) -> bool {
+        // SAFETY: the standard input handle is owned by the process; null/invalid handles are
+        // rejected by each call, which then reports "ready" so the read surfaces the error.
+        unsafe {
+            let h = GetStdHandle(STD_INPUT_HANDLE);
+            if h.is_null() || h as isize == -1 {
+                return true;
+            }
+            match GetFileType(h) {
+                FILE_TYPE_PIPE => {
+                    // Anonymous pipes are not waitable: poll the byte count in short steps.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
+                    loop {
+                        let mut avail = 0u32;
+                        let ok = PeekNamedPipe(
+                            h,
+                            std::ptr::null_mut(),
+                            0,
+                            std::ptr::null_mut(),
+                            &mut avail,
+                            std::ptr::null_mut(),
+                        );
+                        if ok == 0 || avail > 0 {
+                            return true;
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            return false;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                }
+                FILE_TYPE_CHAR => WaitForSingleObject(h, timeout_ms) != WAIT_TIMEOUT,
+                _ => true,
+            }
+        }
+    }
+}

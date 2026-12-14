@@ -32,7 +32,11 @@ fn lumen_with_stdin<T>(
     let out = match rx.recv_timeout(HARD_DEADLINE) {
         Ok(out) => out.expect("wait for lumen-cli"),
         Err(_) => {
-            let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+            if cfg!(windows) {
+                let _ = Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).status();
+            } else {
+                let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+            }
             panic!("lumen-cli {args:?} did not exit within {HARD_DEADLINE:?}");
         }
     };
@@ -170,7 +174,11 @@ fn timeout_stops_a_run_blocked_in_the_event_loop() {
         "const { Worker } = require('worker_threads'); \
          new Worker('for (;;) {}', { eval: true })",
         "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)",
-        "require('child_process').spawnSync('sleep', ['60'])",
+        if cfg!(windows) {
+            "require('child_process').spawnSync('ping', ['-n', '60', '127.0.0.1'])"
+        } else {
+            "require('child_process').spawnSync('sleep', ['60'])"
+        },
         "Bun.serve({ port: 0, fetch() { return new Response('x') } })",
     ];
     for src in cases {

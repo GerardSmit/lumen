@@ -311,6 +311,12 @@ fn help_and_version_list_the_compiled_languages() {
     if cfg!(feature = "luau") {
         langs.push("luau");
     }
+    if cfg!(feature = "gdscript") {
+        langs.push("gd");
+    }
+    if cfg!(feature = "cil") {
+        langs.push("cs");
+    }
     let r = run(&["--version"]);
     assert!(
         ok(&r).contains(&format!("languages: {}\n", langs.join(", "))),
