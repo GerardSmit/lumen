@@ -203,6 +203,38 @@ pub mod sys {
     pub fn log_error(rt: &mut CilCtx, buf: Addr, count: i32) {
         write_fd(rt, 2, unsafe { mem::bytes(buf.0, count.max(0) as usize) });
     }
+
+    /// The runtime's streams are never a terminal, so `Console` takes its redirected paths and
+    /// never reads terminfo or changes terminal settings.
+    #[op(rename(cil = "libSystem.Native!SystemNative_IsATty"))]
+    pub fn is_a_tty(_fd: isize) -> i32 {
+        0
+    }
+
+    #[op(rename(cil = "libSystem.Native!SystemNative_InitializeTerminalAndSignalHandling"))]
+    pub fn initialize_terminal() -> i32 {
+        1
+    }
+
+    #[op(rename(cil = "libSystem.Native!SystemNative_UninitializeTerminal"))]
+    pub fn uninitialize_terminal() {}
+
+    #[op(rename(cil = "libSystem.Native!SystemNative_SetKeypadXmit"))]
+    pub fn set_keypad_xmit(_fd: isize, _terminfo: Addr) {}
+
+    #[op(rename(cil = "libSystem.Native!SystemNative_SetTerminalInvalidationHandler"))]
+    pub fn set_terminal_invalidation_handler(_handler: Addr) {}
+
+    #[op(rename(cil = "libSystem.Native!SystemNative_GetWindowSize"))]
+    pub fn get_window_size(_fd: isize, _size: Addr) -> i32 {
+        set_errno(lumen_os::errno::errno_of_code("ENOTTY").unwrap_or(25));
+        -1
+    }
+
+    #[op(rename(cil = "libSystem.Native!SystemNative_SchedGetCpu"))]
+    pub fn sched_get_cpu() -> i32 {
+        0
+    }
 }
 
 pub fn install(table: &mut crate::bind::Table) {

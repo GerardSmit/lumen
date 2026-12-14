@@ -3,7 +3,9 @@
 //! a wait that nothing queued can ever satisfy is a deadlock.
 //!
 //! The Windows wait primitives (`kernel32` events, semaphores and mutexes) are what
-//! `WaitHandle`, `Lock` and `Monitor.Wait` reach in the Windows flavour of CoreLib.
+//! `WaitHandle`, `Lock` and `Monitor.Wait` reach in the Windows flavour of CoreLib; the Unix
+//! flavour builds its wait subsystem in managed code on `libSystem.Native`'s `LowLevelMonitor`
+//! (a mutex with one condition variable), which is a [`Sync::Monitor`] here.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -28,6 +30,8 @@ enum Sync {
     Event { manual: bool, set: bool },
     Semaphore { count: i32, max: i32 },
     Mutex { holds: u32 },
+    /// The lock is a no-op on the single thread; `signalled` is a pending condition signal.
+    Monitor { signalled: bool },
 }
 
 thread_local! {
@@ -48,6 +52,7 @@ fn signalled(h: isize) -> Option<bool> {
             Sync::Event { set, .. } => *set,
             Sync::Semaphore { count, .. } => *count > 0,
             Sync::Mutex { .. } => true,
+            Sync::Monitor { signalled } => *signalled,
         })
     })
 }
@@ -57,6 +62,7 @@ fn acquire(h: isize) {
         Some(Sync::Event { manual: false, set }) => *set = false,
         Some(Sync::Semaphore { count, .. }) => *count -= 1,
         Some(Sync::Mutex { holds }) => *holds += 1,
+        Some(Sync::Monitor { signalled }) => *signalled = false,
         _ => {}
     });
 }
@@ -382,8 +388,46 @@ pub mod threading {
             Sync::Event { set, .. } => *set = true,
             Sync::Semaphore { count, .. } => *count += 1,
             Sync::Mutex { holds } => *holds = holds.saturating_sub(1),
+            Sync::Monitor { signalled } => *signalled = true,
         });
         wait(rt, &[target], false, ms)
+    }
+
+    #[op(rename(cil = "libSystem.Native!SystemNative_LowLevelMonitor_Create"))]
+    pub fn monitor_create() -> isize {
+        create(Sync::Monitor { signalled: false })
+    }
+
+    #[op(rename(cil = "libSystem.Native!SystemNative_LowLevelMonitor_Destroy"))]
+    pub fn monitor_destroy(h: isize) {
+        HANDLES.with(|t| t.borrow_mut().remove(&h));
+    }
+
+    #[op(rename(cil = "libSystem.Native!SystemNative_LowLevelMonitor_Acquire"))]
+    pub fn monitor_acquire(_h: isize) {}
+
+    #[op(rename(cil = "libSystem.Native!SystemNative_LowLevelMonitor_Release"))]
+    pub fn monitor_release(_h: isize) {}
+
+    #[op(rename(cil = "libSystem.Native!SystemNative_LowLevelMonitor_Signal_Release"))]
+    pub fn monitor_signal_release(h: isize) {
+        with_handle(h, |s| {
+            if let Sync::Monitor { signalled } = s {
+                *signalled = true;
+            }
+        });
+    }
+
+    #[op(rename(cil = "libSystem.Native!SystemNative_LowLevelMonitor_Wait"))]
+    pub fn monitor_wait(rt: &mut CilCtx, h: isize) -> R<()> {
+        wait(rt, &[h], false, INFINITE).map(|_| ())
+    }
+
+    /// Whether the monitor was signalled before `ms` milliseconds passed.
+    #[op(rename(cil = "libSystem.Native!SystemNative_LowLevelMonitor_TimedWait"))]
+    pub fn monitor_timed_wait(rt: &mut CilCtx, h: isize, ms: i32) -> R<i32> {
+        let ms = if ms < 0 { INFINITE } else { ms as u32 };
+        Ok((wait(rt, &[h], false, ms)? == WAIT_OBJECT_0) as i32)
     }
 
     #[op(rename(cil = "QCall!ThreadNative_Start"))]

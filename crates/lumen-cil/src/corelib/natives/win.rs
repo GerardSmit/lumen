@@ -58,14 +58,33 @@ unsafe fn wide_string(p: usize) -> String {
     String::from_utf16_lossy(&units)
 }
 
-fn env_lookup(name: &str) -> Option<String> {
+/// Windows matches names case-insensitively; the Unix PAL behind the `QCall!` imports does not.
+fn env_lookup(name: &str, ignore_case: bool) -> Option<String> {
     if let Some(v) = ENV_OVERLAY.with(|o| o.borrow().get(name).cloned()) {
         return v;
     }
     lumen_os::proc::environ()
         .into_iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(name.as_bytes()))
+        .find(|(k, _)| if ignore_case { k.eq_ignore_ascii_case(name.as_bytes()) } else { k == name.as_bytes() })
         .map(|(_, v)| String::from_utf8_lossy(&v).into_owned())
+}
+
+fn get_env_w(name: Addr, buf: Addr, size: u32, ignore_case: bool) -> u32 {
+    // SAFETY: `name` is a NUL-terminated UTF-16 string.
+    let name = unsafe { wide_string(name.0) };
+    let Some(value) = env_lookup(&name, ignore_case) else {
+        set_last_error(203);
+        return 0;
+    };
+    let units: Vec<u16> = value.encode_utf16().collect();
+    if units.len() + 1 > size as usize {
+        return units.len() as u32 + 1;
+    }
+    for (i, u) in units.iter().chain(std::iter::once(&0)).enumerate() {
+        // SAFETY: `buf` has room for `size` UTF-16 units and `i < units.len() + 1 <= size`.
+        unsafe { mem::write::<u16>(buf.0 + i * 2, *u) };
+    }
+    units.len() as u32
 }
 
 #[lumen_bind::module(name = "win")]
@@ -244,21 +263,28 @@ pub mod win {
 
     #[op(rename(cil = "kernel32!GetEnvironmentVariableW"))]
     pub fn get_env(name: Addr, buf: Addr, size: u32) -> u32 {
-        // SAFETY: `name` is a NUL-terminated UTF-16 string.
-        let name = unsafe { wide_string(name.0) };
-        let Some(value) = env_lookup(&name) else {
-            set_last_error(203);
-            return 0;
-        };
-        let units: Vec<u16> = value.encode_utf16().collect();
-        if units.len() + 1 > size as usize {
-            return units.len() as u32 + 1;
-        }
-        for (i, u) in units.iter().chain(std::iter::once(&0)).enumerate() {
-            // SAFETY: `buf` has room for `size` UTF-16 units and `i < units.len() + 1 <= size`.
-            unsafe { mem::write::<u16>(buf.0 + i * 2, *u) };
-        }
-        units.len() as u32
+        get_env_w(name, buf, size, true)
+    }
+
+    /// The Unix build of CoreLib reaches the same Win32 environment API through the PAL.
+    #[op(rename(cil = "QCall!GetEnvironmentVariableW"))]
+    pub fn pal_get_env(name: Addr, buf: Addr, size: u32) -> u32 {
+        get_env_w(name, buf, size, false)
+    }
+
+    #[op(rename(cil = "QCall!SetEnvironmentVariableW"))]
+    pub fn pal_set_env(name: Addr, value: Addr) -> i32 {
+        set_env(name, value)
+    }
+
+    #[op(rename(cil = "QCall!GetEnvironmentStringsW"))]
+    pub fn pal_get_env_strings() -> Addr {
+        get_env_strings()
+    }
+
+    #[op(rename(cil = "QCall!FreeEnvironmentStringsW"))]
+    pub fn pal_free_env_strings(p: Addr) -> i32 {
+        free_env_strings(p)
     }
 
     #[op(rename(cil = "kernel32!SetEnvironmentVariableW"))]

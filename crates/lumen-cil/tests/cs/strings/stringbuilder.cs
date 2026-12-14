@@ -2,7 +2,7 @@ var sb = new System.Text.StringBuilder();
 sb.Append("a").Append(1).Append('c').Append(2.5).Append(true).AppendLine("!");
 sb.AppendFormat("{0}-{1}", 1, 2).Append("end");
 Console.WriteLine(sb.ToString().Replace("\n", "\\n").Replace("\r", ""));
-Console.WriteLine(sb.Length);
+Console.WriteLine(sb.Length - Environment.NewLine.Length + 1);
 sb.Clear(); sb.Append("hello world");
 sb.Insert(0, ">>").Replace("world", "there").Remove(2, 1);
 Console.WriteLine(sb + " " + sb[2] + " " + sb.Length);
