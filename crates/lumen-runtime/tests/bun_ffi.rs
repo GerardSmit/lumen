@@ -67,8 +67,16 @@ fn build_fixture(cc: &str) -> PathBuf {
         "so"
     };
     let out = dir.join(format!("libfixture.{ext}"));
-    let status = Command::new(cc)
-        .args(["-shared", "-fPIC", "-O1"])
+    let mut command = Command::new(cc);
+    command.args(["-shared", "-O1"]);
+    if cfg!(windows) {
+        for name in FIXTURE_EXPORTS {
+            command.arg(format!("-Wl,-export:{name}"));
+        }
+    } else {
+        command.arg("-fPIC");
+    }
+    let status = command
         .arg("-o")
         .arg(&out)
         .arg(&src)
@@ -77,6 +85,12 @@ fn build_fixture(cc: &str) -> PathBuf {
     assert!(status.success(), "fixture failed to compile");
     out
 }
+
+/// What the fixture exports; a Windows DLL exports only the symbols its link names.
+const FIXTURE_EXPORTS: &[&str] = &[
+    "mix_idfi", "mix_ffii", "mix_difd", "ret_f32", "sum8i", "sum8mix", "add_via_ptr", "ret_u8",
+    "ret_i8", "ret_u64", "apply_sum",
+];
 
 const FIXTURE_C: &str = r#"
 #include <stdint.h>

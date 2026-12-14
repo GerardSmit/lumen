@@ -214,7 +214,7 @@
       args.push(value === undefined || value === "" ? `-D${name}` : `-D${name}=${value}`);
     }
     for (const library of options.library || []) args.push(`-l${library}`);
-    const path = __ffi.cc(source, args.join("\0"));
+    const path = __ffi.cc(source, args.join("\0"), Object.keys(options.symbols || {}).join("\0"));
     const library = dlopen(path, options.symbols || {});
     const close = library.close;
     library.close = () => {

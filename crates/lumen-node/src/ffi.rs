@@ -291,9 +291,10 @@ mod bindings {
     }
 
     /// Compile one C translation unit into a temporary shared library using the host toolchain.
-    /// Arguments are already tokenized by the JS layer and NUL-separated, so no shell is involved.
+    /// Arguments and the symbols to export are already tokenized by the JS layer and
+    /// NUL-separated, so no shell is involved.
     #[op(coerce, name = "cc")]
-    fn op_cc(source: String, extra: Option<String>) -> Result<String, NativeError> {
+    fn op_cc(source: String, extra: Option<String>, exports: Option<String>) -> Result<String, NativeError> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         if !std::path::Path::new(&source).is_file() {
             return Err(plain_error(format!("bun:ffi cc source not found: {source}")));
@@ -320,8 +321,28 @@ mod bindings {
             }
         }
         candidates.extend(["cc".to_string(), "clang".to_string()]);
-        let mut failures = Vec::new();
+        // A DLL built by an MSVC-style linker exports only what it is told to (Bun's TinyCC
+        // exports every symbol); GNU toolchains export everything already and reject the flag,
+        // so each compiler is also tried without it.
+        let export_flags: Vec<String> = if cfg!(windows) {
+            exports
+                .unwrap_or_default()
+                .split('\0')
+                .filter(|name| !name.is_empty())
+                .map(|name| format!("-Wl,-export:{name}"))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut attempts = Vec::new();
         for compiler in candidates {
+            if !export_flags.is_empty() {
+                attempts.push((compiler.clone(), true));
+            }
+            attempts.push((compiler, false));
+        }
+        let mut failures = Vec::new();
+        for (compiler, with_exports) in attempts {
             let mut command = Command::new(&compiler);
             #[cfg(target_os = "macos")]
             command.args(["-dynamiclib", "-fPIC", "-undefined", "dynamic_lookup"]);
@@ -329,6 +350,9 @@ mod bindings {
             command.args(["-shared", "-fPIC"]);
             #[cfg(windows)]
             command.arg("-shared");
+            if with_exports {
+                command.args(&export_flags);
+            }
             command
                 .arg("-O2")
                 .arg(&source)
