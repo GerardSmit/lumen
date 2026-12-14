@@ -3,7 +3,7 @@
 //!
 //! Run with `cargo bench -p lumen-vm --bench bytecode` (or `--profile fast`).
 
-#[path = "../../lumen/benches/support/harness.rs"]
+#[path = "../../lumen-js/benches/support/harness.rs"]
 mod harness;
 #[path = "../tests/support/toy.rs"]
 mod toy;

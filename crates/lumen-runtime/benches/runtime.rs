@@ -5,7 +5,7 @@
 //! Run with `cargo bench -p lumen-runtime` (or `scripts/run-benches.sh runtime`). Uses the same
 //! std-only harness as the engine suite; no third-party bench crate.
 
-#[path = "../../lumen/benches/support/harness.rs"]
+#[path = "../../lumen-js/benches/support/harness.rs"]
 mod harness;
 
 use harness::{black_box, Bench};
