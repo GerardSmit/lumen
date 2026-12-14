@@ -1623,6 +1623,11 @@ impl Runtime {
         let Some(poller) = self.reactor.poller().cloned() else {
             return self.block_on_channel(timeout);
         };
+        // A halted realm drains nothing, so a stop request that arrived while the poller was
+        // being created (in the channel, never announced to it) would leave this wait unwoken.
+        if self.halted() {
+            return Some(0);
+        }
         if !self.poller_primed {
             // Completions sent before the poller's waker was installed were not announced to it.
             self.poller_primed = true;
