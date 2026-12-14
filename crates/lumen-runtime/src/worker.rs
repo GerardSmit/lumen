@@ -388,6 +388,7 @@ fn prepare_web_worker_entry(
             }
             let entry = lumen_common::url::percent_decoded_path(&url.path)
                 .ok_or_else(|| NativeError::named("SyntaxError", "invalid escape in Worker URL"))?;
+            let entry = lumen_common::url::file_url_local_path(&entry, cfg!(windows));
             let href = url.href();
             Ok((entry, false, None, Some(href)))
         }

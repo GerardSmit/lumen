@@ -2620,12 +2620,7 @@ fn file_url(key: &str) -> String {
     if has_scheme {
         return key.to_string();
     }
-    let path = key.strip_prefix(r"\\?\").unwrap_or(key).replace('\\', "/");
-    if path.starts_with('/') {
-        format!("file://{path}")
-    } else {
-        format!("file:///{path}")
-    }
+    lumen_common::url::file_url_of_local_path(key)
 }
 
 #[cfg(test)]

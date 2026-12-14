@@ -218,9 +218,10 @@ fn resolve_shared(
         let entry = lumen_common::url::percent_decoded_path(&parsed.path).ok_or_else(|| {
             dom_error(ctx, "SyntaxError", "invalid escape in shared worker URL")
         })?;
+        let entry = lumen_common::url::file_url_local_path(&entry, cfg!(windows));
         let canonical =
-            std::fs::canonicalize(&entry).unwrap_or_else(|_| std::path::PathBuf::from(&entry));
-        let mut url = format!("file://{}", canonical.to_string_lossy());
+            crate::canonicalize(&entry).unwrap_or_else(|_| std::path::PathBuf::from(&entry));
+        let mut url = lumen_common::url::file_url_of_local_path(&canonical.to_string_lossy());
         if let Some(query) = parsed.query.as_deref() {
             url.push('?');
             url.push_str(query);
