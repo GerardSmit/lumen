@@ -29,6 +29,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
+      # lumen-cil runs on .NET 11's CoreLib; its tests build C# programs with this SDK.
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "11.0.x"
+          dotnet-quality: preview
       - name: Install OpenSSL headers (lumen-tls links the system OpenSSL on Unix)
         run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
       - name: Download V8 benchmark test fixtures

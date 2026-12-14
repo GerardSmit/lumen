@@ -669,7 +669,7 @@ mod tests {
     fn static_closed_and_null_delegates_invoke() {
         let Some((mut rt, out, action)) = rt_with_corelib() else { return skipped() };
         let add = native(&mut rt, n_add);
-        let d = new_delegate(&mut rt, action, Value::Null, add).unwrap();
+        let d = new_delegate(&mut rt, action, Value::Null, add).unwrap_or_else(|e| panic!("{}", rt.exception_text(&e)));
         assert_eq!(call(&mut rt, &d, &[Value::i4(3), Value::i4(4)]).unwrap().as_i4(), Some(7));
 
         let closed = native(&mut rt, n_closed);

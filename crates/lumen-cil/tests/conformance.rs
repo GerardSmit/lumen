@@ -8,7 +8,7 @@
 //! listed as passing fails (or one is missing from the list) and reports programs that newly
 //! pass. `CIL_CONFORMANCE_UPDATE=1` rewrites the list from this run (keeping the reasons of
 //! skipped programs). `CIL_CONFORMANCE_FILTER=x` runs only programs whose path contains `x` and
-//! prints their output. Without a `dotnet` SDK the test does nothing.
+//! prints their output. Without a `dotnet` SDK that targets `TARGET_FRAMEWORK` the test does nothing.
 //!
 //! Caches live in `<target dir>/cil-cs/<hash>/{proj,out,expected.txt}`.
 
@@ -55,8 +55,12 @@ fn hash(s: &str) -> String {
     format!("{h:016x}")
 }
 
+/// A `dotnet` SDK that can build for [`TARGET_FRAMEWORK`].
 fn have_dotnet() -> bool {
-    Command::new("dotnet").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    let want: u32 = TARGET_FRAMEWORK.trim_start_matches("net").split('.').next().and_then(|m| m.parse().ok()).unwrap_or(0);
+    Command::new("dotnet").arg("--list-sdks").stderr(Stdio::null()).output().is_ok_and(|o| {
+        String::from_utf8_lossy(&o.stdout).lines().any(|l| l.split('.').next().and_then(|m| m.trim().parse::<u32>().ok()).is_some_and(|m| m >= want))
+    })
 }
 
 fn run_with_timeout(mut cmd: Command) -> Result<(bool, String, String), String> {
@@ -146,6 +150,10 @@ fn parse_status(text: &str) -> BTreeMap<String, (String, String)> {
 
 #[test]
 fn conformance() {
+    if !have_dotnet() {
+        eprintln!("skipped: no dotnet SDK for {TARGET_FRAMEWORK}");
+        return;
+    }
     let mut all = Vec::new();
     programs(&root(), &root(), &mut all);
     let filter = std::env::var("CIL_CONFORMANCE_FILTER").ok();

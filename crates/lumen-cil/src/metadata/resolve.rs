@@ -171,6 +171,7 @@ pub fn framework_dir(main: &Path) -> Option<PathBuf> {
         .flatten()
         .filter(|e| e.path().is_dir())
         .map(|e| (parse_version(&e.file_name().to_string_lossy()), e.path()))
+        .filter(|(v, _)| v.first().is_some_and(|&major| major >= MIN_FRAMEWORK_MAJOR))
         .collect();
     versions.sort();
     if let Some(w) = wanted {
@@ -181,6 +182,10 @@ pub fn framework_dir(main: &Path) -> Option<PathBuf> {
     }
     versions.pop().map(|(_, p)| p)
 }
+
+/// The oldest shared framework the runtime can run on: it follows .NET 11's CoreLib (delegates
+/// unified into `Delegate` with a `Wrapper[]` invocation list, among others).
+pub const MIN_FRAMEWORK_MAJOR: u32 = 11;
 
 fn parse_version(s: &str) -> Vec<u32> {
     s.split(['.', '-']).map(|p| p.parse().unwrap_or(0)).collect()
