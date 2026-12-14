@@ -6,10 +6,11 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
-# Desktop Unix keeps its dlopen OpenSSL transport (through the shared `lumen_os::dynlib` loader).
+# Desktop Unix keeps its dlopen OpenSSL transport (through the shared `lumen_os::dynlib` loader);
+# Windows loads the same OpenSSL for the `node:tls` engine when one is installed.
 # Rustls is also built there for its transport-free client state machine, which the managed kernel
 # drives over its own sockets.
-[target.'cfg(all(unix, not(target_os = "android")))'.dependencies]
+[target.'cfg(any(all(unix, not(target_os = "android")), windows))'.dependencies]
 lumen-os = { path = "../lumen-os" }
 
 [dependencies]

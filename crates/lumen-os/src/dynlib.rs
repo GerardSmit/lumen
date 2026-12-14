@@ -205,49 +205,94 @@ impl Library {
     }
 }
 
-fn ssl_candidates() -> &'static [&'static str] {
+/// `(libcrypto, libssl)` pairs to try, in order; a pair always comes from one installation.
+fn openssl_candidates() -> Vec<(String, String)> {
+    let pair = |crypto: &str, ssl: &str| (crypto.to_string(), ssl.to_string());
     #[cfg(target_os = "macos")]
     {
-        &["/opt/homebrew/lib/libssl.3.dylib", "/usr/local/lib/libssl.3.dylib", "libssl.3.dylib"]
+        vec![
+            pair("/opt/homebrew/lib/libcrypto.3.dylib", "/opt/homebrew/lib/libssl.3.dylib"),
+            pair("/usr/local/lib/libcrypto.3.dylib", "/usr/local/lib/libssl.3.dylib"),
+            pair("libcrypto.3.dylib", "libssl.3.dylib"),
+        ]
     }
     #[cfg(target_os = "linux")]
     {
-        &["libssl.so.3", "libssl.so"]
+        vec![pair("libcrypto.so.3", "libssl.so.3"), pair("libcrypto.so", "libssl.so")]
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
     {
-        &[]
+        // Windows ships no OpenSSL: `LUMEN_OPENSSL_DIR`, then the DLL search path, then where the
+        // OpenSSL installers and Git for Windows put theirs.
+        const CRYPTO: &str = "libcrypto-3-x64.dll";
+        const SSL: &str = "libssl-3-x64.dll";
+        let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(dir) = std::env::var_os("LUMEN_OPENSSL_DIR") {
+            dirs.push(dir.into());
+        }
+        let mut pairs: Vec<(String, String)> = dirs
+            .iter()
+            .map(|dir| {
+                let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+                (path(CRYPTO), path(SSL))
+            })
+            .collect();
+        pairs.push(pair(CRYPTO, SSL));
+        for root in ["ProgramFiles", "ProgramW6432"] {
+            let Some(root) = std::env::var_os(root) else { continue };
+            let root = std::path::PathBuf::from(root);
+            for sub in ["OpenSSL-Win64\\bin", "OpenSSL\\bin", "Git\\mingw64\\bin"] {
+                let dir = root.join(sub);
+                let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+                let candidate = (path(CRYPTO), path(SSL));
+                if !pairs.contains(&candidate) {
+                    pairs.push(candidate);
+                }
+            }
+        }
+        pairs
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        let _ = pair;
+        Vec::new()
     }
 }
 
-fn crypto_candidates() -> &'static [&'static str] {
-    #[cfg(target_os = "macos")]
-    {
-        &["/opt/homebrew/lib/libcrypto.3.dylib", "/usr/local/lib/libcrypto.3.dylib", "libcrypto.3.dylib"]
-    }
-    #[cfg(target_os = "linux")]
-    {
-        &["libcrypto.so.3", "libcrypto.so"]
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        &[]
-    }
+/// The pair index and `libcrypto` handle the process loaded (see [`openssl_candidates`]).
+fn openssl_crypto_loaded() -> Result<&'static (usize, Library), &'static str> {
+    static CRYPTO: OnceLock<Result<(usize, Library), String>> = OnceLock::new();
+    CRYPTO
+        .get_or_init(|| {
+            let mut errors = Vec::new();
+            for (index, (crypto, _)) in openssl_candidates().iter().enumerate() {
+                match Library::open(crypto) {
+                    Ok(lib) => return Ok((index, lib)),
+                    Err(error) => errors.push(error),
+                }
+            }
+            Err(format!("no compatible OpenSSL library found: {}", errors.join("; ")))
+        })
+        .as_ref()
+        .map_err(String::as_str)
 }
 
 /// The system `libcrypto` (OpenSSL 3), loaded once for the process.
 pub fn openssl_crypto() -> Result<&'static Library, &'static str> {
-    static CRYPTO: OnceLock<Result<Library, String>> = OnceLock::new();
-    CRYPTO.get_or_init(|| Library::open_candidates("OpenSSL", crypto_candidates())).as_ref().map_err(String::as_str)
+    openssl_crypto_loaded().map(|(_, lib)| lib)
 }
 
-/// The system `libssl` (OpenSSL 3), loaded and initialised once for the process; its `libcrypto`
-/// is the one [`openssl_crypto`] returns.
+/// The system `libssl` (OpenSSL 3), loaded and initialised once for the process; it comes from
+/// the installation whose `libcrypto` [`openssl_crypto`] returns.
 pub fn openssl_ssl() -> Result<&'static Library, &'static str> {
     static SSL: OnceLock<Result<Library, String>> = OnceLock::new();
     SSL.get_or_init(|| {
-        openssl_crypto().map_err(str::to_string)?;
-        let ssl = Library::open_candidates("OpenSSL", ssl_candidates())?;
+        let (index, _) = openssl_crypto_loaded().map_err(str::to_string)?;
+        let (_, path) = openssl_candidates()
+            .into_iter()
+            .nth(*index)
+            .ok_or_else(|| "OpenSSL candidates changed".to_string())?;
+        let ssl = Library::open(&path)?;
         unsafe {
             let init: unsafe extern "C" fn(u64, *const c_void) -> c_int = ssl.function("OPENSSL_init_ssl")?;
             if init(0, std::ptr::null()) != 1 {

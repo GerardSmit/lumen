@@ -11,8 +11,6 @@
 //! [`Event`] for the owner to drain after the call, or suspend the handshake with a retry code
 //! the owner resolves by calling the matching `*_done` method.
 
-#![cfg(unix)]
-
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use std::sync::{Mutex, OnceLock};
@@ -555,8 +553,35 @@ const FALLBACK_BUNDLES: &[&str] = &[
     "/opt/homebrew/etc/openssl@3/cert.pem",
 ];
 
-/// The PEM text of each trusted root the platform ships, in file order.
+/// The PEM text of each trusted root the platform ships, in file order. Windows keeps its roots
+/// in the system certificate store rather than in a bundle file, so they come from there when no
+/// bundle names any.
 pub fn root_certificate_pems() -> Vec<String> {
+    let pems = bundle_root_pems();
+    #[cfg(windows)]
+    if pems.is_empty() {
+        return rustls_native_certs::load_native_certs()
+            .certs
+            .iter()
+            .map(|der| der_to_pem(der))
+            .collect();
+    }
+    pems
+}
+
+#[cfg(windows)]
+fn der_to_pem(der: &[u8]) -> String {
+    let body = lumen_common::codec::base64_encode(der, false, true);
+    let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+    for line in body.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(line).unwrap_or_default());
+        pem.push('\n');
+    }
+    pem.push_str("-----END CERTIFICATE-----\n");
+    pem
+}
+
+fn bundle_root_pems() -> Vec<String> {
     let mut candidates: Vec<String> = Vec::new();
     if let Ok(file) = std::env::var("SSL_CERT_FILE") {
         candidates.push(file);

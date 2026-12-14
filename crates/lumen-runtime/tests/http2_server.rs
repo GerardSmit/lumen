@@ -125,7 +125,6 @@ fn server_handles_multiplexed_node_requests_body() {
 }
 
 #[test]
-#[cfg_attr(not(unix), ignore = "node:tls is only built on Unix")]
 fn secure_server_negotiates_h2_with_node_client() {
     on_engine_stack(secure_server_negotiates_h2_with_node_client_body);
 }

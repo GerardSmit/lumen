@@ -1,19 +1,19 @@
 //! Native half of `node:tls`: secure contexts and TLS sessions over `lumen_tls::engine`. A session
 //! owns no socket; `tls.js` moves encrypted bytes between it and the underlying stream.
 
-#[cfg(all(unix, not(target_os = "android")))]
+#[cfg(any(all(unix, not(target_os = "android")), windows))]
 pub(crate) use imp::bindings::Module;
-#[cfg(all(unix, not(target_os = "android")))]
+#[cfg(any(all(unix, not(target_os = "android")), windows))]
 pub use imp::TlsRegistry;
 
-#[cfg(not(all(unix, not(target_os = "android"))))]
+#[cfg(not(any(all(unix, not(target_os = "android")), windows)))]
 pub(crate) use unsupported::Module;
 
-#[cfg(not(all(unix, not(target_os = "android"))))]
+#[cfg(not(any(all(unix, not(target_os = "android")), windows)))]
 #[derive(Default)]
 pub struct TlsRegistry;
 
-#[cfg(not(all(unix, not(target_os = "android"))))]
+#[cfg(not(any(all(unix, not(target_os = "android")), windows)))]
 mod unsupported {
     use lumen_js::embed::Value;
 
@@ -102,7 +102,7 @@ mod unsupported {
     }
 }
 
-#[cfg(all(unix, not(target_os = "android")))]
+#[cfg(any(all(unix, not(target_os = "android")), windows))]
 mod imp {
     use std::collections::HashMap;
 
