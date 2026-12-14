@@ -7,6 +7,8 @@
 //! - no script: an interactive prompt when stdin is a terminal (or with `--repl`), else run
 //!   standard input.
 //! - `--disasm script.luau`: print the compiled bytecode instead of running it.
+//! - `--timeout=MS` (or `LUMEN_TIMEOUT_MS`): stop the script after `MS` milliseconds, exiting
+//!   with status 124.
 //!
 //! An uncaught error prints the message and the stack trace to stderr and exits with status 1.
 //! `os.exit([code])` ends the process (a CLI extension; Luau's `os` library has no `exit`).
@@ -15,9 +17,11 @@ use crate::bind::Multi;
 use crate::error::LResult;
 use crate::obj::table_mut;
 use crate::{LuauError, Runtime, Value};
+use lumen_common::limits::InterruptHandle;
+use lumen_os::sched::Watchdog;
 use std::io::{BufRead, IsTerminal, Read, Write};
 
-pub const USAGE: &str = "usage: lumen-luau [--disasm] (script.luau | -e code | - | --repl) [args...]";
+pub const USAGE: &str = "usage: lumen-luau [--disasm] [--timeout=MS] (script.luau | -e code | - | --repl) [args...]";
 
 /// What the command line runs.
 pub enum Source {
@@ -31,16 +35,21 @@ pub enum Source {
 pub struct Command {
     pub source: Source,
     pub disasm: bool,
+    pub timeout_ms: Option<u64>,
     pub args: Vec<String>,
 }
 
 /// Parse the arguments after the executable name.
 pub fn parse_args(args: &[String]) -> Result<Command, String> {
     let mut disasm = false;
+    let mut timeout_ms = None;
     let mut i = 0;
     let source = loop {
         match args.get(i).map(String::as_str) {
             Some("--disasm") => disasm = true,
+            Some(a) if a.starts_with("--timeout=") => {
+                timeout_ms = Watchdog::parse_option(a).transpose().map_err(|e| format!("{e}\n{USAGE}"))?;
+            }
             Some("--repl") => break Source::Repl,
             Some("-e" | "--eval") => {
                 let code = args.get(i + 1).ok_or_else(|| format!("{} requires an argument", args[i]))?;
@@ -65,7 +74,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
     if disasm && !matches!(source, Source::File(_)) {
         return Err(format!("--disasm needs a script\n{USAGE}"));
     }
-    Ok(Command { source, disasm, args: rest })
+    Ok(Command { source, disasm, timeout_ms: Watchdog::limit_ms(timeout_ms), args: rest })
 }
 
 fn default_source() -> Source {
@@ -124,7 +133,15 @@ pub fn run_command(cmd: Command) -> i32 {
     } else {
         rt.load(&src, &chunk)
     };
+    let watchdog = cmd.timeout_ms.map(|ms| {
+        let handle = InterruptHandle::new();
+        rt.set_interrupt(handle.clone());
+        Watchdog::start(handle, ms)
+    });
     let r = loaded.and_then(|f| rt.run_main(f, &script_args));
+    if let Some(code) = watchdog.as_ref().and_then(|w| w.report("lumen-luau")) {
+        return code;
+    }
     finish(&rt, r.map(drop))
 }
 

@@ -90,7 +90,7 @@ fn wait(rt: &mut CilCtx, handles: &[isize], all: bool, ms: u32) -> R<u32> {
             Some(r) => r?,
             None => match end {
                 Some(e) => {
-                    std::thread::sleep(e.saturating_duration_since(Instant::now()));
+                    rt.sleep_until(e)?;
                     return Ok(WAIT_TIMEOUT);
                 }
                 None => return Err(throw(rt, "System.Threading.SynchronizationLockException", "a wait can never be satisfied: every other thread is blocked or finished")),

@@ -631,6 +631,9 @@ pub fn emit_signal(rt: &mut Runtime, obj: &Value, name: &str, args: &[Value]) ->
             }
             _ => {
                 if let Err(e) = rt.call_callable(&c, args) {
+                    if crate::runtime::is_interrupt(&e) {
+                        return Err(e);
+                    }
                     if let Value::Str(m) = &e {
                         rt.engine_error(m, None);
                     }
@@ -1821,6 +1824,17 @@ impl Lang for Runtime {
             // Reported once: the frames it passes through do not report it again.
             *exc = Value::Bool(false);
         }
+    }
+
+    #[inline]
+    fn catchable(exc: &Value) -> bool {
+        !crate::runtime::is_interrupt(exc)
+    }
+
+    const SAFEPOINTS: bool = true;
+
+    fn safepoint(&mut self, _th: &mut VmThread) -> Result<(), Value> {
+        self.poll_interrupt()
     }
 
     fn frame_pool(&mut self) -> Option<&mut lumen_vm::exec::FramePool<Value>> {

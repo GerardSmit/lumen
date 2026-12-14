@@ -69,6 +69,7 @@ pub struct Runtime {
     pub(crate) raw: String,
     /// Compiling an image: loaded scripts' static initializers wait for the image's load.
     pub defer_static_init: bool,
+    interrupt: Option<lumen_common::limits::InterruptHandle>,
 }
 
 impl Default for Runtime {
@@ -109,6 +110,7 @@ impl Runtime {
             loading_classes: HashMap::new(),
             raw: String::new(),
             defer_static_init: false,
+            interrupt: None,
         };
         crate::builtins::install(&mut rt);
         rt
@@ -338,6 +340,46 @@ impl Runtime {
         full.push(obj.clone());
         full.extend_from_slice(args);
         self.call_fn(&f, &full)
+    }
+}
+
+/// The message of the error a script stopped by [`Runtime::set_interrupt`] fails with.
+pub const INTERRUPTED: &str = "interrupted";
+
+/// Whether `exc` is the error of an interrupt. Script errors are `String`s that the function
+/// raising them reports and catches (it returns null); this one is a `StringName`, which no
+/// function catches (`Lang::catchable`), so it ends every call on the stack.
+#[inline]
+pub fn is_interrupt(exc: &Value) -> bool {
+    matches!(exc, Value::StrName(_))
+}
+
+impl Runtime {
+    /// Stop the running script when `handle` is interrupted (from any thread): the calls on the
+    /// stack end with the error [`is_interrupt`] recognizes (its text is [`INTERRUPTED`]), and
+    /// while the flag stays set every later safepoint raises it again. The flag is polled at
+    /// loop backedges and function entries.
+    pub fn set_interrupt(&mut self, handle: lumen_common::limits::InterruptHandle) {
+        self.interrupt = Some(handle);
+    }
+
+    pub fn interrupt_handle(&self) -> Option<lumen_common::limits::InterruptHandle> {
+        self.interrupt.clone()
+    }
+
+    /// Whether the interrupt handle is set and raised.
+    #[inline]
+    pub fn interrupted(&self) -> bool {
+        self.interrupt.as_ref().is_some_and(|h| h.is_interrupted())
+    }
+
+    /// The safepoint poll.
+    #[inline]
+    pub fn poll_interrupt(&self) -> Result<(), Value> {
+        if self.interrupted() {
+            return Err(Value::name(INTERRUPTED));
+        }
+        Ok(())
     }
 }
 

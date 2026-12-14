@@ -521,4 +521,14 @@ impl Lang for Runtime {
     fn catchable(exc: &Value) -> bool {
         crate::exceptions::catchable(exc)
     }
+
+    const SAFEPOINTS: bool = true;
+
+    fn safepoint(&mut self, th: &mut VmThread) -> R<()> {
+        if !self.interrupted() {
+            return Ok(());
+        }
+        self.set_th(th);
+        self.poll_interrupt()
+    }
 }

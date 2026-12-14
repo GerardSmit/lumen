@@ -380,16 +380,14 @@ fn js_main(all_args: Vec<String>) {
             Ok(ms) => Some(ms),
             Err(_) => die(2, &format!("{argv0}: invalid value for --timeout={n}")),
         },
-        None => std::env::var("LUMEN_TIMEOUT_MS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok()),
+        None => None,
     };
     if let Some(mb) = heap_mb {
         runtime
             .engine()
             .set_heap_limit((mb * 1024.0 * 1024.0) as usize);
     }
-    if let Some(ms) = timeout_ms.filter(|&ms| ms > 0) {
+    if let Some(ms) = lumen_os::sched::Watchdog::limit_ms(timeout_ms) {
         start_watchdog(&mut runtime, ms);
     }
 

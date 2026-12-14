@@ -38,6 +38,9 @@ pub enum RtExc {
     Other { type_name: String, message: String },
     /// The `.cctor` of the named type threw (or threw earlier).
     TypeInitialization(String),
+    /// The host stopped the run ([`Runtime::set_interrupt`]): `ThreadAbortException`, which no
+    /// handler catches.
+    Interrupted,
 }
 
 impl RtExc {
@@ -59,6 +62,7 @@ impl RtExc {
             RtExc::Internal(_) => "System.ExecutionEngineException",
             RtExc::Other { type_name, .. } => type_name,
             RtExc::TypeInitialization(_) => "System.TypeInitializationException",
+            RtExc::Interrupted => "System.Threading.ThreadAbortException",
         }
     }
 
@@ -74,6 +78,7 @@ impl RtExc {
             RtExc::ArrayTypeMismatch => "Attempted to access an element as a type incompatible with the array.".into(),
             RtExc::OutOfMemory => "Array dimensions exceeded supported range.".into(),
             RtExc::TypeInitialization(t) => format!("The type initializer for '{t}' threw an exception."),
+            RtExc::Interrupted => "Thread was being aborted.".into(),
         }
     }
 }
@@ -103,6 +108,7 @@ pub struct Runtime {
     pub asy: crate::async_rt::State,
     pub vt: crate::valuetypes::State,
     pub pinv: crate::pinvoke::State,
+    interrupt: Option<lumen_common::limits::InterruptHandle>,
 }
 
 impl Runtime {
@@ -128,6 +134,48 @@ impl Runtime {
             asy: Default::default(),
             vt: Default::default(),
             pinv: Default::default(),
+            interrupt: None,
+        }
+    }
+
+    /// Stop the running program when `handle` is interrupted (from any thread): the next
+    /// safepoint (loop backedges, method entries, waits and sleeps) throws a
+    /// `ThreadAbortException` that no `catch`, filter or `finally` sees, so the whole managed
+    /// stack unwinds; while the flag stays set every later safepoint throws it again.
+    /// [`Runtime::run_assembly`] then returns 134 without printing the exception (the host
+    /// reports its interrupt).
+    pub fn set_interrupt(&mut self, handle: lumen_common::limits::InterruptHandle) {
+        self.interrupt = Some(handle);
+    }
+
+    pub fn interrupt_handle(&self) -> Option<lumen_common::limits::InterruptHandle> {
+        self.interrupt.clone()
+    }
+
+    /// Whether the interrupt handle is set and raised.
+    #[inline]
+    pub fn interrupted(&self) -> bool {
+        self.interrupt.as_ref().is_some_and(|h| h.is_interrupted())
+    }
+
+    /// The safepoint poll.
+    #[inline]
+    pub fn poll_interrupt(&mut self) -> Result<(), Value> {
+        if self.interrupted() {
+            return Err(self.exc(RtExc::Interrupted));
+        }
+        Ok(())
+    }
+
+    /// Sleep until `end` in short slices, so an interrupt ends the wait.
+    pub(crate) fn sleep_until(&mut self, end: std::time::Instant) -> Result<(), Value> {
+        loop {
+            self.poll_interrupt()?;
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(left.min(std::time::Duration::from_millis(20)));
         }
     }
 
@@ -318,6 +366,11 @@ impl Runtime {
                 self.ts.ty(t).init.set(InitState::Done);
                 Ok(())
             }
+            // A stop no handler sees (an interrupt, a stack overflow) leaves the type to a later run.
+            Err(e) if !crate::exceptions::catchable(&e) => {
+                self.ts.ty(t).init.set(InitState::Pending);
+                Err(e)
+            }
             Err(e) => {
                 self.ts.ty(t).init.set(InitState::Failed);
                 Err(self.type_init_failure(t, e))
@@ -346,6 +399,10 @@ impl Runtime {
         }
         match self.run_entry(id) {
             Ok(code) => code,
+            Err(_) if self.interrupted() => {
+                self.flush();
+                134
+            }
             Err(msg) => {
                 self.flush();
                 self.err(&format!("{msg}\n"));
@@ -381,6 +438,7 @@ impl Runtime {
         self.flush();
         match r {
             Ok(v) => Ok(if returns { v.as_i4().unwrap_or(0) } else { crate::corelib::exit_code() }),
+            Err(_) if self.interrupted() => Err(RtExc::Interrupted.message()),
             Err(e) => {
                 let text = self.unhandled_text(&e);
                 self.flush();

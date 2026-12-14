@@ -234,10 +234,11 @@ impl Runtime {
         self.asy.queue.len()
     }
 
-    /// Run the next queued item. `None` when the queue is empty.
+    /// Run the next queued item. `None` when the queue is empty. An interrupt the item could not
+    /// throw (a continuation has no caller) is thrown here.
     pub fn run_queue_item(&mut self) -> Option<R<()>> {
         let w = self.asy.queue.pop_front()?;
-        Some(w(self))
+        Some(w(self).and_then(|()| self.poll_interrupt()))
     }
 
     /// Run queued items until `done` holds. An empty queue with `done` still false is a deadlock
@@ -357,8 +358,12 @@ pub fn start(rt: &mut Runtime, body: Value, args: &[Value], shape: Shape) -> R<V
 }
 
 impl Runtime {
-    /// The process's unhandled exception, raised from where no caller can catch it.
+    /// The process's unhandled exception, raised from where no caller can catch it. While the
+    /// run is interrupted it is dropped instead: [`Runtime::run_queue_item`] throws the interrupt.
     pub(crate) fn unhandled(&mut self, e: Value) {
+        if self.interrupted() {
+            return;
+        }
         self.flush();
         let text = self.unhandled_text(&e);
         (self.err_output)(&format!("{text}\n"));

@@ -12,10 +12,12 @@ use std::time::{Duration, Instant};
 mod os;
 mod park;
 mod timer;
+mod watchdog;
 
 pub use os::OsScheduler;
 pub use park::OsPark;
 pub use timer::Deadline;
+pub use watchdog::Watchdog;
 
 pub type Job = Box<dyn FnOnce() + Send + 'static>;
 pub type ThreadMain = Box<dyn FnOnce(ThreadStart) + Send + 'static>;
