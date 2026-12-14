@@ -1363,14 +1363,7 @@ pub fn canonicalize(path: impl AsRef<std::path::Path>) -> std::io::Result<std::p
 
 /// Drop Windows' verbatim prefix: `\\?\C:\x` -> `C:\x`, `\\?\UNC\srv\share` -> `\\srv\share`.
 pub fn strip_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
-    let text = path.to_string_lossy();
-    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        return std::path::PathBuf::from(format!(r"\\{rest}"));
-    }
-    match text.strip_prefix(r"\\?\") {
-        Some(rest) => std::path::PathBuf::from(rest),
-        None => path,
-    }
+    std::path::PathBuf::from(lumen_os::fs::strip_verbatim(&path.to_string_lossy()))
 }
 
 /// Spawn `command` through the realm's [`Spawner`] when one is installed, else directly.

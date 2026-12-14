@@ -770,7 +770,7 @@ pub fn statfs(path: &str) -> R<StatFs> {
 // ---- paths --------------------------------------------------------------------------------------
 
 /// `\\?\C:\x` -> `C:\x`, `\\?\UNC\h\s` -> `\\h\s` (what libuv hands back from readlink/realpath).
-fn strip_verbatim(s: &str) -> String {
+pub fn strip_verbatim(s: &str) -> String {
     if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
         return format!(r"\\{rest}");
     }
