@@ -22,8 +22,7 @@ fn run_one(rt: &mut CilCtx) -> R<bool> {
 pub(crate) fn sleep_running(rt: &mut CilCtx, ms: u64) -> R<()> {
     let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
     while std::time::Instant::now() < end && run_one(rt)? {}
-    std::thread::sleep(end.saturating_duration_since(std::time::Instant::now()));
-    Ok(())
+    rt.sleep_until(end)
 }
 use crate::value::Value;
 

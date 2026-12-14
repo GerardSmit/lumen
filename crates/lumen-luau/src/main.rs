@@ -28,7 +28,7 @@ fn conformance(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let Command { source: Source::File(path), disasm, args } = cmd else {
+    let Command { source: Source::File(path), disasm, args, .. } = cmd else {
         eprintln!("--conformance needs a script\n{}", lumen_luau::cli::USAGE);
         return 2;
     };

@@ -2,6 +2,8 @@
 //!
 //! - `script.gd`: load the script (static initializers run), instantiate its class (`_init`
 //!   runs), then call `main()` when the class declares one, else `test()`.
+//! - `--timeout=MS script.gd` (or `LUMEN_TIMEOUT_MS`): stop the script after `MS` milliseconds,
+//!   exiting with status 124.
 //! - `--godot-test root rel.gd`: run `root/rel.gd` as Godot's GDScript test runner does and print
 //!   its result in the runner's format (status line, warnings, output and errors).
 //!
@@ -13,15 +15,30 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use lumen_common::limits::InterruptHandle;
+use lumen_os::sched::Watchdog;
+
 use crate::compile::{self, ErrorKind};
-use crate::runtime::Runtime;
+use crate::runtime::{is_interrupt, Runtime};
 use crate::value::Value;
 
-pub const USAGE: &str = "usage: lumen-gdscript (script.gd | --godot-test root script.gd)";
+pub const USAGE: &str = "usage: lumen-gdscript ([--timeout=MS] script.gd | --godot-test root script.gd)";
 
 /// Run the command line `args` (after the executable name) and return the exit status. The
 /// caller provides a large stack (`lumen_os::thread::run_on_main_stack`).
 pub fn run(args: &[String]) -> i32 {
+    let mut args = args;
+    let mut timeout_ms = None;
+    while let Some(ms) = args.first().and_then(|a| Watchdog::parse_option(a)) {
+        match ms {
+            Ok(ms) => timeout_ms = Some(ms),
+            Err(e) => {
+                eprintln!("{e}\n{USAGE}");
+                return 2;
+            }
+        }
+        args = &args[1..];
+    }
     match args {
         [flag, root, rel] if flag == "--godot-test" => {
             let r = godot_test(Path::new(root), rel);
@@ -29,7 +46,7 @@ pub fn run(args: &[String]) -> i32 {
             let _ = std::io::stdout().flush();
             0
         }
-        [path] if !path.starts_with('-') => run_file(Path::new(path)),
+        [path] if !path.starts_with('-') => run_file(Path::new(path), Watchdog::limit_ms(timeout_ms)),
         _ => {
             eprintln!("{USAGE}");
             2
@@ -180,13 +197,17 @@ fn run_test_function(rt: &mut Runtime, class: &Value) {
     }
 }
 
-/// Run queued `call_deferred` calls (including ones they queue).
+/// Run queued `call_deferred` calls (including ones they queue); an interrupt drops the rest.
 pub fn run_deferred(rt: &mut Runtime) {
     while !rt.deferred.is_empty() {
         let calls = std::mem::take(&mut rt.deferred);
         for (c, args) in calls {
+            if rt.interrupted() {
+                rt.deferred.clear();
+                return;
+            }
             if let Err(e) = rt.call_callable(&c, &args) {
-                if let Some(m) = e.as_text() {
+                if let Some(m) = e.as_text().filter(|_| !is_interrupt(&e)) {
                     rt.engine_error(m, None);
                 }
             }
@@ -194,19 +215,30 @@ pub fn run_deferred(rt: &mut Runtime) {
     }
 }
 
-/// Run a script file: instantiate it and call `main()` (or `test()`).
-pub fn run_file(path: &Path) -> i32 {
-    if let Ok(bytes) = std::fs::read(path) {
-        if lumen_common::aot::vm_image::is_vm_image(&bytes) {
-            return run_image(&bytes, path.parent().unwrap_or(Path::new("")));
-        }
-    }
+/// Run a script file (or an image): instantiate it and call `main()` (or `test()`). With
+/// `timeout_ms`, the run stops once that has passed and exits with [`Watchdog::EXIT_STATUS`].
+pub fn run_file(path: &Path, timeout_ms: Option<u64>) -> i32 {
     let mut rt = Runtime::new();
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     setup_project(&mut rt, &dir);
     crate::bind::enter(&mut rt);
+    let watchdog = timeout_ms.map(|ms| {
+        let handle = InterruptHandle::new();
+        rt.set_interrupt(handle.clone());
+        Watchdog::start(handle, ms)
+    });
+    let code = load_and_run(&mut rt, path);
+    watchdog.as_ref().and_then(|w| w.report("lumen-gdscript")).unwrap_or(code)
+}
+
+fn load_and_run(rt: &mut Runtime, path: &Path) -> i32 {
+    if let Ok(bytes) = std::fs::read(path) {
+        if lumen_common::aot::vm_image::is_vm_image(&bytes) {
+            return run_loaded_image(rt, &bytes);
+        }
+    }
     let rel = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let class = match compile::load_script(&mut rt, &rel) {
+    let class = match compile::load_script(rt, &rel) {
         Ok(c) => c,
         Err(e) => {
             for (l, m) in &e.errors {
@@ -215,7 +247,7 @@ pub fn run_file(path: &Path) -> i32 {
             return 1;
         }
     };
-    run_class(&mut rt, &class)
+    run_class(rt, &class)
 }
 
 /// Run an image (from a file or embedded in a standalone executable) as [`run_file`] runs a
@@ -224,8 +256,12 @@ pub fn run_image(image: &[u8], dir: &Path) -> i32 {
     let mut rt = Runtime::new();
     setup_project(&mut rt, dir);
     crate::bind::enter(&mut rt);
-    match crate::image::load(&mut rt, image) {
-        Ok(class) => run_class(&mut rt, &class),
+    run_loaded_image(&mut rt, image)
+}
+
+fn run_loaded_image(rt: &mut Runtime, image: &[u8]) -> i32 {
+    match crate::image::load(rt, image) {
+        Ok(class) => run_class(rt, &class),
         Err(e) => {
             eprintln!("{e}");
             1
@@ -233,11 +269,13 @@ pub fn run_image(image: &[u8], dir: &Path) -> i32 {
     }
 }
 
-/// Instantiate a loaded script class, call `main()` (or `test()`), run deferred calls.
+/// Instantiate a loaded script class, call `main()` (or `test()`), run deferred calls. An
+/// interrupt ends the run quietly (the caller reports it).
 fn run_class(rt: &mut Runtime, class: &Value) -> i32 {
     let Value::Class(g) = class else { return 1 };
     let obj = match crate::lang::instantiate(rt, g, &[]) {
         Ok(o) => o,
+        Err(e) if is_interrupt(&e) => return 1,
         Err(e) => {
             eprintln!("{}", e.as_text().unwrap_or("error"));
             return 1;
@@ -247,7 +285,10 @@ fn run_class(rt: &mut Runtime, class: &Value) -> i32 {
     let k = unsafe { crate::class::class_ref(g) };
     let entry = ["main", "test"].into_iter().find(|n| k.methods.contains_key(*n));
     if let Some(n) = entry {
-        let _ = rt.call_method(&obj, n, &[]);
+        if rt.interrupted() || rt.call_method(&obj, n, &[]).is_err_and(|e| is_interrupt(&e)) {
+            rt.flush_raw();
+            return 1;
+        }
     }
     run_deferred(rt);
     rt.flush_raw();

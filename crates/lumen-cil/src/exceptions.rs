@@ -120,15 +120,20 @@ pub struct EhState {
 }
 
 thread_local! {
-    static STACK_OVERFLOW: Cell<u32> = const { Cell::new(u32::MAX) };
+    /// The types of [`UNCATCHABLE_EXCEPTIONS`], once raised (`u32::MAX` before).
+    static UNCATCHABLE: Cell<[u32; 2]> = const { Cell::new([u32::MAX; 2]) };
 }
 
-/// Whether handlers may catch `exc`: a stack overflow ends the process, as in CoreCLR.
+/// The exceptions no handler catches: a stack overflow ends the process, as in CoreCLR, and the
+/// host's interrupt ends the run.
+const UNCATCHABLE_EXCEPTIONS: [&str; 2] = ["System.StackOverflowException", "System.Threading.ThreadAbortException"];
+
+/// Whether handlers may catch `exc` (see [`UNCATCHABLE_EXCEPTIONS`]).
 pub fn catchable(exc: &Value) -> bool {
     match exc {
         Value::Obj(g) => {
             let ty = unsafe { payload(g) }.type_id();
-            STACK_OVERFLOW.with(|c| c.get() != ty.0)
+            !UNCATCHABLE.with(|c| c.get().contains(&ty.0))
         }
         _ => true,
     }
@@ -145,6 +150,7 @@ fn hresult(type_name: &str) -> i32 {
         "System.InvalidCastException" => 0x80004002,
         "System.ArrayTypeMismatchException" => 0x80131503,
         "System.StackOverflowException" => 0x800703E9,
+        "System.Threading.ThreadAbortException" => 0x80131530,
         "System.OutOfMemoryException" => 0x8007000E,
         "System.InvalidProgramException" => 0x8013153A,
         "System.ExecutionEngineException" => 0x80131506,
@@ -275,10 +281,12 @@ impl Runtime {
         let (name, msg) = (e.type_name(), e.message());
         match self.new_exception(name, &msg) {
             Some(v) => {
-                if matches!(e, RtExc::StackOverflow) {
-                    if let Some(t) = Self::obj_type(&v) {
-                        STACK_OVERFLOW.with(|c| c.set(t.0));
-                    }
+                if let (Some(i), Some(t)) = (UNCATCHABLE_EXCEPTIONS.iter().position(|n| *n == name), Self::obj_type(&v)) {
+                    UNCATCHABLE.with(|c| {
+                        let mut types = c.get();
+                        types[i] = t.0;
+                        c.set(types);
+                    });
                 }
                 v
             }
@@ -626,7 +634,7 @@ impl Runtime {
     // ---- unhandled exceptions -----------------------------------------------------------------
 
     pub(crate) fn is_stack_overflow(&self, v: &Value) -> bool {
-        Self::obj_type(v).is_some_and(|t| STACK_OVERFLOW.with(|c| c.get() == t.0))
+        Self::obj_type(v).is_some_and(|t| UNCATCHABLE.with(|c| c.get()[0] == t.0))
     }
 
     /// The most derived instance method `name` with no parameters of `t` or its bases.

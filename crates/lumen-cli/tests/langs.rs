@@ -277,6 +277,49 @@ mod luau {
         let f = script("really-luau.js", "print('luau says', 1 + 1)\n");
         assert_eq!(ok(&run(&["--lang", "luau", path(&f)])), "luau says\t2\n");
     }
+
+    #[test]
+    fn timeout_stops_loops_and_recursion() {
+        let fib = "local function fib(n) if n < 2 then return n end return fib(n - 1) + fib(n - 2) end\n";
+        for body in ["while true do end", "print(fib(60))"] {
+            let src = format!("{fib}print('start')\n{body}\n");
+            assert_times_out(&["--lang", "luau", "--timeout=300", "-e", src.as_str()], "lumen-luau");
+        }
+    }
+}
+
+/// The run stops at its `--timeout=300`: status 124, what it printed before, the CLI's message,
+/// all well within the time a run without the limit would take.
+#[cfg(any(feature = "luau", feature = "gdscript"))]
+fn assert_times_out(args: &[&str], prog: &str) {
+    let started = std::time::Instant::now();
+    let r = run(args);
+    assert_eq!(r.code, Some(124), "{args:?}\nstdout: {}\nstderr: {}", r.out, r.err);
+    assert_eq!(r.out, "start\n", "{args:?}");
+    assert!(
+        r.err.contains(&format!("{prog}: script timed out after 300 ms")),
+        "{args:?}: {}",
+        r.err
+    );
+    assert!(started.elapsed() < Duration::from_secs(5), "{args:?} took {:?}", started.elapsed());
+}
+
+#[cfg(feature = "gdscript")]
+mod gdscript {
+    use super::*;
+
+    #[test]
+    fn timeout_stops_loops_and_recursion() {
+        let fib = "func fib(n):\n\tif n < 2:\n\t\treturn n\n\treturn fib(n - 1) + fib(n - 2)\n";
+        let bodies = [
+            ("timeout-spin.gd", "\tvar i = 0\n\twhile true:\n\t\ti += 1\n"),
+            ("timeout-fib.gd", "\tprint(fib(60))\n"),
+        ];
+        for (name, body) in bodies {
+            let f = script(name, &format!("{fib}\nfunc main():\n\tprint(\"start\")\n{body}"));
+            assert_times_out(&["--timeout=300", path(&f)], "lumen-gdscript");
+        }
+    }
 }
 
 #[test]
