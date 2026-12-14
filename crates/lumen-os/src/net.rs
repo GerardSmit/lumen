@@ -16,6 +16,23 @@ pub struct TcpCancellation(std::sync::Arc<std::sync::Mutex<TcpCancellationState>
 struct TcpCancellationState {
     cancelled: bool,
     socket: Option<std::net::TcpStream>,
+    /// The attached socket's own handle: Windows' `shutdown` never wakes a `recv` blocked on
+    /// it, so cancelling also aborts the I/O pending on that handle (not on the clone).
+    #[cfg(windows)]
+    handle: usize,
+}
+
+#[cfg(windows)]
+fn abort_pending_io(handle: usize) {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CancelIoEx(file: *mut core::ffi::c_void, overlapped: *mut core::ffi::c_void) -> i32;
+    }
+    // SAFETY: cancels I/O on a socket handle that stays attached (open) while the lock is held;
+    // a null OVERLAPPED cancels every request on it.
+    unsafe {
+        CancelIoEx(handle as *mut core::ffi::c_void, core::ptr::null_mut());
+    }
 }
 
 impl TcpCancellation {
@@ -32,6 +49,11 @@ impl TcpCancellation {
             return Err(std::io::ErrorKind::Interrupted.into());
         }
         state.socket = Some(socket.try_clone()?);
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawSocket;
+            state.handle = socket.as_raw_socket() as usize;
+        }
         Ok(())
     }
 
@@ -40,6 +62,8 @@ impl TcpCancellation {
         state.cancelled = true;
         if let Some(socket) = state.socket.take() {
             let _ = socket.shutdown(std::net::Shutdown::Both);
+            #[cfg(windows)]
+            abort_pending_io(state.handle);
         }
     }
 
