@@ -45,7 +45,12 @@ jobs:
         run: cargo test -Zbuild-std --target x86_64-unknown-linux-gnu -p lumen-js --lib realm_cleanup
       - name: Build lumen-cli with the system allocator under ASan
         run: cargo build -Zbuild-std --target x86_64-unknown-linux-gnu -p lumen-cli --features system-allocator
+      # Memory errors only: the CLI exits without tearing its runtime down (as Node does), so a
+      # leak check would see the live engine, whose NaN-boxed references LeakSanitizer cannot
+      # follow. The realm cleanup and WASM steps above check leaks after a real teardown.
       - name: Smoke-run the ASan build
+        env:
+          ASAN_OPTIONS: detect_leaks=0:detect_stack_use_after_return=1
         run: |
           bin=target/x86_64-unknown-linux-gnu/debug/lumen-cli
           "$bin" -e 'JSON.parse(JSON.stringify({a:[1,2,{b:3}]})); new RegExp("(a|b)+c").test("ababc"); WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0]))'
@@ -75,8 +80,11 @@ jobs:
           restore-keys: fuzz-corpus-${{ matrix.target }}-
       - name: Symbolize sanitizer reports
         run: echo "ASAN_SYMBOLIZER_PATH=$(ls /usr/lib/llvm-*/bin/llvm-symbolizer | sort -V | tail -1)" >> "$GITHUB_ENV"
+      # Leaks are checked once, at exit, after the harness has dropped its engine: libFuzzer's
+      # per-input check runs while the long-lived engine is alive, and LeakSanitizer cannot see
+      # the NaN-boxed references its properties hold, so it would report every string they name.
       - name: Fuzz ${{ matrix.target }}
-        run: cargo +nightly fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.target }} -- -max_total_time=300 -timeout=10 -rss_limit_mb=4096
+        run: cargo +nightly fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.target }} -- -max_total_time=300 -timeout=10 -rss_limit_mb=4096 -detect_leaks=0
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

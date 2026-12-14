@@ -1205,35 +1205,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
-name = "lumen"
-version = "0.1.3"
-dependencies = [
- "lumen-bind",
- "lumen-codegen",
- "lumen-common",
- "lumen-crypto",
- "lumen-os",
-]
-
-[[package]]
-name = "lumen-aot"
-version = "0.1.3"
-dependencies = [
- "lumen",
- "lumen-aot-macros",
- "lumen-codegen",
- "lumen-common",
-]
-
-[[package]]
-name = "lumen-aot-macros"
-version = "0.1.3"
-dependencies = [
- "lumen",
- "lumen-common",
-]
-
-[[package]]
 name = "lumen-bind"
 version = "0.1.3"
 dependencies = [
@@ -1249,9 +1220,9 @@ version = "0.1.3"
 name = "lumen-codegen"
 version = "0.1.3"
 dependencies = [
+ "libc",
  "lumen-common",
  "lumen-os",
- "object",
 ]
 
 [[package]]
@@ -1286,6 +1257,7 @@ dependencies = [
  "sha1",
  "sha2",
  "sha3",
+ "simdutf8",
  "sm3",
  "subtle",
  "tiny-skia-path",
@@ -1325,11 +1297,11 @@ name = "lumen-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
- "lumen",
  "lumen-common",
  "lumen-html",
  "lumen-html-image",
  "lumen-html-text",
+ "lumen-js",
  "lumen-runtime",
 ]
 
@@ -1339,9 +1311,9 @@ version = "0.1.3"
 dependencies = [
  "getrandom 0.2.17",
  "js-sys",
- "lumen",
  "lumen-bind",
  "lumen-common",
+ "lumen-js",
  "lumen-os",
  "urlpattern",
  "wasm-bindgen",
@@ -1372,13 +1344,13 @@ dependencies = [
 name = "lumen-html-js"
 version = "0.1.3"
 dependencies = [
- "lumen",
  "lumen-bind",
  "lumen-common",
  "lumen-host",
  "lumen-html",
  "lumen-html-image",
  "lumen-html-text",
+ "lumen-js",
  "lumen-timers",
  "tiny-skia",
 ]
@@ -1394,6 +1366,18 @@ dependencies = [
  "rustybuzz",
  "tiny-skia",
  "ttf-parser",
+]
+
+[[package]]
+name = "lumen-js"
+version = "0.1.3"
+dependencies = [
+ "lumen-bind",
+ "lumen-codegen",
+ "lumen-common",
+ "lumen-os",
+ "lumen-vm",
+ "web-time",
 ]
 
 [[package]]
@@ -1424,12 +1408,12 @@ dependencies = [
  "ghash",
  "k256",
  "libc",
- "lumen",
- "lumen-aot",
  "lumen-bind",
+ "lumen-codegen",
  "lumen-common",
  "lumen-crypto",
  "lumen-host",
+ "lumen-js",
  "lumen-os",
  "lumen-tls",
  "num-bigint-dig",
@@ -1465,14 +1449,13 @@ dependencies = [
 name = "lumen-runtime"
 version = "0.1.3"
 dependencies = [
- "lumen",
- "lumen-aot",
  "lumen-bind",
  "lumen-common",
  "lumen-host",
  "lumen-html",
  "lumen-html-js",
  "lumen-html-text",
+ "lumen-js",
  "lumen-node",
  "lumen-os",
  "lumen-timers",
@@ -1484,10 +1467,10 @@ dependencies = [
 name = "lumen-timers"
 version = "0.1.3"
 dependencies = [
- "lumen",
  "lumen-bind",
  "lumen-common",
  "lumen-host",
+ "lumen-js",
 ]
 
 [[package]]
@@ -1502,16 +1485,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "lumen-vm"
+version = "0.1.3"
+dependencies = [
+ "lumen-codegen",
+ "lumen-common",
+ "lumen-os",
+ "web-time",
+]
+
+[[package]]
 name = "lumen-web"
 version = "0.1.3"
 dependencies = [
  "js-sys",
- "lumen",
- "lumen-aot",
  "lumen-bind",
  "lumen-codegen",
  "lumen-common",
  "lumen-host",
+ "lumen-js",
  "lumen-os",
  "lumen-tls",
  "wasm-bindgen",
@@ -1521,9 +1513,8 @@ dependencies = [
 name = "lumen-webstreams"
 version = "0.1.3"
 dependencies = [
- "lumen",
- "lumen-aot",
  "lumen-host",
+ "lumen-js",
 ]
 
 [[package]]
@@ -1652,9 +1643,6 @@ version = "0.36.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "62948e14d923ea95ea2c7c86c71013138b66525b86bdc08d2dcc262bdb497b87"
 dependencies = [
- "crc32fast",
- "hashbrown 0.15.5",
- "indexmap",
  "memchr",
 ]
 

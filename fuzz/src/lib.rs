@@ -14,9 +14,27 @@ const STACK_BYTES: usize = 256 * 1024 * 1024;
 
 type Job = Box<dyn FnOnce() + Send>;
 
+extern "C" {
+    fn atexit(callback: extern "C" fn()) -> i32;
+}
+
+/// Drop the worker's engine and runtime before the process exits. LeakSanitizer's exit-time
+/// check (registered earlier, so it runs after this) cannot see the NaN-boxed references a live
+/// engine's properties hold, so it would report every string they name; once the engine is
+/// gone, whatever is still allocated really leaked.
+extern "C" fn release_engines() {
+    on_worker(|| {
+        drop(ENGINE.with(|slot| slot.borrow_mut().take()));
+        #[cfg(feature = "runtime")]
+        drop(RUNTIME.with(|slot| slot.borrow_mut().take()));
+    });
+}
+
 fn worker() -> &'static Mutex<Sender<Job>> {
     static WORKER: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
     WORKER.get_or_init(|| {
+        // SAFETY: registers a plain `extern "C"` function, once.
+        unsafe { atexit(release_engines) };
         let (tx, rx) = channel::<Job>();
         std::thread::Builder::new()
             .name("lumen-fuzz".into())
