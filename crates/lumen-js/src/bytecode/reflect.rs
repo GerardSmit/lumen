@@ -349,6 +349,21 @@ pub(crate) fn install(i: &mut Interp) {
     i.extra_protos.insert(OWN_PROPS,properties);
 }
 
+/// Cut the outgoing edges of a dying realm's `arguments` / `caller` getters. Legacy closures
+/// reach them through shared entry blocks, whose references the collector does not count (see
+/// [`LegacyFnProps`]): while the realm lives it keeps the getters anyway, but once it is gone
+/// they would look externally held and, through their prototype, pin `Function.prototype`, the
+/// intrinsics behind it and every closure reachable from those, which hold the blocks in turn.
+/// As leaves they no longer keep anything alive.
+pub(crate) fn release_getters(protos: &crate::fasthash::FastMap<&'static str, Gc>) {
+    for key in [ARGUMENTS_GETTER, CALLER_GETTER] {
+        if let Some(getter) = protos.get(key) {
+            let proto = getter.borrow_mut().proto.take();
+            drop(proto);
+        }
+    }
+}
+
 /// The own `arguments` / `caller` properties of a legacy function (see [`is_legacy`]), in
 /// V8's order (they go between `name` and `prototype`). `None` before [`install`] (a function
 /// made that early falls back to `Interp::get_member_recv`'s computed read).
@@ -387,6 +402,14 @@ impl LegacyFnCache {
 }
 
 impl Interp {
+    /// [`release_getters`] for every realm of this interpreter, which is going away.
+    pub(crate) fn release_realm_getters(&self) {
+        release_getters(&self.extra_protos);
+        for realm in self.realms.values() {
+            release_getters(&realm.extra_protos);
+        }
+    }
+
     /// The shared map for a closure of the legacy function `func` whose template is `base` (the
     /// non-eager `fn_map`, holding the accessor placeholders), with its inferred `name` when one
     /// is given and the function has none. The flag says whether the name was applied. `None`

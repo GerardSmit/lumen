@@ -167,11 +167,17 @@ impl JsCollect<'_> {
             }
             let b = o.borrow();
             let keys: Vec<Rc<str>> = b.props.iter().take(4).map(|(k, _)| k).collect();
+            let name = b
+                .props
+                .get("name")
+                .filter(|p| !p.accessor())
+                .and_then(|p| match p.value() { Value::Str(n) => Some(format!("{n:?}")), _ => None });
             eprintln!(
-                "[gc-dump] root identity={:#x} strong={} internal={} props={keys:?}",
+                "[gc-dump] root identity={:#x} strong={} internal={} props={keys:?}{}",
                 Gc::as_ptr(o) as usize,
                 Gc::strong_count(o),
                 o.gc_refs(),
+                name.map(|n| format!(" name={n}")).unwrap_or_default(),
             );
             shown += 1;
         });
@@ -492,6 +498,7 @@ impl CollectHost<Object> for JsCollect<'_> {
                     if let Some(ef) = &r.eval_fn {
                         interp.eval_realm_fns.remove(&(Gc::as_ptr(ef) as usize));
                     }
+                    crate::bytecode::reflect::release_getters(&r.extra_protos);
                     self.dead_realms.push(r);
                 }
             }

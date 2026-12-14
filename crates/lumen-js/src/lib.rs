@@ -512,6 +512,7 @@ thread_local! {
 impl Drop for Engine {
     fn drop(&mut self) {
         self.interp.cpuprof_flush_on_drop();
+        self.interp.release_realm_getters();
         let last = LIVE_ENGINES
             .try_with(|n| {
                 n.set(n.get().saturating_sub(1));
