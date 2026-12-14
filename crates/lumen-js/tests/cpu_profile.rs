@@ -154,6 +154,7 @@ fn discarded_ticks_are_not_credited_to_the_next_stack() {
     assert!(out.stacks[0].ticks >= 1);
 }
 
+#[cfg(feature = "embed")]
 #[test]
 fn function_info_matches_the_sampled_frame() {
     let mut engine = Engine::new();

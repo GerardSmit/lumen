@@ -605,6 +605,9 @@ impl MemFs {
 
     /// Opens `path` without touching the path-resolution rules for the caller: the shared core of
     /// `open` and the whole-file helpers.
+    // `O_NOFOLLOW` / `O_DIRECTORY` are zero where the platform has no such flag (Windows); each
+    // test checks that first.
+    #[allow(clippy::bad_bit_mask)]
     fn open_in(fs: &mut Fs, path: &str, flags: i32, mode: u32) -> R<i32> {
         let acc = flags & 3;
         let follow = O_NOFOLLOW == 0 || flags & O_NOFOLLOW == 0;

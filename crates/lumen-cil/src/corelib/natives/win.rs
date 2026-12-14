@@ -45,7 +45,10 @@ fn fd_of(handle: isize) -> Option<isize> {
 /// `p` points at a NUL-terminated UTF-16 string.
 unsafe fn wide_string(p: usize) -> String {
     let mut units = Vec::new();
-    while p != 0 {
+    if p == 0 {
+        return String::new();
+    }
+    loop {
         let u = mem::read::<u16>(p + units.len() * 2);
         if u == 0 {
             break;
