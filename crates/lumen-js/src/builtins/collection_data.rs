@@ -226,9 +226,8 @@ impl CollectionData {
     /// A native DOMString-set lookup using the same seeded hash as JS Set.
     #[cfg(feature = "embed")]
     pub(crate) fn contains_string(&self, key: &str) -> bool {
-        let mut hash = FxHasher::default();
-        hash.write(key.as_bytes());
-        table!(&self.store, t => t.0.find(hash.finish(), |stored| {
+        let hash = str_key_hash(lumen_vm::string::StrCore::hash_of(key.as_bytes()));
+        table!(&self.store, t => t.0.find(hash, |stored| {
             matches!(&*stored.get(), Value::Str(value) if value.as_str() == key)
         }).is_some())
     }
@@ -279,10 +278,16 @@ impl FromIterator<(Value, Value)> for CollectionData {
     }
 }
 
+/// A string key's table hash from its cached (seeded) string hash, spread over the probe and
+/// tag bits.
+#[inline]
+fn str_key_hash(cached: u32) -> u64 {
+    u64::from(cached).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
 fn key_hash(key: &Value) -> u64 {
     if let Value::Str(v) = key {
-        // The string caches its (seeded) hash; spread its 32 bits over the probe and tag bits.
-        return u64::from(v.cached_hash()).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        return str_key_hash(v.cached_hash());
     }
     // Seeded (see `fasthash`), so scripts cannot precompute colliding keys. Keys of different
     // types may share a hash input; `same_key` tells them apart.
