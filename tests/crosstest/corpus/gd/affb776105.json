@@ -1,0 +1,95 @@
+{
+  "signature": {
+    "lang": "gd",
+    "configs": [
+      "default",
+      "eager",
+      "jit0",
+      "splice"
+    ],
+    "kind": "crash: >> SCRIPT ERROR at PROG:# on FN(): Invalid call to function '<anonymous lambda>' in base 'GDScript'. Expected # argument(s)."
+  },
+  "id": "affb776105",
+  "count": 2,
+  "origin": {
+    "seed": 3001195,
+    "lang": "gd"
+  },
+  "diverging": {
+    "default": {
+      "env": {},
+      "status": "crash",
+      "kind": "crash",
+      "stdout": [
+        "0",
+        "1000000"
+      ],
+      "stderr": ">> SCRIPT ERROR at PROG:# on FN(): Invalid call to function '<anonymous lambda>' in base 'GDScript'. Expected # argument(s)."
+    },
+    "eager": {
+      "env": {
+        "LUMEN_VM_JIT": "eager"
+      },
+      "status": "crash",
+      "kind": "crash",
+      "stdout": [
+        "0",
+        "1000000"
+      ],
+      "stderr": ">> SCRIPT ERROR at PROG:# on FN(): Invalid call to function '<anonymous lambda>' in base 'GDScript'. Expected # argument(s)."
+    },
+    "jit0": {
+      "env": {
+        "LUMEN_VM_JIT": "0"
+      },
+      "status": "crash",
+      "kind": "crash",
+      "stdout": [
+        "0",
+        "1000000"
+      ],
+      "stderr": ">> SCRIPT ERROR at PROG:# on FN(): Invalid call to function '<anonymous lambda>' in base 'GDScript'. Expected # argument(s)."
+    },
+    "splice": {
+      "env": {
+        "LUMEN_VM_JIT": "eager",
+        "LUMEN_VM_JIT_SPLICE": "1"
+      },
+      "status": "crash",
+      "kind": "crash",
+      "stdout": [
+        "0",
+        "1000000"
+      ],
+      "stderr": ">> SCRIPT ERROR at PROG:# on FN(): Invalid call to function '<anonymous lambda>' in base 'GDScript'. Expected # argument(s)."
+    }
+  },
+  "reference": {
+    "runtime": "Godot 4.8.stable.official.6b1d9928d",
+    "command": [
+      "Godot_v4.8-stable_win64_console.exe",
+      "--headless",
+      "--script",
+      "scripts/crosstest/godot_main.gd",
+      "--",
+      "<file>"
+    ],
+    "stdout": [
+      "0",
+      "1000000",
+      "999997",
+      "999994",
+      "999991"
+    ]
+  },
+  "lumen": {
+    "binary": "lumen-cli.exe",
+    "version": "lumen 0.1.3",
+    "binary_mtime": "2026-12-14T13:38:30",
+    "git_commit": "f5345987a18c32a2122d2d0512254a842b355c12 (dirty tree)",
+    "git_branch": "luau/engine"
+  },
+  "first_config": "default",
+  "repro": "python3 -B scripts/crosstest/crosstest.py repro tests/crosstest/corpus/gd/affb776105.gd",
+  "updated": "2026-12-14T15:25:25"
+}
