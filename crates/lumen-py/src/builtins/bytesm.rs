@@ -1100,29 +1100,7 @@ impl ByteMethods {
         #[default(8)]
         tabsize: i32,
     ) -> R<Value> {
-        let ts = tabsize as i64;
-        let mut out = Vec::new();
-        let mut col = 0i64;
-        for &c in slf.0.d.iter() {
-            match c {
-                b'\t' => {
-                    if ts > 0 {
-                        let n = ts - (col % ts);
-                        it.check_bytes_len(out.len() + n as usize)?;
-                        out.extend(std::iter::repeat_n(b' ', n as usize));
-                        col += n;
-                    }
-                }
-                b'\n' | b'\r' => {
-                    out.push(c);
-                    col = 0;
-                }
-                c => {
-                    out.push(c);
-                    col += 1;
-                }
-            }
-        }
+        let out = lumen_common::text::expand_tabs_bytes(&slf.0.d, tabsize as i64, |n| it.check_bytes_len(n))?;
         Ok(slf.0.wrap(out))
     }
 
