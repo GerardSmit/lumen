@@ -2201,7 +2201,12 @@ fn run_vm_frames<const ONE: bool>(
                     unsafe { stack.reload() };
                     return Ok(VmStep::Done(Value::Undefined));
                 }
-            } else if ONE && i.tco_ok && tail_nest_exceeded(i) && stack[at - 1].is_callable() {
+            } else if ONE
+                && i.tco_ok
+                && tail_nest_exceeded(i)
+                && stack[at - 1].is_callable()
+                && !shared::in_direct_frame(i)
+            {
                 // Native code's generic call-out (no frame to release here): an ordinary call
                 // while shallow; past `TAIL_NEST` the call is handed to the caller's trampoline
                 // (the pushed `undefined` is what the following `Return` returns), so unbounded
