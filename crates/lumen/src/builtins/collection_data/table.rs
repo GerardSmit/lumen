@@ -42,12 +42,15 @@ pub(super) trait Entry {
     }
 }
 
+// 8-aligned like on 64-bit hosts: i686 aligns `u64` to 4.
+#[cfg_attr(target_pointer_width = "32", repr(align(8)))]
 pub(super) struct PairEntry {
     key: PackedValue,
     value: PackedValue,
     hash: u32,
 }
 
+#[cfg_attr(target_pointer_width = "32", repr(align(8)))]
 pub(super) struct KeyEntry {
     key: PackedValue,
     hash: u32,

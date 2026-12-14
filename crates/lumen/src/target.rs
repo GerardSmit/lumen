@@ -155,6 +155,8 @@ pub fn host() -> TargetSpec {
         (Arch::Wasm32, Abi::Wasm, 32)
     } else if cfg!(target_arch = "arm") {
         (Arch::Arm32, Abi::Aapcs32, 32)
+    } else if cfg!(target_arch = "x86") {
+        (Arch::X86, Abi::SysV32, 32)
     } else {
         panic!("AOT target description is unsupported on this architecture")
     };

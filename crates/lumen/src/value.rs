@@ -614,12 +614,14 @@ fn grow_values(out: &mut Vec<Value>) {
 ///
 /// 64-bit hosts use `repr(u8)`, which puts a `Bool` at byte 1. 32-bit hosts use `repr(C, u8)`,
 /// whose payload union is aligned like `f64` (8), so 4-byte handles also sit at byte 8 (and a
-/// `Bool` with them) instead of at their own alignment, byte 4. JIT code then addresses every
-/// payload at `VALUE_PAYLOAD` on both widths. Bytes 12..16 of a handle are padding: read a
-/// handle pointer-wide.
+/// `Bool` with them) instead of at their own alignment, byte 4. i686 aligns `f64` to 4 only, so
+/// there a `u64` tag fills bytes 0..8 instead and the union again starts at 8. Word-level code
+/// and the JIT then address every payload at `VALUE_PAYLOAD` on both widths. Bytes 12..16 of a
+/// handle are padding: read a handle pointer-wide.
 #[derive(Default)]
 #[cfg_attr(target_pointer_width = "64", repr(u8))]
-#[cfg_attr(not(target_pointer_width = "64"), repr(C, u8))]
+#[cfg_attr(all(target_pointer_width = "32", not(target_arch = "x86")), repr(C, u8))]
+#[cfg_attr(target_arch = "x86", repr(C, u64, align(8)))]
 pub enum Value {
     #[default]
     Undefined = 0,

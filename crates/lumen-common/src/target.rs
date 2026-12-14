@@ -88,6 +88,8 @@ pub enum Arch {
     Wasm32 = 3,
     /// 32-bit ARM: the interpreter only, never native code.
     Arm32 = 4,
+    /// 32-bit x86: the interpreter only, never native code.
+    X86 = 5,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -98,6 +100,8 @@ pub enum Abi {
     Win64 = 4,
     Wasm = 5,
     Aapcs32 = 6,
+    /// The i386 System V ABI.
+    SysV32 = 7,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -174,6 +178,7 @@ impl TargetSpec {
             }
             Arch::Wasm32 => self.pointer_width == 32 && self.abi == Abi::Wasm,
             Arch::Arm32 => self.pointer_width == 32 && self.abi == Abi::Aapcs32,
+            Arch::X86 => self.pointer_width == 32 && self.abi == Abi::SysV32,
         };
         if !valid {
             return Err("inconsistent architecture, ABI or pointer width");
@@ -184,7 +189,7 @@ impl TargetSpec {
         let allowed = match self.arch {
             Arch::Aarch64 => aarch64::ALL,
             Arch::X86_64 => x64::ALL,
-            Arch::Wasm32 | Arch::Arm32 => 0,
+            Arch::Wasm32 | Arch::Arm32 | Arch::X86 => 0,
         };
         if self.features & !allowed != 0 {
             return Err("unknown CPU features for architecture");
@@ -252,6 +257,7 @@ impl TargetSpec {
             4 => Abi::Win64,
             5 => Abi::Wasm,
             6 => Abi::Aapcs32,
+            7 => Abi::SysV32,
             _ => return Err("unknown ABI"),
         };
         let spec = Self {
@@ -263,6 +269,7 @@ impl TargetSpec {
                 2 => Arch::X86_64,
                 3 => Arch::Wasm32,
                 4 => Arch::Arm32,
+                5 => Arch::X86,
                 _ => return Err("unknown architecture"),
             },
             abi,
