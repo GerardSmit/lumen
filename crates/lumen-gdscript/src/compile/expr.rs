@@ -88,10 +88,8 @@ impl Compiler<'_> {
             }
             ExprKind::Array(items) => {
                 let first = self.f().top;
-                for it in items {
-                    let r = self.alloc();
-                    self.expr_to(it, r)?;
-                }
+                let regs: Vec<u8> = items.iter().map(|_| self.alloc()).collect();
+                self.operands_to(&items.iter().collect::<Vec<_>>(), &regs)?;
                 self.f().b.ext(ext::NEWARRAY, dst, first, 0);
                 self.f().b.aux(items.len() as u32);
                 Ok(TypeSpec::Builtin(vt::ARRAY))
@@ -108,11 +106,10 @@ impl Compiler<'_> {
                             seen.push((kv, k.line));
                         }
                     }
-                    let rk = self.alloc();
-                    self.expr_to(k, rk)?;
-                    let rv = self.alloc();
-                    self.expr_to(v, rv)?;
                 }
+                let flat: Vec<&Expr> = items.iter().flat_map(|(k, v)| [k, v]).collect();
+                let regs: Vec<u8> = flat.iter().map(|_| self.alloc()).collect();
+                self.operands_to(&flat, &regs)?;
                 self.f().b.ext(ext::NEWDICT, dst, first, 0);
                 self.f().b.aux(items.len() as u32);
                 Ok(TypeSpec::Builtin(vt::DICTIONARY))
@@ -558,7 +555,9 @@ impl Compiler<'_> {
         let scalar = |v: Option<Value>| v.is_some_and(|v| !matches!(v, Value::Array(_) | Value::Dict(_)));
         let constant = scalar(self.const_eval(a, false)) && scalar(self.const_eval(b, false));
         let assign = std::mem::take(&mut self.assign_op);
-        let (ra, ta) = self.expr(a)?;
+        // A bare member on the left is read after the right operand (see `operands_to`).
+        let late_a = self.member_operand(a) && !self.member_operand(b);
+        let (ra, mut ta) = if late_a { (self.alloc(), ta0.clone()) } else { self.expr(a)? };
         let kop = match op {
             BinOp::Add => Some(Op::AddK),
             BinOp::Sub => Some(Op::SubK),
@@ -583,6 +582,9 @@ impl Compiler<'_> {
             Some((_, t)) => (0, t.clone()),
             None => self.expr(b)?,
         };
+        if late_a {
+            ta = self.expr_to(a, ra)?;
+        }
         self.check_operands(op, &ta, &tb, line, constant, assign);
         if let (Some(kop), Some((k, _))) = (kop, &kb) {
             self.f().b.abc(kop, dst, ra, *k);
@@ -677,12 +679,38 @@ impl Compiler<'_> {
 
     /// Arguments into consecutive registers from `first`; returns their static types.
     fn args_to(&mut self, args: &[Expr]) -> CResult<Vec<TypeSpec>> {
-        let mut ts = Vec::with_capacity(args.len());
-        for a in args {
-            let r = self.alloc();
-            ts.push(self.expr_to(a, r)?);
+        let regs: Vec<u8> = args.iter().map(|_| self.alloc()).collect();
+        self.operands_to(&args.iter().collect::<Vec<_>>(), &regs)
+    }
+
+    /// Evaluate `items` into `regs` as Godot does: a bare member variable of `self` (without a
+    /// getter) is an address the operation reads when it runs, so it is read after the other
+    /// operands, seeing what their calls assigned to it.
+    fn operands_to(&mut self, items: &[&Expr], regs: &[u8]) -> CResult<Vec<TypeSpec>> {
+        let late: Vec<bool> = items.iter().map(|e| self.member_operand(e)).collect();
+        let mut ts = vec![TypeSpec::Variant; items.len()];
+        for pass in [false, true] {
+            for (i, e) in items.iter().enumerate() {
+                if late[i] == pass {
+                    ts[i] = self.expr_to(e, regs[i])?;
+                }
+            }
         }
         Ok(ts)
+    }
+
+    /// Whether `e` names a member variable of `self` that has no getter (see `operands_to`).
+    fn member_operand(&mut self, e: &Expr) -> bool {
+        let ExprKind::Ident(n) = &e.kind else { return false };
+        let f = self.f();
+        if f.is_static || f.static_init || f.is_lambda || f.locals.iter().any(|l| &*l.name == n.as_ref() && !l.pending) {
+            return false;
+        }
+        let cid = self.f().class;
+        let obj = self.classes[cid].obj.clone();
+        // SAFETY: classes are not mutably borrowed while compiling.
+        let k = unsafe { class_ref(&obj) };
+        k.field_map.get(n.as_ref()).and_then(|&i| k.fields.get(i as usize)).is_some_and(|fi| fi.getter.is_none())
     }
 
     fn call(&mut self, callee: &Expr, args: &[Expr], dst: u8, line: Line) -> CResult<TypeSpec> {

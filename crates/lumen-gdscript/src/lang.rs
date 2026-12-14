@@ -1158,8 +1158,11 @@ impl Lang for Runtime {
                     ObjKind::Instance(i) => Some(class_key(&i.class)),
                     _ => None,
                 },
-                Value::Class(g) => Some(class_key(g) ^ 1),
-                Value::Host(_) | Value::Nil => None,
+                // The cache keeps a bare pointer, so only functions the class itself holds: `new`
+                // and the other class natives are made per lookup.
+                // SAFETY: classes are immutable once built.
+                Value::Class(g) if unsafe { class_ref(g) }.methods.contains_key(n) => Some(class_key(g) ^ 1),
+                Value::Class(_) | Value::Host(_) | Value::Nil => None,
                 v => Some(builtin_key(v)),
             };
             if let Some(key) = key {
