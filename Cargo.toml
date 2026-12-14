@@ -95,6 +95,9 @@ opt-level = 1
 inherits = "fast"
 debug-assertions = true
 overflow-checks = true
+# Workaround: rustc 1.100.1's LLVM segfaults in InjectTLIMappings during thin-local LTO of the
+# lumen-cli binary on Linux; plain per-codegen-unit optimization builds it.
+lto = "off"
 
 # Size-focused release build for shipping (mobile, WASM, embedders): `--profile release-small`.
 # Everything is optimized for size except the engine core (`lumen`: interpreter, VM, builtins),
