@@ -1326,7 +1326,9 @@ fn method_candidate<L: Lang>(p: &Proto<L>) -> bool {
     } else {
         16 + 3 * calls
     };
-    work + memory >= budget + 2 * helpers
+    // Even a leaf helper crosses the module boundary. A full runtime
+    // helper also synchronizes the frame and is counted twice above.
+    work + memory >= budget + 3 * helpers
 }
 
 /// The compiler emits the whole prototype, including code outside the hot
