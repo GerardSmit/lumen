@@ -42,10 +42,6 @@ impl Input {
     pub fn len(&self) -> usize {
         self.buf.len()
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.buf.is_empty()
-    }
 }
 
 const MEMO_INITIAL: usize = 32;

@@ -3,7 +3,7 @@
 //! own, `Str`, an error type and `foo`/`new`; `xxlimited` adds the buffer interface and
 //! `xxlimited_35` adds `Null` and `roj`.
 
-use super::testextm::{del_attr, demo_optional, get_attr, set_attr, str_subclass, AttrDict, Example, HasAttrs};
+use super::testextm::{del_attr, get_attr, set_attr, str_subclass, AttrDict, Example, HasAttrs};
 use crate::bind::{type_object, This, KwArgs};
 use crate::builtins::memview::view_of_store;
 use crate::builtins::native::{new_type, with_opaque};

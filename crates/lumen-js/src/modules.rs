@@ -108,10 +108,6 @@ impl<T> SettingsModuleMap<T> {
         match key.module_type() { None=>bucket.javascript.take(),Some(kind)=>bucket.typed.remove(kind) }.map(|(_,value)|value)
     }
     pub(crate) fn values(&self)->impl Iterator<Item=&T> { self.for_settings(self.settings) }
-    #[cfg(feature = "compiler")]
-    pub(crate) fn iter(&self)->impl Iterator<Item=(&ModuleKey,&T)> {
-        self.maps.get(&self.settings).into_iter().flat_map(|urls|urls.values()).flat_map(ModuleBucket::entries).map(|(key,value)|(key,value))
-    }
     pub(crate) fn len(&self)->usize { self.values().count() }
     #[cfg(test)]
     pub(crate) fn clear(&mut self) { self.maps.remove(&self.settings); }

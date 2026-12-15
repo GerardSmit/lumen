@@ -427,7 +427,7 @@ macro_rules! slots16 {
 
 macro_rules! forward_row {
     ($hi:literal [$($lo:literal)*]) => {
-        [$(forward_entry::<$hi, $lo> as usize as u64),*]
+        [$(forward_entry::<$hi, $lo> as *const () as u64),*]
     };
 }
 
@@ -665,7 +665,7 @@ macro_rules! slots8 {
 /// The addresses of the entries of callback pool `$fam`, made from entry function `$f`.
 macro_rules! pool {
     ($f:ident, $fam:literal [$($n:literal)*]) => {
-        vec![$($f::<$fam, $n> as usize as u64),*]
+        vec![$($f::<$fam, $n> as *const () as u64),*]
     };
 }
 

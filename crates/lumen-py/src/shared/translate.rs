@@ -1377,7 +1377,6 @@ impl Tr<'_> {
                 self.ext(IMPORT_STAR, m, 0, 0);
                 self.pop();
             }
-            ref o => return Err(format!("op {o:?} is not translated")),
         }
         Ok(false)
     }

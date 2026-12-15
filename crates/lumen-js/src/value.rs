@@ -15,7 +15,7 @@ use std::sync::Arc;
 pub type Gc = lumen_vm::heap::Gc<Object>;
 /// A non-owning [`Gc`]: upgrades while the object is alive.
 pub type WeakGc = lumen_vm::heap::WeakGc<Object>;
-/// The object box: the 8-byte header (strong, weak with [`FN_PAIR_FLAG`], borrow state)
+/// The object box: the 8-byte header (strong, weak with [`lumen_vm::heap::WEAK_FLAG`], borrow state)
 /// followed by the [`Object`]. It doubles as the object's cell (`borrow` / `borrow_mut`).
 pub type ObjCell = lumen_vm::heap::GcBox<Object>;
 use ObjCell as GcBox;
@@ -28,7 +28,7 @@ pub(crate) const GC_VALUE_OFFSET: usize = ObjCell::VALUE_OFFSET;
 /// Byte offset from the stored handle word to the strong count (a `u32`; the JIT's inline
 /// retain / release: a handle whose count stays above zero needs nothing else).
 pub(crate) const GC_STRONG_OFFSET: usize = ObjCell::STRONG_OFFSET;
-/// The weak count's offset (a `u16` carrying [`FN_PAIR_FLAG`]; the JIT's inline release
+/// The weak count's offset (a `u16` carrying [`lumen_vm::heap::WEAK_FLAG`]; the JIT's inline release
 /// checks it).
 pub(crate) const GC_WEAK_OFFSET: usize = ObjCell::WEAK_OFFSET;
 /// The borrow state's offset (a `u16`: 0 free, [`BORROW_MUT`] mutably borrowed, else the
@@ -57,10 +57,6 @@ fn gc_alloc(state: &GcState, obj: Object, class: heap::SlotClass) -> Gc {
         Gc::from_raw(p)
     }
 }
-
-/// The weak word's payload flag ([`lumen_vm::heap::WEAK_FLAG`]): the box is one half of a
-/// function / fresh-`.prototype` pair (see [`mark_fn_proto_pair`]).
-pub(crate) const FN_PAIR_FLAG: u16 = lumen_vm::heap::WEAK_FLAG;
 
 /// Flag a function object `f` and its freshly made `.prototype` `p` (whose `constructor` is
 /// `f`) as a pair the reference count can free without the cycle collector: when either drops
@@ -142,7 +138,7 @@ pub type NativeClosure = dyn Fn(&mut Interp, Value, &[Value]) -> Result<Value, V
 // The store-forwarding-friendly `Value` word helpers (see `lumen_vm::value`).
 #[cfg(feature = "embed")]
 pub(crate) use lumen_vm::value::from_words as value_from_words;
-pub(crate) use lumen_vm::value::{push as push_value, take_words as take_value_words};
+pub(crate) use lumen_vm::value::push as push_value;
 
 /// The engine value. A primitive representation with fixed discriminants gives it a *defined*
 /// layout: tag byte at offset 0, payload at offset 8. Tags 0..=4 are the trivially-copyable
@@ -1816,15 +1812,6 @@ impl Property {
             self.packed.as_num()
         }
     }
-    /// The object this data property holds, as [`Gc::as_ptr`] gives it (no clone).
-    #[inline]
-    pub(crate) fn obj_ptr(&self) -> Option<*const ObjCell> {
-        if self.accessor() {
-            return None;
-        }
-        self.packed.obj_ptr()
-    }
-
     /// Whether this data property holds exactly the object `g` (no clone).
     #[inline]
     pub(crate) fn holds_obj(&self, g: &Gc) -> bool {
@@ -1916,8 +1903,7 @@ impl Property {
 pub(crate) mod gc_edges;
 mod heap;
 pub(crate) mod memwalk;
-/// The widest inline slot class (see [`Props::fast_template`]).
-pub(crate) use heap::{CLASS_NAMES as SLOT_CLASS_NAMES, INLINE_PROPS_WIDE};
+pub(crate) use heap::CLASS_NAMES as SLOT_CLASS_NAMES;
 mod props;
 pub(crate) use props::FnMaps;
 pub use props::Props;
@@ -1927,8 +1913,9 @@ pub(crate) use props::{bump_proto_epoch, fn_key, proto_epoch, shape_table_census
 pub(crate) fn shape_count() -> usize {
     shape_table_census().shapes
 }
-pub(crate) use props::{MIRROR_ALL_I32, MIRROR_HOLE, MIRROR_OK, jit_props_layout};
-pub(crate) use props::{intern_key, jit_shared_shape, key_value, proto_epoch_addr};
+#[cfg(feature = "jit")]
+pub(crate) use props::{MIRROR_ALL_I32, MIRROR_HOLE, MIRROR_OK, jit_props_layout, jit_shared_shape, proto_epoch_addr};
+pub(crate) use props::{intern_key, key_value};
 
 /// A canonical array-index property key (`"0"`, `"42"` — decimal, no leading zeros, fits u32).
 #[inline(always)]
@@ -1962,8 +1949,10 @@ pub fn set_builtin(obj: &Gc, key: &str, value: Value) {
 // ----- layout facts for the JIT's inline reads (`bytecode::shared::emit::layout`) ------------
 
 /// Byte offset of a [`Property`]'s NaN-boxed value word.
+#[cfg(feature = "jit")]
 pub(crate) const PROPERTY_PACKED_OFFSET: usize = std::mem::offset_of!(Property, packed);
 /// Byte offset of a [`Property`]'s flag / accessor-pointer word.
+#[cfg(feature = "jit")]
 pub(crate) const PROPERTY_META_OFFSET: usize = std::mem::offset_of!(Property, meta);
 
 /// An Array's own `length` data property (writable, non-enumerable, non-configurable).

@@ -2492,6 +2492,7 @@ impl RasterizerCache {
         }
     }
 
+    #[cfg(test)]
     fn cached_blocks(&self) -> usize {
         self.locked(|entries| entries.len())
     }

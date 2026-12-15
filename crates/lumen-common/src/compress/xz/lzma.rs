@@ -16,19 +16,6 @@ pub(super) trait ByteSrc {
     fn next(&mut self) -> Option<u8>;
 }
 
-struct SliceSrc<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
-
-impl ByteSrc for SliceSrc<'_> {
-    fn next(&mut self) -> Option<u8> {
-        let b = *self.data.get(self.pos)?;
-        self.pos += 1;
-        Some(b)
-    }
-}
-
 /// Reads first from the bytes kept from a failed attempt, then from the caller's input (which it
 /// also appends to the kept bytes, so a retry sees them again).
 struct Lazy<'a> {

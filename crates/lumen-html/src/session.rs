@@ -1999,7 +1999,6 @@ impl RenderSession {
             _=>false,
         } {return Ok(());}
         let first_arrival = previous.is_none() && image.is_some();
-        let replaced = previous.is_some() && image.is_some();
         match (at,image) {
             (Ok(at),Some(image))=>self.node_bitmaps[at]=(node,image,metadata),
             (Ok(at),None)=>{self.node_bitmaps.remove(at);},

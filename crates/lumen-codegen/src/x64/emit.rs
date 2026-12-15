@@ -420,7 +420,7 @@ impl<'a> Emitter<'a> {
                     Err(_) => &[],
                 };
                 self.save_regs(saves, true);
-                self.inst(inst, bi)?;
+                self.inst(inst)?;
                 self.save_regs(saves, false);
             }
         }
@@ -570,7 +570,7 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn inst(&mut self, inst: &MInst, bi: usize) -> Result<(), String> {
+    fn inst(&mut self, inst: &MInst) -> Result<(), String> {
         if let MInst::Store {
             kind,
             src,

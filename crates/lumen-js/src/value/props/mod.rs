@@ -14,7 +14,9 @@ mod shapes;
 mod tests;
 pub(in crate::value) use shapes::{Shape, ShapeTable, array_length_shape};
 pub(crate) use shapes::{bump_proto_epoch, fn_key, proto_epoch, shape_table_census};
-pub(crate) use shapes::{intern_key, jit_shared_shape, key_value, proto_epoch_addr};
+pub(crate) use shapes::{intern_key, key_value};
+#[cfg(feature = "jit")]
+pub(crate) use shapes::{jit_shared_shape, proto_epoch_addr};
 /// Sizes for a heap census (`LUMEN_HEAP_CENSUS`): entries used / reserved, how many of them are
 /// named (shape-keyed), whether a dense sidecar exists, and whether the shape is owned by this
 /// object alone (its key list is then per-object memory).
@@ -126,6 +128,7 @@ pub(super) use lumen_vm::table::NO_SLOT;
 /// Byte offsets the JIT's inline element / `length` reads rely on (`bytecode::shared::emit::layout`):
 /// `offset_of!` facts plus one measured `Rc<Shape>` distance (std's `Rc` layout is not public). `props_*` are relative to the `Props`, `dense_*` / `packed_*` to
 /// the `DenseBuffers` the sidecar word points at, `classic_*` to its boxed classic storage.
+#[cfg(feature = "jit")]
 pub(crate) struct PropsLayout {
     /// `EntryVec` pointer / `u32` length / `u32` capacity (capacity 0 with a length = shared,
     /// read-only block).
@@ -178,6 +181,7 @@ const _: () = {
 };
 
 /// See [`PropsLayout`]. `None` when the `Rc<Shape>` probe is inconclusive.
+#[cfg(feature = "jit")]
 pub(crate) fn jit_props_layout() -> Option<PropsLayout> {
     use std::mem::offset_of;
     // Measure handle word → `len_slot` on a real one-key shape whose `length` sits at slot 0.

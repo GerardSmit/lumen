@@ -4019,6 +4019,7 @@ fn bin_cmp(
 }
 
 impl Chunk {
+    #[cfg(test)]
     pub(crate) fn jit_ops(&self) -> &[Op] {
         &self.ops
     }
@@ -4369,6 +4370,7 @@ impl Chunk {
 
     /// Where free name cache `c` resolves, for native code: `Some(false)` a scope binding,
     /// `Some(true)` a global-object property, `None` not cached.
+    #[cfg(feature = "jit")]
     pub(crate) fn name_site_kind(&self, c: u32) -> Option<bool> {
         let ic = self.name_caches.get(c as usize)?.get();
         if ic.env != 0 {
@@ -4377,29 +4379,6 @@ impl Chunk {
         self.name_path_kind(c)
     }
 
-    /// The global object's entry slot free name cache `c` resolves to from `env`, while the
-    /// resolution still holds and the entry is a data property.
-    pub(crate) fn name_global_slot(&self, i: &Interp, env: &Env, c: u32) -> Option<usize> {
-        let ic = self.name_caches.get(c as usize)?.get();
-        let raw = Rc::as_ptr(env) as usize;
-        if ic.env == raw | 1 {
-            if env.try_borrow().ok()?.vars.generation() != ic.gen {
-                return None;
-            }
-            if !i.ordinary_get_ptr(Gc::as_ptr(&i.global) as usize) {
-                return None;
-            }
-            let g = i.global.try_borrow().ok()?;
-            if !matches!(g.exotic, crate::value::Exotic::None)
-                || g.props.shape() != (ic.binding >> 32) as u32
-                || g.props.entry_at(ic.binding as u32 as usize)?.accessor()
-            {
-                return None;
-            }
-            return Some(ic.binding as u32 as usize);
-        }
-        self.name_path_global(i, env, c)
-    }
     /// (pops, pushes) of the op at `pc`, for the static stack-depth analysis. `None` = an op the
     /// analysis can't account for.
     pub(crate) fn jit_stack_effect(&self, pc: usize) -> Option<(usize, usize)> {

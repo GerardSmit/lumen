@@ -83,14 +83,6 @@ impl SfntWriter {
         Ok(aligned)
     }
 
-    pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
-        &mut self.out
-    }
-
-    pub(crate) fn bytes(&self) -> &[u8] {
-        &self.out
-    }
-
     pub(crate) fn into_bytes(self) -> Vec<u8> {
         self.out
     }

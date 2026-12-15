@@ -25,6 +25,7 @@ pub type Report = fn(&Fault) -> i32;
 
 static REPORT: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(any(unix, windows))]
 fn report(f: &Fault) -> i32 {
     match REPORT.load(Ordering::Relaxed) {
         0 => 134,
@@ -52,24 +53,24 @@ mod imp {
     use super::{report, Fault};
 
     #[repr(C)]
-    struct ExceptionRecord {
-        code: u32,
+    pub(super) struct ExceptionRecord {
+        pub(super) code: u32,
         flags: u32,
         record: *mut ExceptionRecord,
         address: *mut u8,
         number_parameters: u32,
-        information: [usize; 15],
+        pub(super) information: [usize; 15],
     }
 
     #[repr(C)]
-    struct ExceptionPointers {
-        record: *mut ExceptionRecord,
+    pub(super) struct ExceptionPointers {
+        pub(super) record: *mut ExceptionRecord,
         context: *mut u8,
     }
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn AddVectoredExceptionHandler(first: u32, handler: unsafe extern "system" fn(*mut ExceptionPointers) -> i32) -> *mut u8;
+        pub(super) fn AddVectoredExceptionHandler(first: u32, handler: unsafe extern "system" fn(*mut ExceptionPointers) -> i32) -> *mut u8;
         fn ExitProcess(code: u32) -> !;
     }
 
@@ -179,29 +180,14 @@ mod tests {
     fn a_fault_an_earlier_handler_resolves_never_reaches_the_hook() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static PAGE: AtomicUsize = AtomicUsize::new(0);
-        #[repr(C)]
-        struct Record {
-            code: u32,
-            flags: u32,
-            record: usize,
-            address: usize,
-            n: u32,
-            info: [usize; 15],
-        }
-        #[repr(C)]
-        struct Pointers {
-            record: *mut Record,
-            context: usize,
-        }
         #[link(name = "kernel32")]
         extern "system" {
-            fn VirtualAlloc(addr: usize, len: usize, kind: u32, protect: u32) -> usize;
-            fn AddVectoredExceptionHandler(first: u32, handler: unsafe extern "system" fn(*mut Pointers) -> i32) -> usize;
+            fn VirtualAlloc(addr: *mut u8, len: usize, kind: u32, protect: u32) -> *mut u8;
         }
-        unsafe extern "system" fn resolve(p: *mut Pointers) -> i32 {
+        unsafe extern "system" fn resolve(p: *mut imp::ExceptionPointers) -> i32 {
             let r = &*(*p).record;
-            if r.code == 0xC000_0005 && r.info[1] == PAGE.load(Ordering::SeqCst) {
-                VirtualAlloc(r.info[1], 4096, 0x1000, 0x04);
+            if r.code == 0xC000_0005 && r.information[1] == PAGE.load(Ordering::SeqCst) {
+                VirtualAlloc(r.information[1] as *mut u8, 4096, 0x1000, 0x04);
                 return -1;
             }
             0
@@ -211,12 +197,12 @@ mod tests {
         }
         assert!(install_fatal_hook(exits));
         unsafe {
-            let page = VirtualAlloc(0, 4096, 0x2000, 0x01);
-            assert_ne!(page, 0);
-            PAGE.store(page, Ordering::SeqCst);
-            AddVectoredExceptionHandler(1, resolve);
-            std::ptr::write_volatile(page as *mut u8, 7);
-            assert_eq!(std::ptr::read_volatile(page as *const u8), 7);
+            let page = VirtualAlloc(std::ptr::null_mut(), 4096, 0x2000, 0x01);
+            assert!(!page.is_null());
+            PAGE.store(page as usize, Ordering::SeqCst);
+            imp::AddVectoredExceptionHandler(1, resolve);
+            std::ptr::write_volatile(page, 7);
+            assert_eq!(std::ptr::read_volatile(page), 7);
         }
     }
 }

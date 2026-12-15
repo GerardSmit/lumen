@@ -207,6 +207,7 @@ fn function_text_and_stack_agree_across_miss_and_hit_and_share_the_source() {
     assert_eq!(via_str.replace("/app.js:", "/iife.js:"), parsed);
 }
 
+#[cfg(unix)]
 fn run_mapped(path: &std::path::Path, cached: Option<&[u8]>) -> (String, Option<Vec<u8>>) {
     let source = lumen_js::ScriptSource::map_file(path).unwrap();
     assert!(source.is_mapped());

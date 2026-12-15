@@ -519,7 +519,7 @@ mod tests {
             Err(CastError::TooLarge)
         );
         assert_eq!(
-            v.cast(None, (usize::MAX / 4 + 1), ByteOrder::Little, Some(vec![(usize::MAX / 8 + 1)])),
+            v.cast(None, usize::MAX / 4 + 1, ByteOrder::Little, Some(vec![(usize::MAX / 8 + 1)])),
             Err(CastError::SizeMismatch)
         );
         let strided = v.slice(0, 0, 2, 4);

@@ -160,12 +160,9 @@ fn main() {
 
     let mut generated = String::new();
     let external = feature("PY_STDLIB_EXTERNAL");
-    writeln!(
-        generated,
-        "pub const EXTERNAL_DIR: &str = {:?};",
-        lib.display().to_string()
-    )
-    .unwrap();
+    if external {
+        writeln!(generated, "pub const EXTERNAL_DIR: &str = {:?};", lib.display().to_string()).unwrap();
+    }
 
     let mut files = Vec::new();
     if !external {
@@ -254,8 +251,9 @@ fn main() {
             unstripped.join(", ")
         );
     }
+    // Shown by `cargo build -vv`.
     println!(
-        "cargo:warning=lumen-py stdlib: {} files, {} source bytes, {} after stripping, {} embedded bytes; {} unchanged: {}",
+        "lumen-py stdlib: {} files, {} source bytes, {} after stripping, {} embedded bytes; {} unchanged: {}",
         files.len(),
         raw_total,
         stripped_total,

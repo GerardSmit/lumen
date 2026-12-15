@@ -1186,7 +1186,7 @@ pub(crate) fn prop_put_num(fb: &mut FunctionBuilder, prop: IrValue, n: IrValue) 
 }
 
 /// The address of data entry `slot` (a `PTR` entry number) of the object at `gc` (a live `Gc`
-/// box address), validated like `Chunk::name_global_slot`: not borrowed at all (the address is
+/// box address), validated as a cached global name is: not borrowed at all (the address is
 /// written through), an ordinary plain object whose shape id is `shape` (I32), the entry in
 /// bounds and not an accessor. Misses on anything else.
 pub(crate) fn gc_data_entry(

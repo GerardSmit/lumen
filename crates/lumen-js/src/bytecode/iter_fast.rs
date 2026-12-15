@@ -77,13 +77,11 @@ pub(crate) struct IterProof {
     arr: RefCell<Option<Proof>>,
     /// Map, Set.
     coll: [RefCell<Option<Proof>>; 2],
-    /// `Array.prototype.push` (see [`array_push_ok`]).
-    push: RefCell<Option<Proof>>,
 }
 
 impl IterProof {
-    fn caches(&self) -> [&RefCell<Option<Proof>>; 4] {
-        [&self.arr, &self.coll[0], &self.coll[1], &self.push]
+    fn caches(&self) -> [&RefCell<Option<Proof>>; 3] {
+        [&self.arr, &self.coll[0], &self.coll[1]]
     }
 
     pub(crate) fn count_intrinsic_edges(&self, visit: &mut dyn FnMut(&Gc)) {
@@ -187,62 +185,6 @@ fn array_ok_slow(i: &Interp, o: &Gc, shape: u32) -> bool {
         shape,
     );
     true
-}
-
-/// Whether `o.push` reads the intrinsic `Array.prototype.push`: `o` is a plain Array whose
-/// prototype is `Array.prototype`, it has no own `push`, and `Array.prototype`'s own data
-/// property `push` holds `push`. The proof is memoized like the iteration protectors (its
-/// `ip`/`next` half repeats the `push` slot, since there is no second object to watch).
-#[inline]
-pub(crate) fn array_push_ok(i: &Interp, o: &Gc, push: crate::value::NativeFn) -> bool {
-    // SAFETY: a pure read; nothing below can borrow mutably.
-    let shape = {
-        let Ok(b) = (unsafe { o.try_borrow_unguarded() }) else {
-            return false;
-        };
-        if !matches!(b.exotic, Exotic::Array)
-            || !b.ic_plain.get()
-            || !matches!(&b.proto, Some(p) if Gc::ptr_eq(p, &i.array_proto))
-        {
-            return false;
-        }
-        b.props.shape()
-    };
-    if let Some(p) = &*i.lang.iter_proof.push.borrow() {
-        if p.holds(&i.array_proto, shape) {
-            return true;
-        }
-    }
-    array_push_ok_slow(i, o, shape, push)
-}
-
-#[cold]
-fn array_push_ok_slow(i: &Interp, o: &Gc, shape: u32, push: crate::value::NativeFn) -> bool {
-    if o.borrow().props.slot_of("push").is_some() {
-        return false;
-    }
-    let ap = i.array_proto.clone();
-    let f = match ap.borrow().props.get("push") {
-        Some(p) if !p.accessor() => match p.value() {
-            Value::Obj(f) => f,
-            _ => return false,
-        },
-        _ => return false,
-    };
-    let native = matches!(f.borrow().call, crate::value::Callable::Native(fp) if fp as usize == push as usize);
-    if native {
-        remember(
-            &i.lang.iter_proof.push,
-            ap.clone(),
-            ap,
-            "push",
-            "push",
-            f.clone(),
-            f,
-            shape,
-        );
-    }
-    native
 }
 
 fn iter_key(i: &Interp) -> Option<String> {

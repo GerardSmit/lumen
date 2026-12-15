@@ -672,6 +672,7 @@ pub mod containers {
     }
 
     #[op]
+    #[allow(non_snake_case)]
     fn _check_tuple_item_is_NULL(it: &mut Interp, obj: &Value, i: i64) -> R<i64> {
         let obj = nonnull(it, obj)?;
         let t = tuple_items(it, obj)?;

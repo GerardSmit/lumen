@@ -159,7 +159,7 @@ impl Io {
     }
 
     /// Whether a reactor registration exists.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn is_registered(&self) -> bool {
         lock(&self.registration).is_some()
     }

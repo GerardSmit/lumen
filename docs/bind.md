@@ -937,8 +937,6 @@ error when neither applies.
 ```rust
 #[lumen_bind::module(name = "units")]
 pub mod units {
-    use super::*;
-
     #[class]
     pub struct Meters(f64);
 
@@ -1082,8 +1080,6 @@ Hosts that store instances type-erased find the base part through `Class::view`,
 ```rust
 #[lumen_bind::module(name = "family")]
 pub mod family {
-    use super::*;
-
     #[class]
     pub struct Base {
         n: f64,
@@ -1209,8 +1205,6 @@ The names the options use are the hosts' `NAME` constants: `js`, `py`, `luau`.
 ```rust
 #[lumen_bind::module(name = "optouts")]
 pub mod optouts {
-    use super::*;
-
     #[op(name = "Verbatim")]
     pub fn verbatim() -> &'static str {
         "verbatim"

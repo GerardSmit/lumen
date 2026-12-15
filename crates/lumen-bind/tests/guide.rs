@@ -6,7 +6,7 @@ use lumen_js::embed::{js_name, Ctx, JsHost, OpError, SyncFn, Value};
 use lumen_js::{Completion, Engine};
 use lumen_bind::{BigInt, Callback, Data, FnItem, Index, Methods, NativeError, NativeResult, ParamKind, State};
 use lumen_luau::bind::{install_module, Multi};
-use lumen_luau::{LResult, LuauCtx, Runtime};
+use lumen_luau::{LuauCtx, Runtime};
 use lumen_py::bind::args::py_name;
 use lumen_py::Interp;
 
@@ -591,8 +591,6 @@ assert(string.find(err2, "invalid argument #1 to 'scale' (Point expected, got ta
 
 #[lumen_bind::module(name = "units")]
 pub mod units {
-    use super::*;
-
     #[class]
     pub struct Meters(f64);
 
@@ -732,8 +730,6 @@ assert(typeof a.hash() === "number");
 
 #[lumen_bind::module(name = "optouts")]
 pub mod optouts {
-    use super::*;
-
     #[op(name = "Verbatim")]
     pub fn verbatim() -> &'static str {
         "verbatim"
@@ -1062,8 +1058,6 @@ assert(extras.map_sync == nil and extras.py_call == nil)
 
 #[lumen_bind::module(name = "family")]
 pub mod family {
-    use super::*;
-
     #[class]
     pub struct Base {
         n: f64,

@@ -217,6 +217,7 @@ pub(super) unsafe extern "C" fn new_leaf(lang: *mut u8, proto: *const u8, pc: u3
 /// `ExtStore::leaf` of `ext::STORE_NAME`: a free-name write that hits the chunk's name cache (a
 /// live mutable binding, or a writable data property of the global object); anything else
 /// declines with the value still in its register.
+#[cfg(feature = "jit")]
 pub(super) unsafe extern "C" fn store_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
     let l = &*(lang as *const JsLang);
     let p = &*(proto as *const lumen_vm::bytecode::Proto<JsLang>);

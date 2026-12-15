@@ -275,16 +275,8 @@ impl Chunk {
         }
     }
 
-    /// [`NamePath::global_slot`] of cache `cache`'s path.
-    pub(crate) fn name_path_global(&self, interp: &Interp, env: &Env, cache: u32) -> Option<usize> {
-        self.name_paths
-            .get(cache as usize)?
-            .borrow()
-            .as_ref()?
-            .global_slot(interp, env)
-    }
-
     /// Whether cache `cache` holds a path, and whether it ends at the global object.
+    #[cfg(feature = "jit")]
     pub(crate) fn name_path_kind(&self, cache: u32) -> Option<bool> {
         let paths = self.name_paths.get(cache as usize)?.borrow();
         Some(matches!(paths.as_ref()?.holder, Holder::Global { .. }))

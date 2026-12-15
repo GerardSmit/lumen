@@ -145,8 +145,6 @@ fn first_filter(prog: &[Inst], multiline: bool) -> FirstFilter {
         match &prog[pc] {
             Inst::Save(_)
             | Inst::ClearCaps(..)
-            | Inst::Save(_)
-            | Inst::ClearCaps(..)
             | Inst::SetMark(_)
             | Inst::AssertEnd
             | Inst::AssertEndText

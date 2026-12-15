@@ -87,13 +87,6 @@ pub fn attr_opt(it: &mut Interp, v: &Value, name: &str) -> R<Option<Value>> {
     }
 }
 
-pub fn flag(it: &mut Interp, v: Option<&Value>, default: bool) -> R<bool> {
-    match v {
-        None => Ok(default),
-        Some(v) => it.truthy(v),
-    }
-}
-
 /// An argument that must be a `str` without NUL characters (a clinic `const char *`).
 pub fn str_arg(it: &mut Interp, v: Option<&Value>, default: &str, func: &str, arg: &str) -> R<String> {
     let Some(v) = v else { return Ok(default.to_string()) };

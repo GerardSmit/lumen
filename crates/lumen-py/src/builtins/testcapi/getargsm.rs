@@ -12,7 +12,6 @@ use crate::object::*;
 use crate::pyint::BigInt;
 use crate::vm::Interp;
 
-const CONV_UNICODE: &str = "(unicode conversion error)";
 const SIZE_CLEAN: &str = "PY_SSIZE_T_CLEAN macro must be defined for '#' formats";
 
 /// What one format unit reads and writes.

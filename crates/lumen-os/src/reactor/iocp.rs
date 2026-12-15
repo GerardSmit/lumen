@@ -93,8 +93,6 @@ extern "system" {
     ) -> i32;
     fn PostQueuedCompletionStatus(port: Handle, bytes: u32, key: usize, overlapped: *mut c_void) -> i32;
     fn CloseHandle(h: Handle) -> i32;
-    fn LoadLibraryA(name: *const u8) -> Handle;
-    fn GetProcAddress(module: Handle, name: *const u8) -> *const c_void;
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -187,17 +185,12 @@ pub(super) struct IocpBackend {
 }
 
 fn resolve_notify() -> Option<NotifyFn> {
-    // SAFETY: loads a system DLL by a NUL-terminated name and looks up a NUL-terminated export.
+    // The library stays loaded for as long as the function may be called: forever.
+    let lib = std::mem::ManuallyDrop::new(crate::dynlib::DynLib::open("ws2_32.dll").ok()?);
+    let p = lib.symbol("ProcessSocketNotifications")?;
+    // SAFETY: the export has this signature on every Windows version that has it.
     unsafe {
-        let lib = LoadLibraryA(b"ws2_32.dll\0".as_ptr());
-        if lib == 0 {
-            return None;
-        }
-        let p = GetProcAddress(lib, b"ProcessSocketNotifications\0".as_ptr());
-        if p.is_null() {
-            return None;
-        }
-        Some(std::mem::transmute::<*const c_void, NotifyFn>(p))
+        Some(std::mem::transmute::<*mut c_void, NotifyFn>(p))
     }
 }
 

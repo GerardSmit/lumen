@@ -7,7 +7,7 @@ mod context;
 mod decimal;
 mod support;
 
-use crate::bind::{type_object, KwArgs, Py};
+use crate::bind::type_object;
 use crate::builtins::native::new_type;
 use crate::object::*;
 use crate::vm::{dict_set_str, Interp};

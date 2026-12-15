@@ -161,6 +161,7 @@ pub(super) fn shape_transition(parent: Option<&Rc<Shape>>, key: &str) -> Option<
 /// The shared shape with id `id` as its `Rc` handle word and key count, for compiled code that
 /// switches an object to it. The shape is pinned: the code embeds the handle, so the table must
 /// keep it for the heap's lifetime. `None` for an owned or reclaimed id.
+#[cfg(any(feature = "jit", test))]
 pub(crate) fn jit_shared_shape(id: u32) -> Option<(usize, u32)> {
     with_shapes(|t| {
         let s = t.tree.pin(id)?;
@@ -169,6 +170,7 @@ pub(crate) fn jit_shared_shape(id: u32) -> Option<(usize, u32)> {
 }
 
 /// The address of the creation-IC epoch (a `u32`, see [`PROTO_EPOCH`]), for compiled code.
+#[cfg(feature = "jit")]
 pub(crate) fn proto_epoch_addr() -> usize {
     PROTO_EPOCH.as_ptr() as usize
 }

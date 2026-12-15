@@ -501,13 +501,13 @@ mod tests {
     }
 
     fn check_forward_calls(make: MakeCall) {
-        let r = call_with(make, &Signature::new(vec![Type::I64, Type::I32, Type::I64], vec![Type::I64]), add3 as usize, &[40, (-3i32) as u32 as u64, 5]);
+        let r = call_with(make, &Signature::new(vec![Type::I64, Type::I32, Type::I64], vec![Type::I64]), add3 as *const () as usize, &[40, (-3i32) as u32 as u64, 5]);
         assert_eq!(r as i64, 42);
         let (f, d) = (Type::F64, Type::I64);
         let sig = Signature::new(vec![Type::I32, f, Type::F32, d, Type::I32, f, Type::I32, d, Type::F32, Type::I32], vec![f]);
         let args = [1, 2.5f64.to_bits(), 3.0f32.to_bits() as u64, 4, 5, 6.5f64.to_bits(), 7, 8, 9.0f32.to_bits() as u64, 10];
-        assert_eq!(f64::from_bits(call_with(make, &sig, mix as usize, &args)), 56.0);
-        let r = call_with(make, &Signature::new(vec![Type::F32], vec![Type::F32]), half as usize, &[5.0f32.to_bits() as u64]);
+        assert_eq!(f64::from_bits(call_with(make, &sig, mix as *const () as usize, &args)), 56.0);
+        let r = call_with(make, &Signature::new(vec![Type::F32], vec![Type::F32]), half as *const () as usize, &[5.0f32.to_bits() as u64]);
         assert_eq!(f32::from_bits(r as u32), 2.5);
     }
 
@@ -588,10 +588,10 @@ mod tests {
             return;
         }
         let s = std::ffi::CString::new("hello, ffi").unwrap();
-        let r = call_with(static_call_thunk, &Signature::new(vec![Type::I64], vec![Type::I64]), strlen as usize, &[s.as_ptr() as u64]);
+        let r = call_with(static_call_thunk, &Signature::new(vec![Type::I64], vec![Type::I64]), strlen as *const () as usize, &[s.as_ptr() as u64]);
         assert_eq!(r, 10);
         let sig = Signature::new(vec![Type::F64, Type::F64], vec![Type::F64]);
-        let r = call_with(static_call_thunk, &sig, pow as usize, &[2.0f64.to_bits(), 10.0f64.to_bits()]);
+        let r = call_with(static_call_thunk, &sig, pow as *const () as usize, &[2.0f64.to_bits(), 10.0f64.to_bits()]);
         assert_eq!(f64::from_bits(r), 1024.0);
     }
 
@@ -628,7 +628,7 @@ mod tests {
         let compare = static_callback_thunk(&Signature::new(vec![Type::I64, Type::I64], vec![Type::I32]), &calls as *const _ as u64, compare_ints).expect("callback");
         let mut items = [5i32, -3, 9, 1, 7, 2, 8];
         let args = [items.as_mut_ptr() as u64, items.len() as u64, 4, compare.entry()];
-        call_with(static_call_thunk, &Signature::new(vec![Type::I64; 4], Vec::new()), qsort as usize, &args);
+        call_with(static_call_thunk, &Signature::new(vec![Type::I64; 4], Vec::new()), qsort as *const () as usize, &args);
         assert_eq!(items, [-3, 1, 2, 5, 7, 8, 9]);
         assert!(calls.load(std::sync::atomic::Ordering::Relaxed) > 0);
     }
@@ -712,7 +712,7 @@ mod tests {
             v(18) as i64,
             v(19) as f32,
         );
-        let r = call_with(static_call_thunk, &Signature::new(params, vec![Type::F64]), many as usize, &args);
+        let r = call_with(static_call_thunk, &Signature::new(params, vec![Type::F64]), many as *const () as usize, &args);
         assert_eq!(f64::from_bits(r), expected);
     }
 

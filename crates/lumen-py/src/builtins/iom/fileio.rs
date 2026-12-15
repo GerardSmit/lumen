@@ -588,6 +588,7 @@ impl FileIO {
     }
 
     #[setter]
+    #[allow(non_snake_case)]
     fn set__finalizing(&mut self, v: bool) {
         self.finalizing = v;
     }

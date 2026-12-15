@@ -233,7 +233,7 @@ pub fn watch_dict(it: &mut Interp, id: i64, dict: &Value) -> R<()> {
     let Value::Obj(o) = dict else { return Err(it.value_error("Cannot watch non-dictionary")) };
     let Kind::Dict(cell) = &o.kind else { return Err(it.value_error("Cannot watch non-dictionary")) };
     let id = check(it, Domain::Dict, id)?;
-    let mut d = cell.borrow_mut();
+    let d = cell.borrow_mut();
     let addr = &*d as *const PyDict as usize;
     d.set_watch(d.watch() | (1 << id));
     drop(d);
@@ -252,7 +252,7 @@ pub fn unwatch_dict(it: &mut Interp, id: i64, dict: &Value) -> R<()> {
     let Value::Obj(o) = dict else { return Err(it.value_error("Cannot watch non-dictionary")) };
     let Kind::Dict(cell) = &o.kind else { return Err(it.value_error("Cannot watch non-dictionary")) };
     let id = check(it, Domain::Dict, id)?;
-    let mut d = cell.borrow_mut();
+    let d = cell.borrow_mut();
     d.set_watch(d.watch() & !(1 << id));
     Ok(())
 }

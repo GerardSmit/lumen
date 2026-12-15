@@ -223,6 +223,7 @@ mod native {
     }
 }
 
+#[cfg(target_arch = "arm")]
 fn same(ty: Type, a: u64, b: u64) -> bool {
     a == b
         || (ty == Type::F64 && f64::from_bits(a).is_nan() && f64::from_bits(b).is_nan())

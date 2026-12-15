@@ -834,6 +834,7 @@ fn die(message: &str) -> ! {
 /// descendants inherit, so a process listing with environments identifies them.
 mod leaks {
     use std::collections::HashSet;
+    #[cfg(unix)]
     use std::process::Command;
     use std::sync::Mutex;
 

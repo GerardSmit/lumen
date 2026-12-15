@@ -816,7 +816,7 @@ pub fn compile_native(path: &Path) -> Result<(Option<Vec<u8>>, Vec<(String, Stri
     use lumen_vm::bytecode::jit::aot;
     let bc = compile_file(path)?;
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-    let mut decoded = |rt: &mut Runtime| -> Result<Vec<_>, String> {
+    let decoded = |rt: &mut Runtime| -> Result<Vec<_>, String> {
         crate::cli::setup_project(rt, &dir);
         crate::bind::enter(rt);
         let (_, protos) = decode(rt, &bc)?;

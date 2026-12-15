@@ -2,7 +2,9 @@
 
 use std::cell::Cell;
 
-use lumen_vm::bytecode::jit::{CallSpec, ElemSpec, IcFieldSpec, PackFns, ExtJit, Int32Op, JitMode, JitSpec, RcSpec, Truth};
+#[cfg(feature = "jit")]
+use lumen_vm::bytecode::jit::{ElemSpec, IcFieldSpec, PackFns};
+use lumen_vm::bytecode::jit::{CallSpec, ExtJit, Int32Op, JitMode, JitSpec, RcSpec, Truth};
 use lumen_vm::bytecode::{
     ArithOp, CallOther, Callee, CmpOp, ExtCtx, ExtFlow, FrameEntry, Insn, Lang, NativeCall, NativeRet, Thread, VmError,
 };

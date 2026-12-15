@@ -3,7 +3,9 @@
 //! standing in for a foreign peer. All sockets bind port 0 on 127.0.0.1, so runs are parallel-safe.
 
 use std::cell::RefCell;
-use std::io::{Read, Write};
+#[cfg(unix)]
+use std::io::Read;
+use std::io::Write;
 use std::rc::Rc;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};

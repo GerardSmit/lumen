@@ -125,10 +125,6 @@ fn size_value(n: usize) -> Value {
     int_value(n as i128)
 }
 
-fn wide_units(cps: &[u32]) -> Vec<u8> {
-    cps.iter().flat_map(|c| c.to_le_bytes()).collect()
-}
-
 fn from_wide(it: &mut Interp, data: &[u8], size: i64) -> R<Value> {
     let units = data.len() / 4;
     let take = (size as usize).min(units);

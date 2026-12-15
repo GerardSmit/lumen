@@ -61,5 +61,5 @@ inherits = "release"
 opt-level = "s"
 strip = true
 
-[profile.release-small.package.lumen]
+[profile.release-small.package.lumen-js]
 opt-level = 3

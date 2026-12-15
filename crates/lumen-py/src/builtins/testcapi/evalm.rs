@@ -1,6 +1,7 @@
 //! `_testcapi` wrappers of the evaluation, frame, function, code, sys, run and import APIs
 //! (`eval.c`, `run.c`, `sys.c`, `import.c` and the matching parts of `_testcapimodule.c`).
 //! `None` stands for a `NULL` pointer.
+#![allow(non_snake_case)]
 
 use super::{bad_internal_call, builtin, call_builtin, system_error};
 use crate::builtins::funcs::{frame_globals, locals_value};

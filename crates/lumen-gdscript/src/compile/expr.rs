@@ -97,7 +97,7 @@ impl Compiler<'_> {
             ExprKind::Dict(items) => {
                 let mut seen: Vec<(Value, Line)> = Vec::new();
                 let first = self.f().top;
-                for (k, v) in items {
+                for (k, _) in items {
                     if let Some(kv) = self.const_eval(k, false) {
                         if let Some((_, l)) = seen.iter().find(|(x, _)| ops::key_eq(x, &kv)) {
                             let s = ops::stringify(self.rt, &kv);
