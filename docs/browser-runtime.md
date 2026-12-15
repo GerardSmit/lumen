@@ -99,6 +99,8 @@ session), and see the JIT with `jitStats()` and `enableVmJitLog()`
 limit automatic compilation to hot loops in functions without calls or unconditional
 interpreter exits. Use `setVmJit("traces")` to compile hot loop regions even when the
 surrounding method contains calls. Unsupported branches return to the interpreter.
+This mode also compiles frequently called arithmetic functions without loops or calls
+after at least 16,384 entries. Tiny getters stay interpreted.
 `lumen_vm::wasm_host::stats()` returns the number of loaded modules,
 the failure count and the last error. Failed compilations leave the interpreter available.
 

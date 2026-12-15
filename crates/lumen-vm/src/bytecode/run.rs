@@ -141,7 +141,7 @@ fn eager<L: Lang>(lang: &L) -> bool {
 
 /// Code words up to which an outermost frame without loop entries stays interpreted (not in
 /// `JitMode::Eager`).
-const SHORT_ENTRY: usize = 32;
+pub(super) const SHORT_ENTRY: usize = 32;
 
 #[inline(always)]
 fn entry_hook<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) -> bool {
@@ -153,7 +153,9 @@ fn entry_hook<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) -> bool {
         // The outermost frame of a thread (a call from native code) running a short function
         // without loop entries returns before native code would pay for its entry and exit;
         // calls it makes enter native code as usual. Eager (tests) always enters.
-        return th.frames.len() > 1 || p.tier.has_code.get() || p.code.len() > SHORT_ENTRY || eager(lang);
+        let mode = lang.jit_mode();
+        return mode != JitMode::Off
+            && (th.frames.len() > 1 || p.tier.has_code.get() || p.code.len() > SHORT_ENTRY || mode == JitMode::Eager);
     }
     if L::JIT.is_none() {
         hot_entry(lang, p);
@@ -243,15 +245,23 @@ pub(super) unsafe fn ret_move<L: Lang>(
 ) -> usize {
     let s = th.stack.as_mut_ptr();
     let count = if want < 0 { n } else { want as usize };
-    let moved = n.min(count);
-    for i in 0..moved {
-        if src + i != dst + i {
-            let v = ptr::replace(s.add(src + i), Default::default());
-            *s.add(dst + i) = v;
+    if count == 1 && n != 0 {
+        // The usual single result needs neither a move loop nor padding.
+        if src != dst {
+            let v = ptr::replace(s.add(src), Default::default());
+            step::put::<L>(s.add(dst), v);
         }
-    }
-    for i in moved..count {
-        *s.add(dst + i) = Default::default();
+    } else if count != 0 {
+        let moved = n.min(count);
+        if src != dst {
+            for i in 0..moved {
+                let v = ptr::replace(s.add(src + i), Default::default());
+                step::put::<L>(s.add(dst + i), v);
+            }
+        }
+        for i in moved..count {
+            step::put::<L>(s.add(dst + i), Default::default());
+        }
     }
     // Most frame slots are numbers, pointers or unused. As for register writes,
     // avoid dispatching through drop glue for each trivial value on return.
@@ -556,13 +566,9 @@ fn dispatch_loop<L: Lang>(
             // Return `$n` values from slot `$src` out of the innermost frame.
             macro_rules! ret {
                 ($src:expr, $n:expr) => {{
-                    let (f, count) = pop_return(lang, th, $src, $n);
+                    let (_, count) = pop_return(lang, th, $src, $n);
                     if th.frames.len() == stop {
-                        th.top = f.func as usize + count;
                         return Ok(Exit::Return(count));
-                    }
-                    if f.want < 0 {
-                        th.top = f.func as usize + count;
                     }
                     load!();
                 }};
@@ -792,64 +798,73 @@ fn dispatch_loop<L: Lang>(
                         }
                     }
                 }
-                while op >= EXT_BASE {
-                    let start = pc!() - 1;
-                    let len = L::ext_len(op, w).max(1);
-                    let insn = Insn {
-                        word: w,
-                        aux: if len > 1 { *ip } else { 0 },
-                        aux2: if len > 2 { *ip.add(1) } else { 0 },
-                        len: len as u8,
-                    };
-                    if L::EXT_FAST && L::ext_fast(&insn, regs, consts) {
-                        // Successful fast extensions always fall through. Run a chain
-                        // here, including a conditional branch after a predicate. For
-                        // any other core op, enter the match below with its word fetched.
-                        // A patched BREAK must be fetched again by the debugger path.
+                // Constants, moves and successful fast extensions all fall
+                // through. Consume arbitrary mixtures in order, then dispatch
+                // the already fetched word (including calls and all widths
+                // of arithmetic). A patched instruction always stops the run.
+                loop {
+                    if op >= EXT_BASE {
+                        let start = pc!() - 1;
+                        let len = L::ext_len(op, w).max(1);
+                        let insn = Insn {
+                            word: w,
+                            aux: if len > 1 { *ip } else { 0 },
+                            aux2: if len > 2 { *ip.add(1) } else { 0 },
+                            len: len as u8,
+                        };
+                        if !L::EXT_FAST || !lang.ext_fast_for(&insn, regs, consts) {
+                            save!(start + len);
+                            step::frame_entry(th);
+                            let cx = ExtCtx {
+                                proto: &*proto!(),
+                                closure: &*cl,
+                                base: base!(),
+                                pc: start,
+                                insn,
+                            };
+                            match tri!(lang.ext(th, cx)) {
+                                ExtFlow::Next => ip = code!().add(start + len),
+                                ExtFlow::Jump(t) => {
+                                    if !(*proto!()).is_start(t) {
+                                        tri!(Err(lang.vm_error(VmError::BadOp(op))));
+                                    }
+                                    ip = code!().add(t);
+                                }
+                                ExtFlow::Suspend { s, dst, want } => {
+                                    if !(th.yieldable && th.nest == 1) {
+                                        tri!(Err(lang.vm_error(VmError::YieldOutside)));
+                                    }
+                                    th.resume = Some((base!() + dst as usize, want));
+                                    return Ok(Exit::Suspend(s));
+                                }
+                            }
+                            reload!();
+                            continue 'dispatch;
+                        }
                         ip = ip.add(len - 1);
-                        w = *ip;
-                        op = op_of(w);
-                        if op == BREAK {
-                            continue 'dispatch;
-                        }
-                        ip = ip.add(1);
-                        if op == Op::JumpIf as u8 || op == Op::JumpIfNot as u8 {
-                            if truthy!(a_of(w)) == (op == Op::JumpIf as u8) {
-                                jump!(w);
-                            }
-                            continue 'dispatch;
-                        }
-                        continue;
+                    } else if op == Op::Move as u8 || op == Op::LoadK as u8 {
+                        let src = if op == Op::LoadK as u8 {
+                            consts.add((w >> 16) as usize)
+                        } else {
+                            regs.add(b_of(w)).cast_const()
+                        };
+                        step::copy_slot::<L>(regs.add(a_of(w)), src);
+                    } else {
+                        break;
                     }
-                    save!(start + len);
-                    step::frame_entry(th);
-                    let cx = ExtCtx {
-                        proto: &*proto!(),
-                        closure: &*cl,
-                        base: base!(),
-                        pc: start,
-                        insn,
-                    };
-                    match tri!(lang.ext(th, cx)) {
-                        ExtFlow::Next => ip = code!().add(start + len),
-                        ExtFlow::Jump(t) => {
-                            if !(*proto!()).is_start(t) {
-                                tri!(Err(lang.vm_error(VmError::BadOp(op))));
-                            }
-                            ip = code!().add(t);
-                        }
-                        ExtFlow::Suspend { s, dst, want } => {
-                            if !(th.yieldable && th.nest == 1) {
-                                tri!(Err(lang.vm_error(VmError::YieldOutside)));
-                            }
-                            th.resume = Some((base!() + dst as usize, want));
-                            return Ok(Exit::Suspend(s));
-                        }
+                    w = *ip;
+                    op = op_of(w);
+                    if op == BREAK {
+                        continue 'dispatch;
                     }
-                    reload!();
-                    continue 'dispatch;
+                    ip = ip.add(1);
+                    if op == Op::JumpIf as u8 || op == Op::JumpIfNot as u8 {
+                        if truthy!(a_of(w)) == (op == Op::JumpIf as u8) {
+                            jump!(w);
+                        }
+                        continue 'dispatch;
+                    }
                 }
-
 
                 match std::mem::transmute::<u8, Op>(op) {
                     Op::Nop | Op::Capture => {}
@@ -936,6 +951,9 @@ fn dispatch_loop<L: Lang>(
                         let (name, icc) = (&k!(ki), (*proto!()).ic(ic));
                         tri!(step::method(lang, th, &mut regs, a_of(w), b_of(w), name, icc, at!()));
                     }
+                    Op::AddI32 | Op::SubI32 | Op::MulI32 | Op::DivI32 | Op::RemI32 => {
+                        typed!(I32, int32, from_int32, step::arith_i32);
+                    }
                     Op::AddI64 | Op::SubI64 | Op::MulI64 | Op::DivI64 | Op::RemI64 => {
                         typed!(I64, int, from_int, step::arith_i64);
                     }
@@ -1001,38 +1019,8 @@ fn dispatch_loop<L: Lang>(
                     Op::JumpIfLe => cmp_jump!(CmpOp::Le),
                     Op::JumpIfGt => cmp_jump!(CmpOp::Gt),
                     Op::JumpIfGe => cmp_jump!(CmpOp::Ge),
-                    Op::LoadK | Op::Move | Op::Call
-                    | Op::AddI32 | Op::SubI32 | Op::MulI32 | Op::DivI32 | Op::RemI32 => {
-                        // Form mixed constant/register windows without redispatching
-                        // each argument, then enter a following call directly.
-                        // Copy in bytecode order (registers can overlap). Both ops
-                        // fall through, so verification guarantees another word.
-                        // A patched BREAK ends the run just like any other opcode.
-                        if op == Op::Move as u8 || op == Op::LoadK as u8 {
-                            loop {
-                                let src = if op_of(w) == Op::LoadK as u8 {
-                                    consts.add((w >> 16) as usize)
-                                } else {
-                                    regs.add(b_of(w)).cast_const()
-                                };
-                                set!(a_of(w), dup!(&*src));
-                                w = *ip;
-                                if op_of(w) != Op::Move as u8 && op_of(w) != Op::LoadK as u8 {
-                                    break;
-                                }
-                                ip = ip.add(1);
-                            }
-                            // Constants and copies frequently feed an integer
-                            // operation. A breakpoint ends this run as usual.
-                            if op_of(w) != Op::Call as u8 && !(Op::AddI32 as u8..=Op::RemI32 as u8).contains(&op_of(w)) {
-                                continue;
-                            }
-                            ip = ip.add(1);
-                        }
-                        if op_of(w) != Op::Call as u8 {
-                            typed!(I32, int32, from_int32, step::arith_i32);
-                            continue;
-                        }
+                    Op::LoadK | Op::Move => unreachable!("consumed in the fallthrough loop"),
+                    Op::Call => {
                         let (a, b) = (a_of(w), b_of(w));
                         let func = base!() + a;
                         let nargs = if b != 0 { b - 1 } else { th.top.saturating_sub(func + 1) };

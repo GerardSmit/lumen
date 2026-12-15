@@ -287,6 +287,15 @@ resumes normal dispatch at that instruction. Run
   the catch register }`); the frame depth is guarded by `exec::over_depth` and reentry by
   `exec::depth_ceiling`; `TierCounters::entry_due` / `backedge_due` run at frame entry and at
   `JumpBack` / `ForNLoop` / `ForGenLoop`.
+- **Interpreter dispatch** groups adjacent moves, constant loads and fast extension instructions.
+  The loop executes each instruction in order and still stops at individual breakpoints.
+  `Lang::ext_fast_for` gives the language access to runtime state. It defaults to `ext_fast`.
+  Declining an instruction must leave all state unchanged for the slow path.
+- **Virtual calls** can use `exec::VirtualCache` to cache resolved method handles across call
+  sites in one runtime. Each hit checks both the selector and receiver identity. If method
+  tables can change, include a version in the receiver key or clear the cache before changes.
+  The CIL adapter caches method IDs and whether the receiver needs unboxing. It reads the
+  current callable on every hit so host rebinding takes effect immediately.
 - **Performance** (toy language of `crates/lumen-vm/tests/support/toy.rs`, `cargo bench -p
   lumen-vm --bench bytecode --profile fast`, against `crates/lumen-js` at `--profile fast` with
   `LUMEN_NO_JIT=1` on the same programs, Windows x86-64): fib(30) 105 ms vs 225-231 ms; a 10M-turn
@@ -592,6 +601,11 @@ resumes normal dispatch at that instruction. Run
   for side exits. Up to two hot regions share the prototype's compilation budget.
   Trace entry is through the loop header only. An explicit native request can still
   compile the full function.
+- **Hot methods** in `JitMode::Traces` can also compile at function entry after 16,384 calls
+  on WebAssembly or 4,096 calls on native hosts. Eligible methods are at most 128 bytecode
+  words, contain enough inline arithmetic or comparisons to offset entry costs, and have
+  no cycles, script calls, or compulsory exits. The VM caches the decision per prototype.
+  The usual entry guards, debug traps and compilation budget also apply to these methods.
 - **Code variants** (`Proto::specialize` / `Proto::variant`, `kind_key`). One function can run as
   several specialised copies chosen by a small *context key* (`u128`) the language supplies:
   an instantiation's type arguments (CIL generics), the kinds of the arguments at a call site

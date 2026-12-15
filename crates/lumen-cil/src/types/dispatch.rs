@@ -286,6 +286,27 @@ impl TypeSystem {
 
     /// The method that runs when virtual method `decl` is called on an object of type `obj`.
     pub fn virtual_target(&mut self, obj: TypeId, decl: MethodId) -> Result<MethodId> {
+        self.resolve_virtual(obj, decl).map(|(target, _)| target)
+    }
+
+    /// Once built, dispatch tables and type IDs are stable for this type system.
+    /// Keep method IDs only. The runtime can replace a method's callable value.
+    #[inline]
+    pub(crate) fn cached_virtual(&self, obj: TypeId, decl: MethodId) -> Option<(MethodId, bool)> {
+        self.obj.virtuals.get(decl.0, obj)
+    }
+
+    pub(crate) fn resolve_virtual(&mut self, obj: TypeId, decl: MethodId) -> Result<(MethodId, bool)> {
+        if let Some(hit) = self.cached_virtual(obj, decl) {
+            return Ok(hit);
+        }
+        let target = self.lookup_virtual(obj, decl)?;
+        let unbox = self.is_value_type(self.method(target).owner) && self.is_value_type(obj);
+        self.obj.virtuals.insert(decl.0, obj, (target, unbox));
+        Ok((target, unbox))
+    }
+
+    fn lookup_virtual(&mut self, obj: TypeId, decl: MethodId) -> Result<MethodId> {
         self.ensure_dispatch(obj)?;
         let (owner, slot, name) = {
             let d = self.method(decl);
@@ -293,11 +314,13 @@ impl TypeSystem {
         };
         let slot = slot.ok_or_else(|| format!("{name} is not virtual"))? as usize;
         if self.ty(owner).kind == TypeKind::Interface {
-            let mapped: Vec<TypeId> = self.ty(obj).interface_map.iter().map(|(i, _)| *i).collect();
-            let found = match mapped.iter().position(|&i| i == owner) {
-                Some(k) => Some(k),
-                None => mapped.iter().position(|&i| self.variant_compatible(i, owner)),
-            };
+            // Exact implementations take priority over variant-compatible ones.
+            let found = self.ty(obj).interface_map.iter().position(|&(i, _)| i == owner).or_else(|| {
+                (0..self.ty(obj).interface_map.len()).find(|&k| {
+                    let i = self.ty(obj).interface_map[k].0;
+                    self.variant_compatible(i, owner)
+                })
+            });
             let td = self.ty(obj);
             let Some((_, v)) = found.map(|k| &td.interface_map[k]) else {
                 return Err(format!("{} does not implement {}", td.name, self.ty(owner).name));

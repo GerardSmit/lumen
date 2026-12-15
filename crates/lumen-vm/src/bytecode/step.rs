@@ -42,6 +42,22 @@ pub(super) unsafe fn put<L: Lang>(slot: *mut L::Value, v: L::Value) {
     }
 }
 
+/// Copy one register or constant. Keep the common case as a single bit copy
+/// without constructing an owned temporary or entering per-variant drop glue.
+/// The slots are valid and may be the same (self-move).
+#[inline(always)]
+pub(super) unsafe fn copy_slot<L: Lang>(dst: *mut L::Value, src: *const L::Value) {
+    if L::trivial(&*src) {
+        if L::trivial(&*dst) {
+            ptr::copy(src, dst, 1);
+        } else {
+            *dst = ptr::read(src);
+        }
+    } else {
+        put::<L>(dst, (*src).clone());
+    }
+}
+
 /// Before a slow hook: the frame's pc names the next instruction (stack walkers, positions) and
 /// everything above the frame is free for reentrant calls.
 #[inline(always)]

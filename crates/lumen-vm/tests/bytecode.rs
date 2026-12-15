@@ -1190,6 +1190,40 @@ fn fast_extensions_preserve_branches_fallback_and_breakpoints() {
 }
 
 #[test]
+fn interleaved_moves_extensions_and_typed_ops_stop_at_breakpoints() {
+    let mut b = Builder::<Toy>::new("mixed", 1, false);
+    let four = b.konst(num(4.0));
+    let owned = b.konst(s("owned"));
+    b.load_k(1, owned);
+    b.abc(Op::Move, 1, 1, 0);
+    b.abc(Op::Move, 0, 0, 0);
+    b.ext(EXT_ADDI, 0, 0, 1);
+    b.abc(Op::Move, 1, 0, 0);
+    b.ext(EXT_ADDI, 0, 0, 3);
+    b.load_k(2, four);
+    b.abc(Op::MulF64, 0, 0, 2);
+    b.abc(Op::Move, 2, 1, 0);
+    b.ext(EXT_JNIL, 2, 0, 0);
+    b.aux(12);
+    b.ext(EXT_ADDI, 0, 0, 2);
+    b.abc(Op::Return, 0, 4, 0);
+    let p = build(b);
+    let f = func(p.clone());
+    let mut toy = Toy::default();
+    let check = |toy: &mut Toy| {
+        assert_eq!(ok(toy, &f, &[num(2.0)]), [num(26.0), num(3.0), num(3.0)]);
+    };
+    check(&mut toy);
+    let stops = record_stops(&mut toy);
+    let pcs = [1, 3, 5, 6, 7, 9, 11, 12];
+    for pc in pcs {
+        assert!(debug::set_breakpoint(&p, pc));
+    }
+    check(&mut toy);
+    assert_eq!(*stops.borrow(), pcs);
+}
+
+#[test]
 fn extension_ops_run_and_jump() {
     // f(x): if x == nil then return -1 end; return x + 5 (EXT_ADDI); the aux word of EXT_JNIL is
     // the absolute pc of the nil branch.

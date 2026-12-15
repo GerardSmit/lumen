@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use cildec::{TableId, Token};
 
 use super::method_table::{flags, Shape, MIN_OBJECT_SIZE};
-use super::{FieldId, Prim, TypeDesc, TypeId, TypeKind, TypeSystem};
+use super::{FieldId, MethodId, Prim, TypeDesc, TypeId, TypeKind, TypeSystem};
 use crate::metadata::assembly::Result;
 use crate::metadata::{AsmId, SigType};
 
@@ -123,6 +123,7 @@ pub struct ObjState {
     known: HashMap<&'static str, TypeId>,
     arrays: HashMap<(TypeId, u32), TypeId>,
     pub(super) casts: RefCell<HashMap<(TypeId, TypeId), bool>>,
+    pub(super) virtuals: lumen_vm::exec::VirtualCache<TypeId, (MethodId, bool)>,
     frames: HashMap<(u32, Vec<u32>), TypeId>,
 }
 

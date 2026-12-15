@@ -23,12 +23,12 @@ use crate::objects::{self, field_parts};
 use crate::valuetypes::address;
 use crate::runtime::{RtExc, Runtime, VmThread};
 use crate::translate::CilProto;
-use crate::types::{FieldId, Store};
+use crate::types::{FieldId, InitState, MethodId, Store};
 use crate::value::{Value, W};
 
 type R<T> = Result<T, Value>;
 
-/// Inline-cache state. P0 has no cached sites; P1-1 caches field offsets and vtable targets.
+/// Core bytecode IC slot. Virtual lookups share the type system's dispatch cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ic(pub u64);
 
@@ -342,6 +342,46 @@ impl Lang for Runtime {
 
     fn ext_len(op: u8, _word: u32) -> usize {
         extops::len(op)
+    }
+
+    #[inline(always)]
+    unsafe fn ext_fast_for(&self, i: &Insn, regs: *mut Value, consts: *const Value) -> bool {
+        let value = match i.opcode() {
+            extops::LDVIRT => {
+                let Some(obj) = objects::obj_of(&*regs.add(i.b())) else { return false };
+                // Leave null checks, first resolution and boxed receiver rewriting to
+                // the normal path. Only publish the callee after all guards succeed.
+                let Some((target, false)) = self.ts.cached_virtual(obj.type_id(), MethodId(i.aux)) else { return false };
+                let Some(f) = self.cached_method(target) else { return false };
+                f.clone()
+            }
+            extops::LDSFLD | extops::STSFLD => {
+                let field = self.ts.field(FieldId(i.aux));
+                let ty = self.ts.ty(field.owner);
+                // Running or failed initializers need normal class-init semantics.
+                // Taking a field's address can promote it to a Cell at any time.
+                if !matches!(ty.init.get(), InitState::Done) {
+                    return false;
+                }
+                let slot = field.slot as usize;
+                if i.opcode() == extops::STSFLD {
+                    let mut fields = ty.statics.borrow_mut();
+                    if matches!(fields[slot], Value::Cell(_)) {
+                        return false;
+                    }
+                    fields[slot] = (*regs.add(i.a())).clone();
+                    return true;
+                }
+                let fields = ty.statics.borrow();
+                if matches!(fields[slot], Value::Cell(_)) {
+                    return false;
+                }
+                fields[slot].clone()
+            }
+            _ => return Self::ext_fast(i, regs, consts),
+        };
+        *regs.add(i.a()) = value;
+        true
     }
 
     #[inline(always)]

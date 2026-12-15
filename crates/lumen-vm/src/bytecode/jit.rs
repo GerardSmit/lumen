@@ -56,7 +56,7 @@ use std::sync::{Arc, OnceLock};
 
 pub use hint::{compile_now, supported};
 use super::insn::{a_of, b_of};
-use super::op::{flags, ArithOp, Op};
+use super::op::{flags, ArithOp, CmpOp, Op};
 use super::thread::Thread;
 use super::{Insn, Lang, Proto};
 use crate::exec::native;
@@ -619,8 +619,9 @@ pub enum JitMode {
     /// compilation instantiates a separate WebAssembly module on the main thread.
     /// Explicit requests for native code still take precedence.
     LeafLoops,
-    /// Compile just the region around a hot backedge. A trace is entered only at
-    /// its loop header; calls and edges leaving it return to the interpreter.
+    /// Compile regions around hot backedges and frequently called computational
+    /// leaf methods. A loop trace has only a header entry. Calls and edges out
+    /// of the region return to the interpreter.
     Traces,
 }
 
@@ -1064,6 +1065,8 @@ pub struct ProtoJit {
     /// Cached across backedges. A policy rejection is not a permanent tier failure:
     /// a host can still request native code or change its compilation policy.
     leaf: std::cell::OnceCell<bool>,
+    /// Static method eligibility, checked only after the call threshold.
+    hot_method: std::cell::OnceCell<bool>,
     /// Last hot header with no path back to itself through supported operations.
     trace_miss: Cell<Option<u32>>,
     /// `Lang::KIND_FEEDBACK`: per code word, the kinds ([`FB_NUM`] / [`FB_OTHER`]) the
@@ -1226,11 +1229,56 @@ pub(super) fn on_entry<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) 
     let mode = lang.jit_mode();
     let calls = p.tier.calls.get();
     let hot = calls >= FN_CALLS_PER_OP.saturating_mul(p.code.len() as u32);
-    let loop_only = matches!(mode, JitMode::LeafLoops | JitMode::Traces);
-    if mode == JitMode::Eager || p.jit.hint.eager.get() || (!loop_only && (st == FS_PENDING || hot)) {
+    let due = match mode {
+        JitMode::Traces => hot
+            && calls >= METHOD_CALLS
+            && !p.tier.has_code.get()
+            && (th.frames.len() > 1 || p.code.len() > super::run::SHORT_ENTRY)
+            && *p.jit.hot_method.get_or_init(|| method_candidate(p)),
+        JitMode::LeafLoops => false,
+        JitMode::Eager => true,
+        _ => st == FS_PENDING || hot,
+    };
+    if due || p.jit.hint.eager.get() {
         compile(lang, th, p, None);
     }
     p.tier.fstate.get() == FS_CODE
+}
+
+// Crossing a module boundary on every call is more expensive than entering
+// once for many loop iterations. Require several independent call-counter
+// periods, especially in a browser where each method needs a module.
+const METHOD_CALLS: u32 = if cfg!(target_family = "wasm") { 16_384 } else { 4_096 };
+
+/// A bounded leaf with enough inline computation to amortize a native entry.
+/// Cheap accessors stay interpreted. Loops use their own OSR policy, even
+/// when their containing function is called frequently.
+fn method_candidate<L: Lang>(p: &Proto<L>) -> bool {
+    if p.vararg || p.bind || p.code.len() > 128 {
+        return false;
+    }
+    let mut work = 0;
+    let mut helpers = 0;
+    for (pc, i) in p.insns() {
+        // Front ends can also encode a cycle with a conditional or long jump.
+        if i.target(pc).is_some_and(|target| target <= pc) {
+            return false;
+        }
+        match i.op() {
+            Some(op) if ArithOp::of(op).is_some() || CmpOp::of(op).is_some() || op == Op::Neg => work += 1,
+            Some(Op::Nop | Op::Move | Op::LoadNil | Op::LoadBool | Op::LoadInt | Op::LoadK | Op::LoadKX
+                | Op::GetUpval | Op::Not | Op::Jump | Op::JumpX | Op::JumpIf | Op::JumpIfNot | Op::Return) => {}
+            Some(_) => return false,
+            None => match L::jit_ext(&i) {
+                ExtJit::I32 { .. } | ExtJit::Int32 { .. } | ExtJit::Int64 { .. }
+                | ExtJit::Equal { .. } | ExtJit::ToNum { .. } => work += 1,
+                ExtJit::Pass { .. } | ExtJit::Clear { .. } | ExtJit::Move { .. } => {}
+                ExtJit::Leaf { .. } | ExtJit::LeafRead { .. } | ExtJit::Store { .. } => helpers += 1,
+                ExtJit::LeafBranch { .. } | ExtJit::Call { .. } | ExtJit::Deopt => return false,
+            },
+        }
+    }
+    work >= 6 && work >= 4 * helpers && 4 * work >= p.code.len()
 }
 
 /// The compiler emits the whole prototype, including code outside the hot
@@ -1634,6 +1682,13 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: 
     let region = match mode {
         _ if j.hint.eager.get() => None,
         JitMode::LeafLoops if header.is_none() || !leaf(p) => return,
+        JitMode::Traces if header.is_none() => {
+            // Automatic function entries were filtered by on_entry.
+            if log_enabled() {
+                log(format_args!("{}: hot method, {} calls, {} words", p.name, p.tier.calls.get(), p.code.len()));
+            }
+            None
+        }
         JitMode::Traces => {
             let Some(pc) = header else { return };
             if j.trace_miss.get() == Some(pc as u32) {

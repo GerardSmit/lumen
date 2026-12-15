@@ -227,10 +227,15 @@ impl Runtime {
         self.funcs[index] = Some(Value::Obj(alloc(NO_TYPE, ObjData::Op(std::rc::Rc::new(f)))));
     }
 
+    #[inline]
+    pub(crate) fn cached_method(&self, m: MethodId) -> Option<&Value> {
+        self.funcs.get(m.0 as usize)?.as_ref()
+    }
+
     /// The callable value of a method (created on first use; a managed method translates when
     /// first called).
     pub fn method_value(&mut self, m: MethodId) -> Value {
-        if let Some(Some(v)) = self.funcs.get(m.0 as usize) {
+        if let Some(v) = self.cached_method(m) {
             return v.clone();
         }
         let md = self.ts.method(m);

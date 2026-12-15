@@ -61,6 +61,120 @@ fn guarded_add() -> Value {
     func(build(b))
 }
 
+fn arithmetic_method(ops: usize, call: bool) -> Value {
+    let mut b = Builder::<Toy>::new("compute", 1, false);
+    let one = b.konst(num(1.0));
+    for _ in 0..ops {
+        b.abc(Op::AddK, 0, 0, one as u8);
+    }
+    if call {
+        let count = b.konst(Value::Native(n_count));
+        b.load_k(1, count);
+        b.abc(Op::Call, 1, 1, 1);
+    }
+    b.abc(Op::Return, 0, 2, 0);
+    func(build(b))
+}
+
+#[test]
+fn traces_promote_a_frequently_called_arithmetic_method_and_guard_its_parameters() {
+    let mut vm = toy(JitMode::Traces);
+    let f = arithmetic_method(12, false);
+    let p = proto_of(&f);
+    let twice = caller_of(f);
+    for _ in 0..=tier::CALL_MASK {
+        assert_eq!(run_fn(&mut vm, twice.clone(), &[num(30.0)]), Ok(vec![num(42.0), num(42.0)]));
+    }
+    assert_eq!(p.jit.compiles(), 0, "the first entry sample is too early");
+    for _ in 0..8192 {
+        assert_eq!(run_fn(&mut vm, twice.clone(), &[num(30.0)]), Ok(vec![num(42.0), num(42.0)]));
+    }
+    assert_eq!(p.tier.fstate.get(), tier::FS_CODE);
+    assert_eq!(p.jit.compiles(), 1);
+    assert!(!proto_of(&twice).jit.has_code());
+    assert!(matches!(run_fn(&mut vm, twice.clone(), &[s("x")]), Err(Value::Str(m)) if m.contains("arithmetic")));
+    assert_eq!(run_fn(&mut vm, twice, &[num(1.0)]), Ok(vec![num(13.0), num(13.0)]));
+}
+
+#[test]
+fn hot_method_respects_breakpoints_mode_switches_and_recompile_limit() {
+    let mut vm = toy(JitMode::LeafLoops);
+    let f = arithmetic_method(12, false);
+    let p = proto_of(&f);
+    let twice = caller_of(f);
+    let check = |vm: &mut Toy| {
+        assert_eq!(run_fn(vm, twice.clone(), &[num(30.0)]), Ok(vec![num(42.0), num(42.0)]));
+    };
+    // Arrange for the next invocation to sample the call counter. Skip the
+    // warmup here because the promotion test already covers that path.
+    p.tier.calls.set(1 << 16);
+    let next_sample = || p.tier.calls.set(p.tier.calls.get() | tier::CALL_MASK);
+    next_sample();
+    check(&mut vm);
+    assert!(!p.jit.has_code());
+    vm.jit = ToyJit(JitMode::Traces);
+    next_sample();
+    check(&mut vm);
+    assert!(p.jit.has_code());
+    vm.jit = ToyJit(JitMode::Off);
+    for _ in 0..tier::MAX_ENTRY_FAILS {
+        assert!(run_fn(&mut vm, twice.clone(), &[s("x")]).is_err());
+    }
+    assert!(p.jit.has_code(), "disabled code never ran its entry guards");
+    vm.jit = ToyJit(JitMode::Traces);
+    for _ in 0..tier::MAX_ENTRY_FAILS {
+        assert!(run_fn(&mut vm, twice.clone(), &[s("x")]).is_err());
+    }
+    assert!(!p.jit.has_code());
+    check(&mut vm);
+    assert_eq!(p.jit.compiles(), 2);
+    assert!(debug::set_breakpoint(&p, 0));
+    check(&mut vm);
+    assert!(!p.jit.has_code());
+    assert!(debug::clear_breakpoint(&p, 0));
+    next_sample();
+    check(&mut vm);
+    assert!(p.jit.has_code());
+    assert_eq!(p.jit.compiles(), tier::MAX_COMPILES);
+    assert!(debug::set_breakpoint(&p, 0));
+    assert!(debug::clear_breakpoint(&p, 0));
+    next_sample();
+    check(&mut vm);
+    assert!(!p.jit.has_code());
+    assert_eq!(p.jit.compiles(), tier::MAX_COMPILES);
+}
+
+#[test]
+fn traces_leave_conditional_cycles_to_the_loop_policy() {
+    let mut vm = toy(JitMode::Traces);
+    let mut b = Builder::<Toy>::new("conditional_cycle", 1, false);
+    let one = b.konst(num(1.0));
+    for _ in 0..12 {
+        b.abc(Op::AddK, 0, 0, one as u8);
+    }
+    let repeat = b.jump(Op::JumpIfNot, 0);
+    b.patch(repeat, 0).unwrap();
+    b.abc(Op::Return, 0, 2, 0);
+    let f = func(build(b));
+    let p = proto_of(&f);
+    p.tier.calls.set(65_535);
+    assert_eq!(run_fn(&mut vm, caller_of(f), &[num(30.0)]), Ok(vec![num(42.0), num(42.0)]));
+    assert_eq!(p.jit.compiles(), 0);
+}
+
+#[test]
+fn traces_skip_accessors_calls_and_oversized_methods_even_when_hot() {
+    let mut vm = toy(JitMode::Traces);
+    for (ops, call) in [(0, false), (1, false), (12, true), (140, false)] {
+        let f = arithmetic_method(ops, call);
+        let p = proto_of(&f);
+        p.tier.calls.set(65_535);
+        let expected = num(ops as f64);
+        assert_eq!(run_fn(&mut vm, caller_of(f), &[num(0.0)]), Ok(vec![expected.clone(), expected]));
+        assert_eq!(p.jit.compiles(), 0);
+    }
+}
+
 #[test]
 fn trace_enters_only_the_loop_and_resumes_each_side_exit_once() {
     // s = count(nil); for i = 1,n do s += i; if i == 6000 then s += 100 end end

@@ -634,7 +634,7 @@ pub trait Lang: Sized + 'static {
         true
     }
 
-    /// The interpreter offers extension instructions to [`Lang::ext_fast`] first.
+    /// The interpreter offers extension instructions to [`Lang::ext_fast_for`] first.
     const EXT_FAST: bool = false;
     /// Run extension instruction `insn` on the frame's registers without the frame bookkeeping
     /// `Lang::ext` gets: `true` when it did the op (writing only registers, continuing at the
@@ -647,6 +647,18 @@ pub trait Lang: Sized + 'static {
     unsafe fn ext_fast(insn: &Insn, regs: *mut Self::Value, consts: *const Self::Value) -> bool {
         let _ = (insn, regs, consts);
         false
+    }
+
+    /// Like [`Lang::ext_fast`], with access to runtime state such as a virtual
+    /// dispatch cache. A hit may also update runtime-owned storage through
+    /// interior mutability. A miss must leave registers and storage unchanged.
+    ///
+    /// # Safety
+    /// The register and constant bounds are the same as for [`Lang::ext_fast`].
+    /// Do not reenter the VM or move the stack while the raw registers are live.
+    #[inline(always)]
+    unsafe fn ext_fast_for(&self, insn: &Insn, regs: *mut Self::Value, consts: *const Self::Value) -> bool {
+        Self::ext_fast(insn, regs, consts)
     }
 
     /// Frames of some prototypes catch every exception their own handlers leave

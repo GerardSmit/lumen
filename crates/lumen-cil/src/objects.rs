@@ -427,10 +427,8 @@ impl Runtime {
             return self.bad_program("virtual call on a function value");
         }
         let ot = o.type_id();
-        let r = self.ts.virtual_target(ot, decl);
-        let target = self.lift(r)?;
-        let owner = self.ts.method(target).owner;
-        let unbox = self.ts.is_value_type(owner) && self.ts.is_value_type(ot);
+        let r = self.ts.resolve_virtual(ot, decl);
+        let (target, unbox) = self.lift(r)?;
         Ok((self.method_value(target), unbox))
     }
 
