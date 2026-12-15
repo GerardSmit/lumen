@@ -1,0 +1,138 @@
+//! The extension instructions. `R(x)` is a register, `K(x)` a constant, `aux` the word after the
+//! instruction (only in those listed as two words long).
+
+use lumen_vm::bytecode::EXT_BASE;
+
+/// `R(A) = global aux`. Two words. Script variables and procedures are numbered slots of the
+/// runtime whose address never changes.
+pub const LDGLOB: u8 = EXT_BASE;
+/// `global aux = R(A)`. Two words.
+pub const STGLOB: u8 = EXT_BASE + 1;
+/// `R(A) = R(B)` converted as the [`Conv`] `C` says. A value that cannot be converted (a `Variant`
+/// holding something else) throws `erTypeMismatch`.
+pub const CONV: u8 = EXT_BASE + 2;
+/// `R(A) = R(B) op R(C)` with the [`Bits`] operation `aux`, on integers or booleans. Two words.
+pub const BITS: u8 = EXT_BASE + 3;
+/// `R(A) = not R(B)`: logical on a boolean, bitwise on an integer.
+pub const NOT: u8 = EXT_BASE + 4;
+/// `R(A) = a copy of R(B)`: records and static arrays are copied with what they contain by
+/// value, everything else (dynamic arrays included) is shared.
+pub const COPY: u8 = EXT_BASE + 5;
+/// `R(A) = field aux of record R(B)`. Two words.
+pub const FIELD: u8 = EXT_BASE + 6;
+/// `field aux of record R(B) = R(A)`. Two words.
+pub const SETFIELD: u8 = EXT_BASE + 7;
+/// `R(A) = a reference to element R(C) of array R(B)` (counted from 0); throws `ErOutOfRange`.
+pub const REFEL: u8 = EXT_BASE + 8;
+/// `R(A) = a reference to field aux of record R(B)`. Two words.
+pub const REFFLD: u8 = EXT_BASE + 9;
+/// `R(A) = a reference to global aux`. Two words.
+pub const REFGLOB: u8 = EXT_BASE + 10;
+/// `R(A) = what the cell or reference R(B) refers to`.
+pub const REFGET: u8 = EXT_BASE + 11;
+/// `what the cell or reference R(A) refers to = R(B)`.
+pub const REFSET: u8 = EXT_BASE + 12;
+/// `R(A) = string R(A) with the character at index R(B) (from 1) replaced by character R(C)`;
+/// throws `ErOutOfRange` (`Out of string range`).
+pub const STRSET: u8 = EXT_BASE + 13;
+/// `R(A) = a dynamic array of the C values R(B), R(B+1), ..`.
+pub const MKARR: u8 = EXT_BASE + 14;
+/// `R(A) = a set of the C pairs (lo, hi) at R(B), R(B+1), ..`: every ordinal of each range.
+pub const MKSET: u8 = EXT_BASE + 15;
+/// `R(A) = ordinal R(B) in set R(C)`.
+pub const IN: u8 = EXT_BASE + 16;
+/// Throw `R(A)`: the `Value::Exc` a handler received.
+pub const THROW: u8 = EXT_BASE + 17;
+/// A handler starts: `R(A)` (a `Value::Exc`) becomes the exception `ExceptionType`,
+/// `ExceptionParam` and `RaiseLastException` refer to.
+pub const CATCH: u8 = EXT_BASE + 18;
+/// `R(A) = R(B) is an instance of host class K(aux)` (a `Value::Str` with the class name). Two
+/// words.
+pub const ISCLS: u8 = EXT_BASE + 19;
+/// `R(A) = R(B)` when it is nil or an instance of host class `K(aux)`, else throws
+/// `erInterfaceNotSupported`. Two words.
+pub const ASCLS: u8 = EXT_BASE + 20;
+/// `R(A) = character R(C) of string R(B)` (from 1); throws `ErOutOfRange`.
+pub const STRGET: u8 = EXT_BASE + 21;
+/// `R(A) = the length of R(B)`: a string in characters, an array in elements, nil 0.
+pub const LENGTH: u8 = EXT_BASE + 22;
+/// `R(A) = R(A) with length R(B)`: a dynamic array is copied when others share it, new elements
+/// are copies (as `COPY`) of `R(C)`; a string is padded with `#0`.
+pub const SETLEN: u8 = EXT_BASE + 23;
+/// `R(A) = set R(A) with (aux 1) or without (aux 0) ordinal R(B)`. Two words.
+pub const SETBIT: u8 = EXT_BASE + 24;
+
+/// Whether `op` is followed by an auxiliary word.
+pub const fn has_aux(op: u8) -> bool {
+    matches!(op, LDGLOB | STGLOB | BITS | FIELD | SETFIELD | REFFLD | REFGLOB | ISCLS | ASCLS | SETBIT)
+}
+
+/// The conversions of [`CONV`]. The integer kinds cut to that many bits (`Byte(300)` is 44).
+/// From a `Variant`, numbers convert between each other, strings to numbers and back, and
+/// booleans to integers.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Conv {
+    U8,
+    I8,
+    U16,
+    I16,
+    U32,
+    I32,
+    I64,
+    /// `Single`: a float rounded to 32 bits.
+    F32,
+    /// `Double` / `Extended`
+    F64,
+    /// `Currency`: a float rounded to 4 decimals.
+    Currency,
+    Bool,
+    /// The character with this code, or the only character of a string.
+    Char,
+    /// A character or any `Variant` to a string.
+    Str,
+    /// The code of a character, the ordinal of a boolean, or an integer as it is.
+    Ord,
+}
+
+impl Conv {
+    pub const ALL: [Conv; 14] = [
+        Conv::U8,
+        Conv::I8,
+        Conv::U16,
+        Conv::I16,
+        Conv::U32,
+        Conv::I32,
+        Conv::I64,
+        Conv::F32,
+        Conv::F64,
+        Conv::Currency,
+        Conv::Bool,
+        Conv::Char,
+        Conv::Str,
+        Conv::Ord,
+    ];
+    pub fn from_u8(c: u8) -> Conv {
+        Conv::ALL[c as usize]
+    }
+}
+
+/// The operations of [`BITS`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bits {
+    And,
+    Or,
+    Xor,
+    /// The count is cut to 6 bits.
+    Shl,
+    /// Fills with zeros (the operand is first seen as unsigned in its own width, which the
+    /// compiler's `CONV` has done).
+    Shr,
+}
+
+impl Bits {
+    pub fn from_u32(n: u32) -> Bits {
+        [Bits::And, Bits::Or, Bits::Xor, Bits::Shl, Bits::Shr][n as usize]
+    }
+}

@@ -1,6 +1,6 @@
 # Lumen documentation
 
-Lumen is one engine hosting JavaScript / TypeScript, Python and Luau on shared infrastructure.
+Lumen is one engine hosting JavaScript / TypeScript, Python, Luau and Pascal Script on shared infrastructure.
 Start with the [top-level README](../README.md).
 
 ## Overview
@@ -25,6 +25,8 @@ Start with the [top-level README](../README.md).
 - [languages/js.md](languages/js.md): JavaScript / TypeScript, legacy and shared loop.
 - [languages/python.md](languages/python.md): Python, CPython 3.14 semantics.
 - [languages/luau.md](languages/luau.md): Luau, conformance and performance.
+- [languages/pascal.md](languages/pascal.md): Pascal Script (RemObjects dialect) for event-driven
+  host scripting, and how to embed it.
 
 ## JavaScript engine internals
 

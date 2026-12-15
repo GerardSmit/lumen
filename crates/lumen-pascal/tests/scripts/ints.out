@@ -1,0 +1,26 @@
+byte 4
+byte 255
+shortint -128
+word 0
+smallint 32767
+i+1 -2147483648
+i -2147483648
+mul 0
+mul 1410065408
+cardinal 4294967295
+int64 -9223372036854775808
+7 / 2 = 3
+-7 / 2 = -3
+-7 div 2 = -3
+-7 mod 2 = -1
+7 div -2 = -3
+7 mod -2 = 1
+-7 mod -2 = -1
+and 8
+or 14
+xor 6
+not -13
+shl 1024
+shr 128
+abs 7
+inc/dec 12

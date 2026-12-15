@@ -122,6 +122,8 @@ fn run_other(lang: lang::Lang, args: &[String]) -> i32 {
         lang::Lang::Luau => lumen_luau::cli::run(args),
         #[cfg(feature = "gdscript")]
         lang::Lang::Gd => lumen_gdscript::cli::run(args),
+        #[cfg(feature = "pascal")]
+        lang::Lang::Pascal => lumen_pascal::cli::run(args),
         #[cfg(feature = "cil")]
         lang::Lang::Cil => lumen_cil::cli::run(args),
         #[allow(unreachable_patterns)]

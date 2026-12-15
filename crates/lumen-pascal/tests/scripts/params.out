@@ -1,0 +1,13 @@
+local 5
+swap 100 5
+string abcd
+global 12
+global touched 113
+static elements 3 6 1
+dynamic element 9
+fields 7 32 tag
+mixed 113 7
+out 7 seven
+recursive 10
+function 6 6
+const text 7

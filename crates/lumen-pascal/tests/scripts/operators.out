@@ -1,0 +1,23 @@
+-1 shr 28 0
+(-1) shr 28 15
+-1 shr 1 0
+-256 shr 4 -16
+i shr 28 15
+i shr k 15
+i shr 1 2147483647
+x shr 1 9223372036854775807
+x shr 60 15
+s shr 4 -1
+c shr 31 1
+1 shl 33 2
+i shl 33 2
+i shr 33 0
+-2 * 3 -6
+-7 mod 3 -1
+-2 + 5 3
+- 8 div 3 -2
+not 1 + 5 3
+-i + 5 4
+-i mod 4 -3
+-i div 2 -3
+-i shr 1 -3

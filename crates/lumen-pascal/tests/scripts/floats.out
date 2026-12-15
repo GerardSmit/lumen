@@ -1,0 +1,20 @@
+mul 3
+div 2.5
+sum 0.3
+third 0.333333333333333
+big 1E20
+small 1.5E-5
+plain 123456.789
+neg -0.25
+int to float 3
+single 0.100000001490116
+extended 6.25
+round 3 -3
+trunc 2 -2
+sqrt 4
+abs 2.5
+frac 0.75
+int 2
+compare 110
+float div 3.5
+strtofloat 3.5

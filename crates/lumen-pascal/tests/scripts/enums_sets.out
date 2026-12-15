@@ -1,0 +1,20 @@
+ord 1 green
+succ blue
+pred red
+low/high red blue
+compare yes yes no
+in yes no yes
+count 2
+include 3
+exclude no 2
+union 3
+intersect 1
+difference 1
+equal yes no yes
+subset yes no yes
+empty 0
+range 3
+explicit 5 9 1
+mid or high
+chars yes no yes
+bytes yes no

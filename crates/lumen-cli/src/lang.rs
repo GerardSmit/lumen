@@ -10,6 +10,7 @@ pub enum Lang {
     Py,
     Luau,
     Gd,
+    Pascal,
     Cil,
 }
 
@@ -20,6 +21,7 @@ impl Lang {
             Lang::Py => "Python",
             Lang::Luau => "Luau",
             Lang::Gd => "GDScript",
+            Lang::Pascal => "Pascal Script",
             Lang::Cil => "C# (IL)",
         }
     }
@@ -30,6 +32,7 @@ impl Lang {
             "py" | "python" | "python3" => Lang::Py,
             "luau" | "lua" => Lang::Luau,
             "gd" | "gdscript" => Lang::Gd,
+            "pas" | "pascal" => Lang::Pascal,
             "cs" | "cil" | "csharp" | "dotnet" => Lang::Cil,
             _ => return None,
         })
@@ -45,6 +48,7 @@ impl Lang {
             "py" => Lang::Py,
             "luau" | "lua" => Lang::Luau,
             "gd" => Lang::Gd,
+            "pas" => Lang::Pascal,
             "dll" => Lang::Cil,
             "lbc" | "lmc" => return Lang::of_image(path),
             _ => return None,
@@ -145,12 +149,12 @@ fn scan(input: &[String], mut lang: Option<Lang>) -> Result<Scan, String> {
                     input
                         .get(i)
                         .map(String::as_str)
-                        .ok_or("--lang requires an argument (js|py|luau|gd|cs)")?
+                        .ok_or("--lang requires an argument (js|py|luau|gd|pascal|cs)")?
                 }
             };
             lang = Some(
                 Lang::parse(value)
-                    .ok_or_else(|| format!("unknown language '{value}' (js|py|luau|gd|cs)"))?,
+                    .ok_or_else(|| format!("unknown language '{value}' (js|py|luau|gd|pascal|cs)"))?,
             );
             i += 1;
             continue;
@@ -253,7 +257,7 @@ pub fn select(args: &[String]) -> Result<Selection, String> {
                 args.insert(0, "--repl".to_string());
             }
         }
-        Lang::Gd | Lang::Cil => {}
+        Lang::Gd | Lang::Pascal | Lang::Cil => {}
     }
     Ok(Selection::Run { lang, args })
 }
@@ -279,6 +283,9 @@ pub fn compiled_in() -> Vec<&'static str> {
     if cfg!(feature = "gdscript") {
         v.push("gd");
     }
+    if cfg!(feature = "pascal") {
+        v.push("pascal");
+    }
     if cfg!(feature = "cil") {
         v.push("cs");
     }
@@ -291,18 +298,18 @@ pub fn version_text(version: &str) -> String {
 
 pub fn help_text(lang: Lang) -> String {
     let mut s = format!(
-        "usage: lumen-cli [--lang js|py|luau|gd|cs] [options] [script [args...] | -e code | - [args...]]
+        "usage: lumen-cli [--lang js|py|luau|gd|pascal|cs] [options] [script [args...] | -e code | - [args...]]
 
   lumen-cli script.ext [args...]   run a script; the extension picks the language
                                    (.js .mjs .cjs .ts .mts .cts .jsx .tsx: js, .py: py,
-                                   .luau .lua: luau, .gd: gd, .dll: cs), else its #! line, else js
+                                   .luau .lua: luau, .gd: gd, .pas: pascal, .dll: cs), else its #! line, else js
   lumen-cli -e code [args...]      evaluate a string (-c too with --lang py)
   lumen-cli - [args...]            run standard input
   lumen-cli [repl]                 interactive prompt (stdin a terminal), else run stdin
   lumen-cli dap [--lang luau] [--tcp host:port]
                                    Debug Adapter Protocol server (docs/debugging.md)
-  --lang js|py|luau|gd|cs          choose the language (aliases: javascript, ts, python, lua,
-                                   gdscript, cil, csharp);
+  --lang js|py|luau|gd|pascal|cs   choose the language (aliases: javascript, ts, python, lua,
+                                   gdscript, pas, cil, csharp);
                                    applies to -e, stdin and the prompt too (default js)
   -h, --help                       this help;  --version  the version and languages
 
@@ -335,6 +342,13 @@ GDScript (--lang gd): runs the script's `main()` (or `test()`) function; --godot
   script.gd runs a script as Godot's GDScript test runner does
 "
         }
+        Lang::Pascal => {
+            "
+Pascal Script (--lang pascal): [--timeout=MS] [--check] script.pas [Procedure [args...]] runs the
+  main block, then the named procedure with the arguments; units of `uses` load from the
+  script's directory
+"
+        }
         Lang::Cil => {
             "
 C# (--lang cs): runs the entry point of a .NET assembly built by the SDK (app.dll)
@@ -361,6 +375,7 @@ mod tests {
         assert_eq!(run(&["a.py", "x"]).0, Lang::Py);
         assert_eq!(run(&["a.lua"]).0, Lang::Luau);
         assert_eq!(run(&["a.gd"]).0, Lang::Gd);
+        assert_eq!(run(&["a.pas"]).0, Lang::Pascal);
         assert_eq!(run(&["a.tsx"]).0, Lang::Js);
         assert_eq!(run(&["--tier=interp", "a.mjs"]).0, Lang::Js);
     }

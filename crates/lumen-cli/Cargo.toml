@@ -1,4 +1,4 @@
-# The command line for every language Lumen hosts (JS/TS, Python, Luau, GDScript): dispatches repl /
+# The command line for every language Lumen hosts (JS/TS, Python, Luau, GDScript, Pascal Script): dispatches repl /
 # run-file / -e eval / stdin to the language the script or `--lang` names.
 # The binary is `lumen-cli` for now: the engine's own `lumen` bin (the test262 host that
 # test262.fyi runs) keeps its name until renaming is coordinated.
@@ -26,6 +26,7 @@ lumen-repl = { path = "../lumen-repl", default-features = false }
 lumen-py = { path = "../lumen-py", optional = true }
 lumen-luau = { path = "../lumen-luau", optional = true }
 lumen-gdscript = { path = "../lumen-gdscript", optional = true }
+lumen-pascal = { path = "../lumen-pascal", optional = true }
 lumen-cil = { path = "../lumen-cil", optional = true }
 lumen-dap = { path = "../lumen-dap", default-features = false }
 lumen-runtime = { path = "../lumen-runtime", default-features = false, features = ["compiler", "jit", "intl", "typed", "bun", "http2", "cluster", "dgram", "wasi"] }
@@ -39,8 +40,9 @@ js = []
 py = ["dep:lumen-py", "lumen-dap/python"]
 luau = ["dep:lumen-luau", "lumen-dap/luau"]
 gdscript = ["dep:lumen-gdscript"]
+pascal = ["dep:lumen-pascal"]
 cil = ["dep:lumen-cil"]
-default = ["js", "py", "luau", "gdscript", "cil", "typed", "crypto-openssl", "crypto-apple", "crypto-cng", "crypto-rustcrypto"]
+default = ["js", "py", "luau", "gdscript", "pascal", "cil", "typed", "crypto-openssl", "crypto-apple", "crypto-cng", "crypto-rustcrypto"]
 # `lumen typed` analysis modes (the engine's typed-tier checker); `--strip` works without it.
 typed = ["lumen-js/typed"]
 bundled-sqlite = ["lumen-runtime/bundled-sqlite"]

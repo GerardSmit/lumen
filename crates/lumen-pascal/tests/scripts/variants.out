@@ -1,0 +1,16 @@
+empty 10
+int 7
+float 7.5
+string abc abcd
+to string 42
+to string 2.5
+numeric string 8
+add 7 mul 12
+float mul 4.5
+compare 110
+boolean
+null 10
+null arithmetic 1
+null equal 1
+null to string 22 Null variant error
+reassigned 0

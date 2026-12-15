@@ -1,0 +1,19 @@
+case zero small medium large large+ other other
+chars vowel consonant digit symbol
+weekday
+for 12345 after 6
+downto 54321 after 0
+bounds once 3 6
+enum loop 3
+while 12
+while skipped 100
+repeat 12
+repeat once 51
+break/continue 25 at 11
+nested 11 13 21 31 33 
+endless 7
+exit 8 -1
+exit value -1 7 40
+goto start,positive,end | start,negative,end
+if and
+seven

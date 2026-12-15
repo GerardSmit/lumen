@@ -21,6 +21,7 @@ members = [
     "crates/lumen-html-text",
     "crates/lumen-gdscript",
     "crates/lumen-luau",
+    "crates/lumen-pascal",
     "crates/lumen-vm",
     "crates/lumen-node",
     "crates/lumen-os",

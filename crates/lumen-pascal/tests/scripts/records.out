@@ -1,0 +1,10 @@
+copy (1,2) (5,2)
+nested (1,2) (9,2) first second
+result (7,8)
+by value (7,8)
+var (17,8)
+var field (6,2) (5,2)
+array field 4 40 3 30
+in array (1,2) (20,2) (99,2)
+dynamic (1,50) (1,2)
+with (11,12)

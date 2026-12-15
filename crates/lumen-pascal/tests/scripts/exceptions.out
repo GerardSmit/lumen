@@ -1,0 +1,20 @@
+type 24 param boom
+text boom
+no error
+div 15 divide by Zero
+range 10 Out Of Range
+Exception: oops
+guarded 20
+try finally after 
+guarded 10
+try finally 
+try finally outer:boom 
+exit in finally region 3
+body1 inner1 outer1 body2 inner2 outer2 inner3 outer3 
+a caught1 caught2:second 
+inner top:boom! 
+work cleanup handled 
+except finally 
+inner finally outer except 
+i1 f1 f2 i3 f3 
+saved 24 last

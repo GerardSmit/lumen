@@ -1,0 +1,12 @@
+Hello, world!
+Hello, again!
+counter 3 6
+// not a comment { nor this } (* or this *)
+hex 255 2147483647
+chars ABxC
+quote 'q'
+float 150 0.2
+three
+six
+sum 12
+2

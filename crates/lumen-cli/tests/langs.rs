@@ -357,6 +357,9 @@ fn help_and_version_list_the_compiled_languages() {
     if cfg!(feature = "gdscript") {
         langs.push("gd");
     }
+    if cfg!(feature = "pascal") {
+        langs.push("pascal");
+    }
     if cfg!(feature = "cil") {
         langs.push("cs");
     }

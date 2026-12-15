@@ -20,7 +20,7 @@ pub struct Request<'a> {
 pub fn is_vm_entry(entry: &Path) -> bool {
     matches!(
         entry.extension().and_then(|e| e.to_str()),
-        Some("luau" | "lua" | "gd" | "py")
+        Some("luau" | "lua" | "gd" | "py" | "pas")
     )
 }
 
@@ -36,6 +36,7 @@ pub fn compile(req: Request<'_>) -> Result<(), String> {
         "luau" | "lua" => luau(path, native)?,
         "gd" => gdscript(path, native)?,
         "py" => python(path, native)?,
+        "pas" => return Err(format!("{path}: Pascal Script cannot be compiled ahead of time")),
         _ => return Err(format!("{path}: not a shared-VM language source")),
     };
     let out = req.output.unwrap_or_else(|| {
