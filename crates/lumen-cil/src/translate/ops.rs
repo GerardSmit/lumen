@@ -58,7 +58,7 @@ impl Translator<'_> {
                     self.label_state.entry(i).or_insert(k);
                 } else {
                     let st = self.label_state.get(&i).cloned().unwrap_or_default();
-                    self.stack = st.into_iter().map(|kind| Ent { kind, loc: Loc::Slot }).collect();
+                    self.stack = st.into_iter().map(|kind| Ent::new(kind, Loc::Slot)).collect();
                     self.reachable = true;
                 }
             } else if !self.reachable {
@@ -105,7 +105,7 @@ impl Translator<'_> {
             let asm = self.rt.ts.universe.get(asm_id).clone();
             let body = IlBody::decode(&asm, rid)?.ok_or("filter of a method without a body")?;
             let fname = format!("{name}#filter{k}");
-            let mut t = Translator::new(&mut *self.rt, self.mid, asm_id, body, &fname, self.g.args.clone(), Some(range), false, 0)?;
+            let mut t = Translator::new(&mut *self.rt, self.mid, asm_id, body.into(), &fname, self.g.args.clone(), Some(range), false, 0)?;
             t.run()?;
             if t.g.uses_ctx {
                 return Err(format!("filter of a shared instantiation: {NEEDS_EXACT}"));
@@ -131,8 +131,7 @@ impl Translator<'_> {
                     self.b.abc(Op::LoadNil, dst, 0, 0);
                 }
                 v => {
-                    let key = format!("zero:{:?}", v);
-                    let k = self.konst(key, v);
+                    let k = self.konst(Const::number(&v), v);
                     self.b.load_k(dst, k);
                 }
             }
@@ -335,7 +334,7 @@ impl Translator<'_> {
     }
 
     /// The call window of a call of `func` with the top `n` stack entries as arguments.
-    pub(super) fn emit_call(&mut self, n: usize, func: (String, Value), ret: Option<Kind>, dynamic: Option<u32>) -> Result<()> {
+    pub(super) fn emit_call(&mut self, n: usize, func: (Const, Value), ret: Option<Kind>, dynamic: Option<u32>) -> Result<()> {
         let mut args = Vec::with_capacity(n);
         for _ in 0..n {
             args.push(self.pop()?.1);
@@ -432,22 +431,22 @@ impl Translator<'_> {
                     _ => return Err("bad ldc.i4 operand".into()),
                 };
                 let r = self.push_slot(Kind::I4)?;
-                self.load_const(r, format!("i4:{x}"), Value::i4(x));
+                self.load_number(r, Value::i4(x));
             }
             LdcI8 => {
                 let Operand::I64(x) = ins.operand else { return Err("bad ldc.i8 operand".into()) };
                 let r = self.push_slot(Kind::I8)?;
-                self.load_const(r, format!("i8:{x}"), Value::I8(x));
+                self.load_number(r, Value::I8(x));
             }
             LdcR4 => {
                 let Operand::R32(x) = ins.operand else { return Err("bad ldc.r4 operand".into()) };
                 let r = self.push_slot(Kind::R4)?;
-                self.load_const(r, format!("r4:{}", x.to_bits()), Value::r4(x));
+                self.load_number(r, Value::r4(x));
             }
             LdcR8 => {
                 let Operand::R64(x) = ins.operand else { return Err("bad ldc.r8 operand".into()) };
                 let r = self.push_slot(Kind::R8)?;
-                self.load_const(r, format!("r8:{}", x.to_bits()), Value::R8(x));
+                self.load_number(r, Value::R8(x));
             }
             Ldstr => {
                 let Operand::String(t) = ins.operand else { return Err("bad ldstr operand".into()) };
@@ -455,14 +454,16 @@ impl Translator<'_> {
                 let s = asm.user_string(t);
                 let v = self.rt.intern(&s).map_err(|_| "System.String is not available".to_string())?;
                 let r = self.push_slot(Kind::Ref)?;
-                self.load_const(r, format!("str:{s}"), v);
+                self.load_const(r, Const::Str(s.into()), v);
             }
             Dup => {
-                let top = *self.stack.last().ok_or("dup on an empty stack")?;
+                let depth = self.stack.len().checked_sub(1).ok_or("dup on an empty stack")?;
+                self.box_now(depth)?;
+                let top = self.stack[depth];
                 match top.loc {
                     Loc::Reg(r) => self.push_alias(top.kind, r),
                     Loc::Slot => {
-                        let src = self.slot(self.stack.len() - 1)?;
+                        let src = self.slot(depth)?;
                         let dst = self.push_slot(top.kind)?;
                         self.mov(dst, src);
                     }
@@ -530,7 +531,7 @@ impl Translator<'_> {
                 let scratch = self.slot(self.stack.len() + 1)?;
                 for (k, t) in targets.iter().enumerate() {
                     let ti = *self.body.index_of.get(t).ok_or("switch target in the middle of an instruction")?;
-                    self.load_const(scratch, format!("i4:{k}"), Value::i4(k as i32));
+                    self.load_number(scratch, Value::i4(k as i32));
                     self.cmp_jump(ti, Op::JumpIfEq, r, scratch)?;
                 }
                 self.last_def = None;

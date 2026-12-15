@@ -109,7 +109,7 @@ impl TypeSystem {
     fn has_default_ctor(&self, t: TypeId) -> bool {
         self.ty(t).methods.iter().any(|&m: &MethodId| {
             let md = self.method(m);
-            md.is_ctor() && !md.is_static() && md.sig.params.is_empty()
+            md.is_ctor() && !md.is_static() && md.sig().params.is_empty()
         })
     }
 }

@@ -5,13 +5,18 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
+use std::rc::Rc;
 
 use lumen_vm::bytecode::{Closure, DEFAULT_MAX_DEPTH};
 
 use crate::heap::{alloc, MethodFn, NativeFn, ObjData, NO_TYPE};
 use crate::metadata::{AsmId, Universe};
-use crate::types::{InitState, MethodId, MethodImpl, TypeId, TypeSystem};
+use crate::types::{InitState, MethodDesc, MethodId, MethodImpl, TypeId, TypeSystem};
 use crate::value::Value;
+
+/// A method the embedding host implements.
+pub type HostFn = Rc<dyn Fn(&mut Runtime, &[Value]) -> Result<Value, Value>>;
+type HostBinder = Rc<dyn Fn(&MethodDesc) -> Option<HostFn>>;
 
 pub type VmThread = lumen_vm::bytecode::Thread<Runtime>;
 
@@ -91,6 +96,8 @@ pub struct Runtime {
     pub ts: TypeSystem,
     pub objs: crate::objects::ObjRt,
     funcs: Vec<Option<Value>>,
+    /// The type whose methods the host implements ([`Runtime::bind_type`]).
+    host: Option<(TypeId, HostBinder)>,
     icalls: HashMap<String, Value>,
     out: Out,
     pending_out: Vec<u8>,
@@ -107,6 +114,8 @@ pub struct Runtime {
     pub asy: crate::async_rt::State,
     pub vt: crate::valuetypes::State,
     pub pinv: crate::pinvoke::State,
+    pub(crate) image: crate::image::State,
+    pub(crate) threads: crate::corelib::natives::threading::Threads,
     interrupt: Option<lumen_common::limits::InterruptHandle>,
     /// The arguments `Main(string[] args)` receives.
     pub args: Vec<String>,
@@ -114,6 +123,7 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn new(universe: Universe) -> Runtime {
+        crate::exceptions::forget_uncatchable();
         let mut main = Box::new(VmThread::new());
         main.set_max_depth(MAX_DEPTH);
         let main = Box::into_raw(main);
@@ -121,6 +131,7 @@ impl Runtime {
             ts: TypeSystem::new(universe),
             objs: Default::default(),
             funcs: Vec::new(),
+            host: None,
             icalls: HashMap::new(),
             out: Out::Stdout(std::io::BufWriter::with_capacity(1 << 16, std::io::stdout())),
             pending_out: Vec::new(),
@@ -135,6 +146,8 @@ impl Runtime {
             asy: Default::default(),
             vt: Default::default(),
             pinv: Default::default(),
+            image: Default::default(),
+            threads: Default::default(),
             interrupt: None,
             args: Vec::new(),
         }
@@ -217,13 +230,31 @@ impl Runtime {
 
     // ---- method values ------------------------------------------------------------------------
 
-    /// Bind an embedding host implementation before any caller has been translated.
+    /// Bind an embedding host implementation, replacing what callers reached until now.
     pub fn bind_method(&mut self, m: MethodId, f: impl Fn(&mut Runtime, &[Value]) -> Result<Value, Value> + 'static) {
+        self.cache_method(m, Value::Obj(alloc(NO_TYPE, ObjData::Op(Rc::new(f)))));
+    }
+
+    fn cache_method(&mut self, m: MethodId, v: Value) {
         let index = m.0 as usize;
         if self.funcs.len() <= index {
             self.funcs.resize(index + 1, None);
         }
-        self.funcs[index] = Some(Value::Obj(alloc(NO_TYPE, ObjData::Op(std::rc::Rc::new(f)))));
+        self.funcs[index] = Some(v);
+    }
+
+    /// Let the embedding host implement methods of type `t`, before any caller has been
+    /// translated: `bind` gives the implementation of a method when the method is first used, or
+    /// `None` to keep its IL.
+    pub fn bind_type(&mut self, t: TypeId, bind: impl Fn(&MethodDesc) -> Option<HostFn> + 'static) {
+        self.host = Some((t, Rc::new(bind)));
+    }
+
+    fn host_value(&self, m: MethodId) -> Option<Value> {
+        let (t, bind) = self.host.as_ref()?;
+        let md = self.ts.method(m);
+        let f = if md.owner == *t { bind(md)? } else { return None };
+        Some(Value::Obj(alloc(NO_TYPE, ObjData::Op(f))))
     }
 
     #[inline]
@@ -237,9 +268,13 @@ impl Runtime {
         if let Some(v) = self.cached_method(m) {
             return v.clone();
         }
-        let md = self.ts.method(m);
-        let imp = md.imp;
-        let v = match imp {
+        let v = self.host_value(m).unwrap_or_else(|| self.new_method_value(m));
+        self.cache_method(m, v.clone());
+        v
+    }
+
+    fn new_method_value(&mut self, m: MethodId) -> Value {
+        match self.ts.method(m).imp {
             MethodImpl::Internal => match crate::pinvoke::method_value(self, m).or_else(|| self.internal_value(m)) {
                 Some(v) => v,
                 None => {
@@ -251,12 +286,7 @@ impl Runtime {
                 Some(v) => v,
                 None => Value::Func(alloc(NO_TYPE, ObjData::Method(MethodFn::new(m, false)))),
             },
-        };
-        if self.funcs.len() <= m.0 as usize {
-            self.funcs.resize(m.0 as usize + 1, None);
         }
-        self.funcs[m.0 as usize] = Some(v.clone());
-        v
     }
 
     /// The native that stands in for a method the runtime implements or replaces: delegate
@@ -269,7 +299,7 @@ impl Runtime {
             return Some(v);
         }
         let md = self.ts.method(m);
-        let key = format!("{}::{}{}", self.ts.ty(md.owner).name, md.name, md.sig.short_params());
+        let key = format!("{}::{}{}", self.ts.ty(md.owner).name, md.name, md.sig().short_params());
         let f = crate::delegates::replacement(&key).or_else(|| crate::corelib::replacement(&key))?;
         Some(Value::Func(alloc(NO_TYPE, ObjData::Native(NativeFn { f, name: key.into() }))))
     }
@@ -303,7 +333,7 @@ impl Runtime {
         }
         let (_, sig_key, _) = self.ts.icall_keys(m);
         let md = self.ts.method(m);
-        let short_key = format!("{}::{}{}", self.ts.ty(md.owner).name, md.name, md.sig.short_params());
+        let short_key = format!("{}::{}{}", self.ts.ty(md.owner).name, md.name, md.sig().short_params());
         let f = crate::corelib::natives::override_for(&self.ts.ty(md.owner).name, &md.name, &sig_key).or_else(|| crate::corelib::lookup(&short_key))?;
         Some(Value::Func(alloc(NO_TYPE, ObjData::Native(NativeFn { f, name: sig_key.as_str().into() }))))
     }
@@ -316,7 +346,7 @@ impl Runtime {
             return Some(v.clone());
         }
         let md = self.ts.method(m);
-        let short_key = format!("{}::{}{}", self.ts.ty(md.owner).name, md.name, md.sig.short_params());
+        let short_key = format!("{}::{}{}", self.ts.ty(md.owner).name, md.name, md.sig().short_params());
         let f = crate::corelib::lookup(&sig_key)
             .or_else(|| crate::corelib::natives::find_for(native.as_deref(), &sig_key, &bare))
             .or_else(|| crate::corelib::natives::find_for(None, &short_key, &bare))
@@ -445,8 +475,8 @@ impl Runtime {
         }
         let m = self.ts.method_from_def(asm, token.rid())?;
         let f = self.method_value(m);
-        let takes_args = !self.ts.method(m).sig.params.is_empty();
-        let returns = self.ts.method(m).sig.returns_value();
+        let takes_args = !self.ts.method(m).sig().params.is_empty();
+        let returns = self.ts.method(m).sig().returns_value();
         let args: Vec<Value> = if takes_args {
             let strings = self.args.clone();
             match self.new_string_array(&strings) {

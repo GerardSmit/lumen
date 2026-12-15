@@ -6,10 +6,11 @@ use std::cell::Cell;
 use lumen_vm::bytecode::jit::{ElemSpec, IcFieldSpec, PackFns};
 use lumen_vm::bytecode::jit::{CallSpec, ExtJit, Int32Op, JitMode, JitSpec, RcSpec, Truth};
 use lumen_vm::bytecode::{
-    ArithOp, CallOther, Callee, CmpOp, ExtCtx, ExtFlow, FrameEntry, Insn, Lang, NativeCall, NativeRet, Thread, VmError,
+    ArithOp, CallOther, Callee, CmpOp, ExtCtx, ExtFlow, FoldUses, FrameEntry, Insn, Lang, MathCall, Moved, NativeCall,
+    NativeRet, Thread, VmError,
 };
 
-use super::translate::{ext, Data, Mark};
+use super::translate::{ext, Data, Mark, BIT_KINDS};
 use crate::bytecode::{IcState, UpdKind};
 use crate::interpreter::{Abrupt, Interp};
 use crate::value::Value;
@@ -497,6 +498,64 @@ impl Lang for JsLang {
     });
 
     const CALL_FEEDBACK: bool = true;
+
+    const MATH: bool = true;
+
+    #[inline]
+    fn math_call(&self, f: &Value, _: &[Value]) -> Option<MathCall> {
+        let Value::Obj(o) = f else { return None };
+        let b = o.try_borrow().ok()?;
+        let crate::value::Callable::Native(f) = &b.call else { return None };
+        crate::builtins::math::math_fn(*f as usize).map(|f| MathCall { f: *f, at: 0 })
+    }
+
+    fn ext_target_aux(insn: &Insn) -> Option<usize> {
+        matches!(insn.opcode(), ext::NEW_PREP | ext::APPLY_PREP).then_some(2)
+    }
+
+    fn fold_uses(insn: &Insn) -> Option<FoldUses> {
+        const NONE: (u8, u8) = (0, 0);
+        let (a, b, c) = (insn.a() as u8, insn.b() as u8, insn.c() as u8);
+        let (reads, writes) = match insn.opcode() {
+            // The operands leave their registers, the results arrive in the same ones.
+            ext::OP | ext::OP_LEAF => ([(a, b), NONE], (a, b.max(c))),
+            ext::LOAD_LOCAL => ([(b, 1), NONE], (a, 1)),
+            ext::LOOSE_EQ | ext::LOOSE_NE => ([(b, 1), (c, 1)], (a, 1)),
+            op if (ext::BIT..ext::BIT_END).contains(&op) => ([(b, 1), (c, 1)], (a, 1)),
+            ext::LOAD_NAME => ([NONE, NONE], (a, 1)),
+            ext::LOAD_NAME_CALL => ([NONE, NONE], (a, 2)),
+            ext::STORE_NAME | ext::TO_KEY => ([(a, 1), NONE], (a, 1)),
+            ext::NEW_PREP => ([(a, b.saturating_add(1)), NONE], (a, b.saturating_add(2))),
+            _ => return None,
+        };
+        Some(FoldUses { reads, writes })
+    }
+
+    fn fold_ext<'a>(insn: &Insn, reg: &dyn Fn(usize) -> Option<&'a Value>) -> Option<Value> {
+        let pair = || Some((reg(insn.b())?, reg(insn.c())?));
+        match insn.opcode() {
+            ext::LOOSE_EQ | ext::LOOSE_NE => {
+                // Only operands that need no conversion.
+                let eq = match pair()? {
+                    (Value::Undefined | Value::Null, Value::Undefined | Value::Null) => true,
+                    (x @ Value::Num(_), y @ Value::Num(_))
+                    | (x @ Value::Bool(_), y @ Value::Bool(_))
+                    | (x @ Value::Str(_), y @ Value::Str(_)) => strict_equals(x, y),
+                    _ => return None,
+                };
+                Some(Value::Bool(eq != (insn.opcode() == ext::LOOSE_NE)))
+            }
+            op if (ext::BIT..ext::BIT_END).contains(&op) => match pair()? {
+                (Value::Num(x), Value::Num(y)) => Some(Value::Num(BIT_KINDS[(op - ext::BIT) as usize].num(*x, *y))),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn fold_moved(data: &mut Data, moved: &Moved) {
+        data.moved(moved);
+    }
 
     fn jit_entry_reg(p: &lumen_vm::bytecode::Proto<Self>, r: usize, nargs: usize) -> lumen_vm::bytecode::jit::EntryReg {
         use super::translate::{FN_ARROW, FN_PLAIN, FN_STRICT};

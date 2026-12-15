@@ -2,8 +2,10 @@
 //! counters), closures, and the builder that assembles and verifies a prototype.
 
 mod compact;
+mod fold;
 mod inline;
 mod splice;
+pub use fold::{Fold, FoldUses, Moved};
 pub use inline::LeafOp;
 pub use splice::{Inlined, Operand, Storage};
 
@@ -169,6 +171,7 @@ pub struct Builder<L: Lang> {
     name: Rc<str>,
     locals: Vec<LocalVar>,
     upval_names: Vec<UpvalName>,
+    fold: Option<Fold>,
 }
 
 impl<L: Lang> Builder<L> {
@@ -188,6 +191,7 @@ impl<L: Lang> Builder<L> {
             name: name.into(),
             locals: Vec::new(),
             upval_names: Vec::new(),
+            fold: None,
         }
     }
 
@@ -258,6 +262,11 @@ impl<L: Lang> Builder<L> {
     /// The pc of the next instruction.
     pub fn pc(&self) -> usize {
         self.code.len()
+    }
+
+    /// How many constants the pool has.
+    pub fn const_count(&self) -> usize {
+        self.consts.len()
     }
 
     pub fn konst(&mut self, v: L::Value) -> u32 {
@@ -437,7 +446,8 @@ impl<L: Lang> Builder<L> {
         self.finish_inner(data, Some(&ext_regs))
     }
 
-    fn finish_inner(self, data: L::ProtoData, ext_regs: Option<&dyn Fn(&Insn) -> usize>) -> Result<Proto<L>, VerifyError> {
+    fn finish_inner(mut self, mut data: L::ProtoData, ext_regs: Option<&dyn Fn(&Insn) -> usize>) -> Result<Proto<L>, VerifyError> {
+        self.run_fold(&mut data);
         let Builder {
             code,
             consts,
@@ -751,6 +761,7 @@ impl<L: Lang> Proto<L> {
             name: p.name,
             locals: p.locals,
             upval_names: p.upval_names,
+            fold: None,
         };
         b.finish(p.data)
     }

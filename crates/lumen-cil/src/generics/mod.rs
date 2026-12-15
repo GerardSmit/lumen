@@ -68,8 +68,8 @@ impl GenericArgs {
 /// All the instantiation state of a [`TypeSystem`](crate::types::TypeSystem).
 pub struct Generics {
     pub(crate) types: HashMap<(TypeId, Vec<TypeId>), TypeId>,
+    /// Instantiated generic methods, by definition, owner and arguments.
     pub(crate) methods: HashMap<(MethodId, TypeId, GenericArgs), MethodId>,
-    pub(crate) method_inst: HashMap<MethodId, MethodInst>,
     pub(crate) field_def: HashMap<FieldId, FieldId>,
     pub(crate) derived: HashMap<(u32, TypeId), TypeId>,
     ctxs: Vec<Rc<GenericArgs>>,
@@ -88,7 +88,6 @@ impl Default for Generics {
         Generics {
             types: HashMap::new(),
             methods: HashMap::new(),
-            method_inst: HashMap::new(),
             field_def: HashMap::new(),
             derived: HashMap::new(),
             ctxs: Vec::new(),
@@ -104,19 +103,9 @@ impl Default for Generics {
 }
 
 impl Generics {
-    /// The instantiation a method descriptor stands for: the IL source method and its arguments.
-    pub fn method_inst(&self, m: MethodId) -> Option<&MethodInst> {
-        self.method_inst.get(&m)
-    }
-
     /// The definition field an instantiated field was cloned from.
     pub fn field_def(&self, f: FieldId) -> FieldId {
         self.field_def.get(&f).copied().unwrap_or(f)
-    }
-
-    /// The method that carries the IL of `m` (the generic definition for an instantiation).
-    pub fn il_method(&self, m: MethodId) -> MethodId {
-        self.method_inst.get(&m).map_or(m, |mi| mi.def)
     }
 
     /// The interned index of an exact context.

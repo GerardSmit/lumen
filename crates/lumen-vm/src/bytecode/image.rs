@@ -31,6 +31,11 @@ pub trait ImageCodec<L: Lang> {
     fn decode_const(&mut self, r: &mut Reader<'_>) -> Result<L::Value, String>;
     fn encode_data(&mut self, w: &mut Writer, d: &L::ProtoData) -> Result<(), String>;
     fn decode_data(&mut self, r: &mut Reader<'_>) -> Result<L::ProtoData, String>;
+    /// Called with the decoded code words of a prototype before it is built, so that a codec can
+    /// write numbers that only mean something in this process.
+    fn link(&mut self, _code: &mut [u32]) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// The fingerprint images of this build and `codec` carry: the prototype format, the core op
@@ -167,7 +172,7 @@ fn decode_proto<L: Lang>(r: &mut Reader<'_>, codec: &mut dyn ImageCodec<L>, dept
     let reserve = u16::try_from(r.uv()?).map_err(|_| "frame too large")?;
     let ics = r.u32()?;
     let n = r.count()?;
-    let mut code = Vec::with_capacity(n);
+    let mut code: Vec<u32> = Vec::with_capacity(n);
     for _ in 0..n {
         code.push(r.u32_le()?);
     }
@@ -201,6 +206,7 @@ fn decode_proto<L: Lang>(r: &mut Reader<'_>, codec: &mut dyn ImageCodec<L>, dept
         });
     }
     let data = codec.decode_data(r)?;
+    codec.link(&mut code)?;
     let native = r.bool()?;
     let guards = (0..r.count()?).map(|_| r.uv()).collect::<Result<Vec<_>, _>>()?;
     let n = r.count()?;

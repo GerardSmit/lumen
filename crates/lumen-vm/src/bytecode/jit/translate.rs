@@ -21,6 +21,7 @@ use std::rc::Rc;
 mod facts;
 pub(super) use facts::plain_regs;
 mod inline;
+mod math;
 mod memory;
 mod params;
 mod scalar;
@@ -168,6 +169,8 @@ struct Tr<'a, 'f, L: Lang> {
     cells: Vec<Box<[super::CallCell<L>; super::CALL_WAYS]>>,
     /// Prototypes run in place of a call: held weakly so the address the code compares stays theirs.
     inlined: Vec<std::rc::Weak<Proto<L>>>,
+    /// Values whose addresses the code compares.
+    pins: Vec<Rc<dyn std::any::Any>>,
     /// Commit guards whose addresses the inlined calls embed.
     inline_checks: Vec<Box<inline::Check<L>>>,
     call_epoch: usize,
@@ -307,6 +310,7 @@ pub(super) fn build_region<L: Lang>(
         speculate: h.speculate,
         cells: Vec::new(),
         inlined: Vec::new(),
+        pins: Vec::new(),
         inline_checks: Vec::new(),
         call_epoch: h.call_epoch,
         aot: h.aot,
@@ -362,6 +366,7 @@ pub(super) fn build_region<L: Lang>(
         fb,
         cells,
         inlined,
+        pins,
         inline_checks,
         syms,
         ..
@@ -387,7 +392,7 @@ pub(super) fn build_region<L: Lang>(
             read_guards,
             fact_exits,
             entries,
-            cells: Box::new((cells, inlined, inline_checks)),
+            cells: Box::new((cells, inlined, pins, inline_checks)),
         },
     ))
 }
@@ -1961,6 +1966,9 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             Op::Call => {
                 let used = uses_of::<L>(self.p, insn, self.n());
+                if c == 2 && L::jit_helper(op) && b.checked_sub(1).is_some_and(|n| self.math_call(pc, a, n, &used)) {
+                    return Ok(());
+                }
                 self.sync_set(&used);
                 if !L::jit_helper(op) {
                     self.exit(pc, EXIT_RESUME);
@@ -2941,6 +2949,10 @@ impl<L: Lang> Tr<'_, '_, L> {
             Int64Op::Xor => BinaryOp::Bxor,
             Int64Op::Shl => BinaryOp::Ishl,
             Int64Op::Shr => BinaryOp::Sshr,
+            Int64Op::Narrow(w) => {
+                let z = self.narrow64(xv, w);
+                return self.store_int(dst, z);
+            }
         };
         if !matches!(op, Int64Op::Shl | Int64Op::Shr) {
             let z = self.fb.binary(bop, xv, yv);

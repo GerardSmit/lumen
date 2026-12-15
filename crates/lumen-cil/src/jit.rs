@@ -565,7 +565,7 @@ pub fn prepare(rt: &Runtime, method: MethodId, p: &Proto<Runtime>) {
         return;
     }
     let md = rt.ts.method(method);
-    p.set_param_guards(param_guards(&md.sig));
+    p.set_param_guards(param_guards(md.sig()));
     if aggressive(md.impl_flags) {
         p.request_native();
     }

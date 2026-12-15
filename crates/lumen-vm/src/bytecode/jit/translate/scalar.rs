@@ -19,7 +19,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let (dst, x, y) = (i.a(), i.b(), i.c());
         let binary = match op {
             ScalarOp::I32ToF32 { .. } | ScalarOp::F32ToI32 { .. } | ScalarOp::IntConvert { .. } => false,
-            ScalarOp::F32 { op } => matches!(op, F32Op::Min | F32Op::Max),
+            ScalarOp::F32 { op } => op.binary(),
             ScalarOp::F32Compare { .. } | ScalarOp::HandleCompare { .. } | ScalarOp::IntCompare { .. } | ScalarOp::Int { .. } => true,
         };
         if writes != Some((dst as u8, 1)) || dst >= self.n()
@@ -54,27 +54,22 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             ScalarOp::F32 { op } => {
                 let a = self.source(x, float, MemKind::F32, miss);
+                let b = if op.binary() { self.source(y, float, MemKind::F32, miss) } else { a };
                 let z = match op {
-                    F32Op::Copy => a,
-                    F32Op::Abs => self.fb.unary(UnaryOp::Fabs, a),
-                    F32Op::Sqrt => self.fb.unary(UnaryOp::Sqrt, a),
-                    F32Op::Floor => self.fb.unary(UnaryOp::Floor, a),
-                    F32Op::Ceil => self.fb.unary(UnaryOp::Ceil, a),
                     F32Op::Call(f) => {
                         let bits = self.fb.convert(ConvOp::Bitcast, Type::I32, a);
                         let f = self.helper(f as usize, &[Type::I32], Some(Type::I32));
                         let z = self.fb.call_fn(f, &[bits])[0];
                         self.fb.convert(ConvOp::Bitcast, Type::F32, z)
                     }
-                    F32Op::Min | F32Op::Max => {
-                        let b = self.source(y, float, MemKind::F32, miss);
-                        let z = self.fb.binary(if matches!(op, F32Op::Min) { BinaryOp::Fmin } else { BinaryOp::Fmax }, a, b);
-                        // Which NaN comes out is up to the machine.
-                        let number = self.fb.fcmp(FloatCC::Eq, z, z);
-                        self.guard_or(number, miss);
-                        z
-                    }
+                    F32Op::Call2(none) => match none {},
+                    _ => self.math_inline(&op, a, b).expect("an operation of its own"),
                 };
+                if matches!(op, F32Op::Min | F32Op::Max) {
+                    // Which NaN comes out is up to the machine.
+                    let number = self.fb.fcmp(FloatCC::Eq, z, z);
+                    self.guard_or(number, miss);
+                }
                 (float, MemKind::F32, z)
             }
             ScalarOp::HandleCompare { op, tags, nil } => {
@@ -172,6 +167,24 @@ impl<L: Lang> Tr<'_, '_, L> {
             (Type::I64, _) => self.fb.convert(ConvOp::Wrap, Type::I32, v),
             _ => self.fb.convert(extend, Type::I64, v),
         }
+    }
+
+    /// The 64-bit integer `v` cut to `w` and extended again.
+    pub(super) fn narrow64(&mut self, v: V, w: IntWidth) -> V {
+        let extend = match w {
+            IntWidth::I64 => return v,
+            IntWidth::I8 | IntWidth::I16 | IntWidth::I32 => ConvOp::Sext,
+            IntWidth::U8 | IntWidth::U16 | IntWidth::U32 | IntWidth::Pointer => ConvOp::Uext,
+        };
+        if w == IntWidth::Pointer && PTR == Type::I64 {
+            return v;
+        }
+        let low = self.fb.convert(ConvOp::Wrap, Type::I32, v);
+        let low = match w {
+            IntWidth::Pointer => low,
+            w => self.int_result(low, w).1,
+        };
+        self.fb.convert(extend, Type::I64, low)
     }
 
     /// `v` narrowed to `w`, as a payload.

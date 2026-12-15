@@ -71,7 +71,7 @@ impl TypeSystem {
         let def_methods = self.ty(def).methods.clone();
         let found = def_methods.iter().position(|&m| {
             let md = self.method(m);
-            *md.name == *name && self.sigs_match(asm, sig, md.asm, &md.sig)
+            *md.name == *name && self.sigs_match(asm, sig, md.asm, md.sig())
         });
         let i = found.ok_or_else(|| format!("method not found: {}::{name}", self.ty(def).name))?;
         Ok(self.ty(owner).methods[i])

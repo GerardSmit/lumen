@@ -67,7 +67,7 @@ fn posmod(a: i64, b: i64) -> i64 {
     }
 }
 
-fn fposmod(a: f64, b: f64) -> f64 {
+pub(crate) fn fposmod(a: f64, b: f64) -> f64 {
     let v = a % b;
     if (v < 0.0 && b > 0.0) || (v > 0.0 && b < 0.0) {
         v + b

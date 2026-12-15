@@ -194,6 +194,15 @@ pub fn base_desc(v: &Value) -> String {
 
 // ---- truthiness, equality, hashing ---------------------------------------------------------------
 
+/// Whether `v` is immutable data, or copied before it is changed: one value can serve every
+/// evaluation of a constant expression.
+pub fn is_plain(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Str(_) | Value::StrName(_) | Value::NodePath(_) | Value::Host(_)
+    )
+}
+
 /// `Variant::booleanize`: false for null, zero, empty strings and containers, null objects.
 pub fn truthy(v: &Value) -> bool {
     match v {

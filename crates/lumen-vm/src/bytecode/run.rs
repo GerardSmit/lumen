@@ -301,6 +301,36 @@ pub(super) fn other<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, narg
     lang.call_other(th, NativeCall { func, nargs })
 }
 
+/// Run the call of the value at `func` with `nargs` arguments, made by the instruction of `p` whose
+/// last word is at `last`, when it is a math function on plain numbers ([`Lang::math_call`]).
+///
+/// # Safety
+/// The call window is in the stack of `th`, and nothing lies above it.
+#[inline]
+pub(super) unsafe fn math<L: Lang>(
+    lang: &L,
+    th: &mut Thread<L>,
+    p: &Proto<L>,
+    last: usize,
+    func: usize,
+    nargs: usize,
+    want: i32,
+) -> bool {
+    if want != 1 {
+        return false;
+    }
+    let w = th.stack.as_mut_ptr().add(func);
+    let args = std::slice::from_raw_parts(w.add(1), nargs);
+    let Some(m) = lang.math_call(&*w, args) else { return false };
+    let Some(v) = args.get(m.at as usize..).and_then(|a| m.f.eval::<L>(a)) else { return false };
+    p.jit.note_math::<L>(last, &m, &*w, args);
+    step::put::<L>(w, v);
+    for i in 1..=nargs {
+        step::put::<L>(w.add(i), Default::default());
+    }
+    true
+}
+
 /// A native's results (the top `n` slots) placed at `func` for a caller wanting `want`.
 #[inline]
 pub(super) unsafe fn finish_native<L: Lang>(th: &mut Thread<L>, func: usize, n: usize, want: i32) {
@@ -744,6 +774,11 @@ fn dispatch_loop<L: Lang>(
                                     if nat {
                                         native!(0);
                                     }
+                                    break;
+                                }
+                                Callee::Native | Callee::Other
+                                    if L::MATH && math(lang, th, &*proto!(), pc!() - 1, func, nargs, want) =>
+                                {
                                     break;
                                 }
                                 Callee::Native => match tri!(native(lang, th, func, nargs)) {

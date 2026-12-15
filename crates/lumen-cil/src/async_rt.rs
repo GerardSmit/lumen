@@ -374,7 +374,7 @@ impl Runtime {
 /// The prototype of async method `m`'s entry: `AsyncStart` over the arguments.
 pub fn thunk(rt: &mut Runtime, m: MethodId) -> Result<Proto<Runtime>, String> {
     let md = rt.ts.method(m);
-    let (nargs, name) = (md.sig.arg_count(), rt.ts.method_name(m));
+    let (nargs, name) = (md.sig().arg_count(), rt.ts.method_name(m));
     let mut b = Builder::<Runtime>::new(&name, nargs as u8, false);
     b.ext(extops::ASYNC_START, 0, nargs as u8, 0);
     b.aux(m.0);
@@ -393,7 +393,7 @@ pub fn ext(rt: &mut Runtime, th: &mut VmThread, cx: ExtCtx<'_, Runtime>) -> R<Ex
             let nargs = i.b();
             let args: Vec<Value> = (0..nargs).map(|k| th.slot(base + k).clone()).collect();
             let md = rt.ts.method(m);
-            let (asm, ret) = (md.asm, md.sig.ret.clone());
+            let (asm, ret) = (md.asm, md.sig().ret.clone());
             let shape = Shape { asm, has_result: body_result(&ret).is_some(), ret };
             let body = rt.body_value(m);
             let task = start(rt, body, &args, shape)?;

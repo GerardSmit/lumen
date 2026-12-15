@@ -20,6 +20,11 @@ struct Big { public long A, B, C, D, E, F, G, H, I; }
 interface IShape { float Area(float k); }
 sealed class Square : IShape { public float Side; public float Area(float k) => Side * Side * k; }
 sealed class Circle : IShape { public float R; public float Area(float k) => R < 0 ? throw new ArgumentException("r") : R * R * 3f * k; }
+[Flags] enum Bits { None = 0, A = 1, B = 2, C = 4, All = 7, High = int.MinValue }
+[Flags] enum Narrow : byte { A = 1, Top = 128 }
+[Flags] enum Long : long { A = 1, Far = 1L << 40 }
+class Base { }
+class Derived : Base { }
 sealed class Node { public Node Next; public int V; public Tagged T; public Vec P; }
 
 static unsafe class P {
@@ -92,6 +97,36 @@ static unsafe class P {
         return s;
     }
     static int Compare(double a, double b) => (a < b ? 1 : 0) + (a <= b ? 2 : 0) + (a > b ? 4 : 0) + (a >= b ? 8 : 0) + (a == b ? 16 : 0) + (a != b ? 32 : 0);
+    static bool Has(Bits v, Bits f) => v.HasFlag(f);
+    static int HasMany(Bits v, Narrow s, Long w, int k) {
+        int r = v.HasFlag(Bits.A | Bits.C) ? 1 : 0;
+        if (s.HasFlag(Narrow.Top)) r |= 2;
+        if (!w.HasFlag(Long.Far)) r |= 4;
+        if (v.HasFlag(k > 2 ? Bits.B : Bits.C)) r |= 8;
+        return v.HasFlag(v = Bits.All) ? r | 16 : r;
+    }
+    static bool HasOther(Bits v, Enum f) => v.HasFlag(f);
+    static int Boxes(int v, long w) {
+        object a = v, b = a, c = v;
+        v += 5;
+        int r = (int)a + (ReferenceEquals(a, b) ? 1 : 0) + (ReferenceEquals(a, c) ? 2 : 0) + (ReferenceEquals((object)v, (object)v) ? 4 : 0);
+        return r + Through<int, int>(v) + (int)Through<long, long>(w) + (int)Through<Bits, int>((Bits)v);
+    }
+    static U Through<T, U>(T v) => (U)(object)v;
+    static int Types(object o) {
+        int r = 0;
+        if (o.GetType() == typeof(Base)) r |= 1;
+        if (o.GetType() != typeof(Derived)) r |= 2;
+        if (o.GetType() == typeof(string)) r |= 4;
+        if (o.GetType() == typeof(Bits)) r |= 8;
+        if (o.GetType() == typeof(int)) r |= 16;
+        if (o.GetType() == typeof(int[])) r |= 32;
+        Type t = o.GetType();
+        return r | (t == typeof(Base) ? 64 : 0) | (t != typeof(Derived) ? 128 : 0);
+    }
+    static int Shapes<T>() => (typeof(T).IsPrimitive ? 1 : 0) | (typeof(T).IsEnum ? 2 : 0) | (typeof(T).IsValueType ? 4 : 0) | (typeof(T).IsByRefLike ? 8 : 0) | (typeof(T) == typeof(int) ? 16 : 0);
+    static int Known() => (typeof(int).IsPrimitive ? 1 : 0) | (typeof(Bits).IsPrimitive ? 2 : 0) | (typeof(Bits).IsEnum ? 4 : 0) | (typeof(string).IsValueType ? 8 : 0)
+        | (typeof(Vec).IsValueType ? 16 : 0) | (typeof(Span<int>).IsByRefLike ? 32 : 0) | (typeof(int) == typeof(uint) ? 64 : 0) | (typeof(nint).IsPrimitive ? 128 : 0) | (typeof(decimal).IsPrimitive ? 256 : 0);
     static int Walk(Node n) { int s = 0; while (n != null) { s = s * 3 + n.V; n.T.N++; n.P.X += 1; if (n.T.Name == null) n.T.Name = "n" + n.V; n = n.Next; } return s; }
 
     static string Try(Func<object> f) { try { return Convert.ToString(f(), System.Globalization.CultureInfo.InvariantCulture); } catch (Exception e) { return e.GetType().Name; } }
@@ -117,6 +152,12 @@ static unsafe class P {
             s.Append('\n');
         }
         s.Append(Wide(ints)).Append(Wide(new int[3])).Append('\n');
+        foreach (int a in ints) {
+            s.Append(Has((Bits)a, Bits.B)).Append(Has((Bits)a, Bits.None)).Append(Has((Bits)a, Bits.High)).Append(HasMany((Bits)a, (Narrow)a, (Long)((long)a << 34), a)).Append(' ').Append(Boxes(a, a)).Append(' ');
+            s.Append(Try(() => HasOther((Bits)a, Bits.A))).Append(Try(() => HasOther((Bits)a, Narrow.A))).Append(Try(() => HasOther((Bits)a, null))).Append(' ');
+        }
+        foreach (object o in new object[] { new Base(), new Derived(), "s", Bits.A, 1, new int[1], new uint[1], null }) s.Append(Try(() => Types(o))).Append(' ');
+        s.Append(Shapes<int>()).Append(Shapes<Bits>()).Append(Shapes<string>()).Append(Shapes<Vec>()).Append(Shapes<nint>()).Append(Known()).Append(Try(() => Through<int, long>(3))).Append('\n');
         var node = new Node { V = 3, Next = new Node { V = 4 } };
         object text = "t";
         for (int i = -1; i < 6; i++) {

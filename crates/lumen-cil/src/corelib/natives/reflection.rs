@@ -185,7 +185,7 @@ pub(crate) fn create_default_instance(rt: &mut CilCtx, t: TypeId) -> R<Value> {
     let obj = rt.new_object(t)?;
     let ctor = rt.ts.ty(t).methods.iter().copied().find(|&m| {
         let md = rt.ts.method(m);
-        md.is_ctor() && !md.is_static() && md.sig.params.is_empty()
+        md.is_ctor() && !md.is_static() && md.sig().params.is_empty()
     });
     let Some(ctor) = ctor else {
         if rt.ts.is_value_type(t) {
@@ -263,6 +263,12 @@ pub mod reflection {
         };
         set_out(out, &v);
         Ok(())
+    }
+
+    /// Types are equivalent beyond being the same only through COM type equivalence.
+    #[op(rename(cil = "QCall!RuntimeTypeHandle_IsEquivalentTo"))]
+    pub fn handle_is_equivalent(rt: &mut CilCtx, a: Addr, b: Addr) -> Result<i32, Value> {
+        Ok((qcall_type(rt, a)? == qcall_type(rt, b)?) as i32)
     }
 
     #[op(rename(cil = "QCall!RuntimeTypeHandle_GetInstantiation"))]

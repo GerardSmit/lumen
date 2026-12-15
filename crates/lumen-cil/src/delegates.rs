@@ -282,7 +282,7 @@ pub fn virtual_target(rt: &mut Runtime, ty: TypeId, m: MethodId) -> MethodId {
     if !md.is_virtual() {
         return m;
     }
-    let (name, asm, sig, owner) = (md.name.clone(), md.asm, md.sig.clone(), md.owner);
+    let (name, asm, sig, owner) = (md.name, md.asm, md.sig().clone(), md.owner);
     if let Ok(t) = rt.ts.virtual_target(ty, m) {
         return t;
     }
@@ -299,8 +299,8 @@ pub fn virtual_target(rt: &mut Runtime, ty: TypeId, m: MethodId) -> MethodId {
         }
         for c in rt.ts.ty(t).methods.clone() {
             let cd = rt.ts.method(c);
-            if cd.is_virtual() && !cd.is_abstract() && cd.name == name && cd.sig.params.len() == sig.params.len() {
-                let (casm, csig) = (cd.asm, cd.sig.clone());
+            if cd.is_virtual() && !cd.is_abstract() && cd.name == name && cd.sig().params.len() == sig.params.len() {
+                let (casm, csig) = (cd.asm, cd.sig().clone());
                 if rt.ts.canon(casm, &csig.ret) == rt.ts.canon(asm, &sig.ret)
                     && csig.params.iter().zip(&sig.params).all(|(x, y)| rt.ts.canon(casm, x) == rt.ts.canon(asm, y))
                 {

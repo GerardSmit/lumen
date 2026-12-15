@@ -175,6 +175,8 @@ pub struct Toy {
     pub hot_backedges: u32,
     pub slow_adds: u32,
     pub global_misses: u32,
+    /// Calls of the math natives that went through the native call protocol.
+    pub math_calls: u32,
     /// `Lang::safepoint` calls.
     pub safepoints: u32,
     pub jit: ToyJit,
@@ -724,6 +726,39 @@ impl Lang for Toy {
         (insn.opcode() == EXT_JNIL).then_some(1)
     }
 
+    fn fold_uses(i: &Insn) -> Option<FoldUses> {
+        let (a, b) = (i.a() as u8, i.b() as u8);
+        match i.opcode() {
+            EXT_ADDI => Some(FoldUses { reads: [(b, 1), (0, 0)], writes: (a, 1) }),
+            EXT_JNIL => Some(FoldUses { reads: [(a, 1), (0, 0)], writes: (0, 0) }),
+            _ => None,
+        }
+    }
+
+    fn fold_ext<'a>(i: &Insn, reg: &dyn Fn(usize) -> Option<&'a Value>) -> Option<Value> {
+        match (i.opcode(), reg(i.b())?) {
+            (EXT_ADDI, Value::Num(x)) => Some(Value::Num(x + i.c() as f64)),
+            _ => None,
+        }
+    }
+
+    const MATH: bool = true;
+
+    fn math_call(&self, f: &Value, _: &[Value]) -> Option<MathCall> {
+        let Value::Native(n) = f else { return None };
+        let is = |g: NativeFn| *n as usize == g as usize;
+        let f = if is(n_floor) {
+            MathFn::new(F64Op::Floor).ints(IntArgs::Own(IntMath::Same))
+        } else if is(n_sqrt) {
+            MathFn::new(F64Op::Sqrt).ints(IntArgs::Float).finite()
+        } else if is(n_min) {
+            MathFn::new(F64Op::Select { op: CmpOp::Lt, swap: true }).ints(IntArgs::Own(IntMath::Min))
+        } else {
+            return None;
+        };
+        Some(MathCall { f, at: 0 })
+    }
+
     fn ext(&mut self, th: &mut Thread<Toy>, cx: ExtCtx<'_, Toy>) -> Result<ExtFlow<Value>, Value> {
         let i = cx.insn;
         match i.opcode() {
@@ -852,6 +887,39 @@ pub fn n_sumdiff(_: &mut Toy, th: &mut Thread<Toy>, c: NativeCall) -> Result<Nat
 /// `count(...)`: the number of arguments.
 pub fn n_count(_: &mut Toy, th: &mut Thread<Toy>, c: NativeCall) -> Result<NativeRet, Value> {
     th.push(Value::Num(c.nargs as f64));
+    Ok(NativeRet::Return(1))
+}
+
+/// `floor(x)`: an integer is its own.
+pub fn n_floor(toy: &mut Toy, th: &mut Thread<Toy>, c: NativeCall) -> Result<NativeRet, Value> {
+    toy.math_calls += 1;
+    let v = match th.arg(&c, 0) {
+        Some(Value::Num(x)) => Value::Num(x.floor()),
+        Some(Value::Int(i)) => Value::Int(*i),
+        v => return Err(err(format!("floor of {v:?}"))),
+    };
+    th.push(v);
+    Ok(NativeRet::Return(1))
+}
+
+/// `sqrt(x)`: throws for a negative number.
+pub fn n_sqrt(toy: &mut Toy, th: &mut Thread<Toy>, c: NativeCall) -> Result<NativeRet, Value> {
+    toy.math_calls += 1;
+    let x = th.arg(&c, 0).and_then(as_f64).ok_or_else(|| err("not a number"))?;
+    if x < 0.0 {
+        return Err(err("domain"));
+    }
+    th.push(Value::Num(x.sqrt()));
+    Ok(NativeRet::Return(1))
+}
+
+/// `min(x, y)`: the first of equal and of unordered ones.
+pub fn n_min(toy: &mut Toy, th: &mut Thread<Toy>, c: NativeCall) -> Result<NativeRet, Value> {
+    toy.math_calls += 1;
+    let (Some(x), Some(y)) = (th.arg(&c, 0), th.arg(&c, 1)) else { return Err(err("two arguments")) };
+    let (Some(a), Some(b)) = (as_f64(x), as_f64(y)) else { return Err(err("not a number")) };
+    let v = if b < a { y.clone() } else { x.clone() };
+    th.push(v);
     Ok(NativeRet::Return(1))
 }
 

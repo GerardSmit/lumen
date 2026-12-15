@@ -6,7 +6,8 @@
 //! version comes from the application's `*.runtimeconfig.json` (the highest installed version
 //! with the same major, else the highest installed).
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -29,6 +30,9 @@ pub struct Universe {
     by_name: HashMap<String, AsmId>,
     search: Vec<PathBuf>,
     missing: HashMap<String, ()>,
+    type_refs: HashMap<(AsmId, u32), DefRef>,
+    content_hashes: HashMap<AsmId, u64>,
+    closure_hashes: RefCell<HashMap<AsmId, Option<u64>>>,
 }
 
 impl Universe {
@@ -73,7 +77,60 @@ impl Universe {
         }
         self.by_name.insert(asm.name.clone(), id);
         self.assemblies.push(Rc::new(asm));
+        self.closure_hashes.get_mut().clear();
         Ok(id)
+    }
+
+    /// Records the hash of the bytes of `asm`, which an image uses to tell assemblies apart.
+    pub fn set_content_hash(&mut self, asm: AsmId, hash: u64) {
+        self.content_hashes.insert(asm, hash);
+        self.closure_hashes.get_mut().clear();
+    }
+
+    /// A stable hash of `asm` and every loaded assembly its references reach, the core library always among them: the sorted
+    /// (name, content hash) pairs, a reference without an assembly of its own counting as hash 0. `None` when
+    /// one of the loaded assemblies has no content hash.
+    pub fn closure_hash(&self, asm: AsmId) -> Option<u64> {
+        if let Some(&h) = self.closure_hashes.borrow().get(&asm) {
+            return h;
+        }
+        let h = self.compute_closure_hash(asm);
+        self.closure_hashes.borrow_mut().insert(asm, h);
+        h
+    }
+
+    fn compute_closure_hash(&self, asm: AsmId) -> Option<u64> {
+        // Code depends on the core library even when its assembly only names facades of it.
+        let core = self.by_name.get(crate::corelib::framework::CORELIB).copied();
+        let mut work: Vec<AsmId> = core.into_iter().filter(|&c| c != asm).chain([asm]).collect();
+        let mut seen: HashSet<AsmId> = work.iter().copied().collect();
+        let mut pairs: Vec<(&str, u64)> = Vec::new();
+        while let Some(id) = work.pop() {
+            let a = self.assemblies.get(id.0 as usize)?;
+            pairs.push((&a.name, *self.content_hashes.get(&id)?));
+            let mut rid = 1;
+            while let Some(name) = a.assembly_ref_name(rid) {
+                rid += 1;
+                // Not a name that only stands for the core library: those appear as code asks for them.
+                match self.by_name.get(name).filter(|t| self.get(**t).name == *name) {
+                    Some(&t) => {
+                        if seen.insert(t) {
+                            work.push(t);
+                        }
+                    }
+                    None => pairs.push((name, 0)),
+                }
+            }
+        }
+        pairs.sort_unstable();
+        pairs.dedup();
+        let mut h = lumen_common::fasthash::FNV1A64_OFFSET;
+        for (name, hash) in pairs {
+            h = lumen_common::fasthash::fnv1a64(h, name.as_bytes());
+            h = lumen_common::fasthash::fnv1a64(h, &[0]);
+            h = lumen_common::fasthash::fnv1a64(h, &hash.to_le_bytes());
+        }
+        Some(h)
     }
 
     /// The assembly called `name`, loading it from the search path when needed.
@@ -94,6 +151,7 @@ impl Universe {
         match loaded {
             Some(id) => {
                 self.by_name.insert(name.to_string(), id);
+                self.closure_hashes.get_mut().clear();
                 Some(id)
             }
             None => {
@@ -114,22 +172,31 @@ impl Universe {
         match token.table()? {
             TableId::TypeDef => Some(DefRef { asm: from, rid: token.rid() }),
             TableId::TypeRef => {
-                let asm = self.get(from).clone();
-                let info = asm.type_ref(token.rid()).ok()?;
-                match info.scope.table()? {
-                    TableId::AssemblyRef => {
-                        let target = self.assembly_ref(from, info.scope.rid())?;
-                        self.find_in(target, info.namespace, info.name)
-                    }
-                    TableId::TypeRef => {
-                        let outer = self.resolve_type(from, info.scope)?;
-                        let oa = self.get(outer.asm).clone();
-                        oa.nested_type(outer.rid, info.name).map(|rid| DefRef { asm: outer.asm, rid })
-                    }
-                    _ => self.find_in(from, info.namespace, info.name),
+                if let Some(&d) = self.type_refs.get(&(from, token.rid())) {
+                    return Some(d);
                 }
+                let d = self.resolve_type_ref(from, token)?;
+                self.type_refs.insert((from, token.rid()), d);
+                Some(d)
             }
             _ => None,
+        }
+    }
+
+    fn resolve_type_ref(&mut self, from: AsmId, token: Token) -> Option<DefRef> {
+        let asm = self.get(from).clone();
+        let info = asm.type_ref(token.rid()).ok()?;
+        match info.scope.table()? {
+            TableId::AssemblyRef => {
+                let target = self.assembly_ref(from, info.scope.rid())?;
+                self.find_in(target, info.namespace, info.name)
+            }
+            TableId::TypeRef => {
+                let outer = self.resolve_type(from, info.scope)?;
+                let oa = self.get(outer.asm).clone();
+                oa.nested_type(outer.rid, info.name).map(|rid| DefRef { asm: outer.asm, rid })
+            }
+            _ => self.find_in(from, info.namespace, info.name),
         }
     }
 

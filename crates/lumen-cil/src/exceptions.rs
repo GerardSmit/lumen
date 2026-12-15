@@ -139,6 +139,11 @@ thread_local! {
     static UNCATCHABLE: Cell<[u32; 2]> = const { Cell::new([u32::MAX; 2]) };
 }
 
+/// A new runtime numbers its types itself.
+pub(crate) fn forget_uncatchable() {
+    UNCATCHABLE.with(|c| c.set([u32::MAX; 2]));
+}
+
 /// The exceptions no handler catches: a stack overflow ends the process, as in CoreCLR, and the
 /// host's interrupt ends the run.
 const UNCATCHABLE_EXCEPTIONS: [&str; 2] = ["System.StackOverflowException", "System.Threading.ThreadAbortException"];
@@ -453,7 +458,7 @@ impl Runtime {
             let (owner, asm, rid) = (md.owner, md.asm, md.rid);
             let names = self.ts.universe.get(asm).param_names(rid);
             let params: Vec<String> = md
-                .sig
+                .sig()
                 .params
                 .iter()
                 .enumerate()
@@ -658,7 +663,7 @@ impl Runtime {
         while let Some(c) = cur {
             for m in self.ts.ty(c).methods.clone() {
                 let md = self.ts.method(m);
-                if &*md.name == name && !md.is_static() && md.sig.params.is_empty() {
+                if &*md.name == name && !md.is_static() && md.sig().params.is_empty() {
                     return Some(m);
                 }
             }

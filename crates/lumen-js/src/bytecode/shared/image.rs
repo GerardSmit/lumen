@@ -29,7 +29,7 @@ use crate::value::Value;
 
 /// Bumped when the translation (`translate`, the extension ops) changes in a way that makes
 /// images made before it wrong.
-const TRANSLATION: u64 = 1;
+const TRANSLATION: u64 = 2;
 
 const CONST_TAGS: prim_const::Tags = prim_const::Tags {
     undefined: 0,

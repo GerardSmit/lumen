@@ -116,6 +116,7 @@ using System;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
+[Flags] enum Bits { A = 1, B = 2 }
 class P {
     static int Twice(int v) { v += v; return v; }
     static int Clamp(int v, int lo, int hi) { if (v < lo) return lo; if (v > hi) return hi; return v; }
@@ -129,12 +130,13 @@ class P {
     static int Cold(int a) { if (a < 0) return Guarded(a); return a; }
     static int Depth(int n) => n == 0 ? 0 : 1 + Depth(n - 1);
     static int Wide(int a) { if (Vector128.IsHardwareAccelerated && a > 2) return Opaque(a); return Sse2.IsSupported ? Opaque(a) : a + 1; }
+    static int Flags(Bits b, object o) => b.HasFlag(Bits.B) && o.GetType() == typeof(Bits) && typeof(int).IsPrimitive ? 1 : 2;
     static int sink;
     static int Once(int a) { int s = Twice(a); for (int i = 0; i < 40; i++) s += i ^ a; return s; }
     static int Rarely(int a) { int s = Twice(a); if (a % 500 == 0) s += Twice(s); return s; }
     static int Main() {
         int s = 0;
-        for (int i = 0; i < 3000; i++) sink ^= Once(i) + Rarely(i) + Wide(i);
+        for (int i = 0; i < 3000; i++) sink ^= Once(i) + Rarely(i) + Wide(i) + Flags((Bits)i, s);
         for (int i = 0; i < 3000; i++) s += Region(i) + Outer(i) + Cold(i) + Depth(i & 3);
         return s == 9306101 ? 0 : s;
     }
@@ -159,6 +161,8 @@ class P {
     }
     // Branches for hardware the runtime never reports are not even translated.
     assert_eq!(spliced("Wide"), (false, 0));
+    // Flag and type tests need neither boxes nor calls.
+    assert_eq!(spliced("Flags"), (false, 0));
     // A warm function stays a call where the hot one rarely calls it.
     assert_eq!(spliced("Rarely"), (true, 1));
     for name in ["Region", "Outer", "Cold", "Depth"] {

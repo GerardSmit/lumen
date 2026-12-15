@@ -15,7 +15,7 @@ use std::cell::Cell;
 
 use super::jit::{ElemSpec, EntryReg, EqSpec, ExtJit, FrameLeaves, IcFieldSpec, JitMode, JitSpec, SlotSpec, TableSpec, CALL_WORDS};
 use super::op::{ArithOp, CmpOp, Op};
-use super::{Closure, Insn, Operand, Proto, Storage, Thread};
+use super::{Closure, FoldUses, Insn, MathCall, Moved, Operand, Proto, Storage, Thread};
 use crate::exec::{IcSlot, Suspend};
 use crate::value::VmValue;
 
@@ -568,6 +568,24 @@ pub trait Lang: Sized + 'static {
         let _ = (op, word);
         1
     }
+    /// The registers extension instruction `insn` uses, for constant folding
+    /// ([`Builder::fold`](super::Builder::fold)): only those from [`Fold::temps`](super::Fold::temps)
+    /// on matter. `None` when it may use any of them, or continue anywhere but at the next
+    /// instruction and [`Lang::ext_target_aux`].
+    fn fold_uses(insn: &Insn) -> Option<FoldUses> {
+        let _ = insn;
+        None
+    }
+    /// The value extension instruction `insn` leaves in `R(A)` when that is all it does and the
+    /// registers it reads ([`Lang::fold_uses`], known through `reg`) hold constants.
+    fn fold_ext<'a>(insn: &Insn, reg: &dyn Fn(usize) -> Option<&'a Self::Value>) -> Option<Self::Value> {
+        let _ = (insn, reg);
+        None
+    }
+    /// Folding moved the instructions of the prototype being built: correct the pcs in `data`.
+    fn fold_moved(data: &mut Self::ProtoData, moved: &Moved) {
+        let _ = (data, moved);
+    }
     /// The auxiliary word (1 or 2) of extension instruction `insn` that holds an absolute pc it
     /// may continue at (`ExtFlow::Jump`), for [`instrument`](super::instrument) to relocate.
     fn ext_target_aux(insn: &Insn) -> Option<usize> {
@@ -872,6 +890,15 @@ pub trait Lang: Sized + 'static {
     /// Call-site caches bound under an older count are rebound.
     fn jit_call_epoch(&self) -> *const u32 {
         std::ptr::null()
+    }
+    /// The language names pure math functions ([`Lang::math_call`]).
+    const MATH: bool = false;
+    /// The pure math function a call of `f` with `args` runs. The answer depends only on `f`, and
+    /// on the argument [`MathCall::at`] names, for as long as those values live. Called for every
+    /// call of a value that is no closure, so it must be quick to decline.
+    fn math_call(&self, f: &Self::Value, args: &[Self::Value]) -> Option<MathCall> {
+        let _ = (f, args);
+        None
     }
     /// The interpreter records the closure each call instruction entered; native code runs a
     /// short straight-line callee in place of such a call (needs [`Lang::JIT_FRAME`] with

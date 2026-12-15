@@ -13,6 +13,7 @@ pub mod host;
 pub mod image;
 pub mod lang;
 pub mod lexer;
+mod math;
 pub mod obj;
 pub mod ops;
 pub mod parser;

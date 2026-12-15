@@ -116,6 +116,7 @@ impl Compiler<'_> {
             }
             ExprKind::Unary(op, a) => {
                 if let Some(v) = self.const_eval(e, false) {
+                    self.warn_folded_int_div(a);
                     return Ok(self.load_value(v, dst));
                 }
                 let (ra, ta) = self.expr(a)?;
@@ -804,6 +805,18 @@ impl Compiler<'_> {
             self.error(line, "Invalid constructor \"Object()\", use \"Object.new()\" instead.");
             return Err(());
         }
+        if let Some(v) = self.const_call(n, args, false).filter(ops::is_plain) {
+            for a in args {
+                self.warn_folded_int_div(a);
+            }
+            self.load_value(v, dst);
+            if let Some(i) = vt::by_name(n) {
+                return Ok(TypeSpec::Builtin(i));
+            }
+            let ts: Vec<TypeSpec> = args.iter().map(|a| self.peek_type(a)).collect();
+            let ret = crate::builtins::utility_info(n).map_or(TypeSpec::Variant, |i| i.2);
+            return Ok(self.utility_ret(n, &ts).unwrap_or(ret));
+        }
         if matches!(n, "float" | "int") && args.len() == 1 && self.global_class(n).is_some() {
             let r = self.alloc();
             let t = self.expr_to(&args[0], r)?;
@@ -1074,6 +1087,7 @@ impl Compiler<'_> {
 
     fn attr(&mut self, obj: &Expr, name: &str, dst: u8, line: Line) -> CResult<TypeSpec> {
         if let Some(v) = self.const_eval(&Expr::new(ExprKind::Attr { e: Box::new(obj.clone()), name: name.into() }, line, 0), false) {
+            self.warn_folded_int_div(obj);
             let q = if matches!(v, Value::Int(_)) { self.enum_of(obj) } else { None };
             let t = self.load_value(v, dst);
             return Ok(q.map_or(t, TypeSpec::Enum));
@@ -1316,15 +1330,17 @@ impl Compiler<'_> {
             }),
             ExprKind::Ident(n) => {
                 if !self.funcs.is_empty() {
-                    let f = self.funcs.last().unwrap();
-                    if let Some(l) = f.locals.iter().rev().find(|l| &*l.name == n.as_ref() && !l.pending) {
+                    let f = self.funcs.last_mut().unwrap();
+                    if let Some(l) = f.locals.iter_mut().rev().find(|l| &*l.name == n.as_ref() && !l.pending) {
+                        l.used |= l.constant.is_some();
                         return l.constant.clone();
                     }
                     if f.is_lambda {
                         // Captured locals of enclosing functions are not constant here unless
                         // they are local constants.
-                        for g in self.funcs.iter().rev().skip(1) {
-                            if let Some(l) = g.locals.iter().rev().find(|l| &*l.name == n.as_ref()) {
+                        for g in self.funcs.iter_mut().rev().skip(1) {
+                            if let Some(l) = g.locals.iter_mut().rev().find(|l| &*l.name == n.as_ref()) {
+                                l.used |= l.constant.is_some();
                                 return l.constant.clone();
                             }
                         }
@@ -1435,15 +1451,7 @@ impl Compiler<'_> {
                 if &**n == "@enum" {
                     return self.const_eval(&args[0], report);
                 }
-                if !crate::builtins::is_const_constructor(n) {
-                    return None;
-                }
-                let mut vals = Vec::with_capacity(args.len());
-                for a in args {
-                    vals.push(self.const_eval(a, report)?);
-                }
-                let f = self.global_class(n)?;
-                self.rt.call_fn_quiet(&f, &vals)
+                self.const_call(n, args, report)
             }
             ExprKind::Preload(p) => {
                 let ExprKind::Lit(Lit::Str(path)) = &p.kind else { return None };
@@ -1472,6 +1480,44 @@ impl Compiler<'_> {
             }
             _ => None,
         }
+    }
+
+    /// The value of a call of the builtin constructor or pure utility function `n` with constant
+    /// arguments.
+    fn const_call(&mut self, n: &str, args: &[Expr], report: bool) -> Option<Value> {
+        let constructor = crate::builtins::is_const_constructor(n);
+        if !constructor && !self.is_const_utility(n, args.len()) {
+            return None;
+        }
+        let mut vals = Vec::with_capacity(args.len());
+        for a in args {
+            vals.push(self.const_eval(a, report)?);
+        }
+        let f = if constructor { self.global_class(n)? } else { self.rt.get_global(n)? };
+        self.rt.call_fn_quiet(&f, &vals)
+    }
+
+    /// Whether `n(..)` with `argc` arguments calls a pure utility function, and no method of the
+    /// same name.
+    fn is_const_utility(&self, n: &str, argc: usize) -> bool {
+        if !crate::builtins::is_const_utility(n) {
+            return false;
+        }
+        if crate::builtins::utility_info(n).is_some_and(|(min, max, _)| argc < min || max.is_some_and(|m| argc > m)) {
+            return false;
+        }
+        let mut at = Some(self.cur_class());
+        while let Some(id) = at {
+            let c = &self.classes[id];
+            // SAFETY: classes are not mutably borrowed while compiling.
+            let k = unsafe { class_ref(&c.obj) };
+            let declared = c.ast.members.iter().any(|m| matches!(m, ast::Member::Func(f) if f.name.as_deref() == Some(n)));
+            if declared || k.methods.contains_key(n) || k.natives.contains_key(n) {
+                return false;
+            }
+            at = c.outer;
+        }
+        true
     }
 
     /// The static type of `e` without emitting code.
@@ -1664,12 +1710,21 @@ impl Compiler<'_> {
 impl Compiler<'_> {
     /// The `INTEGER_DIVISION` warnings of the operations inside a folded constant expression.
     fn warn_folded_int_div(&mut self, e: &Expr) {
-        if let ExprKind::Binary(op, a, b) = &e.kind {
-            if *op == BinOp::Div && self.peek_type(a).is_int() && self.peek_type(b).is_int() {
-                self.warn(e.line, "INTEGER_DIVISION", "Integer division. Decimal part will be discarded.".into());
+        match &e.kind {
+            ExprKind::Binary(op, a, b) => {
+                if *op == BinOp::Div && self.peek_type(a).is_int() && self.peek_type(b).is_int() {
+                    self.warn(e.line, "INTEGER_DIVISION", "Integer division. Decimal part will be discarded.".into());
+                }
+                self.warn_folded_int_div(a);
+                self.warn_folded_int_div(b);
             }
-            self.warn_folded_int_div(a);
-            self.warn_folded_int_div(b);
+            ExprKind::Unary(_, a) | ExprKind::Attr { e: a, .. } => self.warn_folded_int_div(a),
+            ExprKind::Call { args, .. } => {
+                for a in args {
+                    self.warn_folded_int_div(a);
+                }
+            }
+            _ => {}
         }
     }
 }

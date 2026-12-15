@@ -5,7 +5,11 @@
 //! stack depth alone, and every path into a join point agrees on where each slot is. Between
 //! joins the translator is lazy: an `ldarg` / `ldloc` pushes an *alias* of the local's own
 //! register instead of copying it, and the alias is materialised into its stack register only
-//! when something needs it there (a branch, a store to that local, a call window).
+//! when something needs it there (a branch, a store to that local, a call window). A `box` is lazy
+//! too: the object is allocated when an instruction takes it, and never for `Enum.HasFlag` or an
+//! `unbox.any` of the same type.
+
+use crate::types::TypeId;
 
 /// The stack type of a value (ECMA-335 III.1.1): what the instruction selection keys on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +64,15 @@ pub enum Loc {
 pub struct Ent {
     pub kind: Kind,
     pub loc: Loc,
+    /// A box of this type that nothing has needed as an object yet: `loc` has the plain value,
+    /// of this kind.
+    pub boxed: Option<(TypeId, Kind)>,
+}
+
+impl Ent {
+    pub fn new(kind: Kind, loc: Loc) -> Ent {
+        Ent { kind, loc, boxed: None }
+    }
 }
 
 /// The kind of the result of a binary numeric operation, `None` when the operand kinds do not

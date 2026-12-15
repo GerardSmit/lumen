@@ -7,7 +7,8 @@ use std::rc::Rc;
 
 use lumen_vm::bytecode::jit::{CallSpec, CellSpec, ExtJit, Int64Op, IntDivSpec, IntRound, JitSpec, RcSpec, Truth};
 use lumen_vm::bytecode::{
-    ArithOp, CallOther, Callee, Closure, CmpOp, ExtCtx, ExtFlow, Insn, IterStep, Lang, NativeCall, NativeRet, Site, VmError,
+    ArithOp, CallOther, Callee, Closure, CmpOp, ExtCtx, ExtFlow, FoldUses, Insn, IterStep, Lang, MathCall, Moved, NativeCall, NativeRet, Site,
+    VmError,
 };
 use lumen_vm::exec::{IcSlot, Suspend};
 use lumen_vm::heap::{Gc, GcBox};
@@ -1425,31 +1426,66 @@ impl Lang for Runtime {
     unsafe fn ext_fast(i: &Insn, regs: *mut Value, _consts: *const Value) -> bool {
         let r = |k: usize| &*regs.add(k);
         let v = match i.opcode() {
-            ext::BIN => match (r(i.b()), r(i.c())) {
-                (Value::Int(x), Value::Int(y)) => {
-                    let (x, y) = (*x, *y);
-                    Value::Int(match op_from(i.aux) {
-                        Op::BitAnd => x & y,
-                        Op::BitOr => x | y,
-                        Op::BitXor => x ^ y,
-                        Op::Shl if (0..64).contains(&y) => x << y,
-                        Op::Shr if (0..64).contains(&y) => x >> y,
-                        _ => return false,
-                    })
-                }
-                _ => return false,
-            },
-            ext::CONV => match (r(i.b()), i.c()) {
-                (Value::Int(x), 0) => Value::Float(*x as f64),
-                (Value::Float(x), 0) => Value::Float(*x),
-                (Value::Int(x), 1) => Value::Int(*x),
-                _ => return false,
-            },
+            ext::BIN => int_bits(op_from(i.aux), r(i.b()), r(i.c())),
+            ext::CONV => conv(r(i.b()), i.c()),
             ext::COERCE => return i.c() != 0 && r(i.a()).tag() as usize + 1 == i.c(),
             _ => return false,
         };
+        let Some(v) = v else { return false };
         *regs.add(i.a()) = v;
         true
+    }
+
+    fn fold_uses(i: &Insn) -> Option<FoldUses> {
+        let (a, b, c) = (i.a() as u8, i.b() as u8, i.c() as u8);
+        let uses = |r1, r2, writes| Some(FoldUses { reads: [r1, r2], writes });
+        let (none, dst) = ((0, 0), (a, 1));
+        match i.opcode() {
+            ext::COERCE => uses(dst, none, dst),
+            ext::BIN | ext::MATCH => uses((b, 1), (c, 1), dst),
+            ext::UNOP | ext::IS | ext::AS | ext::AWAIT | ext::GETRAW | ext::GETRAW_STATIC | ext::CONV | ext::MATCH_ARR | ext::MATCH_DICT
+            | ext::MKCALLABLE => uses((b, 1), none, dst),
+            ext::NEWARRAY => uses((b, u8::try_from(i.aux).ok()?), none, dst),
+            ext::NEWDICT => uses((b, u8::try_from(i.aux.checked_mul(2)?).ok()?), none, dst),
+            ext::SETF => uses(dst, (b, 1), dst),
+            ext::SETRAW | ext::SETRAW_STATIC | ext::ASSERT => uses(dst, (b, 1), none),
+            ext::RANGE => uses((b, c), none, (a, 3)),
+            ext::LAMBDA => uses(dst, (0, 1), dst),
+            ext::SUPER => uses(none, none, dst),
+            ext::GETNODE => uses((0, 1), none, dst),
+            _ => None,
+        }
+    }
+
+    fn fold_ext<'a>(i: &Insn, reg: &dyn Fn(usize) -> Option<&'a Value>) -> Option<Value> {
+        match i.opcode() {
+            ext::BIN => int_bits(op_from(i.aux), reg(i.b())?, reg(i.c())?),
+            ext::CONV => conv(reg(i.b())?, i.c()),
+            ext::COERCE => {
+                let v = reg(i.a())?;
+                match v {
+                    Value::Int(x) if i.c() == T_FLOAT as usize + 1 => Some(Value::Float(*x as f64)),
+                    _ => (i.c() == v.tag() as usize + 1).then(|| v.clone()),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn fold_moved(data: &mut GdProto, moved: &Moved) {
+        if let Some((pc, _)) = &mut data.catch {
+            *pc = moved.to(*pc);
+        }
+    }
+
+    const MATH: bool = true;
+
+    #[inline]
+    fn math_call(&self, f: &Value, _: &[Value]) -> Option<MathCall> {
+        let Value::Func(g) = f else { return None };
+        // SAFETY: as in `callee`.
+        let ObjKind::Native(n) = (unsafe { &payload(g).kind }) else { return None };
+        crate::math::math_fn(n.f as usize).map(|&f| MathCall { f, at: 0 })
     }
 
     fn jit_ext(i: &Insn) -> ExtJit {
@@ -1919,6 +1955,32 @@ pub(crate) fn coerce_hint(t: &TypeSpec) -> u8 {
         TypeSpec::Builtin(vt::BOOL) => T_BOOL + 1,
         _ => 0,
     }
+}
+
+/// A bit operation on two ints; `None` for anything else.
+#[inline(always)]
+fn int_bits(op: Op, x: &Value, y: &Value) -> Option<Value> {
+    let (Value::Int(x), Value::Int(y)) = (x, y) else { return None };
+    let (x, y) = (*x, *y);
+    Some(Value::Int(match op {
+        Op::BitAnd => x & y,
+        Op::BitOr => x | y,
+        Op::BitXor => x ^ y,
+        Op::Shl if (0..64).contains(&y) => x << y,
+        Op::Shr if (0..64).contains(&y) => x >> y,
+        _ => return None,
+    }))
+}
+
+/// `ext::CONV` of a number.
+#[inline(always)]
+fn conv(x: &Value, to: usize) -> Option<Value> {
+    Some(match (x, to) {
+        (Value::Int(x), 0) => Value::Float(*x as f64),
+        (Value::Float(x), 0) => Value::Float(*x),
+        (Value::Int(x), 1) => Value::Int(*x),
+        _ => return None,
+    })
 }
 
 fn op_from(n: u32) -> Op {

@@ -13,7 +13,7 @@ use cildec::{Instruction, OpCode, Operand, Token};
 
 use super::GenericArgs;
 use crate::metadata::{AsmId, IlBody};
-use crate::types::{TypeId, TypeSystem};
+use crate::types::{TypeId, TypeKind, TypeSystem};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -71,7 +71,7 @@ fn member_named(ts: &TypeSystem, asm: AsmId, t: Token, want: impl Fn(&str) -> bo
     }
 }
 
-fn is_member(ts: &TypeSystem, asm: AsmId, ins: &Instruction, ty: &str, name: &str) -> bool {
+pub(crate) fn is_member(ts: &TypeSystem, asm: AsmId, ins: &Instruction, ty: &str, name: &str) -> bool {
     matches!(ins.opcode, OpCode::Call | OpCode::Callvirt)
         && matches!(&ins.operand, Operand::Method(t) if member_name(ts, asm, *t).is_some_and(|(t, n)| t == ty && n == name))
 }
@@ -146,7 +146,7 @@ pub fn plan(ts: &mut TypeSystem, asm: AsmId, body: &IlBody, args: &GenericArgs, 
         let mut decided: Option<(usize, bool)> = None;
         if ins(i).is_some_and(|x| is_never(ts, asm, x)) {
             decided = Some((i, false));
-        } else if let Some(t1) = if typed { type_const(ts, i) } else { None } {
+        } else if let Some(t1) = type_const(ts, i) {
             if let (Some(t2), Some(op)) = (type_const(ts, i + 2), ins(i + 4)) {
                 if not_leader(i, i + 4) {
                     let eq = is_member(ts, asm, op, "System.Type", "op_Equality");
@@ -164,7 +164,11 @@ pub fn plan(ts: &mut TypeSystem, asm: AsmId, body: &IlBody, args: &GenericArgs, 
                         if is_member(ts, asm, op, "System.Type", "get_IsValueType") {
                             decided = Some((i + 2, ts.is_value_type(t1)));
                         } else if is_member(ts, asm, op, "System.Type", "get_IsEnum") {
-                            decided = Some((i + 2, ts.ty(t1).kind == crate::types::TypeKind::Enum));
+                            decided = Some((i + 2, ts.ty(t1).kind == TypeKind::Enum));
+                        } else if is_member(ts, asm, op, "System.Type", "get_IsPrimitive") {
+                            decided = Some((i + 2, ts.ty(t1).kind != TypeKind::Enum && ts.prim_of_type(t1).is_some()));
+                        } else if is_member(ts, asm, op, "System.Type", "get_IsByRefLike") {
+                            decided = Some((i + 2, ts.is_byref_like(t1)));
                         }
                     }
                 }

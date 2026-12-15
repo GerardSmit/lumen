@@ -711,9 +711,10 @@ pub fn host_get(rt: &mut Runtime, v: &Value, name: &str) -> Option<R<Value>> {
     None
 }
 
-/// A constant of a host class (`Vector2.ZERO`) at compile time.
-pub fn host_get_const(_rt: &mut Runtime, _v: &Value, _name: &str) -> Option<Value> {
-    None
+/// A property of a constant host value (`Vector2.ZERO.x`) at compile time.
+pub fn host_get_const(rt: &mut Runtime, v: &Value, name: &str) -> Option<Value> {
+    let f = host_class(v)?.getters.get(name).cloned()?;
+    rt.call_fn_quiet(&f, std::slice::from_ref(v)).filter(ops::is_plain)
 }
 
 /// Set a property of a host value in place.

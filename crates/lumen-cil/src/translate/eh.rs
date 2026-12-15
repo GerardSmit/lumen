@@ -194,7 +194,7 @@ impl Translator<'_> {
                 .map(|c| (c.cont_reg, c.fin_id, c.h_start));
             if let Some((cont_reg, fin_id, h_start)) = fin {
                 let k = self.eh.conts[fin_id].len() as i32;
-                self.load_const(cont_reg, format!("i4:{k}"), Value::i4(k));
+                self.load_number(cont_reg, Value::i4(k));
                 let l = self.b.jump(if h_start <= i { Op::JumpBack } else { Op::Jump }, 0);
                 self.jump_to_index(l, h_start)?;
                 self.last_def = None;

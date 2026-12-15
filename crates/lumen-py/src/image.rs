@@ -16,7 +16,7 @@ use crate::object::{Kind, Obj, Value};
 use crate::vm::Interp;
 
 /// Bumped when the encoding below (or the `Op` set) changes.
-const VERSION: u64 = 0x5059_0001;
+const VERSION: u64 = 0x5059_0002;
 
 const K_NONE: u8 = 0;
 const K_FALSE: u8 = 1;

@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 
 use lumen_common::aot::wire::{Reader, Writer};
-use lumen_vm::bytecode::{Builder, Label, Op as V, Proto, EXT_BASE};
+use lumen_vm::bytecode::{Builder, Fold, Label, Moved, Op as V, Proto, EXT_BASE};
 
 use super::JsLang;
 use crate::bytecode::{ArithKind, Chunk, CmpKind, Op, UpdKind};
@@ -116,6 +116,24 @@ impl Data {
     pub(crate) fn chunk(&self) -> &Chunk {
         // SAFETY: the chunk owns this prototype (see `chunk`).
         unsafe { &*self.chunk }
+    }
+
+    /// Follow the code to where constant folding put it.
+    pub(super) fn moved(&mut self, m: &Moved) {
+        for p in self.pc_map.iter_mut() {
+            *p = m.to(*p as usize) as u32;
+        }
+        self.epilogue = m.to(self.epilogue as usize) as u32;
+        // The table is by the pc after the (one-word) op.
+        self.marks =
+            self.marks.iter().filter(|p| m.kept(p.0 as usize - 1)).map(|&(p, k)| (m.to(p as usize - 1) as u32 + 1, k)).collect();
+        let mut calls = vec![u32::MAX; m.new_len()];
+        for (pc, &j) in self.calls.iter().enumerate() {
+            if j != u32::MAX && m.kept(pc) {
+                calls[m.to(pc)] = j;
+            }
+        }
+        self.calls = calls.into_boxed_slice();
     }
 
     /// The image encoding of the translation tables (the chunk is not part of it: an image is
@@ -498,6 +516,8 @@ pub(crate) fn translate(chunk: &Chunk) -> Result<Proto<JsLang>, Bail> {
             calls.into_boxed_slice()
         },
     };
+    // A `SwitchLK` continues at the jumps of the chain after it, which are reached without it.
+    t.b.fold(Fold { temps: s0, entries: vec![end as usize] });
     t.b.finish(data).map_err(|e| e.to_string())
 }
 

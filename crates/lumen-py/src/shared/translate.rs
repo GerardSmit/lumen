@@ -17,7 +17,7 @@
 
 use std::rc::Rc;
 
-use lumen_vm::bytecode::{Builder, Label, Op, Proto};
+use lumen_vm::bytecode::{Builder, Fold, Label, Op, Proto};
 
 use super::ext::*;
 use super::PyProto;
@@ -1549,6 +1549,10 @@ impl Tr<'_> {
             twin: false,
         };
         let gen = data.gen;
+        if self.low == nlocals {
+            // The last `Return` stays: a frame's `f_lineno` may be set past the code before it.
+            self.b.fold(Fold { temps: self.sbase as usize, entries: vec![words - 1] });
+        }
         let p = self.b.finish(data).map_err(|e| e.to_string())?;
         // A generator body parks at every `yield`, which native code exits for: it would enter
         // and leave native code on every resume.

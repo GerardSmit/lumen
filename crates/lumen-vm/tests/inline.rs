@@ -15,7 +15,7 @@ fn arguments_can_repeat_and_the_result_can_replace_an_input() {
 
     let mut b = Builder::<Toy>::new("caller", 1, false);
     b.konst(num(-100.0));
-    assert!(b.inline_leaf(&f, &[0, 0], Some(0), 1..2, |_| None));
+    assert!(b.inline_leaf(&f, &[0, 0], Some(0), 1..2, |_| None).is_some());
     b.abc(Op::Return, 0, 2, 0);
     let proto = build(b);
     assert_eq!(proto.insns().count(), 4);
@@ -30,9 +30,9 @@ fn rejected_inlines_do_not_change_the_caller() {
     f.load_k(1, k);
     f.abc(Op::Call, 1, 1, 2);
     f.abc(Op::Return, 1, 2, 0);
-    assert!(!b.inline_leaf(&f, &[0], Some(0), 1..8, |_| None));
-    assert!(!b.inline_leaf(&f, &[0], Some(0), 1..1, |_| None));
-    assert!(!b.inline_leaf(&f, &[0], Some(0), 0..8, |_| None));
+    assert!(b.inline_leaf(&f, &[0], Some(0), 1..8, |_| None).is_none());
+    assert!(b.inline_leaf(&f, &[0], Some(0), 1..1, |_| None).is_none());
+    assert!(b.inline_leaf(&f, &[0], Some(0), 0..8, |_| None).is_none());
     assert_eq!(b.pc(), 0);
     b.abc(Op::Return, 0, 2, 0);
     let p = build(b);

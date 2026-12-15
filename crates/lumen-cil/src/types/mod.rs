@@ -29,10 +29,11 @@ pub use method_table::MethodTable;
 
 pub use load::{ArrayOp, Callee as CallTarget};
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use crate::metadata::assembly::Assembly;
 use crate::metadata::{AsmId, DefRef, MethodSignature, SigType, Universe};
 use crate::value::Value;
 
@@ -164,16 +165,42 @@ pub struct MethodDesc {
     pub owner: TypeId,
     pub asm: AsmId,
     pub rid: u32,
-    pub name: Rc<str>,
+    pub name: &'static str,
     pub flags: u16,
     pub impl_flags: u16,
-    pub sig: Rc<MethodSignature>,
     pub imp: MethodImpl,
     /// Vtable slot of a virtual method (P1-1).
     pub vslot: Cell<Option<u32>>,
+    /// The definition and type arguments, for a method of an instantiated type or an instantiated
+    /// generic method.
+    pub inst: Option<crate::generics::MethodInst>,
+    module: Rc<Assembly>,
+    sig: OnceCell<Result<Rc<MethodSignature>, String>>,
 }
 
 impl MethodDesc {
+    /// The signature, decoded when first asked for: a type has many more methods than a program
+    /// uses. [`Self::check_sig`] reports a malformed one, which reads as `void ()` here.
+    pub fn sig(&self) -> &Rc<MethodSignature> {
+        thread_local!(static BAD: &'static Rc<MethodSignature> = Box::leak(Box::new(Rc::new(MethodSignature::empty()))));
+        self.decoded_sig().unwrap_or_else(|_| BAD.with(|s| *s))
+    }
+
+    pub fn check_sig(&self) -> Result<(), String> {
+        self.decoded_sig().map(|_| ()).map_err(str::to_string)
+    }
+
+    fn decoded_sig(&self) -> Result<&Rc<MethodSignature>, &str> {
+        let sig = self.sig.get_or_init(|| {
+            let sig = self.module.method_sig(self.rid)?;
+            Ok(Rc::new(match &self.inst {
+                Some(inst) => crate::generics::subst_method_sig(&sig, &inst.args),
+                None => sig,
+            }))
+        });
+        sig.as_ref().map_err(String::as_str)
+    }
+
     pub fn is_static(&self) -> bool {
         self.flags & 0x0010 != 0
     }
@@ -184,7 +211,7 @@ impl MethodDesc {
         self.flags & 0x0400 != 0
     }
     pub fn is_ctor(&self) -> bool {
-        &*self.name == ".ctor"
+        self.name == ".ctor"
     }
 }
 
@@ -224,6 +251,8 @@ pub struct TypeSystem {
     methods: Vec<MethodDesc>,
     fields: Vec<FieldDesc>,
     by_def: HashMap<DefRef, TypeId>,
+    /// What `MemberRef` rows name: the method of the parent type (`None`), or of an instantiation.
+    member_refs: HashMap<(AsmId, u32, Option<TypeId>), MethodId>,
     method_by_def: HashMap<(AsmId, u32), MethodId>,
     field_by_def: HashMap<(AsmId, u32), FieldId>,
     /// Instantiation tables, runtime dictionaries and compiled-code caches (`crate::generics`).
@@ -247,6 +276,7 @@ impl TypeSystem {
             methods: Vec::new(),
             fields: Vec::new(),
             by_def: HashMap::new(),
+            member_refs: HashMap::new(),
             method_by_def: HashMap::new(),
             field_by_def: HashMap::new(),
             generics: Default::default(),
@@ -260,6 +290,16 @@ impl TypeSystem {
 
     pub fn method(&self, id: MethodId) -> &MethodDesc {
         &self.methods[id.0 as usize]
+    }
+
+    /// The instantiation a method descriptor stands for: the IL source method and its arguments.
+    pub fn method_inst(&self, m: MethodId) -> Option<&crate::generics::MethodInst> {
+        self.method(m).inst.as_ref()
+    }
+
+    /// The method that carries the IL of `m` (the generic definition for an instantiation).
+    pub fn il_method(&self, m: MethodId) -> MethodId {
+        self.method_inst(m).map_or(m, |mi| mi.def)
     }
 
     pub fn field(&self, id: FieldId) -> &FieldDesc {

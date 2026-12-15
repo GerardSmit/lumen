@@ -6,7 +6,8 @@
 use std::cell::Cell;
 
 use lumen_vm::bytecode::{
-    ArithOp, CallOther, Callee, Closure, CmpOp, ExtCtx, ExtFlow, Lang, NativeCall, NativeRet, Site, Thread, VmError,
+    ArithOp, CallOther, Callee, Closure, CmpOp, ExtCtx, ExtFlow, FoldUses, Lang, MathCall, Moved, NativeCall, NativeRet,
+    Site, Thread, VmError,
 };
 use lumen_vm::bytecode::jit::{CallSpec, ExtJit, IntDivSpec, IntRound, JitSpec, RcSpec, Truth};
 use lumen_vm::bytecode::Insn;
@@ -162,6 +163,78 @@ impl Lang for Interp {
 
     fn ext_target_aux(insn: &Insn) -> Option<usize> {
         matches!(insn.opcode(), FOR_ITER | WITH_EXCEPT_END | YIELD_FROM | END_ASYNC_FOR).then_some(1)
+    }
+
+    fn fold_uses(insn: &Insn) -> Option<FoldUses> {
+        const NONE: (u8, u8) = (0, 0);
+        let (op, a, b, c) = (insn.opcode(), insn.a() as u8, insn.b() as u8, insn.c() as u8);
+        let (reads, writes) = match op {
+            CHECK_BOUND => ([(a, 1), NONE], NONE),
+            DISCARD => ([NONE, NONE], (a, 1)),
+            DEL_FAST => ([(a, 1), NONE], (a, 1)),
+            LOAD_DEREF | UNARY_POS | UNARY_INVERT | GET_ITER => ([(b, 1), NONE], (a, 1)),
+            IS | IS_NOT | IN | NOT_IN => ([(b, 1), (c, 1)], (a, 1)),
+            _ if is_binop(op) => ([(b, 1), (c, 1)], (a, 1)),
+            LIST_APPEND | SET_ADD | LIST_EXTEND | SET_UPDATE | DICT_UPDATE | DEL_SUBSCR => ([(a, 1), (b, 1)], (b, 1)),
+            BUILD_TUPLE | BUILD_LIST | BUILD_SET | BUILD_SET_CONST | BUILD_STRING | BUILD_SLICE => {
+                ([(a, b), NONE], (a, b.max(1)))
+            }
+            FOR_ITER => ([(b, 1), NONE], (a.min(b), a.abs_diff(b) + 1)),
+            _ => return None,
+        };
+        Some(FoldUses { reads, writes })
+    }
+
+    fn fold_ext<'a>(insn: &Insn, reg: &dyn Fn(usize) -> Option<&'a Value>) -> Option<Value> {
+        let (op, b) = (insn.opcode(), insn.b());
+        match op {
+            UNARY_POS => match reg(b)? {
+                v @ (Value::Int(_) | Value::Float(_)) => Some(v.clone()),
+                _ => None,
+            },
+            UNARY_INVERT => match reg(b)? {
+                Value::Int(i) => Some(Value::Int(!i)),
+                _ => None,
+            },
+            BUILD_TUPLE => {
+                let items = (0..b).map(|i| reg(insn.a() + i).cloned()).collect::<Option<Vec<Value>>>()?;
+                Some(Value::tuple(items))
+            }
+            _ if is_binop(op) => {
+                let k = if op >= INPLACE_BASE { op - INPLACE_BASE } else { op - BIN_BASE };
+                match (reg(b)?, reg(insn.c())?) {
+                    (Value::Int(x), Value::Int(y)) => super::leaf::int_bits(k, *x, *y).map(Value::Int),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn fold_moved(data: &mut PyProto, moved: &Moved) {
+        data.moved(moved);
+    }
+
+    const MATH: bool = true;
+
+    #[inline]
+    fn math_call(&self, f: &Value, args: &[Value]) -> Option<MathCall> {
+        let Value::Obj(o) = f else { return None };
+        let (native, at) = match &o.kind {
+            Kind::Native(nd) => (nd, 0),
+            // `CALL_METHOD` of a plain attribute (`math.sqrt(x)`): the function is argument 0.
+            _ if Obj::ptr_eq(o, &self.no_self) => match args.first()? {
+                Value::Obj(m) => match &m.kind {
+                    Kind::Native(nd) => (nd, 1),
+                    _ => return None,
+                },
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let f = super::math::math_fn(native.f as usize)?;
+        // Tools see the call.
+        (!self.mon.active).then_some(MathCall { f: *f, at })
     }
 
     fn jit_ext(insn: &Insn) -> ExtJit {

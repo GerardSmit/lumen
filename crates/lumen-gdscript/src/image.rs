@@ -44,7 +44,7 @@ const V_PATH: u8 = 7;
 const V_OBJ: u8 = 8;
 const V_HOST: u8 = 9;
 
-const CODEC_VERSION: u64 = 0x4744_5343_0001;
+const CODEC_VERSION: u64 = 0x4744_5343_0002;
 
 fn ptr(g: &Gc<Obj>) -> usize {
     &**g as *const _ as *const u8 as usize

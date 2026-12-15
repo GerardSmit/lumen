@@ -19,19 +19,19 @@ use crate::value::Value;
 #[derive(Clone, Debug)]
 pub struct MethodInst {
     pub def: MethodId,
-    pub args: GenericArgs,
+    pub args: Rc<GenericArgs>,
 }
 
 /// The prototype and upvalues of the closure for `m`: the shared translation of its canonical
 /// instantiation, and, when that code reads a dictionary, the exact context as upvalue 0.
 pub fn proto_for(rt: &mut Runtime, m: MethodId) -> Result<(Rc<Proto<Runtime>>, Vec<Value>), String> {
-    let Some(mi) = rt.ts.generics.method_inst.get(&m).cloned() else {
+    let Some(mi) = rt.ts.method_inst(m).cloned() else {
         let p = crate::translate::translate(rt, m)?;
         return Ok((Rc::new(p), Vec::new()));
     };
     let canon = rt.ts.canonical_args(&mi.args);
     let key = (mi.def, canon.clone());
-    let exact_key = (mi.def, mi.args.clone());
+    let exact_key = (mi.def, (*mi.args).clone());
     let cached = rt.ts.generics.protos.get(&key).or_else(|| rt.ts.generics.protos.get(&exact_key)).cloned();
     let proto = match cached {
         Some(p) => p,
@@ -42,7 +42,7 @@ pub fn proto_for(rt: &mut Runtime, m: MethodId) -> Result<(Rc<Proto<Runtime>>, V
                 p
             }
             Err(e) if e.contains(crate::translate::NEEDS_EXACT) => {
-                let p = Rc::new(crate::translate::translate_in(rt, mi.def, mi.args.clone())?);
+                let p = Rc::new(crate::translate::translate_in(rt, mi.def, (*mi.args).clone())?);
                 rt.ts.generics.protos.insert(exact_key, p.clone());
                 p
             }

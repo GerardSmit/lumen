@@ -124,7 +124,7 @@ pub struct ObjState {
     arrays: HashMap<(TypeId, u32), TypeId>,
     pub(super) casts: RefCell<HashMap<(TypeId, TypeId), bool>>,
     pub(super) virtuals: lumen_vm::exec::VirtualCache<TypeId, (MethodId, bool)>,
-    frames: HashMap<(u32, Vec<u32>), TypeId>,
+    pub(crate) frames: HashMap<(u32, Vec<u32>), TypeId>,
 }
 
 pub fn prim_of_name(name: &str) -> Option<Prim> {

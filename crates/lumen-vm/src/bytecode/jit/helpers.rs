@@ -8,7 +8,7 @@ use crate::bytecode::insn::{a_of, b_of, c_of, Insn};
 use crate::bytecode::step;
 use crate::bytecode::lang::{Callee, ExtCtx, ExtFlow, IterStep, NativeRet, VmError};
 use crate::bytecode::op::{ArithOp, Aux, CmpOp, Op};
-use crate::bytecode::run::{finish_native, native, pop_return, suspend_values};
+use crate::bytecode::run::{finish_native, math, native, pop_return, suspend_values};
 use crate::bytecode::thread::{call_at, Thread};
 use crate::bytecode::{Closure, Lang, Proto};
 use crate::exec::{STATUS_OK, STATUS_THROW};
@@ -488,6 +488,12 @@ pub(super) unsafe extern "C" fn h_call<L: Lang>(f: *mut Frame<L>, pc: u32) -> u3
     let want = c as i32 - 1;
     if L::INLINE_CALLS {
         p.note_call(pc as usize, (nargs != 0).then(|| &th.stack[func + 1]));
+    }
+    if L::MATH
+        && !matches!(L::callee(&th.stack[func]), Callee::Closure(_))
+        && math(lang, th, p, pc as usize, func, nargs, want)
+    {
+        return STATUS_OK;
     }
     if !calls_may_nest(th) {
         let native_here = th.yieldable

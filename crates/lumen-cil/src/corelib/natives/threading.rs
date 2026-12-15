@@ -37,7 +37,6 @@ enum Sync {
 thread_local! {
     static HANDLES: RefCell<HashMap<isize, Sync>> = RefCell::new(HashMap::new());
     static NEXT_HANDLE: Cell<isize> = const { Cell::new(0x4000) };
-    static WORKER_REQUESTED: Cell<bool> = const { Cell::new(false) };
 }
 
 fn create(s: Sync) -> isize {
@@ -131,9 +130,17 @@ fn load_ref(slot: usize) -> Value {
     unsafe { crate::heap::value_of_word(crate::corelib::mem::read::<usize>(slot)) }
 }
 
-thread_local! {
-    static MAIN_THREAD: RefCell<Option<Value>> = const { RefCell::new(None) };
-    static CURRENT_THREAD: RefCell<Option<Value>> = const { RefCell::new(None) };
+/// The managed threads of one runtime.
+#[derive(Default)]
+pub struct Threads {
+    main: Option<Value>,
+    current: Option<Value>,
+    /// `Thread` objects by native-thread handle.
+    native: HashMap<i64, Value>,
+    /// How many types were scanned for `[ThreadStatic]` fields, and the fields found so far.
+    statics: (usize, Vec<FieldId>),
+    /// Whether a dispatch of the thread pool's work queue is queued.
+    worker_requested: bool,
 }
 
 /// Store `value` in the field `name` of the `Thread` object `obj` (an `int` or a `nint` field).
@@ -154,19 +161,18 @@ fn set_thread_field(rt: &mut CilCtx, obj: &Value, name: &str, value: i64) {
 
 thread_local! {
     static NEXT_NATIVE_THREAD: Cell<i64> = const { Cell::new(0x100) };
-    static NATIVE_THREADS: RefCell<HashMap<i64, Value>> = RefCell::new(HashMap::new());
 }
 
 /// Give a `Thread` object the native-thread handle the managed code checks for.
 fn attach_native_thread(rt: &mut CilCtx, obj: &Value) {
     let id = NEXT_NATIVE_THREAD.with(|n| n.replace(n.get() + 8));
-    NATIVE_THREADS.with(|n| n.borrow_mut().insert(id, obj.clone()));
+    rt.threads.native.insert(id, obj.clone());
     set_thread_field(rt, obj, "_DONT_USE_InternalThread", id);
 }
 
 /// The `System.Threading.Thread` object of the one running thread, created on first use.
 fn main_thread(rt: &mut CilCtx) -> R<Value> {
-    if let Some(t) = MAIN_THREAD.with(|m| m.borrow().clone()) {
+    if let Some(t) = rt.threads.main.clone() {
         return Ok(t);
     }
     let r = rt.ts.known_type("System.Threading.Thread");
@@ -174,9 +180,10 @@ fn main_thread(rt: &mut CilCtx) -> R<Value> {
     let obj = rt.new_object(t)?;
     set_thread_field(rt, &obj, "_managedThreadId", 1);
     attach_native_thread(rt, &obj);
-    MAIN_THREAD.with(|m| *m.borrow_mut() = Some(obj.clone()));
+    rt.threads.main = Some(obj.clone());
     Ok(obj)
 }
+
 /// The reference stored in the field `name` of the object `obj`.
 fn ref_field(rt: &mut CilCtx, obj: &Value, name: &str) -> Value {
     let Some(t) = Runtime::obj_type(obj) else { return Value::Null };
@@ -187,27 +194,20 @@ fn ref_field(rt: &mut CilCtx, obj: &Value, name: &str) -> Value {
     }
 }
 
-thread_local! {
-    /// How many types were scanned for `[ThreadStatic]` fields, and the fields found so far.
-    static THREAD_STATICS: RefCell<(usize, Vec<FieldId>)> = const { RefCell::new((0, Vec::new())) };
-}
-
 /// Every `[ThreadStatic]` field of the types loaded so far, oldest first.
 fn thread_static_fields(rt: &mut CilCtx) -> Vec<FieldId> {
-    THREAD_STATICS.with(|s| {
-        let mut s = s.borrow_mut();
-        let total = rt.ts.type_count();
-        for i in s.0..total {
-            for f in rt.ts.ty(TypeId(i as u32)).fields.clone() {
-                let fd = rt.ts.field(f);
-                if fd.is_static() && !fd.is_literal() && rt.ts.field_has_attribute(f, "System.ThreadStaticAttribute") {
-                    s.1.push(f);
-                }
+    let (scanned, mut found) = std::mem::take(&mut rt.threads.statics);
+    let total = rt.ts.type_count();
+    for i in scanned..total {
+        for f in rt.ts.ty(TypeId(i as u32)).fields.clone() {
+            let fd = rt.ts.field(f);
+            if fd.is_static() && !fd.is_literal() && rt.ts.field_has_attribute(f, "System.ThreadStaticAttribute") {
+                found.push(f);
             }
         }
-        s.0 = total;
-        s.1.clone()
-    })
+    }
+    rt.threads.statics = (total, found.clone());
+    found
 }
 
 /// Replace the value of static field `f`, returning the old one.
@@ -253,25 +253,26 @@ fn run_thread_body(rt: &mut CilCtx, thread: &Value) -> R<()> {
 fn run_thread_start(rt: &mut CilCtx, thread: &Value) -> R<()> {
     let helper = ref_field(rt, thread, "_startHelper");
     let Some(ht) = Runtime::obj_type(&helper) else { return Ok(()) };
-    let run = rt.ts.ty(ht).methods.iter().copied().find(|&m| &*rt.ts.method(m).name == "Run" && rt.ts.method(m).sig.params.is_empty());
+    let run = rt.ts.ty(ht).methods.iter().copied().find(|&m| &*rt.ts.method(m).name == "Run" && rt.ts.method(m).sig().params.is_empty());
     let Some(run) = run else { return rt.bad_program("Thread.StartHelper.Run is missing") };
     let f = rt.method_value(run);
-    let previous = CURRENT_THREAD.with(|c| c.replace(Some(thread.clone())));
+    let previous = rt.threads.current.replace(thread.clone());
     let th = rt.th;
     // SAFETY: the main thread outlives every queued item.
     let r = lumen_vm::bytecode::call1(rt, unsafe { &mut *th }, f, &[helper]).map(|_| ());
-    CURRENT_THREAD.with(|c| *c.borrow_mut() = previous);
+    rt.threads.current = previous;
     r
 }
+
 /// Queue one dispatch of the managed thread-pool work queue unless one is already queued.
 fn request_dispatch(rt: &mut CilCtx) -> R<()> {
-    if WORKER_REQUESTED.with(|r| r.replace(true)) {
+    if std::mem::replace(&mut rt.threads.worker_requested, true) {
         return Ok(());
     }
     let dispatch = corelib_method(rt, "System.Threading", "ThreadPoolWorkQueue", "Dispatch", 0).map_err(|e| throw(rt, "System.InvalidProgramException", &e))?;
     let f = rt.method_value(dispatch);
     rt.enqueue(Box::new(move |rt| {
-        WORKER_REQUESTED.with(|r| r.set(false));
+        rt.threads.worker_requested = false;
         let th = rt.th;
         let mark = rt.frame_stack_mark();
         // SAFETY: the main thread outlives every queued item.
@@ -435,13 +436,13 @@ pub mod threading {
         let _ = thread;
         // SAFETY: `ThreadHandle` is a struct holding the native-thread handle `attach_native_thread` stored.
         let id = unsafe { crate::corelib::mem::read::<i64>(handle.0) };
-        let Some(thread) = NATIVE_THREADS.with(|n| n.borrow().get(&id).cloned()) else { return Ok(0) };
+        let Some(thread) = rt.threads.native.get(&id).cloned() else { return Ok(0) };
         rt.enqueue(Box::new(move |rt| run_thread_body(rt, &thread)));
         Ok(1)
     }
     #[op(rename(cil = "QCall!ThreadNative_GetCurrentThread"))]
     pub fn current_thread(rt: &mut CilCtx, out: Addr) -> R<()> {
-        let t = match CURRENT_THREAD.with(|c| c.borrow().clone()) {
+        let t = match rt.threads.current.clone() {
             Some(t) => t,
             None => main_thread(rt)?,
         };

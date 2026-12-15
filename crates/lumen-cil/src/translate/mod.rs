@@ -26,6 +26,7 @@ mod stack;
 mod valuetypes;
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use cildec::{Instruction, OpCode, Operand, TableId};
 use lumen_vm::bytecode::{Builder, Closure, Label, Lang, Op};
@@ -37,8 +38,8 @@ use crate::metadata::assembly::Result;
 use crate::metadata::{AsmId, IlBody, SigType};
 use crate::runtime::Runtime;
 use crate::types::CallTarget;
-use crate::types::{FieldId, MethodId};
-use crate::value::Value;
+use crate::types::{FieldId, MethodId, TypeId};
+use crate::value::{Value, W};
 use stack::{promote, Ent, Kind, Loc};
 use valuetypes::Home;
 
@@ -54,6 +55,47 @@ pub struct CilProto {
     pub eh: EhTables,
 }
 
+/// What a constant of a method stands for. Equal constants share a table entry.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Const {
+    Null,
+    I4(i32),
+    I8(i64),
+    NInt(i64),
+    Ptr(usize),
+    R4(u32),
+    R8(u64),
+    Str(Box<str>),
+    /// The `System.Type` object of a type.
+    Type(TypeId),
+    /// The number of a type.
+    TypeId(TypeId),
+    Method(MethodId),
+    /// The code of an async method behind its thunk.
+    Body(MethodId),
+    Icall(Box<str>),
+    /// The address of an `[UnmanagedCallersOnly]` method.
+    Entry(MethodId),
+    /// The address of the initial data of a field, `len` bytes or more.
+    Data { field: FieldId, len: usize, addr: usize },
+    Lookup(u32),
+}
+
+impl Const {
+    fn number(v: &Value) -> Const {
+        match *v {
+            Value::I4(W(x)) => Const::I4(x),
+            Value::R4(W(x)) => Const::R4(x.to_bits()),
+            Value::I8(x) => Const::I8(x),
+            Value::NInt(x) => Const::NInt(x),
+            Value::Ptr(x) => Const::Ptr(x),
+            Value::R8(x) => Const::R8(x.to_bits()),
+            Value::Null => Const::Null,
+            _ => unreachable!("not a number: {v:?}"),
+        }
+    }
+}
+
 /// Registers are 8-bit operands; frames this crate builds stay below this.
 const MAX_FRAME: usize = 250;
 
@@ -64,13 +106,27 @@ pub fn translate(rt: &mut Runtime, method: MethodId) -> Result<lumen_vm::bytecod
 /// Translate the IL of `method` for the generic context `args` (the canonical instantiation
 /// when code is shared, see `crate::generics`).
 pub fn translate_in(rt: &mut Runtime, method: MethodId, args: GenericArgs) -> Result<lumen_vm::bytecode::Proto<Runtime>> {
+    if !rt.image_wanted() || rt.debug.attached() {
+        return translate_fresh(rt, method, &args, &mut Vec::new());
+    }
+    if let Some(r) = rt.translated(method, &args) {
+        return r;
+    }
+    let mut consts = Vec::new();
+    let r = translate_fresh(rt, method, &args, &mut consts);
+    rt.record_translation(method, &args, &r, &consts);
+    r
+}
+
+/// Translate the IL; `consts` receives the index and meaning of the prototype's constants.
+fn translate_fresh(rt: &mut Runtime, method: MethodId, args: &GenericArgs, consts: &mut Vec<(u32, Const)>) -> Result<lumen_vm::bytecode::Proto<Runtime>> {
     let (asm_id, rid, name) = method_source(rt, method);
     let asm = rt.ts.universe.get(asm_id).clone();
-    IlBody::decode(&asm, rid)?.ok_or_else(|| format!("{name} has no IL body"))?;
+    let body = Rc::new(IlBody::decode(&asm, rid)?.ok_or_else(|| format!("{name} has no IL body"))?);
     let mut force_frame = false;
     let mut pin_hint = 0usize;
     loop {
-        let body = IlBody::decode(&asm, rid)?.ok_or_else(|| format!("{name} has no IL body"))?;
+        let body = body.clone();
         let mut t = Translator::new(rt, method, asm_id, body, &name, args.clone(), None, force_frame, pin_hint)?;
         match t.run() {
             Err(e) if e.contains(valuetypes::NEEDS_FRAME) && !force_frame => {
@@ -85,6 +141,9 @@ pub fn translate_in(rt: &mut Runtime, method: MethodId, args: GenericArgs) -> Re
             continue;
         }
         let filters = t.build_filters(&name)?;
+        if t.rt.image_wanted() {
+            *consts = t.named_consts();
+        }
         let p = t.finish(&name, filters)?;
         crate::jit::prepare(rt, method, &p);
         return Ok(p);
@@ -100,7 +159,7 @@ struct Translator<'a> {
     mid: MethodId,
     asm: AsmId,
     b: Builder<Runtime>,
-    body: IlBody,
+    body: Rc<IlBody>,
     nargs: usize,
     arg_kinds: Vec<Kind>,
     local_kinds: Vec<Kind>,
@@ -108,7 +167,9 @@ struct Translator<'a> {
     s: usize,
     w: usize,
     stack: Vec<Ent>,
-    consts: HashMap<String, u32>,
+    consts: HashMap<Const, u32>,
+    /// The constants copied in with inlined bodies.
+    inlined: Vec<(u32, Const)>,
     leaders: Vec<bool>,
     pc_of: Vec<usize>,
     emitted: Vec<bool>,
@@ -179,10 +240,10 @@ fn kind_of(rt: &mut Runtime, asm: AsmId, t: &SigType) -> Result<Kind> {
 impl<'a> Translator<'a> {
     /// `filter`: translate only the instructions `[start, end)` of a filter block, as a proto
     /// taking the frame's arguments and locals and then the exception.
-    fn new(rt: &'a mut Runtime, mid: MethodId, asm: AsmId, mut body: IlBody, name: &str, args: GenericArgs, filter: Option<(usize, usize)>, force_frame: bool, pin_hint: usize) -> Result<Self> {
+    fn new(rt: &'a mut Runtime, mid: MethodId, asm: AsmId, body: Rc<IlBody>, name: &str, args: GenericArgs, filter: Option<(usize, usize)>, force_frame: bool, pin_hint: usize) -> Result<Self> {
         let md = rt.ts.method(mid);
-        let sig = std::rc::Rc::new(crate::generics::subst_method_sig(&md.sig, &args));
-        body.locals = body.locals.iter().map(|l| crate::generics::subst(l, &args)).collect();
+        let sig = std::rc::Rc::new(crate::generics::subst_method_sig(md.sig(), &args));
+        let locals: Vec<SigType> = body.locals.iter().map(|l| crate::generics::subst(l, &args)).collect();
         let mut arg_kinds = Vec::new();
         if sig.has_this {
             let owner = rt.ts.method(mid).owner;
@@ -192,7 +253,7 @@ impl<'a> Translator<'a> {
             arg_kinds.push(kind_of(rt, asm, p)?);
         }
         let mut local_kinds = Vec::new();
-        for l in &body.locals {
+        for l in &locals {
             local_kinds.push(kind_of(rt, asm, l)?);
         }
         let async_body = crate::async_rt::is_async(rt, mid);
@@ -219,7 +280,7 @@ impl<'a> Translator<'a> {
         let leaders = Self::find_leaders(&body);
         let g = generic::GState::new(rt, asm, &body, args, &leaders);
         let unhoisted = if async_body {
-            body.locals.iter().enumerate().filter(|(_, t)| matches!(t, SigType::ByRef(_))).map(|(i, _)| (nargs + i) as u8).collect()
+            locals.iter().enumerate().filter(|(_, t)| matches!(t, SigType::ByRef(_))).map(|(i, _)| (nargs + i) as u8).collect()
         } else {
             Vec::new()
         };
@@ -235,19 +296,20 @@ impl<'a> Translator<'a> {
         for &i in label_state.keys() {
             leaders[i] = true;
         }
-        let stack = if filter.is_some() { vec![Ent { kind: Kind::Ref, loc: Loc::Slot }] } else { Vec::new() };
+        let stack = if filter.is_some() { vec![Ent::new(Kind::Ref, Loc::Slot)] } else { Vec::new() };
         let mut t = Translator {            rt,
             mid,
             asm,
             b: Builder::new(name, nparams as u8, false),
             nargs,
             arg_kinds,
-            locals: body.locals.clone(),
+            locals,
             local_kinds,
             s,
             w,
             stack,
             consts: HashMap::new(),
+            inlined: Vec::new(),
             leaders,
             pc_of: vec![0; n + 1],
             emitted: vec![false; n + 1],
@@ -289,7 +351,7 @@ impl<'a> Translator<'a> {
         t.transfers = t.filter.is_none() && t.sig_transfers(mid);
         if !t.async_body && t.ret_kind == Some(Kind::Val) {
             let asm = t.asm;
-            let ret = t.rt.ts.method(mid).sig.ret.clone();
+            let ret = t.rt.ts.method(mid).sig().ret.clone();
             t.ret_ty = Some(t.struct_type_of(asm, &ret)?);
         }
         Ok(t)
@@ -335,26 +397,51 @@ impl<'a> Translator<'a> {
 
     fn push_slot(&mut self, kind: Kind) -> Result<u8> {
         let r = self.slot(self.stack.len())?;
-        self.stack.push(Ent { kind, loc: Loc::Slot });
+        self.stack.push(Ent::new(kind, Loc::Slot));
         Ok(r)
     }
 
     fn push_alias(&mut self, kind: Kind, reg: u8) {
-        self.stack.push(Ent { kind, loc: Loc::Reg(reg) });
+        self.stack.push(Ent::new(kind, Loc::Reg(reg)));
     }
 
     fn pop(&mut self) -> Result<(Ent, u8)> {
         let depth = self.stack.len().checked_sub(1).ok_or("evaluation stack underflow")?;
-        let e = self.stack.pop().unwrap_or(Ent { kind: Kind::I4, loc: Loc::Slot });
+        self.box_now(depth)?;
+        self.pop_plain()
+    }
+
+    /// [`Self::pop`], but the plain value of a box that does not exist yet.
+    fn pop_plain(&mut self) -> Result<(Ent, u8)> {
+        let mut e = self.stack.pop().ok_or("evaluation stack underflow")?;
+        if let Some((_, kind)) = e.boxed.take() {
+            e.kind = kind;
+        }
         let r = match e.loc {
-            Loc::Slot => self.slot(depth)?,
+            Loc::Slot => self.slot(self.stack.len())?,
             Loc::Reg(r) => r,
         };
         Ok((e, r))
     }
 
+    /// Allocate the box at `depth` if that has not happened yet.
+    fn box_now(&mut self, depth: usize) -> Result<()> {
+        let e = self.stack[depth];
+        if let Some((t, _)) = e.boxed {
+            let dst = self.slot(depth)?;
+            let src = match e.loc {
+                Loc::Slot => dst,
+                Loc::Reg(r) => r,
+            };
+            self.ext2(extops::BOX, dst, src, 0, t.0);
+            self.stack[depth] = Ent::new(Kind::Ref, Loc::Slot);
+        }
+        Ok(())
+    }
+
     fn flush(&mut self) -> Result<()> {
         for d in 0..self.stack.len() {
+            self.box_now(d)?;
             if let Loc::Reg(r) = self.stack[d].loc {
                 let dst = self.slot(d)?;
                 self.b.abc(Op::Move, dst, r, 0);
@@ -383,7 +470,14 @@ impl<'a> Translator<'a> {
 
     // ---- emission helpers --------------------------------------------------------------------
 
-    fn konst(&mut self, key: String, v: Value) -> u32 {
+    /// The constants of the pool by index.
+    fn named_consts(&mut self) -> Vec<(u32, Const)> {
+        let mut out = std::mem::take(&mut self.inlined);
+        out.extend(self.consts.drain().map(|(c, k)| (k, c)));
+        out
+    }
+
+    fn konst(&mut self, key: Const, v: Value) -> u32 {
         if let Some(&k) = self.consts.get(&key) {
             return k;
         }
@@ -400,7 +494,12 @@ impl<'a> Translator<'a> {
         self.last_def = Some((start, dst, self.b.pc()));
     }
 
-    fn load_const(&mut self, dst: u8, key: String, v: Value) {
+    /// Load a number or null: a constant that is its own identity.
+    fn load_number(&mut self, dst: u8, v: Value) {
+        self.load_const(dst, Const::number(&v), v);
+    }
+
+    fn load_const(&mut self, dst: u8, key: Const, v: Value) {
         let k = self.konst(key, v);
         let s = self.def_start();
         self.b.load_k(dst, k);

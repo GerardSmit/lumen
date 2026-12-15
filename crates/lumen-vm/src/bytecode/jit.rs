@@ -780,19 +780,7 @@ pub struct IntOperand {
     pub width: IntWidth,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub enum F32Op {
-    Copy,
-    Abs,
-    Sqrt,
-    Floor,
-    Ceil,
-    /// A pure function on the bits of the operand and the result.
-    Call(extern "C" fn(u32) -> u32),
-    /// NaN if either is, and -0 below +0.
-    Min,
-    Max,
-}
+pub use super::math::F32Op;
 
 /// A leaf operation on boxed scalars. Conversions and unary operations read B, the others
 /// B and C, and all write only A. Comparisons produce i32 zero or one.
@@ -928,6 +916,8 @@ pub enum Int64Op {
     Shl,
     /// Arithmetic.
     Shr,
+    /// `R(x)` cut to a width and extended again; `y` is `x`.
+    Narrow(IntWidth),
 }
 
 /// The inline store of an [`ExtJit::Store`].
@@ -1233,10 +1223,32 @@ pub struct ProtoJit {
     /// the first call; `callee_keep` holds a weak reference to each one recorded.
     callees: std::cell::OnceCell<Box<[Cell<usize>]>>,
     callee_keep: RefCell<Vec<(u32, std::rc::Weak<dyn std::any::Any>)>>,
+    /// The math functions called ([`Lang::math_call`]), at the sites `callees` holds the payload
+    /// of one value for.
+    math: RefCell<Vec<MathSite>>,
     words: u32,
 }
 
 const CALLEE_MANY: usize = 1;
+
+/// A call site that called one math function.
+#[derive(Clone)]
+pub(super) struct MathSite {
+    last: u32,
+    pub(super) call: super::MathCall,
+    /// Tag and payload word of the called value, and of the argument `call.at` names.
+    pub(super) words: [(u8, u64); 2],
+    /// Those values, so that the words stay theirs.
+    pub(super) pin: Rc<dyn std::any::Any>,
+}
+
+/// The tag and the payload word of a value.
+fn words_of<V: crate::value::VmValue>(v: &V) -> (u8, u64) {
+    let p = std::ptr::from_ref(v).cast::<u8>();
+    // SAFETY: the layout contract of `VmValue`. The payload is read pointer-wide: on 32-bit hosts
+    // the upper half of a handle's is padding.
+    unsafe { (*p, *p.add(VALUE_LAYOUT.payload_offset).cast::<usize>() as u64) }
+}
 
 /// Feedback bits: the instruction produced a number / a value of another kind.
 pub(super) const FB_NUM: u8 = 1;
@@ -1309,6 +1321,44 @@ impl ProtoJit {
         } else {
             c.set(CALLEE_MANY);
         }
+    }
+
+    /// Record that the call instruction whose last word is at `last` called `f` with `args`, which
+    /// is math function `call`.
+    #[inline]
+    pub(super) fn note_math<L: Lang>(&self, last: usize, call: &super::MathCall, f: &L::Value, args: &[L::Value]) {
+        let at = if call.at == 0 { f } else { &args[call.at as usize - 1] };
+        let word = words_of(at).1 as usize;
+        if self.callees.get().and_then(|t| t.get(last)).is_some_and(|c| c.get() == word) {
+            return;
+        }
+        self.note_math_slow::<L>(last, call, f, at, word);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn note_math_slow<L: Lang>(&self, last: usize, call: &super::MathCall, f: &L::Value, at: &L::Value, word: usize) {
+        let table = self.callees.get_or_init(|| vec![Cell::new(0); self.words as usize].into());
+        let Some(c) = table.get(last) else { return };
+        if c.get() != 0 {
+            c.set(CALLEE_MANY);
+            return;
+        }
+        c.set(word);
+        self.math.borrow_mut().push(MathSite {
+            last: last as u32,
+            call: *call,
+            words: [words_of(f), words_of(at)],
+            pin: Rc::new([f.clone(), at.clone()]),
+        });
+    }
+
+    /// The math function every call so far of the instruction whose last word is at `last` ran.
+    pub(super) fn math_at(&self, last: usize) -> Option<MathSite> {
+        if self.callees.get()?.get(last)?.get() <= CALLEE_MANY {
+            return None;
+        }
+        self.math.borrow().iter().find(|m| m.last as usize == last).cloned()
     }
 
     /// The one prototype the call instruction whose last word is at `last` entered.

@@ -19,7 +19,7 @@ impl TypeSystem {
     /// (class parameters are already substituted in an instantiation's descriptors).
     pub fn sig_types(&mut self, m: MethodId, margs: &[TypeId]) -> Option<(Vec<TypeId>, TypeId)> {
         let md = self.method(m);
-        let (asm, sig) = (md.asm, md.sig.clone());
+        let (asm, sig) = (md.asm, md.sig().clone());
         let ctx = GenericArgs { class: Vec::new(), method: margs.to_vec() };
         let params = sig.params.iter().map(|p| self.type_of_sig_in(asm, p, &ctx)).collect::<Result<Vec<_>, _>>().ok()?;
         let ret = self.type_of_sig_in(asm, &sig.ret, &ctx).ok()?;
@@ -27,11 +27,11 @@ impl TypeSystem {
     }
 
     fn margs_of(&self, m: MethodId) -> Vec<TypeId> {
-        self.generics.method_inst.get(&m).map(|mi| mi.args.method.clone()).unwrap_or_default()
+        self.method_inst(m).map(|mi| mi.args.method.clone()).unwrap_or_default()
     }
 
     /// The descriptor of definition method `def_method` on the (possibly instantiated) type `t`.
-    pub fn method_on_type(&mut self, t: TypeId, def_method: MethodId) -> Option<MethodId> {
+    pub fn method_on_type(&self, t: TypeId, def_method: MethodId) -> Option<MethodId> {
         let owner = self.method(def_method).owner;
         if owner == t {
             return Some(def_method);
@@ -73,7 +73,7 @@ impl TypeSystem {
         let is_interface = self.ty(self.method(decl).owner).kind == crate::types::TypeKind::Interface;
         let decl_owner = self.method(decl).owner;
         let (dparams, dret) = self.sig_types(decl, &margs)?;
-        let (dname, dstatic) = (self.method(decl).name.clone(), self.method(decl).is_static());
+        let (dname, dstatic) = (self.method(decl).name, self.method(decl).is_static());
         for &x in &chain {
             if !is_interface && x == decl_owner {
                 return Some(decl);
@@ -81,7 +81,7 @@ impl TypeSystem {
             let cands = self.ty(x).methods.clone();
             for cand in cands {
                 let cd = self.method(cand);
-                if *cd.name != *dname || cd.is_static() != dstatic || cd.is_abstract() && x != decl_owner || cd.sig.generic_arity as usize != margs.len() {
+                if *cd.name != *dname || cd.is_static() != dstatic || cd.is_abstract() && x != decl_owner || cd.sig().generic_arity as usize != margs.len() {
                     continue;
                 }
                 if !is_interface && !cd.is_static() && (!cd.is_virtual() || cd.flags & NEW_SLOT != 0) {
@@ -98,12 +98,10 @@ impl TypeSystem {
 
     /// `decl` before its method type arguments were applied (a `MethodImpl` row names that form).
     fn uninstantiated(&self, decl: MethodId) -> MethodId {
-        let Some(mi) = self.generics.method_inst.get(&decl) else { return decl };
-        if mi.args.method.is_empty() {
-            return decl;
+        match self.method_inst(decl) {
+            Some(mi) if !mi.args.method.is_empty() => self.method_on_type(self.method(decl).owner, mi.def).unwrap_or(decl),
+            _ => decl,
         }
-        let key = (mi.def, self.method(decl).owner, GenericArgs { class: mi.args.class.clone(), method: Vec::new() });
-        self.generics.methods.get(&key).copied().unwrap_or(decl)
     }
 
     fn explicit_impl(&mut self, x: TypeId, decl: MethodId, margs: &[TypeId]) -> Option<MethodId> {

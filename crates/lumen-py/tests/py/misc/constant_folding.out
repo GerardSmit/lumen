@@ -1,0 +1,26 @@
+local
+generator []
+5
+ZeroDivisionError ZeroDivisionError TypeError TypeError ValueError
+IndexError TypeError ZeroDivisionError
+86400 0.5 -4 2 1024 1180591620717411303424 -6 True 11
+9223372036854775808 -9223372036854775809 -0.0 True True False
+yes no 5 0 x empty
+True debug
+checked
+(1, 'two', (3.0, -4, None)) True
+(True, True, True, True) (False, False, False, False) (True, True, True, True)
+TypeError False
+(True, True, True, True)
+[1, 1, 1, 'else']
+try
+2 2 TypeError
+2.5 2.5 TypeError
+3 3 TypeError
+0 0 TypeError
+2.0 2.0 TypeError
+[2, -3, 0, 7, 1, 100000000000000000000, 'OverflowError', 'ValueError', 'floor']
+[(3.0, 9), 'ValueError', (1.0, 1), 'TypeError', (1.5, 'abs'), (0.5, 0.25)]
+[(1, 2), (1.0, 2), (0.0, 0.0), (1, 1), ('a', 'b'), (1, 1180591620717411303424)]
+['replaced']
+[2]

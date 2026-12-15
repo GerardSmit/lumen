@@ -10,7 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use super::{FieldDesc, FieldId, InitState, MethodDesc, MethodId, Prim, Store, TypeDesc, TypeId, TypeKind, TypeSystem};
-use crate::generics::{subst, subst_method_sig, GenericArgs, MethodInst};
+use crate::generics::{subst, GenericArgs, MethodInst};
 use crate::metadata::assembly::Result;
 use crate::types::method_table::flags as mtf;
 use crate::value::Value;
@@ -56,11 +56,11 @@ impl TypeSystem {
         });
         self.generics.types.insert((def, args.to_vec()), id);
 
-        let ga = GenericArgs { class: args.to_vec(), method: Vec::new() };
+        let ga = Rc::new(GenericArgs { class: args.to_vec(), method: Vec::new() });
         let def_methods = self.ty(def).methods.clone();
         let mut methods = Vec::with_capacity(def_methods.len());
         for &m in &def_methods {
-            methods.push(self.inst_method(m, id, &ga));
+            methods.push(self.push_inst_method(m, id, ga.clone()));
         }
         let cctor = self.ty(def).cctor.and_then(|c| def_methods.iter().position(|&m| m == c)).map(|i| methods[i]);
 
@@ -91,22 +91,25 @@ impl TypeSystem {
         Ok(id)
     }
 
-    fn inst_method(&mut self, def: MethodId, owner: TypeId, args: &GenericArgs) -> MethodId {
-        let (base, class) = match self.generics.method_inst.get(&def) {
-            Some(mi) => (mi.def, mi.args.class.clone()),
-            None => (def, args.class.clone()),
-        };
-        let full = GenericArgs { class, method: args.method.clone() };
-        if let Some(&m) = self.generics.methods.get(&(base, owner, full.clone())) {
-            return m;
-        }
-        let d = self.method(base);
-        let (asm, rid, name, flags, impl_flags, imp, vslot) = (d.asm, d.rid, d.name.clone(), d.flags, d.impl_flags, d.imp, d.vslot.get());
-        let sig = Rc::new(subst_method_sig(&d.sig, &full));
+    /// A descriptor for the definition `def` with `args` substituted in its signature.
+    fn push_inst_method(&mut self, def: MethodId, owner: TypeId, args: Rc<GenericArgs>) -> MethodId {
         let id = MethodId(self.methods.len() as u32);
-        self.methods.push(MethodDesc { id, owner, asm, rid, name, flags, impl_flags, sig, imp, vslot: Cell::new(vslot) });
-        self.generics.methods.insert((base, owner, full.clone()), id);
-        self.generics.method_inst.insert(id, MethodInst { def: base, args: full });
+        let d = self.method(def);
+        let m = MethodDesc {
+            id,
+            owner,
+            asm: d.asm,
+            rid: d.rid,
+            name: d.name,
+            flags: d.flags,
+            impl_flags: d.impl_flags,
+            imp: d.imp,
+            vslot: d.vslot.clone(),
+            inst: Some(MethodInst { def, args }),
+            module: d.module.clone(),
+            sig: Default::default(),
+        };
+        self.methods.push(m);
         id
     }
 
@@ -117,13 +120,19 @@ impl TypeSystem {
             return Ok(m);
         }
         let md = self.method(m);
-        let arity = md.sig.generic_arity as usize;
+        let arity = md.sig().generic_arity as usize;
         if arity != margs.len() {
             return Err(format!("{} takes {arity} type arguments, got {}", self.method_name(m), margs.len()));
         }
         let owner = md.owner;
-        let class = self.generics.method_inst.get(&m).map(|mi| mi.args.class.clone()).unwrap_or_default();
-        Ok(self.inst_method(m, owner, &GenericArgs { class, method: margs.to_vec() }))
+        let (def, class) = self.method_inst(m).map(|mi| (mi.def, mi.args.class.clone())).unwrap_or((m, Vec::new()));
+        let key = (def, owner, GenericArgs { class, method: margs.to_vec() });
+        if let Some(&id) = self.generics.methods.get(&key) {
+            return Ok(id);
+        }
+        let id = self.push_inst_method(def, owner, Rc::new(key.2.clone()));
+        self.generics.methods.insert(key, id);
+        Ok(id)
     }
 
     fn inst_field(&mut self, def: FieldId, owner: TypeId, args: &GenericArgs) -> FieldId {

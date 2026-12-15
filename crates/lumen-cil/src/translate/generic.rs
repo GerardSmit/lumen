@@ -65,7 +65,6 @@ impl Translator<'_> {
         let dep = self
             .rt
             .ts
-            .generics
             .method_inst(m)
             .is_some_and(|mi| mi.args.class.iter().chain(&mi.args.method).any(|&t| self.depends_on_shared(t)));
         dep.then(|| self.lookup(LookupKind::Method, token))
@@ -103,7 +102,7 @@ impl Translator<'_> {
         let Ok(CallTarget::Method(m)) = self.rt.ts.resolve_callee_in(self.asm, token, &self.g.args) else { return Ok(false) };
         let (owner, name) = {
             let md = self.rt.ts.method(m);
-            (md.owner, md.name.clone())
+            (md.owner, md.name)
         };
         if &*name != "get_Default" {
             return Ok(false);
@@ -129,7 +128,7 @@ impl Translator<'_> {
         let cildec::Operand::Method(eq) = insns[i + 3].instruction.operand else { return Ok(false) };
         let Ok(CallTarget::Method(em)) = self.rt.ts.resolve_callee_in(self.asm, eq, &self.g.args) else { return Ok(false) };
         let md = self.rt.ts.method(em);
-        if &*md.name != "Equals" || md.sig.params.len() != 2 || md.owner != owner {
+        if &*md.name != "Equals" || md.sig().params.len() != 2 || md.owner != owner {
             return Ok(false);
         }
         self.devirt_equals = Some(i + 3);
@@ -139,7 +138,7 @@ impl Translator<'_> {
     /// The constant that stands for lookup `idx` in this prototype (a code variant replaces it
     /// with the resolved value).
     pub(super) fn lookup_const(&mut self, idx: u32) -> u32 {
-        let k = self.konst(format!("glk:{idx}"), Value::Ptr(idx as usize));
+        let k = self.konst(Const::Lookup(idx), Value::Ptr(idx as usize));
         if !self.g.lookup_consts.contains(&(k, idx)) {
             self.g.lookup_consts.push((k, idx));
         }
@@ -158,7 +157,7 @@ impl Translator<'_> {
             Action::Skip | Action::Nop => Ok(true),
             Action::Konst(v) => {
                 let r = self.push_slot(Kind::I4)?;
-                self.load_const(r, format!("i4:{v}"), Value::i4(v));
+                self.load_number(r, Value::i4(v));
                 Ok(true)
             }
             Action::Pop => {
@@ -180,7 +179,7 @@ impl Translator<'_> {
         let target = self.rt.ts.resolve_callee_in(self.asm, token, &self.g.args)?;
         let CallTarget::Method(decl) = target else { return self.call_target(target, None, super::objects::CallMode::Call) };
         let is_static = self.rt.ts.method(decl).is_static();
-        if !is_static && self.rt.ts.method(decl).sig.has_this {
+        if !is_static && self.rt.ts.method(decl).sig().has_this {
             if self.rt.ts.contains_canon(ct) {
                 return Err(format!("constrained call on a shared type: {NEEDS_EXACT}"));
             }

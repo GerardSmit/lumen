@@ -273,6 +273,19 @@ pub fn is_const_constructor(name: &str) -> bool {
     vt::by_name(name).is_some_and(|i| i != vt::OBJECT && i != vt::CALLABLE && i != vt::SIGNAL && i != vt::RID) || matches!(name, "Array" | "Dictionary")
 }
 
+/// Utility functions whose calls with constant arguments are constants: they compute a value from
+/// their arguments and do nothing else.
+pub fn is_const_utility(name: &str) -> bool {
+    matches!(
+        name,
+        "abs" | "absf" | "absi" | "sign" | "signf" | "signi" | "floor" | "floorf" | "floori" | "ceil" | "ceilf" | "ceili" | "round" | "roundf" | "roundi"
+            | "sqrt" | "pow" | "exp" | "log" | "sin" | "cos" | "tan" | "sinh" | "cosh" | "tanh" | "asin" | "acos" | "atan" | "atan2" | "fmod" | "fposmod"
+            | "deg_to_rad" | "rad_to_deg" | "lerp" | "lerpf" | "inverse_lerp" | "remap" | "smoothstep" | "move_toward" | "ease" | "snapped" | "snappedf"
+            | "snappedi" | "wrapf" | "min" | "minf" | "mini" | "max" | "maxf" | "maxi" | "clamp" | "clampf" | "clampi" | "is_nan" | "is_inf" | "is_finite"
+            | "is_zero_approx" | "is_equal_approx" | "nearest_po2" | "step_decimals" | "char" | "ord" | "Color8"
+    )
+}
+
 /// A constant of a builtin or host type (`Vector2.ZERO`, `Color.RED`) at compile time.
 pub fn type_constant(rt: &mut Runtime, ty: &str, name: &str) -> Option<Value> {
     let c = rt.class(ty)?;

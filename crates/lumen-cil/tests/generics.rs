@@ -88,8 +88,8 @@ fn method_instantiations_keep_their_context() {
     let li = ts.instantiate_type(list, &[int]).unwrap();
     let convert = ts.ty(li).methods.iter().copied().find(|&m| &*ts.method(m).name == "ConvertAll").unwrap();
     let m = ts.instantiate_method(convert, &[string]).unwrap();
-    let mi = ts.generics.method_inst(m).unwrap().clone();
-    assert_eq!(mi.args, GenericArgs { class: vec![int], method: vec![string] });
+    let mi = ts.method_inst(m).unwrap().clone();
+    assert_eq!(*mi.args, GenericArgs { class: vec![int], method: vec![string] });
     assert_eq!(ts.method(m).owner, li);
     assert_eq!(ts.instantiate_method(convert, &[string]).unwrap(), m);
     assert!(ts.instantiate_method(convert, &[string, int]).is_err());

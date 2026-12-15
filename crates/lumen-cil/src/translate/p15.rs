@@ -137,13 +137,13 @@ impl Translator<'_> {
         }
         let Some(skip) = self.await_after(i) else { return Ok(false) };
         let md = self.rt.ts.method(m);
-        let (n, asm, ret) = (md.sig.arg_count(), md.asm, md.sig.ret.clone());
+        let (n, asm, ret) = (md.sig().arg_count(), md.asm, md.sig().ret.clone());
         let result = match async_rt::body_result(&ret) {
             Some(t) => Some(kind_of(self.rt, asm, &t.clone())?),
             None => None,
         };
         let body = self.rt.body_value(m);
-        self.emit_call(n, (format!("body:{}", m.0), body), result, None)?;
+        self.emit_call(n, (Const::Body(m), body), result, None)?;
         self.skip = skip;
         self.clear_unhoisted();
         Ok(true)
@@ -168,7 +168,7 @@ impl Translator<'_> {
                     Callee::Method(m) if self.rt.ts.method_has_attribute(m, "System.Runtime.InteropServices.UnmanagedCallersOnlyAttribute") => {
                         let entry = crate::pinvoke::unmanaged_entry(self.rt, m)?;
                         let r = self.push_slot(Kind::NI)?;
-                        self.load_const(r, format!("uco:{}", m.0), Value::NInt(entry as i64));
+                        self.load_const(r, Const::Entry(m), Value::NInt(entry as i64));
                         return Ok(true);
                     }
                     Callee::Method(m) => {
@@ -221,7 +221,7 @@ impl Translator<'_> {
                 if !self.rt.is_delegate_type(md.owner) || &*md.name != "Invoke" {
                     return Ok(false);
                 }
-                let (sig, sig_asm) = (md.sig.clone(), md.asm);
+                let (sig, sig_asm) = (md.sig().clone(), md.asm);
                 let ret = if sig.returns_value() { Some(kind_of(self.rt, sig_asm, &sig.ret)?) } else { None };
                 self.emit_invoke(sig.arg_count(), ret, sig_asm, &sig)?;
                 Ok(true)

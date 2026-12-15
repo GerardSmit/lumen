@@ -12,6 +12,7 @@ pub mod ext;
 mod gen;
 pub mod trace;
 mod leaf;
+mod math;
 pub use trace::set_debugged;
 mod attr_ic;
 mod global_ic;
@@ -24,7 +25,7 @@ use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use lumen_vm::bytecode::{call_closure, Closure, FrameInfo, Proto, Thread};
+use lumen_vm::bytecode::{call_closure, Closure, FrameInfo, Moved, Proto, Thread};
 
 use crate::bytecode::Code;
 use crate::object::*;
@@ -83,6 +84,21 @@ impl PyProto {
     pub fn dead_at(&self, pc: usize) -> Option<[u8; 3]> {
         let i = self.dead.binary_search_by_key(&(pc as u32), |d| d.0).ok()?;
         Some(self.dead[i].1)
+    }
+
+    /// Follow the code to where constant folding put it.
+    fn moved(&mut self, m: &Moved) {
+        let mut pcmap = vec![0u32; m.new_len()];
+        // In order: an instruction that is gone has the pc of the next one, which follows.
+        for (pc, &op) in self.pcmap.iter().enumerate().take(m.old_len()) {
+            if let Some(w) = pcmap.get_mut(m.to(pc)) {
+                *w = op;
+            }
+        }
+        self.pcmap = pcmap.into();
+        let kept = |pc: u32| m.kept(pc as usize).then(|| m.to(pc as usize) as u32);
+        self.inplace = self.inplace.iter().filter_map(|&pc| kept(pc)).collect();
+        self.dead = self.dead.iter().filter_map(|&(pc, r)| Some((kept(pc)?, r))).collect();
     }
 }
 

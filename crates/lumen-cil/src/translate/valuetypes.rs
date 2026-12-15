@@ -166,8 +166,8 @@ impl Translator<'_> {
 
     fn arg_sig(&self, a: usize) -> Option<SigType> {
         let md = self.rt.ts.method(self.mid);
-        let this = md.sig.has_this as usize;
-        a.checked_sub(this).and_then(|p| md.sig.params.get(p).cloned())
+        let this = md.sig().has_this as usize;
+        a.checked_sub(this).and_then(|p| md.sig().params.get(p).cloned())
     }
 
     fn home_for(&mut self, kind: Kind, ty: Option<&SigType>, addr: bool, modified: bool, is_arg: bool) -> Result<Home> {
@@ -552,7 +552,7 @@ impl Translator<'_> {
                     Cls::Struct(t) => self.ext2(extops::ZERO, p, 0, 0, t.0),
                     Cls::Scalar(st) => {
                         let w = self.reg(self.w)?;
-                        self.load_const(w, "i4:0".into(), Value::i4(0));
+                        self.load_number(w, Value::i4(0));
                         self.ext2(extops::STIND, p, w, 0, st as u32);
                     }
                 }
@@ -562,7 +562,7 @@ impl Translator<'_> {
                 let Operand::Type(tok) = ins.operand else { return Err("bad sizeof operand".into()) };
                 let size = self.sizeof_token(tok)? as i32;
                 let r = self.push_slot(Kind::I4)?;
-                self.load_const(r, format!("i4:{size}"), Value::i4(size));
+                self.load_number(r, Value::i4(size));
             }
             Localloc => {
                 if self.async_body {
@@ -758,7 +758,7 @@ impl Translator<'_> {
         let CallTarget::Method(callee) = self.rt.ts.resolve_callee_in(self.asm, m, &self.g.args)? else { return Err("bad CreateSpan call".into()) };
         let (msig, masm) = {
             let md = self.rt.ts.method(callee);
-            (md.sig.clone(), md.asm)
+            (md.sig().clone(), md.asm)
         };
         let span_ty = self.sig_type(masm, &msig.ret)?;
         let f = self.rt.ts.resolve_field_token(self.asm, tok, &self.g.args)?;
@@ -793,10 +793,10 @@ impl Translator<'_> {
         let (w, w2) = (self.reg(self.w)?, self.reg(self.w + 1)?);
         self.max_window = self.max_window.max(2);
         let addr = data.as_ptr() as usize;
-        self.load_const(w, format!("rva:{addr}"), Value::Ptr(addr));
+        self.load_const(w, Const::Data { field: f, len: bytes, addr }, Value::Ptr(addr));
         self.ext2(extops::ADDR, w2, dst, 0, field_aux(ref_off, Store::NInt, true).ok_or("offset")?);
         self.ext2(extops::STIND, w2, w, 0, Store::Ptr as u32);
-        self.load_const(w, format!("i4:{len}"), Value::i4(len));
+        self.load_number(w, Value::i4(len));
         self.ext2(extops::ADDR, w2, dst, 0, field_aux(len_off, Store::NInt, true).ok_or("offset")?);
         self.ext2(extops::STIND, w2, w, 0, Store::I4 as u32);
         self.last_def = None;
@@ -839,7 +839,7 @@ impl Translator<'_> {
         match data {
             Some(d) => {
                 let addr = d.as_ptr() as usize;
-                self.load_const(dst, format!("rva:{addr}"), Value::Ptr(addr));
+                self.load_const(dst, Const::Data { field: f, len, addr }, Value::Ptr(addr));
             }
             None => self.ext2(extops::LDSFLDA, dst, 0, 0, f.0),
         }
@@ -894,7 +894,7 @@ impl Translator<'_> {
         let CallTarget::Method(m) = target else { return Ok(false) };
         let (owner, sig) = {
             let md = self.rt.ts.method(m);
-            (md.owner, md.sig.clone())
+            (md.owner, md.sig().clone())
         };
         if self.rt.ts.ty(owner).kind != TypeKind::Struct {
             return Ok(false);
@@ -922,7 +922,7 @@ impl Translator<'_> {
         if dynamic.is_some() || !self.inline_ctor(m, &func, &ctor_args, end) {
             match dynamic {
                 Some(idx) => self.emit_lookup(w, idx),
-                None => self.load_const(w, format!("fn:{}", m.0), func),
+                None => self.load_const(w, Const::Method(m), func),
             }
             self.b.abc(Op::Call, w, (n + 2) as u8, 1);
         }

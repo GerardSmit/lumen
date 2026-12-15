@@ -14,7 +14,7 @@ mod usage;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use lumen_vm::bytecode::{Builder, Closure, Label, Op};
+use lumen_vm::bytecode::{Builder, Closure, Fold, Label, Op};
 use lumen_vm::heap::Gc;
 
 use crate::ast::{self, Class as AstClass, Expr, ExprKind, Func, Member, TypeRef};
@@ -1553,7 +1553,7 @@ impl<'r> Compiler<'r> {
             && masks[1..].iter().all(|&m| m != 0)
             && (st.ret_void || crate::lang::coerce_hint(&st.ret) != 0)
             && !st.coroutine;
-        let FnState { mut b, upvals, name, types, coroutine, is_static, ret, debug_locals, catch, .. } = st;
+        let FnState { mut b, nparams, upvals, name, types, coroutine, is_static, ret, debug_locals, catch, .. } = st;
         b.upvals(upvals.len() as u8);
         b.upval_names(upvals.iter().map(|u| lumen_vm::bytecode::debug::UpvalName { name: u.0.clone(), cell: false }).collect());
         let (nuser, required, rest) = match f {
@@ -1573,6 +1573,7 @@ impl<'r> Compiler<'r> {
             locals: debug_locals,
             catch,
         };
+        b.fold(Fold { temps: nparams as usize, entries: catch.iter().map(|c| c.0).collect() });
         match b.finish(data) {
             Ok(p) => {
                 if std::env::var_os("LUMEN_GD_DISASM").is_some() {

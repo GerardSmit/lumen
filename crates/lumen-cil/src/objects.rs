@@ -649,7 +649,7 @@ impl Runtime {
     pub fn corelib_method(&mut self, owner: &'static str, name: &str, nparams: usize) -> R<MethodId> {
         let r = self.ts.known_type(owner);
         let t = self.lift(r)?;
-        let found = self.ts.ty(t).methods.iter().copied().find(|&m| &*self.ts.method(m).name == name && self.ts.method(m).sig.params.len() == nparams);
+        let found = self.ts.ty(t).methods.iter().copied().find(|&m| &*self.ts.method(m).name == name && self.ts.method(m).sig().params.len() == nparams);
         match found {
             Some(m) => Ok(m),
             None => self.bad_program(format!("{owner}::{name} is missing")),

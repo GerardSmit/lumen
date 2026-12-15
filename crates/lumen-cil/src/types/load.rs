@@ -6,7 +6,7 @@ use std::rc::Rc;
 use cildec::{TableId, Token};
 
 use super::{FieldDesc, FieldId, InitState, MethodDesc, MethodId, MethodImpl, MethodTable, Prim, Store, TypeDesc, TypeId, TypeKind, TypeSystem};
-use crate::metadata::assembly::Result;
+use crate::metadata::assembly::{Assembly, Result};
 use crate::metadata::{AsmId, DefRef, MethodSignature, SigType};
 use crate::value::Value;
 
@@ -62,8 +62,8 @@ impl TypeSystem {
         self.types.push(td);
         self.by_def.insert(d, id);
 
-        let methods: Vec<MethodId> = asm.type_methods(d.rid).map(|rid| self.method_from_def(d.asm, rid)).collect::<Result<_>>()?;
-        let cctor = methods.iter().copied().find(|&m| &*self.method(m).name == ".cctor");
+        let methods: Vec<MethodId> = asm.type_methods(d.rid).map(|rid| self.push_method(&asm, id, rid)).collect::<Result<_>>()?;
+        let cctor = methods.iter().copied().find(|&m| self.method(m).name == ".cctor");
 
         let (mut instance, mut statics) = (0u32, 0u32);
         let mut fields = Vec::new();
@@ -146,14 +146,19 @@ impl TypeSystem {
             return Ok(m);
         }
         let a = self.universe.get(asm).clone();
-        let row = a.method_def(rid)?;
         let owner = match a.method_owner(rid) {
             Some(t) => self.type_from_def(DefRef { asm, rid: t })?,
             None => return Err(format!("method {rid} has no owner")),
         };
-        if let Some(&m) = self.method_by_def.get(&(asm, rid)) {
-            return Ok(m);
-        }
+        let start = a.type_methods(self.ty(owner).def.map_or(0, |d| d.rid)).start;
+        let m = self.ty(owner).methods[(rid - start) as usize];
+        self.method(m).check_sig()?;
+        self.method_by_def.insert((asm, rid), m);
+        Ok(m)
+    }
+
+    fn push_method(&mut self, module: &Rc<Assembly>, owner: TypeId, rid: u32) -> Result<MethodId> {
+        let row = module.method_def(rid)?;
         let id = MethodId(self.methods.len() as u32);
         let imp = if row.impl_flags & IMPL_INTERNAL_CALL != 0 || row.flags & METHOD_PINVOKE_IMPL != 0 {
             MethodImpl::Internal
@@ -165,16 +170,17 @@ impl TypeSystem {
         self.methods.push(MethodDesc {
             id,
             owner,
-            asm,
+            asm: module.id,
             rid,
-            name: a.str(row.name).into(),
+            name: module.str(row.name),
             flags: row.flags,
             impl_flags: row.impl_flags,
-            sig: Rc::new(a.method_sig(rid)?),
             imp,
             vslot: Cell::new(None),
+            inst: None,
+            module: module.clone(),
+            sig: Default::default(),
         });
-        self.method_by_def.insert((asm, rid), id);
         Ok(id)
     }
 
@@ -188,7 +194,7 @@ impl TypeSystem {
             format!("{module}!{entry}")
         });
         let bare = format!("{}::{}", self.ty(md.owner).name, md.name);
-        let params: Vec<String> = md.sig.params.iter().map(|p| self.canon(md.asm, p)).collect();
+        let params: Vec<String> = md.sig().params.iter().map(|p| self.canon(md.asm, p)).collect();
         (native, format!("{bare}({})", params.join(",")), bare)
     }
 
@@ -217,9 +223,7 @@ impl TypeSystem {
             return Ok(f);
         }
         let a = self.universe.get(asm).clone();
-        let owner = (1..=a.type_def_count())
-            .find(|&t| a.type_fields(t).contains(&rid))
-            .ok_or_else(|| format!("field {rid} has no owner"))?;
+        let owner = a.field_owner(rid).ok_or_else(|| format!("field {rid} has no owner"))?;
         self.type_from_def(DefRef { asm, rid: owner })?;
         self.field_by_def.get(&(asm, rid)).copied().ok_or_else(|| format!("field {rid} not loaded"))
     }
@@ -363,6 +367,9 @@ impl TypeSystem {
         match token.table() {
             Some(TableId::MethodDef) => Ok(Callee::Method(self.method_from_def(asm, token.rid())?)),
             Some(TableId::MemberRef) => {
+                if let Some(&m) = self.member_refs.get(&(asm, token.rid(), None)) {
+                    return Ok(Callee::Method(m));
+                }
                 let a = self.universe.get(asm).clone();
                 let info = a.member_ref(token.rid())?;
                 let sig = Rc::new(crate::metadata::assembly::parse_method_sig(info.sig)?);
@@ -381,9 +388,10 @@ impl TypeSystem {
                         while let Some(t) = cur {
                             let found = self.ty(t).methods.clone().into_iter().find(|&m| {
                                 let md = self.method(m);
-                                *md.name == *info.name && self.sigs_match(asm, &sig, md.asm, &md.sig)
+                                *md.name == *info.name && self.sigs_match(asm, &sig, md.asm, md.sig())
                             });
                             if let Some(m) = found {
+                                self.member_refs.insert((asm, token.rid(), None), m);
                                 return Ok(Callee::Method(m));
                             }
                             cur = self.base_of(t);
@@ -392,7 +400,13 @@ impl TypeSystem {
                     }
                     Some(TableId::TypeSpec) if self.array_parent(asm, info.parent).is_none() => {
                         let owner = self.resolve_type_token(asm, info.parent, args)?;
-                        self.member_of_instance(owner, asm, info.name, &sig).map(Callee::Method)
+                        let key = (asm, token.rid(), Some(owner));
+                        if let Some(&m) = self.member_refs.get(&key) {
+                            return Ok(Callee::Method(m));
+                        }
+                        let m = self.member_of_instance(owner, asm, info.name, &sig)?;
+                        self.member_refs.insert(key, m);
+                        Ok(Callee::Method(m))
                     }
                     Some(TableId::TypeSpec) => {
                         let array = self.array_parent(asm, info.parent).ok_or_else(|| format!("unsupported member reference parent for {}", info.name))?;

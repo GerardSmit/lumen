@@ -35,7 +35,7 @@ fn delegate_plan(rt: &mut Runtime, ty: TypeId) -> Result<Plan, String> {
     let invoke = rt.ts.ty(ty).methods.iter().copied().find(|&m| &*rt.ts.method(m).name == "Invoke").ok_or_else(|| format!("'{}' has no Invoke method", rt.ts.ty(ty).name))?;
     let (asm, rid, sig) = {
         let md = rt.ts.method(invoke);
-        (md.asm, md.rid, md.sig.clone())
+        (md.asm, md.rid, md.sig().clone())
     };
     let generic = GenericArgs { class: rt.ts.ty(ty).generic_args.clone(), method: Vec::new() };
     plan::build(rt, asm, &sig, &generic, Some(rid), CharSet::Ansi, Mode::Full)
@@ -96,7 +96,7 @@ pub(crate) fn unmanaged_entry(rt: &mut Runtime, m: MethodId) -> Result<u64, Stri
     }
     let (asm, rid, sig, is_static, owner) = {
         let md = rt.ts.method(m);
-        (md.asm, md.rid, md.sig.clone(), md.is_static(), md.owner)
+        (md.asm, md.rid, md.sig().clone(), md.is_static(), md.owner)
     };
     let generic = GenericArgs { class: rt.ts.ty(owner).generic_args.clone(), method: Vec::new() };
     if !is_static {

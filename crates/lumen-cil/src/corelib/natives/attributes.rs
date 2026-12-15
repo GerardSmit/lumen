@@ -159,7 +159,7 @@ fn read_element(rt: &mut CilCtx, r: &mut Reader, tag: u8) -> R<Option<Value>> {
 fn construct(rt: &mut CilCtx, ctor: MethodId, blob: &[u8]) -> R<Value> {
     let (asm, owner, params) = {
         let md = rt.ts.method(ctor);
-        (md.asm, md.owner, md.sig.params.clone())
+        (md.asm, md.owner, md.sig().params.clone())
     };
     let mut r = Reader { bytes: blob, pos: 0 };
     if r.u16() != Some(1) {

@@ -170,7 +170,7 @@ impl TypeSystem {
         let _ = t;
         vtable.iter().position(|&e| {
             let ed = self.method(e);
-            *ed.name == *md.name && self.sigs_match(md.asm, &md.sig, ed.asm, &ed.sig)
+            *ed.name == *md.name && self.sigs_match(md.asm, md.sig(), ed.asm, ed.sig())
         })
         .map(|s| s as u32)
     }
@@ -223,10 +223,10 @@ impl TypeSystem {
                 self.type_from_def(crate::metadata::DefRef { asm: def.asm, rid }).ok()?
             }
         };
-        let name = self.method(im).name.clone();
-        let argc = self.method(im).sig.params.len();
-        let m = self.ty(helper).methods.iter().copied().find(|&m| *self.method(m).name == *name && self.method(m).sig.params.len() == argc)?;
-        if self.method(m).sig.generic_arity > 0 {
+        let name = self.method(im).name;
+        let argc = self.method(im).sig().params.len();
+        let m = self.ty(helper).methods.iter().copied().find(|&m| *self.method(m).name == *name && self.method(m).sig().params.len() == argc)?;
+        if self.method(m).sig().generic_arity > 0 {
             self.instantiate_method(m, &[elem]).ok()
         } else {
             Some(m)
@@ -235,13 +235,13 @@ impl TypeSystem {
 
     fn debug_unmapped(&self, t: TypeId, im: MethodId) {
         let imd = self.method(im);
-        eprintln!("[unmapped {} in {}: ret {} params {:?}]", self.method_name(im), self.ty(t).name, self.canon(imd.asm, &imd.sig.ret), imd.sig.params.iter().map(|p| self.canon(imd.asm, p)).collect::<Vec<_>>());
+        eprintln!("[unmapped {} in {}: ret {} params {:?}]", self.method_name(im), self.ty(t).name, self.canon(imd.asm, &imd.sig().ret), imd.sig().params.iter().map(|p| self.canon(imd.asm, p)).collect::<Vec<_>>());
         let mut cur = Some(t);
         while let Some(c) = cur {
             for &m in &self.ty(c).methods {
                 let md = self.method(m);
                 if *md.name == *imd.name {
-                    eprintln!("  candidate {} virtual={} static={} ret {} params {:?}", self.method_name(m), md.is_virtual(), md.is_static(), self.canon(md.asm, &md.sig.ret), md.sig.params.iter().map(|p| self.canon(md.asm, p)).collect::<Vec<_>>());
+                    eprintln!("  candidate {} virtual={} static={} ret {} params {:?}", self.method_name(m), md.is_virtual(), md.is_static(), self.canon(md.asm, &md.sig().ret), md.sig().params.iter().map(|p| self.canon(md.asm, p)).collect::<Vec<_>>());
                 }
             }
             cur = self.ty(c).base.get();
@@ -255,7 +255,7 @@ impl TypeSystem {
         while let Some(c) = cur {
             for &m in &self.ty(c).methods {
                 let md = self.method(m);
-                if md.is_virtual() && !md.is_static() && *md.name == *imd.name && self.sigs_match(imd.asm, &imd.sig, md.asm, &md.sig) {
+                if md.is_virtual() && !md.is_static() && *md.name == *imd.name && self.sigs_match(imd.asm, imd.sig(), md.asm, md.sig()) {
                     return Some(m);
                 }
             }
@@ -310,7 +310,7 @@ impl TypeSystem {
         self.ensure_dispatch(obj)?;
         let (owner, slot, name) = {
             let d = self.method(decl);
-            (d.owner, d.vslot.get(), d.name.clone())
+            (d.owner, d.vslot.get(), d.name)
         };
         let slot = slot.ok_or_else(|| format!("{name} is not virtual"))? as usize;
         if self.ty(owner).kind == TypeKind::Interface {

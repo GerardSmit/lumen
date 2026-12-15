@@ -76,16 +76,19 @@ impl Translator<'_> {
                 return Ok(());
             }
         }
-        let (sig, sig_asm, mut func, mut method): (Rc<MethodSignature>, AsmId, Option<(String, Value)>, Option<MethodId>) = match target {
+        if mode != CallMode::Newobj && self.exact_type_test()? {
+            return Ok(());
+        }
+        let (sig, sig_asm, mut func, mut method): (Rc<MethodSignature>, AsmId, Option<(Const, Value)>, Option<MethodId>) = match target {
             CallTarget::ArrayMethod { array, op, sig } => return self.array_method(array, op, &sig, mode),
             CallTarget::Method(m) => {
                 let md = self.rt.ts.method(m);
-                let (sig, asm) = (md.sig.clone(), md.asm);
-                (sig, asm, Some((format!("fn:{}", m.0), self.rt.method_value(m))), Some(m))
+                let (sig, asm) = (md.sig().clone(), md.asm);
+                (sig, asm, Some((Const::Method(m), self.rt.method_value(m))), Some(m))
             }
             CallTarget::Icall { key, sig } => {
                 let v = self.rt.icall_value(&key).ok_or_else(|| format!("missing internal call {key}"))?;
-                (sig, self.asm, Some((format!("icall:{key}"), v)), None)
+                (sig, self.asm, Some((Const::Icall(key.into()), v)), None)
             }
         };
         let newobj = mode == CallMode::Newobj;
@@ -114,12 +117,12 @@ impl Translator<'_> {
             if let (Some(ct), Some(m)) = (self.constrained.take(), method) {
                 if let Some(target) = self.constrained_this(ct, m, &mut args[0])? {
                     method = Some(target);
-                    func = Some((format!("fn:{}", target.0), self.rt.method_value(target)));
+                    func = Some((Const::Method(target), self.rt.method_value(target)));
                     direct = true;
                 }
             }
         }
-        let gvm = method.filter(|&m| mode == CallMode::Callvirt && self.rt.ts.generics.method_inst(m).is_some_and(|mi| !mi.args.method.is_empty()));
+        let gvm = method.filter(|&m| mode == CallMode::Callvirt && self.rt.ts.method_inst(m).is_some_and(|mi| !mi.args.method.is_empty()));
         let virt = !direct && mode == CallMode::Callvirt && sig.has_this && method.is_some_and(|m| self.rt.ts.method(m).is_virtual());
         if mode == CallMode::Callvirt && sig.has_this && !virt {
             self.b.ext(extops::NULLCHK, args[0], 0, 0);
@@ -183,7 +186,7 @@ impl Translator<'_> {
         Ok(())
     }
 
-    fn newobj(&mut self, w: u8, args: &[u8], method: Option<MethodId>, func: &Option<(String, Value)>, sig: &MethodSignature) -> Result<()> {
+    fn newobj(&mut self, w: u8, args: &[u8], method: Option<MethodId>, func: &Option<(Const, Value)>, sig: &MethodSignature) -> Result<()> {
         let (key, f) = func.clone().expect("a constructor");
         let owner = match method {
             Some(m) => Some(self.rt.ts.method(m).owner),
@@ -191,7 +194,7 @@ impl Translator<'_> {
         };
         let is_string = match owner {
             Some(t) => &*self.rt.ts.ty(t).name == "System.String",
-            None => key.starts_with("icall:System.String::"),
+            None => matches!(&key, Const::Icall(k) if k.starts_with("System.String::")),
         };
         if is_string {
             self.load_const(w, key, f);
@@ -289,7 +292,7 @@ impl Translator<'_> {
                 self.last_def = None;
             }
             ArrayOp::Address => {
-                self.pin(Ent { kind: Kind::Ref, loc: Loc::Slot }, first);
+                self.pin(Ent::new(Kind::Ref, Loc::Slot), first);
                 let dst = self.push_slot(Kind::Ptr)?;
                 let idx = self.reg(self.w + 2)?;
                 self.ext2(extops::MDELEM, dst, first, idx, rank as u32 | extops::MD_ADDR);
@@ -382,9 +385,11 @@ impl Translator<'_> {
                     return Err("boxing a struct needs the value-type support (P1-2)".into());
                 }
                 self.rt.ts.ensure_layout(t)?;
-                let (_e, r) = self.pop()?;
-                let dst = self.push_slot(Kind::Ref)?;
-                self.ext2(extops::BOX, dst, r, 0, t.0);
+                let depth = self.stack.len().checked_sub(1).ok_or("box on an empty stack")?;
+                self.box_now(depth)?;
+                let e = &mut self.stack[depth];
+                e.boxed = Some((t, e.kind));
+                e.kind = Kind::Ref;
             }
             UnboxAny => {
                 let Operand::Type(tok) = ins.operand else { return Err("bad unbox.any operand".into()) };
@@ -400,6 +405,14 @@ impl Translator<'_> {
                 };
                 let kind = kind_of_store(Store::of_prim(p)).ok_or("unbox kind")?;
                 let kind = if p == Prim::U4 || p == Prim::I4 { Kind::I4 } else { kind };
+                if let Some(&Ent { boxed: Some((from, plain)), .. }) = self.stack.last() {
+                    if plain == kind && self.rt.ts.prim_of_type(from) == Some(p) {
+                        if let Some(e) = self.stack.last_mut() {
+                            (e.kind, e.boxed) = (plain, None);
+                        }
+                        return Ok(true);
+                    }
+                }
                 let (_e, r) = self.pop()?;
                 let dst = self.push_slot(kind)?;
                 self.ext2(extops::UNBOX, dst, r, 0, t.0);
@@ -472,6 +485,50 @@ impl Translator<'_> {
         Ok(())
     }
 
+    /// The comparison instruction `i` makes when it is `==` or `!=` of `System.Type` and only the
+    /// instruction before it leads there.
+    fn type_comparison(&self, i: usize) -> Option<Cond> {
+        let ins = &self.body.insns.get(i).filter(|_| !self.leaders[i] && !self.g.plan.dead[i])?.instruction;
+        let is = |name| crate::generics::fold::is_member(&self.rt.ts, self.asm, ins, "System.Type", name);
+        if is("op_Equality") {
+            Some(Cond::Eq)
+        } else {
+            is("op_Inequality").then_some(Cond::Ne)
+        }
+    }
+
+    /// `o.GetType() == typeof(T)` (and `!=`): the null check and a test for exactly `T`.
+    fn exact_type_test(&mut self) -> Result<bool> {
+        let i = self.cur_insn;
+        let Some([call, load, handle]) = self.body.insns.get(i..i + 3) else { return Ok(false) };
+        let (OpCode::Ldtoken, &Operand::Tok(tok)) = (load.instruction.opcode, &load.instruction.operand) else { return Ok(false) };
+        let is = |ins: &Instruction, ty, name| crate::generics::fold::is_member(&self.rt.ts, self.asm, ins, ty, name);
+        if self.constrained.is_some()
+            || self.leaders[i + 1]
+            || self.leaders[i + 2]
+            || !is(&call.instruction, "System.Object", "GetType")
+            || !is(&handle.instruction, "System.Type", "GetTypeFromHandle")
+        {
+            return Ok(false);
+        }
+        let Some(c) = self.type_comparison(i + 3) else { return Ok(false) };
+        let t = self.rt.ts.resolve_type_token(self.asm, tok, &self.g.args)?;
+        if self.depends_on_shared(t) {
+            return Ok(false);
+        }
+        let (_e, r) = self.pop()?;
+        self.b.ext(extops::NULLCHK, r, 0, 0);
+        let dst = self.push_slot(Kind::I4)?;
+        self.ext2(extops::ISTYPE, dst, r, 0, t.0);
+        if c == Cond::Ne {
+            let zero = self.push_slot(Kind::I4)?;
+            self.load_number(zero, Value::i4(0));
+            self.compare_top(Cond::Eq)?;
+        }
+        self.skip = 3;
+        Ok(true)
+    }
+
     /// `ldtoken T; call Type.GetTypeFromHandle` is `typeof(T)`; `ldtoken field; call
     /// RuntimeHelpers.InitializeArray` copies the field's data into the array on the stack.
     fn ldtoken(&mut self, i: usize, ins: &Instruction) -> Result<()> {
@@ -500,8 +557,15 @@ impl Translator<'_> {
                 let t = exact;
                 let v = self.rt.type_object(t).map_err(|_| "System.Type is not available".to_string())?;
                 let r = self.push_slot(Kind::Ref)?;
-                self.load_const(r, format!("type:{}", t.0), v);
+                self.load_const(r, Const::Type(t), v);
                 self.skip = 1;
+                // Runtime types are equal only to themselves.
+                if let (Some(c), false) = (self.type_comparison(i + 2), self.leaders[i + 1]) {
+                    if self.stack.len() >= 2 {
+                        self.compare_top(c)?;
+                        self.skip = 2;
+                    }
+                }
                 Ok(())
             }
             (Some(TableId::Field), Some("InitializeArray")) => {

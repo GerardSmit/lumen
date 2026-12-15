@@ -158,7 +158,7 @@ fn selected_methods(rt: &mut CilCtx, t: TypeId, flags: i32) -> Vec<MethodId> {
             }
             let hidden = out.iter().any(|&o| {
                 let od = rt.ts.method(o);
-                od.name == md.name && od.sig.params.len() == md.sig.params.len() && od.is_static() == md.is_static()
+                od.name == md.name && od.sig().params.len() == md.sig().params.len() && od.is_static() == md.is_static()
             });
             if !hidden {
                 out.push(m);
@@ -187,7 +187,7 @@ fn wrap_invocation(rt: &mut CilCtx, inner: Value) -> Value {
         let obj = rt.new_object(t)?;
         let ctor = rt.ts.ty(t).methods.iter().copied().find(|&m| {
             let md = rt.ts.method(m);
-            md.is_ctor() && md.sig.params.len() == 1 && matches!(&md.sig.params[0], crate::metadata::SigType::Class(_))
+            md.is_ctor() && md.sig().params.len() == 1 && matches!(&md.sig().params[0], crate::metadata::SigType::Class(_))
         });
         let Some(ctor) = ctor else { return Ok(inner.clone()) };
         let f = rt.method_value(ctor);
@@ -239,7 +239,7 @@ fn arity_error(rt: &mut CilCtx) -> Value {
 
 fn invoke_method(rt: &mut CilCtx, m: MethodId, receiver: &Value, args: &Value) -> R<Value> {
     let (ptypes, ret) = signature(rt, m)?;
-    let returns = rt.ts.method(m).sig.returns_value();
+    let returns = rt.ts.method(m).sig().returns_value();
     let is_static = rt.ts.method(m).is_static();
     let given: Vec<Value> = match obj_of(args) {
         Some(o) => (0..o.len()).map(|i| unsafe { load_elem(o, Store::Ref, i) }).collect(),
@@ -316,7 +316,7 @@ pub mod methodinfo {
     #[op(rename(cil = "override System.Reflection.RuntimeMethodInfo::get_CallingConvention()"))]
     pub fn calling_convention(rt: &mut CilCtx, this: Value) -> Result<i32, Value> {
         let m = method_of(rt, &this)?;
-        Ok(if rt.ts.method(m).sig.has_this { STANDARD | HAS_THIS } else { STANDARD })
+        Ok(if rt.ts.method(m).sig().has_this { STANDARD | HAS_THIS } else { STANDARD })
     }
 
     #[op(rename(cil = "override System.Reflection.RuntimeMethodInfo::get_MetadataToken()"))]
@@ -335,7 +335,7 @@ pub mod methodinfo {
     #[op(rename(cil = "override System.Reflection.RuntimeMethodInfo::get_IsGenericMethod()"))]
     pub fn is_generic_method(rt: &mut CilCtx, this: Value) -> Result<bool, Value> {
         let m = method_of(rt, &this)?;
-        Ok(rt.ts.method(m).sig.generic_arity > 0)
+        Ok(rt.ts.method(m).sig().generic_arity > 0)
     }
 
     #[op(rename(cil = "override System.Reflection.RuntimeMethodInfo::get_IsGenericMethodDefinition()"))]

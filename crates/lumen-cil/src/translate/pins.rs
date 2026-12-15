@@ -50,7 +50,7 @@ impl Translator<'_> {
 
     pub(super) fn sig_transfers(&mut self, m: MethodId) -> bool {
         let md = self.rt.ts.method(m);
-        let (sig, asm, owner) = (md.sig.clone(), md.asm, md.owner);
+        let (sig, asm, owner) = (md.sig().clone(), md.asm, md.owner);
         self.sig_carries(asm, &sig, Some(owner))
     }
 

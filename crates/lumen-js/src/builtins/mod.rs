@@ -31,7 +31,7 @@ mod json;
 pub(crate) fn parse_json_module_default(i:&mut Interp,text:&str)->Result<Value,Value> {
     json::parse_module_default(i,text)
 }
-mod math;
+pub(crate) mod math;
 pub(crate) mod natives;
 mod primitives;
 mod promise;

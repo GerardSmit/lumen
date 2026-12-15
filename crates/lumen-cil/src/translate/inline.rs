@@ -20,6 +20,7 @@ fn operands(i: &Insn) -> Option<LeafOp> {
 
 struct Leaf {
     code: Builder<Runtime>,
+    consts: Vec<(u32, Const)>,
     // A reference-free aggregate constructed directly in the caller's frame.
     storage: Option<(u32, u32)>,
 }
@@ -28,8 +29,8 @@ fn candidate(rt: &Runtime, m: MethodId, f: &Value, ctor: bool) -> Option<IlBody>
     let md = rt.ts.method(m);
     // NoInlining, Synchronized and NoOptimization all require a real call.
     if md.imp != MethodImpl::Il || md.is_virtual() || md.is_ctor() != ctor
-        || md.impl_flags & (0x08 | 0x20 | 0x40) != 0 || md.sig.arg_count() > 8
-        || rt.debug.attached() || rt.ts.generics.method_inst(m).is_some()
+        || md.impl_flags & (0x08 | 0x20 | 0x40) != 0 || md.sig().arg_count() > 8
+        || rt.debug.attached() || rt.ts.method_inst(m).is_some()
         || ((ctor || md.is_static()) && rt.ts.ty(md.owner).cctor.is_some()
             && !rt.ts.initialises_lazily(md.owner))
     {
@@ -75,7 +76,7 @@ impl Translator<'_> {
     fn leaf(rt: &mut Runtime, m: MethodId, f: &Value, ret: Option<Kind>, offset: u32) -> Option<Leaf> {
         let il = candidate(rt, m, f, ret.is_none())?;
         let asm = rt.ts.method(m).asm;
-        let mut t = Translator::new(rt, m, asm, il, "", GenericArgs::default(), None, false, 0).ok()?;
+        let mut t = Translator::new(rt, m, asm, il.into(), "", GenericArgs::default(), None, false, 0).ok()?;
         if t.has_frame || t.async_body || t.transfers || t.ret_kind != ret {
             return None;
         }
@@ -106,7 +107,17 @@ impl Translator<'_> {
         if t.pins_needed != 0 || t.g.uses_ctx || !t.g.lookup_consts.is_empty() {
             return None;
         }
-        Some(Leaf { code: t.b, storage })
+        let consts = t.named_consts();
+        Some(Leaf { code: t.b, consts, storage })
+    }
+
+    /// Name the constants of a leaf that were appended to the pool from `first` on.
+    fn name_copied(&mut self, first: usize, copied: &[u32], names: &[(u32, Const)]) {
+        for (n, k) in copied.iter().enumerate() {
+            if let Some((_, c)) = names.iter().find(|(x, _)| x == k) {
+                self.inlined.push(((first + n) as u32, c.clone()));
+            }
+        }
     }
 
     /// The only nested call permitted is a terminal value constructor, which
@@ -147,9 +158,9 @@ impl Translator<'_> {
         args.reverse();
         self.ext2(extops::LEA, this, self.anchor, 0, offset);
         self.ext2(extops::ZERO, this, 0, 0, ty.0);
-        if !self.b.inline_leaf(&ctor.code, &args, None, this + 1..MAX_FRAME as u8, operands) {
-            return None;
-        }
+        let first = self.b.const_count();
+        let copied = self.b.inline_leaf(&ctor.code, &args, None, this + 1..MAX_FRAME as u8, operands)?;
+        self.name_copied(first, &copied, &ctor.consts);
         self.b.abc(Op::Return, this, 2, 0);
         Some((offset, size))
     }
@@ -166,13 +177,13 @@ impl Translator<'_> {
         if leaf.storage.is_some() {
             actuals.push(self.anchor);
         }
-        if !self.b.inline_expression(&leaf.code, &actuals, dst, self.w as u8..MAX_FRAME as u8, operands) {
-            return false;
-        }
+        let first = self.b.const_count();
+        let Some(copied) = self.b.inline_expression(&leaf.code, &actuals, dst, self.w as u8..MAX_FRAME as u8, operands) else { return false };
+        self.name_copied(first, &copied, &leaf.consts);
         if let Some((off, size)) = leaf.storage {
             self.block_size = off + size;
         }
-        self.stack.push(Ent { kind: ret, loc: Loc::Slot });
+        self.stack.push(Ent::new(ret, Loc::Slot));
         // Keep the translator's store forwarding for a one-instruction leaf.
         self.last_def = None;
         let words = self.b.pc() - start;
@@ -188,9 +199,9 @@ impl Translator<'_> {
             return false;
         }
         let Some(leaf) = Self::leaf(self.rt, m, f, None, 0) else { return false };
-        if !self.b.inline_leaf(&leaf.code, args, None, scratch as u8..MAX_FRAME as u8, operands) {
-            return false;
-        }
+        let first = self.b.const_count();
+        let Some(copied) = self.b.inline_leaf(&leaf.code, args, None, scratch as u8..MAX_FRAME as u8, operands) else { return false };
+        self.name_copied(first, &copied, &leaf.consts);
         self.last_def = None;
         true
     }

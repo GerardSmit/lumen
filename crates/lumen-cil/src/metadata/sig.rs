@@ -130,6 +130,11 @@ pub struct MethodSignature {
 }
 
 impl MethodSignature {
+    /// `void ()`.
+    pub fn empty() -> MethodSignature {
+        MethodSignature { has_this: false, generic_arity: 0, unmanaged: false, ret: SigType::Void, params: Vec::new() }
+    }
+
     pub fn from_cildec(m: &sg::MethodSig<'_>) -> MethodSignature {
         MethodSignature {
             has_this: m.has_this,

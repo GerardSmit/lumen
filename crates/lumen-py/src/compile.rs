@@ -2,6 +2,8 @@
 
 use crate::ast::*;
 use crate::bytecode::*;
+use crate::dict::{Lookup, PyDict};
+use crate::num::{hash_float, hash_int};
 use crate::object::*;
 use crate::pyint::{BigInt, PyInt};
 use crate::symtable::{
@@ -200,6 +202,74 @@ pub(crate) fn const_value(c: &Constant) -> Value {
         Constant::Str(s) => Value::str(s),
         Constant::Bytes(b) => Value::bytes(b.to_vec()),
     }
+}
+
+/// The value of a number literal with a minus sign before it.
+fn negated(c: &Constant) -> Option<Value> {
+    match c {
+        Constant::Int(s) => {
+            let s = format!("-{s}");
+            Some(match s.parse::<i64>() {
+                Ok(i) => Value::Int(i),
+                Err(_) => Value::big(BigInt::parse_signed(&s, 10).unwrap_or_else(BigInt::zero)),
+            })
+        }
+        Constant::Float(f) => Some(Value::Float(-*f)),
+        _ => None,
+    }
+}
+
+/// The value of a literal, or of a tuple display of such values.
+fn literal(e: &Expr) -> Option<Value> {
+    match &e.kind {
+        ExprKind::Constant(c) => Some(const_value(c)),
+        ExprKind::Name { id, ctx: Ctx::Load } if &**id == "__debug__" => Some(Value::Bool(true)),
+        ExprKind::UnaryOp { op: UnaryOp::USub, operand } => match &operand.kind {
+            ExprKind::Constant(c) => negated(c),
+            _ => None,
+        },
+        ExprKind::Tuple { elts, .. } => literals(elts).map(Value::tuple),
+        _ => None,
+    }
+}
+
+fn literals(elts: &[Expr]) -> Option<Vec<Value>> {
+    elts.iter().map(literal).collect()
+}
+
+/// The constant an `in` test against the list or set display `e` of literals looks in: nothing
+/// else ever sees the container.
+fn membership_constant(e: &Expr) -> Option<Value> {
+    match &e.kind {
+        ExprKind::List { elts, .. } => literals(elts).map(Value::tuple),
+        ExprKind::Set(elts) => frozenset(literals(elts)?),
+        _ => None,
+    }
+}
+
+/// The frozenset of `items` when they hash and compare without running code.
+fn frozenset(items: Vec<Value>) -> Option<Value> {
+    let mut set = PyDict::new_set();
+    for v in items {
+        let hash = match &v {
+            Value::Int(i) => hash_int(*i),
+            Value::Bool(b) => *b as i64,
+            Value::Float(f) => hash_float(*f),
+            Value::Obj(o) => match &o.kind {
+                Kind::Str(s) => s.hash(),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        match set.lookup(hash, &v) {
+            Lookup::Found(_) => {}
+            Lookup::Missing => {
+                set.insert_new(hash, v, Value::None);
+            }
+            Lookup::Slow(_) => return None,
+        }
+    }
+    Some(Value::Obj(Object::new(Kind::FrozenSet(std::cell::RefCell::new(set)))))
 }
 
 fn docstring(body: &[Stmt]) -> Option<Rc<str>> {
@@ -499,6 +569,10 @@ impl<'a> Compiler<'a> {
     }
 
     fn name_load(&mut self, name: &str) {
+        if name == "__debug__" {
+            self.load_const(Value::Bool(true));
+            return;
+        }
         let m = self.mangled(name);
         let sc = self.sym_scope(&m);
         let kind = self.u().kind;
@@ -1381,6 +1455,7 @@ impl<'a> Compiler<'a> {
                 return Ok(());
             }
             ExprKind::Constant(Constant::True) if !sense => return Ok(()),
+            ExprKind::Name { id, .. } if !sense && &**id == "__debug__" => return Ok(()),
             _ => {}
         }
         self.expr(e)?;
@@ -1431,25 +1506,9 @@ impl<'a> Compiler<'a> {
                 self.emit(Op::Binary(*op));
             }
             ExprKind::UnaryOp { op, operand } => {
-                if let (UnaryOp::USub, ExprKind::Constant(c)) = (op, &operand.kind) {
-                    match c {
-                        Constant::Int(s) => {
-                            let s2: String = format!("-{}", s);
-                            let v = match s2.parse::<i64>() {
-                                Ok(i) => Value::Int(i),
-                                Err(_) => Value::big(
-                                    BigInt::parse_signed(&s2, 10).unwrap_or_else(BigInt::zero),
-                                ),
-                            };
-                            self.load_const(v);
-                            return Ok(());
-                        }
-                        Constant::Float(f) => {
-                            self.load_const(Value::Float(-*f));
-                            return Ok(());
-                        }
-                        _ => {}
-                    }
+                if let Some(v) = literal(e) {
+                    self.load_const(v);
+                    return Ok(());
                 }
                 self.expr(operand)?;
                 self.u().line = e.pos.line;
@@ -1582,7 +1641,10 @@ impl<'a> Compiler<'a> {
             } => {
                 self.expr(left)?;
                 if ops.len() == 1 {
-                    self.expr(&comparators[0])?;
+                    match membership_constant(&comparators[0]) {
+                        Some(v) if matches!(ops[0], CmpOp::In | CmpOp::NotIn) => self.load_const(v),
+                        _ => self.expr(&comparators[0])?,
+                    }
                     self.u().line = e.pos.line;
                     self.emit(Op::Compare(ops[0]));
                 } else {
@@ -1707,14 +1769,15 @@ impl<'a> Compiler<'a> {
     }
 
     fn seq_display(&mut self, elts: &'a [Expr], tuple: bool) -> CResult<()> {
-        if let Some(t) = self.big_const_tuple(elts) {
-            if tuple {
-                self.load_const(t);
-            } else {
-                self.emit(Op::BuildList(0));
-                self.load_const(t);
-                self.emit(Op::ListExtend(1));
+        if tuple {
+            if let Some(items) = literals(elts) {
+                self.load_const(Value::tuple(items));
+                return Ok(());
             }
+        } else if let Some(t) = self.big_const_tuple(elts) {
+            self.emit(Op::BuildList(0));
+            self.load_const(t);
+            self.emit(Op::ListExtend(1));
             return Ok(());
         }
         if elts.len() > STACK_USE_GUIDELINE

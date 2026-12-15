@@ -30,12 +30,12 @@ impl Translator<'_> {
     /// array first.
     fn in_array_copy(&self) -> bool {
         let md = self.rt.ts.method(self.mid);
-        md.is_static() && md.name.starts_with("Copy") && &*self.rt.ts.ty(md.owner).name == "System.Array" && md.sig.params.len() >= 3
+        md.is_static() && md.name.starts_with("Copy") && &*self.rt.ts.ty(md.owner).name == "System.Array" && md.sig().params.len() >= 3
     }
 
     fn push_const_i4(&mut self, v: i32) -> Result<()> {
         let r = self.push_slot(Kind::I4)?;
-        self.load_const(r, format!("i4:{v}"), Value::i4(v));
+        self.load_number(r, Value::i4(v));
         Ok(())
     }
 
@@ -49,7 +49,7 @@ impl Translator<'_> {
         let off = if size == 1 {
             off
         } else {
-            self.load_const(w, format!("i4:{size}"), Value::i4(size as i32));
+            self.load_number(w, Value::i4(size as i32));
             self.ext2(extops::ARITH, w2, off, w, extops::with_kinds(AOp::Mul as u32, distance.tag(), Kind::I4.tag()));
             w2
         };
@@ -74,7 +74,7 @@ impl Translator<'_> {
         if !md.is_static() || !self.rt.ts.is_framework(md.asm) {
             return Ok(false);
         }
-        let sig = &md.sig;
+        let sig = md.sig();
         let mut math = 0;
         let (op, kind) = match (&*self.rt.ts.ty(md.owner).name, &*md.name, sig.params.as_slice(), &sig.ret) {
             ("System.Math" | "System.MathF", "Abs", [R4], R4) => (AOp::Abs, Kind::R4),
@@ -120,9 +120,9 @@ impl Translator<'_> {
         }
         let (owner, name) = {
             let md = self.rt.ts.method(m);
-            (self.rt.ts.ty(md.owner).name.clone(), md.name.clone())
+            (self.rt.ts.ty(md.owner).name.clone(), md.name)
         };
-        let targs: Vec<TypeId> = self.rt.ts.generics.method_inst(m).map(|mi| mi.args.method.clone()).unwrap_or_default();
+        let targs: Vec<TypeId> = self.rt.ts.method_inst(m).map(|mi| mi.args.method.clone()).unwrap_or_default();
         match (&*owner, &*name) {
             // The CoreLib implementation recursively calls the JIT intrinsic for primitive targets.
             ("System.Single" | "System.Double", "ConvertToIntegerNative" | "ConvertToInteger") if targs.len() == 1 => {
@@ -191,8 +191,8 @@ impl Translator<'_> {
                     self.b.abc(Op::Move, slot, *r, 0);
                 }
                 let id = self.reg(self.w + 4)?;
-                self.load_const(id, format!("i4:{}", targs[0].0), Value::i4(targs[0].0 as i32));
-                self.load_const(w, "fn:buffer_memmove_refs".to_string(), func);
+                self.load_const(id, Const::TypeId(targs[0]), Value::i4(targs[0].0 as i32));
+                self.load_const(w, Const::Icall("System.Buffer::MemmoveRefs".into()), func);
                 self.b.abc(Op::Call, w, 5, 1);
                 self.last_def = None;
             }
@@ -212,10 +212,11 @@ impl Translator<'_> {
                 let array = self.reg(self.w + 4)?;
                 let src_array = self.arg_reg(0)?;
                 self.b.abc(Op::Move, array, src_array, 0);
-                self.load_const(w, "fn:array_bulk_move_refs".to_string(), func);
+                self.load_const(w, Const::Icall("System.Array::BulkMoveRefs".into()), func);
                 self.b.abc(Op::Call, w, 5, 1);
                 self.last_def = None;
             }
+            ("System.Enum", "HasFlag") => return self.has_flag(),
             (INTERLOCKED, "CompareExchange" | "Exchange" | "Increment" | "Decrement" | "Add") => return self.interlocked(m, &name, &targs),
             (UNSAFE, _) => return self.unsafe_intrinsic(&name, &targs),
             _ => return Ok(false),
@@ -223,11 +224,25 @@ impl Translator<'_> {
         Ok(true)
     }
 
+    /// `value.HasFlag(flag)` of two values of one enum type: `(value & flag) == flag`, no boxes.
+    fn has_flag(&mut self) -> Result<bool> {
+        let &[.., Ent { boxed: Some((tx, kx)), .. }, Ent { boxed: Some((ty, ky)), .. }] = &self.stack[..] else { return Ok(false) };
+        if tx != ty || kx != ky || !kx.is_int() || self.rt.ts.ty(tx).kind != crate::types::TypeKind::Enum {
+            return Ok(false);
+        }
+        let (_, flag) = self.pop_plain()?;
+        let (_, value) = self.pop_plain()?;
+        let dst = self.push_slot(Kind::I4)?;
+        self.ext2(extops::ARITH, dst, value, flag, extops::with_kinds(AOp::And as u32, kx.tag(), kx.tag()));
+        self.ext2(extops::CMP, dst, dst, flag, extops::with_kinds(Cond::Eq as u32, kx.tag(), kx.tag()));
+        Ok(true)
+    }
+
     /// `Interlocked` over a location: nothing runs in parallel, so each is one read-modify-write op.
     fn interlocked(&mut self, m: MethodId, name: &str, targs: &[TypeId]) -> Result<bool> {
         let (sig, asm) = {
             let md = self.rt.ts.method(m);
-            (md.sig.clone(), md.asm)
+            (md.sig().clone(), md.asm)
         };
         let elem = match (targs.first(), sig.params.first()) {
             (Some(&t), _) => t,
@@ -260,7 +275,7 @@ impl Translator<'_> {
         }
         if operands == 0 {
             let delta = if name == "Increment" { 1 } else { -1 };
-            self.load_const(w1, format!("i{}:{delta}", if kind == Kind::I8 { 8 } else { 4 }), if kind == Kind::I8 { Value::I8(delta) } else { Value::i4(delta as i32) });
+            self.load_number(w1, if kind == Kind::I8 { Value::I8(delta) } else { Value::i4(delta as i32) });
         }
         let dst = self.push_slot(kind)?;
         self.ext2(extops::LDIND, dst, loc, w1, st as u32 | flag);
@@ -299,12 +314,12 @@ impl Translator<'_> {
             "IsAddressGreaterThan" => self.compare_top(Cond::GtUn)?,
             "NullRef" => {
                 let r = self.push_slot(Kind::Ptr)?;
-                self.load_const(r, "ptr:0".into(), Value::Ptr(0));
+                self.load_number(r, Value::Ptr(0));
             }
             "IsNullRef" => {
                 let (e, p) = self.pop()?;
                 let w = self.reg(self.w)?;
-                self.load_const(w, "ni:0".into(), Value::NInt(0));
+                self.load_number(w, Value::NInt(0));
                 let dst = self.push_slot(Kind::I4)?;
                 self.ext2(extops::CMP, dst, p, w, extops::with_kinds(Cond::Eq as u32, e.kind.tag(), Kind::NI.tag()));
             }

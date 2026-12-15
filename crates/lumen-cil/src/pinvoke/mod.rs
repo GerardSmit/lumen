@@ -160,7 +160,7 @@ pub fn method_value(rt: &mut Runtime, m: MethodId) -> Option<Value> {
 fn bind(rt: &mut Runtime, m: MethodId) -> R<Stub> {
     let (asm_id, rid, sig, impl_flags, owner, name) = {
         let md = rt.ts.method(m);
-        (md.asm, md.rid, md.sig.clone(), md.impl_flags, md.owner, md.name.clone())
+        (md.asm, md.rid, md.sig().clone(), md.impl_flags, md.owner, md.name)
     };
     let asm = rt.ts.universe.get(asm_id).clone();
     let Some((module, entry)) = asm.pinvoke(rid) else { return rt.bad_program("not a P/Invoke method") };
@@ -337,7 +337,7 @@ pub(crate) fn new_safe_handle(rt: &mut Runtime, t: TypeId, handle: u64) -> R<Val
     let obj = rt.new_object(t)?;
     let ctor = rt.ts.ty(t).methods.iter().copied().find(|&m| {
         let md = rt.ts.method(m);
-        md.is_ctor() && !md.is_static() && md.sig.params.is_empty()
+        md.is_ctor() && !md.is_static() && md.sig().params.is_empty()
     });
     let Some(ctor) = ctor else {
         return Err(throw(rt, "System.MissingMethodException", &format!("No parameterless constructor defined for type '{}'.", rt.ts.ty(t).name)));

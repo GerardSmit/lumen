@@ -24,7 +24,7 @@ mod methodinfo;
 mod reflection;
 mod runtime;
 mod sys;
-mod threading;
+pub(crate) mod threading;
 mod valuetype;
 mod win;
 

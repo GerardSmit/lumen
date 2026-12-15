@@ -325,18 +325,28 @@ impl Assembly {
 
     /// The type that declares `MethodDef` `rid`.
     pub fn method_owner(&self, rid: u32) -> Option<u32> {
+        self.owner_of(rid, Self::type_methods)
+    }
+
+    /// The type that declares `Field` `rid`.
+    pub fn field_owner(&self, rid: u32) -> Option<u32> {
+        self.owner_of(rid, Self::type_fields)
+    }
+
+    /// The type whose `members` hold `rid`: the rows of a member table are in type order.
+    fn owner_of(&self, rid: u32, members: impl Fn(&Self, u32) -> Range<u32>) -> Option<u32> {
         let (mut lo, mut hi) = (1u32, self.type_def_count());
         let mut found = None;
         while lo <= hi {
             let mid = (lo + hi) / 2;
-            if self.type_methods(mid).start <= rid {
+            if members(self, mid).start <= rid {
                 found = Some(mid);
                 lo = mid + 1;
             } else {
                 hi = mid - 1;
             }
         }
-        found.filter(|&t| self.type_methods(t).contains(&rid))
+        found.filter(|&t| members(self, t).contains(&rid))
     }
 
     pub fn method_sig(&self, rid: u32) -> Result<MethodSignature> {

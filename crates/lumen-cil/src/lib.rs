@@ -12,6 +12,7 @@ pub mod exceptions;
 pub mod extops;
 pub mod generics;
 pub mod heap;
+pub mod image;
 pub mod jit;
 pub mod lang;
 pub mod metadata;
