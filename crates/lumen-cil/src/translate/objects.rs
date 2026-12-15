@@ -68,46 +68,6 @@ impl Translator<'_> {
         self.call_target(target, dynamic, mode)
     }
 
-    /// Inline a plain instance field getter. Inspect the resolved method, never
-    /// a virtual slot, runtime override, or a method requiring generic substitution.
-    fn inline_getter(&mut self, m: MethodId, func: &Value, receiver: u8, ret: Kind) -> Result<bool> {
-        use crate::heap::{payload, ObjData};
-        let md = self.rt.ts.method(m);
-        // NoInlining, Synchronized, NoOptimization.
-        if md.imp != crate::types::MethodImpl::Il || !md.name.starts_with("get_") || md.is_virtual()
-            || md.impl_flags & (0x08 | 0x20 | 0x40) != 0
-            || self.rt.debug.attached() || self.rt.ts.generics.method_inst(m).is_some()
-            || matches!(ret, Kind::Ptr | Kind::Val)
-        {
-            return Ok(false);
-        }
-        let Value::Func(g) = func else { return Ok(false) };
-        // SAFETY: func keeps the immutable method object alive.
-        if !matches!(unsafe { payload(g).data() }, ObjData::Method(method) if method.method == m) {
-            return Ok(false);
-        }
-        let (asm, owner) = (md.asm, md.owner);
-        let Some(body) = IlBody::decode(self.rt.ts.universe.get(asm), md.rid)? else { return Ok(false) };
-        let [load, field, end] = body.insns.as_slice() else { return Ok(false) };
-        if body.code_size != 7 || !body.handlers.is_empty() || load.instruction.opcode != OpCode::Ldarg0
-            || field.instruction.opcode != OpCode::Ldfld || end.instruction.opcode != OpCode::Ret
-        {
-            return Ok(false);
-        }
-        let Operand::Field(token) = field.instruction.operand else { return Ok(false) };
-        let f = self.rt.ts.resolve_field_token(asm, token, &GenericArgs::default())?;
-        self.rt.ts.ensure_layout(owner)?;
-        let fd = self.rt.ts.field(f);
-        if fd.owner != owner || fd.is_static() || kind_of_store(fd.store) != Some(ret) {
-            return Ok(false);
-        }
-        let ptr = self.rt.ts.is_value_type(owner);
-        let Some(aux) = field_aux(if ptr { fd.offset } else { fd.offset + 8 }, fd.store, ptr) else { return Ok(false) };
-        let dst = self.push_slot(ret)?;
-        self.ext2(extops::LDFLD, dst, receiver, 0, aux);
-        Ok(true)
-    }
-
     /// A call of a resolved callee; `dynamic` is the lookup that yields it when it depends on a
     /// shared parameter.
     pub(super) fn call_target(&mut self, target: CallTarget, dynamic: Option<u32>, mode: CallMode) -> Result<()> {
@@ -166,9 +126,13 @@ impl Translator<'_> {
             self.last_def = None;
         }
         let (key, f) = func.expect("a call target");
-        if !virt && !direct && dynamic.is_none() && sig.has_this && argc == 1 {
-            if let (Some(m), Some(kind)) = (method, ret) {
-                if self.inline_getter(m, &f, args[0], kind)? {
+        if !virt && !direct && dynamic.is_none() {
+            if let Some(m) = method {
+                let inlined = match ret {
+                    Some(kind) => self.inline_value(m, &f, &args, kind),
+                    None => self.inline_ctor(m, &f, &args, self.w),
+                };
+                if inlined {
                     return Ok(());
                 }
             }

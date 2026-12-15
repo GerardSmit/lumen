@@ -182,7 +182,7 @@ pub(crate) fn int_seeds<L: Lang>(p: &Proto<L>, spec: &JitSpec, regs: &[L::Value]
     }
     let int_at = |r: usize| regs.get(r).is_some_and(|v| L::int(v).is_some());
     p.insns()
-        .filter(|(_, i)| match i.op() {
+        .filter(|(_, i)| match i.op().map(Op::untyped) {
             Some(Op::ForNPrep | Op::ForNLoop) => int_at(i.a()) && int_at(i.a() + 1),
             Some(op) if !spec.int_op(op) => false,
             Some(op) if is_k(op) => int_at(i.b()) && L::int(&p.consts[i.c()]).is_some(),
@@ -454,7 +454,7 @@ fn rank(s: &RegSet, r: usize) -> u32 {
 
 /// Successors of the instruction at `pc` as the interpreter runs it (handlers aside), and
 /// whether native code exits at it instead.
-fn flow<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> (Vec<usize>, bool) {
+pub(super) fn flow<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> (Vec<usize>, bool) {
     let next = pc + insn.len as usize;
     let Some(op) = insn.op() else {
         return match L::jit_ext(insn) {
@@ -598,7 +598,7 @@ fn op_use_kill<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> (RegSet, RegSet)
         };
     };
     let (a, b, c) = (insn.a(), insn.b(), insn.c());
-    match op {
+    match op.untyped() {
         Op::Nop | Op::Capture | Op::Jump | Op::JumpBack | Op::JumpX | Op::PopHandler | Op::PushHandler => {}
         Op::Move => {
             u.insert(b);
@@ -707,6 +707,7 @@ fn op_use_kill<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> (RegSet, RegSet)
             u.insert(a);
             k.insert(insn.aux as usize);
         }
+        _ => unreachable!("typed arithmetic maps to a core operation"),
     }
     (u, k)
 }
@@ -881,6 +882,8 @@ fn writes<L: Lang>(
         }
     };
     match op {
+        Op::AddI32 | Op::SubI32 | Op::MulI32 | Op::DivI32 | Op::RemI32
+        | Op::AddF32 | Op::SubF32 | Op::MulF32 | Op::DivF32 | Op::RemF32 => out.push((a, Kind::Boxed)),
         Op::Move => out.push((a, kinds[b])),
         Op::LoadNil => boxed_range(out, a, a + b + 1),
         Op::LoadBool | Op::Not => out.push((a, Kind::Bool)),
@@ -983,6 +986,14 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: &Assume<'_,
     let mut insns: Vec<(usize, Insn)> = p.insns().collect();
     // Remember each `NewClosure`'s pc for its capture words (see `insn_pc_after`).
     for (pc, i) in &mut insns {
+        // The existing 64-bit JIT already infers representations and emits
+        // guards. Keep narrow ops distinct: their rounding and overflow differ.
+        if let Some(op) = i.op() {
+            use crate::bytecode::op::RegType;
+            if matches!(op.reg_type(), Some(RegType::I64 | RegType::F64)) {
+                i.word = (i.word & !0xff) | op.untyped() as u32;
+            }
+        }
         if i.op() == Some(Op::NewClosure) {
             i.aux2 = (*pc + 1) as u32;
         }

@@ -464,6 +464,7 @@ impl<'a> Translator<'a> {
     }
 }
 
+mod inline;
 mod intrinsics;
 mod objects;
 mod pins;

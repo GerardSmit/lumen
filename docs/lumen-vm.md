@@ -179,10 +179,29 @@ or floats. Each language owns coercion, argument validation and fallback compari
 
 ### `bytecode`
 
-The interpreter copies consecutive call arguments in bytecode order and dispatches a
-following `Call` directly. A patched breakpoint terminates the sequence. The interpreter
-still enters the callee through the normal frame and tier checks. Run
+The interpreter groups mixed `LoadK` and `Move` runs and enters a following `Call` or
+32-bit integer operation directly. It also chains fast extension instructions and a
+conditional branch. After a numeric loop backedge it can execute an `Add` at the header
+immediately after the tier and polling checks. Breakpoint words end a run. A failed fast instruction
+resumes normal dispatch at that instruction. Run
 `LUMEN_VM_JIT=off cargo bench -p lumen-vm --bench bytecode` to measure interpreted calls.
+
+- **Typed arithmetic.** A front end passes the current operand types to
+  `op::RegType::binary`. Equal operand types select single-word instructions for add,
+  subtract, multiply, divide and remainder on i32, i64, f32 or f64. The instruction carries
+  a hint that applies only at that pc. The VM checks tags on entry and keeps the last
+  result in a scalar register for the next operation of the same type. Each instruction
+  also commits its result to the frame for debuggers, branches and exceptions. Languages
+  opt in with `Lang::TYPED_ARITH` and supply any narrow numeric accessors they support.
+  Mixed operands and integer exceptions retain the language's usual arithmetic semantics.
+- **Leaf inlining.** For a statically resolved target, `Builder::inline_leaf` remaps
+  arguments, constants and temporary registers into the caller. It stages the whole rewrite
+  before publishing it. A front end provides a scratch range, a description of its
+  relocatable extension operands (`LeafOp`) and proof that eliding the call is allowed.
+  Unsupported bodies, branches, argument writes and insufficient scratch space leave
+  the caller unchanged. CIL uses it for simple expressions and value constructors.
+  Virtual dispatch, debugging, class initialization and explicit no-inline flags constrain
+  which calls the translator can substitute.
 
 - **Encoding** (`op`, `insn`): 32-bit words, opcode in the low byte; formats `Abc` (8-bit `A`,
   `B`, `C`), `Ad` (signed 16-bit `D`), `E` (signed 24-bit). Large operands take extra words:
@@ -565,6 +584,14 @@ still enters the callee through the normal frame and tier checks. Run
   compiler emits the entire function. Calls, unconditional exits and extension instructions
   requiring general VM helpers disqualify it. An explicit eager request can still compile it.
   This mode limits synchronous compilation when the host loads one module per function.
+- **Loop traces** (`JitMode::Traces`, `LUMEN_VM_JIT=traces`) start at hot loop headers.
+  The compiler keeps supported paths that can reach the backedge. A method can have calls
+  outside that region. A path through an unsupported operation writes live values back
+  and resumes the interpreter at that instruction. A loop with no complete native path
+  stays interpreted. Selection uses the control-flow graph, with whole-method liveness
+  for side exits. Up to two hot regions share the prototype's compilation budget.
+  Trace entry is through the loop header only. An explicit native request can still
+  compile the full function.
 - **Code variants** (`Proto::specialize` / `Proto::variant`, `kind_key`). One function can run as
   several specialised copies chosen by a small *context key* (`u128`) the language supplies:
   an instantiation's type arguments (CIL generics), the kinds of the arguments at a call site

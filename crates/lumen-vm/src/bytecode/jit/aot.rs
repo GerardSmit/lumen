@@ -379,6 +379,8 @@ pub fn load<L: Lang>(lang: &mut L, protos: &[Rc<Proto<L>>], bytes: &[u8], meta: 
             Native {
                 _keep: Box::new(keep.clone()),
                 entry,
+                trace: false,
+                next_trace: Default::default(),
                 osr: u.osr,
                 loops: Vec::new(),
                 guarded: u.guarded,

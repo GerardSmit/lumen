@@ -12,8 +12,9 @@ use std::cell::Cell;
 use std::ptr;
 use std::rc::Rc;
 
+use super::insn::{a_of, b_of, c_of, op_of};
 use super::lang::{IterStep, VmError};
-use super::op::{ArithOp, CmpOp, CAPTURE_REG};
+use super::op::{ArithOp, CmpOp, RegType, CAPTURE_REG};
 use super::thread::Thread;
 use super::{Closure, Lang, Proto};
 use crate::exec::Handler;
@@ -146,6 +147,82 @@ pub(super) fn arith_fast<L: Lang>(op: ArithOp, x: &L::Value, y: &L::Value) -> Op
         }
     }
     None
+}
+
+/// Keep the latest typed register in a native scalar across adjacent operations.
+/// Every result is also written to the frame, so breaks, branches into a run and
+/// exceptions observe ordinary register state. A miss leaves the failed word for
+/// normal dispatch. No register type is trusted just because it was in the code.
+///
+/// SAFETY: the current ABC and every subsequent typed ABC are verified, including
+/// their register operands and fallthrough. No callback occurs within a run.
+#[inline(always)]
+pub(super) unsafe fn typed_run<L: Lang, T: Copy>(
+    mut w: u32,
+    ip: &mut *const u32,
+    regs: *mut L::Value,
+    kind: RegType,
+    read: impl Fn(&L::Value) -> Option<T>,
+    wrap: impl Fn(T) -> L::Value,
+    eval: impl Fn(ArithOp, T, T) -> Option<T>,
+) -> bool {
+    if !L::TYPED_ARITH {
+        return false;
+    }
+    let mut dst = usize::MAX;
+    let mut result = None;
+    loop {
+        let op = match op_of(w).wrapping_sub(kind.first()) {
+            0 => ArithOp::Add,
+            1 => ArithOp::Sub,
+            2 => ArithOp::Mul,
+            3 => ArithOp::Div,
+            4 => ArithOp::Mod,
+            _ => break, // includes patched breakpoint words
+        };
+        let get = |r| if r == dst { result } else { read(&*regs.add(r)) };
+        let (Some(x), Some(y)) = (get(b_of(w)), get(c_of(w))) else { break };
+        let Some(z) = eval(op, x, y) else { break };
+        if result.is_some() {
+            *ip = ip.add(1);
+        }
+        dst = a_of(w);
+        result = Some(z);
+        put::<L>(regs.add(dst), wrap(z));
+        w = **ip;
+    }
+    result.is_some()
+}
+
+macro_rules! signed_arith {
+    ($name:ident, $ty:ty) => {
+        #[inline(always)]
+        pub(super) fn $name(op: ArithOp, x: $ty, y: $ty) -> Option<$ty> {
+            Some(match op {
+                ArithOp::Add => x.wrapping_add(y),
+                ArithOp::Sub => x.wrapping_sub(y),
+                ArithOp::Mul => x.wrapping_mul(y),
+                ArithOp::Div => x.checked_div(y)?,
+                ArithOp::Mod => x.checked_rem(y)?,
+                _ => return None,
+            })
+        }
+    };
+}
+
+signed_arith!(arith_i32, i32);
+signed_arith!(arith_i64, i64);
+
+#[inline(always)]
+pub(super) fn arith_f32(op: ArithOp, x: f32, y: f32) -> Option<f32> {
+    Some(match op {
+        ArithOp::Add => x + y,
+        ArithOp::Sub => x - y,
+        ArithOp::Mul => x * y,
+        ArithOp::Div => x / y,
+        ArithOp::Mod => x % y,
+        _ => return None,
+    })
 }
 
 /// `R(a) = x op y` (an arithmetic op; `y` a register or a constant).

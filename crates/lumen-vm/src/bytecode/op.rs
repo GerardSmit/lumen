@@ -226,6 +226,29 @@ ops! {
     MoveFrom = Abc, One;
     /// `R(aux) = R(A)`
     MoveTo = Abc, One;
+    // Keep these groups in RegType order and append future opcodes after them.
+    // R(A) = R(B) op R(C), with the indicated register representation as a
+    // hint. A tag mismatch has exactly the semantics of the untyped op.
+    AddI32 = Abc, None, SLOW;
+    SubI32 = Abc, None, SLOW;
+    MulI32 = Abc, None, SLOW;
+    DivI32 = Abc, None, SLOW;
+    RemI32 = Abc, None, SLOW;
+    AddI64 = Abc, None, SLOW;
+    SubI64 = Abc, None, SLOW;
+    MulI64 = Abc, None, SLOW;
+    DivI64 = Abc, None, SLOW;
+    RemI64 = Abc, None, SLOW;
+    AddF32 = Abc, None, SLOW;
+    SubF32 = Abc, None, SLOW;
+    MulF32 = Abc, None, SLOW;
+    DivF32 = Abc, None, SLOW;
+    RemF32 = Abc, None, SLOW;
+    AddF64 = Abc, None, SLOW;
+    SubF64 = Abc, None, SLOW;
+    MulF64 = Abc, None, SLOW;
+    DivF64 = Abc, None, SLOW;
+    RemF64 = Abc, None, SLOW;
 }
 
 /// [`Op::Capture`] kind: the enclosing frame's register.
@@ -251,6 +274,67 @@ impl Op {
     }
 }
 
+/// Representation known for a register at this instruction, not a promise
+/// about the slot for the lifetime of the frame. A translator can propagate
+/// these facts through copies and discard them at incompatible joins.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegType {
+    I32,
+    I64,
+    F32,
+    F64,
+}
+
+impl RegType {
+    /// Specialize a register/register operation only when the two facts agree.
+    pub fn binary(self, op: ArithOp, rhs: Self) -> Option<Op> {
+        if self != rhs {
+            return None;
+        }
+        let offset = match op {
+            ArithOp::Add => 0,
+            ArithOp::Sub => 1,
+            ArithOp::Mul => 2,
+            ArithOp::Div => 3,
+            ArithOp::Mod => 4,
+            _ => return None,
+        };
+        Op::from_u8(self.first() + offset)
+    }
+
+    pub(super) const fn first(self) -> u8 {
+        Op::AddI32 as u8 + self as u8 * 5
+    }
+}
+
+impl Op {
+    pub fn reg_type(self) -> Option<RegType> {
+        use Op::*;
+        Some(match self {
+            AddI32 | SubI32 | MulI32 | DivI32 | RemI32 => RegType::I32,
+            AddI64 | SubI64 | MulI64 | DivI64 | RemI64 => RegType::I64,
+            AddF32 | SubF32 | MulF32 | DivF32 | RemF32 => RegType::F32,
+            AddF64 | SubF64 | MulF64 | DivF64 | RemF64 => RegType::F64,
+            _ => return None,
+        })
+    }
+
+    /// The same operation without register representation hints.
+    #[inline]
+    pub const fn untyped(self) -> Self {
+        use Op::*;
+        match self {
+            AddI32 | AddI64 | AddF32 | AddF64 => Add,
+            SubI32 | SubI64 | SubF32 | SubF64 => Sub,
+            MulI32 | MulI64 | MulF32 | MulF64 => Mul,
+            DivI32 | DivI64 | DivF32 | DivF64 => Div,
+            RemI32 | RemI64 | RemF32 | RemF64 => Mod,
+            _ => self,
+        }
+    }
+}
+
 /// An arithmetic operator (see [`Lang::arith_num`](super::Lang::arith_num)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ArithOp {
@@ -264,10 +348,10 @@ pub enum ArithOp {
 }
 
 impl ArithOp {
-    /// The operator of `Add..=Pow` or `AddK..=PowK`.
+    /// The operator of a register, constant or specialized arithmetic instruction.
     pub fn of(op: Op) -> Option<ArithOp> {
         use ArithOp::*;
-        Some(match op {
+        Some(match op.untyped() {
             Op::Add | Op::AddK => Add,
             Op::Sub | Op::SubK => Sub,
             Op::Mul | Op::MulK => Mul,

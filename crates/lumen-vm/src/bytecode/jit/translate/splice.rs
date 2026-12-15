@@ -133,7 +133,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         self.swap_unit(&mut unit);
         self.reload();
         self.entry_at(0, 0);
-        if let Err(e) = self.body() {
+        if let Err(e) = self.body(None) {
             if self.failed.is_none() {
                 self.failed = Some(e);
             }

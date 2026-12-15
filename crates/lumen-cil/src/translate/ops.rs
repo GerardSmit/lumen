@@ -1,6 +1,30 @@
 //! The instruction-by-instruction half of the translator.
 
+use lumen_vm::bytecode::{op::RegType, ArithOp};
+
 use super::*;
+
+// Use the translator's live register facts (including aliases and stack
+// entries restored at branch targets). A promoted result alone is insufficient:
+// e.g. R4 + R8 must still widen its first operand.
+fn specialize(op: AOp, left: Kind, right: Kind) -> Option<Op> {
+    let reg = |kind| Some(match kind {
+        Kind::I4 => RegType::I32,
+        Kind::I8 => RegType::I64,
+        Kind::R4 => RegType::F32,
+        Kind::R8 => RegType::F64,
+        _ => return None,
+    });
+    let op = match op {
+        AOp::Add => ArithOp::Add,
+        AOp::Sub => ArithOp::Sub,
+        AOp::Mul => ArithOp::Mul,
+        AOp::Div => ArithOp::Div,
+        AOp::Rem => ArithOp::Mod,
+        _ => return None,
+    };
+    reg(left)?.binary(op, reg(right)?)
+}
 
 impl Translator<'_> {
     pub(super) fn run(&mut self) -> Result<()> {
@@ -241,15 +265,9 @@ impl Translator<'_> {
             k
         };
         let dst = self.push_slot(kind)?;
-        match (op, ea.kind, eb.kind) {
-            (AOp::Add, Kind::I4, Kind::I4) => self.ext1(extops::ADD_I4, dst, ra, rb),
-            (AOp::Sub, Kind::I4, Kind::I4) => self.ext1(extops::SUB_I4, dst, ra, rb),
-            (AOp::Mul, Kind::I4, Kind::I4) => self.ext1(extops::MUL_I4, dst, ra, rb),
-            (AOp::Add, Kind::I8, Kind::I8) | (AOp::Add, Kind::R8, Kind::R8) => self.abc(Op::Add, dst, ra, rb),
-            (AOp::Sub, Kind::I8, Kind::I8) | (AOp::Sub, Kind::R8, Kind::R8) => self.abc(Op::Sub, dst, ra, rb),
-            (AOp::Mul, Kind::I8, Kind::I8) | (AOp::Mul, Kind::R8, Kind::R8) => self.abc(Op::Mul, dst, ra, rb),
-            (AOp::Div, Kind::R8, Kind::R8) => self.abc(Op::Div, dst, ra, rb),
-            _ => self.ext2(extops::ARITH, dst, ra, rb, op as u32),
+        match specialize(op, ea.kind, eb.kind) {
+            Some(core) => self.abc(core, dst, ra, rb),
+            None => self.ext2(extops::ARITH, dst, ra, rb, op as u32),
         }
         Ok(())
     }
@@ -335,7 +353,7 @@ impl Translator<'_> {
         })
     }
 
-    fn insn(&mut self, i: usize, ins: &Instruction) -> Result<()> {
+    pub(super) fn insn(&mut self, i: usize, ins: &Instruction) -> Result<()> {
         use OpCode::*;
         let var = |o: &Operand| -> Result<usize> {
             match o {

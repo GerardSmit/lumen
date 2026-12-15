@@ -62,6 +62,97 @@ fn guarded_add() -> Value {
 }
 
 #[test]
+fn trace_enters_only_the_loop_and_resumes_each_side_exit_once() {
+    // s = count(nil); for i = 1,n do s += i; if i == 6000 then s += 100 end end
+    // return sumdiff(s, 10). All three calls must run in the interpreter.
+    let mut b = Builder::<Toy>::new("trace_calls", 1, false);
+    let count = b.konst(Value::Native(n_count));
+    let add = b.konst(Value::Native(n_sumdiff));
+    b.load_k(1, count);
+    b.abc(Op::LoadNil, 2, 0, 0);
+    b.abc(Op::Call, 1, 2, 2);
+    b.abc(Op::Move, 2, 0, 0);
+    b.load_int(3, 1).unwrap();
+    b.load_int(4, 1).unwrap();
+    b.load_int(5, 6000).unwrap();
+    let done = b.jump(Op::ForNPrep, 2);
+    let header = b.pc();
+    b.abc(Op::Add, 1, 1, 4);
+    let skip = b.cmp_jump(Op::JumpIfEq, 4, 5, true);
+    b.load_k(6, add);
+    b.abc(Op::Move, 7, 1, 0);
+    b.load_int(8, 100).unwrap();
+    b.abc(Op::Call, 6, 3, 2);
+    b.abc(Op::Move, 1, 6, 0);
+    b.here(skip).unwrap();
+    b.jump_to(Op::ForNLoop, 2, None, header).unwrap();
+    b.here(done).unwrap();
+    b.load_k(6, add);
+    b.abc(Op::Move, 7, 1, 0);
+    b.load_int(8, 10).unwrap();
+    b.abc(Op::Call, 6, 3, 3);
+    b.abc(Op::Return, 6, 3, 0);
+    let f = func(build(b));
+    let p = proto_of(&f);
+    let mut vm = toy(JitMode::Traces);
+    let mut interp = toy(JitMode::Off);
+    let expected = run_fn(&mut interp, f.clone(), &[num(10_000.0)]).unwrap();
+    assert_eq!(expected, vec![num(50_005_111.0), num(50_005_091.0)]);
+    let before = p.tier.ticks.get();
+    assert_eq!(run_fn(&mut vm, f.clone(), &[num(10_000.0)]), Ok(expected.clone()));
+    assert!(p.jit.has_trace(header));
+    assert!(p.tier.ticks.get() - before < 5000, "native iterations bypass interpreter ticks");
+    // A trace must never be treated as a function entry on subsequent calls.
+    assert_eq!(run_fn(&mut vm, f.clone(), &[num(0.0)]), Ok(vec![num(11.0), num(-9.0)]));
+    assert_eq!(run_fn(&mut vm, f.clone(), &[num(10_000.0)]), Ok(expected.clone()));
+    assert_eq!(p.jit.compiles(), 1);
+    p.request_native();
+    assert_eq!(run_fn(&mut vm, f, &[num(10_000.0)]), Ok(expected));
+    assert!(!p.jit.has_trace(header));
+    assert!(p.jit.has_code());
+}
+
+#[test]
+fn traces_share_a_bounded_module_budget_and_keep_live_registers() {
+    // Every loop carries the previous loop's accumulator through its side exit.
+    let mut b = Builder::<Toy>::new("trace_budget", 1, false);
+    b.load_int(1, 0).unwrap();
+    let mut headers = Vec::new();
+    for _ in 0..3 {
+        b.abc(Op::Move, 2, 0, 0);
+        b.load_int(3, 1).unwrap();
+        b.load_int(4, 1).unwrap();
+        let done = b.jump(Op::ForNPrep, 2);
+        let header = b.pc();
+        headers.push(header);
+        b.abc(Op::Add, 1, 1, 4);
+        b.jump_to(Op::ForNLoop, 2, None, header).unwrap();
+        b.here(done).unwrap();
+    }
+    b.abc(Op::Return, 1, 2, 0);
+    let mut vm = toy(JitMode::Traces);
+    let f = func(build(b));
+    let p = proto_of(&f);
+    for _ in 0..3 {
+        let before = p.tier.ticks.get();
+        assert_eq!(run_fn(&mut vm, f.clone(), &[num(10_000.0)]), Ok(vec![num(150_015_000.0)]));
+        assert!(p.tier.ticks.get() - before < 19_000);
+        assert!(p.jit.has_trace(headers[0]));
+        assert!(p.jit.has_trace(headers[1]));
+        assert!(!p.jit.has_trace(headers[2]));
+        assert_eq!(p.jit.compiles(), 2);
+    }
+}
+
+#[test]
+fn trace_skips_a_loop_with_no_complete_native_iteration() {
+    let mut vm = toy(JitMode::Traces);
+    let calls = closure_loop();
+    assert_eq!(run_fn(&mut vm, calls.clone(), &[num(10_000.0)]), Ok(vec![num(10_000.0)]));
+    assert_eq!(proto_of(&calls).jit.compiles(), 0);
+}
+
+#[test]
 fn leaf_loops_selects_hot_backedges_and_honours_explicit_requests() {
     let mut vm = toy(JitMode::LeafLoops);
     let args = &[num(10_000.0)];
@@ -224,6 +315,15 @@ fn osr_enters_a_running_loop() {
 /// add, the interpreter takes the slow path, and the next backedge enters the code again.
 #[test]
 fn osr_reenters_after_an_exit() {
+    check_osr_guard_exit(JitMode::On);
+}
+
+#[test]
+fn trace_reenters_after_a_failing_numeric_guard() {
+    check_osr_guard_exit(JitMode::Traces);
+}
+
+fn check_osr_guard_exit(mode: JitMode) {
     let mut b = Builder::<Toy>::new("tsum", 2, false);
     b.load_int(2, 0).unwrap();
     b.abc(Op::Move, 3, 1, 0);
@@ -240,13 +340,14 @@ fn osr_reenters_after_an_exit() {
     let mut items: Vec<Value> = (0..3000).map(|i| num(i as f64)).collect();
     items[2000] = s("x");
     let t = table(&items);
-    let mut on = toy(JitMode::On);
+    let mut on = toy(mode);
     let mut off = toy(JitMode::Off);
     let want = run_fn(&mut off, f.clone(), &[t.clone(), num(2999.0)]);
     assert!(matches!(&want, Err(Value::Str(m)) if m.contains("arithmetic")));
     assert_eq!(run_fn(&mut on, f.clone(), &[t.clone(), num(2999.0)]), want);
     assert_eq!(run_fn(&mut on, f.clone(), &[t, num(1999.0)]), Ok(vec![num(1999.0 * 2000.0 / 2.0)]));
     assert!(proto_of(&f).jit.has_code());
+    assert_eq!(proto_of(&f).jit.has_trace(body), mode == JitMode::Traces);
 }
 
 /// `f(n, k): try for i = 1, n do s = s + i; if i == k then error(s) end end return s

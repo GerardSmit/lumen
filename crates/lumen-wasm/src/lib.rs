@@ -37,7 +37,7 @@ fn init() {
 }
 
 /// The shared VM's JIT mode (every language on lumen-vm: JS, Luau, Python, GDScript):
-/// "off", "on" (hot code), "leaf-loops", "eager", or "default".
+/// "off", "on" (hot code), "leaf-loops", "traces", "eager", or "default".
 #[wasm_bindgen(js_name = setVmJit)]
 pub fn set_vm_jit(mode: &str) {
     use lumen_vm::bytecode::jit::JitMode;
@@ -45,6 +45,7 @@ pub fn set_vm_jit(mode: &str) {
         "off" | "0" => Some(JitMode::Off),
         "on" | "1" => Some(JitMode::On),
         "leaf-loops" => Some(JitMode::LeafLoops),
+        "traces" => Some(JitMode::Traces),
         "eager" => Some(JitMode::Eager),
         _ => None,
     });

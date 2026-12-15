@@ -1,6 +1,6 @@
 // JIT on vs off under Node for the wasm build (see ../build.sh; build with
 // `LUMEN_WASM_FEATURES=gdscript,luau,python ./build.sh node`):
-//   node bench-node.mjs [pkg-node-dir] [--log]
+//   node bench-node.mjs [pkg-node-dir] [--log] [--traces]
 // Runs each benchmark with the lumen-vm JIT off and on for JS and, when built in, GDScript, Luau
 // and Python; checks results agree between the tiers and that the JIT instantiated wasm modules.
 
@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
+const mode = args.includes('--traces') ? 'traces' : 'on';
 const pkg = resolve(args.find((a) => !a.startsWith('--')) || join(here, 'pkg-node'));
 const w = createRequire(import.meta.url)(join(pkg, 'lumen_wasm.js'));
 if (args.includes('--log') && w.enableVmJitLog) w.enableVmJitLog();
@@ -87,7 +88,7 @@ function jsRun(src) {
 for (const [name, src] of Object.entries(js)) {
   w.setVmJit('off');
   const off = jsRun(src);
-  w.setVmJit('on');
+  w.setVmJit(mode);
   row('js', name, off, jsRun(src));
 }
 
@@ -101,7 +102,7 @@ if (w.GdSession) {
   for (const [name, src] of Object.entries(gd)) {
     w.setVmJit('off');
     const off = gdRun(src);
-    w.setVmJit('on');
+    w.setVmJit(mode);
     row('gdscript', name, off, gdRun(src));
   }
 }
@@ -117,12 +118,13 @@ for (const [engine, Session, benches] of [['luau', w.LuauSession, luau], ['pytho
   for (const [name, src] of Object.entries(benches)) {
     w.setVmJit('off');
     const off = run(src);
-    w.setVmJit('on');
+    w.setVmJit(mode);
     row(engine, name, off, run(src));
   }
 }
 w.setVmJit('default');
 
+console.log(`VM mode: ${mode}`);
 console.table(rows);
 const st = w.jitStats();
 console.log(`jit: ${st.modules} modules instantiated, ${st.failures} failed${st.lastError ? ` (last: ${st.lastError})` : ''}`);

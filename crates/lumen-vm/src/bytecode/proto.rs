@@ -1,6 +1,9 @@
 //! Function prototypes (code, constants, child prototypes, line table, IC cells, tier
 //! counters), closures, and the builder that assembles and verifies a prototype.
 
+mod inline;
+pub use inline::LeafOp;
+
 use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::rc::Rc;
@@ -495,7 +498,7 @@ fn verify<L: Lang>(
             continue;
         };
         let (a, b, c) = (i.a(), i.b(), i.c());
-        match op {
+        match op.untyped() {
             Op::Nop | Op::PopHandler => {}
             Op::Capture => return Err(err("capture outside a closure".into())),
             Op::Move | Op::NewCell | Op::GetCell | Op::SetCell | Op::Neg | Op::Not | Op::Len => {
@@ -655,6 +658,7 @@ fn verify<L: Lang>(
                     reg(a + b - 2);
                 }
             }
+            _ => unreachable!("typed arithmetic maps to a core operation"),
         }
         pc = next;
     }

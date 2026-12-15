@@ -82,10 +82,32 @@ impl Lang for Runtime {
     type ProtoData = CilProto;
 
     const HAS_INT: bool = true;
+    const TYPED_ARITH: bool = true;
+
+    #[inline(always)]
+    fn int32(v: &Value) -> Option<i32> {
+        v.as_i4()
+    }
+
+    #[inline(always)]
+    fn from_int32(n: i32) -> Value {
+        Value::i4(n)
+    }
+
+    #[inline(always)]
+    fn float32(v: &Value) -> Option<f32> {
+        if let Value::R4(W(n)) = v { Some(*n) } else { None }
+    }
+
+    #[inline(always)]
+    fn from_float32(n: f32) -> Value {
+        Value::r4(n)
+    }
 
     const JIT: Option<JitSpec> = Some(crate::jit::SPEC);
     const JIT_EQ: Option<EqSpec> = Some(crate::jit::EQ);
     const JIT_I32: Option<u8> = Some(crate::value::T_I4);
+    const JIT_F32: Option<u8> = Some(crate::value::T_R4);
     const JIT_RESOLVE: Option<unsafe extern "C" fn(*const u8) -> *const u8> = Some(crate::jit::resolve_direct);
 
     fn jit_ext(i: &Insn) -> ExtJit {

@@ -47,6 +47,7 @@ mod analyze;
 mod helpers;
 mod hint;
 mod layout;
+mod trace;
 mod translate;
 
 use std::cell::{Cell, RefCell};
@@ -604,7 +605,7 @@ impl JitSpec {
 
 /// Whether and when prototypes compile (`Lang::jit_mode`). `LUMEN_VM_JIT` selects it for
 /// languages that keep the default: `0` / `off`, `eager` (compile at the first entry or
-/// backedge), `leaf-loops`, `background` (compile on the background thread), anything else `On`.
+/// backedge), `leaf-loops`, `traces`, `background` (compile on the background thread), anything else `On`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JitMode {
     Off,
@@ -618,6 +619,9 @@ pub enum JitMode {
     /// compilation instantiates a separate WebAssembly module on the main thread.
     /// Explicit requests for native code still take precedence.
     LeafLoops,
+    /// Compile just the region around a hot backedge. A trace is entered only at
+    /// its loop header; calls and edges leaving it return to the interpreter.
+    Traces,
 }
 
 /// [`JitMode::set_process_default`]'s choice: 0 none, else 1 + the mode's index.
@@ -635,6 +639,7 @@ impl JitMode {
             Some(JitMode::Eager) => 3,
             Some(JitMode::Background) => 4,
             Some(JitMode::LeafLoops) => 5,
+            Some(JitMode::Traces) => 6,
         };
         PROCESS_MODE.store(v, std::sync::atomic::Ordering::Relaxed);
     }
@@ -648,6 +653,7 @@ impl JitMode {
             3 => return JitMode::Eager,
             4 => return JitMode::Background,
             5 => return JitMode::LeafLoops,
+            6 => return JitMode::Traces,
             _ => {}
         }
         static MODE: OnceLock<JitMode> = OnceLock::new();
@@ -656,6 +662,7 @@ impl JitMode {
             Ok("eager") => JitMode::Eager,
             Ok("background") => JitMode::Background,
             Ok("leaf-loops") => JitMode::LeafLoops,
+            Ok("traces") => JitMode::Traces,
             _ => JitMode::On,
         })
     }
@@ -969,6 +976,11 @@ const _: () = assert!(VALUE_LAYOUT.size == 16 && VALUE_LAYOUT.tag_offset == 0);
 pub(super) struct Native {
     _keep: Box<dyn std::any::Any>,
     entry: usize,
+    /// An OSR-only region, with no function entry or direct-call target.
+    trace: bool,
+    /// Another independent trace of this prototype. The compile budget bounds
+    /// the chain. Whole functions and AOT images never use this link.
+    next_trace: std::cell::OnceCell<Rc<Native>>,
     /// Loop header pcs: entry `k` (`frame.resume`) is `osr[k - 1]`.
     osr: Vec<u32>,
     /// `(header, last backedge)` of the loops with an entry.
@@ -985,6 +997,18 @@ pub(super) struct Native {
 
 impl Native {
     fn osr_entry(&self, pc: usize) -> u32 {
+        if self.trace {
+            let mut n = self;
+            let mut index = 1;
+            loop {
+                if n.osr[0] as usize == pc {
+                    return index;
+                }
+                let Some(next) = n.next_trace.get() else { return 0 };
+                n = next;
+                index += 1;
+            }
+        }
         self.osr
             .iter()
             .position(|&h| h as usize == pc)
@@ -1040,6 +1064,8 @@ pub struct ProtoJit {
     /// Cached across backedges. A policy rejection is not a permanent tier failure:
     /// a host can still request native code or change its compilation policy.
     leaf: std::cell::OnceCell<bool>,
+    /// Last hot header with no path back to itself through supported operations.
+    trace_miss: Cell<Option<u32>>,
     /// `Lang::KIND_FEEDBACK`: per code word, the kinds ([`FB_NUM`] / [`FB_OTHER`]) the
     /// instruction ending there produced in the interpreter.
     fb: Box<[Cell<u8>]>,
@@ -1140,6 +1166,11 @@ impl ProtoJit {
         self.native.borrow().is_some()
     }
 
+    /// Whether there is an OSR-only trace at this loop header.
+    pub fn has_trace(&self, pc: usize) -> bool {
+        self.native.borrow().as_ref().is_some_and(|n| n.trace && n.osr_entry(pc) != 0)
+    }
+
     /// Compiles so far.
     pub fn compiles(&self) -> u32 {
         self.compiles.get()
@@ -1195,7 +1226,8 @@ pub(super) fn on_entry<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) 
     let mode = lang.jit_mode();
     let calls = p.tier.calls.get();
     let hot = calls >= FN_CALLS_PER_OP.saturating_mul(p.code.len() as u32);
-    if mode == JitMode::Eager || p.jit.hint.eager.get() || (mode != JitMode::LeafLoops && (st == FS_PENDING || hot)) {
+    let loop_only = matches!(mode, JitMode::LeafLoops | JitMode::Traces);
+    if mode == JitMode::Eager || p.jit.hint.eager.get() || (!loop_only && (st == FS_PENDING || hot)) {
         compile(lang, th, p, None);
     }
     p.tier.fstate.get() == FS_CODE
@@ -1207,12 +1239,16 @@ pub(super) fn on_entry<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) 
 /// slow path are eligible. Use decoded instructions, not auxiliary words.
 fn leaf<L: Lang>(p: &Proto<L>) -> bool {
     *p.jit.leaf.get_or_init(|| {
-        p.insns().all(|(_, i)| match i.op() {
-            Some(op) => !op.has(flags::CALL)
-                && !matches!(op, Op::Varargs | Op::Yield | Op::MoveFrom | Op::MoveTo),
-            None => !matches!(L::jit_ext(&i), ExtJit::Call { .. } | ExtJit::Deopt),
-        })
+        p.insns().all(|(_, i)| leaf_op::<L>(&i))
     })
+}
+
+fn leaf_op<L: Lang>(i: &Insn) -> bool {
+    match i.op() {
+        Some(op) => !op.has(flags::CALL)
+            && !matches!(op, Op::Varargs | Op::Yield | Op::MoveFrom | Op::MoveTo),
+        None => !matches!(L::jit_ext(i), ExtJit::Call { .. } | ExtJit::Deopt),
+    }
 }
 
 /// A backedge counter of `p` fired with the frame at loop header `pc`: the native entry to take
@@ -1230,6 +1266,19 @@ pub(super) fn on_backedge<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L
         FS_DEAD => return 0,
         FS_COMPILING => poll(p),
         FS_CODE => {}
+        // A trace has loop code but leaves the function tier cold.
+        FS_COLD if p.tier.has_code.get() && lang.jit_mode() == JitMode::Traces => {
+            let entry = p.jit.native.borrow().as_ref().map_or(0, |n| n.osr_entry(pc));
+            // An installed trace requests a lookup on *every* backedge. Only
+            // promote another region on a normal hotness tick, and reserve
+            // one compilation for guard widening or a whole-function upgrade.
+            if entry != 0 || p.jit.compiles.get() + 1 >= MAX_COMPILES
+                || !crate::exec::tier::TierCounters::tick_boundary(p.tier.ticks.get())
+            {
+                return entry;
+            }
+            compile(lang, th, p, Some(pc));
+        }
         _ => compile(lang, th, p, Some(pc)),
     }
     match &*p.jit.native.borrow() {
@@ -1263,8 +1312,22 @@ pub(super) fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32) -> Outc
     let f = unsafe { *th.frames.last().unwrap_unchecked() };
     let depth = th.frames.len();
     let p: &Proto<L> = f.proto();
-    let Some(native) = p.jit.native.borrow().clone() else {
+    let Some(mut native) = p.jit.native.borrow().clone() else {
         return Outcome::Resume;
+    };
+    // Trace indices select a payload. Each payload has exactly one local
+    // entry, with its own register guards, exits and widening metadata.
+    let entry = if native.trace {
+        if entry == 0 {
+            return Outcome::Resume;
+        }
+        for _ in 1..entry {
+            let Some(next) = native.next_trace.get() else { return Outcome::Resume };
+            native = next.clone();
+        }
+        1
+    } else {
+        entry
     };
     th.jit.ensure();
     let base = f.base as usize;
@@ -1567,12 +1630,31 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: 
     if starved.waits(now, lumen_os::jitmem::exec_freed_generation) {
         return;
     }
-    if !j.hint.eager.get() && lang.jit_mode() == JitMode::LeafLoops && (header.is_none() || !leaf(p)) {
-        return;
-    }
+    let mode = lang.jit_mode();
+    let region = match mode {
+        _ if j.hint.eager.get() => None,
+        JitMode::LeafLoops if header.is_none() || !leaf(p) => return,
+        JitMode::Traces => {
+            let Some(pc) = header else { return };
+            if j.trace_miss.get() == Some(pc as u32) {
+                return;
+            }
+            let Some(region) = trace::Region::select(p, pc, &j.exit_pcs.borrow()) else {
+                j.trace_miss.set(Some(pc as u32));
+                return;
+            };
+            if log_enabled() {
+                let body = region.actions.iter().filter(|&&a| a == trace::Action::Emit).count();
+                let exits = region.actions.iter().filter(|&&a| a == trace::Action::Exit).count();
+                log(format_args!("{}: trace at pc {pc}, {body} instructions, {exits} side exits", p.name));
+            }
+            Some(region)
+        }
+        _ => None,
+    };
     j.compiles.set(j.compiles.get() + 1);
     let hints = j.hints(regs, header, lang.jit_call_epoch() as usize);
-    let built = match translate::build(p, &hints) {
+    let built = match translate::build_region(p, &hints, region.as_ref()) {
         Ok(b) => b,
         Err(e) => {
             if log_enabled() {
@@ -1587,7 +1669,7 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: 
     };
     let (func, rest) = built;
     let cfg = native::config(16, None, native::wasm_host());
-    if lang.jit_mode() == JitMode::Background && !j.hint.eager.get() && native::worker::available() {
+    if mode == JitMode::Background && !j.hint.eager.get() && native::worker::available() {
         let slot = Arc::new(CompileSlot::default());
         let s2 = slot.clone();
         let name = if dump_target().is_some() { p.name.to_string() } else { String::new() };
@@ -1696,6 +1778,8 @@ fn install<L: Lang>(
                 Native {
                     _keep: l.keep,
                     entry: l.entry,
+                    trace: rest.trace,
+                    next_trace: Default::default(),
                     osr: rest.osr,
                     loops: rest.loops,
                     guarded: rest.guarded,
@@ -1725,17 +1809,32 @@ fn install<L: Lang>(
 /// Make `code` the native code of `p`.
 fn place<L: Lang>(p: &Proto<L>, code: Native) {
     let entry = code.entry;
+    let trace = code.trace;
+    if trace {
+        let installed = p.jit.native.borrow();
+        if let Some(mut node) = installed.as_ref().filter(|n| n.trace) {
+            while let Some(next) = node.next_trace.get() {
+                node = next;
+            }
+            let _ = node.next_trace.set(Rc::new(code));
+            return;
+        }
+    }
     let loops = code.osr.iter().any(|&h| h != u32::MAX);
     let old = p.jit.native.replace(Some(Rc::new(code)));
     if let Some(old) = old {
         p.jit.old.borrow_mut().push(old);
     }
-    if !p.vararg && !p.bind {
+    if !trace && !p.vararg && !p.bind {
         p.jit.dconsts.set(p.consts.as_ptr() as usize);
         p.jit.dentry.set(entry);
+    } else {
+        p.jit.dentry.set(0);
     }
     p.jit.entry_fails.set(0);
-    p.tier.fstate.set(FS_CODE);
+    // OSR code cannot run from pc 0. Keep counting function calls so a later
+    // request for eager compilation can upgrade it to a whole-function entry.
+    p.tier.fstate.set(if trace { FS_COLD } else { FS_CODE });
     // Backward jumps look for a loop entry only when some loop has one.
     p.tier.has_code.set(loops);
 }

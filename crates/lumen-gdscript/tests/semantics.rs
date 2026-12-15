@@ -87,3 +87,18 @@ func main():
 ";
     assert_eq!(run_main(src), "9007199254740992\n2.5\ntrue\na\n");
 }
+
+#[test]
+fn typed_arithmetic_keeps_integer_and_float_rules() {
+    let src = "\
+func compute(x: int, y: int, f: float, g: float):
+\tprint((x + y) - x)
+\tprint((f + g) - f)
+\tprint((-y - y) / y)
+\tprint(typeof(y + g) == TYPE_FLOAT)
+
+func main():
+\tcompute(9007199254740992, 1, 9007199254740992.0, 1.0)
+";
+    assert_eq!(run_main(src), "1\n0.0\n-2\ntrue\n");
+}

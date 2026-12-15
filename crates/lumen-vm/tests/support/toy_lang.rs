@@ -223,6 +223,8 @@ impl Lang for Toy {
     type ProtoData = ();
 
     const HAS_INT: bool = TOY_INT;
+    // The int variant promotes overflow, so only opt in for the float toy.
+    const TYPED_ARITH: bool = !TOY_INT;
 
     const JIT: Option<JitSpec> = Some(JitSpec {
         num_tag: 2,
@@ -608,6 +610,21 @@ impl Lang for Toy {
         th.set_slot(a + 3, Value::Num(i as f64));
         th.set_slot(a + 4, t.arr[i].clone());
         Ok(IterStep::Values)
+    }
+
+    const EXT_FAST: bool = true;
+
+    #[inline(always)]
+    unsafe fn ext_fast(i: &Insn, regs: *mut Value, _consts: *const Value) -> bool {
+        // Only register 0 is guaranteed to exist even in programs assembled
+        // without reserving registers for their extension operands.
+        if i.opcode() == EXT_ADDI && i.a() == 0 && i.b() == 0 {
+            if let Value::Num(x) = &mut *regs {
+                *x += i.c() as f64;
+                return true;
+            }
+        }
+        false
     }
 
     fn ext_len(op: u8, _: u32) -> usize {

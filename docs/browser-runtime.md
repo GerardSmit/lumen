@@ -92,24 +92,27 @@ offset, and its `bool` byte is at 1 (`VmValue::BOOL_OFFSET`). Python has no `_ss
 (`lumen-tls` is a desktop-Unix dependency of `lumen-py`; `lumen-tls` itself uses the bundled
 Mozilla roots on wasm32), and `--timeout` is not enforced there (no watchdog thread).
 
-Embedders without a process environment pick modes with `setVmJit("off" | "on" | "leaf-loops" | "eager")`
+Embedders without a process environment pick modes with `setVmJit("off" | "on" | "leaf-loops" | "traces" | "eager")`
 (`JitMode::set_process_default`) and `Session.setJit(bool)` (`Engine::set_jit_mode` for one JS
 session), and see the JIT with `jitStats()` and `enableVmJitLog()`
 (`lumen_vm::bytecode::jit::set_log_sink`, logging to `console.log`). Use `leaf-loops` to
 limit automatic compilation to hot loops in functions without calls or unconditional
-interpreter exits. `lumen_vm::wasm_host::stats()` returns the number of loaded modules,
+interpreter exits. Use `setVmJit("traces")` to compile hot loop regions even when the
+surrounding method contains calls. Unsupported branches return to the interpreter.
+`lumen_vm::wasm_host::stats()` returns the number of loaded modules,
 the failure count and the last error. Failed compilations leave the interpreter available.
 
 ### Measuring
 
 ```
 CARGO_TARGET_DIR=... LUMEN_WASM_FEATURES=gdscript crates/lumen-wasm/build.sh node
-node crates/lumen-wasm/example/bench-node.mjs [--log]
+node crates/lumen-wasm/example/bench-node.mjs [--log] [--traces]
 ```
 
 `bench-node.mjs` runs fib, a numeric loop and an array loop with the JIT off and on, per engine
-(JS, GDScript), checks the results agree and reports how many wasm
-modules were instantiated. `scripts/wasm-exec-check.js` runs emitted modules differentially
+(JS and any enabled GDScript, Luau and Python bindings), checks that results agree and
+reports the number of wasm modules instantiated. Use `--traces` to compare the interpreter
+with hot loop regions. `scripts/wasm-exec-check.js` runs emitted modules differentially
 against the IR interpreter (see its header); `LUMEN_VM_JIT_DUMP=<dir>` on native writes each
 function's `.wasm` too.
 

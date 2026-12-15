@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use lumen_vm::bytecode::{Op, CAPTURE_REG, CAPTURE_UPVAL};
+use lumen_vm::bytecode::{op::RegType, ArithOp, Op, CAPTURE_REG, CAPTURE_UPVAL};
 use lumen_vm::heap::Gc;
 
 use super::{CResult, Compiler, ConstState, Line, Local};
@@ -626,7 +626,13 @@ impl Compiler<'_> {
         }
         match core {
             Some(o) => {
-                self.f().b.abc(o, dst, ra, rb);
+                let reg = |ty: &TypeSpec| match ty {
+                    TypeSpec::Builtin(vt::INT) => Some(RegType::I64),
+                    TypeSpec::Builtin(vt::FLOAT) => Some(RegType::F64),
+                    _ => None,
+                };
+                let typed = ArithOp::of(o).and_then(|op| reg(&ta)?.binary(op, reg(&tb)?));
+                self.f().b.abc(typed.unwrap_or(o), dst, ra, rb);
             }
             None => {
                 let xop = match op {

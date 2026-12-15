@@ -271,3 +271,32 @@ class P {
 "#,
     );
 }
+
+#[test]
+fn typed_arithmetic_rounding_wrapping_and_exceptions() {
+    check(
+        r#"
+using System;
+class P {
+    static float Round(float x, float y) => (x + y) - x;
+    static double Double(double x, double y) => (x + y) - x;
+    static float Fraction(float a, float b) => ((a + b) * b - a) / b % a;
+    static long Wrap(long a, long b) => (a + b) * b;
+    static long Divide(long a, long b) => (a + 1) / b;
+    static int Divide32(int a, int b) => (a + 1) / b;
+    static int Main() {
+        for (int i = 0; i < 80; i++) {
+            if (Round(16777216f, 1f) != 0f || Double(16777216d, 1d) != 1d) return 1;
+            if (Fraction(3f, 2f) != 0.5f || !float.IsNaN(Fraction(3f, 0f))) return 2;
+            if (Wrap(long.MaxValue, 1) != long.MinValue || Divide(-8, 2) != -3) return 3;
+        }
+        try { Divide(long.MaxValue, -1); return 4; } catch (OverflowException) {}
+        try { Divide32(int.MaxValue, -1); return 5; } catch (OverflowException) {}
+        try { Divide(0, 0); return 6; } catch (DivideByZeroException) {}
+        Console.WriteLine("ok");
+        return 0;
+    }
+}
+"#,
+    );
+}

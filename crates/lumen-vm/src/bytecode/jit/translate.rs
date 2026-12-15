@@ -8,6 +8,7 @@ use lumen_codegen::{
 use super::analyze::{self, Analysis, Assume, Kind, RegSet};
 use super::helpers::{self, arith_index};
 use super::layout::{layout, Layout};
+use super::trace::{Action, Region};
 use super::{off, ExtJit, FloatMod, I32Op, Int32Op, IntDivSpec, IntRound, JitSpec, Truth, EXIT_DONE, EXIT_SUSPEND, STATUS_SUSPEND};
 use crate::bytecode::insn::Insn;
 use crate::bytecode::op::{ArithOp, CmpOp, Op, CMP_NEGATE};
@@ -79,6 +80,7 @@ pub(crate) struct Rest {
     /// Call sites (`Sym::Site`).
     pub sites: u32,
     pub osr: Vec<u32>,
+    pub trace: bool,
     /// `(header, last backedge)` of the loops with an entry.
     pub loops: Vec<(u32, u32)>,
     /// `(exit pc, read pc)` of the exits after typed reads that got no number, sorted.
@@ -199,6 +201,12 @@ fn declare_vars(fb: &mut FunctionBuilder<'_>, an: &Analysis, spec: &JitSpec, n: 
 }
 
 pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(Function, Rest), String> {
+    build_region(p, h, None)
+}
+
+pub(super) fn build_region<L: Lang>(
+    p: &Proto<L>, h: &Hints<'_, L::Value>, region: Option<&Region>,
+) -> Result<(Function, Rest), String> {
     let spec = L::JIT.ok_or("no JIT spec")?;
     if L::HAS_INT && spec.int_tag.is_none() {
         return Err("no integer tag".into());
@@ -275,23 +283,33 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
     // entry and an exit per iteration: it gets no entry and stays interpreted when resumed.
     // So does a loop whose code kept leaving it at a pc that nothing can widen.
     let mut loops = Vec::new();
-    let osr: Vec<u32> = tr
-        .an
-        .headers
-        .iter()
-        .map(|&h| {
-            let back = analyze::loop_back(&tr.an, h).unwrap_or(h);
-            let exits = h_exit_pcs.iter().any(|&x| (h..=back).contains(&(x as usize)));
-            if exits || analyze::exits_each_iteration(p, &tr.an, h) {
-                return u32::MAX;
-            }
-            loops.push((h as u32, back as u32));
-            h as u32
-        })
-        .collect();
-    let enter: Vec<bool> = osr.iter().map(|&h| h != u32::MAX).collect();
-    let entries = tr.entries(&enter);
-    tr.body()?;
+    let (osr, entries) = if let Some(region) = region {
+        // This payload has a single OSR entry. Use the original header index
+        // for dataflow facts and guard bounds, but publish it as entry 1.
+        let h = region.header;
+        let e = tr.an.headers.binary_search(&h).map_err(|_| "missing trace header")? + 1;
+        loops.push((h as u32, region.back as u32));
+        (vec![h as u32], vec![Vec::new(), tr.entry_at(e, h)])
+    } else {
+        let osr: Vec<u32> = tr
+            .an
+            .headers
+            .iter()
+            .map(|&h| {
+                let back = analyze::loop_back(&tr.an, h).unwrap_or(h);
+                let exits = h_exit_pcs.iter().any(|&x| (h..=back).contains(&(x as usize)));
+                if exits || analyze::exits_each_iteration(p, &tr.an, h) {
+                    return u32::MAX;
+                }
+                loops.push((h as u32, back as u32));
+                h as u32
+            })
+            .collect();
+        let enter: Vec<bool> = osr.iter().map(|&h| h != u32::MAX).collect();
+        let entries = tr.entries(&enter);
+        (osr, entries)
+    };
+    tr.body(region)?;
     if let Some(e) = tr.failed.take() {
         return Err(e);
     }
@@ -319,6 +337,7 @@ pub(crate) fn build<L: Lang>(p: &Proto<L>, h: &Hints<'_, L::Value>) -> Result<(F
             externs,
             syms,
             sites: cells.len() as u32,
+            trace: region.is_some(),
             osr,
             loops,
             guarded,
@@ -1364,12 +1383,16 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.switch_to_block(cont);
     }
 
-    fn body(&mut self) -> Result<(), String> {
+    fn body(&mut self, region: Option<&Region>) -> Result<(), String> {
         for k in 0..self.an.insns.len() {
             if !self.an.reachable[k] {
                 continue;
             }
             let (pc, insn) = self.an.insns[k];
+            let action = region.map_or(Action::Emit, |r| r.actions[pc]);
+            if action == Action::Skip {
+                continue;
+            }
             if self.an.leader[k] {
                 let b = self.block_at(pc);
                 if !self.fb.is_filled() {
@@ -1380,6 +1403,12 @@ impl<L: Lang> Tr<'_, '_, L> {
                 continue;
             }
             self.begin(k);
+            if action == Action::Exit {
+                // No part of this instruction has executed. Sync the live-in
+                // values before the interpreter resumes at the target itself.
+                self.exit(pc, EXIT_RESUME);
+                continue;
+            }
             if self.an.leader[k] && self.an.headers.binary_search(&pc).is_ok() {
                 self.poll_check(pc);
             }
@@ -1487,6 +1516,25 @@ impl<L: Lang> Tr<'_, '_, L> {
         let (a, b, c) = (insn.a(), insn.b(), insn.c());
         let next = pc + insn.len as usize;
         match op {
+            Op::AddI32 | Op::SubI32 | Op::MulI32 | Op::DivI32 | Op::RemI32 if L::TYPED_ARITH => {
+                let int_op = match op {
+                    Op::AddI32 => I32Op::Add,
+                    Op::SubI32 => I32Op::Sub,
+                    Op::MulI32 => I32Op::Mul,
+                    Op::DivI32 => I32Op::Div,
+                    _ => I32Op::Rem,
+                };
+                self.i32_op(pc, insn, int_op, a, b, c, None)?;
+            }
+            Op::AddF32 | Op::SubF32 | Op::MulF32 | Op::DivF32 if L::TYPED_ARITH => {
+                self.f32_op(pc, insn, op)?;
+            }
+            Op::AddI32 | Op::SubI32 | Op::MulI32 | Op::DivI32 | Op::RemI32
+            | Op::AddF32 | Op::SubF32 | Op::MulF32 | Op::DivF32 | Op::RemF32 => self.generic(pc, insn)?,
+            Op::AddI64 | Op::SubI64 | Op::MulI64 | Op::DivI64 | Op::RemI64
+            | Op::AddF64 | Op::SubF64 | Op::MulF64 | Op::DivF64 | Op::RemF64 => {
+                unreachable!("64-bit arithmetic normalized during analysis")
+            }
             Op::Nop | Op::Capture => {}
             Op::Move => match (self.def_kind(a), self.var(b)) {
                 (_, Some(vb)) => {
@@ -2484,6 +2532,49 @@ impl<L: Lang> Tr<'_, '_, L> {
         Ok(())
     }
 
+    /// Single precision throughout, including division. Mismatched tags and
+    /// unboxed operands still use the language's full arithmetic semantics.
+    fn f32_op(&mut self, pc: usize, insn: &Insn, op: Op) -> Result<(), String> {
+        let Some(tag) = L::JIT_F32 else { return self.generic(pc, insn) };
+        let (dst, x, y) = (insn.a(), insn.b(), insn.c());
+        if self.var(x).is_some() || self.var(y).is_some() {
+            return self.generic(pc, insn);
+        }
+        self.boxed(dst)?;
+        let fast = self.fb.create_block();
+        let slow = self.fb.create_block();
+        let join = self.fb.create_block();
+        let tx = self.tag(x);
+        let ty = self.tag(y);
+        let ok_x = self.is_tag(tx, tag);
+        let ok_y = self.is_tag(ty, tag);
+        let ok = self.fb.binary(BinaryOp::Band, ok_x, ok_y);
+        self.fb.brif(ok, fast, &[], slow, &[]);
+        self.fb.switch_to_block(fast);
+        let slots = self.slots();
+        let a = self.fb.load(MemKind::F32, slots, Self::roff(x) + PAYLOAD);
+        let b = self.fb.load(MemKind::F32, slots, Self::roff(y) + PAYLOAD);
+        let bop = match op {
+            Op::AddF32 => BinaryOp::Fadd,
+            Op::SubF32 => BinaryOp::Fsub,
+            Op::MulF32 => BinaryOp::Fmul,
+            _ => BinaryOp::Fdiv,
+        };
+        let z = self.fb.binary(bop, a, b);
+        self.drop_reg(dst);
+        self.fb.store(MemKind::F32, slots, z, Self::roff(dst) + PAYLOAD);
+        self.store_tag(dst, tag);
+        self.fb.jump(join, &[]);
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        self.generic(pc, insn)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
+        Ok(())
+    }
+
     /// The `i32` payload of boxed register `r`.
     fn payload_i32(&mut self, r: usize) -> V {
         let s = self.slots();
@@ -2598,6 +2689,9 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// The slow path of an [`ExtJit::I32`]: its leaf, else the helper.
     fn i32_slow(&mut self, pc: usize, insn: &Insn, dst: usize, leaf: Option<super::ExtLeaf>) -> Result<(), String> {
+        if !insn.is_ext() {
+            return self.generic(pc, insn);
+        }
         match leaf {
             Some(l) => self.ext_leaf(pc, insn, Some((dst as u8, 1)), l),
             None => self.ext_call(pc, insn, Some((dst as u8, 1)), None),

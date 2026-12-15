@@ -777,6 +777,7 @@ impl Lang for Runtime {
     type ProtoData = GdProto;
 
     const HAS_INT: bool = true;
+    const TYPED_ARITH: bool = true;
 
     const JIT: Option<JitSpec> = Some(JitSpec {
         num_tag: 3,

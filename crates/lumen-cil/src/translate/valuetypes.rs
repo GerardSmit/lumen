@@ -910,11 +910,15 @@ impl Translator<'_> {
         let dst = self.push_temp(owner)?;
         self.ext2(extops::ZERO, dst, 0, 0, owner.0);
         self.b.abc(Op::Move, this, dst, 0);
-        match dynamic {
-            Some(idx) => self.emit_lookup(w, idx),
-            None => self.load_const(w, format!("fn:{}", m.0), func),
+        let end = self.w + n + 2;
+        let ctor_args: Vec<_> = (this..end as u8).collect();
+        if dynamic.is_some() || !self.inline_ctor(m, &func, &ctor_args, end) {
+            match dynamic {
+                Some(idx) => self.emit_lookup(w, idx),
+                None => self.load_const(w, format!("fn:{}", m.0), func),
+            }
+            self.b.abc(Op::Call, w, (n + 2) as u8, 1);
         }
-        self.b.abc(Op::Call, w, (n + 2) as u8, 1);
         self.last_def = None;
         if let Some(p) = self.rt.ts.prim_of_type(owner) {
             self.ldind(Store::of_prim(p))?;

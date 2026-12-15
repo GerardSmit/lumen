@@ -12,7 +12,7 @@ use std::ptr;
 use super::insn::{a_of, b_of, c_of, d_of, e_of, op_of, Insn};
 use super::jit::{self, JitMode, Outcome};
 use super::lang::{CallOther, Callee, ExtCtx, ExtFlow, IterStep, NativeCall, NativeRet, Site, VmError};
-use super::op::{ArithOp, CmpOp, Op, CMP_NEGATE, EXT_BASE};
+use super::op::{ArithOp, CmpOp, Op, RegType, CMP_NEGATE, EXT_BASE};
 use super::debug::{attn, on_break, poll, BreakFlow, BREAK};
 use super::step;
 use super::thread::{Frame, Thread};
@@ -634,7 +634,7 @@ fn dispatch_loop<L: Lang>(
                 start_native = false;
                 native!(0);
             }
-            loop {
+            'dispatch: loop {
                 let mut w = *ip;
                 ip = ip.add(1);
                 macro_rules! tri {
@@ -672,6 +672,19 @@ fn dispatch_loop<L: Lang>(
                             continue;
                         }
                         tri!(step::arith_miss(lang, th, &mut regs, a_of(w), $aop, x, y, at!()));
+                    }};
+                }
+                // Select the scalar representation in the opcode switch. Keep
+                // the uncommon dynamic fallback separate from successful runs.
+                macro_rules! typed {
+                    ($kind:ident, $read:ident, $wrap:ident, $eval:path) => {{
+                        if (RegType::$kind != RegType::I64 || L::HAS_INT)
+                            && step::typed_run::<L, _>(w, &mut ip, regs, RegType::$kind, L::$read, L::$wrap, $eval)
+                        {
+                            continue;
+                        }
+                        let generic = ArithOp::of(Op::from_u8(op_of(w)).unwrap()).unwrap();
+                        arith!(generic, regs.add(c_of(w)));
                     }};
                 }
                 macro_rules! cmp_val {
@@ -779,7 +792,7 @@ fn dispatch_loop<L: Lang>(
                         }
                     }
                 }
-                if op >= EXT_BASE {
+                while op >= EXT_BASE {
                     let start = pc!() - 1;
                     let len = L::ext_len(op, w).max(1);
                     let insn = Insn {
@@ -789,7 +802,23 @@ fn dispatch_loop<L: Lang>(
                         len: len as u8,
                     };
                     if L::EXT_FAST && L::ext_fast(&insn, regs, consts) {
+                        // Successful fast extensions always fall through. Run a chain
+                        // here, including a conditional branch after a predicate. For
+                        // any other core op, enter the match below with its word fetched.
+                        // A patched BREAK must be fetched again by the debugger path.
                         ip = ip.add(len - 1);
+                        w = *ip;
+                        op = op_of(w);
+                        if op == BREAK {
+                            continue 'dispatch;
+                        }
+                        ip = ip.add(1);
+                        if op == Op::JumpIf as u8 || op == Op::JumpIfNot as u8 {
+                            if truthy!(a_of(w)) == (op == Op::JumpIf as u8) {
+                                jump!(w);
+                            }
+                            continue 'dispatch;
+                        }
                         continue;
                     }
                     save!(start + len);
@@ -818,7 +847,7 @@ fn dispatch_loop<L: Lang>(
                         }
                     }
                     reload!();
-                    continue;
+                    continue 'dispatch;
                 }
 
 
@@ -907,6 +936,15 @@ fn dispatch_loop<L: Lang>(
                         let (name, icc) = (&k!(ki), (*proto!()).ic(ic));
                         tri!(step::method(lang, th, &mut regs, a_of(w), b_of(w), name, icc, at!()));
                     }
+                    Op::AddI64 | Op::SubI64 | Op::MulI64 | Op::DivI64 | Op::RemI64 => {
+                        typed!(I64, int, from_int, step::arith_i64);
+                    }
+                    Op::AddF32 | Op::SubF32 | Op::MulF32 | Op::DivF32 | Op::RemF32 => {
+                        typed!(F32, float32, from_float32, step::arith_f32);
+                    }
+                    Op::AddF64 | Op::SubF64 | Op::MulF64 | Op::DivF64 | Op::RemF64 => {
+                        typed!(F64, num, from_num, L::arith_num);
+                    }
                     Op::Add => arith!(ArithOp::Add, regs.add(c_of(w))),
                     Op::Sub => arith!(ArithOp::Sub, regs.add(c_of(w))),
                     Op::Mul => arith!(ArithOp::Mul, regs.add(c_of(w))),
@@ -963,30 +1001,37 @@ fn dispatch_loop<L: Lang>(
                     Op::JumpIfLe => cmp_jump!(CmpOp::Le),
                     Op::JumpIfGt => cmp_jump!(CmpOp::Gt),
                     Op::JumpIfGe => cmp_jump!(CmpOp::Ge),
-                    Op::LoadK | Op::Move | Op::Call => {
-                        // Form the call window without redispatching each argument.
+                    Op::LoadK | Op::Move | Op::Call
+                    | Op::AddI32 | Op::SubI32 | Op::MulI32 | Op::DivI32 | Op::RemI32 => {
+                        // Form mixed constant/register windows without redispatching
+                        // each argument, then enter a following call directly.
                         // Copy in bytecode order (registers can overlap). Both ops
                         // fall through, so verification guarantees another word.
                         // A patched BREAK ends the run just like any other opcode.
-                        if op != Op::Call as u8 {
-                            let mut src = if op == Op::LoadK as u8 {
-                                consts.add((w >> 16) as usize)
-                            } else {
-                                regs.add(b_of(w)).cast_const()
-                            };
+                        if op == Op::Move as u8 || op == Op::LoadK as u8 {
                             loop {
+                                let src = if op_of(w) == Op::LoadK as u8 {
+                                    consts.add((w >> 16) as usize)
+                                } else {
+                                    regs.add(b_of(w)).cast_const()
+                                };
                                 set!(a_of(w), dup!(&*src));
                                 w = *ip;
-                                if op_of(w) != Op::Move as u8 {
+                                if op_of(w) != Op::Move as u8 && op_of(w) != Op::LoadK as u8 {
                                     break;
                                 }
                                 ip = ip.add(1);
-                                src = regs.add(b_of(w));
                             }
-                            if op_of(w) != Op::Call as u8 {
+                            // Constants and copies frequently feed an integer
+                            // operation. A breakpoint ends this run as usual.
+                            if op_of(w) != Op::Call as u8 && !(Op::AddI32 as u8..=Op::RemI32 as u8).contains(&op_of(w)) {
                                 continue;
                             }
                             ip = ip.add(1);
+                        }
+                        if op_of(w) != Op::Call as u8 {
+                            typed!(I32, int32, from_int32, step::arith_i32);
+                            continue;
                         }
                         let (a, b) = (a_of(w), b_of(w));
                         let func = base!() + a;
@@ -1101,6 +1146,20 @@ fn dispatch_loop<L: Lang>(
                         }
                     }
                     Op::ForNLoop => {
+                        // Run a header Add after taking the backedge. Tiering, polling
+                        // and frame reloads happen first, and a patched BREAK still
+                        // returns to dispatch with the header unconsumed.
+                        macro_rules! advance {
+                            () => {{
+                                jump!(w);
+                                backedge!();
+                                if op_of(*ip) == Op::Add as u8 {
+                                    w = *ip;
+                                    ip = ip.add(1);
+                                    arith!(ArithOp::Add, regs.add(c_of(w)));
+                                }
+                            }};
+                        }
                         let a = a_of(w);
                         if L::HAS_INT {
                             if let (Some(lim), Some(step), Some(i)) =
@@ -1109,8 +1168,7 @@ fn dispatch_loop<L: Lang>(
                                 if let Some(n) = i.checked_add(step) {
                                     if if step > 0 { n <= lim } else { n >= lim } {
                                         set!(a + 2, L::from_int(n));
-                                        jump!(w);
-                                        backedge!();
+                                        advance!();
                                     }
                                 }
                                 continue;
@@ -1123,8 +1181,7 @@ fn dispatch_loop<L: Lang>(
                         let n = i + step;
                         if if step > 0.0 { n <= lim } else { n >= lim } {
                             set!(a + 2, L::from_num(n));
-                            jump!(w);
-                            backedge!();
+                            advance!();
                         }
                     }
                     Op::ForGenPrep => {

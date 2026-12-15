@@ -274,7 +274,7 @@ pub(super) unsafe extern "C" fn h_move<L: Lang>(f: *mut Frame<L>, dst: u32, src:
 /// tables, globals, cells, closures, generic arithmetic and comparisons, handlers, boxed moves).
 pub(super) unsafe extern "C" fn h_op<L: Lang>(f: *mut Frame<L>, pc: u32) -> u32 {
     let i = super::insn_at(proto(f), pc as usize);
-    run_op(f, pc as usize, i.op().expect("core op"), i)
+    run_op(f, pc as usize, i.op().expect("core op").untyped(), i)
 }
 
 /// [`h_op`] for one op, `OP` (the hot ones get their own small helper).

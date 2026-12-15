@@ -179,6 +179,30 @@ pub trait Lang: Sized + 'static {
     fn from_int(i: i64) -> Self::Value {
         Self::from_num(i as f64)
     }
+    /// Enable specialized numeric instructions. The integer hooks must represent
+    /// signed wrapping add/sub/mul and truncating division/remainder. Division by
+    /// zero and MIN / -1 still go through normal arithmetic. Float32 operations
+    /// round at each instruction. A boxed result must round-trip through its
+    /// corresponding accessor. Unused 32-bit representations can return None.
+    const TYPED_ARITH: bool = false;
+
+    #[inline]
+    fn int32(_v: &Self::Value) -> Option<i32> {
+        None
+    }
+    #[inline]
+    fn from_int32(i: i32) -> Self::Value {
+        Self::from_int(i as i64)
+    }
+    #[inline]
+    fn float32(_v: &Self::Value) -> Option<f32> {
+        None
+    }
+    #[inline]
+    fn from_float32(f: f32) -> Self::Value {
+        Self::from_num(f as f64)
+    }
+
     fn from_bool(b: bool) -> Self::Value;
     /// `v` has no drop glue and clones as a bit copy (nil, booleans, numbers): the loop then
     /// overwrites and copies it without the per-tag drop and clone code.
@@ -680,6 +704,9 @@ pub trait Lang: Sized + 'static {
     /// of two compares them as signed integers. Native code then tests and compares such boxed
     /// values inline, converts them in `ExtJit::ToNum`, and runs `ExtJit::I32`.
     const JIT_I32: Option<u8> = None;
+    /// Trivial single-precision values with an f32 at the shared payload
+    /// offset. Other payload bytes have no meaning.
+    const JIT_F32: Option<u8> = None;
     /// The tables native code indexes inline (see [`TableSpec`]); `None` runs every table op
     /// through its helper.
     const JIT_TABLE: Option<TableSpec> = None;

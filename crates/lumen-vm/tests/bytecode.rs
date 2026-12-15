@@ -145,6 +145,61 @@ fn number_arithmetic_fast_paths() {
 }
 
 #[test]
+fn typed_arithmetic_facts_fallbacks_and_breakpoints() {
+    use op::RegType::*;
+    let mut toy = Toy::default();
+    for kind in [I32, I64, F32, F64] {
+        assert_eq!(kind.binary(ArithOp::Pow, kind), None);
+        for (op, expected) in [(Op::Add, 9.0), (Op::Sub, 5.0), (Op::Mul, 14.0), (Op::Div, 3.5), (Op::Mod, 1.0)] {
+            let typed = kind.binary(ArithOp::of(op).unwrap(), kind).unwrap();
+            assert_eq!(typed.untyped(), op);
+            assert_eq!(typed.reg_type(), Some(kind));
+            // The toy stores only f64. Wrong hints must be harmless.
+            assert_eq!(first(&mut toy, &binop(typed), &[num(7.0), num(2.0)]), num(expected));
+        }
+    }
+    assert_eq!(F32.binary(ArithOp::Add, F64), None);
+    assert_eq!(first(&mut toy, &binop(Op::AddF64), &[s("a"), s("b")]), s("ab"));
+    let mut b = Builder::<Toy>::new("typed", 3, false);
+    b.abc(Op::AddF64, 0, 0, 1);
+    b.abc(Op::MulF64, 0, 0, 0);
+    b.abc(Op::SubF64, 0, 1, 0);
+    b.abc(Op::DivF64, 1, 0, 2);
+    b.abc(Op::Return, 0, 3, 0);
+    let p = build(b);
+    let f = func(p.clone());
+    let check = |toy: &mut Toy| {
+        assert_eq!(ok(toy, &f, &[num(2.0), num(3.0), num(2.0)]), [num(-22.0), num(-11.0)]);
+    };
+    check(&mut toy);
+    assert!(matches!(thrown(&mut toy, &f, &[num(2.0), num(3.0), s("x")]), Value::Str(_)));
+    let stops = record_stops(&mut toy);
+    assert!(debug::set_breakpoint(&p, 1));
+    assert!(debug::set_breakpoint(&p, 2));
+    check(&mut toy);
+    assert_eq!(*stops.borrow(), [1, 2]);
+}
+
+#[test]
+fn constant_into_typed_arithmetic_preserves_dynamic_fallback() {
+    // The toy's narrow hints always miss. A fused LoadK + AddI32 still
+    // executes the string slow path once and can stop on the Add.
+    let mut b = Builder::<Toy>::new("constant_add", 1, false);
+    let k = b.konst(s("!"));
+    b.load_k(1, k);
+    b.abc(Op::AddI32, 0, 0, 1);
+    b.abc(Op::Return, 0, 2, 0);
+    let p = build(b);
+    let f = func(p.clone());
+    let mut toy = Toy::default();
+    assert_eq!(first(&mut toy, &f, &[s("a")]), s("a!"));
+    let stops = record_stops(&mut toy);
+    assert!(debug::set_breakpoint(&p, 1));
+    assert_eq!(first(&mut toy, &f, &[s("b")]), s("b!"));
+    assert_eq!(*stops.borrow(), [1]);
+}
+
+#[test]
 fn arithmetic_slow_paths() {
     let mut toy = Toy::default();
     assert_eq!(first(&mut toy, &binop(Op::Add), &[s("a"), s("b")]), s("ab"));
@@ -294,9 +349,8 @@ fn three() -> Value {
     func(build(b))
 }
 
-#[test]
-fn call_window_moves_preserve_aliases_and_breakpoints() {
-    use lumen_vm::bytecode::debug::{self, Action, Debugger, Event};
+fn record_stops(toy: &mut Toy) -> Rc<std::cell::RefCell<Vec<usize>>> {
+    use lumen_vm::bytecode::debug::{Action, Debugger, Event};
     use std::cell::RefCell;
 
     struct Stops(Rc<RefCell<Vec<usize>>>);
@@ -307,11 +361,20 @@ fn call_window_moves_preserve_aliases_and_breakpoints() {
             Action::Continue
         }
     }
+    let stops = Rc::new(RefCell::new(Vec::new()));
+    toy.debug.attach(Box::new(Stops(stops.clone())));
+    stops
+}
 
+#[test]
+fn call_window_moves_preserve_aliases_and_breakpoints() {
     let mut b = Builder::<Toy>::new("window", 1, false);
     let k = b.konst(three());
+    let tmp = b.konst(s("temporary"));
     b.load_k(1, k);
+    b.load_k(3, tmp);
     b.abc(Op::Move, 2, 0, 0);
+    b.load_k(4, tmp);
     b.abc(Op::Move, 3, 2, 0);
     b.abc(Op::Move, 3, 3, 0);
     b.abc(Op::Move, 4, 3, 0);
@@ -328,12 +391,12 @@ fn call_window_moves_preserve_aliases_and_breakpoints() {
         assert_eq!(Rc::strong_count(&value), 1);
     };
     check(&mut toy);
-    let stops = Rc::new(RefCell::new(Vec::new()));
-    toy.debug.attach(Box::new(Stops(stops.clone())));
-    assert!(debug::set_breakpoint(&p, 2));
-    assert!(debug::set_breakpoint(&p, 5));
+    let stops = record_stops(&mut toy);
+    assert!(debug::set_breakpoint(&p, 3));
+    assert!(debug::set_breakpoint(&p, 4));
+    assert!(debug::set_breakpoint(&p, 7));
     check(&mut toy);
-    assert_eq!(*stops.borrow(), [2, 5]);
+    assert_eq!(*stops.borrow(), [3, 4, 7]);
 }
 
 #[test]
@@ -755,6 +818,29 @@ fn numeric_for(start: f64, limit: f64, step: f64) -> (Value, Value) {
 }
 
 #[test]
+fn numeric_for_header_add_preserves_slow_paths_and_breakpoints() {
+    let mut b = Builder::<Toy>::new("accumulate", 2, false);
+    b.load_int(2, 3).unwrap();
+    b.load_int(3, 1).unwrap();
+    b.load_int(4, 1).unwrap();
+    let exit = b.jump(Op::ForNPrep, 2);
+    let body = b.pc();
+    b.abc(Op::Add, 0, 0, 1);
+    b.jump_to(Op::ForNLoop, 2, None, body).unwrap();
+    b.here(exit).unwrap();
+    b.abc(Op::Return, 0, 2, 0);
+    let p = build(b);
+    let f = func(p.clone());
+    let mut toy = Toy::default();
+    assert_eq!(first(&mut toy, &f, &[num(1.0), num(2.0)]), num(7.0));
+    assert_eq!(first(&mut toy, &f, &[s("a"), s("b")]), s("abbb"));
+    let stops = record_stops(&mut toy);
+    assert!(debug::set_breakpoint(&p, body));
+    assert_eq!(first(&mut toy, &f, &[num(1.0), num(2.0)]), num(7.0));
+    assert_eq!(*stops.borrow(), [body; 3]);
+}
+
+#[test]
 fn numeric_for_loops() {
     assert_eq!(numeric_for(1.0, 10.0, 1.0), (num(10.0), num(55.0)));
     assert_eq!(numeric_for(0.0, 2.0, 0.5), (num(5.0), num(5.0)));
@@ -1077,6 +1163,31 @@ fn extension_ops_can_await() {
 }
 
 // ---- extension ops -------------------------------------------------------------------------
+
+#[test]
+fn fast_extensions_preserve_branches_fallback_and_breakpoints() {
+    let mut b = Builder::<Toy>::new("sequence", 1, false);
+    b.ext(EXT_ADDI, 0, 0, 2);
+    let jump = b.jump(Op::JumpIf, 0);
+    b.abc(Op::Return, 0, 2, 0);
+    b.here(jump).unwrap();
+    b.ext(EXT_ADDI, 0, 0, 3);
+    let skip = b.jump(Op::JumpIfNot, 0);
+    b.ext(EXT_ADDI, 0, 0, 4);
+    b.ext(EXT_ADDI, 0, 0, 5);
+    b.ext(EXT_ADDI, 1, 0, 6); // R1 makes ext_fast decline. Execute this once through ext.
+    b.here(skip).unwrap();
+    b.abc(Op::Return, 1, 2, 0);
+    let p = build(b);
+    let f = func(p.clone());
+    let mut toy = Toy::default();
+    assert_eq!(first(&mut toy, &f, &[num(1.0)]), num(21.0));
+    let stops = record_stops(&mut toy);
+    assert!(debug::set_breakpoint(&p, 4));
+    assert!(debug::set_breakpoint(&p, 6));
+    assert_eq!(first(&mut toy, &f, &[num(1.0)]), num(21.0));
+    assert_eq!(*stops.borrow(), [4, 6]);
+}
 
 #[test]
 fn extension_ops_run_and_jump() {
