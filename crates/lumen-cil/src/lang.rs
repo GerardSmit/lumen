@@ -19,7 +19,8 @@ use lumen_vm::exec::IcSlot;
 use crate::arith::{self, ArithError};
 use crate::extops::{self, AOp, Cond};
 use crate::heap::{alloc, payload, MethodFn, ObjData, NO_TYPE};
-use crate::objects;
+use crate::objects::{self, field_parts};
+use crate::valuetypes::address;
 use crate::runtime::{RtExc, Runtime, VmThread};
 use crate::translate::CilProto;
 use crate::types::{FieldId, Store};
@@ -86,6 +87,20 @@ impl Lang for Runtime {
     const JIT_EQ: Option<EqSpec> = Some(crate::jit::EQ);
     const JIT_I32: Option<u8> = Some(crate::value::T_I4);
     const JIT_RESOLVE: Option<unsafe extern "C" fn(*const u8) -> *const u8> = Some(crate::jit::resolve_direct);
+
+    // On the web each compiled method is a separate module. Crossing back to
+    // the interpreter for calls costs more than interpreting short methods.
+    // Wait for a hot loop that can run without calls or general VM helpers.
+    #[cfg(target_arch = "wasm32")]
+    fn jit_candidate(p: &Proto<Self>, header: Option<usize>) -> bool {
+        use lumen_vm::bytecode::Op;
+        // The backend emits the whole method, including code outside the loop.
+        header.is_some() && p.insns().all(|(_, i)| match i.op() {
+            Some(Op::Call | Op::TailCall) => false,
+            None => !matches!(crate::jit::lower(&i), ExtJit::Call { .. } | ExtJit::Deopt),
+            _ => true,
+        })
+    }
 
     fn jit_ext(i: &Insn) -> ExtJit {
         crate::jit::lower(i)
@@ -359,6 +374,63 @@ impl Lang for Runtime {
                     }
                 }
             }
+            // The common value-type operations cannot re-enter the VM. Leave null
+            // checks, exceptional cases and atomic updates to exec_value_op.
+            extops::COPY | extops::TAKE | extops::ZERO if i.c() != 0 && i.aux & (extops::BLOCK | extops::ELEMS) == 0 => {
+                let Some(dst) = address(r(i.a())).filter(|&p| p != 0) else { return false };
+                if i.opcode() == extops::ZERO {
+                    crate::corelib::mem::fill(dst, 0, i.c());
+                } else {
+                    let Some(src) = address(r(i.b())).filter(|&p| p != 0) else { return false };
+                    crate::corelib::mem::copy(dst, src, i.c());
+                }
+                return true;
+            }
+            extops::LEA => match r(i.b()) {
+                Value::Ptr(p) => Value::Ptr(*p + i.aux as usize),
+                _ => return false,
+            },
+            extops::LDIND => {
+                let st = Store::from_u8(i.aux as u8);
+                if i.aux & (extops::ATOMIC_XCHG | extops::ATOMIC_ADD | extops::ATOMIC_CAS) != 0 || st == Store::Struct {
+                    return false;
+                }
+                match address(r(i.b())) {
+                    Some(p) if p != 0 => objects::load(p as *const u8, st),
+                    _ => return false,
+                }
+            }
+            extops::STIND => {
+                match address(r(i.a())) {
+                    Some(p) if p != 0 => objects::store(p as *mut u8, Store::from_u8(i.aux as u8), r(i.b())),
+                    _ => return false,
+                }
+                return true;
+            }
+            extops::ADDR => {
+                let (off, _, from_ptr) = field_parts(i.aux);
+                match r(i.b()) {
+                    Value::Obj(g) if !from_ptr => {
+                        let o = payload(g);
+                        if !o.is_managed() {
+                            return false;
+                        }
+                        Value::Ptr(o.at(off) as usize)
+                    }
+                    v => match address(v) {
+                        Some(p) if p != 0 => Value::Ptr(p + off),
+                        _ => return false,
+                    },
+                }
+            }
+            extops::LDELEMA => {
+                let (Value::Obj(g), Some(idx)) = (r(i.b()), r(i.c()).as_integer()) else { return false };
+                let o = payload(g);
+                if !o.is_managed() || idx < 0 || idx >= o.len() as i64 {
+                    return false;
+                }
+                Value::Ptr(o.body() as usize + idx as usize * o.method_table().component_size())
+            }
             extops::LDFLD => {
                 let (off, st, from_ptr) = objects::field_parts(i.aux);
                 match r(i.b()) {
@@ -400,7 +472,7 @@ impl Lang for Runtime {
                 let st = Store::from_u8(i.aux as u8);
                 let (Value::Obj(g), Some(idx)) = (r(i.b()), r(i.c()).as_integer()) else { return false };
                 let o = payload(g);
-                if !o.is_managed() || st == Store::Struct || idx < 0 || idx as usize >= o.len() {
+                if !o.is_managed() || st == Store::Struct || idx < 0 || idx >= o.len() as i64 {
                     return false;
                 }
                 objects::load_elem(o, st, idx as usize)
@@ -409,7 +481,7 @@ impl Lang for Runtime {
                 let st = Store::from_u8(i.aux as u8);
                 let (Value::Obj(g), Some(idx)) = (r(i.a()), r(i.b()).as_integer()) else { return false };
                 let o = payload(g);
-                if !o.is_managed() || st == Store::Struct || idx < 0 || idx as usize >= o.len() {
+                if !o.is_managed() || st == Store::Struct || idx < 0 || idx >= o.len() as i64 {
                     return false;
                 }
                 let v = r(i.c());
@@ -421,7 +493,12 @@ impl Lang for Runtime {
             }
             _ => return false,
         };
-        *regs.add(i.a()) = v;
+        let slot = regs.add(i.a());
+        if Self::trivial(&*slot) {
+            slot.write(v);
+        } else {
+            *slot = v;
+        }
         true
     }
 

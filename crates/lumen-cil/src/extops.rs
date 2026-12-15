@@ -164,6 +164,8 @@ pub const FRAME_TRIM: u32 = 1 << 30;
 pub const ATOMIC_XCHG: u32 = 1 << 24;
 pub const ATOMIC_ADD: u32 = 1 << 25;
 pub const ATOMIC_CAS: u32 = 1 << 26;
+/// For single COPY, ZERO and TAKE, nonzero C is the byte size of a reference-free
+/// struct. BLOCK and ELEMS use C as a register instead.
 /// COPY / ZERO aux: a block operation, memmove(R(A), R(B), R(C)) / memset(R(A), R(B), R(C)).
 pub const BLOCK: u32 = 1 << 31;
 /// `COPY` aux flag: copy `R(C)` consecutive elements of the type in the low bits (`memmove` that
@@ -305,10 +307,16 @@ pub enum AOp {
     SubOvfUn,
     MulOvf,
     MulOvfUn,
+    Abs,
+    Min,
+    Max,
+    IsNaN,
+    ToBits,
+    FromBits,
 }
 
 impl AOp {
-    pub const ALL: [AOp; 21] = [
+    pub const ALL: [AOp; 27] = [
         AOp::Add,
         AOp::Sub,
         AOp::Mul,
@@ -330,6 +338,12 @@ impl AOp {
         AOp::SubOvfUn,
         AOp::MulOvf,
         AOp::MulOvfUn,
+        AOp::Abs,
+        AOp::Min,
+        AOp::Max,
+        AOp::IsNaN,
+        AOp::ToBits,
+        AOp::FromBits,
     ];
 
     pub fn from_u32(n: u32) -> Option<AOp> {
@@ -337,7 +351,7 @@ impl AOp {
     }
 
     pub fn is_unary(self) -> bool {
-        matches!(self, AOp::Neg | AOp::Not)
+        matches!(self, AOp::Neg | AOp::Not | AOp::Abs | AOp::IsNaN | AOp::ToBits | AOp::FromBits)
     }
 }
 

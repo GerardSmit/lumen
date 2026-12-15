@@ -361,7 +361,7 @@ impl Runtime {
             let (ty, prev) = unsafe { State::link(top) };
             let (_, refs) = self.struct_facts(TypeId(ty));
             // SAFETY: as above; the references of the block are released once.
-            unsafe { release_refs(top, &refs) };
+            unsafe { release_refs(top, refs) };
             self.vt.set_top(key, prev);
         }
     }
@@ -384,9 +384,10 @@ impl Runtime {
         }
     }
 
-    fn struct_facts(&self, t: TypeId) -> (usize, Vec<u32>) {
+    #[inline]
+    fn struct_facts(&self, t: TypeId) -> (usize, &[u32]) {
         let td = self.ts.ty(t);
-        (td.obj.size.get() as usize, td.mt.ref_offsets().to_vec())
+        (td.obj.size.get() as usize, td.mt.ref_offsets())
     }
 
     pub(crate) fn exec_value_op(&mut self, th: &mut VmThread, i: Insn, base: usize) -> R<()> {
@@ -417,11 +418,12 @@ impl Runtime {
                     let (_, refs) = self.struct_facts(TypeId(i.aux & !FRAME_HEAP & !extops::FRAME_TRIM));
                     // SAFETY: the block of this frame is still allocated; its references are released once.
                     unsafe {
-                        release_refs(body, &refs);
+                        release_refs(body, refs);
                         self.vt.release(key, body);
                     }
                 }
-            }            extops::LEA => {
+            }
+            extops::LEA => {
                 let p = match th.slot(b) {
                     Value::Ptr(p) => *p,
                     // SAFETY: the anchor object is alive in its register.
@@ -432,47 +434,47 @@ impl Runtime {
             }
             extops::COPY if i.aux == extops::BLOCK => {
                 let n = th.slot(c).as_integer().unwrap_or(0) as usize;
-                let (dst, src) = (self.target(&th.slot(a).clone())?, self.target(&th.slot(b).clone())?);
+                let (dst, src) = (self.target(th.slot(a))?, self.target(th.slot(b))?);
                 // SAFETY: the program asks for `n` valid bytes at both addresses.
                 unsafe { crate::corelib::mem::copy(dst, src, n) };
             }
             extops::ZERO if i.aux == extops::BLOCK => {
                 let n = th.slot(c).as_integer().unwrap_or(0) as usize;
                 let byte = th.slot(b).as_integer().unwrap_or(0) as u8;
-                let dst = self.target(&th.slot(a).clone())?;
+                let dst = self.target(th.slot(a))?;
                 // SAFETY: as above.
                 unsafe { crate::corelib::mem::fill(dst, byte, n) };
             }
             extops::COPY if i.aux & extops::ELEMS != 0 => {
                 let n = th.slot(c).as_integer().unwrap_or(0) as usize;
-                let (dst, src) = (self.target(&th.slot(a).clone())?, self.target(&th.slot(b).clone())?);
+                let (dst, src) = (self.target(th.slot(a))?, self.target(th.slot(b))?);
                 let (size, refs) = self.struct_facts(TypeId(i.aux & !extops::ELEMS));
                 // SAFETY: the program asks for `n` valid elements at both addresses.
-                unsafe { copy_elements(dst, src, n, size, &refs) };
+                unsafe { copy_elements(dst, src, n, size, refs) };
             }
             extops::COPY => {
-                let (dst, src) = (self.target(&th.slot(a).clone())?, self.target(&th.slot(b).clone())?);
+                let (dst, src) = (self.target(th.slot(a))?, self.target(th.slot(b))?);
                 let (size, refs) = self.struct_facts(TypeId(i.aux));
                 // SAFETY: both pointers address structs of the type.
-                unsafe { copy_value(dst, src, size, &refs) };
+                unsafe { copy_value(dst, src, size, refs) };
             }
             extops::ZERO => {
-                let dst = self.target(&th.slot(a).clone())?;
+                let dst = self.target(th.slot(a))?;
                 let (size, refs) = self.struct_facts(TypeId(i.aux));
                 // SAFETY: the pointer addresses a struct of the type.
-                unsafe { zero_value(dst, size, &refs) };
+                unsafe { zero_value(dst, size, refs) };
             }
             extops::LDIND => {
-                let p = self.target(&th.slot(b).clone())?;
+                let p = self.target(th.slot(b))?;
                 let st = Store::from_u8(i.aux as u8);
                 // SAFETY: the pointer addresses a value of the storage kind.
                 let old = unsafe { load(p as *const u8, st) };
-                let operand = th.slot(c).clone();
+                let operand = th.slot(c);
                 let result = if i.aux & extops::ATOMIC_XCHG != 0 {
-                    unsafe { store(p as *mut u8, st, &operand) };
+                    unsafe { store(p as *mut u8, st, operand) };
                     old
                 } else if i.aux & extops::ATOMIC_ADD != 0 {
-                    let new = match crate::arith::binary(crate::extops::AOp::Add, &old, &operand) {
+                    let new = match crate::arith::binary(crate::extops::AOp::Add, &old, operand) {
                         Ok(v) => v,
                         Err(e) => return Err(self.arith_err(e)),
                     };
@@ -489,7 +491,7 @@ impl Runtime {
                         _ => old.identity() == comparand.identity(),
                     };
                     if same {
-                        unsafe { store(p as *mut u8, st, &operand) };
+                        unsafe { store(p as *mut u8, st, operand) };
                     }
                     old
                 } else {
@@ -498,10 +500,9 @@ impl Runtime {
                 th.set_slot(a, result);
             }
             extops::STIND => {
-                let p = self.target(&th.slot(a).clone())?;
-                let v = th.slot(b).clone();
+                let p = self.target(th.slot(a))?;
                 // SAFETY: as above.
-                unsafe { store(p as *mut u8, Store::from_u8(i.aux as u8), &v) };
+                unsafe { store(p as *mut u8, Store::from_u8(i.aux as u8), th.slot(b)) };
             }
             extops::ADDR => {
                 let (off, _, from_ptr) = field_parts(i.aux);
@@ -530,7 +531,7 @@ impl Runtime {
                 th.set_slot(a, Value::Ptr(p));
             }
             extops::BOXV => {
-                let src = self.target(&th.slot(b).clone())?;
+                let src = self.target(th.slot(b))?;
                 let t = TypeId(i.aux);
                 if let Some((has_value, value, inner)) = self.nullable_parts(t)? {
                     // SAFETY: `src` holds a `Nullable<T>`.
@@ -542,14 +543,14 @@ impl Runtime {
                     let (size, refs) = self.struct_facts(inner);
                     let g = alloc_object(&self.ts.ty(inner).mt);
                     // SAFETY: the box has room for a `T`; `src + value` holds one.
-                    unsafe { copy_value(payload(&g).body() as usize, src + value, size, &refs) };
+                    unsafe { copy_value(payload(&g).body() as usize, src + value, size, refs) };
                     th.set_slot(a, Value::Obj(g));
                     return Ok(());
                 }
                 let (size, refs) = self.struct_facts(t);
                 let g = alloc_object(&self.ts.ty(t).mt);
                 // SAFETY: the box has room for the struct; `src` holds one.
-                unsafe { copy_value(payload(&g).body() as usize, src, size, &refs) };
+                unsafe { copy_value(payload(&g).body() as usize, src, size, refs) };
                 th.set_slot(a, Value::Obj(g));
             }
             extops::UNBOXV => {
@@ -586,8 +587,10 @@ impl Runtime {
                 th.set_slot(a, Value::Ptr(o.body() as usize));
             }
             extops::RETV => {
-                let src = self.target(&th.slot(b).clone())?;
-                let (size, refs) = self.struct_facts(TypeId(i.aux));
+                let src = self.target(th.slot(b))?;
+                let td = self.ts.ty(TypeId(i.aux));
+                let size = td.obj.size.get() as usize;
+                let refs = td.mt.ref_offsets();
                 let words = size.div_ceil(8).max(1);
                 if self.vt.retbuf.len() < words {
                     self.vt.retbuf.resize(words, 0);
@@ -597,7 +600,7 @@ impl Runtime {
                 // the new references are counted.
                 unsafe {
                     crate::corelib::mem::copy(dst, src, size);
-                    for &o in &refs {
+                    for &o in refs {
                         let w = crate::corelib::mem::read::<usize>(dst + o as usize);
                         if w != 0 {
                             retain_word(w);
@@ -607,11 +610,11 @@ impl Runtime {
                 th.set_slot(a, Value::Ptr(dst));
             }
             extops::TAKE => {
-                let (dst, src) = (self.target(&th.slot(a).clone())?, self.target(&th.slot(b).clone())?);
+                let (dst, src) = (self.target(th.slot(a))?, self.target(th.slot(b))?);
                 let (size, refs) = self.struct_facts(TypeId(i.aux));
                 // SAFETY: `src` holds a struct whose references the buffer owns; they move to `dst`.
                 unsafe {
-                    for &o in &refs {
+                    for &o in refs {
                         let w = crate::corelib::mem::read::<usize>(dst + o as usize);
                         if w != 0 {
                             release_word(w);

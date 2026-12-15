@@ -65,8 +65,52 @@ impl Translator<'_> {
         Ok(())
     }
 
+    // Lower exact framework overloads only. For example, integer Abs must keep
+    // throwing on MinValue, and unsigned Min/Max have different ordering.
+    fn numeric_intrinsic(&mut self, m: MethodId) -> Result<bool> {
+        use SigType::*;
+        let md = self.rt.ts.method(m);
+        if !md.is_static() || !self.rt.ts.is_framework(md.asm) {
+            return Ok(false);
+        }
+        let sig = &md.sig;
+        let (op, kind) = match (&*self.rt.ts.ty(md.owner).name, &*md.name, sig.params.as_slice(), &sig.ret) {
+            ("System.Math" | "System.MathF", "Abs", [R4], R4) => (AOp::Abs, Kind::R4),
+            ("System.Math", "Abs", [R8], R8) => (AOp::Abs, Kind::R8),
+            ("System.Math" | "System.MathF", "Min" | "Max", [x, y], ret) if x == y && x == ret => {
+                let k = match x {
+                    R4 => Kind::R4,
+                    R8 => Kind::R8,
+                    I4 => Kind::I4,
+                    I8 => Kind::I8,
+                    _ => return Ok(false),
+                };
+                (if &*md.name == "Min" { AOp::Min } else { AOp::Max }, k)
+            }
+            ("System.Single", "IsNaN", [R4], Bool) | ("System.Double", "IsNaN", [R8], Bool) => (AOp::IsNaN, Kind::I4),
+            ("System.BitConverter", "SingleToInt32Bits" | "SingleToUInt32Bits", [R4], I4 | U4) => (AOp::ToBits, Kind::I4),
+            ("System.BitConverter", "DoubleToInt64Bits" | "DoubleToUInt64Bits", [R8], I8 | U8) => (AOp::ToBits, Kind::I8),
+            ("System.BitConverter", "Int32BitsToSingle" | "UInt32BitsToSingle", [I4 | U4], R4) => (AOp::FromBits, Kind::R4),
+            ("System.BitConverter", "Int64BitsToDouble" | "UInt64BitsToDouble", [I8 | U8], R8) => (AOp::FromBits, Kind::R8),
+            _ => return Ok(false),
+        };
+        let Some(start) = self.stack.len().checked_sub(sig.params.len()) else { return Ok(false) };
+        if !self.stack[start..].iter().zip(&sig.params).all(|(e, ty)| matches!((e.kind, ty),
+            (Kind::R4, R4) | (Kind::R8, R8) | (Kind::I4, I4 | U4) | (Kind::I8, I8 | U8))) {
+            return Ok(false);
+        }
+        let y = if op.is_unary() { 0 } else { self.pop()?.1 };
+        let x = self.pop()?.1;
+        let dst = self.push_slot(kind)?;
+        self.ext2(extops::ARITH, dst, x, y, op as u32);
+        Ok(true)
+    }
+
     /// Replace the call of `m` when it is an intrinsic; `false` leaves the call to the caller.
     pub(super) fn try_intrinsic(&mut self, m: MethodId) -> Result<bool> {
+        if self.numeric_intrinsic(m)? {
+            return Ok(true);
+        }
         let (owner, name) = {
             let md = self.rt.ts.method(m);
             (self.rt.ts.ty(md.owner).name.clone(), md.name.clone())

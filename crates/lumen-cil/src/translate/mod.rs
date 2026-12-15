@@ -420,6 +420,18 @@ impl<'a> Translator<'a> {
 
     fn ext2(&mut self, op: u8, dst: u8, x: u8, y: u8, aux: u32) {
         let s = self.def_start();
+        // A fixed-size copy can carry its byte count in the unused C operand.
+        // Leave bulk copies and layouts containing managed references to the helper.
+        let y = if matches!(op, extops::COPY | extops::TAKE | extops::ZERO) && aux & (extops::BLOCK | extops::ELEMS) == 0 {
+            let td = self.rt.ts.ty(crate::types::TypeId(aux));
+            if td.obj.layout.get() == 2 && td.mt.ref_offsets().is_empty() {
+                u8::try_from(td.obj.size.get()).unwrap_or(0)
+            } else {
+                0
+            }
+        } else {
+            y
+        };
         self.b.ext(op, dst, x, y);
         self.b.aux(aux);
         self.def_end(s, dst);

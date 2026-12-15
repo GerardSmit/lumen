@@ -27,13 +27,11 @@ use lumen_vm::heap::GcBox;
 
 use crate::extops::{self, conv, AOp, Cond};
 use crate::generics::{GLDSFLD, GLOOKUP, GSTSFLD, GVMTARGET};
-use crate::heap::{payload, Obj};
+use crate::heap::Obj;
 use crate::metadata::{MethodSignature, SigType};
-use crate::objects::{self, field_parts};
 use crate::runtime::Runtime;
-use crate::types::{MethodId, Store};
+use crate::types::MethodId;
 use crate::value::{Value, T_BOOL, T_CELL, T_FUNC, T_I8, T_NULL, T_OBJ, T_R8, T_STR};
-use crate::valuetypes::address;
 
 /// `Lang::JIT` of CIL.
 pub const SPEC: JitSpec = JitSpec {
@@ -93,7 +91,7 @@ pub unsafe extern "C" fn resolve_direct(v: *const u8) -> *const u8 {
     }
 }
 
-/// The `ExtLeaf` of the ops `ext_fast` runs, of the pointer ops of [`pointer_fast`] and of a
+/// The `ExtLeaf` of the ops `ext_fast` runs, and of a
 /// `GLOOKUP` a code variant folded: 0 when it did the op, 1 to leave it to the helper (nothing
 /// changed).
 ///
@@ -113,70 +111,11 @@ pub unsafe extern "C" fn fast_leaf(_lang: *mut u8, proto: *const u8, pc: u32, re
             }
         };
     }
-    if <Runtime as Lang>::ext_fast(&i, regs, p.consts.as_ptr()) || pointer_fast(&i, regs) {
+    if <Runtime as Lang>::ext_fast(&i, regs, p.consts.as_ptr()) {
         0
     } else {
         1
     }
-}
-
-/// The pointer ops `Runtime::exec_value_op` runs, on a non-null address (no exception, no
-/// allocation): `false` declines having changed nothing.
-///
-/// # Safety
-/// `regs` is the frame's register 0 and the operands of `i` are its registers.
-unsafe fn pointer_fast(i: &Insn, regs: *mut Value) -> bool {
-    let r = |k: usize| &*regs.add(k);
-    let v = match i.opcode() {
-        extops::LEA => match r(i.b()) {
-            Value::Ptr(p) => Value::Ptr(*p + i.aux as usize),
-            _ => return false,
-        },
-        extops::LDIND => {
-            let st = Store::from_u8(i.aux as u8);
-            if i.aux & (extops::ATOMIC_XCHG | extops::ATOMIC_ADD | extops::ATOMIC_CAS) != 0 || st == Store::Struct {
-                return false;
-            }
-            match address(r(i.b())) {
-                Some(p) if p != 0 => objects::load(p as *const u8, st),
-                _ => return false,
-            }
-        }
-        extops::STIND => {
-            match address(r(i.a())) {
-                Some(p) if p != 0 => objects::store(p as *mut u8, Store::from_u8(i.aux as u8), r(i.b())),
-                _ => return false,
-            }
-            return true;
-        }
-        extops::ADDR => {
-            let (off, _, from_ptr) = field_parts(i.aux);
-            match r(i.b()) {
-                Value::Obj(g) if !from_ptr => {
-                    let o = payload(g);
-                    if !o.is_managed() {
-                        return false;
-                    }
-                    Value::Ptr(o.at(off) as usize)
-                }
-                v => match address(v) {
-                    Some(p) if p != 0 => Value::Ptr(p + off),
-                    _ => return false,
-                },
-            }
-        }
-        extops::LDELEMA => {
-            let (Value::Obj(g), Some(idx)) = (r(i.b()), r(i.c()).as_integer()) else { return false };
-            let o = payload(g);
-            if !o.is_managed() || idx < 0 || idx as usize >= o.len() {
-                return false;
-            }
-            Value::Ptr(o.body() as usize + idx as usize * o.method_table().component_size())
-        }
-        _ => return false,
-    };
-    *regs.add(i.a()) = v;
-    true
 }
 
 fn i32_arith(op: AOp) -> Option<I32Op> {

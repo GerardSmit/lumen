@@ -384,10 +384,15 @@ impl Translator<'_> {
     /// Push a copy of the struct `t` at the pointer in register `src` (which may be the register
     /// of the slot the copy goes to).
     pub(super) fn push_copy_of(&mut self, src: u8, t: TypeId) -> Result<()> {
-        let w = self.reg(self.w)?;
-        self.b.abc(Op::Move, w, src, 0);
+        let src = if src == self.slot(self.stack.len())? {
+            let w = self.reg(self.w)?;
+            self.b.abc(Op::Move, w, src, 0);
+            w
+        } else {
+            src
+        };
         let dst = self.push_temp(t)?;
-        self.ext2(extops::COPY, dst, w, 0, t.0);
+        self.ext2(extops::COPY, dst, src, 0, t.0);
         Ok(())
     }
 

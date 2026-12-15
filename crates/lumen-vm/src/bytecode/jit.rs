@@ -1531,6 +1531,9 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: 
         return;
     }
     let j = &p.jit;
+    if !L::jit_candidate(p, header) && !j.hint.eager.get() && lang.jit_mode() != JitMode::Eager {
+        return;
+    }
     if j.compiles.get() >= MAX_COMPILES {
         p.tier.fstate.set(FS_DEAD);
         return;

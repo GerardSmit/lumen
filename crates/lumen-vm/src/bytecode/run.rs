@@ -253,8 +253,10 @@ pub(super) unsafe fn ret_move<L: Lang>(
     for i in moved..count {
         *s.add(dst + i) = Default::default();
     }
+    // Most frame slots are numbers, pointers or unused. As for register writes,
+    // avoid dispatching through drop glue for each trivial value on return.
     for i in dst + count..clear_to {
-        *s.add(i) = Default::default();
+        step::put::<L>(s.add(i), Default::default());
     }
     count
 }

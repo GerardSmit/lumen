@@ -24,6 +24,43 @@ fn check(src: &str) {
 }
 
 #[test]
+fn getter_struct_copy_and_numeric_intrinsics() {
+    check(
+        r#"
+using System;
+using System.Threading;
+class Item {
+    public int Count { get; set; }
+    public virtual int Score => Count;
+}
+class Derived : Item { public override int Score => 42; }
+struct Pair {
+    public Item Item;
+    public int Value { get; set; }
+}
+class P {
+    static Pair Copy(Pair p) => p;
+    static int Main() {
+        var a = new Pair { Item = new Derived { Count = 5 }, Value = 9 };
+        var b = Copy(a);
+        a = default;
+        if (b.Value != 9 || b.Item.Count != 5 || b.Item.Score != 42) return 1;
+        try { _ = a.Item.Count; return 2; } catch (NullReferenceException) {}
+        int n = 3;
+        if (Interlocked.Add(ref n, 4) != 7 || n != 7) return 3;
+        float x = BitConverter.UInt32BitsToSingle(0xffc01234u);
+        if (BitConverter.SingleToUInt32Bits(MathF.Min(x, 1)) != 0xffc01234u) return 4;
+        if (Math.Max(uint.MaxValue, 1u) != uint.MaxValue) return 5;
+        try { _ = Math.Abs(int.MinValue); return 6; } catch (OverflowException) {}
+        Console.WriteLine(b.Item.Count);
+        return 0;
+    }
+}
+"#,
+    );
+}
+
+#[test]
 fn int32_operations() {
     check(
         r#"

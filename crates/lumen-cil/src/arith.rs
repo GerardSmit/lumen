@@ -21,7 +21,6 @@ enum Dom {
     I4,
     I8,
     N,
-    R4,
     R8,
 }
 
@@ -31,7 +30,6 @@ fn domain(a: &Value, b: &Value) -> Option<Dom> {
         (I4(_), I4(_)) => Dom::I4,
         (I8(_), I8(_)) => Dom::I8,
         (NInt(_), NInt(_)) | (I4(_), NInt(_)) | (NInt(_), I4(_)) => Dom::N,
-        (R4(_), R4(_)) => Dom::R4,
         (R4(_) | R8(_), R4(_) | R8(_)) => Dom::R8,
         _ => return None,
     })
@@ -42,32 +40,54 @@ fn bits(v: &Value) -> i64 {
     v.as_integer().unwrap_or(0)
 }
 
+// CoreLib propagates NaNs (including their payloads) and orders -0 below +0.
+macro_rules! select_float {
+    ($op:expr, $x:expr, $y:expr) => {{
+        let (x, y) = ($x, $y);
+        let min = $op == AOp::Min;
+        if x.is_nan() || (!y.is_nan() && (if x == y { x.is_sign_negative() == min } else { (x < y) == min })) {
+            x
+        } else {
+            y
+        }
+    }};
+}
+
 /// `op` on two values of one domain.
 pub fn binary(op: AOp, a: &Value, b: &Value) -> R {
     use AOp::*;
+    if let (Value::R4(W(x)), Value::R4(W(y))) = (a, b) {
+        return Ok(Value::r4(match op {
+            Add => x + y,
+            Sub => x - y,
+            Mul => x * y,
+            Div => x / y,
+            Rem => x % y,
+            Min | Max => select_float!(op, *x, *y),
+            _ => return Err(ArithError::Invalid),
+        }));
+    }
+    if let (Min | Max, Value::R8(x), Value::R8(y)) = (op, a, b) {
+        return Ok(Value::R8(select_float!(op, *x, *y)));
+    }
     if matches!(op, Shl | Shr | ShrUn) {
         return shift(op, a, b);
     }
     if let Some(r) = pointer_op(op, a, b) {
         return r;
     }
-    let as_native = |v: &Value| match v {
-        Value::Ptr(p) => Value::NInt(*p as i64),
-        other => other.clone(),
-    };
-    let (a, b) = (&as_native(a), &as_native(b));
+    // Arithmetic borrows its operands. Only pointer coercion needs a temporary.
+    let (left, right);
+    let a = if let Value::Ptr(p) = a { left = Value::NInt(*p as i64); &left } else { a };
+    let b = if let Value::Ptr(p) = b { right = Value::NInt(*p as i64); &right } else { b };
     let dom = domain(a, b).ok_or(ArithError::Invalid)?;
     match dom {
         Dom::I4 => int_op::<32>(op, bits(a), bits(b)).map(|v| Value::i4(v as i32)),
         Dom::I8 => int_op::<64>(op, bits(a), bits(b)).map(Value::I8),
         Dom::N => int_op::<64>(op, bits(a), bits(b)).map(Value::NInt),
-        Dom::R4 => {
-            let (x, y) = (a.as_float().unwrap_or(0.0) as f32, b.as_float().unwrap_or(0.0) as f32);
-            float_op(op, x as f64, y as f64, |x, y| (x as f32 % y as f32) as f64).map(|r| Value::r4(r as f32))
-        }
         Dom::R8 => {
             let (x, y) = (a.as_float().unwrap_or(0.0), b.as_float().unwrap_or(0.0));
-            float_op(op, x, y, |x, y| x % y).map(Value::R8)
+            float_op(op, x, y).map(Value::R8)
         }
     }
 }
@@ -97,13 +117,13 @@ fn pointer_op(op: AOp, a: &Value, b: &Value) -> Option<R> {
     }
 }
 
-fn float_op(op: AOp, x: f64, y: f64, rem: fn(f64, f64) -> f64) -> Result<f64, ArithError> {
+fn float_op(op: AOp, x: f64, y: f64) -> Result<f64, ArithError> {
     Ok(match op {
         AOp::Add => x + y,
         AOp::Sub => x - y,
         AOp::Mul => x * y,
         AOp::Div => x / y,
-        AOp::Rem => rem(x, y),
+        AOp::Rem => x % y,
         _ => return Err(ArithError::Invalid),
     })
 }
@@ -193,7 +213,9 @@ fn int_op<const W: u32>(op: AOp, x: i64, y: i64) -> Result<i64, ArithError> {
             }
             wrap(r as i64)
         }
-        Shl | Shr | ShrUn => return Err(ArithError::Invalid),
+        Min => x.min(y),
+        Max => x.max(y),
+        Abs | IsNaN | ToBits | FromBits | Shl | Shr | ShrUn => return Err(ArithError::Invalid),
     })
 }
 
@@ -223,6 +245,17 @@ fn shift(op: AOp, a: &Value, count: &Value) -> R {
 }
 
 pub fn unary(op: AOp, a: &Value) -> R {
+    match (op, a) {
+        (AOp::Abs, Value::R4(W(x))) => return Ok(Value::r4(x.abs())),
+        (AOp::Abs, Value::R8(x)) => return Ok(Value::R8(x.abs())),
+        (AOp::IsNaN, Value::R4(W(x))) => return Ok(Value::bool(x.is_nan())),
+        (AOp::IsNaN, Value::R8(x)) => return Ok(Value::bool(x.is_nan())),
+        (AOp::ToBits, Value::R4(W(x))) => return Ok(Value::i4(x.to_bits() as i32)),
+        (AOp::ToBits, Value::R8(x)) => return Ok(Value::I8(x.to_bits() as i64)),
+        (AOp::FromBits, Value::I4(W(x))) => return Ok(Value::r4(f32::from_bits(*x as u32))),
+        (AOp::FromBits, Value::I8(x)) => return Ok(Value::R8(f64::from_bits(*x as u64))),
+        _ => {}
+    }
     match a {
         Value::I4(W(x)) => int_op::<32>(op, *x as i64, 0).map(|v| Value::i4(v as i32)),
         Value::I8(x) => int_op::<64>(op, *x, 0).map(Value::I8),
@@ -396,4 +429,38 @@ pub fn compare(c: Cond, a: &Value, b: &Value) -> Result<bool, ArithError> {
             Cond::Ge | Cond::GeUn => o != Less,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intrinsic_min_max_keep_nan_payloads_and_order_zero() {
+        let nan = f32::from_bits(0xffc0_1234);
+        for op in [AOp::Min, AOp::Max] {
+            for (x, y) in [(nan, 2.0), (2.0, nan), (nan, f32::NAN)] {
+                let Value::R4(W(v)) = binary(op, &Value::r4(x), &Value::r4(y)).unwrap() else { panic!() };
+                assert_eq!(v.to_bits(), nan.to_bits());
+            }
+            for (x, y) in [(-0.0, 0.0), (0.0, -0.0)] {
+                let Value::R8(v) = binary(op, &Value::R8(x), &Value::R8(y)).unwrap() else { panic!() };
+                assert_eq!(v.is_sign_negative(), op == AOp::Min);
+            }
+        }
+        assert_eq!(binary(AOp::Min, &Value::i4(-1), &Value::i4(2)).unwrap().as_i4(), Some(-1));
+    }
+
+    #[test]
+    fn bit_conversions_preserve_payloads() {
+        for bits in [0x8000_0000, 0xffc0_4321, 0x7f80_0000, 1u32] {
+            let f = unary(AOp::FromBits, &Value::i4(bits as i32)).unwrap();
+            assert_eq!(unary(AOp::ToBits, &f).unwrap().as_i4(), Some(bits as i32));
+            assert_eq!(unary(AOp::IsNaN, &f).unwrap().as_i4(), Some(f32::from_bits(bits).is_nan() as i32));
+        }
+        let bits = 0xfff8_0000_0000_1234u64 as i64;
+        let f = unary(AOp::FromBits, &Value::I8(bits)).unwrap();
+        assert_eq!(unary(AOp::ToBits, &f).unwrap().as_integer(), Some(bits));
+        assert_eq!(unary(AOp::Abs, &Value::r4(-1.25)).unwrap().as_float(), Some(1.25));
+    }
 }
