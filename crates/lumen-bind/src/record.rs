@@ -17,6 +17,7 @@ use std::borrow::Cow;
 use crate::convert::FromArg;
 use crate::desc::Slot;
 use crate::host::Host;
+use crate::types::RecordDesc;
 use lumen_common::native::NativeError;
 
 /// What a script value is, for declarations that accept several shapes.
@@ -61,6 +62,26 @@ pub trait RecordHost: Host {
     fn field(cx: &Self::Cx<'_>, v: &Self::Value, name: Field, at: Slot) -> Result<Option<Self::Value>, Self::Error>;
     /// A new record with `names[i]` = `values[i]`.
     fn record(ctx: &mut Self::Ctx, names: &[Field], values: &[Self::Value]) -> Result<Self::Value, Self::Error>;
+    /// Field `i` of `desc` (a `#[record]`) of record `v`; the default reads it by name.
+    fn field_at(
+        cx: &Self::Cx<'_>,
+        v: &Self::Value,
+        desc: &'static RecordDesc,
+        i: usize,
+        at: Slot,
+    ) -> Result<Option<Self::Value>, Self::Error> {
+        Self::field(cx, v, desc.fields[i].name, at)
+    }
+    /// A new record of `desc` (a `#[record]`) holding `values` in field order; the default
+    /// builds it with [`RecordHost::record`].
+    fn record_of(
+        ctx: &mut Self::Ctx,
+        desc: &'static RecordDesc,
+        values: &[Self::Value],
+    ) -> Result<Self::Value, Self::Error> {
+        let names: Vec<Field> = desc.fields.iter().map(|f| f.name).collect();
+        Self::record(ctx, &names, values)
+    }
     /// A type error about the argument at `at`, worded like the host's own argument errors.
     fn arg_error(cx: &Self::Cx<'_>, at: Slot, what: &str) -> Self::Error {
         let message = match at.index() {

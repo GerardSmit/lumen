@@ -9,5 +9,7 @@ pub struct Js;
 pub struct Py;
 /// The Luau engine (`lumen-luau`, host name `"luau"`).
 pub struct Luau;
+/// The statically typed Pascal host (host name `"pascal"`).
+pub struct Pascal;
 /// Any other host.
 pub struct Other;

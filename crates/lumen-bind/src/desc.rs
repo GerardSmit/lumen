@@ -1,6 +1,8 @@
 //! The neutral descriptors the macros emit: what a fn, class or module *is*, with no host
 //! vocabulary. Each host derives its own names, arities, signatures and error wording from them.
 
+use crate::types::{Mode, TyOf};
+
 /// How a script-visible parameter may be passed. Hosts without keywords (JS) pass every named
 /// parameter positionally, in declaration order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +30,10 @@ pub struct Param {
     /// `Passed<T>` needs this distinction; ordinary optional/defaulted arguments still treat it
     /// as omitted.
     pub pass_undefined: bool,
+    /// Whether the new value of the parameter is returned to the caller.
+    pub mode: Mode,
+    /// The static type (of `T` for a `Var<T>` / `Out<T>`).
+    pub ty: TyOf,
 }
 
 impl Param {
@@ -176,6 +182,12 @@ pub mod flags {
     /// A static member that receives the class as its receiver (`#[classmethod]`; `This<_>` is
     /// the class).
     pub const CLASS_RECV: u32 = 32;
+    /// An indexed property getter (`#[index_getter]`); to hosts without them a plain method.
+    pub const INDEX_GET: u32 = 64;
+    /// An indexed property setter (`#[index_setter]`).
+    pub const INDEX_SET: u32 = 128;
+    /// The getter is the default property of the class (`#[index_getter(default)]`).
+    pub const INDEX_DEFAULT: u32 = 256;
 }
 
 /// `(host, key, value)` hints from `hint(host(key = "value", flag))`: host-specific tuning the
@@ -217,6 +229,8 @@ pub struct FnDesc {
     pub rust_signature: &'static str,
     /// The unboxed entry (emitted when every parameter and the result is a scalar).
     pub scalar: Option<ScalarEntry>,
+    /// The static type of the result.
+    pub ret: TyOf,
 }
 
 impl FnDesc {
@@ -288,6 +302,8 @@ pub struct ClassDesc {
     pub module: Option<&'static str>,
     pub doc: Option<&'static str>,
     pub flags: u32,
+    /// The class `extends = Base` names.
+    pub base: Option<&'static ClassDesc>,
 }
 
 impl ClassDesc {
@@ -324,7 +340,7 @@ fn exposed(only: &[&str], skip: &[&str], host: &str) -> bool {
     (only.is_empty() || only.contains(&host)) && !skip.contains(&host)
 }
 
-fn fixed(
+pub(crate) fn fixed(
     renames: &[(&'static str, &'static str)],
     explicit: Option<&'static str>,
     host: &str,

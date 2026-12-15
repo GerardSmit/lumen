@@ -3,6 +3,7 @@
 
 mod gen;
 mod parse;
+mod types;
 
 use gen::{names_fields, Role, Spec, B};
 use parse::*;
@@ -23,6 +24,25 @@ pub fn class(attr: TokenStream, item: TokenStream) -> TokenStream {
     match expand_class(attr, item.clone()) {
         Ok(ts) => ts,
         Err((span, msg)) => with_error(item, span, &format!("#[class]: {msg}")),
+    }
+}
+
+/// A fieldless enum exposed as an enumeration to statically typed hosts (and as its integer
+/// ordinal to the others).
+#[proc_macro_attribute]
+pub fn enumeration(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match types::expand_enumeration(attr, item.clone()) {
+        Ok(ts) => ts,
+        Err((span, msg)) => with_error(item, span, &format!("#[enumeration]: {msg}")),
+    }
+}
+
+/// A struct with named fields passed to and from hosts as a record.
+#[proc_macro_attribute]
+pub fn record(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match types::expand_record(attr, item.clone()) {
+        Ok(ts) => ts,
+        Err((span, msg)) => with_error(item, span, &format!("#[record]: {msg}")),
     }
 }
 
@@ -55,7 +75,12 @@ fn owner_of(opts: &Opts) -> String {
 
 /// The hosts lumen-bind knows by name and their `Host::Tag` types; every other host's tag is
 /// `hosts::Other`.
-const HOST_TAGS: &[(&str, &str)] = &[("js", "Js"), ("py", "Py"), ("luau", "Luau")];
+const HOST_TAGS: &[(&str, &str)] = &[
+    ("js", "Js"),
+    ("py", "Py"),
+    ("luau", "Luau"),
+    ("pascal", "Pascal"),
+];
 
 /// For each host tag, whether an item with these `only(..)` / `skip(..)` lists is exposed to it
 /// (`None`: no lists, exposed everywhere).
@@ -272,9 +297,13 @@ fn expand_class(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
         Some(base) => format!("impl<H: {B}::Host> {B}::Inheritance<H> for {ty} where {base}: {B}::Methods<H> {{ fn base_class(ctx: &mut H::Ctx) -> Result<Option<H::Value>, H::Error> {{ {B}::register_class::<{ty}>(); H::class_object::<{base}>(ctx).map(Some) }} fn base_members(out: &mut ::std::vec::Vec<{B}::FnItem<H>>) {{ <{base} as {B}::Methods<H>>::base_members(out); <{base} as {B}::Methods<H>>::members(out); }} }}"),
         None => format!("impl<H: {B}::Host> {B}::Inheritance<H> for {ty} {{ fn base_class(_: &mut H::Ctx) -> Result<Option<H::Value>, H::Error> {{ Ok(None) }} fn base_members(_: &mut ::std::vec::Vec<{B}::FnItem<H>>) {{}} }}"),
     };
+    let base_desc = match opts.get("extends") {
+        Some(base) => format!("::core::option::Option::Some(<{base} as {B}::Class>::DESC)"),
+        None => "::core::option::Option::None".into(),
+    };
     let code = format!(
         "impl {B}::Class for {ty} {{\n\
-           const DESC: &'static {B}::ClassDesc = &{B}::ClassDesc {{ name: {ty:?}, {}, module: {module}, doc: {doc}, flags: {flags} }};\n\
+           const DESC: &'static {B}::ClassDesc = &{B}::ClassDesc {{ name: {ty:?}, {}, module: {module}, doc: {doc}, flags: {flags}, base: {base_desc} }};\n\
            #[allow(unused_imports, unused_variables)]\n\
            fn gc_trace(&self, v: &mut dyn {B}::Visit) {{\n\
              use {B}::__private::{{ViaNone as _, ViaTrace as _}};\n\
@@ -287,6 +316,7 @@ fn expand_class(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
            }}\n\
          {inheritance}}}\n{base_impl}\n\
          impl {B}::Elem for {ty} {{}}\n\
+         impl {B}::Typed for {ty} {{ const TY: {B}::Ty = {B}::Ty::Class(<{ty} as {B}::Class>::DESC); }}\n\
          impl<H: {B}::Host> {B}::IntoRet<H> for {ty} {{\n\
            const MAY_RUN: bool = false;\n\
            #[inline]\n\
@@ -341,6 +371,8 @@ const MEMBER_ATTRS: &[&str] = &[
     "proto",
     "method",
     "skip",
+    "index_getter",
+    "index_setter",
 ];
 
 fn expand_methods(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
@@ -459,6 +491,30 @@ fn expand_methods(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
                     continue;
                 }
                 "method" => {}
+                "index_getter" | "index_setter" => {
+                    if !instance {
+                        return Err((
+                            a.span,
+                            "an indexed property accessor takes `&self`, `&mut self` or a `This<_>` parameter".into(),
+                        ));
+                    }
+                    let getter = a.path == "index_getter";
+                    let mut o = parse_opts(a.args_ts())?;
+                    let default = o.flags.iter().any(|(f, _)| f == "default");
+                    if default && !getter {
+                        return Err((a.span, "only an index getter can be the default".into()));
+                    }
+                    o.flags.retain(|(f, _)| f != "default");
+                    opts.flags.push((
+                        (if getter { "__index_get" } else { "__index_set" }).into(),
+                        a.span,
+                    ));
+                    if default {
+                        opts.flags.push(("__index_default".into(), a.span));
+                    }
+                    opts.extend(o);
+                    continue;
+                }
                 _ => continue,
             }
             opts.extend(parse_opts(a.args_ts())?);
@@ -518,7 +574,7 @@ fn expand_methods(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
         .iter()
         .map(|(shown, name, ty)| {
             format!(
-                "out.push({B}::ConstItem {{ name: {shown:?}, value: |ctx| {B}::__private::constant::<H, {ty}>(ctx, <{self_ty}>::{name}), enumerable: false }});"
+                "out.push({B}::ConstItem {{ name: {shown:?}, value: |ctx| {B}::__private::constant::<H, {ty}>(ctx, <{self_ty}>::{name}), enumerable: false, ty: {B}::__ty!({ty}) }});"
             )
         })
         .collect::<Vec<_>>()
@@ -651,7 +707,7 @@ fn expand_module(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
     for it in split_items(&body_toks) {
         let (attrs, after) = take_attrs(&it, 0);
         let bind = attrs.iter().find(|a| {
-            ["op", "class", "methods", "constant", "init"]
+            ["op", "class", "methods", "constant", "init", "enumeration", "record"]
                 .iter()
                 .any(|n| a.is(n))
         });
@@ -675,7 +731,7 @@ fn expand_module(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
             let sep = if args.trim().is_empty() { "" } else { ", " };
             let new_attr = match kind.as_str() {
                 "op" | "class" => format!("#[{B}::{kind}(__module = {mname:?}{sep}{args})]"),
-                "methods" => format!("#[{B}::methods({args})]"),
+                "methods" | "enumeration" | "record" => format!("#[{B}::{kind}({args})]"),
                 _ => String::new(),
             };
             kept.extend(parse_ts(&new_attr, a.span)?);
@@ -706,6 +762,12 @@ fn expand_module(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
                     "out.classes.push({B}::ClassItem {{ desc: <{name} as {B}::Class>::DESC, object: <H as {B}::Host>::class_object::<{name}> }});"
                 ));
             }
+            "enumeration" | "record" => {
+                let keyword = if kind == "record" { "struct" } else { "enum" };
+                let name = ident_after(keyword)
+                    .ok_or((bind.span, format!("expected `{keyword} Name`")))?;
+                ipushes.push(format!("out.types.push(<{name} as {B}::Typed>::TY);"));
+            }
             "constant" => {
                 let name =
                     ident_after("const").ok_or((bind.span, "expected a `const`".to_string()))?;
@@ -721,7 +783,7 @@ fn expand_module(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
                 let enumerable = o.has("enumerable");
                 ibounds.push(format!("{ty}: {B}::IntoRet<H>"));
                 ipushes.push(format!(
-                    "out.constants.push({B}::ConstItem {{ name: {shown:?}, value: |ctx| {B}::__private::constant::<H, {ty}>(ctx, {name}), enumerable: {enumerable} }});"
+                    "out.constants.push({B}::ConstItem {{ name: {shown:?}, value: |ctx| {B}::__private::constant::<H, {ty}>(ctx, {name}), enumerable: {enumerable}, ty: {B}::__ty!({ty}) }});"
                 ));
             }
             "init" => {

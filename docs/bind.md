@@ -537,6 +537,7 @@ host decides how strict the conversion is:
 | `BigInt` | BigInt, or an integral Number; results are BigInt | `int` | an integral number up to 2^53; a result beyond it is an `overflow` error |
 | `bool` | `true` / `false` only (`TypeError`), unless `coerce` | truthiness | truthiness (only `nil` and `false` are false) |
 | `&str`, `String`, `Cow<str>` | string only, unless `coerce` | `str` only | string, or a number converted to text; must be UTF-8 |
+| `char` | a string of one character (`RangeError` otherwise) | a `str` of one character (`ValueError` otherwise) | a string of one character |
 | `&[u8]`, `Vec<u8>` | `ArrayBuffer`, typed array or `DataView` | any buffer-protocol object | a string (numbers convert) or a `buffer` |
 | `&mut [u8]` | writable `ArrayBuffer`, typed array or `DataView` | writable buffer (`bytearray`, writable `memoryview`) | a `buffer` (a string is immutable) |
 | `Vec<u8>` result | `Uint8Array` | `bytes` | string |
@@ -701,6 +702,228 @@ in Luau and position `3` anywhere are past the ends, so the result is `None`. Ne
   surrogates use the engine's own smuggling, see `lumen_common::smuggle`).
 - Shared byte codecs, formats and big integers live in `lumen-common`; bind them from there
   instead of writing a second implementation per language.
+
+## Static types, enumerations and records
+
+A host for a statically typed language (Pascal) needs to know what every parameter, result and
+constant *is*, and it has names for things the dynamic hosts never see: enumerations, sets of
+them and records. The macros record all of it in the descriptors; JS, Python and Luau convert the
+same declarations through the neutral primitives and ignore the rest. The examples are quoted from
+[`crates/lumen-bind/tests/types.rs`](../crates/lumen-bind/tests/types.rs):
+
+```sh
+cargo test -p lumen-bind --test types
+```
+
+With the `types` cargo feature of `lumen-bind` the macros fill `Param::ty`, `FnDesc::ret`,
+`ConstItem::ty` and the fields of a record with the static type of the Rust type, a
+[`Ty`](../crates/lumen-bind/src/types.rs): `Int` (with its `IntKind`), `Float`, `Bool`, `Str`,
+`Bytes`, `Option`, `List`, `Tuple`, `Class`, `Enum`, `Set`, `Record`, `Void`, and `Any` for a type
+that has no static type (a host's own value type, `Data`, an overload). A `Result<T, E>` has the
+type of `T`; `&T` and `&mut T` that of `T`. Without the feature every type is `Ty::Any`, so a
+build that has no statically typed host pays nothing. `ClassDesc::base` names the class of
+`extends = Base`, and `ModuleItems::types` lists the `#[enumeration]` and `#[record]` declarations
+of a module.
+
+<!-- from: crates/lumen-bind/tests/types.rs -->
+```rust
+let pick = &kinds::pick::DESC;
+assert!(matches!((pick.params[1].ty)(), Ty::Set(e) if e.name == "Color"));
+assert!(matches!((pick.ret)(), Ty::Enum(e) if e.name == "Color"));
+```
+
+`#[enumeration]` declares a fieldless enum whose discriminants are 0 to 255 (a compile-time
+assertion checks it; the type derives `Clone` and `Copy`). A static host shows each value as
+`prefix` plus the variant name, or the `#[name("..")]` of the variant verbatim, and
+`EnumDesc::values` lists the shown names with their ordinals. Every other host converts the enum
+as its integer ordinal through `Host::to_enum` / `Host::from_enum`, and a value that is not an
+ordinal is a value error. An `EnumSet<T>` is a set of the values, one bit per ordinal;
+`Host::to_set` / `Host::from_set` default to a bit mask of the first 64 ordinals.
+
+<!-- from: crates/lumen-bind/tests/types.rs -->
+```rust
+#[enumeration(prefix = "ps")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Align {
+    Left,
+    #[name("psMiddle")]
+    Center,
+    Right = 5,
+}
+```
+
+<!-- from: crates/lumen-bind/tests/types.rs -->
+```rust
+assert_eq!(
+    desc.values,
+    &[("psLeft", 0), ("psMiddle", 1), ("psRight", 5)]
+);
+```
+
+<!-- from: crates/lumen-bind/tests/types.rs -->
+```rust
+#[op]
+pub fn complement(s: EnumSet<Align>) -> EnumSet<Align> {
+    Align::DESC
+        .values
+        .iter()
+        .filter_map(|(_, n)| Align::from_ordinal(*n))
+        .filter(|a| !s.contains(*a))
+        .collect()
+}
+```
+
+<!-- from: crates/lumen-bind/tests/types.rs -->
+```js
+assert(paint.successor(0) === 1);
+assert(paint.complement(1) === 34);
+try { paint.successor(2); assert(false); } catch (e) {
+    assert(e instanceof RangeError && e.message === "2 is not a value of Align");
+}
+```
+
+`#[record]` declares a struct with named fields as a record (`#[name("..")]` on a field gives it
+the name both spellings of `Field` use). It converts on the hosts that implement `RecordHost`
+(JS today), field by field through `RecordHost::field_at` and `RecordHost::record_of`; a field
+the script leaves out converts like a missing argument, so an `Option` field is `None`. Field
+types must be owned types.
+
+<!-- from: crates/lumen-bind/tests/types.rs -->
+```rust
+#[record]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Rect {
+    x: f64,
+    y: f64,
+    #[name("w")]
+    width: f64,
+    height: f64,
+    label: Option<String>,
+}
+
+#[op]
+pub fn grow(r: Rect, by: f64) -> Rect {
+    Rect {
+        width: r.width + by,
+        height: r.height + by,
+        ..r
+    }
+}
+```
+
+<!-- from: crates/lumen-bind/tests/types.rs -->
+```js
+assert(shapes.area({ x: 0, y: 0, w: 3, height: 4 }) === 12);
+const r = shapes.grow({ x: 1, y: 2, w: 3, height: 4, label: "a" }, 1);
+assert(r.x === 1 && r.w === 4 && r.height === 5 && r.label === "a");
+```
+
+A host named `"pascal"` (`hosts::Pascal`) is known by name: `rename(pascal = "..")`, `only(pascal)` and
+`skip(pascal)` work like the other hosts' options.
+
+### Parameters written back: Var and Out
+
+A `&mut Var<T>` parameter is a `var` parameter: it converts from its argument like a `T`, the fn
+changes it, and the new value goes back to the caller. A `&mut Out<T>` parameter is an `out`
+parameter: it starts as `T::default()`, never reads its argument, and is optional when no required
+parameter follows it. Both are positional, count among the named parameters, and are for plain
+functions, methods and static members that are not `async`. `Param::mode` says which a parameter
+is, and `Param::ty` is the type of `T`.
+
+<!-- from: crates/lumen-bind/tests/types.rs -->
+```rust
+let swap = &paint::swap::DESC;
+assert_eq!(swap.params[0].mode, Mode::Var);
+assert_eq!((swap.min_pos, swap.max_pos), (2, 2));
+```
+
+<!-- from: crates/lumen-bind/tests/types.rs -->
+```rust
+#[op]
+pub fn swap(a: &mut Var<i32>, b: &mut Var<i32>) {
+    std::mem::swap(&mut a.0, &mut b.0);
+}
+
+#[op]
+pub fn split(x: f64, whole: &mut Out<i64>, frac: &mut Out<f64>) -> bool {
+    whole.0 = x.trunc() as i64;
+    frac.0 = x.fract();
+    x >= 0.0
+}
+```
+
+After a successful call the thunk converts the result, then each new value, and hands them to
+`Host::ret_vars`. The default makes them one tuple, the result first (none when the fn returns
+`()` or a `Result` of `()`), or the single value itself. A host whose language has `var`
+parameters overrides it and writes the values back into the caller's variables.
+
+<!-- from: crates/lumen-bind/tests/types.rs -->
+```js
+assert(paint.swap(1, 2).join() === "2,1");
+assert(paint.clamp(5, 0, 3) === 3);
+assert(paint.split(2.5).join() === "true,2,0.5");
+assert(paint.split.length === 1);
+```
+
+<!-- from: crates/lumen-bind/tests/types.rs -->
+```python
+import paint
+assert paint.swap(1, 2) == (2, 1)
+assert paint.clamp(5, 0, 3) == 3.0
+assert paint.split(2.5) == (True, 2, 0.5)
+```
+
+### Indexed properties
+
+`#[index_getter]` and `#[index_setter]` mark the methods of a class that read and write `obj[i]`
+(Pascal `obj[i]` on an array property). `#[index_getter(default)]` makes the getter the default
+property of the class. They are ordinary instance methods with `flags::INDEX_GET`,
+`flags::INDEX_SET` and `flags::INDEX_DEFAULT` set, so a host without indexed properties exposes
+them as the methods they are; they take the same options as `#[method]`. The getter takes the
+index (and any further indices), the setter the indices and then the value.
+
+<!-- from: crates/lumen-bind/tests/types.rs -->
+```rust
+#[class]
+pub struct Grid {
+    cells: Vec<f64>,
+}
+
+#[methods]
+impl Grid {
+    #[constructor]
+    fn new(n: usize) -> Grid {
+        Grid {
+            cells: vec![0.0; n],
+        }
+    }
+
+    #[index_getter(default)]
+    fn cell(&self, i: usize) -> f64 {
+        self.cells.get(i).copied().unwrap_or(0.0)
+    }
+
+    #[index_setter]
+    fn put(&mut self, i: usize, v: f64) {
+        if let Some(c) = self.cells.get_mut(i) {
+            *c = v;
+        }
+    }
+}
+```
+
+<!-- from: crates/lumen-bind/tests/types.rs -->
+```js
+const grid = new shapes.Grid(3);
+grid.put(1, 4.5);
+assert(grid.cell(1) === 4.5);
+```
+
+<!-- from: crates/lumen-bind/tests/types.rs -->
+```rust
+assert!(cell.has(flags::INDEX_GET) && cell.has(flags::INDEX_DEFAULT));
+assert!(put.has(flags::INDEX_SET) && !put.has(flags::INDEX_DEFAULT));
+```
 
 ## Classes
 

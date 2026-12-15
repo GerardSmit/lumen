@@ -13,10 +13,16 @@ rust-version.workspace = true
 lumen-common = { path = "../lumen-common" }
 lumen-bind-macros = { path = "macros" }
 
+[features]
+# The macros record each parameter's, result's and constant's static type ([`Ty`]) in the
+# descriptors; without it every type reads as `Ty::Any`.
+types = []
+
 [lints]
 workspace = true
 
 [dev-dependencies]
+lumen-bind = { path = ".", features = ["types"] }
 lumen-js = { path = "../lumen-js", default-features = false, features = ["embed", "compiler"] }
 lumen-py = { path = "../lumen-py" }
 lumen-luau = { path = "../lumen-luau" }

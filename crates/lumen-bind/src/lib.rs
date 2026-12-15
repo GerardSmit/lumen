@@ -162,6 +162,15 @@
 //! `Result<T, E>` with `E` = [`NativeError`] (mapped once per host), `String` or `io::Error`.
 //! A host's own value types (JS `Value`, Python `Obj`) pass through for that host only.
 //!
+//! # Static types
+//! For statically typed hosts the descriptors also carry types ([`Ty`], [`Typed`]; the `types`
+//! cargo feature fills them, else every type is [`Ty::Any`]): `#[enumeration]` on a fieldless
+//! enum ([`Enum`], with [`EnumSet`] for sets of its values), `#[record]` on a struct with named
+//! fields ([`Record`], through [`RecordHost`]), `&mut Var<T>` / `&mut Out<T>` parameters whose
+//! new values go back to the caller ([`Host::ret_vars`]) and `#[index_getter]` /
+//! `#[index_setter]` members ([`flags::INDEX_GET`]). Other hosts see an enumeration as its
+//! integer, `Var` / `Out` as extra results and the index members as plain methods.
+//!
 //! # Porting a hand-written native (Python `crates/lumen-py/src/builtins/*`)
 //!
 //! The user guide, with runnable examples for every host, is [`docs/bind.md`](../../../docs/bind.md);
@@ -229,6 +238,7 @@ pub mod hosts;
 mod callback;
 mod record;
 mod trace;
+mod types;
 mod views;
 
 pub use convert::{
@@ -243,8 +253,11 @@ pub use host::{
     Class, ClassItem, ConstItem, FnItem, Host, Inheritance, IntKind, Make, Methods, Module,
     ModuleItems, Native, SpawnHost, State, StateHost, This,
 };
-pub use lumen_bind_macros::{class, methods, module, op};
+pub use lumen_bind_macros::{class, enumeration, methods, module, op, record};
 pub use record::{Field, Kind, Pod, RecordHost, View, ViewMut, cast_slice, cast_slice_mut};
+pub use types::{
+    Enum, EnumDesc, EnumSet, Mode, Out, Record, RecordDesc, RecordField, Ty, TyOf, Typed, Var,
+};
 pub use lumen_common::bigint::BigInt;
 pub use lumen_common::native::{Data, ErrorKind, NativeError, NativeResult};
 pub use trace::{Trace, Visit};
@@ -293,6 +306,44 @@ pub mod __private {
     }
     impl<T: ?Sized> ViaNoneMut for &mut ProbeMut<'_, T> {}
 
+    /// Autoref probes behind `__ty!`: a type that implements [`Typed`] reports its type, any
+    /// other is [`Ty::Any`].
+    pub struct TyProbe<T: ?Sized>(pub ::core::marker::PhantomData<T>);
+
+    pub trait ViaTy {
+        fn __lumen_ty(&self) -> Ty;
+    }
+    impl<T: Typed + ?Sized> ViaTy for TyProbe<T> {
+        #[inline]
+        fn __lumen_ty(&self) -> Ty {
+            T::TY
+        }
+    }
+    pub trait ViaNoTy {
+        #[inline]
+        fn __lumen_ty(&self) -> Ty {
+            Ty::Any
+        }
+    }
+    impl<T: ?Sized> ViaNoTy for &TyProbe<T> {}
+
+    pub fn any_ty() -> Ty {
+        Ty::Any
+    }
+
+    /// An enumeration argument: the host's integer, checked against the values.
+    pub fn enum_arg<H: Host, T: Enum>(
+        cx: &H::Cx<'_>,
+        v: &H::Value,
+        at: Slot,
+    ) -> Result<T, H::Error> {
+        let n = H::to_enum(cx, v, at, T::DESC)?;
+        u8::try_from(n)
+            .ok()
+            .and_then(T::from_ordinal)
+            .ok_or_else(|| crate::types::not_a_value::<H>(cx, n, T::DESC))
+    }
+
     #[inline(always)]
     pub fn arg<'a, H: Host, T: FromArg<'a, H>>(
         cx: &'a H::Cx<'_>,
@@ -338,4 +389,28 @@ pub mod __private {
     pub fn constant<H: Host, T: IntoRet<H>>(ctx: &mut H::Ctx, v: T) -> Result<H::Value, H::Error> {
         v.into_ret(ctx)
     }
+}
+
+/// The static type of a declared type, as a `TyOf` (descriptors hold it). Not a stable API.
+#[cfg(feature = "types")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __ty {
+    ($t:ty) => {
+        || {
+            #[allow(unused_imports)]
+            use $crate::__private::{ViaNoTy as _, ViaTy as _};
+            (&$crate::__private::TyProbe::<$t>(::core::marker::PhantomData)).__lumen_ty()
+        }
+    };
+}
+
+/// Without the `types` feature every type is [`Ty::Any`].
+#[cfg(not(feature = "types"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __ty {
+    ($t:ty) => {
+        $crate::__private::any_ty
+    };
 }

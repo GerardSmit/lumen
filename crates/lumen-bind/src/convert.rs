@@ -164,6 +164,13 @@ impl<'a, H: Host> FromArg<'a, H> for String {
     }
 }
 
+impl<'a, H: Host> FromArg<'a, H> for char {
+    #[inline]
+    fn from_arg(cx: &'a H::Cx<'_>, v: &'a H::Value, at: Slot) -> Result<Self, H::Error> {
+        H::to_char(cx, v, at)
+    }
+}
+
 impl<'a, H: Host> FromArg<'a, H> for Cow<'a, str> {
     #[inline]
     fn from_arg(cx: &'a H::Cx<'_>, v: &'a H::Value, at: Slot) -> Result<Self, H::Error> {
@@ -448,8 +455,7 @@ impl<H: Host> IntoRet<H> for Cow<'_, str> {
 impl<H: Host> IntoRet<H> for char {
     const MAY_RUN: bool = false;
     fn into_ret(self, ctx: &mut H::Ctx) -> Result<H::Value, H::Error> {
-        let mut b = [0u8; 4];
-        Ok(H::from_str(ctx, self.encode_utf8(&mut b)))
+        Ok(H::from_char(ctx, self))
     }
 }
 

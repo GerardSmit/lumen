@@ -4,7 +4,7 @@
 use crate::parse::*;
 
 pub const B: &str = "::lumen_bind";
-const P: &str = "::lumen_bind::__private";
+pub const P: &str = "::lumen_bind::__private";
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Role {
@@ -74,6 +74,12 @@ enum Use {
         idx: usize,
         default: Option<String>,
     },
+    /// `&mut Var<T>` / `&mut Out<T>`: a named parameter whose new value is returned.
+    Var {
+        idx: usize,
+        inner: Vec<proc_macro::TokenTree>,
+        out: bool,
+    },
     Rest,
     Kw,
 }
@@ -97,6 +103,9 @@ fn scalar_kind(ts: &str) -> Option<&'static str> {
 /// Converted after the plain arguments: byte slices and class borrows (so nothing that may run
 /// script code follows a borrow).
 fn is_late(ts: &str) -> bool {
+    if is_var(ts) {
+        return false;
+    }
     let t = ts
         .strip_prefix("Option<")
         .and_then(|t| t.strip_suffix('>'))
@@ -118,7 +127,12 @@ const PRIMITIVES: &[&str] = &[
     "u128", "bool", "char", "&str",
 ];
 
-fn opt_str(o: Option<&str>) -> String {
+/// `&mut Var<T>` or `&mut Out<T>`.
+fn is_var(ts: &str) -> bool {
+    ts.starts_with("&mut ") && matches!(base_name(ts), "Var" | "Out")
+}
+
+pub fn opt_str(o: Option<&str>) -> String {
     match o {
         Some(s) => format!("::core::option::Option::Some({s:?})"),
         None => "::core::option::Option::None".into(),
@@ -132,6 +146,20 @@ fn str_list(v: &[String]) -> String {
             .map(|s| format!("{s:?}"))
             .collect::<Vec<_>>()
             .join(", ")
+    )
+}
+
+/// `explicit: .., renames: &[..]` of a declaration that only has names.
+pub fn naming_fields(opts: &Opts) -> String {
+    let renames = opts
+        .map("rename")
+        .iter()
+        .map(|(h, n)| format!("({h:?}, {n:?})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "explicit: {}, renames: &[{renames}]",
+        opt_str(opts.get("name"))
     )
 }
 
@@ -202,6 +230,29 @@ pub fn gen(s: &Spec) -> Res<String> {
             uses.push(Use::This(inner));
             continue;
         }
+        let var = if is_var(&p.ts) {
+            let out = base_name(&p.ts) == "Out";
+            let inner = generic_inner(&p.ty)
+                .ok_or((p.span, "expected `&mut Var<T>` or `&mut Out<T>`".to_string()))?;
+            if !matches!(s.role, Role::Function | Role::Method | Role::Static) || is_async {
+                return Err((
+                    p.span,
+                    "`Var` and `Out` parameters belong to plain, non-async functions, methods and static members".into(),
+                ));
+            }
+            if attr_names
+                .iter()
+                .any(|n| matches!(*n, "kw" | "kwonly" | "varargs" | "varkw" | "default"))
+            {
+                return Err((
+                    p.span,
+                    "a `Var` / `Out` parameter is positional and has no default".into(),
+                ));
+            }
+            Some((inner, out))
+        } else {
+            None
+        };
         let kind = if attr_names.contains(&"varargs") {
             Kind::VarArgs
         } else if attr_names.contains(&"varkw") {
@@ -222,10 +273,17 @@ pub fn gen(s: &Spec) -> Res<String> {
             Kind::VarArgs => uses.push(Use::Rest),
             Kind::VarKw => uses.push(Use::Kw),
             _ => {
-                uses.push(Use::Arg {
-                    idx: named.len(),
-                    default,
-                });
+                match var {
+                    Some((inner, out)) => uses.push(Use::Var {
+                        idx: named.len(),
+                        inner,
+                        out,
+                    }),
+                    None => uses.push(Use::Arg {
+                        idx: named.len(),
+                        default,
+                    }),
+                }
                 named.push((k, kind));
             }
         }
@@ -291,18 +349,26 @@ pub fn gen(s: &Spec) -> Res<String> {
         }
         _ => {}
     }
+    if s.opts.has("__index_get") && named.is_empty() {
+        return Err((span, "an indexed property getter takes the index".into()));
+    }
+    if s.opts.has("__index_set") && named.len() < 2 {
+        return Err((span, "an indexed property setter takes the index and the value".into()));
+    }
 
     // Optional parameters: a default, or an `Option<T>` / `Passed<T>` / `Lenient<T>` (missing
-    // becomes `T::default()`) with nothing required after it among the positional ones (a
-    // keyword-only one is always optional).
+    // becomes `T::default()`) / `&mut Out<T>` with nothing required after it among the
+    // positional ones (a keyword-only one is always optional).
     let is_option = |k: usize| {
         matches!(
             base_name(&sig.params[k].ts),
             "Option" | "Passed" | "Lenient"
-        )
+        ) || matches!(uses[k], Use::Var { out: true, .. })
     };
     let none_text = |k: usize| {
-        if matches!(base_name(&sig.params[k].ts), "Passed" | "Lenient") {
+        if matches!(base_name(&sig.params[k].ts), "Passed" | "Lenient")
+            || matches!(uses[k], Use::Var { .. })
+        {
             "<unrepresentable>"
         } else {
             "None"
@@ -348,6 +414,7 @@ pub fn gen(s: &Spec) -> Res<String> {
 
     // The descriptor.
     let mut params_src = Vec::new();
+    let mut params_sig = Vec::new();
     for (k, p) in sig.params.iter().enumerate() {
         let (kind, default) = match &uses[k] {
             Use::Arg { idx, .. } => {
@@ -358,6 +425,7 @@ pub fn gen(s: &Spec) -> Res<String> {
                 };
                 (kind, default_text[*idx].clone())
             }
+            Use::Var { idx, .. } => ("PosOnly", default_text[*idx].clone()),
             Use::Rest => ("VarArgs", None),
             Use::Kw => ("VarKw", None),
             _ => continue,
@@ -373,11 +441,22 @@ pub fn gen(s: &Spec) -> Res<String> {
                 .trim_start_matches('_')
                 .to_string()
         });
-        params_src.push(format!(
-            "{B}::Param {{ name: {:?}, kind: {B}::ParamKind::{kind}, default: {}, pass_undefined: {} }}",
+        let base = format!(
+            "name: {:?}, kind: {B}::ParamKind::{kind}, default: {}, pass_undefined: {}",
             pname,
             opt_str(default.as_deref()),
             base_name(&p.ts) == "Passed"
+        );
+        let (mode, ty_src) = match &uses[k] {
+            Use::Var { inner, out, .. } => (
+                if *out { "Out" } else { "Var" },
+                render(inner, self_ty, Lt::Named("'static")),
+            ),
+            _ => ("Value", render(&p.ty, self_ty, Lt::Named("'static"))),
+        };
+        params_sig.push(format!("{B}::Param {{ {base} }}"));
+        params_src.push(format!(
+            "{B}::Param {{ {base}, mode: {B}::Mode::{mode}, ty: {B}::__ty!({ty_src}) }}"
         ));
     }
     let mut flags = Vec::new();
@@ -398,6 +477,15 @@ pub fn gen(s: &Spec) -> Res<String> {
     }
     if s.opts.has("__classmethod") {
         flags.push(format!("{B}::flags::CLASS_RECV"));
+    }
+    if s.opts.has("__index_get") {
+        flags.push(format!("{B}::flags::INDEX_GET"));
+    }
+    if s.opts.has("__index_set") {
+        flags.push(format!("{B}::flags::INDEX_SET"));
+    }
+    if s.opts.has("__index_default") {
+        flags.push(format!("{B}::flags::INDEX_DEFAULT"));
     }
     let flags = if flags.is_empty() {
         "0".to_string()
@@ -420,6 +508,24 @@ pub fn gen(s: &Spec) -> Res<String> {
         .as_ref()
         .map(|r| render(r, self_ty, Lt::Named("'a")))
         .unwrap_or_else(|| "()".into());
+    let ret_static = sig
+        .ret
+        .as_ref()
+        .map(|r| render(r, self_ty, Lt::Named("'static")))
+        .unwrap_or_else(|| "()".into());
+    // Whether the fn returns nothing: `()` or a `Result` of `()`.
+    let unit_ret = match &sig.ret {
+        None => true,
+        Some(r) => {
+            ret_ts == "()"
+                || (matches!(base_name(&ret_ts), "Result" | "NativeResult")
+                    && generic_inner(r).is_some_and(|g| {
+                        split_commas(&g)
+                            .first()
+                            .is_some_and(|first| type_str(first) == "()")
+                    }))
+        }
+    };
 
     // The unboxed entry.
     let mut items = String::new();
@@ -478,7 +584,7 @@ pub fn gen(s: &Spec) -> Res<String> {
         flags,
         min_pos,
         max_pos,
-        params_src.join(","),
+        params_sig.join(","),
         sig.params
             .iter()
             .map(|p| p.ts.as_str())
@@ -488,7 +594,8 @@ pub fn gen(s: &Spec) -> Res<String> {
     );
     items.push_str(&format!(
         "pub static {}: {B}::FnDesc = {B}::FnDesc {{ name: {:?}, {}, owner: {}, role: {}, doc: {}, params: &[{}], \
-         max_pos: {max_pos}, min_pos: {min_pos}, flags: {flags}, rust_signature: {rust_signature:?}, scalar: {scalar} }};\n",
+         max_pos: {max_pos}, min_pos: {min_pos}, flags: {flags}, rust_signature: {rust_signature:?}, scalar: {scalar}, \
+         ret: {B}::__ty!({ret_static}) }};\n",
         s.desc,
         sig.name.strip_prefix("r#").unwrap_or(&sig.name),
         names_fields(s.opts),
@@ -571,8 +678,13 @@ pub fn gen(s: &Spec) -> Res<String> {
                             .iter()
                             .zip(&uses[k + 1..])
                             .any(|(q, u)| {
-                                matches!(u, Use::Arg { .. } | Use::Rest | Use::Kw)
-                                    && !is_late(&q.ts)
+                                matches!(
+                                    u,
+                                    Use::Arg { .. }
+                                        | Use::Var { out: false, .. }
+                                        | Use::Rest
+                                        | Use::Kw
+                                ) && !is_late(&q.ts)
                             });
                     if later_early {
                         conv_early.push_str(&format!(
@@ -583,6 +695,26 @@ pub fn gen(s: &Spec) -> Res<String> {
                     conv_early.push_str(&code);
                 }
                 call_args.push(format!("__a{k}"));
+            }
+            Use::Var { idx, inner, out } => {
+                let inner_infer = render(inner, self_ty, Lt::Infer);
+                let inner_a = render(inner, self_ty, Lt::Named("'a"));
+                if *out {
+                    bounds.push(format!(
+                        "for<'a> {inner_a}: {B}::IntoRet<H> + ::core::default::Default"
+                    ));
+                    conv_early.push_str(&format!(
+                        "let mut __a{k}: {B}::Out<{inner_infer}> = {B}::Out(::core::default::Default::default());\n"
+                    ));
+                } else {
+                    bounds.push(format!(
+                        "for<'a> {inner_a}: {B}::FromArg<'a, H> + {B}::IntoRet<H>"
+                    ));
+                    conv_early.push_str(&format!(
+                        "let mut __a{k}: {B}::Var<{inner_infer}> = {B}::Var({P}::arg::<H, {inner_infer}>(__cx, __s{idx}, {B}::Slot::arg({idx}))?);\n"
+                    ));
+                }
+                call_args.push(format!("&mut __a{k}"));
             }
             Use::Rest => {
                 bounds.push(format!("for<'a> {ty_a}: {B}::FromRest<'a, H>"));
@@ -650,11 +782,6 @@ pub fn gen(s: &Spec) -> Res<String> {
     };
     let tail = if is_async {
         bounds.push(format!("H: {B}::SpawnHost"));
-        let ret_static = sig
-            .ret
-            .as_ref()
-            .map(|r| render(r, self_ty, Lt::Named("'static")))
-            .unwrap_or_else(|| "()".into());
         bounds.push(format!(
             "{ret_static}: {B}::IntoRet<H> + ::core::marker::Send + 'static"
         ));
@@ -678,7 +805,35 @@ pub fn gen(s: &Spec) -> Res<String> {
             }
             _ => {
                 bounds.push(format!("for<'a> {ret_named}: {B}::IntoRet<H>"));
-                format!("let __r = {call};\nH::ret(__cx, __r)\n")
+                let vars: Vec<(usize, usize)> = uses
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(k, u)| match u {
+                        Use::Var { idx, .. } => Some((k, *idx)),
+                        _ => None,
+                    })
+                    .collect();
+                if vars.is_empty() {
+                    format!("let __r = {call};\nH::ret(__cx, __r)\n")
+                } else {
+                    let mut t = format!("let __r = {call};\nlet __r = H::ret(__cx, __r)?;\n");
+                    for (n, (k, _)) in vars.iter().enumerate() {
+                        t.push_str(&format!("let __v{n} = H::ret(__cx, __a{k}.0)?;\n"));
+                    }
+                    let pairs = vars
+                        .iter()
+                        .enumerate()
+                        .map(|(n, (_, idx))| format!("({idx}u32, __v{n})"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let ret = if unit_ret {
+                        "::core::option::Option::None"
+                    } else {
+                        "::core::option::Option::Some(__r)"
+                    };
+                    t.push_str(&format!("H::ret_vars(__cx, {ret}, [{pairs}])\n"));
+                    t
+                }
             }
         }
     };

@@ -4,6 +4,7 @@
 
 use crate::convert::{FromArg, IntoRet, NextRet};
 use crate::desc::{ClassDesc, FnDesc, ModuleDesc, Slot};
+use crate::types::{EnumDesc, Ty, TyOf};
 use lumen_common::bigint::BigInt;
 use lumen_common::native::NativeError;
 
@@ -101,6 +102,25 @@ pub trait Host: Sized + 'static {
     fn ret<R: IntoRet<Self>>(cx: &Self::Cx<'_>, r: R) -> Result<Self::Value, Self::Error>;
     /// Converts the result of a `next` protocol method.
     fn ret_next<R: NextRet<Self>>(cx: &Self::Cx<'_>, r: R) -> Result<Self::Value, Self::Error>;
+    /// The result of a call with `Var` / `Out` parameters: `ret` is the converted result of the
+    /// fn (`None` when it returns nothing) and `vars` the new value of each such parameter, with
+    /// its index among the named parameters. The default is `ret` followed by the new values as
+    /// a tuple, or the single value itself.
+    fn ret_vars<const N: usize>(
+        cx: &Self::Cx<'_>,
+        ret: Option<Self::Value>,
+        vars: [(u32, Self::Value); N],
+    ) -> Result<Self::Value, Self::Error> {
+        let mut items: Vec<Self::Value> = ret
+            .into_iter()
+            .chain(vars.into_iter().map(|(_, v)| v))
+            .collect();
+        Ok(match items.len() {
+            0 => Self::with_ctx(cx, |ctx| Self::unit(ctx)),
+            1 => items.remove(0),
+            _ => Self::with_ctx(cx, |ctx| Self::from_tuple(ctx, items)),
+        })
+    }
     /// Finishes a constructor: the instance holding `value`.
     fn construct<T: Class>(cx: &Self::Cx<'_>, value: T) -> Result<Self::Value, Self::Error>;
 
@@ -121,6 +141,41 @@ pub trait Host: Sized + 'static {
     #[inline]
     fn to_index(cx: &Self::Cx<'_>, v: &Self::Value, at: Slot) -> Result<crate::Index, Self::Error> {
         Self::to_int(cx, v, at, IntKind::new(64, true, false)).map(|n| crate::Index(n as i64))
+    }
+    /// A single character; the default takes a string of one character.
+    #[inline]
+    fn to_char(cx: &Self::Cx<'_>, v: &Self::Value, at: Slot) -> Result<char, Self::Error> {
+        let mut chars = Self::to_str(cx, v, at)?.chars();
+        match (chars.next(), chars.next()) {
+            (Some(c), None) => Ok(c),
+            _ => Err(Self::with_ctx(cx, |ctx| {
+                Self::error(ctx, NativeError::value_error("a string of one character is expected"))
+            })),
+        }
+    }
+    /// The ordinal an enumeration argument carries; the library then checks it against the
+    /// enumeration's values. The default reads an `i32`.
+    #[inline]
+    fn to_enum(
+        cx: &Self::Cx<'_>,
+        v: &Self::Value,
+        at: Slot,
+        desc: &'static EnumDesc,
+    ) -> Result<i128, Self::Error> {
+        let _ = desc;
+        Self::to_int(cx, v, at, IntKind::new(32, true, false))
+    }
+    /// The bit set of a set argument (one bit per ordinal; the library checks every bit against
+    /// the enumeration's values). The default reads a bit mask integer, the first word only.
+    #[inline]
+    fn to_set(
+        cx: &Self::Cx<'_>,
+        v: &Self::Value,
+        at: Slot,
+        desc: &'static EnumDesc,
+    ) -> Result<[u64; 4], Self::Error> {
+        let _ = desc;
+        Self::to_int(cx, v, at, IntKind::new(64, false, false)).map(|n| [n as u64, 0, 0, 0])
     }
     fn to_bigint(cx: &Self::Cx<'_>, v: &Self::Value, at: Slot) -> Result<BigInt, Self::Error>;
     fn to_bool(cx: &Self::Cx<'_>, v: &Self::Value, at: Slot) -> Result<bool, Self::Error>;
@@ -201,10 +256,35 @@ pub trait Host: Sized + 'static {
     fn from_index(ctx: &mut Self::Ctx, i: crate::Index) -> Result<Self::Value, Self::Error> {
         Self::from_int(ctx, i.0 as i128)
     }
+    /// An enumeration result; the default is its ordinal as an integer.
+    #[inline]
+    fn from_enum(
+        ctx: &mut Self::Ctx,
+        ordinal: u8,
+        desc: &'static EnumDesc,
+    ) -> Result<Self::Value, Self::Error> {
+        let _ = desc;
+        Self::from_int(ctx, i128::from(ordinal))
+    }
+    /// A set result; the default is the bit mask of the first word as an integer.
+    #[inline]
+    fn from_set(
+        ctx: &mut Self::Ctx,
+        bits: [u64; 4],
+        desc: &'static EnumDesc,
+    ) -> Result<Self::Value, Self::Error> {
+        let _ = desc;
+        Self::from_int(ctx, i128::from(bits[0]))
+    }
     /// An error where the host cannot represent `n` exactly.
     fn from_bigint(ctx: &mut Self::Ctx, n: BigInt) -> Result<Self::Value, Self::Error>;
     fn from_str(ctx: &mut Self::Ctx, s: &str) -> Self::Value;
     fn from_string(ctx: &mut Self::Ctx, s: String) -> Self::Value;
+    /// A single character; the default is a string.
+    #[inline]
+    fn from_char(ctx: &mut Self::Ctx, c: char) -> Self::Value {
+        Self::from_str(ctx, c.encode_utf8(&mut [0; 4]))
+    }
     /// Owned bytes (adopted, not copied, where the host can).
     fn from_bytes(ctx: &mut Self::Ctx, b: Vec<u8>) -> Self::Value;
     fn from_list(ctx: &mut Self::Ctx, items: Vec<Self::Value>) -> Self::Value;
@@ -355,6 +435,8 @@ pub struct ConstItem<H: Host> {
     /// `#[constant(.., enumerable)]` on a module constant: the property is enumerable
     /// (Web IDL attributes of the global object). Class constants ignore it.
     pub enumerable: bool,
+    /// The static type of the value.
+    pub ty: TyOf,
 }
 
 /// Everything a module declares.
@@ -362,6 +444,8 @@ pub struct ModuleItems<H: Host> {
     pub functions: Vec<FnItem<H>>,
     pub classes: Vec<ClassItem<H>>,
     pub constants: Vec<ConstItem<H>>,
+    /// The `#[enumeration]` and `#[record]` declarations.
+    pub types: Vec<Ty>,
     /// `#[init]`: runs last, with the module object.
     pub init: Option<fn(&mut H::Ctx, &H::Value) -> Result<(), H::Error>>,
 }
@@ -372,6 +456,7 @@ impl<H: Host> Default for ModuleItems<H> {
             functions: Vec::new(),
             classes: Vec::new(),
             constants: Vec::new(),
+            types: Vec::new(),
             init: None,
         }
     }
