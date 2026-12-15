@@ -49,10 +49,51 @@ pub type NativeEntry = fn(&mut Runtime, &[Value]) -> Result<Value, Value>;
 /// translates it and retries.
 pub struct MethodFn {
     pub method: MethodId,
-    pub closure: OnceCell<Closure<Runtime>>,
+    closure: OnceCell<Closure<Runtime>>,
+    /// The version calls run once the method is hot (`Lang::set_better`).
+    better: OnceCell<Closure<Runtime>>,
+    /// The closure calls run: one of the two above, or null before the method is translated.
+    run: Cell<*const Closure<Runtime>>,
     /// An async method's own body (as its async callers run it) rather than its Task-returning
     /// entry (`async_rt`).
     pub body: bool,
+}
+
+impl MethodFn {
+    pub fn new(method: MethodId, body: bool) -> Self {
+        MethodFn { method, closure: OnceCell::new(), better: OnceCell::new(), run: Cell::new(std::ptr::null()), body }
+    }
+
+    /// The closure calls run, once the method is translated.
+    #[inline(always)]
+    pub fn closure(&self) -> Option<&Closure<Runtime>> {
+        // SAFETY: null, or a set cell of this object: those never change until `clear`, which
+        // needs the object exclusively. The object does not move.
+        unsafe { self.run.get().as_ref() }
+    }
+
+    pub fn set_closure(&self, c: Closure<Runtime>) {
+        if self.closure.set(c).is_ok() {
+            self.run.set(self.closure.get().map_or(std::ptr::null(), |c| c));
+        }
+    }
+
+    /// Calls run `c` from now on; frames already running keep their closure.
+    pub fn set_better(&self, c: Closure<Runtime>) {
+        if self.better.set(c).is_ok() {
+            self.run.set(self.better.get().map_or(std::ptr::null(), |c| c));
+        }
+    }
+
+    fn closures(&self) -> impl Iterator<Item = &Closure<Runtime>> {
+        self.closure.get().into_iter().chain(self.better.get())
+    }
+
+    fn clear(&mut self) {
+        self.run.set(std::ptr::null());
+        self.closure.take();
+        self.better.take();
+    }
 }
 
 pub struct NativeFn {
@@ -372,7 +413,7 @@ unsafe impl GcPayload for Obj {
         if self.mt.is_null() {
             match self.data() {
                 ObjData::Method(m) => {
-                    if let Some(c) = m.closure.get() {
+                    for c in m.closures() {
                         c.upvals.iter().for_each(|x| val(x, v));
                         c.proto.consts.iter().for_each(|x| val(x, v));
                     }
@@ -393,7 +434,7 @@ unsafe impl GcPayload for Obj {
     fn clear(&mut self) {
         if self.mt.is_null() {
             match self.data_mut() {
-                ObjData::Method(m) => drop(m.closure.take()),
+                ObjData::Method(m) => m.clear(),
                 ObjData::Native(_) => {}
                 ObjData::Op(f) => *f = Rc::new(|_, _| Ok(Value::Null)),
                 ObjData::Cell(x) => *x = Value::Null,

@@ -587,7 +587,23 @@ fn to_twin<L: Lang>(lang: &mut L, th: &mut Thread<L>, i: usize, remap: bool) -> 
 #[inline(never)]
 pub(super) fn enter_twin<L: Lang>(lang: &mut L, th: &mut Thread<L>) {
     let i = th.frames.len() - 1;
-    to_twin(lang, th, i, false);
+    // A spliced prototype's twin is its original, which can have a twin of its own.
+    while to_twin(lang, th, i, false) {}
+}
+
+/// A function whose code `p` runs in place was patched or trapped: calls of `p` run the
+/// prototype it was made from, which calls that function.
+pub(super) fn leave_spliced<L: Lang>(p: &Proto<L>) {
+    let Some(proto) = p.splice.origin() else { return };
+    *p.debug.twin.borrow_mut() = Some(Rc::new(Twin { proto, map: Box::default() }));
+    trap(p);
+}
+
+/// Undo [`leave_spliced`] once none of `p`'s functions is locked.
+pub(super) fn resume_spliced<L: Lang>(p: &Proto<L>) {
+    if p.debug.trapped() && p.functions().all(|f| !f.debug.locked()) {
+        untrap(p);
+    }
 }
 
 /// Move the frames this loop owns (from its stop frame; the innermost only when `inner`, the

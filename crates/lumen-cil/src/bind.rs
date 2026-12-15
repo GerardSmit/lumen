@@ -52,17 +52,61 @@ enum Ret {
     R4,
 }
 
-fn ret_of(signature: &str) -> Ret {
-    let ret = signature.rsplit("->").next().unwrap_or("").trim();
-    let ret = ret.strip_prefix("Result<").unwrap_or(ret);
-    let ret = ret.split([',', '>']).next().unwrap_or("").trim();
-    match ret {
-        "i64" | "u64" => Ret::I8,
-        "isize" | "usize" => Ret::NInt,
-        "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "bool" => Ret::I4,
-        "f32" => Ret::R4,
-        _ => Ret::Keep,
+/// The [`Ret`] of a Rust signature `(..) -> T` or `(..) -> Result<T, E>`. Constant, so that a call
+/// does not look at the text.
+const fn ret_of(signature: &str) -> Ret {
+    let s = signature.as_bytes();
+    let mut at = s.len();
+    while at >= 2 && !(s[at - 2] == b'-' && s[at - 1] == b'>') {
+        at -= 1;
     }
+    if at < 2 {
+        at = 0;
+    }
+    while at < s.len() && s[at] == b' ' {
+        at += 1;
+    }
+    if starts(s, at, b"Result<") {
+        at += b"Result<".len();
+    }
+    while at < s.len() && s[at] == b' ' {
+        at += 1;
+    }
+    const NAMES: [(&[u8], Ret); 12] = [
+        (b"i64", Ret::I8),
+        (b"u64", Ret::I8),
+        (b"isize", Ret::NInt),
+        (b"usize", Ret::NInt),
+        (b"i8", Ret::I4),
+        (b"u8", Ret::I4),
+        (b"i16", Ret::I4),
+        (b"u16", Ret::I4),
+        (b"i32", Ret::I4),
+        (b"u32", Ret::I4),
+        (b"bool", Ret::I4),
+        (b"f32", Ret::R4),
+    ];
+    let mut k = 0;
+    while k < NAMES.len() {
+        let (name, ret) = NAMES[k];
+        let end = at + name.len();
+        if starts(s, at, name) && (end == s.len() || matches!(s[end], b' ' | b',' | b'>')) {
+            return ret;
+        }
+        k += 1;
+    }
+    Ret::Keep
+}
+
+const fn starts(s: &[u8], at: usize, with: &[u8]) -> bool {
+    let mut k = 0;
+    while k < with.len() {
+        if at + k >= s.len() || s[at + k] != with[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
 }
 
 fn widen(v: Value, ret: Ret) -> Value {
@@ -79,7 +123,7 @@ fn widen(v: Value, ret: Ret) -> Value {
 fn thunk<N: Native<Cil>>(rt: &mut Runtime, args: &[Value]) -> R<Value> {
     let cx = Cx { rt, args, desc: N::DESC };
     let v = N::call(&cx)?;
-    Ok(widen(v, ret_of(N::DESC.rust_signature)))
+    Ok(widen(v, const { ret_of(N::DESC.rust_signature) }))
 }
 
 /// The managed exception a native raises, as the runtime represents thrown values.

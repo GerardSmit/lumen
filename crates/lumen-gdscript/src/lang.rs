@@ -795,7 +795,7 @@ impl Lang for Runtime {
         call: Some(CallSpec { tag: T_FUNC, kind: Some((kind_offset, 1)), closure: closure_offset }),
         int_tag: Some(2),
         num_ints: false,
-        int_div: Some(IntDivSpec { div: ArithOp::Div, round: IntRound::Trunc }),
+        int_div: Some(IntDivSpec { div: ArithOp::Div, round: IntRound::Trunc, checked_rem: false }),
         float_mod: None,
         vector: None,
     });

@@ -41,27 +41,28 @@ impl Translator<'_> {
 
     /// `ptr + n * size` (or `-`), `n` a register of integer kind.
     fn scaled_offset(&mut self, size: u32, op: AOp) -> Result<()> {
-        let (_eo, off) = self.pop()?;
-        let (_ep, p) = self.pop()?;
+        let (eo, off) = self.pop()?;
+        let (ep, p) = self.pop()?;
+        let distance = eo.kind;
         let (w, w2) = (self.reg(self.w)?, self.reg(self.w + 1)?);
         self.max_window = self.max_window.max(2);
         let off = if size == 1 {
             off
         } else {
             self.load_const(w, format!("i4:{size}"), Value::i4(size as i32));
-            self.ext2(extops::ARITH, w2, off, w, AOp::Mul as u32);
+            self.ext2(extops::ARITH, w2, off, w, extops::with_kinds(AOp::Mul as u32, distance.tag(), Kind::I4.tag()));
             w2
         };
         let dst = self.push_slot(Kind::Ptr)?;
-        self.ext2(extops::ARITH, dst, p, off, op as u32);
+        self.ext2(extops::ARITH, dst, p, off, extops::with_kinds(op as u32, ep.kind.tag(), distance.tag()));
         Ok(())
     }
 
     pub(super) fn compare_top(&mut self, c: Cond) -> Result<()> {
-        let (_ey, y) = self.pop()?;
-        let (_ex, x) = self.pop()?;
+        let (ey, y) = self.pop()?;
+        let (ex, x) = self.pop()?;
         let dst = self.push_slot(Kind::I4)?;
-        self.ext2(extops::CMP, dst, x, y, c as u32);
+        self.ext2(extops::CMP, dst, x, y, extops::with_kinds(c as u32, ex.kind.tag(), ey.kind.tag()));
         Ok(())
     }
 
@@ -74,6 +75,7 @@ impl Translator<'_> {
             return Ok(false);
         }
         let sig = &md.sig;
+        let mut math = 0;
         let (op, kind) = match (&*self.rt.ts.ty(md.owner).name, &*md.name, sig.params.as_slice(), &sig.ret) {
             ("System.Math" | "System.MathF", "Abs", [R4], R4) => (AOp::Abs, Kind::R4),
             ("System.Math", "Abs", [R8], R8) => (AOp::Abs, Kind::R8),
@@ -87,6 +89,11 @@ impl Translator<'_> {
                 };
                 (if &*md.name == "Min" { AOp::Min } else { AOp::Max }, k)
             }
+            ("System.Math", name, [R8], R8) | ("System.MathF", name, [R4], R4) => {
+                let Some(k) = crate::arith::MATH.iter().position(|f| f.name == name) else { return Ok(false) };
+                math = (k as u32) << 8;
+                (AOp::Math, if sig.ret == R4 { Kind::R4 } else { Kind::R8 })
+            }
             ("System.Single", "IsNaN", [R4], Bool) | ("System.Double", "IsNaN", [R8], Bool) => (AOp::IsNaN, Kind::I4),
             ("System.BitConverter", "SingleToInt32Bits" | "SingleToUInt32Bits", [R4], I4 | U4) => (AOp::ToBits, Kind::I4),
             ("System.BitConverter", "DoubleToInt64Bits" | "DoubleToUInt64Bits", [R8], I8 | U8) => (AOp::ToBits, Kind::I8),
@@ -99,10 +106,10 @@ impl Translator<'_> {
             (Kind::R4, R4) | (Kind::R8, R8) | (Kind::I4, I4 | U4) | (Kind::I8, I8 | U8))) {
             return Ok(false);
         }
-        let y = if op.is_unary() { 0 } else { self.pop()?.1 };
-        let x = self.pop()?.1;
+        let (y, ky) = if op.is_unary() { (0, None) } else { self.pop().map(|(e, r)| (r, e.kind.tag()))? };
+        let (ex, x) = self.pop()?;
         let dst = self.push_slot(kind)?;
-        self.ext2(extops::ARITH, dst, x, y, op as u32);
+        self.ext2(extops::ARITH, dst, x, y, extops::with_kinds(op as u32 | math, ex.kind.tag(), ky));
         Ok(true)
     }
 
@@ -282,10 +289,10 @@ impl Translator<'_> {
             "AddByteOffset" => self.scaled_offset(1, AOp::Add)?,
             "SubtractByteOffset" => self.scaled_offset(1, AOp::Sub)?,
             "ByteOffset" => {
-                let (_et, target) = self.pop()?;
-                let (_eo, origin) = self.pop()?;
+                let (et, target) = self.pop()?;
+                let (eo, origin) = self.pop()?;
                 let dst = self.push_slot(Kind::NI)?;
-                self.ext2(extops::ARITH, dst, target, origin, AOp::Sub as u32);
+                self.ext2(extops::ARITH, dst, target, origin, extops::with_kinds(AOp::Sub as u32, et.kind.tag(), eo.kind.tag()));
             }
             "AreSame" => self.compare_top(Cond::Eq)?,
             "IsAddressLessThan" => self.compare_top(Cond::LtUn)?,
@@ -295,11 +302,11 @@ impl Translator<'_> {
                 self.load_const(r, "ptr:0".into(), Value::Ptr(0));
             }
             "IsNullRef" => {
-                let (_e, p) = self.pop()?;
+                let (e, p) = self.pop()?;
                 let w = self.reg(self.w)?;
                 self.load_const(w, "ni:0".into(), Value::NInt(0));
                 let dst = self.push_slot(Kind::I4)?;
-                self.ext2(extops::CMP, dst, p, w, Cond::Eq as u32);
+                self.ext2(extops::CMP, dst, p, w, extops::with_kinds(Cond::Eq as u32, e.kind.tag(), Kind::NI.tag()));
             }
             "SkipInit" => {
                 self.pop()?;

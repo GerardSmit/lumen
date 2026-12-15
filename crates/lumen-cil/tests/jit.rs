@@ -321,15 +321,25 @@ class P {
     static long Wrap(long a, long b) => (a + b) * b;
     static long Divide(long a, long b) => (a + 1) / b;
     static int Divide32(int a, int b) => (a + 1) / b;
+    static long Remainder(long a, long b) => a % b;
+    static long RemainderK(long a) => a % -1;
+    static int Remainder32(int a, int b) => a % b;
     static int Main() {
         for (int i = 0; i < 80; i++) {
             if (Round(16777216f, 1f) != 0f || Double(16777216d, 1d) != 1d) return 1;
             if (Fraction(3f, 2f) != 0.5f || !float.IsNaN(Fraction(3f, 0f))) return 2;
             if (Wrap(long.MaxValue, 1) != long.MinValue || Divide(-8, 2) != -3) return 3;
         }
+        long sum = 0;
+        for (int i = 0; i < 200000; i++) sum += Remainder(-i, 7) + RemainderK(i) + Remainder32(i, -7);
+        Console.WriteLine(sum);
         try { Divide(long.MaxValue, -1); return 4; } catch (OverflowException) {}
         try { Divide32(int.MaxValue, -1); return 5; } catch (OverflowException) {}
         try { Divide(0, 0); return 6; } catch (DivideByZeroException) {}
+        try { Remainder(long.MinValue, -1); return 7; } catch (OverflowException) {}
+        try { RemainderK(long.MinValue); return 8; } catch (OverflowException) {}
+        try { Remainder32(int.MinValue, -1); return 9; } catch (OverflowException) {}
+        try { Remainder(1, 0); return 10; } catch (DivideByZeroException) {}
         Console.WriteLine("ok");
         return 0;
     }

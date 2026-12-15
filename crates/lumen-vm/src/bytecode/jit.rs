@@ -52,6 +52,7 @@ mod translate;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 pub use hint::{compile_now, supported};
@@ -61,7 +62,7 @@ use super::thread::Thread;
 use super::{Insn, Lang, Proto};
 use crate::exec::native;
 use crate::exec::tier::{
-    exit_kind, exit_pc, note_deopt, CompileSlot, Starvation, EXIT_ENTRY_FAIL, EXIT_RESUME,
+    exit_kind, exit_pc, note_deopt, CompileSlot, Starvation, EXIT_ENTRY_FAIL, EXIT_RESUME, FIRST_LOOP_HEAT, LOOP_HEAT,
     EXIT_RETURN, EXIT_THROW, FN_CALLS_PER_OP, FS_CODE, FS_COLD, FS_COMPILING, FS_DEAD,
     FS_PENDING, MAX_COMPILES, MAX_ENTRY_FAILS, STARVED_BACKOFF,
 };
@@ -186,12 +187,15 @@ pub enum IntRound {
 
 /// Integer division ([`JitSpec::int_div`]): for integer operands and a nonzero divisor,
 /// `Lang::arith_int` of `Mod` is the remainder and of `div` the quotient, both rounded per
-/// `round`, whenever the quotient does not overflow (`MIN / -1`; the remainder is then 0).
+/// `round`, whenever the quotient does not overflow. `MIN / -1` always leaves native code;
+/// `MIN % -1` does under `checked_rem` and is 0 otherwise.
 #[derive(Clone, Copy, Debug)]
 pub struct IntDivSpec {
     /// The operator that divides integers to an integer (`Div` or `IDiv`).
     pub div: ArithOp,
     pub round: IntRound,
+    /// `Lang::arith_int` does not compute `MIN % -1` (the language raises an overflow).
+    pub checked_rem: bool,
 }
 
 impl IntDivSpec {
@@ -642,13 +646,13 @@ impl JitMode {
             Some(JitMode::LeafLoops) => 5,
             Some(JitMode::Traces) => 6,
         };
-        PROCESS_MODE.store(v, std::sync::atomic::Ordering::Relaxed);
+        PROCESS_MODE.store(v, Ordering::Relaxed);
     }
 
     /// The mode `LUMEN_VM_JIT` asks for (read once), unless an embedder chose one with
     /// [`JitMode::set_process_default`].
     pub fn from_env() -> JitMode {
-        match PROCESS_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        match PROCESS_MODE.load(Ordering::Relaxed) {
             1 => return JitMode::Off,
             2 => return JitMode::On,
             3 => return JitMode::Eager,
@@ -675,30 +679,142 @@ impl JitMode {
 pub struct MemoryBase {
     pub reg: u8,
     pub tag: u8,
+    /// The tag of 64-bit integers that are addresses just as well.
+    pub integer: Option<u8>,
     pub offset: i32,
     pub header: Option<(i32, i32, u32)>,
 }
 
-/// Fixed-width, reference-free memory operations. A failed guard resumes at
-/// the original instruction, before changing any register or memory.
+/// A value at a fixed address ([`Lang::jit_slot`]).
 #[derive(Clone, Copy, Debug)]
-pub enum MemoryOp {
-    Address { base: MemoryBase, dst: u8, tag: u8 },
-    Load { base: MemoryBase, dst: u8, tag: u8, wide: bool },
-    Store { base: MemoryBase, src: u8, tag: u8, wide: bool },
-    Copy { dst: MemoryBase, src: Option<MemoryBase>, bytes: u8 },
+pub struct FixedSlot {
+    pub addr: usize,
+    /// Stored to rather than loaded.
+    pub store: bool,
+    /// The one tag the value has while the instruction is a plain copy, for a trivial value.
+    pub tag: Option<u8>,
+    /// A tag (of a counted value) that stands for the variable having moved elsewhere.
+    pub moved: u8,
 }
 
-/// A leaf operation on boxed 32-bit scalars. Conversions read B, comparisons
-/// read B and C, and both write only A. Comparisons produce i32 zero or one.
+/// How a trivial value is stored in memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemWidth {
+    /// A 32-bit integer payload, narrowed in memory.
+    I8,
+    U8,
+    I16,
+    U16,
+    /// Four bytes, an integer or a float.
+    Word,
+    /// Eight bytes.
+    Wide,
+    /// A pointer in the low part of eight bytes.
+    Pointer,
+    /// An unsigned four-byte count with a 64-bit payload (loads only).
+    Length,
+}
+
+/// The layout of one-dimensional arrays, as offsets from the handle's target.
+#[derive(Clone, Copy, Debug)]
+pub struct ArrayLayout {
+    /// The unsigned 32-bit length.
+    pub len: i32,
+    /// The elements, or a pointer to them when the flag is set.
+    pub data: i32,
+    pub outside: (i32, u32),
+    /// The type pointer, and in what it points at the 16-bit element size.
+    pub size: (i32, i32),
+}
+
+/// What an element instruction does with the element it addresses.
+#[derive(Clone, Copy, Debug)]
+pub enum ElementOp {
+    /// Its address; the element size comes from the array's type.
+    Address { dst: u8, tag: u8 },
+    Load { dst: u8, tag: u8, width: MemWidth },
+    /// A counted handle, see [`MemoryOp::LoadHandle`].
+    LoadHandle { dst: u8, tag: u8, bias: i32 },
+    Store { src: u8, tag: u8, width: MemWidth },
+}
+
+/// Memory operations without a write barrier. When a guard fails, the instruction's own leaf or
+/// helper runs instead, before any register or memory changed.
+#[derive(Clone, Copy, Debug)]
+pub enum MemoryOp {
+    /// `body`: where the header's flags are set, the object has only its header in place and
+    /// behind that, aligned to 8, a pointer to the rest. The size of the header is the byte at
+    /// `body.0` of the type, counted from `body.1`.
+    Address { base: MemoryBase, dst: u8, tag: u8, body: Option<(i32, i32)> },
+    Load { base: MemoryBase, dst: u8, tag: u8, width: MemWidth },
+    /// A counted handle stored as its target's address plus `bias`, or zero for nil.
+    LoadHandle { base: MemoryBase, dst: u8, tag: u8, bias: i32 },
+    Store { base: MemoryBase, src: u8, tag: u8, width: MemWidth },
+    Copy { dst: MemoryBase, src: Option<MemoryBase>, bytes: u8 },
+    /// Whether the 32-bit word at `through.1` of what the pointer at `through.0` points at is
+    /// `word`, as 1 or 0.
+    Is { base: MemoryBase, through: (i32, i32), word: u32, dst: u8, tag: u8 },
+    /// Element `R(index)`, an integer of tag `index.1`, of the array at `array`.
+    Element { array: MemoryBase, index: (u8, u8), layout: ArrayLayout, op: ElementOp },
+}
+
+/// How wide an integer is and how it extends. A payload holds the narrow ones as 32 bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntWidth {
+    I8,
+    U8,
+    I16,
+    U16,
+    I32,
+    U32,
+    I64,
+    /// A host pointer, zero-extended.
+    Pointer,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct IntOperand {
+    pub tag: u8,
+    /// See [`MemoryBase::integer`].
+    pub integer: Option<u8>,
+    pub width: IntWidth,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum F32Op {
+    Copy,
+    Abs,
+    Sqrt,
+    Floor,
+    Ceil,
+    /// A pure function on the bits of the operand and the result.
+    Call(extern "C" fn(u32) -> u32),
+    /// NaN if either is, and -0 below +0.
+    Min,
+    Max,
+}
+
+/// A leaf operation on boxed scalars. Conversions and unary operations read B, the others
+/// B and C, and all write only A. Comparisons produce i32 zero or one.
 #[derive(Clone, Copy, Debug)]
 pub enum ScalarOp {
     /// Round a signed or unsigned integer to the nearest single-precision value.
     I32ToF32 { unsigned: bool },
     /// Truncate with saturation at the integer bounds and convert NaN to zero.
     F32ToI32 { unsigned: bool },
-    /// IEEE comparison, optionally inverting the result (including on NaN).
+    /// IEEE comparison of two single-precision values, optionally inverting the result (including
+    /// on NaN).
     F32Compare { op: CmpOp, negate: bool },
+    /// A comparison (`Eq` to `GeUn`) of integers of any width, as the wider one.
+    IntCompare { op: I32Op, x: IntOperand, y: IntOperand },
+    F32 { op: F32Op },
+    /// An unsigned comparison of the addresses of two handles, each of a tag in `tags` or of
+    /// `nil`, which counts as zero.
+    HandleCompare { op: I32Op, tags: u64, nil: u8 },
+    /// A wrapping operation (`Add` to `Mul`, `And`, `Or`, `Xor`) on integers of any width.
+    Int { op: I32Op, x: IntOperand, y: IntOperand, to: IntOperand },
+    /// An integer extended as `from` says and cut to `to`.
+    IntConvert { from: IntOperand, to: IntOperand },
 }
 
 /// How native code runs an extension instruction (`Lang::jit_ext`).
@@ -736,6 +852,9 @@ pub enum ExtJit {
     /// Try `leaf` first, a cheap fast path without the helper's set-up; when it returns
     /// nonzero the op runs like `Call { writes, branch: None }`. See [`ExtLeaf`].
     Leaf { writes: Option<(u8, u8)>, leaf: ExtLeaf },
+    /// Try `Lang::ext_fast_state`, then the op runs like `Call { writes, branch: None }`. For an op
+    /// of two words.
+    State { writes: Option<(u8, u8)> },
     /// [`ExtJit::Leaf`] for an op that may branch: `leaf` returns 0 having done the op and
     /// continuing, 2 having done it and taking the branch; when it declines, the op runs like
     /// `Call { writes, branch: Some(branch) }`.
@@ -1022,6 +1141,9 @@ pub(super) struct Native {
     guarded: Vec<u32>,
     /// `(exit pc, read pc)`: exits after typed reads, counted toward widening the read.
     read_guards: Vec<(u32, u32, u32)>,
+    /// Pcs where the code leaves because a slow path did not produce what the code behind it
+    /// was compiled for, sorted.
+    fact_exits: Vec<u32>,
     /// Per entry: the unboxed registers live there and their kinds.
     entries: Vec<Vec<(u8, analyze::Kind)>>,
     /// The call-site caches the code reads (dropped with it).
@@ -1084,6 +1206,8 @@ pub struct ProtoJit {
     /// helper that deopts, an op native code does not run): their loops stay interpreted, so a
     /// loop does not pay a native entry and exit per iteration.
     exit_pcs: RefCell<Vec<u32>>,
+    /// [`Native::fact_exits`] taken too often: the code behind them assumes nothing.
+    loose_pcs: RefCell<Vec<u32>>,
     starved: Cell<Starvation>,
     pending: RefCell<Option<Pending>>,
     /// The entry native code calls directly (0: none; vararg prototypes are never called
@@ -1131,9 +1255,12 @@ impl ProtoJit {
             num_regs: self.num_regs.get(),
             widen_regs: self.widen_regs.get(),
             exit_pcs: self.exit_pcs.borrow().clone(),
+            loose_pcs: self.loose_pcs.borrow().clone(),
+            plain: Vec::new(),
             speculate: !self.hint.eager.get(),
             call_epoch,
             aot: false,
+            slots: Vec::new(),
         }
     }
 
@@ -1225,6 +1352,13 @@ pub fn set_log_sink(f: fn(&str)) {
     let _ = LOG_SINK.set(f);
 }
 
+/// Log `msg` when the log is on.
+pub(super) fn log_with(msg: impl FnOnce() -> String) {
+    if log_enabled() {
+        log(format_args!("{}", msg()));
+    }
+}
+
 fn log(msg: std::fmt::Arguments<'_>) {
     match LOG_SINK.get() {
         Some(f) => f(&format!("[vm-jit] {msg}")),
@@ -1245,7 +1379,19 @@ pub(super) fn on_entry<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) 
     let st = p.tier.fstate.get();
     if st != FS_CODE {
         lang.hot_entry(p);
+        if L::INLINE_CALLS && p.inlined.is_none() {
+            // Every call looks again while its calls are counted.
+            match inline_calls(lang, th, p) {
+                Calls::Wait => {
+                    p.tier.fstate.set(FS_PENDING);
+                    return false;
+                }
+                Calls::Counted => p.tier.fstate.set(FS_COLD),
+                Calls::Known => {}
+            }
+        }
     }
+    let st = p.tier.fstate.get();
     if !enabled(lang) {
         return false;
     }
@@ -1263,7 +1409,7 @@ pub(super) fn on_entry<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) 
     let hot = calls >= FN_CALLS_PER_OP.saturating_mul(p.code.len() as u32);
     let due = match mode {
         JitMode::Traces => calls >= METHOD_CALLS
-            && !p.tier.has_code.get()
+            && (!p.tier.has_code.get() || p.inlined.is_some())
             && (th.frames.len() > 1 || p.code.len() > super::run::SHORT_ENTRY)
             && *p.jit.hot_method.get_or_init(|| method_candidate(p)),
         JitMode::LeafLoops => false,
@@ -1274,6 +1420,61 @@ pub(super) fn on_entry<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) 
         compile(lang, th, p, None);
     }
     p.tier.fstate.get() == FS_CODE
+}
+
+/// What is known about the calls a prototype makes.
+#[derive(PartialEq, Eq)]
+enum Calls {
+    /// They are being counted: it is too early to compile it.
+    Wait,
+    /// That ended now.
+    Counted,
+    Known,
+}
+
+/// The innermost frame entered the hot prototype `p`: later calls of its function run the version
+/// with its warm callees in place, if there is one.
+fn inline_calls<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) -> Calls {
+    let eager = lang.jit_mode() == JitMode::Eager || p.jit.hint.eager.get();
+    if !eager && p.wait_for_calls() {
+        return Calls::Wait;
+    }
+    let calls = if p.tried_inlining() || p.tier.fstate.get() != FS_PENDING { Calls::Known } else { Calls::Counted };
+    let Some(f) = th.frames.last() else { return calls };
+    // SAFETY: the closure lives while its frame does.
+    let c = unsafe { &*f.closure };
+    let Some(proto) = c.proto.better(lang) else { return calls };
+    if log_enabled() && proto.tier.calls.get() == c.proto.tier.calls.get() {
+        log(format_args!("{}: {} words with its callees in place, {} before", proto.name, proto.code.len(), c.proto.code.len()));
+    }
+    let better = super::Closure { proto, upvals: c.upvals.clone() };
+    lang.set_better(&th.stack[f.func as usize].clone(), better);
+    calls
+}
+
+/// A shorter spliced prototype runs in the interpreter for less than entering native code costs.
+const SPLICED_WORDS: usize = 128;
+
+/// Whether a spliced prototype compiles as a whole: its callees are part of it, so what is left
+/// of its calls and helpers no longer outweighs the work between them. An exception handler's
+/// code runs in the interpreter, so what it does is no obstacle.
+fn spliced_candidate<L: Lang>(p: &Proto<L>) -> bool {
+    if p.inlined.is_none() || p.vararg || p.bind {
+        return false;
+    }
+    let mut seen = vec![false; p.code.len()];
+    let mut work = vec![0];
+    while let Some(pc) = work.pop() {
+        if pc >= seen.len() || std::mem::replace(&mut seen[pc], true) {
+            continue;
+        }
+        let i = insn_at(p, pc);
+        if i.is_ext() && matches!(L::jit_ext(&i), ExtJit::Deopt) {
+            return false;
+        }
+        work.extend(analyze::flow(p, pc, &i).0);
+    }
+    true
 }
 
 // Crossing a module boundary on every call is more expensive than entering
@@ -1311,6 +1512,9 @@ fn method_candidate<L: Lang>(p: &Proto<L>) -> bool {
         }
         log(format_args!("{}: {} words, predicted call targets [{}]", p.name, p.code.len(), targets.join(", ")));
     }
+    if p.inlined.is_some() {
+        return p.code.len() >= SPLICED_WORDS && spliced_candidate(p);
+    }
     if p.vararg || p.bind || p.code.len() > 512 {
         return false;
     }
@@ -1334,7 +1538,7 @@ fn method_candidate<L: Lang>(p: &Proto<L>) -> bool {
                 ExtJit::I32 { .. } | ExtJit::Int32 { .. } | ExtJit::Int64 { .. }
                 | ExtJit::Equal { .. } | ExtJit::ToNum { .. } => work += 1,
                 ExtJit::Pass { .. } | ExtJit::Clear { .. } | ExtJit::Move { .. } => {}
-                ExtJit::Leaf { .. } | ExtJit::LeafRead { .. } | ExtJit::Store { .. } => helpers += 1,
+                ExtJit::Leaf { .. } | ExtJit::State { .. } | ExtJit::LeafRead { .. } | ExtJit::Store { .. } => helpers += 1,
                 ExtJit::Call { branch: None, .. } => helpers += 2,
                 ExtJit::LeafBranch { .. } | ExtJit::Call { .. } | ExtJit::Deopt => return false,
             },
@@ -1381,6 +1585,9 @@ fn leaf_op<L: Lang>(i: &Insn) -> bool {
 pub(super) fn on_backedge<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, pc: usize) -> u32 {
     if !p.tier.has_code.get() {
         lang.hot_backedge(p, pc);
+        if L::INLINE_CALLS && p.inlined.is_none() && inline_calls(lang, th, p) == Calls::Wait {
+            return 0;
+        }
     }
     if !enabled(lang) {
         return 0;
@@ -1528,6 +1735,16 @@ pub(super) fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32) -> Outc
                         retire(ip, "deopts");
                     }
                 }
+            } else if let Some(n) = code.as_ref().filter(|n| n.fact_exits.binary_search(&(pc as u32)).is_ok()) {
+                if ip.jit.compiles.get() < MAX_COMPILES && note_deopt(&mut ip.jit.deopts.borrow_mut(), pc) {
+                    if log_enabled() {
+                        log(format_args!("{}: the slow path before pc {pc} keeps surprising native code", ip.name));
+                    }
+                    // One recompile for all that were seen.
+                    let seen = ip.jit.deopts.borrow().iter().map(|&(at, _)| at).filter(|at| n.fact_exits.binary_search(at).is_ok()).collect::<Vec<_>>();
+                    ip.jit.loose_pcs.borrow_mut().extend(seen);
+                    retire(ip, "surprises");
+                }
             } else if code.as_ref().is_some_and(|n| n.osr_covers(pc)) && note_deopt(&mut ip.jit.deopts.borrow_mut(), pc) {
                 if log_enabled() {
                     let op = ip.insn(pc).and_then(|i| i.op());
@@ -1613,11 +1830,9 @@ fn saw_ints<L: Lang>(p: &Proto<L>, th: &Thread<L>, base: usize, at: usize, reade
         let int = |r: usize| reg(r).is_some_and(|v| L::int(v).is_some());
         return int(i.a()) && int(i.a() + 1);
     }
-    if !i.op().is_some_and(|op| spec.int_op(op)) {
-        return false;
-    }
+    let Some(op) = i.op().map(Op::untyped).filter(|&op| spec.int_op(op)) else { return false };
     let mut regs = vec![i.b()];
-    if !analyze::is_k(i.op().unwrap_or(Op::Nop)) {
+    if !analyze::is_k(op) {
         regs.push(i.c());
     }
     if at != reader {
@@ -1714,11 +1929,17 @@ pub(super) fn debug_lock<L: Lang>(p: &Proto<L>) {
     p.jit.pending.replace(None);
     p.tier.generation.set(p.tier.generation.get().wrapping_add(1));
     p.tier.fstate.set(FS_PENDING);
+    for user in p.splice.users() {
+        super::debug::leave_spliced(&user);
+    }
 }
 
 /// The debugger is done with `p`.
 pub(super) fn debug_unlock<L: Lang>(p: &Proto<L>) {
     p.tier.fstate.set(FS_COLD);
+    for user in p.splice.users() {
+        super::debug::resume_spliced(&user);
+    }
 }
 
 /// A prototype longer than this waits for more heat before its first compile: [`LARGE_HEAT`]
@@ -1735,6 +1956,35 @@ fn compile<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, header: Opti
     compile_from(lang, p, &th.stack[f.base as usize..f.extent as usize], header);
 }
 
+thread_local! {
+    /// When the [`Pause`] after the last compile ends.
+    static PAUSED_UNTIL: Cell<Option<web_time::Instant>> = const { Cell::new(None) };
+}
+
+/// In the browser a compile holds up the thread that draws. The next one waits as long as this one
+/// took, so units that become hot at once do not compile in one frame.
+struct Pause(Option<web_time::Instant>);
+
+impl Pause {
+    fn active() -> bool {
+        PAUSED_UNTIL.get().is_some_and(|t| web_time::Instant::now() < t)
+    }
+
+    /// The pause after the compile that starts now, which ends when this drops.
+    fn after_this() -> Pause {
+        Pause(cfg!(target_family = "wasm").then(web_time::Instant::now))
+    }
+}
+
+impl Drop for Pause {
+    fn drop(&mut self) {
+        if let Some(start) = self.0 {
+            let now = web_time::Instant::now();
+            PAUSED_UNTIL.set(Some(now + (now - start)));
+        }
+    }
+}
+
 /// [`compile`] with the registers' current values given.
 fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: Option<usize>) {
     if p.debug.locked() {
@@ -1746,47 +1996,78 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: 
         return;
     }
     let now = p.tier.calls.get().wrapping_add(p.tier.ticks.get());
-    if !j.hint.eager.get() && j.compiles.get() == 0 && (now as usize) < p.code.len().saturating_sub(LARGE_WORDS) * LARGE_HEAT {
+    if !j.hint.eager.get() && j.compiles.get() == 0 && p.inlined.is_none() && (now as usize) < p.code.len().saturating_sub(LARGE_WORDS) * LARGE_HEAT {
         return;
+    }
+    // The browser compiles the compiler too, the first time it runs: one loop has to be worth that.
+    static USED: AtomicBool = AtomicBool::new(!cfg!(target_family = "wasm"));
+    if !j.hint.eager.get() {
+        let heat = if USED.load(Ordering::Relaxed) { LOOP_HEAT } else { FIRST_LOOP_HEAT };
+        if header.is_some() && (now < heat || p.superseded()) || Pause::active() {
+            return;
+        }
     }
     let starved = j.starved.get();
     if starved.waits(now, lumen_os::jitmem::exec_freed_generation) {
         return;
     }
     let mode = lang.jit_mode();
-    let region = match mode {
-        _ if j.hint.eager.get() => None,
-        JitMode::LeafLoops if header.is_none() || !leaf(p) => return,
-        JitMode::Traces if header.is_none() => {
-            // Automatic function entries were filtered by on_entry.
-            if log_enabled() {
-                log(format_args!("{}: hot method, {} calls, {} words", p.name, p.tier.calls.get(), p.code.len()));
-            }
-            None
-        }
-        JitMode::Traces => {
-            let Some(pc) = header else { return };
-            if j.trace_miss.get() == Some(pc as u32) {
-                return;
-            }
-            let Some(region) = trace::Region::select(p, pc, &j.exit_pcs.borrow()) else {
+    let region = 'region: {
+        match mode {
+            _ if j.hint.eager.get() => None,
+            JitMode::LeafLoops if header.is_none() || !leaf(p) => return,
+            JitMode::Traces if header.is_none() => {
+                // Automatic function entries were filtered by on_entry.
                 if log_enabled() {
-                    log(format_args!("{}: no supported cycle at pc {pc}, {} words", p.name, p.code.len()));
+                    log(format_args!("{}: hot method, {} calls, {} words", p.name, p.tier.calls.get(), p.code.len()));
                 }
-                j.trace_miss.set(Some(pc as u32));
-                return;
-            };
-            if log_enabled() {
-                let body = region.actions.iter().filter(|&&a| a == trace::Action::Emit).count();
-                let exits = region.actions.iter().filter(|&&a| a == trace::Action::Exit).count();
-                log(format_args!("{}: trace at pc {pc}, {body} instructions, {exits} side exits", p.name));
+                None
             }
-            Some(region)
+            JitMode::Traces => {
+                let Some(pc) = header else { return };
+                if j.trace_miss.get() == Some(pc as u32) {
+                    return;
+                }
+                let region = trace::Region::select(p, pc, &j.exit_pcs.borrow());
+                // A cycle that leaves out a part of the loop is a guess: take the whole loop. With a
+                // second such loop the function is worth it, and what the first one left out counts
+                // when the function is called often enough.
+                let partial = region.as_ref().is_none_or(trace::Region::partial);
+                let region = if partial && spliced_candidate(p) {
+                    let whole = trace::Region::whole(p, pc, &j.exit_pcs.borrow());
+                    if whole.is_none() || p.tier.has_code.get() {
+                        if log_enabled() {
+                            log(format_args!("{}: hot loop at pc {pc}, {} words", p.name, p.code.len()));
+                        }
+                        break 'region None;
+                    }
+                    whole
+                } else {
+                    region
+                };
+                let Some(region) = region else {
+                    if log_enabled() {
+                        log(format_args!("{}: no supported cycle at pc {pc}, {} words", p.name, p.code.len()));
+                    }
+                    j.trace_miss.set(Some(pc as u32));
+                    return;
+                };
+                if log_enabled() {
+                    let body = region.actions.iter().filter(|&&a| a == trace::Action::Emit).count();
+                    let exits = region.actions.iter().filter(|&&a| a == trace::Action::Exit).count();
+                    log(format_args!("{}: trace at pc {pc}, {body} instructions, {exits} side exits", p.name));
+                }
+                Some(region)
+            }
+            _ => None,
         }
-        _ => None,
     };
+    let _pause = Pause::after_this();
     j.compiles.set(j.compiles.get() + 1);
-    let hints = j.hints(regs, header, lang.jit_call_epoch() as usize);
+    USED.store(true, Ordering::Relaxed);
+    let mut hints = j.hints(regs, header, lang.jit_call_epoch() as usize);
+    hints.slots = p.insns().filter(|(_, i)| i.is_ext()).filter_map(|(pc, i)| Some((pc, lang.jit_slot(&i)?))).collect();
+    hints.plain = translate::plain_regs(lang, p);
     let built = match translate::build_region(p, &hints, region.as_ref()) {
         Ok(b) => b,
         Err(e) => {
@@ -1854,7 +2135,7 @@ fn generate(
         return native::generate(func, cfg);
     };
     static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
     let _ = std::fs::create_dir_all(dir);
     let _ = std::fs::write(dir.join(format!("{n}.ir")), format!("; {name}\n{func}"));
     let wcfg = lumen_codegen::wasm::Config { ptr32: cfg!(target_pointer_width = "32") };
@@ -1920,6 +2201,7 @@ fn install<L: Lang>(
                     loops: rest.loops,
                     guarded: rest.guarded,
                     read_guards: rest.read_guards,
+                    fact_exits: rest.fact_exits,
                     entries: rest.entries,
                     _cells: rest.cells,
                 },

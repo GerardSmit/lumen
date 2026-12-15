@@ -42,14 +42,8 @@ fn optimize_impl(func: &mut Function, unroll: bool) {
     }
     // After GVN has merged duplicates, so each invariant value is hoisted once; before load
     // forwarding, which then sees the hoisted loads in the preheader.
-    if crate::licm::licm(func) {
-        cfg = None;
-        dirty = true;
-    }
-    if crate::version::version_loops(func) {
-        cfg = None;
-        dirty = true;
-    }
+    dirty |= crate::licm::licm_cached(func, &mut cfg);
+    dirty |= crate::version::version_loops_cached(func, &mut cfg);
     dirty |= forward_loads(func, &mut cfg);
     // Parameters simplified away or loads forwarded can expose constant branch conditions.
     if dirty {

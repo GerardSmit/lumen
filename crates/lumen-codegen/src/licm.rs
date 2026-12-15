@@ -297,14 +297,21 @@ pub(crate) fn may_not_continue(data: &InstData) -> bool {
 /// Hoist loop-invariant instructions into loop preheaders (creating those as needed, only for
 /// loops that have something to hoist); whether the function changed.
 pub fn licm(func: &mut Function) -> bool {
+    licm_cached(func, &mut None)
+}
+
+/// [`licm`] over `cfg_slot` when present (it must describe `func`); afterwards it is there
+/// and describes `func`.
+pub(crate) fn licm_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
     if func.layout.is_empty() {
         return false;
     }
     func.resolve_aliases();
     let entry = func.entry();
-    let mut cfg = Cfg::new(func);
+    let mut cfg = cfg_slot.take().unwrap_or_else(|| Cfg::new(func));
     let mut loops = find_loops(&cfg);
     if loops.is_empty() {
+        *cfg_slot = Some(cfg);
         return false;
     }
 
@@ -382,6 +389,7 @@ pub fn licm(func: &mut Function) -> bool {
             s.hoisted[i.index()] = false;
         }
     }
+    *cfg_slot = Some(cfg);
     changed
 }
 

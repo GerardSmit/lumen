@@ -5,6 +5,7 @@
 mod support;
 
 use std::rc::Rc;
+use std::sync::Mutex;
 
 use lumen_vm::bytecode::jit::JitMode;
 use lumen_vm::bytecode::*;
@@ -86,9 +87,9 @@ fn integer_overflow_takes_the_slow_path() {
     same(&f, &[vec![Value::Num(10.0), int(0)], vec![int(10), Value::Num(0.5)]]);
 }
 
-/// `f(t, n)`: `s = 0; for i = 1, n do s = s + t[0] end; return s`.
-fn read_sum() -> Value {
-    let mut b = Builder::<Toy>::new("rsum", 2, false);
+/// `f(t, n)`: `s = 0; for i = 1, n do s = s + t[0] end; return s`, adding with `add`.
+fn read_sum(name: &str, add: Op) -> Value {
+    let mut b = Builder::<Toy>::new(name, 2, false);
     b.load_int(2, 0).unwrap();
     b.load_int(3, 0).unwrap();
     b.abc(Op::Move, 4, 1, 0);
@@ -97,7 +98,7 @@ fn read_sum() -> Value {
     let exit = b.jump(Op::ForNPrep, 4);
     let body = b.pc();
     b.abc(Op::GetIndex, 7, 0, 3);
-    b.abc(Op::Add, 2, 2, 7);
+    b.abc(add, 2, 2, 7);
     b.jump_to(Op::ForNLoop, 4, None, body).unwrap();
     b.here(exit).unwrap();
     b.abc(Op::Return, 2, 2, 0);
@@ -106,17 +107,25 @@ fn read_sum() -> Value {
 
 #[test]
 fn integer_reads_respecialize_instead_of_widening() {
-    let f = read_sum();
-    let t = Value::table();
-    if let Value::Table(tt) = &t {
-        tt.borrow_mut().arr.push(int(7));
+    static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    lumen_vm::bytecode::jit::set_log_sink(|line| LOG.lock().unwrap().push(line.to_owned()));
+    for (name, add, guesses) in [("rsum", Op::Add, 1), ("rsum_typed", Op::AddI64, 0)] {
+        let f = read_sum(name, add);
+        let t = Value::table();
+        if let Value::Table(tt) = &t {
+            tt.borrow_mut().arr.push(int(7));
+        }
+        let r = same(&f, &[vec![t.clone(), int(1000)]]);
+        assert_eq!(r[0], Ok(vec![int(7000)]));
+        let p = proto_of(&f);
+        // The read guessed a number, saw integers and recompiled as integer arithmetic. Typed
+        // arithmetic leaves nothing to guess.
+        assert!(p.jit.has_code());
+        assert!(p.jit.compiles() <= 1 + guesses, "{name}: {} compiles", p.jit.compiles());
+        let log = LOG.lock().unwrap().clone();
+        let retired: Vec<_> = log.iter().filter(|l| l.contains(&format!("retire {name} ("))).collect();
+        assert!(retired.len() as u32 == guesses && retired.iter().all(|l| l.ends_with("(integer operands)")), "{name}: {retired:?}");
     }
-    let r = same(&f, &[vec![t.clone(), int(1000)]]);
-    assert_eq!(r[0], Ok(vec![int(7000)]));
-    let p = proto_of(&f);
-    // The read guessed a number, saw integers and recompiled as integer arithmetic.
-    assert!(p.jit.has_code());
-    assert!(p.jit.compiles() <= 2, "{} compiles", p.jit.compiles());
 }
 
 /// `f(x, y)`: products, negation and differences near the edges of `i64`.

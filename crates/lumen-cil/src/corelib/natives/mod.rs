@@ -18,7 +18,7 @@ use crate::heap::NativeEntry;
 mod attributes;
 mod exception;
 mod interop;
-mod intrinsics;
+pub(crate) mod intrinsics;
 mod math;
 mod methodinfo;
 mod reflection;

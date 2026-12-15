@@ -1,4 +1,4 @@
-//! Folding of type tests on generic parameters and removal of the code they make dead.
+//! Folding of type tests on generic parameters and of hardware checks, and removal of the code they make dead.
 //!
 //! CoreLib (and user code) write `if (typeof(T) == typeof(int)) { ... }` and
 //! `if (default(T) != null)` to pick an implementation per instantiation, relying on the JIT to
@@ -6,7 +6,7 @@
 //! instantiation before it is translated: it recognises the test sequences, decides them when
 //! the types are known, and marks the instructions only the other branch reaches as dead so the
 //! translator never looks at them (they may name operations that only make sense for the other
-//! type). In shared code `T` is `System.__Canon`: a test against a value type is false, a test
+//! type). The same goes for the hardware checks that are always false here. In shared code `T` is `System.__Canon`: a test against a value type is false, a test
 //! against another reference type stays a run-time test.
 
 use cildec::{Instruction, OpCode, Operand, Token};
@@ -45,14 +45,25 @@ impl Plan {
 }
 
 fn member_name(ts: &TypeSystem, asm: AsmId, t: Token) -> Option<(String, String)> {
+    member_named(ts, asm, t, |_| true)
+}
+
+/// The type and the name of member `t` if `want` takes the name.
+fn member_named(ts: &TypeSystem, asm: AsmId, t: Token, want: impl Fn(&str) -> bool) -> Option<(String, String)> {
     use cildec::TableId;
     let a = ts.universe.get(asm);
     match t.table()? {
         TableId::MemberRef => {
             let info = a.member_ref(t.rid()).ok()?;
+            if !want(info.name) {
+                return None;
+            }
             Some((ts.token_type_name(asm, info.parent)?, info.name.to_string()))
         }
         TableId::MethodDef => {
+            if !want(a.method_name(t.rid())) {
+                return None;
+            }
             let owner = a.method_owner(t.rid())?;
             Some((a.full_type_name(owner), a.method_name(t.rid()).to_string()))
         }
@@ -63,6 +74,13 @@ fn member_name(ts: &TypeSystem, asm: AsmId, t: Token) -> Option<(String, String)
 fn is_member(ts: &TypeSystem, asm: AsmId, ins: &Instruction, ty: &str, name: &str) -> bool {
     matches!(ins.opcode, OpCode::Call | OpCode::Callvirt)
         && matches!(&ins.operand, Operand::Method(t) if member_name(ts, asm, *t).is_some_and(|(t, n)| t == ty && n == name))
+}
+
+/// Whether `ins` calls a hardware check that is false here.
+fn is_never(ts: &TypeSystem, asm: AsmId, ins: &Instruction) -> bool {
+    ins.opcode == OpCode::Call
+        && matches!(&ins.operand, Operand::Method(t)
+            if member_named(ts, asm, *t, |n| n.starts_with("get_Is")).is_some_and(|(t, n)| crate::corelib::natives::intrinsics::never(&t, &n)))
 }
 
 /// Whether two types are the same, `None` when shared code cannot tell.
@@ -107,9 +125,7 @@ fn could_match(ts: &TypeSystem, a: TypeId, b: TypeId) -> bool {
 pub fn plan(ts: &mut TypeSystem, asm: AsmId, body: &IlBody, args: &GenericArgs, leaders: &[bool]) -> Plan {
     let n = body.insns.len();
     let mut p = Plan::identity(n);
-    if args.is_empty() {
-        return p;
-    }
+    let typed = !args.is_empty();
     let ins = |i: usize| -> Option<&Instruction> { body.insns.get(i).map(|f| &f.instruction) };
     let not_leader = |lo: usize, hi: usize| (lo + 1..=hi).all(|k| !leaders.get(k).copied().unwrap_or(true));
 
@@ -128,7 +144,9 @@ pub fn plan(ts: &mut TypeSystem, asm: AsmId, body: &IlBody, args: &GenericArgs, 
     let mut i = 0;
     while i < n {
         let mut decided: Option<(usize, bool)> = None;
-        if let Some(t1) = type_const(ts, i) {
+        if ins(i).is_some_and(|x| is_never(ts, asm, x)) {
+            decided = Some((i, false));
+        } else if let Some(t1) = if typed { type_const(ts, i) } else { None } {
             if let (Some(t2), Some(op)) = (type_const(ts, i + 2), ins(i + 4)) {
                 if not_leader(i, i + 4) {
                     let eq = is_member(ts, asm, op, "System.Type", "op_Equality");
@@ -177,7 +195,7 @@ pub fn plan(ts: &mut TypeSystem, asm: AsmId, body: &IlBody, args: &GenericArgs, 
             }
             continue;
         }
-        if let (Some(b), Some(t)) = (ins(i), ins(i + 1)) {
+        if let (true, Some(b), Some(t)) = (typed, ins(i), ins(i + 1)) {
             if let (OpCode::Box, Operand::Type(tok)) = (b.opcode, &b.operand) {
                 let is_br = matches!(t.opcode, OpCode::Brtrue | OpCode::BrtrueS | OpCode::Brfalse | OpCode::BrfalseS);
                 if is_br && not_leader(i, i + 1) {

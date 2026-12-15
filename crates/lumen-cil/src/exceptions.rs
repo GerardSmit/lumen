@@ -83,6 +83,21 @@ pub struct EhTables {
     pub conts: Vec<Vec<usize>>,
 }
 
+impl EhTables {
+    /// The tables of the same code with its instructions moved (`map[old] = new`).
+    pub(crate) fn moved(&self, map: &[usize]) -> EhTables {
+        let mut t = self.clone();
+        for r in &mut t.regions {
+            r.stub_pc = map[r.stub_pc];
+            for c in &mut r.clauses {
+                c.entry_pc = map[c.entry_pc];
+            }
+        }
+        t.conts.iter_mut().flatten().for_each(|pc| *pc = map[*pc]);
+        t
+    }
+}
+
 /// One entry of an exception's stack trace: a method and the IL offset it was at. `method` is
 /// `None` for the "end of stack trace from previous location" marker of a `rethrow`.
 #[derive(Clone, Copy, Debug)]

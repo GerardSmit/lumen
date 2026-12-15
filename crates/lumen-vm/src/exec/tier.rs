@@ -97,21 +97,27 @@ pub struct JitFrame<V, H, C, T> {
 // ---- tier thresholds and states --------------------------------------------------------------
 
 /// Backward jumps a code unit takes between looks at its loops (a power of two, minus one).
-/// Higher in the browser, where a compile is a WebAssembly module round trip through the
-/// embedder (about 0.15 ms against tens of microseconds natively).
-pub const TICK_MASK: u32 = if cfg!(target_family = "wasm") { (1 << 12) - 1 } else { (1 << 10) - 1 };
+pub const TICK_MASK: u32 = (1 << 10) - 1;
+/// Loop turns and calls of a unit before its first loop compiles. More in the browser, where a
+/// compile is a WebAssembly module round trip through the embedder (about 0.15 ms against tens of
+/// microseconds natively).
+pub const LOOP_HEAT: u32 = if cfg!(target_family = "wasm") { 1 << 12 } else { TICK_MASK + 1 };
+/// Loop turns and calls before the first compile of a program, in the browser.
+pub const FIRST_LOOP_HEAT: u32 = 4 * LOOP_HEAT;
 /// Entry-guard failures (a local changed kind) before a unit is recompiled for the new kinds.
 pub const MAX_ENTRY_FAILS: u32 = 16;
 /// Compilations a unit gets before it stays interpreted.
 pub const MAX_COMPILES: u32 = 3;
 /// Backedges per call below which a hot loop leaves its function to the whole-function tier.
 pub const FEW_TRIPS: u32 = 8;
-/// Calls between looks at compiling a whole function (a power of two, minus one).
-pub const CALL_MASK: u32 = (1 << 10) - 1;
+/// Calls between looks at a whole function (a power of two, minus one). Fewer in the browser,
+/// where code that runs once a frame takes seconds to make a thousand calls: a look can put its
+/// callees in place, which is cheap; when to compile it is up to the counter's value.
+pub const CALL_MASK: u32 = if cfg!(target_family = "wasm") { (1 << 7) - 1 } else { (1 << 10) - 1 };
 /// Calls per bytecode op a function makes before its first compile: compiling costs tens of
 /// microseconds per op while interpreting one costs tens of nanoseconds, so a large function,
 /// which runs only part of its ops per call, needs proportionally more calls.
-/// Four times as many in the browser (see [`TICK_MASK`]).
+/// Four times as many in the browser (see [`LOOP_HEAT`]).
 pub const FN_CALLS_PER_OP: u32 = if cfg!(target_family = "wasm") { 64 } else { 16 };
 /// Resume exits at one pc before its speculation there is widened.
 pub const DEOPT_LIMIT: u32 = 32;

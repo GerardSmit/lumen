@@ -1108,6 +1108,17 @@ pub struct Function {
 }
 
 impl Function {
+    /// Make room for this many more instructions.
+    pub fn reserve(&mut self, insts: usize) {
+        self.insts.reserve(insts);
+        self.inst_results.reserve(insts);
+        self.result_pool.reserve(insts);
+        self.values.reserve(insts);
+        self.mem_flags.reserve(insts);
+        self.blocks.reserve(insts / 4);
+        self.layout.reserve(insts / 4);
+    }
+
     pub fn new(name: impl Into<String>, sig: Signature) -> Function {
         Function {
             name: name.into(),

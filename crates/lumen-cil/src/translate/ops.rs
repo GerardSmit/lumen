@@ -274,7 +274,7 @@ impl Translator<'_> {
                 return Err(format!("{op:?} on {:?}", e.kind));
             }
             let dst = self.push_slot(e.kind)?;
-            self.ext2(extops::ARITH, dst, r, 0, op as u32);
+            self.ext2(extops::ARITH, dst, r, 0, extops::with_kinds(op as u32, e.kind.tag(), None));
             return Ok(());
         }
         let (ea, ra, eb, rb) = self.binary_kinds()?;
@@ -294,7 +294,7 @@ impl Translator<'_> {
         let dst = self.push_slot(kind)?;
         match specialize(op, ea.kind, eb.kind) {
             Some(core) => self.abc(core, dst, ra, rb),
-            None => self.ext2(extops::ARITH, dst, ra, rb, op as u32),
+            None => self.ext2(extops::ARITH, dst, ra, rb, extops::with_kinds(op as u32, ea.kind.tag(), eb.kind.tag())),
         }
         Ok(())
     }
@@ -305,14 +305,14 @@ impl Translator<'_> {
             return Err(format!("conversion of {:?}", e.kind));
         }
         let dst = self.push_slot(to)?;
-        self.ext2(extops::CONV, dst, r, 0, flags);
+        self.ext2(extops::CONV, dst, r, 0, extops::with_kinds(flags, e.kind.tag(), None));
         Ok(())
     }
 
     fn compare_value(&mut self, cond: Cond) -> Result<()> {
-        let (_ea, ra, _eb, rb) = self.binary_kinds()?;
+        let (ea, ra, eb, rb) = self.binary_kinds()?;
         let dst = self.push_slot(Kind::I4)?;
-        self.ext2(extops::CMP, dst, ra, rb, cond as u32);
+        self.ext2(extops::CMP, dst, ra, rb, extops::with_kinds(cond as u32, ea.kind.tag(), eb.kind.tag()));
         Ok(())
     }
 
@@ -327,10 +327,10 @@ impl Translator<'_> {
 
     fn branch_cmp_un(&mut self, ins: &Instruction, cond: Cond) -> Result<()> {
         let target = self.branch_target(ins)?;
-        let (_ea, ra, _eb, rb) = self.binary_kinds()?;
+        let (ea, ra, eb, rb) = self.binary_kinds()?;
         self.flush()?;
         let scratch = self.slot(self.stack.len())?;
-        self.ext2(extops::CMP, scratch, ra, rb, cond as u32);
+        self.ext2(extops::CMP, scratch, ra, rb, extops::with_kinds(cond as u32, ea.kind.tag(), eb.kind.tag()));
         self.cond_jump_truth(target, scratch, true)
     }
 

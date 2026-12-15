@@ -127,6 +127,8 @@ impl Cfg {
         let mut idom: Vec<Option<Block>> = vec![None; n];
         if let Some(&entry) = rpo.first() {
             idom[entry.index()] = Some(entry);
+            // Where every edge leads forward, one pass sees each block after all its predecessors.
+            let forward = rpo.iter().enumerate().all(|(i, b)| preds[b.index()].iter().all(|p| rpo_index[p.index()] < i));
             let mut changed = true;
             while changed {
                 changed = false;
@@ -143,7 +145,7 @@ impl Cfg {
                     }
                     if new.is_some() && idom[b.index()] != new {
                         idom[b.index()] = new;
-                        changed = true;
+                        changed = !forward;
                     }
                 }
             }

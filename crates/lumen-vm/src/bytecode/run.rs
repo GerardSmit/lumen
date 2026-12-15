@@ -330,6 +330,25 @@ pub(super) fn suspend_values<L: Lang>(th: &mut Thread<L>, first: usize, n: usize
     v
 }
 
+/// Report a throw passing instruction `pc` of frame `f` ([`Lang::throw_at`]), in every function
+/// whose code runs there.
+fn passes<L: Lang>(lang: &mut L, exc: &mut L::Value, f: &Frame<L>, pc: usize, raised: bool) {
+    // SAFETY: the closure lives while its frame does.
+    let closure = unsafe { &*f.closure };
+    let p = &closure.proto;
+    let Some(inlined) = &p.inlined else {
+        lang.throw_at(exc, Site { proto: p, closure, pc, raised });
+        return;
+    };
+    for (k, (func, pc)) in inlined.at(pc).enumerate() {
+        let closure = match func.map(|k| L::callee(&p.consts[k])) {
+            Some(Callee::Closure(c)) => c,
+            _ => closure,
+        };
+        lang.throw_at(exc, Site { proto: &closure.proto.base(), closure, pc, raised: raised && k == 0 });
+    }
+}
+
 /// The frame stack during an unwind; the exception rides along so each caller frame left can
 /// be shown it ([`Lang::throw_at`]).
 struct Unwinder<'a, L: Lang> {
@@ -372,16 +391,7 @@ impl<L: Lang> FrameOps<()> for Unwinder<'_, L> {
         self.th.pop_frame(self.lang);
         let f = *self.th.frames.last().expect("caller frame");
         if let Some(exc) = self.exc.as_mut() {
-            self.lang.throw_at(
-                exc,
-                Site {
-                    proto: f.proto(),
-                    // SAFETY: the closure lives while its frame does.
-                    closure: unsafe { &*f.closure },
-                    pc: (f.pc as usize).saturating_sub(1),
-                    raised: false,
-                },
-            );
+            passes(self.lang, exc, &f, (f.pc as usize).saturating_sub(1), false);
         }
         true
     }
@@ -405,16 +415,7 @@ fn throw<L: Lang>(
         super::debug::on_throw(lang, th, &exc, pc);
     }
     let f = *th.frames.last().expect("frame");
-    lang.throw_at(
-        &mut exc,
-        Site {
-            proto: f.proto(),
-            // SAFETY: the closure lives while its frame does.
-            closure: unsafe { &*f.closure },
-            pc,
-            raised,
-        },
-    );
+    passes(lang, &mut exc, &f, pc, raised);
     if !L::catchable(&exc) {
         while th.frames.len() > stop {
             if L::UNWIND_HOOK {
@@ -733,6 +734,10 @@ fn dispatch_loop<L: Lang>(
                                     let c = c as *const Closure<L>;
                                     if L::CALL_FEEDBACK {
                                         (*proto!()).jit.note_callee::<L>(pc!() - 1, &(*c).proto);
+                                    }
+                                    if L::INLINE_CALLS {
+                                        let receiver = (nargs != 0).then(|| &*th.stack.as_ptr().add(func + 1));
+                                        (*proto!()).note_call(pc!() - 1, receiver);
                                     }
                                     let nat = tri!(enter(lang, th, c, func, nargs, want));
                                     load!();

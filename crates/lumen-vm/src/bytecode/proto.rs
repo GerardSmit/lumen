@@ -3,7 +3,9 @@
 
 mod compact;
 mod inline;
+mod splice;
 pub use inline::LeafOp;
+pub use splice::{Inlined, Operand, Storage};
 
 use std::cell::{Cell, RefCell};
 use std::fmt;
@@ -12,7 +14,7 @@ use std::rc::Rc;
 use super::insn::{self, decode, Insn, Insns, D_MAX, D_MIN, E_MAX, E_MIN};
 use super::op::{Aux, Format, Op, CAPTURE_REG, CAPTURE_UPVAL, CMP_NEGATE, EXT_BASE};
 use super::debug::{Code, DebugInfo, LocalVar, UpvalName};
-use super::Lang;
+use super::{Callee, Lang};
 use super::jit::ProtoJit;
 use crate::exec::tier::TierCounters;
 use crate::exec::IcPages;
@@ -58,6 +60,9 @@ pub struct Proto<L: Lang> {
     variants: RefCell<Vec<(u128, Rc<Proto<L>>)>>,
     /// One bit per word: an instruction starts there.
     starts: Box<[u64]>,
+    /// The functions whose code runs in this prototype's frame.
+    pub inlined: Option<Box<Inlined>>,
+    pub(super) splice: splice::Splice<L>,
 }
 
 impl<L: Lang> Proto<L> {
@@ -470,6 +475,8 @@ impl<L: Lang> Builder<L> {
             ctx_key: 0,
             variants: RefCell::new(Vec::new()),
             starts,
+            inlined: None,
+            splice: splice::Splice::default(),
         })
     }
 }
@@ -788,6 +795,8 @@ impl<L: Lang> Proto<L> {
             ctx_key: self.ctx_key,
             variants: RefCell::new(Vec::new()),
             starts,
+            inlined: None,
+            splice: splice::Splice::default(),
         })
     }
 

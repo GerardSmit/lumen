@@ -486,6 +486,9 @@ pub(super) unsafe extern "C" fn h_call<L: Lang>(f: *mut Frame<L>, pc: u32) -> u3
     let func = base + a;
     let nargs = if b != 0 { b - 1 } else { th.top.saturating_sub(func + 1) };
     let want = c as i32 - 1;
+    if L::INLINE_CALLS {
+        p.note_call(pc as usize, (nargs != 0).then(|| &th.stack[func + 1]));
+    }
     if !calls_may_nest(th) {
         let native_here = th.yieldable
             && th.nest == 1
@@ -593,6 +596,14 @@ pub(super) unsafe extern "C" fn h_ext_run<L: Lang>(f: *mut Frame<L>, start: u32,
     }
     end
 }
+
+/// An [`ExtJit::State`](super::ExtJit::State) op of these words: 0 when `Lang::ext_fast_state` did it.
+pub(super) unsafe extern "C" fn h_state<L: Lang>(lang: *mut L, th: *mut Thread<L>, word: u32, aux: u32, regs: *mut L::Value) -> u32 {
+    let i = Insn { word, aux, aux2: 0, len: 2 };
+    !(*lang).ext_fast_state(th as usize, &i, regs) as u32
+}
+
+pub(super) type HState<L> = unsafe extern "C" fn(*mut L, *mut Thread<L>, u32, u32, *mut <L as Lang>::Value) -> u32;
 
 /// An extension op lowered to a call (`ExtJit::Call`): 0 next, 3 its branch, or a throw.
 pub(super) unsafe extern "C" fn h_ext<L: Lang>(f: *mut Frame<L>, pc: u32) -> u32 {

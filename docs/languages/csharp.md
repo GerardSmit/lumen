@@ -62,14 +62,13 @@ window. The stack is tracked with exact IL types; `ldarg` / `ldloc` push aliases
 `ldloc; ldloc; add; stloc` is one instruction (an `stloc` retargets the defining instruction). Everything is
 materialised at joins, so all paths agree. Backward-branch targets get an empty stack (ECMA-335 III.1.7.5).
 
-- `int64` and `float64` `+ - *` (and `/` on floats) and the signed compare-and-branches use core ops
-  (`HAS_INT`: `arith_int` wraps; `Lang::compare_fast` knows every numeric pairing). These are the JIT's `Int` and
-  `Num` kinds. `ceq` / `clt` / `cgt` are `CMP` ops: their result is an `int32` 0 / 1, while the core compares
-  would give the VM's boolean in native code.
-- `int32` `+ - *` are single-word ops (`ADD_I4`, ...). Everything else (`native int`, `float32`, division and
-  remainder, unsigned and checked forms, bit ops, shifts, conversions, unsigned and unordered compares) is
-  `ARITH` / `CONV` / `CMP` with a sub-op in the aux word, dispatching on the operands' tags. `ext_fast` runs
-  them without frame bookkeeping.
+- Unchecked `+ - * / %` on two operands of one type (`int32`, `int64`, `float32`, `float64`) use the core typed
+  ops (`AddI32`, ...), and the signed compare-and-branches the core compares (`Lang::compare_fast` knows every
+  numeric pairing). `int64` and `float64` are the JIT's `Int` and `Num` kinds. `ceq` / `clt` / `cgt` are `CMP`
+  ops: their result is an `int32` 0 / 1, while the core compares would give the VM's boolean in native code.
+- Everything else (`native int`, mixed operand types, unsigned and checked forms, bit ops, shifts, conversions,
+  unsigned and unordered compares) is `ARITH` / `CONV` / `CMP` with a sub-op in the aux word, dispatching on the
+  operands' tags. `ext_fast` runs them without frame bookkeeping.
 - Covered: `ldc.*`, `ldloc` / `stloc` / `ldarg` / `starg`, arithmetic with `.ovf` / `.un`, `conv.*` (all
   `.ovf` forms), comparisons, `br*` / `switch`, `call` to static methods and internal calls, `ret`, `pop`,
   `dup`, `nop`, `ldstr`, `ldnull`, `ldsfld` / `stsfld` with `.cctor` triggering.
@@ -84,7 +83,7 @@ materialised at joins, so all paths agree. Backward-branch targets get an empty 
 
 | range | owner |
 |---|---|
-| `128..=159` | P0: typed arithmetic, conversions, comparisons, static fields (`ADD_I4`, `SUB_I4`, `MUL_I4`, `ARITH`, `CONV`, `CMP`, `LDSFLD`, `STSFLD` used) |
+| `128..=159` | P0: typed arithmetic, conversions, comparisons, static fields (`ARITH`, `CONV`, `CMP`, `LDSFLD`, `STSFLD` used) |
 | `160..=175` | P1-1 objects |
 | `176..=191` | P1-2 value types and pointers |
 | `192..=207` | P1-3 exceptions (`THROW`, `RETHROW`, `EH_ENTER`, `ENDFINALLY`, `ENDFILTER` used) |
@@ -186,8 +185,8 @@ loop). `src/jit.rs` holds the spec and the extension-op lowering:
 
 - **Values.** `R8` is the number tag and `I8` the integer tag, so `double` and `long` locals live unboxed in machine
   registers (integer `+ - *` deopt on overflow and the interpreter wraps). `I4` is the `Lang::JIT_I32` tag: `int`
-  values stay in their slots and native code tests, compares and computes them there (`ExtJit::I32` for `ADD_I4`,
-  `SUB_I4`, `MUL_I4` and the `ARITH` / `CMP` forms of an `int32` pair). References and method values are counted
+  values stay in their slots and native code tests, compares and computes them there (the core `int32` ops,
+  and `ExtJit::I32` for the `ARITH` / `CMP` forms of an `int32` pair). References and method values are counted
   inline (`RcSpec` over the `GcBox` strong count); `JIT_EQ` compares references by identity.
 - **Calls.** Method values keep their closure behind the object's data pointer, so `JIT_RESOLVE` (`Lang::callee`)
   finds it and calls between translated methods are direct native calls. A method not translated yet resolves to

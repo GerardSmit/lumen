@@ -85,6 +85,12 @@ struct Plan {
 
 /// Version the innermost loops worth it; whether the function changed.
 pub fn version_loops(func: &mut Function) -> bool {
+    version_loops_cached(func, &mut None)
+}
+
+/// [`version_loops`] over `cfg_slot` when present (it must describe `func`); afterwards it
+/// describes `func` or is `None`.
+pub(crate) fn version_loops_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
     if func.layout.is_empty() {
         return false;
     }
@@ -92,7 +98,7 @@ pub fn version_loops(func: &mut Function) -> bool {
     let mut done: Vec<bool> = Vec::new();
     let mut changed = false;
     for _ in 0..MAX_LOOPS {
-        let cfg = Cfg::new(func);
+        let cfg = cfg_slot.take().unwrap_or_else(|| Cfg::new(func));
         let loops = find_loops(&cfg);
         let entry = func.entry();
         let mut header_of = vec![u32::MAX; func.blocks.len()];
@@ -136,6 +142,7 @@ pub fn version_loops(func: &mut Function) -> bool {
             break;
         }
         if !applied {
+            *cfg_slot = Some(cfg);
             break;
         }
     }
@@ -818,7 +825,7 @@ fn apply(func: &mut Function, cfg: &Cfg, lp: &Loop, plan: &Plan) {
             let mut reached: Option<Value> = None;
             let mut zeros = Vec::new();
             {
-                let mut push = |func: &mut Function, data: InstData| {
+                let push = |func: &mut Function, data: InstData| {
                     let i = func.make_inst(data);
                     func.blocks[before.index()].insts.push(i);
                     func.results(i)[0]
@@ -862,12 +869,12 @@ fn apply(func: &mut Function, cfg: &Cfg, lp: &Loop, plan: &Plan) {
             let when = if plan.fold[b.index()].is_some() { &plan.when[b.index()][..] } else { &[] };
             if !when.is_empty() {
                 // Required only when the fast copy reaches the block: `!reached | holds`.
-                let mut push = |func: &mut Function, data: InstData| {
+                let push = |func: &mut Function, data: InstData| {
                     let i = func.make_inst(data);
                     func.blocks[cur.index()].insts.push(i);
                     func.results(i)[0]
                 };
-                let mut is = |func: &mut Function, v: Value, slot: usize| {
+                let is = |func: &mut Function, v: Value, slot: usize| {
                     let ty = func.value_type(v);
                     let z = push(func, InstData::Iconst { ty, imm: 0 });
                     let cc = if slot == 0 { IntCC::Ne } else { IntCC::Eq };

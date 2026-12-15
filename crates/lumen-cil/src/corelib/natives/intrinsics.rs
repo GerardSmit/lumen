@@ -24,16 +24,19 @@ const VECTOR_TYPES: &[&str] = &[
     "System.Runtime.Intrinsics.Vector512",
 ];
 
-/// The native that replaces the IL method `ty::name` (`key` is its signature key), if any.
-pub fn override_for(ty: &str, name: &str, key: &str) -> Option<NativeEntry> {
-    let folded = match name {
+/// Whether the static property getter `ty::name` is false wherever code runs here.
+pub(crate) fn never(ty: &str, name: &str) -> bool {
+    match name {
         "get_IsSupported" => ISA_NAMESPACES.iter().any(|ns| ty.strip_prefix(ns).is_some_and(|rest| rest.starts_with('.'))),
         "get_IsHardwareAccelerated" => VECTOR_TYPES.contains(&ty),
-        "IsKnownConstant" => ty == "System.Runtime.CompilerServices.RuntimeHelpers",
         "get_IsDynamicCodeCompiled" | "get_IsDynamicCodeSupported" => ty == "System.Runtime.CompilerServices.RuntimeFeature",
         _ => false,
-    };
-    if folded {
+    }
+}
+
+/// The native that replaces the IL method `ty::name` (`key` is its signature key), if any.
+pub fn override_for(ty: &str, name: &str, key: &str) -> Option<NativeEntry> {
+    if never(ty, name) || (ty, name) == ("System.Runtime.CompilerServices.RuntimeHelpers", "IsKnownConstant") {
         return Some(fold_false);
     }
     super::find(&format!("override {key}")).or_else(|| {

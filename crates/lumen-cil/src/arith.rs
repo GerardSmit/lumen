@@ -5,7 +5,8 @@
 
 use lumen_vm::numeric::Extremum;
 
-use crate::extops::{conv, AOp, Cond};
+use crate::corelib::math;
+use crate::extops::{conv, math_fn, AOp, Cond};
 use crate::value::{Value, W};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,7 +207,7 @@ fn int_op<const W: u32>(op: AOp, x: i64, y: i64) -> Result<i64, ArithError> {
         }
         Min => x.min(y),
         Max => x.max(y),
-        Abs | IsNaN | ToBits | FromBits | Shl | Shr | ShrUn => return Err(ArithError::Invalid),
+        Abs | IsNaN | ToBits | FromBits | Math | Shl | Shr | ShrUn => return Err(ArithError::Invalid),
     })
 }
 
@@ -258,8 +259,58 @@ pub fn unary(op: AOp, a: &Value) -> R {
     }
 }
 
+/// A function of one float, as `System.MathF` and `System.Math` name it.
+pub struct MathFn {
+    pub name: &'static str,
+    pub single: fn(f32) -> f32,
+    pub double: fn(f64) -> f64,
+    /// [`MathFn::single`] on the bits of its operand and result, for native code.
+    pub bits: extern "C" fn(u32) -> u32,
+}
+
+macro_rules! math {
+    ($($name:literal $single:ident $double:ident,)*) => {
+        /// The functions of [`AOp::Math`].
+        pub const MATH: &[MathFn] = &[$(MathFn {
+            name: $name,
+            single: math::$single,
+            double: math::$double,
+            bits: {
+                extern "C" fn bits(x: u32) -> u32 {
+                    math::$single(f32::from_bits(x)).to_bits()
+                }
+                bits
+            },
+        },)*];
+    };
+}
+
+math! {
+    "Sqrt" sqrtf sqrt,
+    "Floor" floorf floor,
+    "Ceiling" ceilf ceil,
+    "Sin" sinf sin,
+    "Cos" cosf cos,
+    "Tan" tanf tan,
+    "Asin" asinf asin,
+    "Acos" acosf acos,
+    "Atan" atanf atan,
+    "Exp" expf exp,
+    "Log" logf log,
+    "Log2" log2f log2,
+    "Log10" log10f log10,
+}
+
 /// Run an [`ARITH`](crate::extops::ARITH) op.
-pub fn arith(op: AOp, a: &Value, b: &Value) -> R {
+pub fn arith(op: AOp, aux: u32, a: &Value, b: &Value) -> R {
+    if op == AOp::Math {
+        let f = MATH.get(math_fn(aux)).ok_or(ArithError::Invalid)?;
+        return match a {
+            Value::R4(W(x)) => Ok(Value::r4((f.single)(*x))),
+            Value::R8(x) => Ok(Value::R8((f.double)(*x))),
+            _ => Err(ArithError::Invalid),
+        };
+    }
     if op.is_unary() {
         unary(op, a)
     } else {

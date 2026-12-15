@@ -5,7 +5,7 @@
 
 use super::{ExtJit, Int32Op, JitSpec};
 use crate::bytecode::insn::Insn;
-use crate::bytecode::op::{flags, Op, CAPTURE_REG};
+use crate::bytecode::op::{flags, Op, RegType, CAPTURE_REG};
 use crate::bytecode::{Lang, Proto};
 use crate::value::VmValue;
 
@@ -175,14 +175,16 @@ pub(crate) fn arith_numeric<L: Lang>(p: &Proto<L>, spec: &JitSpec, insn: &Insn, 
 }
 
 /// Arithmetic pcs whose register operands all hold integers in `regs` (the frame's values when
-/// the compile starts): they speculate on integers rather than numbers from the start.
+/// the compile starts) or that say so themselves: they speculate on integers rather than numbers
+/// from the start.
 pub(crate) fn int_seeds<L: Lang>(p: &Proto<L>, spec: &JitSpec, regs: &[L::Value]) -> Vec<u32> {
-    if !L::HAS_INT || spec.int_tag.is_none() || regs.is_empty() {
+    if !L::HAS_INT || spec.int_tag.is_none() {
         return Vec::new();
     }
     let int_at = |r: usize| regs.get(r).is_some_and(|v| L::int(v).is_some());
     p.insns()
         .filter(|(_, i)| match i.op().map(Op::untyped) {
+            Some(op) if i.op().and_then(Op::reg_type) == Some(RegType::I64) => spec.int_op(op),
             Some(Op::ForNPrep | Op::ForNLoop) => int_at(i.a()) && int_at(i.a() + 1),
             Some(op) if !spec.int_op(op) => false,
             Some(op) if is_k(op) => int_at(i.b()) && L::int(&p.consts[i.c()]).is_some(),
@@ -470,6 +472,7 @@ pub(super) fn flow<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> (Vec<usize>
             | ExtJit::Pass { .. }
             | ExtJit::Clear { .. }
             | ExtJit::Leaf { .. }
+            | ExtJit::State { .. }
             | ExtJit::LeafRead { .. }
             | ExtJit::Int64 { .. }
             | ExtJit::ToNum { .. }
@@ -791,6 +794,7 @@ fn writes<L: Lang>(
                 writes: Some((first, count)),
                 ..
             }
+            | ExtJit::State { writes: Some((first, count)) }
             | ExtJit::LeafBranch {
                 writes: Some((first, count)),
                 ..

@@ -310,17 +310,19 @@ impl Lang for Toy {
         // SAFETY: the tagged Rc handle has its pointer at payload offset 8.
         let ptr = unsafe { *((&v as *const Value as *const u8).add(8) as *const usize) };
         let base = |reg: usize, k: usize| MemoryBase {
+            integer: None,
             reg: reg as u8, tag: 6, offset: (fields - ptr + k * 8) as i32, header: None,
         };
         match i.opcode() {
             EXT_FIELD_ADDR => Some(MemoryOp::Address {
+                body: None,
                 base: base(i.b(), 0), dst: i.a() as u8, tag: 10,
             }),
             EXT_FIELD_LOAD if i.c() < 3 => Some(MemoryOp::Load {
-                base: base(i.b(), i.c()), dst: i.a() as u8, tag: 2, wide: true,
+                base: base(i.b(), i.c()), dst: i.a() as u8, tag: 2, width: lumen_vm::bytecode::jit::MemWidth::Wide,
             }),
             EXT_FIELD_STORE if i.c() < 3 => Some(MemoryOp::Store {
-                base: base(i.a(), i.c()), src: i.b() as u8, tag: 2, wide: true,
+                base: base(i.a(), i.c()), src: i.b() as u8, tag: 2, width: lumen_vm::bytecode::jit::MemWidth::Wide,
             }),
             EXT_FIELD_SHIFT => Some(MemoryOp::Copy {
                 dst: base(i.a(), 1), src: Some(base(i.a(), 0)), bytes: 16,

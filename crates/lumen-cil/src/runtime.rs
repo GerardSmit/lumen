@@ -2,7 +2,6 @@
 //! method and internal-call values, output, class initialisation, and the entry point. The
 //! runtime is also the dispatch loop's language (`lang`).
 
-use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
@@ -250,7 +249,7 @@ impl Runtime {
             },
             _ => match self.replaced_value(m) {
                 Some(v) => v,
-                None => Value::Func(alloc(NO_TYPE, ObjData::Method(MethodFn { method: m, closure: OnceCell::new(), body: false }))),
+                None => Value::Func(alloc(NO_TYPE, ObjData::Method(MethodFn::new(m, false)))),
             },
         };
         if self.funcs.len() <= m.0 as usize {

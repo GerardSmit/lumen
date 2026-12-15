@@ -31,9 +31,6 @@
 //!
 //! | op | words | semantics |
 //! |---|---|---|
-//! | [`ADD_I4`] `A B C` | 1 | `R(A) = R(B) + R(C)` on `int32`, wrapping |
-//! | [`SUB_I4`] `A B C` | 1 | likewise `-` |
-//! | [`MUL_I4`] `A B C` | 1 | likewise `*` |
 //! | [`ARITH`] `A B C` | 2 | `R(A) = R(B) <aux> R(C)`; aux is an [`AOp`] (unary ops ignore `C`); operands dispatch on their tags (`int32`, `int64`, `native int`, floats), exactly as ECMA-335 III.1.5 |
 //! | [`CONV`] `A B` | 2 | `R(A) = conv(R(B))`; aux encodes the target and the `.ovf` / `.un` flags ([`conv`]) |
 //! | [`CMP`] `A B C` | 2 | `R(A) = R(B) <aux> R(C)` as `int32` 0 / 1; aux is a [`Cond`] |
@@ -42,19 +39,18 @@
 //!
 //! Not extension ops: comparisons that produce a value for `ceq` / `clt` / `cgt` and the
 //! signed compare-and-branch family use the core `Eq` / `Lt` / ... and `JumpIfLt` / ... ops
-//! (`Lang::compare_fast` knows every numeric pairing); `int64` and `float64` `+ - *` use the core
-//! arithmetic ops (`HAS_INT`: `arith_int` wraps, which is `int64` CIL arithmetic).
+//! (`Lang::compare_fast` knows every numeric pairing); unchecked `+ - * / %` on two operands of
+//! one type (`int32`, `int64`, `float32`, `float64`) use the core typed ops (`AddI32`, ...).
 
-use lumen_vm::bytecode::EXT_BASE;
+use lumen_vm::bytecode::{Insn, Operand, EXT_BASE};
 
-pub const ADD_I4: u8 = EXT_BASE;
-pub const SUB_I4: u8 = EXT_BASE + 1;
-pub const MUL_I4: u8 = EXT_BASE + 2;
 pub const ARITH: u8 = EXT_BASE + 3;
 pub const CONV: u8 = EXT_BASE + 4;
 pub const CMP: u8 = EXT_BASE + 5;
 pub const LDSFLD: u8 = EXT_BASE + 6;
 pub const STSFLD: u8 = EXT_BASE + 7;
+/// `ISTYPE A B` + type: `R(A) =` whether `R(B)` is an object of exactly that type, as `int32`.
+pub const ISTYPE: u8 = EXT_BASE + 8;
 
 /// P1-1 objects (`160..=175`). Operands are registers; `aux` is the second word.
 ///
@@ -207,7 +203,7 @@ pub mod range {
 /// defines yet.
 pub const fn len(op: u8) -> usize {
     match op {
-        ARITH | CONV | CMP | LDSFLD | STSFLD | EH_ENTER | ENDFINALLY | ENDFILTER => 2,
+        ARITH | CONV | CMP | LDSFLD | STSFLD | ISTYPE | EH_ENTER | ENDFINALLY | ENDFILTER => 2,
         NEWOBJ | LDFLD | STFLD | LDVIRT | CASTCLASS | ISINST | NEWARR | LDELEM | STELEM | BOX | UNBOX | NEWMDARR | MDELEM | INITARR => 2,
         FRAME..=FNPTR => 2,
         LDFTN | LDVIRTFTN | NEWDELEGATE | AWAIT | ASYNC_START | ASYNC_RET | ASYNC_CALL => 2,
@@ -216,15 +212,39 @@ pub const fn len(op: u8) -> usize {
     }
 }
 
+/// The registers `i` names (`Lang::ext_operands`), for the ops that mean the same in another
+/// method's frame: none that a suspension, a handler or a generic context depends on.
+pub fn operands(i: &Insn) -> Option<[Operand; 3]> {
+    use Operand::{None as No, Read, Reads, Write};
+    let bulk = i.aux & (BLOCK | ELEMS) != 0;
+    Some(match i.opcode() {
+        ARITH if AOp::from_u32(i.aux)?.is_unary() => [Write, Read, No],
+        ARITH | CMP | LDELEM | LDELEMA | NEWDELEGATE => [Write, Read, Read],
+        CONV | LDFLD | ISTYPE | CASTCLASS | ISINST | NEWARR | BOX | UNBOX | LDLEN | LEA | ADDR | BOXV | UNBOXV | RETV | LDVIRTFTN => {
+            [Write, Read, No]
+        }
+        // The receiver is an argument of the call that follows, and may be rewritten.
+        LDVIRT => [Write, Reads(1), No],
+        LDSFLD | NEWOBJ | FRAME | LDSFLDA | LDFTN | ADOPT => [Write, No, No],
+        STSFLD | NULLCHK | INITARR | FRAME_END => [Read, No, No],
+        STFLD | STIND => [Read, Read, No],
+        STELEM => [Read, Read, Read],
+        COPY | ZERO if bulk => [Read, Read, Read],
+        COPY | TAKE => [Read, Read, No],
+        ZERO => [Read, No, No],
+        LDIND if i.aux & (ATOMIC_XCHG | ATOMIC_ADD | ATOMIC_CAS) == 0 => [Write, Read, No],
+        XFER => [Reads(i.b() as u8), No, No],
+        _ => return None,
+    })
+}
+
 /// The name of an extension opcode (disassembly).
 pub const fn name(op: u8) -> Option<&'static str> {
     Some(match op {
-        ADD_I4 => "AddI4",
-        SUB_I4 => "SubI4",
-        MUL_I4 => "MulI4",
         ARITH => "Arith",
         CONV => "Conv",
         CMP => "Cmp",
+        ISTYPE => "IsType",
         LDSFLD => "LdSFld",
         STSFLD => "StSFld",
         NEWOBJ => "NewObj",
@@ -313,10 +333,12 @@ pub enum AOp {
     IsNaN,
     ToBits,
     FromBits,
+    /// A function of one float, the one [`math_fn`] says.
+    Math,
 }
 
 impl AOp {
-    pub const ALL: [AOp; 27] = [
+    pub const ALL: [AOp; 28] = [
         AOp::Add,
         AOp::Sub,
         AOp::Mul,
@@ -344,14 +366,16 @@ impl AOp {
         AOp::IsNaN,
         AOp::ToBits,
         AOp::FromBits,
+        AOp::Math,
     ];
 
+    /// The operation in the low byte of an `ARITH` aux word.
     pub fn from_u32(n: u32) -> Option<AOp> {
-        Self::ALL.get(n as usize).copied()
+        Self::ALL.get(n as usize & 0xff).copied()
     }
 
     pub fn is_unary(self) -> bool {
-        matches!(self, AOp::Neg | AOp::Not | AOp::Abs | AOp::IsNaN | AOp::ToBits | AOp::FromBits)
+        matches!(self, AOp::Neg | AOp::Not | AOp::Abs | AOp::IsNaN | AOp::ToBits | AOp::FromBits | AOp::Math)
     }
 }
 
@@ -376,9 +400,27 @@ impl Cond {
     pub const ALL: [Cond; 10] =
         [Cond::Eq, Cond::Ne, Cond::Lt, Cond::LtUn, Cond::Le, Cond::LeUn, Cond::Gt, Cond::GtUn, Cond::Ge, Cond::GeUn];
 
+    /// The comparison in the low byte of a `CMP` aux word.
     pub fn from_u32(n: u32) -> Option<Cond> {
-        Self::ALL.get(n as usize).copied()
+        Self::ALL.get(n as usize & 0xff).copied()
     }
+}
+
+/// The index into [`crate::arith::MATH`] in the aux word of an `ARITH` of [`AOp::Math`].
+pub fn math_fn(aux: u32) -> usize {
+    (aux >> 8 & 0xff) as usize
+}
+
+/// The stack kinds of the operands of an `ARITH`, `CMP` or `CONV`, as value tags in the high half of its
+/// aux word. A hint: the operands can have other tags.
+pub fn with_kinds(aux: u32, x: Option<u8>, y: Option<u8>) -> u32 {
+    let k = |t: Option<u8>| t.map_or(0, |t| t as u32 + 1);
+    aux | k(x) << 16 | k(y) << 24
+}
+
+pub fn kinds(aux: u32) -> (Option<u8>, Option<u8>) {
+    let t = |k: u32| (k as u8).checked_sub(1);
+    (t(aux >> 16), t(aux >> 24))
 }
 
 /// The aux word of a [`CONV`] op: target in the low byte, flags above.

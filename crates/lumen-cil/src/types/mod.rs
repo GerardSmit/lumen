@@ -212,6 +212,10 @@ impl FieldDesc {
     pub fn is_literal(&self) -> bool {
         self.flags & 0x0040 != 0
     }
+    /// `readonly`: only the type's initializer writes it.
+    pub fn is_init_only(&self) -> bool {
+        self.flags & 0x0020 != 0
+    }
 }
 
 pub struct TypeSystem {

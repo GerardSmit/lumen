@@ -8,18 +8,19 @@
 //!
 //! Extension ops ([`lower`]):
 //!
-//! - `int32` operations (`ADD_I4`, `SUB_I4`, `MUL_I4`, the `ARITH` and `CMP` forms an `int32`
-//!   pair can take) are `ExtJit::I32`; other operand types run [`fast_leaf`] (`ext_fast`), and
-//!   what it declines (overflow, a zero divisor) the full helper, which throws.
-//! - `conv.r8` is `ExtJit::ToNum`; the other conversions, checked and unary arithmetic run the
-//!   leaf.
-//! - Field, element and length reads and writes on objects, arrays and pointers (`LDFLD`,
-//!   `STFLD`, `LDELEM`, `STELEM`, `LDLEN`, `NULLCHK`, `LEA`, `LDIND`, `STIND`, `ADDR`,
-//!   `LDELEMA`) run the leaf: the bounds, null and type checks of `ext_fast`, then the access at
-//!   the CoreCLR offset; anything it declines throws through the helper.
-//! - Initialized statics, cached virtual targets and small unmanaged struct copies use
-//!   the interpreter's fast path. Class initialization, cache misses and managed copies,
-//!   allocation, type tests, boxing and delegates run through the full helper.
+//! - `int32` operations (the `ARITH` and `CMP` forms an `int32` pair can take) are `ExtJit::I32`.
+//! - [`scalar`] gives the other arithmetic, comparisons, conversions and one-argument math
+//!   functions inline forms, by the operand kinds the translator noted.
+//! - [`memory`] gives field, element, length and pointer accesses, and copies of small structs
+//!   without references, the CoreCLR offsets to access inline after the null, bounds and type
+//!   checks.
+//! - What an inline form declines runs [`fast_leaf`] (`ext_fast`), then the full helper, which
+//!   throws.
+//! - Frame blocks and struct returns are `ExtJit::State`.
+//! - Cached virtual targets run the leaf. Statics that no longer change are constants
+//!   (`Runtime::fixed_static`); other initialized ones are read in place or by the leaf.
+//! - Class initialization, cache misses, allocation, type tests, boxing and delegates run
+//!   through the full helper.
 //! - Exception regions, `endfinally`, async suspension and the debugger's trap leave native code.
 
 use lumen_vm::bytecode::jit::{CallSpec, EqSpec, ExtJit, ExtLeaf, I32Op, IntDivSpec, IntRound, JitSpec, RcSpec, Truth};
@@ -32,22 +33,74 @@ use crate::heap::Obj;
 use crate::metadata::{MethodSignature, SigType};
 use crate::runtime::Runtime;
 use crate::types::MethodId;
-use crate::value::{Value, T_BOOL, T_CELL, T_FUNC, T_I8, T_NULL, T_OBJ, T_R8, T_STR};
+use crate::value::{Value, T_BOOL, T_CELL, T_FUNC, T_I4, T_I8, T_NINT, T_NULL, T_OBJ, T_PTR, T_R4, T_R8, T_STR};
+
+/// How a trivial value of storage kind `st` is laid out, with the tag of its stack value.
+fn scalar_width(st: crate::types::Store) -> Option<(u8, lumen_vm::bytecode::jit::MemWidth)> {
+    use crate::types::Store;
+    use lumen_vm::bytecode::jit::MemWidth;
+    Some(match st {
+        Store::I1 => (T_I4, MemWidth::I8),
+        Store::U1 => (T_I4, MemWidth::U8),
+        Store::I2 => (T_I4, MemWidth::I16),
+        Store::U2 => (T_I4, MemWidth::U16),
+        Store::I4 => (T_I4, MemWidth::Word),
+        Store::I8 => (T_I8, MemWidth::Wide),
+        Store::NInt => (T_NINT, MemWidth::Wide),
+        Store::Ptr => (T_PTR, MemWidth::Pointer),
+        Store::R4 => (T_R4, MemWidth::Word),
+        Store::R8 => (T_R8, MemWidth::Wide),
+        Store::Ref | Store::Struct => return None,
+    })
+}
 
 /// Describe operations with an exact scalar representation. The ordinary
 /// extension handles conversions, atomic operations, external bodies and GC.
 pub fn memory(i: &Insn) -> Option<lumen_vm::bytecode::jit::MemoryOp> {
     use crate::heap::{EXTERNAL, REF_BIAS, SYNC_OFFSET};
     use crate::types::Store;
-    use crate::value::{T_I4, T_NINT, T_PTR, T_R4};
-    use lumen_vm::bytecode::jit::{MemoryBase, MemoryOp};
-    let pointer = |reg: usize| MemoryBase { reg: reg as u8, tag: T_PTR, offset: 0, header: None };
+    use crate::value::{T_I4, T_NINT, T_PTR};
+    use lumen_vm::bytecode::jit::{ArrayLayout, ElementOp, MemoryBase, MemoryOp, MemWidth};
+    let pointer = |reg: usize| MemoryBase { reg: reg as u8, tag: T_PTR, integer: Some(T_NINT), offset: 0, header: None };
     let (a, b) = (i.a(), i.b());
+    let bias = REF_BIAS as i32;
+    let array = |reg: usize| MemoryBase { reg: reg as u8, tag: T_OBJ, integer: None, offset: 0, header: Some((bias, SYNC_OFFSET as i32, 0)) };
+    let layout = ArrayLayout {
+        len: bias + 8,
+        data: bias + 16,
+        outside: (SYNC_OFFSET as i32, EXTERNAL),
+        size: (bias, std::mem::offset_of!(crate::types::MethodTable, flags) as i32),
+    };
+    let element = |arr: usize, index: usize, op| Some(MemoryOp::Element { array: array(arr), index: (index as u8, T_I4), layout, op });
+    match i.opcode() {
+        extops::LDLEN => {
+            let base = MemoryBase { offset: layout.len, ..array(b) };
+            return Some(MemoryOp::Load { base, dst: a as u8, tag: T_NINT, width: MemWidth::Length });
+        }
+        extops::ISTYPE => {
+            let id = std::mem::offset_of!(crate::types::MethodTable, type_id) as i32;
+            return Some(MemoryOp::Is { base: array(b), through: (bias, id), word: i.aux, dst: a as u8, tag: T_I4 });
+        }
+        extops::LDELEMA => return element(b, i.c(), ElementOp::Address { dst: a as u8, tag: T_PTR }),
+        extops::LDELEM => {
+            let st = Store::from_u8(i.aux as u8);
+            if st == Store::Ref {
+                return element(b, i.c(), ElementOp::LoadHandle { dst: a as u8, tag: T_OBJ, bias });
+            }
+            let (tag, width) = scalar_width(st)?;
+            return element(b, i.c(), ElementOp::Load { dst: a as u8, tag, width });
+        }
+        extops::STELEM => {
+            let (tag, width) = scalar_width(Store::from_u8(i.aux as u8))?;
+            return element(a, b, ElementOp::Store { src: i.c() as u8, tag, width });
+        }
+        _ => {}
+    }
     let store = matches!(i.opcode(), extops::STIND | extops::STFLD);
     let reg = if store { a } else { b };
     let (base, st) = match i.opcode() {
         extops::COPY | extops::TAKE | extops::ZERO
-            if (1..=32).contains(&i.c()) && i.c() % 4 == 0 && i.aux & (extops::BLOCK | extops::ELEMS) == 0 =>
+            if (1..=128).contains(&i.c()) && i.c() % 4 == 0 && i.aux & (extops::BLOCK | extops::ELEMS) == 0 =>
         {
             return Some(MemoryOp::Copy {
                 dst: pointer(a),
@@ -56,8 +109,8 @@ pub fn memory(i: &Insn) -> Option<lumen_vm::bytecode::jit::MemoryOp> {
             });
         }
         extops::LEA => {
-            let base = MemoryBase { offset: i.aux.try_into().ok()?, ..pointer(b) };
-            return Some(MemoryOp::Address { base, dst: a as u8, tag: T_PTR });
+            let base = MemoryBase { offset: i.aux.try_into().ok()?, integer: None, ..pointer(b) };
+            return Some(MemoryOp::Address { base, dst: a as u8, tag: T_PTR, body: None });
         }
         extops::LDIND | extops::STIND
             if i.aux & (extops::ATOMIC_XCHG | extops::ATOMIC_ADD | extops::ATOMIC_CAS) == 0 =>
@@ -72,30 +125,71 @@ pub fn memory(i: &Insn) -> Option<lumen_vm::bytecode::jit::MemoryOp> {
                 MemoryBase {
                     reg: reg as u8,
                     tag: T_OBJ,
+                    integer: None,
                     offset: (REF_BIAS + off) as i32,
                     header: Some((REF_BIAS as i32, SYNC_OFFSET as i32, EXTERNAL)),
                 }
             };
             if i.opcode() == extops::ADDR {
-                return Some(MemoryOp::Address { base, dst: a as u8, tag: T_PTR });
+                let body = (!from_ptr).then_some((std::mem::offset_of!(crate::types::MethodTable, data_off) as i32, REF_BIAS as i32));
+                return Some(MemoryOp::Address { base, dst: a as u8, tag: T_PTR, body });
             }
             (base, st)
         }
         _ => return None,
     };
-    let (tag, wide) = match st {
-        Store::I4 => (T_I4, false),
-        Store::I8 => (T_I8, true),
-        Store::NInt => (T_NINT, true),
-        Store::R4 => (T_R4, false),
-        Store::R8 => (T_R8, true),
-        _ => return None,
-    };
+    if st == Store::Ref && !store {
+        return Some(MemoryOp::LoadHandle { base, dst: a as u8, tag: T_OBJ, bias });
+    }
+    let (tag, width) = scalar_width(st)?;
     Some(if store {
-        MemoryOp::Store { base, src: b as u8, tag, wide }
+        MemoryOp::Store { base, src: b as u8, tag, width }
     } else {
-        MemoryOp::Load { base, dst: a as u8, tag, wide }
+        MemoryOp::Load { base, dst: a as u8, tag, width }
     })
+}
+
+/// `Lang::jit_plain`.
+pub fn plain(rt: &Runtime, i: &Insn) -> bool {
+    use crate::types::Store;
+    let store = match i.opcode() {
+        extops::ARITH | extops::CONV | extops::CMP | extops::LDLEN | extops::ISTYPE => return true,
+        extops::LEA | extops::ADDR | extops::LDELEMA => return true,
+        extops::FRAME => return i.aux & extops::FRAME_HEAP == 0,
+        extops::LDSFLD => return scalar_tag(&rt.ts.field(crate::types::FieldId(i.aux)).ty).is_some(),
+        extops::LDELEM | extops::LDIND => Store::from_u8(i.aux as u8),
+        extops::LDFLD => crate::objects::field_parts(i.aux).1,
+        // `R(A)` of the core's arithmetic and comparisons is a number.
+        _ => return i.op().is_some_and(|op| ArithOp::of(op).is_some() || lumen_vm::bytecode::CmpOp::of(op).is_some()),
+    };
+    !matches!(store, Store::Ref | Store::Struct)
+}
+
+/// The tag of the values of a primitive type.
+fn scalar_tag(t: &SigType) -> Option<u8> {
+    Some(match t {
+        SigType::Bool | SigType::Char | SigType::I1 | SigType::U1 | SigType::I2 | SigType::U2 | SigType::I4 | SigType::U4 => T_I4,
+        SigType::I8 | SigType::U8 => T_I8,
+        SigType::R4 => T_R4,
+        SigType::R8 => T_R8,
+        _ => return None,
+    })
+}
+
+/// The static field of `LDSFLD` and `STSFLD`, once its type is initialized: the statics of a type
+/// are a table that never grows. A field whose address was taken lives in a cell.
+pub fn slot(rt: &Runtime, i: &Insn) -> Option<lumen_vm::bytecode::jit::FixedSlot> {
+    if !matches!(i.opcode(), extops::LDSFLD | extops::STSFLD) {
+        return None;
+    }
+    let field = rt.ts.field(crate::types::FieldId(i.aux));
+    let ty = rt.ts.ty(field.owner);
+    if !matches!(ty.init.get(), crate::types::InitState::Done) {
+        return None;
+    }
+    let addr = std::ptr::from_ref(ty.statics.borrow().get(field.slot as usize)?) as usize;
+    let tag = scalar_tag(&field.ty);
+    Some(lumen_vm::bytecode::jit::FixedSlot { addr, store: i.opcode() == extops::STSFLD, tag, moved: T_CELL })
 }
 
 /// `Lang::JIT` of CIL.
@@ -134,7 +228,7 @@ pub const SPEC: JitSpec = JitSpec {
     call: Some(CallSpec { tag: T_FUNC, kind: None, closure: || 0 }),
     int_tag: Some(T_I8),
     num_ints: false,
-    int_div: Some(IntDivSpec { div: ArithOp::Div, round: IntRound::Trunc }),
+    int_div: Some(IntDivSpec { div: ArithOp::Div, round: IntRound::Trunc, checked_rem: true }),
     float_mod: None,
     vector: None,
 };
@@ -164,7 +258,8 @@ pub unsafe extern "C" fn resolve_direct(v: *const u8) -> *const u8 {
 /// As `ExtLeaf`: `lang` is the runtime, `proto` the running `Proto<Runtime>`, `regs` its frame's register 0.
 pub unsafe extern "C" fn fast_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
     let p = &*(proto as *const Proto<Runtime>);
-    let Some(i) = p.insn(pc as usize) else { return 1 };
+    let word = |k: usize| p.code.get(pc as usize + k).copied().unwrap_or(0);
+    let i = Insn { word: word(0), aux: word(1), aux2: word(2), len: 2 };
     let regs = regs as *mut Value;
     if i.opcode() == GLOOKUP {
         // A code variant holds the resolved value in place of the lookup index.
@@ -185,18 +280,114 @@ pub unsafe extern "C" fn fast_leaf(lang: *mut u8, proto: *const u8, pc: u32, reg
 
 /// Scalar leaf alternatives. Keep checked conversions on the throwing helper.
 pub(crate) fn scalar(i: &Insn) -> Option<lumen_vm::bytecode::jit::ScalarOp> {
-    use lumen_vm::bytecode::{jit::ScalarOp, CmpOp};
+    use lumen_vm::bytecode::jit::{F32Op, IntOperand, IntWidth, ScalarOp};
+    use lumen_vm::bytecode::CmpOp;
 
+    let int = |tag: u8| {
+        let width = match tag {
+            T_I4 => IntWidth::I32,
+            T_I8 | T_NINT => IntWidth::I64,
+            T_PTR => IntWidth::Pointer,
+            _ => return None,
+        };
+        // An integer cast to a pointer is one in name only.
+        let integer = (tag == T_PTR).then_some(T_NINT);
+        Some(IntOperand { tag, integer, width })
+    };
+    let wide = |x: u8, y: u8| match (x, y) {
+        (T_I8, T_I8) => Some(T_I8),
+        (T_NINT, T_NINT | T_I4) | (T_I4, T_NINT) => Some(T_NINT),
+        _ => None,
+    };
     match i.opcode() {
-        extops::CONV => match i.aux {
-            conv::I4 | conv::U4 => Some(ScalarOp::F32ToI32 { unsigned: i.aux == conv::U4 }),
-            conv::R4 => Some(ScalarOp::I32ToF32 { unsigned: false }),
-            flags if flags == (conv::R4 | conv::UN) => Some(ScalarOp::I32ToF32 { unsigned: true }),
-            _ => None,
-        },
+        extops::ARITH => {
+            let op = AOp::from_u32(i.aux)?;
+            let (x, y) = extops::kinds(i.aux);
+            if (x, y) == (Some(T_R4), Some(T_R4)) || (x == Some(T_R4) && matches!(op, AOp::Abs | AOp::Math)) {
+                let op = match op {
+                    AOp::Abs => F32Op::Abs,
+                    AOp::Math => {
+                        let f = crate::arith::MATH.get(extops::math_fn(i.aux))?;
+                        match f.name {
+                            "Sqrt" => F32Op::Sqrt,
+                            "Floor" => F32Op::Floor,
+                            "Ceiling" => F32Op::Ceil,
+                            _ => F32Op::Call(f.bits),
+                        }
+                    }
+                    AOp::Min => F32Op::Min,
+                    AOp::Max => F32Op::Max,
+                    _ => return None,
+                };
+                return Some(ScalarOp::F32 { op });
+            }
+            let (x, y) = (int(x?)?, int(y?)?);
+            let (p, q) = (x.tag == T_PTR, y.tag == T_PTR);
+            // An address moved by a distance is an address; all else is as wide as its operands.
+            let to = match op {
+                AOp::Add if p != q => T_PTR,
+                AOp::Sub if p && !q => T_PTR,
+                AOp::Sub if p == q => if p { T_NINT } else { wide(x.tag, y.tag)? },
+                AOp::And | AOp::Or | AOp::Xor if p && !q => T_NINT,
+                AOp::Add | AOp::Mul | AOp::And | AOp::Or | AOp::Xor if !p && !q => wide(x.tag, y.tag)?,
+                _ => return None,
+            };
+            Some(ScalarOp::Int { op: i32_arith(op)?, x, y, to: int(to)? })
+        }
+        extops::CONV => {
+            let (source, flags) = (extops::kinds(i.aux).0, i.aux & 0xffff);
+            if let Some(from) = source.and_then(int) {
+                // `conv.u` of an int32 extends the 32-bit pattern with zeros.
+                let zero = matches!(flags & 0xff, conv::U8 | conv::U) || flags & conv::UN != 0;
+                let from = IntOperand { width: if from.tag == T_I4 && zero { IntWidth::U32 } else { from.width }, ..from };
+                let to = |tag, width| Some(ScalarOp::IntConvert { from, to: IntOperand { tag, integer: None, width } });
+                return match flags & !conv::UN {
+                    conv::I1 => to(T_I4, IntWidth::I8),
+                    conv::U1 => to(T_I4, IntWidth::U8),
+                    conv::I2 => to(T_I4, IntWidth::I16),
+                    conv::U2 => to(T_I4, IntWidth::U16),
+                    conv::I4 | conv::U4 => to(T_I4, IntWidth::I32),
+                    conv::I8 | conv::U8 => to(T_I8, IntWidth::I64),
+                    conv::I | conv::U => to(T_NINT, IntWidth::I64),
+                    conv::R4 if from.tag == T_I4 => Some(ScalarOp::I32ToF32 { unsigned: zero }),
+                    _ => None,
+                };
+            }
+            match flags {
+                conv::R4 if source == Some(T_R4) => Some(ScalarOp::F32 { op: F32Op::Copy }),
+                conv::I4 | conv::U4 if source == Some(T_R4) => Some(ScalarOp::F32ToI32 { unsigned: flags == conv::U4 }),
+                _ => None,
+            }
+        }
         extops::CMP => {
+            let cond = Cond::from_u32(i.aux)?;
+            let (x, y) = extops::kinds(i.aux);
+            if let (Some(x), Some(y)) = (x.and_then(int), y.and_then(int)) {
+                let op = match (x.tag, y.tag) {
+                    (T_PTR, T_I4) | (T_I4, T_PTR) => return None,
+                    // Addresses have no sign.
+                    (T_PTR, _) | (_, T_PTR) => i32_cmp(match cond {
+                        Cond::Lt => Cond::LtUn,
+                        Cond::Le => Cond::LeUn,
+                        Cond::Gt => Cond::GtUn,
+                        Cond::Ge => Cond::GeUn,
+                        c => c,
+                    }),
+                    _ => i32_cmp(cond),
+                };
+                return Some(ScalarOp::IntCompare { op, x, y });
+            }
+            match (x, y, cond) {
+                // `GtUn` with null is how a reference is tested for not being null.
+                (None, None, Cond::Eq | Cond::Ne | Cond::GtUn) => {
+                    let tags = 1 << T_OBJ | 1 << T_STR | 1 << T_FUNC | 1 << T_CELL;
+                    return Some(ScalarOp::HandleCompare { op: i32_cmp(cond), tags, nil: T_NULL });
+                }
+                (Some(T_R4), Some(T_R4), _) => {}
+                _ => return None,
+            }
             // Unordered relations pass on NaN, so negate the opposite ordered predicate.
-            let (op, negate) = match Cond::from_u32(i.aux)? {
+            let (op, negate) = match cond {
                 Cond::Eq => (CmpOp::Eq, false),
                 Cond::Ne => (CmpOp::Ne, false),
                 Cond::Lt => (CmpOp::Lt, false),
@@ -258,37 +449,40 @@ pub fn lower(i: &Insn) -> ExtJit {
     let leaf = ExtJit::Leaf { writes: one, leaf: fast_leaf };
     let store = ExtJit::Leaf { writes: None, leaf: fast_leaf };
     let int32 = |op: I32Op| ExtJit::I32 { op, dst: a, x: b, y: c, leaf: Some(fast_leaf as ExtLeaf) };
+    let both32 = extops::kinds(i.aux) == (Some(T_I4), Some(T_I4));
     match i.opcode() {
-        extops::ADD_I4 => int32(I32Op::Add),
-        extops::SUB_I4 => int32(I32Op::Sub),
-        extops::MUL_I4 => int32(I32Op::Mul),
         extops::ARITH => match AOp::from_u32(i.aux) {
             Some(op) => match i32_arith(op) {
-                Some(op) => int32(op),
-                None => leaf,
+                Some(op) if both32 => int32(op),
+                _ => leaf,
             },
             None => call,
         },
         extops::CMP => match Cond::from_u32(i.aux) {
-            Some(cond) => int32(i32_cmp(cond)),
+            Some(cond) if both32 => int32(i32_cmp(cond)),
+            Some(_) => leaf,
             None => call,
         },
-        extops::CONV if i.aux == conv::R8 => ExtJit::ToNum { dst: a, src: b },
+        extops::CONV if i.aux & 0xffff == conv::R8 => ExtJit::ToNum { dst: a, src: b },
         extops::CONV => leaf,
         GLDSFLD | GVMTARGET => call,
         GLOOKUP | extops::LDSFLD => leaf,
         extops::STSFLD => store,
         GSTSFLD => effect,
         extops::NEWOBJ | extops::CASTCLASS | extops::ISINST | extops::NEWARR | extops::BOX | extops::UNBOX | extops::NEWMDARR => call,
-        extops::LDFLD | extops::LDELEM | extops::LDLEN => leaf,
-        extops::STFLD | extops::STELEM | extops::NULLCHK => store,
+        extops::LDFLD | extops::LDELEM | extops::LDLEN | extops::ISTYPE => leaf,
+        extops::NULLCHK => ExtJit::Pass { reg: a, tags: 1 << T_OBJ | 1 << T_STR | 1 << T_FUNC | 1 << T_CELL, writes: None },
+        extops::STFLD | extops::STELEM => store,
         // `LDVIRT` rewrites the receiver in `R(A+1)` for a value-type target.
         extops::LDVIRT if b == a.wrapping_add(1) => ExtJit::Leaf { writes: Some((a, 2)), leaf: fast_leaf },
         extops::MDELEM if i.aux & extops::MD_ADDR == 0 && i.aux & extops::MD_SET != 0 => effect,
         extops::MDELEM => call,
         extops::COPY | extops::ZERO | extops::TAKE if c != 0 && i.aux & (extops::BLOCK | extops::ELEMS) == 0 => store,
-        extops::INITARR | extops::FRAME_END | extops::COPY | extops::ZERO | extops::TAKE | extops::XFER => effect,
-        extops::FRAME | extops::BOXV | extops::UNBOXV | extops::RETV | extops::LDSFLDA | extops::LOCALLOC | extops::FNPTR => call,
+        extops::FRAME if i.aux & extops::FRAME_HEAP == 0 => ExtJit::State { writes: one },
+        extops::RETV => ExtJit::State { writes: one },
+        extops::FRAME_END => ExtJit::State { writes: None },
+        extops::INITARR | extops::COPY | extops::ZERO | extops::TAKE | extops::XFER => effect,
+        extops::FRAME | extops::BOXV | extops::UNBOXV | extops::LDSFLDA | extops::LOCALLOC | extops::FNPTR => call,
         extops::LEA | extops::LDIND | extops::ADDR | extops::LDELEMA => leaf,
         extops::STIND => store,
         extops::LDFTN | extops::LDVIRTFTN | extops::NEWDELEGATE | extops::ADOPT => call,
@@ -304,7 +498,7 @@ pub fn reads(i: &Insn) -> Option<[(u8, u8); 2]> {
     let none = [(0, 0), (0, 0)];
     let atomic = extops::ATOMIC_XCHG | extops::ATOMIC_ADD | extops::ATOMIC_CAS;
     Some(match i.opcode() {
-        extops::ADD_I4 | extops::SUB_I4 | extops::MUL_I4 | extops::CMP | extops::LDELEM | extops::LDELEMA | extops::NEWDELEGATE => two(b, c),
+        extops::CMP | extops::LDELEM | extops::LDELEMA | extops::NEWDELEGATE => two(b, c),
         extops::ARITH => match AOp::from_u32(i.aux) {
             Some(op) if op.is_unary() => one(b),
             Some(_) => two(b, c),
@@ -316,6 +510,7 @@ pub fn reads(i: &Insn) -> Option<[(u8, u8); 2]> {
         | extops::LDVIRT
         | extops::CASTCLASS
         | extops::ISINST
+        | extops::ISTYPE
         | extops::NEWARR
         | extops::BOX
         | extops::UNBOX

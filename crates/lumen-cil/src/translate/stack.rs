@@ -25,6 +25,19 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// The tag of its values, where they have but one.
+    pub fn tag(self) -> Option<u8> {
+        Some(match self {
+            Kind::I4 => crate::value::T_I4,
+            Kind::I8 => crate::value::T_I8,
+            Kind::NI => crate::value::T_NINT,
+            Kind::R4 => crate::value::T_R4,
+            Kind::R8 => crate::value::T_R8,
+            Kind::Ptr => crate::value::T_PTR,
+            Kind::Ref | Kind::Val => return None,
+        })
+    }
+
     pub fn is_int(self) -> bool {
         matches!(self, Kind::I4 | Kind::I8 | Kind::NI)
     }

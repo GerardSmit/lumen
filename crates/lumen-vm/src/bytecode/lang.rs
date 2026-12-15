@@ -15,7 +15,7 @@ use std::cell::Cell;
 
 use super::jit::{ElemSpec, EntryReg, EqSpec, ExtJit, FrameLeaves, IcFieldSpec, JitMode, JitSpec, SlotSpec, TableSpec, CALL_WORDS};
 use super::op::{ArithOp, CmpOp, Op};
-use super::{Closure, Insn, Proto, Thread};
+use super::{Closure, Insn, Operand, Proto, Storage, Thread};
 use crate::exec::{IcSlot, Suspend};
 use crate::value::VmValue;
 
@@ -687,6 +687,77 @@ pub trait Lang: Sized + 'static {
 
     // ---- tiering ------------------------------------------------------------------------
 
+    /// Hot prototypes run the functions they call in place ([`Lang::can_inline`] says which).
+    const INLINE_CALLS: bool = false;
+    /// Whether `callee`'s code may run in its caller's frame: nothing the language does looks
+    /// for that frame. Throws still report it ([`Proto::inlined`]).
+    fn can_inline(&self, callee: &Proto<Self>) -> bool {
+        let _ = callee;
+        false
+    }
+    /// The register operands of extension instruction `insn`; `None` when it uses registers
+    /// beyond them or belongs to its own frame.
+    fn ext_operands(insn: &Insn) -> Option<[Operand; 3]> {
+        let _ = insn;
+        None
+    }
+    /// What extension instruction `insn` of `p` writes to its `A` from now on, when that can no longer
+    /// change and the instruction does nothing else: a hot prototype loads it as a constant.
+    fn fixed_result(&self, p: &Proto<Self>, insn: &Insn) -> Option<Self::Value> {
+        let _ = (p, insn);
+        None
+    }
+    /// What extension instruction `insn` does with the storage of its frame.
+    fn storage(&self, insn: &Insn) -> Option<Storage> {
+        let _ = insn;
+        None
+    }
+    /// Instead of `open` ([`Storage::Open`]): put the address of byte `at` of the block at
+    /// `R(anchor)` in `R(a)`, then clear the bytes there as `open` would have, releasing the
+    /// references they hold.
+    fn open_part(&self, open: &Insn, a: u8, anchor: u8, at: u32) -> [Insn; 2] {
+        let _ = (open, a, anchor, at);
+        unreachable!("open_part without storage")
+    }
+    /// A block of `bytes` with those of the `Open` instructions at their offsets in it.
+    fn grown_block(&mut self, bytes: u32, parts: &[(u32, Insn)]) -> u32 {
+        let _ = (bytes, parts);
+        unreachable!("grown_block without storage")
+    }
+    /// `insn`, which opens or closes a block, for a block [`Lang::grown_block`] made.
+    fn with_block(&self, insn: &Insn, block: u32) -> Insn {
+        let _ = (insn, block);
+        unreachable!("with_block without storage")
+    }
+    /// Whether extension instruction `insn` only finds the function to call for the receiver in
+    /// `R(B)`, writing it to its `A`.
+    fn finds_callee(insn: &Insn) -> bool {
+        let _ = insn;
+        false
+    }
+    /// The class of `v` for [`Lang::callee_for`], never 0; `usize::MAX` when it has none.
+    fn receiver_class(v: &Self::Value) -> usize {
+        let _ = v;
+        usize::MAX
+    }
+    /// The function that `insn` ([`Lang::finds_callee`]) finds for every receiver of `class`, and
+    /// an instruction that writes to `R(A)` whether `R(B)` is of that class (the caller fills in
+    /// the registers).
+    fn callee_for(&self, insn: &Insn, class: usize) -> Option<(Self::Value, Insn)> {
+        let _ = (insn, class);
+        None
+    }
+    /// The language data of `p` for a version with its instructions moved: `map[old] = new` for
+    /// every instruction start, `map[p.code.len()]` the new length. `None` keeps `p` as it is.
+    fn moved_data(&self, p: &Proto<Self>, map: &[usize]) -> Option<Self::ProtoData> {
+        let _ = (p, map);
+        None
+    }
+    /// Calls of function value `f` run `better` from now on.
+    fn set_better(&mut self, f: &Self::Value, better: Closure<Self>) {
+        let _ = (f, better);
+    }
+
     /// A prototype's entry counter asks for a look ([`TierCounters::entry_due`](crate::exec::tier::TierCounters::entry_due)).
     fn hot_entry(&mut self, proto: &Proto<Self>) {
         let _ = proto;
@@ -732,6 +803,20 @@ pub trait Lang: Sized + 'static {
     /// Trivial single-precision values with an f32 at the shared payload
     /// offset. Other payload bytes have no meaning.
     const JIT_F32: Option<u8> = None;
+    /// Only the instruction itself writes to the registers of a frame while native code runs it,
+    /// and only those it names as written: native code keeps what it learned about the others.
+    const JIT_FACTS: bool = false;
+    /// With [`Lang::JIT_FACTS`]: whatever `insn` writes to its registers needs no count.
+    fn jit_plain(&self, insn: &Insn) -> bool {
+        let _ = insn;
+        false
+    }
+    /// With [`Lang::JIT_FACTS`]: the registers of `p` the language itself writes to, as it does
+    /// when it enters an exception handler.
+    fn jit_outside_writes(&self, p: &Proto<Self>) -> Vec<u8> {
+        let _ = p;
+        Vec::new()
+    }
     /// The tables native code indexes inline (see [`TableSpec`]); `None` runs every table op
     /// through its helper.
     const JIT_TABLE: Option<TableSpec> = None;
@@ -815,6 +900,11 @@ pub trait Lang: Sized + 'static {
     /// Describe a memory operation only when tag and header checks suffice
     /// to guarantee valid access, trivial scalar tags and no write barrier.
     fn jit_memory(_insn: &Insn) -> Option<super::jit::MemoryOp> {
+        None
+    }
+    /// The variable an extension instruction copies to or from its `A`, when its address never
+    /// changes. Asked once per compile.
+    fn jit_slot(&self, _insn: &Insn) -> Option<super::jit::FixedSlot> {
         None
     }
     /// A nonthrowing extension that transfers one owner into language state

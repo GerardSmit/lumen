@@ -8,11 +8,11 @@
 //! The shared JIT compiles hot methods: `R8` is its number tag, `I8` its integer tag and `I4`
 //! its 32-bit integer tag (`JIT_I32`); `crate::jit` holds the spec and the extension-op lowering.
 
-use std::cell::{Cell, OnceCell};
+use std::cell::Cell;
 
 use lumen_vm::bytecode::jit::{EqSpec, ExtJit, JitSpec};
 use lumen_vm::bytecode::{
-    ArithOp, CallOther, Callee, Closure, CmpOp, ExtCtx, ExtFlow, Insn, Lang, NativeCall, NativeRet, Proto, Site, VmError,
+    ArithOp, CallOther, Callee, Closure, CmpOp, ExtCtx, ExtFlow, Insn, Lang, NativeCall, NativeRet, Operand, Proto, Site, Storage, VmError,
 };
 use lumen_vm::exec::IcSlot;
 
@@ -23,7 +23,7 @@ use crate::objects::{self, field_parts};
 use crate::valuetypes::address;
 use crate::runtime::{RtExc, Runtime, VmThread};
 use crate::translate::CilProto;
-use crate::types::{FieldId, InitState, MethodId, Store};
+use crate::types::{FieldId, InitState, MethodId, Store, TypeId};
 use crate::value::{Value, W};
 
 type R<T> = Result<T, Value>;
@@ -108,10 +108,23 @@ impl Lang for Runtime {
     const JIT_EQ: Option<EqSpec> = Some(crate::jit::EQ);
     const JIT_I32: Option<u8> = Some(crate::value::T_I4);
     const JIT_F32: Option<u8> = Some(crate::value::T_R4);
+    const JIT_FACTS: bool = true;
+
+    fn jit_plain(&self, i: &Insn) -> bool {
+        crate::jit::plain(self, i)
+    }
+
+    fn jit_outside_writes(&self, p: &Proto<Self>) -> Vec<u8> {
+        p.data.eh.regions.iter().flat_map(|r| r.clauses.iter().map(|c| c.cont_reg).chain([r.stack_reg])).collect()
+    }
     const JIT_RESOLVE: Option<unsafe extern "C" fn(*const u8) -> *const u8> = Some(crate::jit::resolve_direct);
 
     fn jit_memory(i: &Insn) -> Option<lumen_vm::bytecode::jit::MemoryOp> {
         crate::jit::memory(i)
+    }
+
+    fn jit_slot(&self, i: &Insn) -> Option<lumen_vm::bytecode::jit::FixedSlot> {
+        crate::jit::slot(self, i)
     }
 
     fn jit_pin_operand(i: &Insn) -> Option<u8> {
@@ -306,7 +319,12 @@ impl Lang for Runtime {
 
     fn new_closure(&mut self, c: Closure<Self>) -> Value {
         let method = c.proto.data.method;
-        Value::Func(alloc(NO_TYPE, ObjData::Method(MethodFn { method, closure: OnceCell::from(c), body: false })))
+        let g = alloc(NO_TYPE, ObjData::Method(MethodFn::new(method, false)));
+        // SAFETY: nothing else has seen the object yet.
+        if let ObjData::Method(m) = unsafe { payload(&g).data() } {
+            m.set_closure(c);
+        }
+        Value::Func(g)
     }
 
     #[inline(always)]
@@ -314,7 +332,7 @@ impl Lang for Runtime {
         if let Value::Func(g) = v {
             // SAFETY: a function object never changes kind; `v` keeps it alive.
             match unsafe { payload(g).data() } {
-                ObjData::Method(m) => match m.closure.get() {
+                ObjData::Method(m) => match m.closure() {
                     Some(c) => Callee::Closure(c),
                     None => Callee::Other,
                 },
@@ -341,8 +359,15 @@ impl Lang for Runtime {
             }
             _ => unreachable!("call_native on a bytecode function"),
         };
-        let args: Vec<Value> = th.args(&call).to_vec();
-        let v = f(self, &args)?;
+        // A callback can move the stack: the native gets its arguments elsewhere.
+        let v = match th.args(&call) {
+            [] => f(self, &[]),
+            [a] => f(self, &[a.clone()]),
+            [a, b] => f(self, &[a.clone(), b.clone()]),
+            [a, b, c] => f(self, &[a.clone(), b.clone(), c.clone()]),
+            [a, b, c, d] => f(self, &[a.clone(), b.clone(), c.clone(), d.clone()]),
+            args => f(self, &args.to_vec()),
+        }?;
         th.push(v);
         Ok(NativeRet::Return(1))
     }
@@ -354,7 +379,7 @@ impl Lang for Runtime {
             // SAFETY: as above.
             if let ObjData::Method(m) = unsafe { payload(g).data() } {
                 let closure = self.build_closure(th, m.method, m.body)?;
-                let _ = m.closure.set(closure);
+                m.set_closure(closure);
                 return Ok(CallOther::Retry { nargs: call.nargs });
             }
         }
@@ -425,21 +450,9 @@ impl Lang for Runtime {
     unsafe fn ext_fast(i: &Insn, regs: *mut Value, _consts: *const Value) -> bool {
         let r = |k: usize| &*regs.add(k);
         let v = match i.opcode() {
-            extops::ADD_I4 => match (r(i.b()), r(i.c())) {
-                (Value::I4(W(x)), Value::I4(W(y))) => Value::i4(x.wrapping_add(*y)),
-                _ => return false,
-            },
-            extops::SUB_I4 => match (r(i.b()), r(i.c())) {
-                (Value::I4(W(x)), Value::I4(W(y))) => Value::i4(x.wrapping_sub(*y)),
-                _ => return false,
-            },
-            extops::MUL_I4 => match (r(i.b()), r(i.c())) {
-                (Value::I4(W(x)), Value::I4(W(y))) => Value::i4(x.wrapping_mul(*y)),
-                _ => return false,
-            },
             extops::ARITH => {
                 let Some(op) = AOp::from_u32(i.aux) else { return false };
-                match arith::arith(op, r(i.b()), r(i.c())) {
+                match arith::arith(op, i.aux, r(i.b()), r(i.c())) {
                     Ok(v) => v,
                     Err(_) => return false,
                 }
@@ -459,6 +472,7 @@ impl Lang for Runtime {
                     }
                 }
             }
+            extops::ISTYPE => Value::bool(objects::obj_of(r(i.b())).is_some_and(|o| o.type_id() == TypeId(i.aux))),
             // The common value-type operations cannot re-enter the VM. Leave null
             // checks, exceptional cases and atomic updates to exec_value_op.
             extops::COPY | extops::TAKE | extops::ZERO if i.c() != 0 && i.aux & (extops::BLOCK | extops::ELEMS) == 0 => {
@@ -593,18 +607,9 @@ impl Lang for Runtime {
         let base = cx.base;
         let (a, b, c) = (base + i.a(), base + i.b(), base + i.c());
         match i.opcode() {
-            extops::ADD_I4 | extops::SUB_I4 | extops::MUL_I4 => {
-                let op = match i.opcode() {
-                    extops::ADD_I4 => AOp::Add,
-                    extops::SUB_I4 => AOp::Sub,
-                    _ => AOp::Mul,
-                };
-                let v = arith::binary(op, th.slot(b), th.slot(c)).map_err(|e| self.arith_err(e))?;
-                th.set_slot(a, v);
-            }
             extops::ARITH => {
                 let op = AOp::from_u32(i.aux).ok_or_else(|| self.bad("unknown arithmetic operation"))?;
-                let v = arith::arith(op, th.slot(b), th.slot(c)).map_err(|e| self.arith_err(e))?;
+                let v = arith::arith(op, i.aux, th.slot(b), th.slot(c)).map_err(|e| self.arith_err(e))?;
                 th.set_slot(a, v);
             }
             extops::CONV => {
@@ -615,6 +620,10 @@ impl Lang for Runtime {
                 let cond = Cond::from_u32(i.aux).ok_or_else(|| self.bad("unknown comparison"))?;
                 let r = arith::compare(cond, th.slot(b), th.slot(c)).map_err(|e| self.arith_err(e))?;
                 th.set_slot(a, Value::bool(r));
+            }
+            extops::ISTYPE => {
+                let is = objects::obj_of(th.slot(b)).is_some_and(|o| o.type_id() == TypeId(i.aux));
+                th.set_slot(a, Value::bool(is));
             }
             extops::LDSFLD => {
                 let f = FieldId(i.aux);
@@ -652,6 +661,78 @@ impl Lang for Runtime {
             op => return Err(self.vm_error(VmError::BadOp(op))),
         }
         Ok(ExtFlow::Next)
+    }
+
+    const INLINE_CALLS: bool = true;
+
+    fn can_inline(&self, callee: &Proto<Self>) -> bool {
+        // NoInlining, Synchronized and NoOptimization ask for a frame of their own.
+        let m = callee.data.method;
+        self.ts.method(m).impl_flags & (0x08 | 0x20 | 0x40) == 0
+            && callee.data.eh.regions.is_empty()
+            && callee.data.lookups.is_empty()
+            && !crate::async_rt::is_async(self, m)
+    }
+
+    fn ext_operands(i: &Insn) -> Option<[Operand; 3]> {
+        extops::operands(i)
+    }
+
+    fn fixed_result(&self, p: &Proto<Self>, i: &Insn) -> Option<Value> {
+        if i.opcode() == crate::generics::GLOOKUP && p.ctx_key != 0 {
+            // A code variant holds the resolved value in place of the lookup index.
+            return p.consts.get(i.aux as usize).filter(|v| !matches!(v, Value::Ptr(_))).cloned();
+        }
+        self.fixed_static(i)
+    }
+
+    fn storage(&self, i: &Insn) -> Option<Storage> {
+        self.frame_storage(i)
+    }
+
+    fn open_part(&self, open: &Insn, a: u8, anchor: u8, at: u32) -> [Insn; 2] {
+        self.frame_part(open, a, anchor, at)
+    }
+
+    fn grown_block(&mut self, bytes: u32, parts: &[(u32, Insn)]) -> u32 {
+        self.grown_frame(bytes, parts)
+    }
+
+    fn with_block(&self, i: &Insn, block: u32) -> Insn {
+        Insn { aux: block | i.aux & extops::FRAME_TRIM, ..*i }
+    }
+
+    fn finds_callee(i: &Insn) -> bool {
+        i.opcode() == extops::LDVIRT
+    }
+
+    fn receiver_class(v: &Value) -> usize {
+        objects::obj_of(v).map_or(usize::MAX, |o| o.type_id().0 as usize + 1)
+    }
+
+    fn callee_for(&self, i: &Insn, class: usize) -> Option<(Value, Insn)> {
+        let ty = TypeId(u32::try_from(class - 1).ok()?);
+        let (target, false) = self.ts.cached_virtual(ty, MethodId(i.aux))? else { return None };
+        let test = Insn { word: extops::ISTYPE as u32, aux: ty.0, aux2: 0, len: 2 };
+        Some((self.cached_method(target)?.clone(), test))
+    }
+
+    fn moved_data(&self, p: &Proto<Self>, map: &[usize]) -> Option<CilProto> {
+        let data = &p.data;
+        let fixed = self.debug.attached()
+            || self.ts.method(data.method).impl_flags & 0x40 != 0
+            || !data.lookups.is_empty()
+            || crate::async_rt::is_async(self, data.method);
+        (!fixed).then(|| CilProto { method: data.method, lookups: Vec::new(), eh: data.eh.moved(map) })
+    }
+
+    fn set_better(&mut self, f: &Value, better: Closure<Self>) {
+        if let Value::Func(g) = f {
+            // SAFETY: a function object never changes kind; `f` keeps it alive.
+            if let ObjData::Method(m) = unsafe { payload(g).data() } {
+                m.set_better(better);
+            }
+        }
     }
 
     fn debug_slot(&mut self) -> Option<&mut lumen_vm::bytecode::debug::DebugSlot<Self>> {

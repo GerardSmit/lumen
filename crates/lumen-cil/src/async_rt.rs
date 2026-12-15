@@ -221,7 +221,7 @@ impl Runtime {
         if let Some(v) = self.asy.bodies.get(&m) {
             return v.clone();
         }
-        let v = Value::Func(alloc(NO_TYPE, ObjData::Method(MethodFn { method: m, closure: Default::default(), body: true })));
+        let v = Value::Func(alloc(NO_TYPE, ObjData::Method(MethodFn::new(m, true))));
         self.asy.bodies.insert(m, v.clone());
         v
     }
@@ -326,11 +326,11 @@ fn resume(rt: &mut Runtime, op: &Rc<AsyncOp>, signal: Resume<Value>) -> R<()> {
 fn ensure_built(rt: &mut Runtime, f: &Value) -> R<()> {
     if let Value::Func(g) = f {
         if let ObjData::Method(m) = unsafe { payload(g).data() } {
-            if m.closure.get().is_none() {
+            if m.closure().is_none() {
                 let th = rt.th;
                 // SAFETY: `th` is the thread the caller runs on; the translation nests on it.
                 let c = rt.build_closure(unsafe { &mut *th }, m.method, m.body)?;
-                let _ = m.closure.set(c);
+                m.set_closure(c);
             }
         }
     }

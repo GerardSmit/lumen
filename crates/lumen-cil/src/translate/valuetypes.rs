@@ -14,7 +14,7 @@ use super::objects::kind_of_store;
 use super::*;
 use crate::metadata::MethodSignature;
 use crate::objects::field_aux;
-use crate::types::{Prim, Store, TypeId, TypeKind};
+use crate::types::{Store, TypeId, TypeKind};
 
 /// The error that asks `translate` to run again with a frame block (a struct temporary was needed
 /// in a method that did not plan for one).
@@ -67,16 +67,6 @@ pub(super) fn scan(body: &IlBody, nargs: usize) -> Scan {
         }
     }
     s
-}
-
-pub(super) fn kind_of_prim(p: Prim) -> Kind {
-    match p {
-        Prim::Bool | Prim::Char | Prim::I1 | Prim::U1 | Prim::I2 | Prim::U2 | Prim::I4 | Prim::U4 => Kind::I4,
-        Prim::I8 | Prim::U8 => Kind::I8,
-        Prim::R4 => Kind::R4,
-        Prim::R8 => Kind::R8,
-        Prim::IntPtr | Prim::UIntPtr => Kind::NI,
-    }
 }
 
 /// How a value of some type is stored through a pointer.

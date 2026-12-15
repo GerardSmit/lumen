@@ -124,7 +124,7 @@ impl Lang for Interp {
         call: Some(CallSpec { tag: 7, kind: None, closure: || 0 }),
         int_tag: Some(5),
         num_ints: false,
-        int_div: Some(IntDivSpec { div: ArithOp::IDiv, round: IntRound::Floor }),
+        int_div: Some(IntDivSpec { div: ArithOp::IDiv, round: IntRound::Floor, checked_rem: false }),
         float_mod: None,
         vector: None,
     });

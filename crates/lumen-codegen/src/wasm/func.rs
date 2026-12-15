@@ -23,9 +23,8 @@
 //! each `loop` tells the validator so. An `if` transfers control on its true arm, then falls
 //! through to its false arm.
 //!
-//! An irreducible CFG (a retreating edge whose target does not dominate its source) is emitted
-//! as a dispatch loop instead: a `loop` around a `br_table` over a label local selects the
-//! block, and every edge sets the label and re-enters the loop.
+//! A loop with several entries has no header that dominates it. It is entered through a gate
+//! ([`super::reduce`]): a block that branches on a local every edge to an entry sets first.
 //!
 //! **Values.** Constants are rematerialized at each use; a pure single-result instruction with
 //! one use in its own block is emitted as a nested expression at that use (moving a pure
@@ -36,6 +35,7 @@
 //! when a parameter is also a source.
 
 use super::encode::*;
+use super::reduce::{shape, Shape};
 use super::{Config, Types};
 use crate::cfg::Cfg;
 use crate::ir::*;
@@ -59,15 +59,13 @@ enum Frame {
     Block(Block),
     /// The `loop` headed by the given block.
     Loop(Block),
-    /// The dispatch loop of an irreducible function.
-    Dispatch,
     /// An `if` or a `br_table` trampoline: never a branch target by name.
     Other,
 }
 
 struct Emitter<'a> {
     f: &'a Function,
-    cfg: Cfg,
+    shape: Shape,
     config: &'a Config,
     types: &'a mut Types,
     resolve: &'a dyn Fn(u32) -> Option<u32>,
@@ -82,8 +80,8 @@ struct Emitter<'a> {
     return_arg: Vec<bool>,
     /// Dominator-tree children that are merge nodes, latest in RPO first.
     merge_children: Vec<Vec<Block>>,
-    /// The label local of the dispatch loop, for an irreducible CFG.
-    label: Option<u32>,
+    /// The local that selects a gate's entry.
+    selector: Option<u32>,
     stack: Vec<Frame>,
     code: Vec<u8>,
 }
@@ -324,27 +322,28 @@ pub(super) fn compile(
         },
     );
 
-    // Loop headers, merge nodes, reducibility.
+    // Loop headers and merge nodes.
+    let shape = shape(f, cfg);
+    let cfg = &shape.cfg;
+    let n = n + shape.gates.len();
     let rpo_of = |b: Block| cfg.rpo_index[b.index()];
     let mut fwd_in = vec![0u32; n];
     let mut loop_header = vec![false; n];
-    let mut reducible = true;
     for &b in &cfg.rpo {
-        for t in f.successors(b) {
+        for t in shape.successors(f, b) {
             if rpo_of(t) > rpo_of(b) {
                 fwd_in[t.index()] += 1;
             } else {
                 loop_header[t.index()] = true;
-                reducible &= cfg.dominates(t, b);
             }
         }
     }
     // A branch to a shared result block can return directly. Such a
     // block has no other effects or successors, so omit its label too.
     let mut return_arg = vec![false; n];
-    if reducible && f.sig.results.len() == 1 {
+    if f.sig.results.len() == 1 {
         for &b in &cfg.rpo {
-            let block = &f.blocks[b.index()];
+            let Some(block) = f.blocks.get(b.index()) else { continue };
             if let ([p], [inst]) = (&block.params[..], &block.insts[..]) {
                 return_arg[b.index()] =
                     matches!(f.inst(*inst), InstData::Return { args } if args == &[*p]);
@@ -356,14 +355,14 @@ pub(super) fn compile(
         ch.retain(|c| fwd_in[c.index()] >= 2 && !return_arg[c.index()]);
         ch.sort_by_key(|&c| std::cmp::Reverse(rpo_of(c)));
     }
-    let label = (!reducible).then(|| match new_local(Type::I32, &mut locals) {
+    let selector = (!shape.gates.is_empty()).then(|| match new_local(Type::I32, &mut locals) {
         Home::Local(l) => l,
         _ => unreachable!(),
     });
 
     let mut e = Emitter {
         f,
-        cfg,
+        shape,
         config,
         types,
         resolve,
@@ -374,15 +373,11 @@ pub(super) fn compile(
         loop_header,
         return_arg,
         merge_children,
-        label,
+        selector,
         stack: Vec::new(),
         code: Vec::new(),
     };
-    if reducible {
-        e.tree(entry)?;
-    } else {
-        e.dispatch()?;
-    }
+    e.tree(entry)?;
 
     // Locals, run-length encoded by type, then the expression.
     let mut out = Vec::new();
@@ -450,6 +445,9 @@ impl Emitter<'_> {
     /// `x`'s code wrapped in blocks for its merge children from index `i` on.
     fn node_within(&mut self, x: Block, i: usize) -> Result<(), String> {
         let Some(&y) = self.merge_children[x.index()].get(i) else {
+            if let Some(gate) = x.index().checked_sub(self.f.blocks.len()) {
+                return self.gate(gate);
+            }
             self.body(x)?;
             return self.terminator(x);
         };
@@ -459,31 +457,21 @@ impl Emitter<'_> {
         self.tree(y)
     }
 
-    /// Irreducible fallback: `loop { block … block { br_table } <b0> … } <bn-1> }`.
-    fn dispatch(&mut self) -> Result<(), String> {
-        let label = self.label.expect("dispatch label");
-        let blocks = self.cfg.rpo.clone();
-        self.open(0x03, Frame::Dispatch);
-        for _ in &blocks {
-            self.open(0x02, Frame::Other);
-        }
-        self.op(0x20);
-        self.u(label as u64);
-        self.op(0x0e);
-        self.u(blocks.len() as u64);
-        for i in 0..blocks.len() {
-            self.u(i as u64);
-        }
-        self.u(0);
-        // Label i names blocks[i] (RPO index), which follows the i-th innermost block.
-        for &b in &blocks {
+    /// Continue at the entry the selector names.
+    fn gate(&mut self, gate: usize) -> Result<(), String> {
+        let selector = self.selector.expect("a selector");
+        let entries = self.shape.gates[gate].clone();
+        for (k, &t) in entries.iter().enumerate().skip(1) {
+            self.op(0x20);
+            self.u(selector as u64);
+            self.op(0x41);
+            sleb(&mut self.code, k as i64);
+            self.op(0x46);
+            self.open(0x04, Frame::Other);
+            self.tree(t)?;
             self.close();
-            self.body(b)?;
-            self.terminator(b)?;
         }
-        self.close();
-        self.op(0x00);
-        Ok(())
+        self.tree(entries[0])
     }
 
     fn terminator(&mut self, x: Block) -> Result<(), String> {
@@ -567,11 +555,11 @@ impl Emitter<'_> {
 
     /// The label frame an edge branches to when it needs no copies and no inline code.
     fn plain_br(&self, x: Block, call: &BlockCall) -> Option<Frame> {
-        if self.label.is_some() || self.return_arg[call.block.index()] || self.has_copies(call) {
+        if self.shape.via[call.block.index()].is_some() || self.return_arg[call.block.index()] || self.has_copies(call) {
             return None;
         }
         let t = call.block;
-        if self.cfg.rpo_index[t.index()] <= self.cfg.rpo_index[x.index()] {
+        if self.shape.cfg.rpo_index[t.index()] <= self.shape.cfg.rpo_index[x.index()] {
             Some(Frame::Loop(t))
         } else if self.fwd_in[t.index()] >= 2 {
             Some(Frame::Block(t))
@@ -619,15 +607,15 @@ impl Emitter<'_> {
             }
         }
 
-        let t = call.block;
-        if let Some(label) = self.label {
+        let mut t = call.block;
+        if let Some((gate, k)) = self.shape.via[t.index()] {
             self.op(0x41);
-            sleb(&mut self.code, self.cfg.rpo_index[t.index()] as i64);
+            sleb(&mut self.code, k as i64);
             self.op(0x21);
-            self.u(label as u64);
-            return self.br(Frame::Dispatch);
+            self.u(self.selector.expect("a selector") as u64);
+            t = gate;
         }
-        if self.cfg.rpo_index[t.index()] <= self.cfg.rpo_index[x.index()] {
+        if self.shape.cfg.rpo_index[t.index()] <= self.shape.cfg.rpo_index[x.index()] {
             self.br(Frame::Loop(t))
         } else if self.fwd_in[t.index()] >= 2 {
             // The very next byte closes this block. A branch to its end

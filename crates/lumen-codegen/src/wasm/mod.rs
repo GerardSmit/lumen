@@ -16,6 +16,7 @@
 
 mod encode;
 mod func;
+mod reduce;
 #[cfg(test)]
 mod tests;
 

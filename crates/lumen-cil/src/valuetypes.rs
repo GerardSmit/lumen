@@ -15,10 +15,11 @@
 //! A struct returned from a method travels through the return buffer: `RETV` copies it there
 //! (counting its references), `TAKE` moves it into the caller's temporary.
 
-use lumen_vm::bytecode::{Insn, Lang};
+use lumen_vm::bytecode::{Insn, Lang, Storage};
 
 use crate::extops::{self, FRAME_HEAP};
 use crate::heap::{alloc_object, payload, release_word, retain_word, ObjData};
+use crate::metadata::SigType;
 use crate::objects::{field_parts, load, obj_of, store};
 use crate::runtime::{RtExc, Runtime, VmThread};
 use crate::types::{FieldId, Store, TypeId};
@@ -290,6 +291,36 @@ impl Runtime {
         }
     }
 
+    /// What a `LDSFLD` or `LDSFLDA` writes for good: the value of a `readonly` field, or the
+    /// address of a field that has its storage, once the type's initializer is done.
+    pub(crate) fn fixed_static(&self, i: &Insn) -> Option<Value> {
+        let op = i.opcode();
+        if !matches!(op, extops::LDSFLD | extops::LDSFLDA) {
+            return None;
+        }
+        let f = FieldId(i.aux);
+        let fd = self.ts.field(f);
+        let ty = self.ts.ty(fd.owner);
+        // Every thread has its own value of a thread static, in the same slot.
+        if !matches!(ty.init.get(), crate::types::InitState::Done) || self.ts.field_has_attribute(f, "System.ThreadStaticAttribute") {
+            return None;
+        }
+        let v = ty.statics.borrow().get(fd.slot as usize)?.clone();
+        match (&v, &fd.ty) {
+            // SAFETY: `v` keeps the cell alive, and the statics table does after it.
+            (Value::Cell(g), _) if op == extops::LDSFLDA => match unsafe { payload(g) }.data() {
+                ObjData::Cell(c) => Some(Value::Ptr(c as *const Value as usize + 8)),
+                _ => None,
+            },
+            // A struct's holder is written in place, never replaced.
+            (Value::Obj(_), SigType::ValueType(_) | SigType::GenericInst { value_type: true, .. }) => {
+                (op == extops::LDSFLDA).then(|| obj_of(&v).map(|o| Value::Ptr(o.body() as usize)))?
+            }
+            (Value::Cell(_), _) => None,
+            _ => (op == extops::LDSFLD && fd.is_init_only()).then_some(v),
+        }
+    }
+
     /// Store `v` in the static field `f` (the type must already be initialised).
     pub(crate) fn store_static(&mut self, f: FieldId, v: Value) {
         let (owner, slot) = {
@@ -388,6 +419,35 @@ impl Runtime {
     fn struct_facts(&self, t: TypeId) -> (usize, &[u32]) {
         let td = self.ts.ty(t);
         (td.obj.size.get() as usize, td.mt.ref_offsets())
+    }
+
+    /// `Lang::storage`: frame blocks and struct returns. An async body's block is an object.
+    pub(crate) fn frame_storage(&self, i: &Insn) -> Option<Storage> {
+        Some(match i.opcode() {
+            extops::FRAME if i.aux & FRAME_HEAP == 0 => {
+                let (size, refs) = self.struct_facts(TypeId(i.aux));
+                Storage::Open { bytes: size as u32, counted: !refs.is_empty() }
+            }
+            extops::FRAME_END => Storage::Close,
+            extops::RETV if self.struct_facts(TypeId(i.aux)).1.is_empty() => Storage::Return,
+            extops::TAKE if i.c() != 0 => Storage::Take,
+            extops::LEA => Storage::Address,
+            extops::XFER => Storage::Transfer { count: i.b() as u8 },
+            extops::ADOPT => Storage::Adopt,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn frame_part(&self, open: &Insn, a: u8, anchor: u8, at: u32) -> [Insn; 2] {
+        let (size, refs) = self.struct_facts(TypeId(open.aux));
+        let plain = if refs.is_empty() { u8::try_from(size).unwrap_or(0) } else { 0 };
+        let op = |op: u8, b: u8, c: u8, aux| Insn { word: u32::from_le_bytes([op, a, b, c]), aux, aux2: 0, len: 2 };
+        [op(extops::LEA, anchor, 0, at), op(extops::ZERO, 0, plain, open.aux)]
+    }
+
+    pub(crate) fn grown_frame(&mut self, bytes: u32, parts: &[(u32, Insn)]) -> u32 {
+        let refs: Vec<u32> = parts.iter().flat_map(|(at, i)| self.struct_facts(TypeId(i.aux)).1.iter().map(move |r| at + r)).collect();
+        self.ts.frame_type(bytes, &refs).0
     }
 
     // Frame operations that need the current thread identity but cannot

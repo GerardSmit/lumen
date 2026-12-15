@@ -2,19 +2,20 @@
 //! addresses and scalar inputs before the final guard. Defer the actual stores
 //! and copies so a miss can execute the original call exactly once.
 use super::*;
+use super::super::memory::payload;
 use super::super::{Action, Region};
-use crate::bytecode::jit::{Frame, MemoryBase, MemoryOp};
+use crate::bytecode::jit::{Frame, MemoryBase, MemoryOp, MemWidth};
 use crate::exec::native::PTR_MEM;
 
 #[derive(Clone, Copy)]
 enum Slot {
     Arg(usize),
     Address(V, u8, usize),
-    Scalar(V, u8, bool),
+    Scalar(V, u8, MemWidth),
 }
 
 enum Write {
-    Store(V, i32, V, MemKind),
+    Store(V, i32, V, MemWidth),
     Copy { dst: V, offset: i32, src: Option<(V, i32)>, bytes: u8 },
 }
 
@@ -86,7 +87,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 }) {
                     return Some(*ptr);
                 }
-                if self.tags[r] != Some(b.tag) {
+                if self.facts.tags[r] != Some(b.tag) {
                     let tag = self.tag(r);
                     let ok = self.is_tag(tag, b.tag);
                     self.guard_or(ok, miss);
@@ -120,7 +121,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     fn inline_writes(&mut self, writes: Vec<Write>) {
         for write in writes {
             match write {
-                Write::Store(p, offset, v, kind) => self.fb.store(kind, p, v, offset),
+                Write::Store(p, offset, v, width) => self.store_width(p, offset, v, width),
                 Write::Copy { dst, offset, src, bytes } => {
                     // Snapshot one copy, not the whole constructor. A later
                     // copy may read the destination of an earlier one.
@@ -158,7 +159,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 Some(Op::Return) => {
                     let result = if i.b() == 2 {
                         match env[i.a()]? {
-                            Slot::Scalar(v, tag, wide) if pin.is_none() => Some((v, tag, scalar(wide))),
+                            Slot::Scalar(v, tag, width) if pin.is_none() => Some((v, tag, payload(width))),
                             Slot::Address(v, tag, owner) if pin == Some(owner) => Some((v, tag, PTR_MEM)),
                             _ => return None,
                         }
@@ -189,7 +190,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                     pin = Some(owner);
                 }
                 None => match L::jit_memory(&i)? {
-                    MemoryOp::Address { base, dst, tag } => {
+                    MemoryOp::Address { base, dst, tag, .. } => {
                         let owner = match env.get(base.reg as usize).copied()?? {
                             Slot::Arg(r) | Slot::Address(_, _, r) => r,
                             _ => return None,
@@ -199,27 +200,27 @@ impl<L: Lang> Tr<'_, '_, L> {
                         let addr = self.fb.binary(BinaryOp::Iadd, p, off);
                         *env.get_mut(dst as usize)? = Some(Slot::Address(addr, tag, owner));
                     }
-                    MemoryOp::Load { base, dst, tag, wide } => {
+                    MemoryOp::Load { base, dst, tag, width } => {
                         let p = self.inline_base(&env, &mut checked, base, miss)?;
-                        let v = self.fb.load(scalar(wide), p, base.offset);
-                        *env.get_mut(dst as usize)? = Some(Slot::Scalar(v, tag, wide));
+                        let v = self.load_width(p, base.offset, width);
+                        *env.get_mut(dst as usize)? = Some(Slot::Scalar(v, tag, width));
                     }
-                    MemoryOp::Store { base, src, tag, wide } => {
+                    MemoryOp::Store { base, src, tag, width } => {
                         let p = self.inline_base(&env, &mut checked, base, miss)?;
                         let v = match env.get(src as usize).copied()?? {
                             Slot::Arg(r) => {
-                                if self.tags[r] != Some(tag) {
+                                if self.facts.tags[r] != Some(tag) {
                                     let t = self.tag(r);
                                     let ok = self.is_tag(t, tag);
                                     self.guard_or(ok, miss);
                                 }
                                 let s = self.slots();
-                                self.fb.load(scalar(wide), s, Self::roff(r) + PAYLOAD)
+                                self.fb.load(payload(width), s, Self::roff(r) + PAYLOAD)
                             }
-                            Slot::Scalar(v, t, w) if t == tag && w == wide => v,
+                            Slot::Scalar(v, t, w) if t == tag && payload(w) == payload(width) => v,
                             _ => return None,
                         };
-                        writes.push(Write::Store(p, base.offset, v, scalar(wide)));
+                        writes.push(Write::Store(p, base.offset, v, width));
                     }
                     MemoryOp::Copy { dst, src, bytes } => {
                         let d = self.inline_base(&env, &mut checked, dst, miss)?;
@@ -229,6 +230,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                         };
                         writes.push(Write::Copy { dst: d, offset: dst.offset, src, bytes });
                     }
+                    MemoryOp::LoadHandle { .. } | MemoryOp::Is { .. } | MemoryOp::Element { .. } => return None,
                 },
                 _ => return None,
             }

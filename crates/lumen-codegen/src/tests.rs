@@ -758,6 +758,107 @@ fn wasm_modules_for_differential_execution() {
     }
 }
 
+/// A random control-flow graph, loops with several entries included: every block mixes its
+/// number into an accumulator and branches on it, until the fuel runs out. `f(fuel, seed, out)`
+/// stores the accumulator.
+fn random_graph(seed: u64) -> Function {
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut pick = |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % n as u64) as usize
+    };
+    let mut f = Function::new("graph", Signature::new(vec![Type::I64; 3], vec![]));
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let args = b.block_params(entry).to_vec();
+    let vars = [Type::I64, Type::I64, Type::I64].map(|ty| b.declare_var(ty));
+    let [fuel, acc, last] = vars;
+    b.def_var(fuel, args[0]);
+    b.def_var(acc, args[1]);
+    b.def_var(last, args[1]);
+    let blocks: Vec<_> = (0..2 + pick(14)).map(|_| b.create_block()).collect();
+    let exit = b.create_block();
+    let first = blocks[pick(blocks.len())];
+    b.jump(first, &[]);
+    for (k, &block) in blocks.iter().enumerate() {
+        b.switch_to_block(block);
+        let one = b.iconst(Type::I64, 1);
+        let left = b.use_var(fuel);
+        let left = b.binary(BinaryOp::Isub, left, one);
+        b.def_var(fuel, left);
+        let (x, y) = (b.use_var(acc), b.use_var(last));
+        let m = b.iconst(Type::I64, 31 + k as i64);
+        let z = b.binary(BinaryOp::Imul, x, m);
+        let z = b.binary(BinaryOp::Iadd, z, y);
+        b.def_var(acc, z);
+        if pick(3) == 0 {
+            b.def_var(last, x);
+        }
+        let zero = b.iconst(Type::I64, 0);
+        let go = b.create_block();
+        let more = b.icmp(IntCC::Sgt, left, zero);
+        b.brif(more, go, &[], exit, &[]);
+        b.switch_to_block(go);
+        let shift = b.iconst(Type::I64, 7);
+        let h = b.binary(BinaryOp::Ushr, z, shift);
+        let mut target = || blocks[pick(blocks.len())];
+        match k % 3 {
+            0 => {
+                let t = target();
+                b.jump(t, &[]);
+            }
+            1 => {
+                let bit = b.binary(BinaryOp::Band, h, one);
+                let c = b.icmp(IntCC::Ne, bit, zero);
+                let (t, e) = (target(), target());
+                b.brif(c, t, &[], e, &[]);
+            }
+            _ => {
+                let three = b.iconst(Type::I64, 3);
+                let low = b.binary(BinaryOp::Band, h, three);
+                let low = b.convert(ConvOp::Wrap, Type::I32, low);
+                let targets = [target(), target(), target()];
+                let default = target();
+                b.br_table(low, &targets.map(|t| (t, Vec::new())), (default, &[]));
+            }
+        }
+    }
+    b.switch_to_block(exit);
+    let z = b.use_var(acc);
+    b.store(MemKind::I64, args[2], z, 0);
+    b.ret(&[]);
+    b.seal_all_blocks();
+    b.finish();
+    f
+}
+
+#[test]
+fn wasm_runs_irreducible_loops_without_a_dispatch_loop() {
+    let mut funcs = Vec::new();
+    for seed in 1..=300 {
+        let mut f = random_graph(seed);
+        verify::verify(&f).unwrap();
+        if seed % 2 == 0 {
+            opt::optimize(&mut f);
+        }
+        funcs.push(f);
+    }
+    let module = wasm::compile_module(&funcs, &wasm::Config::default(), |_| None).unwrap();
+    let inputs = [[1, 5, 128u64], [40, 0x1234_5678_9abc, 128], [500, 99, 128]];
+    let calls: Vec<_> = (0..funcs.len() as u32).flat_map(|k| inputs.map(|i| (k, i))).collect();
+    let Some(results) = run_wasm_in_node(&module, &calls, &[]) else {
+        eprintln!("node not found; irreducible loops not executed");
+        return;
+    };
+    for ((k, args), result) in calls.into_iter().zip(results) {
+        let mut memory = env();
+        run(&funcs[k as usize], &mut memory, &args).unwrap();
+        assert_eq!(result[..8], memory.mem[128..136], "graph {}: {args:?}", k + 1);
+    }
+}
+
 #[test]
 fn checked_i64_multiply_is_rejected() {
     let mut f = Function::new("mul64", Signature::new(vec![Type::I64; 2], vec![Type::I64]));

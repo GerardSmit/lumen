@@ -128,9 +128,12 @@ fn hints<'a, L: Lang>(lang: &L, p: &Proto<L>, regs: &'a [L::Value]) -> translate
         num_regs: [0; 4],
         widen_regs: [0; 4],
         exit_pcs: Vec::new(),
+        loose_pcs: Vec::new(),
+        plain: translate::plain_regs(lang, p),
         speculate: !p.native_requested(),
         call_epoch: lang.jit_call_epoch() as usize,
         aot: true,
+        slots: Vec::new(),
     }
 }
 
@@ -385,6 +388,7 @@ pub fn load<L: Lang>(lang: &mut L, protos: &[Rc<Proto<L>>], bytes: &[u8], meta: 
                 loops: Vec::new(),
                 guarded: u.guarded,
                 read_guards: u.read_guards,
+                fact_exits: Vec::new(),
                 entries: u.entries,
                 _cells: Box::new(cells),
             },

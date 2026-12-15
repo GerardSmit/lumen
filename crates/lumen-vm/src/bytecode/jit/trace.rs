@@ -12,6 +12,15 @@ pub(super) enum Action {
     Exit,
 }
 
+/// The calls a cycle may make.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Calls {
+    Never,
+    /// When the work between them outweighs them.
+    Paid,
+    Any,
+}
+
 pub(super) struct Region {
     pub header: usize,
     pub back: usize,
@@ -20,19 +29,40 @@ pub(super) struct Region {
 
 impl Region {
     pub fn select<L: Lang>(p: &Proto<L>, header: usize, exits: &[u32]) -> Option<Self> {
-        let back = p.insns()
-            .filter(|(pc, i)| i.op().is_some_and(|op| op.has(flags::BACK)) && i.target(*pc) == Some(header))
-            .map(|(pc, _)| pc)
-            .last()?;
-        if back < header || exits.iter().any(|&pc| (header..=back).contains(&(pc as usize))) {
+        let back = Self::back(p, header)?;
+        if exits.iter().any(|&pc| (header..=back).contains(&(pc as usize))) {
             return None;
         }
         // Prefer a cycle with no calls. A call on a cold branch should
         // still be a side exit rather than extending a cheap leaf trace.
-        Self::cycle(p, header, back, false).or_else(|| Self::cycle(p, header, back, true))
+        Self::cycle(p, header, back, Calls::Never).or_else(|| Self::cycle(p, header, back, Calls::Paid))
     }
 
-    fn cycle<L: Lang>(p: &Proto<L>, header: usize, back: usize, calls: bool) -> Option<Self> {
+    /// The loop at `header` with everything in it, unless native code keeps leaving it at one of
+    /// `exits`.
+    pub fn whole<L: Lang>(p: &Proto<L>, header: usize, exits: &[u32]) -> Option<Self> {
+        let back = Self::back(p, header)?;
+        if exits.iter().any(|&pc| (header..=back).contains(&(pc as usize))) {
+            return None;
+        }
+        Self::cycle(p, header, back, Calls::Any)
+    }
+
+    /// Whether a part of the loop itself is left out.
+    pub fn partial(&self) -> bool {
+        self.actions[self.header..=self.back].contains(&Action::Exit)
+    }
+
+    /// The end of the loop at `header`.
+    fn back<L: Lang>(p: &Proto<L>, header: usize) -> Option<usize> {
+        p.insns()
+            .filter(|(pc, i)| i.op().is_some_and(|op| op.has(flags::BACK)) && i.target(*pc) == Some(header))
+            .map(|(pc, _)| pc)
+            .last()
+            .filter(|&back| back >= header)
+    }
+
+    fn cycle<L: Lang>(p: &Proto<L>, header: usize, back: usize, calls: Calls) -> Option<Self> {
         // Only fixed windows and helpers with a known continuation can
         // remain inside a call-bearing trace. The normal method lowering
         // synchronizes live registers and propagates throw/suspend/deopt.
@@ -45,8 +75,8 @@ impl Region {
             }
             actions[pc] = Action::Exit;
             let i = p.insn(pc)?;
-            if !leaf_op::<L>(&i) {
-                let allowed = calls && match i.op() {
+            if calls != Calls::Any && !leaf_op::<L>(&i) {
+                let allowed = calls == Calls::Paid && match i.op() {
                     Some(Op::Call) => i.b() != 0 && i.c() != 0 && L::jit_helper(Op::Call),
                     None => matches!(L::jit_ext(&i), ExtJit::Call { branch: None, .. }),
                     _ => false,
@@ -87,7 +117,7 @@ impl Region {
                 }
             }
         }
-        if calls {
+        if calls == Calls::Paid {
             // Charge for every transition on the cycle, excluding side
             // exits and unrelated setup outside the loop.
             let (mut work, mut cost) = (0, 6);

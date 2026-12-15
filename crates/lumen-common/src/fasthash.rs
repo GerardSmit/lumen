@@ -12,10 +12,21 @@ use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
+#[cfg(target_pointer_width = "64")]
 #[inline(always)]
 fn folded_multiply(x: u64, y: u64) -> u64 {
     let full = (x as u128).wrapping_mul(y as u128);
     (full as u64) ^ ((full >> 64) as u64)
+}
+
+/// A 128-bit product is a library call here. The halves of one operand each meet the opposite
+/// half of the other, as foldhash does on such targets.
+#[cfg(not(target_pointer_width = "64"))]
+#[inline(always)]
+fn folded_multiply(x: u64, y: u64) -> u64 {
+    let a = (x & 0xffff_ffff).wrapping_mul(y >> 32);
+    let b = (x >> 32).wrapping_mul(y & 0xffff_ffff);
+    a ^ b.rotate_right(32)
 }
 
 /// The FNV-1a 64-bit offset basis: the `seed` of a fresh [`fnv1a64`] hash.
