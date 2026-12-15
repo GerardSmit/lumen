@@ -620,8 +620,8 @@ pub enum JitMode {
     /// Explicit requests for native code still take precedence.
     LeafLoops,
     /// Compile regions around hot backedges and frequently called computational
-    /// methods, including fixed-arity calls. A loop trace has only a header entry. Calls and edges out
-    /// of the region return to the interpreter.
+    /// methods, including fixed-arity calls. A trace has only a header entry.
+    /// Unsupported operations and edges out of the region resume in the interpreter.
     Traces,
 }
 
@@ -1286,6 +1286,31 @@ const METHOD_CALLS: u32 = 4_096;
 /// Cheap accessors stay interpreted. Loops use their own OSR policy, even
 /// when their containing function is called frequently.
 fn method_candidate<L: Lang>(p: &Proto<L>) -> bool {
+    if log_enabled() {
+        let mut targets = Vec::new();
+        // Diagnostic hints only. Track constants across argument setup,
+        // never across an arbitrary operation that could replace the callee.
+        let mut constants = [None::<usize>; 256];
+        for (pc, i) in p.insns() {
+            match i.op() {
+                Some(Op::LoadK) => constants[i.a()] = Some(i.du()),
+                Some(Op::LoadKX) => constants[i.a()] = Some(i.aux as usize),
+                Some(Op::Move | Op::LoadInt) => constants[i.a()] = None,
+                Some(Op::Call) => {
+                    let name = match constants[i.a()].and_then(|k| p.consts.get(k)).map(L::callee) {
+                        Some(super::Callee::Closure(c)) => c.proto.name.as_ref(),
+                        Some(super::Callee::Native) => "<native>",
+                        Some(super::Callee::Other) => "<unresolved>",
+                        None => "<dynamic>",
+                    };
+                    targets.push(format!("{pc}={name}"));
+                    constants.fill(None);
+                }
+                _ => constants.fill(None),
+            }
+        }
+        log(format_args!("{}: {} words, predicted call targets [{}]", p.name, p.code.len(), targets.join(", ")));
+    }
     if p.vararg || p.bind || p.code.len() > 512 {
         return false;
     }
@@ -1745,6 +1770,9 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: 
                 return;
             }
             let Some(region) = trace::Region::select(p, pc, &j.exit_pcs.borrow()) else {
+                if log_enabled() {
+                    log(format_args!("{}: no supported cycle at pc {pc}, {} words", p.name, p.code.len()));
+                }
                 j.trace_miss.set(Some(pc as u32));
                 return;
             };

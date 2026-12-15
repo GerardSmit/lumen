@@ -32,8 +32,35 @@ impl<L: Lang> Builder<L> {
         body: &Builder<L>,
         args: &[u8],
         result: Option<u8>,
+        scratch: Range<u8>,
+        extension: impl Fn(&Insn) -> Option<LeafOp>,
+    ) -> bool {
+        self.substitute(body, args, result, scratch, extension, false)
+    }
+
+    /// Like `inline_leaf`, but permit one final fixed-arity call whose single
+    /// result is returned unchanged. The front end must also allow eliding
+    /// the wrapper around a call (including exception and stack semantics).
+    /// The inner call remains an ordinary call with its own dispatch guards.
+    pub fn inline_expression(
+        &mut self,
+        body: &Builder<L>,
+        args: &[u8],
+        result: u8,
+        scratch: Range<u8>,
+        extension: impl Fn(&Insn) -> Option<LeafOp>,
+    ) -> bool {
+        self.substitute(body, args, Some(result), scratch, extension, true)
+    }
+
+    fn substitute(
+        &mut self,
+        body: &Builder<L>,
+        args: &[u8],
+        result: Option<u8>,
         mut scratch: Range<u8>,
         extension: impl Fn(&Insn) -> Option<LeafOp>,
+        allow_call: bool,
     ) -> bool {
         if body.vararg || body.bind || body.nupvals != 0 || body.nparams as usize != args.len()
             || body.code.len() > 48 || args.iter().any(|r| scratch.contains(r))
@@ -68,6 +95,27 @@ impl<L: Lang> Builder<L> {
                     constants.push(v.clone());
                     word = insn::ad(i.opcode(), 0, k);
                     None
+                }
+                Some(Op::Call) if allow_call && b > 0 && c == 2 => {
+                    let Some(dst) = result else { return false };
+                    let Some(first) = regs[a] else { return false };
+                    // A nested call clears its window and everything above.
+                    // It may only touch scratch, never a caller argument or
+                    // the caller's result slot. No values are live after it.
+                    if first < start || args.iter().any(|&r| r >= first) || dst >= first
+                        || a + b > regs.len() || (0..b).any(|j| regs[a+j].map(usize::from) != Some(first as usize + j))
+                    {
+                        return false;
+                    }
+                    match &code[pc..] {
+                        [] if insn::a_of(ret) == a => {}
+                        [mv] if insn::op_of(*mv) == Op::Move as u8 && insn::b_of(*mv) == a
+                            && insn::a_of(*mv) == insn::a_of(ret) => {}
+                        _ => return false,
+                    }
+                    words.push(insn::abc(i.opcode(), first, b as u8, 2));
+                    regs[insn::a_of(ret)] = Some(first);
+                    break;
                 }
                 Some(Op::LoadInt) => None,
                 Some(Op::LoadBool) if c == 0 => None,

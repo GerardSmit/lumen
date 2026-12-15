@@ -269,6 +269,39 @@ fn traces_share_a_bounded_module_budget_and_keep_live_registers() {
 }
 
 #[test]
+fn trace_keeps_a_fixed_call_and_live_accumulator_inside_a_hot_loop() {
+    let mut b = Builder::<Toy>::new("trace_nested", 1, false);
+    let add = b.konst(Value::Native(n_sumdiff));
+    b.load_int(1, 0).unwrap();
+    b.abc(Op::Move, 2, 0, 0);
+    b.load_int(3, 1).unwrap();
+    b.load_int(4, 1).unwrap();
+    let done = b.jump(Op::ForNPrep, 2);
+    let header = b.pc();
+    for _ in 0..5 {
+        b.abc(Op::Add, 1, 1, 3);
+    }
+    b.load_k(5, add);
+    b.abc(Op::Move, 6, 1, 0);
+    b.abc(Op::Move, 7, 4, 0);
+    b.abc(Op::Call, 5, 3, 2);
+    b.abc(Op::Move, 1, 5, 0);
+    for _ in 0..5 {
+        b.abc(Op::Sub, 1, 1, 3);
+    }
+    b.jump_to(Op::ForNLoop, 2, None, header).unwrap();
+    b.here(done).unwrap();
+    b.abc(Op::Return, 1, 2, 0);
+    let f = func(build(b));
+    let p = proto_of(&f);
+    let mut vm = toy(JitMode::Traces);
+    assert_eq!(run_fn(&mut vm, f.clone(), &[num(10_000.0)]), Ok(vec![num(50_005_000.0)]));
+    assert!(p.jit.has_trace(header));
+    assert!(p.tier.ticks.get() < 5000);
+    assert_eq!(run_fn(&mut vm, f, &[num(2.0)]), Ok(vec![num(3.0)]));
+}
+
+#[test]
 fn trace_skips_a_loop_with_no_complete_native_iteration() {
     let mut vm = toy(JitMode::Traces);
     let calls = closure_loop();

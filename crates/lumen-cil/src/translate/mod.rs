@@ -148,6 +148,8 @@ struct Translator<'a> {
     ret_ty: Option<crate::types::TypeId>,
     constrained: Option<crate::types::TypeId>,
     cur_insn: usize,
+    /// Suppress recursive speculation while translating an inline candidate.
+    in_candidate: bool,
 }
 
 fn kind_of(rt: &mut Runtime, asm: AsmId, t: &SigType) -> Result<Kind> {
@@ -280,6 +282,7 @@ impl<'a> Translator<'a> {
             ret_ty: None,
             constrained: None,
             cur_insn: 0,
+            in_candidate: false,
             body,
         };
         t.setup_homes(&scan, force_frame)?;

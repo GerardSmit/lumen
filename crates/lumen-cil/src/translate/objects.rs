@@ -126,7 +126,7 @@ impl Translator<'_> {
             self.last_def = None;
         }
         let (key, f) = func.expect("a call target");
-        if !virt && !direct && dynamic.is_none() {
+        if !self.in_candidate && !virt && !direct && dynamic.is_none() {
             if let Some(m) = method {
                 let inlined = match ret {
                     Some(kind) => self.inline_value(m, &f, &args, kind),

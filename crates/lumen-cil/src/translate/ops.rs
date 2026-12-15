@@ -152,12 +152,39 @@ impl Translator<'_> {
             self.b.local(&format!("local{i}"), r, 0, end, false);
         }
         self.frame_patches()?;
-        self.b.reserve((self.w + 2 + self.max_window).min(255) as u8);
         if self.g.uses_ctx {
             self.b.upvals(1);
         }
         let mid = self.mid;
-        self.b.finish(CilProto { method: mid, lookups: std::mem::take(&mut self.g.lookup_consts), eh }).map_err(|e| format!("{name}: {e}"))
+        let data = CilProto { method: mid, lookups: std::mem::take(&mut self.g.lookup_consts), eh };
+        let full = (self.w + 2 + self.max_window).min(255);
+        // A method's declared evaluation stack can be much larger than its
+        // actual operands. The verifier already sees core op and call windows.
+        // Reserve locals, pins and the anchor, and keep the conservative bound
+        // for hidden handler, filter and suspension state.
+        let p = if self.async_body || self.filter.is_some() || !self.eh.regions.is_empty() {
+            self.b.reserve_wide(full);
+            self.b.finish(data)
+        } else {
+            self.b.reserve_wide(self.s);
+            let ext_regs = |i: &lumen_vm::bytecode::Insn| {
+                // A names the destination or first operand. A rewritten
+                // virtual receiver is also an input. Unknown footprints keep
+                // the full window, including any implicit scratch registers.
+                match i.opcode() {
+                    extops::ADOPT => i.a() + 1,
+                    _ => match crate::jit::reads(i) {
+                        Some(ranges) => ranges.iter().fold(i.a() + 1, |n, &(first, count)| n.max(first as usize + count as usize)),
+                        None => full,
+                    },
+                }
+            };
+            if self.max_window != 0 {
+                self.b.compact_window(self.w as u8, ext_regs);
+            }
+            self.b.finish_with_ext_regs(data, ext_regs)
+        };
+        p.map_err(|e| format!("{name}: {e}"))
     }
 
     fn load_arg(&mut self, i: usize) -> Result<()> {

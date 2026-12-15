@@ -179,6 +179,16 @@ impl Runtime {
         Err(self.exc(RtExc::NullReference))
     }
 
+    pub(crate) fn has_pending_pins(&self) -> bool {
+        !self.objs.transfer.is_empty()
+    }
+
+    pub(crate) fn transfer_pin(&mut self, owner: &Value) {
+        if let Value::Obj(g) = owner {
+            self.objs.transfer.push(g.clone());
+        }
+    }
+
     /// `XFER` and `ADOPT`: interior pointers keep their base object alive through pin registers
     /// of the frame that formed them; a method that can return such a pointer hands its pins to
     /// the caller, which adopts them into a pin register of its own.
@@ -186,9 +196,7 @@ impl Runtime {
         let a = base + i.a();
         if i.opcode() == crate::extops::XFER {
             for k in 0..i.b() {
-                if let Value::Obj(g) = th.slot(a + k) {
-                    self.objs.transfer.push(g.clone());
-                }
+                self.transfer_pin(th.slot(a + k));
             }
             return Ok(());
         }

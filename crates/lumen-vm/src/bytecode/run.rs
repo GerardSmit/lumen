@@ -72,10 +72,7 @@ pub(super) unsafe fn enter<L: Lang>(
     let extent = base + p.max_stack as usize;
     th.ensure(extent);
     if !p.vararg && nargs < np {
-        let s = th.stack.as_mut_ptr();
-        for i in nargs..np {
-            *s.add(base + i) = Default::default();
-        }
+        th.clear(base + nargs, base + np);
     }
     th.frames.push(Frame {
         closure: c,
@@ -263,10 +260,8 @@ pub(super) unsafe fn ret_move<L: Lang>(
             step::put::<L>(s.add(dst + i), Default::default());
         }
     }
-    // Most frame slots are numbers, pointers or unused. As for register writes,
-    // avoid dispatching through drop glue for each trivial value on return.
-    for i in dst + count..clear_to {
-        step::put::<L>(s.add(i), Default::default());
+    if dst + count < clear_to {
+        step::clear_frame::<L>(std::slice::from_raw_parts_mut(s.add(dst + count), clear_to - dst - count));
     }
     count
 }

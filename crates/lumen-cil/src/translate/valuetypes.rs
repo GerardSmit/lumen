@@ -399,6 +399,20 @@ impl Translator<'_> {
     /// The result of a call returning struct `t` (in the window register) as a new temporary.
     pub(super) fn take_result(&mut self, t: TypeId) -> Result<()> {
         let w = self.reg(self.w)?;
+        // A return buffer is already in the caller's result format. Its
+        // lifetime ends at the next call, so only forward across a direct
+        // fallthrough to a return with no other predecessor. Keep the
+        // normal ownership path for managed fields, pins and handlers.
+        let next = self.cur_insn + 1;
+        if self.ret_ty == Some(t) && self.stack.is_empty() && !self.transfers
+            && self.filter.is_none() && self.eh.regions.is_empty() && !self.async_body
+            && self.body.insns.get(next).is_some_and(|ins| ins.instruction.opcode == OpCode::Ret)
+            && !self.leaders[next] && !self.g.plan.dead[next] && self.skip == 0
+            && !self.rt.debug.attached() && self.facts(t)?.1.is_empty()
+        {
+            self.push_alias(Kind::Val, w);
+            return Ok(());
+        }
         let dst = self.push_temp(t)?;
         self.ext2(extops::TAKE, dst, w, 0, t.0);
         Ok(())
@@ -408,7 +422,10 @@ impl Translator<'_> {
     pub(super) fn return_struct(&mut self, src: u8) -> Result<u8> {
         let t = self.ret_ty.ok_or("a struct return without a struct type")?;
         let w = self.reg(self.w)?;
-        self.ext2(extops::RETV, w, src, 0, t.0);
+        // Only take_result can alias a value to the call window.
+        if src != w {
+            self.ext2(extops::RETV, w, src, 0, t.0);
+        }
         Ok(w)
     }
 

@@ -62,7 +62,7 @@ fn candidate(rt: &Runtime, m: MethodId, f: &Value, ctor: bool) -> Option<IlBody>
             | Add | Sub | Mul | Neg | Not | And | Or | Xor | Shl | Shr | ShrUn
             | ConvR4 | ConvR8 | ConvI4 | ConvI8 | Ceq | Clt | CltUn | Cgt | CgtUn => {}
             Stfld if ctor => {}
-            Newobj if !ctor && n + 1 == body.len() => {}
+            Newobj | Call if !ctor && n + 1 == body.len() => {}
             _ => return None,
         }
     }
@@ -86,6 +86,19 @@ impl Translator<'_> {
             // Reject newobj here too, before entering the regular call translator.
             if t.body.insns.iter().any(|i| i.instruction.opcode == OpCode::Newobj) {
                 return None;
+            }
+            if t.body.insns.iter().any(|i| i.instruction.opcode == OpCode::Call) {
+                // Only plain scalar wrappers. Do not elide a lifetime,
+                // constructor, managed-pointer transfer or recursive frame.
+                if !ret.is_some_and(|k| k.is_int() || k.is_float())
+                    || t.arg_kinds.iter().any(|k| !k.is_int() && !k.is_float())
+                {
+                    return None;
+                }
+                let Operand::Method(token) = t.body.insns[t.body.insns.len() - 2].instruction.operand else { return None };
+                let CallTarget::Method(inner) = t.rt.ts.resolve_callee_in(asm, token, &t.g.args).ok()? else { return None };
+                if inner == m || !t.rt.ts.method(inner).is_static() { return None; }
+                t.in_candidate = true;
             }
             t.run().ok()?;
             None
@@ -153,7 +166,7 @@ impl Translator<'_> {
         if leaf.storage.is_some() {
             actuals.push(self.anchor);
         }
-        if !self.b.inline_leaf(&leaf.code, &actuals, Some(dst), self.w as u8..MAX_FRAME as u8, operands) {
+        if !self.b.inline_expression(&leaf.code, &actuals, dst, self.w as u8..MAX_FRAME as u8, operands) {
             return false;
         }
         if let Some((off, size)) = leaf.storage {

@@ -1453,14 +1453,14 @@ impl<L: Lang> Tr<'_, '_, L> {
             if self.spec.num_ints {
                 self.ints_as_nums(&insn);
             }
-            let next = if insn.is_ext() && self.ext_run(k, region) {
-                emitted = self.cur + 1;
-                let (last, i) = self.an.insns[self.cur];
-                last + i.len as usize
-            } else {
-                self.op(pc, &insn).map_err(|e| format!("{e} (pc {pc}, {:?})", insn.op()))?;
-                pc + insn.len as usize
-            };
+            if !(insn.is_ext() && self.ext_run(k, region)) {
+                self.op(pc, &insn, region).map_err(|e| format!("{e} (pc {pc}, {:?})", insn.op()))?;
+            }
+            // An extension run or a call with a fused adoption can consume
+            // more than one instruction, never crossing a region boundary.
+            emitted = self.cur + 1;
+            let (last, i) = self.an.insns[self.cur];
+            let next = last + i.len as usize;
             if !self.fb.is_filled() && next < self.p.code.len() {
                 let nk = self.an.at[next];
                 if nk != u32::MAX && self.an.leader[nk as usize] && !self.an.reachable[nk as usize] {
@@ -1553,7 +1553,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.icmp(IntCC::Ule, t, top)
     }
 
-    fn op(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
+    fn op(&mut self, pc: usize, insn: &Insn, region: Option<&Region>) -> Result<(), String> {
         let Some(op) = insn.op() else {
             return self.ext(pc, insn);
         };
@@ -1895,7 +1895,9 @@ impl<L: Lang> Tr<'_, '_, L> {
                     return Ok(());
                 }
                 if self.spec.call.is_some() {
-                    self.direct_call(pc, a, b.checked_sub(1), c);
+                    if b == 0 || !self.inline_memory_call(pc, a, b - 1, c, region)? {
+                        self.direct_call(pc, a, b.checked_sub(1), c);
+                    }
                 } else {
                     let st = self.call_pc(helpers::h_call::<L> as helpers::H1<L> as usize, pc, None);
                     self.status(st, pc);

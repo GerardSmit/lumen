@@ -78,6 +78,8 @@ struct Emitter<'a> {
     /// Forward in-edges per block, counted per branch slot.
     fwd_in: Vec<u32>,
     loop_header: Vec<bool>,
+    /// A shared exit that returns its sole parameter unchanged.
+    return_arg: Vec<bool>,
     /// Dominator-tree children that are merge nodes, latest in RPO first.
     merge_children: Vec<Vec<Block>>,
     /// The label local of the dispatch loop, for an irreducible CFG.
@@ -88,6 +90,69 @@ struct Emitter<'a> {
 
 /// A result or block parameter that needs a local.
 const PENDING: Home = Home::Local(u32::MAX);
+
+/// Push the operands that always run, in wasm evaluation order. Branch
+/// arguments are conditional. A br_table with identical arms omits its index.
+fn expression_operands(data: &InstData, out: &mut Vec<Value>) {
+    match data {
+        InstData::Select {
+            cond,
+            if_true,
+            if_false,
+        } => out.extend([*if_true, *if_false, *cond]),
+        InstData::CallIndirect { args, callee, .. } => {
+            out.extend(args);
+            out.push(*callee);
+        }
+        InstData::Brif { cond, .. } => out.push(*cond),
+        InstData::Jump { .. } | InstData::BrTable { .. } | InstData::Prefetch { .. } => {}
+        _ => data.for_each_arg(|v| out.push(v)),
+    }
+}
+
+/// Fold a suffix of consecutive, single-use loads into the next emitted
+/// instruction. Match backwards through its nested expressions so loads
+/// retain their original order and cannot pass a store, call, trap or branch.
+/// Even a potentially trapping load must still run once, on the same path.
+fn stackify_loads(f: &Function, cfg: &Cfg, uses: &[u32], home: &mut [Home]) {
+    let mut loads = Vec::new();
+    let mut operands = Vec::new();
+    for &b in &cfg.rpo {
+        loads.clear();
+        for &inst in &f.blocks[b.index()].insts {
+            let data = f.inst(inst);
+            let results = f.results(inst);
+            if matches!(data, InstData::Load { .. }) {
+                let v = results[0];
+                if uses[v.index()] == 1 {
+                    loads.push(v);
+                } else {
+                    loads.clear();
+                }
+                continue;
+            }
+            if loads.is_empty()
+                || (data.is_pure() && results.iter().all(|r| home[r.index()] != PENDING))
+            {
+                continue;
+            }
+            operands.clear();
+            expression_operands(data, &mut operands);
+            while let Some(&next) = loads.last() {
+                let Some(v) = operands.pop() else { break };
+                if v == next {
+                    home[v.index()] = Home::Inline;
+                    loads.pop();
+                } else if home[v.index()] == Home::Inline {
+                    if let ValueDef::Result(d, _) = f.values[v.index()].def {
+                        expression_operands(f.inst(d), &mut operands);
+                    }
+                }
+            }
+            loads.clear();
+        }
+    }
+}
 
 /// Allocate locals in reverse postorder. Cross-block values and merge
 /// parameters are numerous in generated code (especially around helper calls).
@@ -248,6 +313,7 @@ pub(super) fn compile(
             }
         }
     }
+    stackify_loads(f, &cfg, &uses, &mut home);
     assign_result_locals(
         f,
         &cfg,
@@ -273,9 +339,21 @@ pub(super) fn compile(
             }
         }
     }
+    // A branch to a shared result block can return directly. Such a
+    // block has no other effects or successors, so omit its label too.
+    let mut return_arg = vec![false; n];
+    if reducible && f.sig.results.len() == 1 {
+        for &b in &cfg.rpo {
+            let block = &f.blocks[b.index()];
+            if let ([p], [inst]) = (&block.params[..], &block.insts[..]) {
+                return_arg[b.index()] =
+                    matches!(f.inst(*inst), InstData::Return { args } if args == &[*p]);
+            }
+        }
+    }
     let mut merge_children = cfg.dom_children();
     for ch in &mut merge_children {
-        ch.retain(|c| fwd_in[c.index()] >= 2);
+        ch.retain(|c| fwd_in[c.index()] >= 2 && !return_arg[c.index()]);
         ch.sort_by_key(|&c| std::cmp::Reverse(rpo_of(c)));
     }
     let label = (!reducible).then(|| match new_local(Type::I32, &mut locals) {
@@ -294,6 +372,7 @@ pub(super) fn compile(
         last_set: None,
         fwd_in,
         loop_header,
+        return_arg,
         merge_children,
         label,
         stack: Vec::new(),
@@ -413,21 +492,22 @@ impl Emitter<'_> {
         match f.inst(term) {
             InstData::Jump { dest } => self.branch(x, dest),
             InstData::Brif { cond, then, else_ } => {
-                self.operand(*cond)?;
                 // A plain `br` arm (label target, no copies) becomes a `br_if`.
                 if let Some(frame) = self.plain_br(x, then) {
+                    self.condition(*cond, false)?;
                     let d = self.depth(frame)?;
                     self.op(0x0d);
                     self.u(d as u64);
                     return self.branch(x, else_);
                 }
                 if let Some(frame) = self.plain_br(x, else_) {
-                    self.op(0x45); // i32.eqz
+                    self.condition(*cond, true)?;
                     let d = self.depth(frame)?;
                     self.op(0x0d);
                     self.u(d as u64);
                     return self.branch(x, then);
                 }
+                self.condition(*cond, false)?;
                 self.open(0x04, Frame::Other);
                 // The true arm always transfers control. Emit the false
                 // path as straight-line code, avoiding a nested else and
@@ -487,7 +567,7 @@ impl Emitter<'_> {
 
     /// The label frame an edge branches to when it needs no copies and no inline code.
     fn plain_br(&self, x: Block, call: &BlockCall) -> Option<Frame> {
-        if self.label.is_some() || self.has_copies(call) {
+        if self.label.is_some() || self.return_arg[call.block.index()] || self.has_copies(call) {
             return None;
         }
         let t = call.block;
@@ -520,6 +600,11 @@ impl Emitter<'_> {
     /// Take the edge from x to call, copying all sources before writing
     /// any destination (including loop-carried swaps).
     fn branch(&mut self, x: Block, call: &BlockCall) -> Result<(), String> {
+        if self.return_arg[call.block.index()] {
+            self.operand(call.args[0])?;
+            self.op(0x0f);
+            return Ok(());
+        }
         let params = &self.f.blocks[call.block.index()].params;
         let pairs = call.args.iter().zip(params);
         for (&a, &p) in pairs.clone() {
@@ -573,7 +658,9 @@ impl Emitter<'_> {
                     Home::Remat | Home::Inline | Home::Unused
                 )
             });
-            if data.is_pure() && deferred {
+            if (data.is_pure() && deferred)
+                || (results.len() == 1 && self.home[results[0].index()] == Home::Inline)
+            {
                 continue;
             }
             self.expr(inst)?;
@@ -652,6 +739,70 @@ impl Emitter<'_> {
         self.op(0x11);
         self.u(ty as u64);
         self.op(0x00);
+    }
+
+    /// Emit the predicate in the polarity the branch actually needs.
+    /// Only inline expressions still have live operands here. In particular
+    /// a shared comparison must be read from its local, not recomputed.
+    fn condition(&mut self, v: Value, invert: bool) -> Result<(), String> {
+        if self.home[v.index()] == Home::Inline {
+            if let ValueDef::Result(d, _) = self.f.values[v.index()].def {
+                match self.f.inst(d) {
+                    InstData::IntCmp { cc, args } => {
+                        let cc = if invert { cc.inverse() } else { *cc };
+                        return self.int_cmp(cc, *args, true);
+                    }
+                    // Ordered inequalities cannot simply be inverted: NaNs
+                    // make both x < y and x >= y false.
+                    InstData::FloatCmp {
+                        cc: cc @ (FloatCC::Eq | FloatCC::Ne),
+                        args,
+                    } if invert => {
+                        let base = if self.f.value_type(args[0]) == Type::F32 {
+                            0x5b
+                        } else {
+                            0x61
+                        };
+                        self.operand(args[0])?;
+                        self.operand(args[1])?;
+                        self.op(base + (*cc == FloatCC::Eq) as u8);
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.operand(v)?;
+        if invert {
+            self.op(0x45);
+        }
+        Ok(())
+    }
+
+    fn int_cmp(&mut self, cc: IntCC, args: [Value; 2], predicate: bool) -> Result<(), String> {
+        use IntCC::*;
+        let i32 = self.f.value_type(args[0]) == Type::I32;
+        self.operand(args[0])?;
+        if let ValueDef::Result(d, _) = self.f.values[args[1].index()].def {
+            if matches!(self.f.inst(d), InstData::Iconst { imm: 0, .. }) {
+                if cc == Eq {
+                    self.op(if i32 { 0x45 } else { 0x50 });
+                    return Ok(());
+                }
+                // A branch accepts any nonzero i32. A stored or returned
+                // comparison, in contrast, must produce exactly 0 or 1.
+                if predicate && i32 && cc == Ne {
+                    return Ok(());
+                }
+            }
+        }
+        self.operand(args[1])?;
+        let i = [Eq, Ne, Slt, Ult, Sgt, Ugt, Sle, Ule, Sge, Uge]
+            .iter()
+            .position(|c| *c == cc)
+            .unwrap() as u8;
+        self.op(if i32 { 0x46 } else { 0x51 } + i);
+        Ok(())
     }
 
     /// Push the results of `inst`.
@@ -750,29 +901,29 @@ impl Emitter<'_> {
                 self.code.extend_from_slice(unary(*op, ty(*arg))?);
             }
             InstData::Binary { op, args } => {
+                // A proven flag AND a comparison is just the comparison.
+                if *op == BinaryOp::Band && ty(args[0]) == Type::I32 {
+                    for (flag, other) in [(args[0], args[1]), (args[1], args[0])] {
+                        if let (ValueDef::Result(x, _), ValueDef::Result(y, _)) =
+                            (f.values[flag.index()].def, f.values[other.index()].def)
+                        {
+                            if matches!(f.inst(x), InstData::Iconst { imm: 1, .. })
+                                && matches!(
+                                    f.inst(y),
+                                    InstData::IntCmp { .. } | InstData::FloatCmp { .. }
+                                )
+                            {
+                                return self.operand(other);
+                            }
+                        }
+                    }
+                }
                 self.operand(args[0])?;
                 self.operand(args[1])?;
                 self.op(binary(*op, ty(args[0]))?);
             }
             InstData::CheckedBinary { .. } => return Err("unlegalized checked arithmetic".into()),
-            InstData::IntCmp { cc, args } => {
-                self.operand(args[0])?;
-                if *cc == IntCC::Eq {
-                    if let ValueDef::Result(d, _) = f.values[args[1].index()].def {
-                        if matches!(f.inst(d), InstData::Iconst { imm: 0, .. }) {
-                            self.op(if ty(args[0]) == Type::I32 { 0x45 } else { 0x50 });
-                            return Ok(());
-                        }
-                    }
-                }
-                self.operand(args[1])?;
-                use IntCC::*;
-                let i = [Eq, Ne, Slt, Ult, Sgt, Ugt, Sle, Ule, Sge, Uge]
-                    .iter()
-                    .position(|c| c == cc)
-                    .unwrap() as u8;
-                self.op(if ty(args[0]) == Type::I32 { 0x46 } else { 0x51 } + i);
-            }
+            InstData::IntCmp { cc, args } => self.int_cmp(*cc, *args, false)?,
             InstData::FloatCmp { cc, args } => {
                 self.operand(args[0])?;
                 self.operand(args[1])?;

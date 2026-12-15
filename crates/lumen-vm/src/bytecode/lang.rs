@@ -817,6 +817,28 @@ pub trait Lang: Sized + 'static {
     fn jit_memory(_insn: &Insn) -> Option<super::jit::MemoryOp> {
         None
     }
+    /// A nonthrowing extension that transfers one owner into language state
+    /// immediately before returning an interior pointer. The JIT may elide the
+    /// callee frame only when the pointer derives from this same argument.
+    fn jit_pin_operand(_insn: &Insn) -> Option<u8> {
+        None
+    }
+    /// Perform the transfer identified by `jit_pin_operand` before dropping the
+    /// argument. Must not re-enter the VM, collect, or modify the register file.
+    fn jit_transfer_pin(&mut self, _owner: &Self::Value) {
+        unreachable!("jit_pin_operand requires a transfer implementation")
+    }
+    /// Return the destination of a fall-through extension consuming the pins
+    /// handed off by a returning method. Only usable with jit_can_adopt_pin.
+    fn jit_adopt_dst(_insn: &Insn) -> Option<u8> {
+        None
+    }
+    /// True if transferring this single owner followed by adoption is exactly
+    /// a move into the destination, without throwing or other observable effects.
+    /// Must be false if there are already pending pins.
+    fn jit_can_adopt_pin(&self, _owner: &Self::Value) -> bool {
+        false
+    }
     /// A boxed scalar operation that can replace an extension leaf when
     /// operand tags match. Other inputs still reach the original leaf.
     fn jit_scalar(_insn: &Insn) -> Option<super::jit::ScalarOp> {

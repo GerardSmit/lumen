@@ -3,6 +3,8 @@
 //! most one number store, native code evaluates that body on the caller's registers without
 //! a frame. Nothing is written before the body's last guard, so any guard that fails (another
 //! callee, a cache miss, a non-number operand) branches to the real call, which starts over.
+mod memory;
+
 use std::rc::Rc;
 
 use lumen_codegen::{BinaryOp, Block, ConvOp, FloatCC, IntCC, MemKind, Type, Value as V};

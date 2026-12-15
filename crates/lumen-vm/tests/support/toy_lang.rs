@@ -25,6 +25,7 @@ pub enum Value {
     Co(Rc<RefCell<Coroutine<Thread<Toy>>>>) = 8,
     /// Only with `TOY_INT`.
     Int(i64) = 9,
+    Address(usize) = 10,
 }
 
 // SAFETY: `repr(u8)` with fixed discriminants, payloads at offset 8, one-pointer handles,
@@ -57,6 +58,7 @@ impl PartialEq for Value {
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Num(a), Value::Num(b)) => a == b,
             (Value::Int(a), Value::Int(b)) => a == b,
+            (Value::Address(a), Value::Address(b)) => a == b,
             (Value::Str(a), Value::Str(b)) => a == b,
             (Value::Func(a), Value::Func(b)) => Rc::ptr_eq(a, b),
             (Value::Native(a), Value::Native(b)) => *a as usize == *b as usize,
@@ -74,6 +76,7 @@ impl fmt::Debug for Value {
             Value::Bool(b) => write!(f, "{b}"),
             Value::Num(n) => write!(f, "{n}"),
             Value::Int(i) => write!(f, "{i}i"),
+            Value::Address(p) => write!(f, "&{p:#x}"),
             Value::Str(s) => write!(f, "{s:?}"),
             Value::Func(c) => write!(f, "function {}", c.proto.name),
             Value::Native(_) => write!(f, "native"),
@@ -87,6 +90,8 @@ impl fmt::Debug for Value {
 /// Positional items (keys `0..`) and string keys.
 #[derive(Default)]
 pub struct Table {
+    /// Inline scalar fields for the guarded memory tests.
+    pub fields: [Cell<f64>; 3],
     pub arr: Vec<Value>,
     pub map: HashMap<String, Value>,
 }
@@ -110,6 +115,12 @@ pub const EXT_TRAP: u8 = EXT_BASE + 4;
 pub const EXT_CHECKED: u8 = EXT_BASE + 5;
 /// An unimplemented operation (always raises BadOp).
 pub const EXT_BAD: u8 = EXT_BASE + 6;
+pub const EXT_FIELD_LOAD: u8 = EXT_BASE + 7;
+pub const EXT_FIELD_STORE: u8 = EXT_BASE + 8;
+pub const EXT_FIELD_SHIFT: u8 = EXT_BASE + 12;
+pub const EXT_FIELD_ADDR: u8 = EXT_BASE + 10;
+pub const EXT_OWNER_XFER: u8 = EXT_BASE + 11;
+pub const EXT_OWNER_ADOPT: u8 = EXT_BASE + 13;
 
 /// When prototypes compile: eager in the `*_jit` test binaries (the suite again with every
 /// prototype compiled at its first entry), else as `LUMEN_VM_JIT` says.
@@ -153,6 +164,8 @@ pub fn jit_eager() -> bool {
 
 #[derive(Default)]
 pub struct Toy {
+    pub retained: Vec<Value>,
+    pub adoption_helpers: usize,
     pub globals: Vec<Value>,
     pub global_names: HashMap<String, usize>,
     /// `(function, line, raised)` per `throw_at`.
@@ -232,7 +245,7 @@ impl Lang for Toy {
     const JIT: Option<JitSpec> = Some(JitSpec {
         num_tag: 2,
         nil_tag: 0,
-        trivial: 1 << 0 | 1 << 1 | 1 << 2 | 1 << 5 | 1 << 9,
+        trivial: 1 << 0 | 1 << 1 | 1 << 2 | 1 << 5 | 1 << 9 | 1 << 10,
         truth: &[
             Truth::False,
             Truth::Bool,
@@ -244,6 +257,7 @@ impl Lang for Toy {
             Truth::True,
             Truth::True,
             Truth::Nonzero,
+            Truth::True,
         ],
         ieee: &[ArithOp::Add, ArithOp::Sub, ArithOp::Mul, ArithOp::Div],
         // `Rc`: the strong count is the first word of the allocation the pointer names.
@@ -269,8 +283,56 @@ impl Lang for Toy {
         vector: None,
     });
 
+    fn jit_pin_operand(i: &Insn) -> Option<u8> {
+        (i.opcode() == EXT_OWNER_XFER).then_some(i.a() as u8)
+    }
+
+    fn jit_transfer_pin(&mut self, owner: &Value) {
+        self.retained.push(owner.clone());
+    }
+
+    fn jit_adopt_dst(i: &Insn) -> Option<u8> {
+        (i.opcode() == EXT_OWNER_ADOPT).then_some(i.a() as u8)
+    }
+
+    fn jit_can_adopt_pin(&self, owner: &Value) -> bool {
+        self.retained.is_empty() && matches!(owner, Value::Table(_))
+    }
+
+    fn jit_memory(i: &Insn) -> Option<jit::MemoryOp> {
+        use jit::{MemoryBase, MemoryOp};
+        if !matches!(i.opcode(), EXT_FIELD_LOAD | EXT_FIELD_STORE | EXT_FIELD_SHIFT | EXT_FIELD_ADDR) {
+            return None;
+        }
+        let rc = Rc::new(RefCell::new(Table::default()));
+        let fields = rc.borrow().fields.as_ptr() as usize;
+        let v = Value::Table(rc);
+        // SAFETY: the tagged Rc handle has its pointer at payload offset 8.
+        let ptr = unsafe { *((&v as *const Value as *const u8).add(8) as *const usize) };
+        let base = |reg: usize, k: usize| MemoryBase {
+            reg: reg as u8, tag: 6, offset: (fields - ptr + k * 8) as i32, header: None,
+        };
+        match i.opcode() {
+            EXT_FIELD_ADDR => Some(MemoryOp::Address {
+                base: base(i.b(), 0), dst: i.a() as u8, tag: 10,
+            }),
+            EXT_FIELD_LOAD if i.c() < 3 => Some(MemoryOp::Load {
+                base: base(i.b(), i.c()), dst: i.a() as u8, tag: 2, wide: true,
+            }),
+            EXT_FIELD_STORE if i.c() < 3 => Some(MemoryOp::Store {
+                base: base(i.a(), i.c()), src: i.b() as u8, tag: 2, wide: true,
+            }),
+            EXT_FIELD_SHIFT => Some(MemoryOp::Copy {
+                dst: base(i.a(), 1), src: Some(base(i.a(), 0)), bytes: 16,
+            }),
+            _ => None,
+        }
+    }
+
     fn jit_ext(insn: &Insn) -> ExtJit {
         match insn.opcode() {
+            EXT_OWNER_ADOPT | EXT_FIELD_ADDR | EXT_FIELD_LOAD => ExtJit::Call { writes: Some((insn.a() as u8, 1)), branch: None },
+            EXT_OWNER_XFER | EXT_FIELD_STORE | EXT_FIELD_SHIFT => ExtJit::Call { writes: None, branch: None },
             EXT_ADDI => ExtJit::Call { writes: Some((insn.a() as u8, 1)), branch: None },
             EXT_BAD => ExtJit::Call { writes: None, branch: None },
             EXT_CHECKED => ExtJit::Move {
@@ -346,7 +408,7 @@ impl Lang for Toy {
     }
     #[inline(always)]
     fn trivial(v: &Value) -> bool {
-        matches!(v, Value::Nil | Value::Bool(_) | Value::Num(_)) || (TOY_INT && matches!(v, Value::Int(_)))
+        matches!(v, Value::Nil | Value::Bool(_) | Value::Num(_) | Value::Address(_)) || (TOY_INT && matches!(v, Value::Int(_)))
     }
     #[inline(always)]
     fn is_nil(v: &Value) -> bool {
@@ -688,6 +750,45 @@ impl Lang for Toy {
                     return Err(err("uninitialized"));
                 }
                 th.set_slot(cx.base + i.a(), v);
+                Ok(ExtFlow::Next)
+            }
+            EXT_FIELD_ADDR => {
+                let Value::Table(t) = th.slot(cx.base + i.b()) else { return Err(err("not a table")) };
+                let ptr = t.borrow().fields.as_ptr() as usize;
+                th.set_slot(cx.base + i.a(), Value::Address(ptr));
+                Ok(ExtFlow::Next)
+            }
+            EXT_OWNER_ADOPT => {
+                self.adoption_helpers += 1;
+                if self.retained.len() > 1 {
+                    self.retained.clear();
+                    return Err(err("multiple owners"));
+                }
+                if let Some(owner) = self.retained.pop() {
+                    th.set_slot(cx.base + i.a(), owner);
+                }
+                Ok(ExtFlow::Next)
+            }
+            EXT_OWNER_XFER => {
+                self.jit_transfer_pin(th.slot(cx.base + i.a()));
+                Ok(ExtFlow::Next)
+            }
+            EXT_FIELD_LOAD => {
+                let Value::Table(t) = th.slot(cx.base + i.b()) else { return Err(err("not a table")) };
+                let n = t.borrow().fields[i.c()].get();
+                th.set_slot(cx.base + i.a(), num(n));
+                Ok(ExtFlow::Next)
+            }
+            EXT_FIELD_STORE | EXT_FIELD_SHIFT => {
+                let Value::Table(t) = th.slot(cx.base + i.a()) else { return Err(err("not a table")) };
+                let t = t.borrow();
+                if i.opcode() == EXT_FIELD_SHIFT {
+                    t.fields[2].set(t.fields[1].get());
+                    t.fields[1].set(t.fields[0].get());
+                } else {
+                    let Value::Num(x) = th.slot(cx.base + i.b()) else { return Err(err("not a number")) };
+                    t.fields[i.c()].set(*x);
+                }
                 Ok(ExtFlow::Next)
             }
             EXT_TRAP => lumen_vm::bytecode::debug::trap_op(self, th, &cx),

@@ -114,6 +114,22 @@ impl Lang for Runtime {
         crate::jit::memory(i)
     }
 
+    fn jit_pin_operand(i: &Insn) -> Option<u8> {
+        (i.opcode() == crate::extops::XFER && i.b() == 1).then_some(i.a() as u8)
+    }
+
+    fn jit_transfer_pin(&mut self, owner: &Value) {
+        self.transfer_pin(owner);
+    }
+
+    fn jit_adopt_dst(i: &Insn) -> Option<u8> {
+        (i.opcode() == crate::extops::ADOPT).then_some(i.a() as u8)
+    }
+
+    fn jit_can_adopt_pin(&self, owner: &Value) -> bool {
+        matches!(owner, Value::Obj(_)) && !self.has_pending_pins()
+    }
+
     fn jit_scalar(i: &Insn) -> Option<lumen_vm::bytecode::jit::ScalarOp> {
         crate::jit::scalar(i)
     }

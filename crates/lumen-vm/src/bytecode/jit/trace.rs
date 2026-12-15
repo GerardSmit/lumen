@@ -3,7 +3,7 @@
 //! The whole prototype still participates in liveness analysis, so each exit
 //! writes back exactly what its interpreter continuation can observe.
 
-use super::{analyze, flags, leaf_op, Lang, Proto};
+use super::{analyze, flags, leaf_op, ArithOp, CmpOp, ExtJit, Lang, Op, Proto};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Action {
@@ -27,8 +27,15 @@ impl Region {
         if back < header || exits.iter().any(|&pc| (header..=back).contains(&(pc as usize))) {
             return None;
         }
-        // Walk from the header, stopping before a call or interpreter-only
-        // instruction. Record predecessors only for eligible operations.
+        // Prefer a cycle with no calls. A call on a cold branch should
+        // still be a side exit rather than extending a cheap leaf trace.
+        Self::cycle(p, header, back, false).or_else(|| Self::cycle(p, header, back, true))
+    }
+
+    fn cycle<L: Lang>(p: &Proto<L>, header: usize, back: usize, calls: bool) -> Option<Self> {
+        // Only fixed windows and helpers with a known continuation can
+        // remain inside a call-bearing trace. The normal method lowering
+        // synchronizes live registers and propagates throw/suspend/deopt.
         let mut pred = vec![Vec::new(); back - header + 1];
         let mut actions = vec![Action::Skip; p.code.len()];
         let mut work = vec![header];
@@ -39,7 +46,14 @@ impl Region {
             actions[pc] = Action::Exit;
             let i = p.insn(pc)?;
             if !leaf_op::<L>(&i) {
-                continue;
+                let allowed = calls && match i.op() {
+                    Some(Op::Call) => i.b() != 0 && i.c() != 0 && L::jit_helper(Op::Call),
+                    None => matches!(L::jit_ext(&i), ExtJit::Call { branch: None, .. }),
+                    _ => false,
+                };
+                if !allowed {
+                    continue;
+                }
             }
             let (succ, ends) = analyze::flow(p, pc, &i);
             if ends {
@@ -72,6 +86,22 @@ impl Region {
                     *action = Action::Exit;
                 }
             }
+        }
+        if calls {
+            // Charge for every transition on the cycle, excluding side
+            // exits and unrelated setup outside the loop.
+            let (mut work, mut cost) = (0, 6);
+            for (pc, i) in p.insns() {
+                if actions[pc] != Action::Emit { continue; }
+                match i.op() {
+                    Some(Op::Call) => cost += 2,
+                    Some(op) if ArithOp::of(op).is_some() || CmpOp::of(op).is_some() => work += 1,
+                    None if L::jit_memory(&i).is_some() || L::jit_scalar(&i).is_some() => work += 1,
+                    None if matches!(L::jit_ext(&i), ExtJit::Call { .. }) => cost += 2,
+                    _ => {}
+                }
+            }
+            if work < cost { return None; }
         }
         Some(Self { header, back, actions })
     }

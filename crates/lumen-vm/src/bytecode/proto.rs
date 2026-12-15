@@ -1,6 +1,7 @@
 //! Function prototypes (code, constants, child prototypes, line table, IC cells, tier
 //! counters), closures, and the builder that assembles and verifies a prototype.
 
+mod compact;
 mod inline;
 pub use inline::LeafOp;
 
@@ -415,6 +416,23 @@ impl<L: Lang> Builder<L> {
     /// Verify and build. The frame size is the largest register any instruction names, plus one
     /// (at least the [`Builder::reserve`]d size).
     pub fn finish(self, data: L::ProtoData) -> Result<Proto<L>, VerifyError> {
+        self.finish_inner(data, None)
+    }
+
+    /// Like [`Builder::finish`], also accounting for the registers an extension
+    /// instruction accesses. The callback returns an exclusive register bound,
+    /// including implicit operands and scratch space. Use a conservative bound
+    /// when an operation's footprint is not known. Explicit reservations remain
+    /// a lower bound. Sizing runs in the verifier's existing instruction walk.
+    pub fn finish_with_ext_regs(
+        self,
+        data: L::ProtoData,
+        ext_regs: impl Fn(&Insn) -> usize,
+    ) -> Result<Proto<L>, VerifyError> {
+        self.finish_inner(data, Some(&ext_regs))
+    }
+
+    fn finish_inner(self, data: L::ProtoData, ext_regs: Option<&dyn Fn(&Insn) -> usize>) -> Result<Proto<L>, VerifyError> {
         let Builder {
             code,
             consts,
@@ -431,7 +449,7 @@ impl<L: Lang> Builder<L> {
             upval_names,
             ..
         } = self;
-        let (max_stack, starts) = verify::<L>(&code, consts.len(), &protos, nupvals, ics, vararg, reserve)?;
+        let (max_stack, starts) = verify::<L>(&code, consts.len(), &protos, nupvals, ics, vararg, reserve, ext_regs)?;
         Ok(Proto {
             debug: DebugInfo::new(locals, upval_names),
             jit: ProtoJit::new::<L>(code.len()),
@@ -466,6 +484,7 @@ fn verify<L: Lang>(
     nics: u32,
     vararg: bool,
     reserve: u16,
+    ext_regs: Option<&dyn Fn(&Insn) -> usize>,
 ) -> Result<(u16, Box<[u64]>), VerifyError> {
     let mut starts = vec![0u64; code.len().div_ceil(64)];
     let mut max: usize = reserve as usize;
@@ -494,6 +513,9 @@ fn verify<L: Lang>(
             }
         };
         let Some(op) = i.op() else {
+            if let Some(registers) = ext_regs {
+                max = max.max(registers(&i));
+            }
             pc = next;
             continue;
         };
@@ -744,6 +766,7 @@ impl<L: Lang> Proto<L> {
             self.ic_count,
             self.vararg,
             self.max_stack,
+            None,
         )?;
         Ok(Proto {
             debug: DebugInfo::default(),

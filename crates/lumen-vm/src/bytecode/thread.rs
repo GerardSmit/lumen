@@ -6,6 +6,7 @@ use super::jit::{self, Outcome};
 use super::run::{dispatch, enter, finish_native, native, other, pop_return, ret_move, Exit};
 use super::{Closure, Lang, NativeCall, NativeRet, CallOther, Callee, Proto, VmError};
 use super::stack::Stack;
+use super::step;
 use crate::exec::{depth_ceiling, Body, Coroutine, Delivery, FramePool, Handler, Resume, Suspend};
 
 /// Frame depth limit of a new thread.
@@ -238,10 +239,7 @@ impl<L: Lang> Thread<L> {
     /// (the caller's temporaries past the call window); a collector run then no longer sees
     /// the objects they held.
     pub fn clear_above_top(&mut self) {
-        let top = self.top;
-        for v in &mut self.stack[top..] {
-            *v = Default::default();
-        }
+        self.clear(self.top, self.stack.len());
     }
 
     /// Slot `i` (any slot below the stack length).
@@ -277,9 +275,7 @@ impl<L: Lang> Thread<L> {
     pub fn set_top(&mut self, n: usize) {
         assert!(n >= self.floor, "set_top below the frame floor");
         if n < self.top {
-            for s in &mut self.stack[n..self.top] {
-                *s = Default::default();
-            }
+            self.clear(n, self.top);
         } else {
             self.ensure(n);
         }
@@ -401,9 +397,7 @@ impl<L: Lang> Thread<L> {
     pub fn reset(&mut self) {
         self.frames.clear();
         self.handlers.clear();
-        for s in self.stack.iter_mut() {
-            *s = Default::default();
-        }
+        self.clear(0, self.stack.len());
         self.top = 0;
         self.floor = 0;
         self.resume = None;
@@ -415,9 +409,7 @@ impl<L: Lang> Thread<L> {
     #[inline(always)]
     pub(super) fn clear(&mut self, lo: usize, hi: usize) {
         if lo < hi {
-            for s in &mut self.stack[lo..hi] {
-                *s = Default::default();
-            }
+            step::clear_values::<L>(&mut self.stack[lo..hi]);
         }
     }
 
@@ -480,7 +472,7 @@ pub fn call<L: Lang>(lang: &mut L, th: &mut Thread<L>, f: L::Value, args: &[L::V
     th.ensure(at + 1 + args.len());
     th.stack[at] = f;
     for (i, a) in args.iter().enumerate() {
-        th.stack[at + 1 + i] = a.clone();
+        th.stack[at + 1 + i] = step::copy_val::<L>(a);
     }
     th.top = at + 1 + args.len();
     let floor = th.floor;
@@ -536,7 +528,9 @@ pub unsafe fn call_closure<L: Lang>(
 /// [`call`] keeping only the first result.
 pub fn call1<L: Lang>(lang: &mut L, th: &mut Thread<L>, f: L::Value, args: &[L::Value]) -> Result<L::Value, L::Value> {
     let r = call(lang, th, f, args)?;
-    let v = th.rets(r).first().cloned().unwrap_or_default();
+    // Transfer the first result before releasing the rest. A counted value
+    // keeps its single reference across the call boundary.
+    let v = if r.n == 0 { Default::default() } else { std::mem::take(&mut th.stack[r.start]) };
     th.pop_rets(r);
     Ok(v)
 }

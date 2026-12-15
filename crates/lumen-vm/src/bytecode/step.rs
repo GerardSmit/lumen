@@ -42,6 +42,40 @@ pub(super) unsafe fn put<L: Lang>(slot: *mut L::Value, v: L::Value) {
     }
 }
 
+/// Release a frame in increasing slot order. Most temporaries are trivial,
+/// so test a group of four tags before entering per-value drop glue.
+#[inline(always)]
+pub(super) fn clear_frame<L: Lang>(mut slots: &mut [L::Value]) {
+    while let [a, b, c, d, rest @ ..] = slots {
+        // SAFETY: the four slots are disjoint, initialized, and values for
+        // which trivial succeeds have no drop glue.
+        unsafe {
+            if L::trivial(a) & L::trivial(b) & L::trivial(c) & L::trivial(d) {
+                ptr::write(a, Default::default());
+                ptr::write(b, Default::default());
+                ptr::write(c, Default::default());
+                ptr::write(d, Default::default());
+            } else {
+                put::<L>(a, Default::default());
+                put::<L>(b, Default::default());
+                put::<L>(c, Default::default());
+                put::<L>(d, Default::default());
+            }
+        }
+        slots = rest;
+    }
+    clear_values::<L>(slots);
+}
+
+/// Short ranges on stack adjustment and the tail of a frame.
+#[inline(always)]
+pub(super) fn clear_values<L: Lang>(slots: &mut [L::Value]) {
+    for slot in slots {
+        // SAFETY: every slot in the slice is initialized.
+        unsafe { put::<L>(slot, Default::default()) };
+    }
+}
+
 /// Copy one register or constant. Keep the common case as a single bit copy
 /// without constructing an owned temporary or entering per-variant drop glue.
 /// The slots are valid and may be the same (self-move).
