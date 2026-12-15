@@ -88,20 +88,6 @@ impl Lang for Runtime {
     const JIT_I32: Option<u8> = Some(crate::value::T_I4);
     const JIT_RESOLVE: Option<unsafe extern "C" fn(*const u8) -> *const u8> = Some(crate::jit::resolve_direct);
 
-    // On the web each compiled method is a separate module. Crossing back to
-    // the interpreter for calls costs more than interpreting short methods.
-    // Wait for a hot loop that can run without calls or general VM helpers.
-    #[cfg(target_arch = "wasm32")]
-    fn jit_candidate(p: &Proto<Self>, header: Option<usize>) -> bool {
-        use lumen_vm::bytecode::Op;
-        // The backend emits the whole method, including code outside the loop.
-        header.is_some() && p.insns().all(|(_, i)| match i.op() {
-            Some(Op::Call | Op::TailCall) => false,
-            None => !matches!(crate::jit::lower(&i), ExtJit::Call { .. } | ExtJit::Deopt),
-            _ => true,
-        })
-    }
-
     fn jit_ext(i: &Insn) -> ExtJit {
         crate::jit::lower(i)
     }

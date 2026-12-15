@@ -6,6 +6,10 @@ pub mod bytecode;
 pub mod collect;
 pub mod exec;
 pub mod heap;
+pub mod numeric;
 pub mod string;
 pub mod table;
 pub mod value;
+
+#[cfg(feature = "wasm-host")]
+pub mod wasm_host;

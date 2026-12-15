@@ -12,60 +12,12 @@ fn js_clock_ms() -> f64 {
     js_sys::Date::now()
 }
 
-/// The engine's WebAssembly JIT host (see `lumen_js::set_wasm_jit_host`): instantiate a compiled
-/// loop over this module's own memory and function table and append its entry to the table.
-/// Browsers cap *synchronous* compilation on the main thread (Chrome: 4 KB modules), so a larger
-/// loop fails here and stays interpreted — run the engine in a Worker for the full tier.
-fn jit_instantiate(bytes: &[u8]) -> Option<u32> {
-    use std::sync::atomic::Ordering::Relaxed;
-    match instantiate(bytes) {
-        Ok(index) => {
-            JIT_MODULES.fetch_add(1, Relaxed);
-            Some(index)
-        }
-        Err(e) => {
-            JIT_FAILURES.fetch_add(1, Relaxed);
-            JIT_LAST_ERROR.with(|l| *l.borrow_mut() = format!("{e:?}"));
-            None
-        }
-    }
-}
-
-fn instantiate(bytes: &[u8]) -> Result<u32, JsValue> {
-    use js_sys::{Object, Reflect, WebAssembly};
-    use wasm_bindgen::JsCast;
-    let module = WebAssembly::Module::new(&js_sys::Uint8Array::from(bytes).into())?;
-    let table: WebAssembly::Table = wasm_bindgen::function_table().dyn_into()?;
-    let env = Object::new();
-    Reflect::set(&env, &"memory".into(), &wasm_bindgen::memory())?;
-    Reflect::set(&env, &"table".into(), &table)?;
-    let imports = Object::new();
-    Reflect::set(&imports, &"env".into(), &env)?;
-    let instance = WebAssembly::Instance::new(&module, &imports)?;
-    let entry: js_sys::Function = Reflect::get(&instance.exports(), &"f0".into())?.dyn_into()?;
-    let index = table.grow(1)?;
-    table.set(index, &entry)?;
-    Ok(index)
-}
-
-static JIT_MODULES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-static JIT_FAILURES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-thread_local! {
-    static JIT_LAST_ERROR: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-}
-
-/// JIT statistics: `{ modules, failures, lastError }` — WebAssembly modules the JIT host has
-/// instantiated (every tier, every language), modules it could not, and the last such error.
+/// Module counts and the most recent instantiation error, across all languages.
 #[wasm_bindgen(js_name = jitStats)]
 pub fn jit_stats() -> JsValue {
-    use std::sync::atomic::Ordering::Relaxed;
-    let out = js_sys::Object::new();
-    let _ = js_sys::Reflect::set(&out, &"modules".into(), &JIT_MODULES.load(Relaxed).into());
-    let _ = js_sys::Reflect::set(&out, &"failures".into(), &JIT_FAILURES.load(Relaxed).into());
-    let last = JIT_LAST_ERROR.with(|l| l.borrow().clone());
-    let _ = js_sys::Reflect::set(&out, &"lastError".into(), &last.into());
-    out.into()
+    lumen_vm::wasm_host::stats()
 }
+
 #[wasm_bindgen]
 extern "C" {
     #[wasm_bindgen(js_namespace = console, js_name = log)]
@@ -81,22 +33,22 @@ pub fn enable_vm_jit_log() {
 /// Process-wide set-up every session needs: the wall clock and the JIT host.
 fn init() {
     lumen_js::set_host_clock(js_clock_ms);
-    lumen_js::set_wasm_jit_host(jit_instantiate);
+    lumen_vm::wasm_host::install();
 }
 
 /// The shared VM's JIT mode (every language on lumen-vm: JS, Luau, Python, GDScript):
-/// "off", "on" (hot code), "eager", or "default".
+/// "off", "on" (hot code), "leaf-loops", "eager", or "default".
 #[wasm_bindgen(js_name = setVmJit)]
 pub fn set_vm_jit(mode: &str) {
     use lumen_vm::bytecode::jit::JitMode;
     JitMode::set_process_default(match mode {
         "off" | "0" => Some(JitMode::Off),
         "on" | "1" => Some(JitMode::On),
+        "leaf-loops" => Some(JitMode::LeafLoops),
         "eager" => Some(JitMode::Eager),
         _ => None,
     });
 }
-
 
 /// GDScript on the shared VM. Each `run` loads `src` as a fresh script (`main.gd`) on a fresh
 /// runtime, instantiates it and calls its `main()` (or `test()`).

@@ -1,5 +1,7 @@
 //! `@GlobalScope` and `@GDScript` utility functions.
 
+use lumen_vm::numeric::Extremum;
+
 use crate::ops::{self, err, R};
 use crate::runtime::{GdCtx, Runtime};
 use crate::value::{vt, Value};
@@ -72,6 +74,31 @@ fn fposmod(a: f64, b: f64) -> f64 {
     } else {
         v
     }
+}
+
+fn min_max(rt: &mut Runtime, args: &[Value], op: Extremum) -> R<Value> {
+    let (name, cmp) = match op {
+        Extremum::Max => ("max", ops::Op::Gt),
+        Extremum::Min => ("min", ops::Op::Lt),
+    };
+    if args.len() < 2 {
+        return Err(err(format!("Invalid call to function '{name}' in base '@GlobalScope'. Expected at least 2 arguments.")));
+    }
+    if let Some(best) = op.ordered_args::<Runtime>(args) {
+        return Ok(best);
+    }
+    let mut best = &args[0];
+    for a in &args[1..] {
+        if ops::truthy(&ops::binop(rt, cmp, a, best)?) {
+            best = a;
+        }
+    }
+    if let Value::Int(i) = best {
+        if args.iter().any(|a| matches!(a, Value::Float(_))) {
+            return Ok(Value::Float(*i as f64));
+        }
+    }
+    Ok(best.clone())
 }
 
 #[lumen_bind::module(name = "gd_utility")]
@@ -431,39 +458,11 @@ pub mod gd_utility {
     }
     #[op]
     pub fn max(rt: &mut GdCtx, #[varargs] args: &[Value]) -> R<Value> {
-        if args.len() < 2 {
-            return Err(err("Invalid call to function 'max' in base '@GlobalScope'. Expected at least 2 arguments."));
-        }
-        let mut best = args[0].clone();
-        for a in &args[1..] {
-            if ops::truthy(&ops::binop(rt, ops::Op::Gt, a, &best)?) {
-                best = a.clone();
-            }
-        }
-        if args.iter().any(|a| matches!(a, Value::Float(_))) {
-            if let Value::Int(i) = best {
-                best = Value::Float(i as f64);
-            }
-        }
-        Ok(best)
+        min_max(rt, args, Extremum::Max)
     }
     #[op]
     pub fn min(rt: &mut GdCtx, #[varargs] args: &[Value]) -> R<Value> {
-        if args.len() < 2 {
-            return Err(err("Invalid call to function 'min' in base '@GlobalScope'. Expected at least 2 arguments."));
-        }
-        let mut best = args[0].clone();
-        for a in &args[1..] {
-            if ops::truthy(&ops::binop(rt, ops::Op::Lt, a, &best)?) {
-                best = a.clone();
-            }
-        }
-        if args.iter().any(|a| matches!(a, Value::Float(_))) {
-            if let Value::Int(i) = best {
-                best = Value::Float(i as f64);
-            }
-        }
-        Ok(best)
+        min_max(rt, args, Extremum::Min)
     }
     #[op]
     pub fn maxi(a: i64, b: i64) -> i64 {

@@ -55,7 +55,7 @@ use std::sync::{Arc, OnceLock};
 
 pub use hint::{compile_now, supported};
 use super::insn::{a_of, b_of};
-use super::op::{ArithOp, Op};
+use super::op::{flags, ArithOp, Op};
 use super::thread::Thread;
 use super::{Insn, Lang, Proto};
 use crate::exec::native;
@@ -604,7 +604,7 @@ impl JitSpec {
 
 /// Whether and when prototypes compile (`Lang::jit_mode`). `LUMEN_VM_JIT` selects it for
 /// languages that keep the default: `0` / `off`, `eager` (compile at the first entry or
-/// backedge), `background` (compile on the background thread), anything else `On`.
+/// backedge), `leaf-loops`, `background` (compile on the background thread), anything else `On`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JitMode {
     Off,
@@ -614,6 +614,10 @@ pub enum JitMode {
     Eager,
     /// As `On`, compiling on the background thread.
     Background,
+    /// Compile only after a hot backedge in a leaf prototype. Useful when each
+    /// compilation instantiates a separate WebAssembly module on the main thread.
+    /// Explicit requests for native code still take precedence.
+    LeafLoops,
 }
 
 /// [`JitMode::set_process_default`]'s choice: 0 none, else 1 + the mode's index.
@@ -630,6 +634,7 @@ impl JitMode {
             Some(JitMode::On) => 2,
             Some(JitMode::Eager) => 3,
             Some(JitMode::Background) => 4,
+            Some(JitMode::LeafLoops) => 5,
         };
         PROCESS_MODE.store(v, std::sync::atomic::Ordering::Relaxed);
     }
@@ -642,6 +647,7 @@ impl JitMode {
             2 => return JitMode::On,
             3 => return JitMode::Eager,
             4 => return JitMode::Background,
+            5 => return JitMode::LeafLoops,
             _ => {}
         }
         static MODE: OnceLock<JitMode> = OnceLock::new();
@@ -649,6 +655,7 @@ impl JitMode {
             Ok("0" | "off") => JitMode::Off,
             Ok("eager") => JitMode::Eager,
             Ok("background") => JitMode::Background,
+            Ok("leaf-loops") => JitMode::LeafLoops,
             _ => JitMode::On,
         })
     }
@@ -1030,6 +1037,9 @@ pub struct ProtoJit {
     /// directly, so it is kept until the prototype dies (at most `MAX_COMPILES` per prototype).
     old: RefCell<Vec<Rc<Native>>>,
     hint: hint::Hint,
+    /// Cached across backedges. A policy rejection is not a permanent tier failure:
+    /// a host can still request native code or change its compilation policy.
+    leaf: std::cell::OnceCell<bool>,
     /// `Lang::KIND_FEEDBACK`: per code word, the kinds ([`FB_NUM`] / [`FB_OTHER`]) the
     /// instruction ending there produced in the interpreter.
     fb: Box<[Cell<u8>]>,
@@ -1185,10 +1195,24 @@ pub(super) fn on_entry<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) 
     let mode = lang.jit_mode();
     let calls = p.tier.calls.get();
     let hot = calls >= FN_CALLS_PER_OP.saturating_mul(p.code.len() as u32);
-    if mode == JitMode::Eager || st == FS_PENDING || hot || p.jit.hint.eager.get() {
+    if mode == JitMode::Eager || p.jit.hint.eager.get() || (mode != JitMode::LeafLoops && (st == FS_PENDING || hot)) {
         compile(lang, th, p, None);
     }
     p.tier.fstate.get() == FS_CODE
+}
+
+/// The compiler emits the whole prototype, including code outside the hot
+/// loop. Reject calls (including generic iterators), interpreter exits and
+/// extensions that always need a VM helper. Inlined operations with a guarded
+/// slow path are eligible. Use decoded instructions, not auxiliary words.
+fn leaf<L: Lang>(p: &Proto<L>) -> bool {
+    *p.jit.leaf.get_or_init(|| {
+        p.insns().all(|(_, i)| match i.op() {
+            Some(op) => !op.has(flags::CALL)
+                && !matches!(op, Op::Varargs | Op::Yield | Op::MoveFrom | Op::MoveTo),
+            None => !matches!(L::jit_ext(&i), ExtJit::Call { .. } | ExtJit::Deopt),
+        })
+    })
 }
 
 /// A backedge counter of `p` fired with the frame at loop header `pc`: the native entry to take
@@ -1531,9 +1555,6 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: 
         return;
     }
     let j = &p.jit;
-    if !L::jit_candidate(p, header) && !j.hint.eager.get() && lang.jit_mode() != JitMode::Eager {
-        return;
-    }
     if j.compiles.get() >= MAX_COMPILES {
         p.tier.fstate.set(FS_DEAD);
         return;
@@ -1544,6 +1565,9 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: 
     }
     let starved = j.starved.get();
     if starved.waits(now, lumen_os::jitmem::exec_freed_generation) {
+        return;
+    }
+    if !j.hint.eager.get() && lang.jit_mode() == JitMode::LeafLoops && (header.is_none() || !leaf(p)) {
         return;
     }
     j.compiles.set(j.compiles.get() + 1);

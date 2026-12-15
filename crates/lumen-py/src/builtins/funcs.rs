@@ -1,5 +1,7 @@
 //! Builtin functions.
 
+use lumen_vm::numeric::Extremum;
+
 use crate::ast::{BinOp, StmtKind};
 use crate::fmath;
 use crate::num::{to_num, Num};
@@ -151,6 +153,14 @@ fn minmax(
 ) -> R<Value> {
     if a.is_empty() {
         return Err(it.type_error(&format!("{} expected at least 1 argument, got 0", name)));
+    }
+    // Primitive positional arguments can be reduced directly, without
+    // building a tuple or allocating its iterator.
+    if a.len() > 1 && key.is_none() && default.is_none() {
+        let op = if want_max { Extremum::Max } else { Extremum::Min };
+        if let Some(best) = op.ordered_args::<Interp>(a) {
+            return Ok(best);
+        }
     }
     let key = key.cloned();
     let default = default.cloned();

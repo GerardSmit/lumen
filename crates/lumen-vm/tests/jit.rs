@@ -62,6 +62,77 @@ fn guarded_add() -> Value {
 }
 
 #[test]
+fn leaf_loops_selects_hot_backedges_and_honours_explicit_requests() {
+    let mut vm = toy(JitMode::LeafLoops);
+    let args = &[num(10_000.0)];
+    let sum = sum_loop();
+    assert_eq!(run_fn(&mut vm, sum.clone(), args), Ok(vec![num(50_005_000.0)]));
+    assert!(proto_of(&sum).jit.has_code());
+
+    let calls = closure_loop();
+    let p = proto_of(&calls);
+    assert_eq!(run_fn(&mut vm, calls.clone(), args), Ok(vec![num(10_000.0)]));
+    assert_eq!(p.jit.compiles(), 0);
+    p.request_native();
+    assert_eq!(run_fn(&mut vm, calls, args), Ok(vec![num(10_000.0)]));
+    assert!(p.jit.has_code());
+}
+
+#[test]
+fn leaf_loops_uses_the_language_extension_lowering() {
+    // Both extensions copy i into R1, but only the checked move has an inline lowering.
+    let mut vm = toy(JitMode::LeafLoops);
+    for (ext, eligible) in [(EXT_CHECKED, true), (EXT_ADDI, false)] {
+        let mut b = Builder::<Toy>::new("ext_loop", 1, false);
+        b.load_int(1, 0).unwrap();
+        b.abc(Op::Move, 2, 0, 0);
+        b.load_int(3, 1).unwrap();
+        b.load_int(4, 1).unwrap();
+        let done = b.jump(Op::ForNPrep, 2);
+        let body = b.pc();
+        b.ext(ext, 1, 4, 0);
+        b.jump_to(Op::ForNLoop, 2, None, body).unwrap();
+        b.here(done).unwrap();
+        b.abc(Op::Return, 1, 2, 0);
+        let f = func(build(b));
+        assert_eq!(run_fn(&mut vm, f.clone(), &[num(10_000.0)]), Ok(vec![num(10_000.0)]));
+        assert_eq!(proto_of(&f).jit.has_code(), eligible);
+    }
+}
+
+#[test]
+fn leaf_loops_skips_hot_entries_without_poisoning_eager_compilation() {
+    let mut vm = toy(JitMode::LeafLoops);
+    let mut b = Builder::<Toy>::new("identity", 1, false);
+    b.abc(Op::Return, 0, 2, 0);
+    let f = func(build(b));
+    let p = proto_of(&f);
+    for _ in 0..=tier::CALL_MASK {
+        assert_eq!(run_fn(&mut vm, f.clone(), &[num(3.0)]), Ok(vec![num(3.0)]));
+    }
+    assert_eq!(p.jit.compiles(), 0);
+    vm.jit = ToyJit(JitMode::Eager);
+    assert_eq!(run_fn(&mut vm, f, &[num(3.0)]), Ok(vec![num(3.0)]));
+    assert!(p.jit.has_code());
+}
+
+#[test]
+fn trivial_boxed_constants_still_release_the_previous_destination() {
+    let mut vm = toy(JitMode::Eager);
+    let mut b = Builder::<Toy>::new("constant", 1, false);
+    let k = b.konst(Value::Bool(true));
+    b.load_k(0, k);
+    b.abc(Op::Return, 0, 2, 0);
+    let f = func(build(b));
+    let old = table(&[]);
+    let Value::Table(t) = &old else { unreachable!() };
+    let count = Rc::strong_count(t);
+    assert_eq!(run_fn(&mut vm, f.clone(), std::slice::from_ref(&old)), Ok(vec![Value::Bool(true)]));
+    assert!(proto_of(&f).jit.has_code());
+    assert_eq!(Rc::strong_count(t), count);
+}
+
+#[test]
 fn guard_failure_resumes_at_the_exact_pc() {
     let mut toy = toy(JitMode::Eager);
     let f = guarded_add();

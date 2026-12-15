@@ -671,12 +671,6 @@ pub trait Lang: Sized + 'static {
     /// How the shared JIT front end reads this language's values (see [`JitSpec`]); `None`
     /// keeps every prototype interpreted (the tier hooks still run).
     const JIT: Option<JitSpec> = None;
-    /// Filter automatic compilation by workload. A declined entry may still compile
-    /// on a later loop backedge. Explicit eager compilation bypasses this filter.
-    #[inline]
-    fn jit_candidate(_p: &Proto<Self>, _header: Option<usize>) -> bool {
-        true
-    }
     /// Equality tests native code decides inline (see [`EqSpec`]); `None` leaves every test of
     /// values that are not both numbers to the helper.
     const JIT_EQ: Option<EqSpec> = None;

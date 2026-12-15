@@ -75,3 +75,15 @@ func main():
 ";
     assert_eq!(run_main(src), "45150\n");
 }
+
+#[test]
+fn numeric_extrema_preserve_types_and_fallbacks() {
+    let src = "\
+func main():
+\tprint(min(9007199254740993, 9007199254740992))
+\tprint(max(1.5, 2.5, 0.5))
+\tprint(typeof(max(2, 1.0)) == TYPE_FLOAT)
+\tprint(min(\"b\", \"a\"))
+";
+    assert_eq!(run_main(src), "9007199254740992\n2.5\ntrue\na\n");
+}

@@ -135,6 +135,13 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
   payload, handle words taken / cloned / dropped through the spec).
 - `ObjectLayout` / JIT layout descriptor struct: offsets a language exports for its JIT front end.
 
+### `numeric`
+
+`Extremum` implements two min/max rules. `ieee_f32` and `ieee_f64` propagate NaNs and
+order negative zero before positive zero. `ordered` retains the first value on a tie
+or unordered comparison. `ordered_args` uses that rule on homogeneous primitive integers
+or floats. Each language owns coercion, argument validation and fallback comparisons.
+
 ### `string`
 - `StrCore`: one-pointer refcounted header (`strong`, `len`, `cap` + flag bits) followed by bytes;
   in-place append when unique, cons ropes (lazy flatten, iterative drop), views of large roots with
@@ -171,6 +178,12 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
 - `depth_ceiling` / `over_depth`: the call-depth guard over `lumen_common::stack`.
 
 ### `bytecode`
+
+The interpreter copies consecutive call arguments in bytecode order and dispatches a
+following `Call` directly. A patched breakpoint terminates the sequence. The interpreter
+still enters the callee through the normal frame and tier checks. Run
+`LUMEN_VM_JIT=off cargo bench -p lumen-vm --bench bytecode` to measure interpreted calls.
+
 - **Encoding** (`op`, `insn`): 32-bit words, opcode in the low byte; formats `Abc` (8-bit `A`,
   `B`, `C`), `Ad` (signed 16-bit `D`), `E` (signed 24-bit). Large operands take extra words:
   `LoadKX` (32-bit constant), `JumpX` (24-bit offset), and the keyed ops (`GetField`, `SetField`,
@@ -547,6 +560,11 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
   pointers too; `JitMode::set_process_default` and `jit::set_log_sink` stand in for
   `LUMEN_VM_JIT` / `LUMEN_VM_JIT_LOG` where there is no environment. JS (below) uses the shared JIT
   like every other language.
+- **Selective compilation** (`JitMode::LeafLoops`, `LUMEN_VM_JIT=leaf-loops`) waits for
+  a hot backward branch. The VM caches eligibility for the whole prototype because the
+  compiler emits the entire function. Calls, unconditional exits and extension instructions
+  requiring general VM helpers disqualify it. An explicit eager request can still compile it.
+  This mode limits synchronous compilation when the host loads one module per function.
 - **Code variants** (`Proto::specialize` / `Proto::variant`, `kind_key`). One function can run as
   several specialised copies chosen by a small *context key* (`u128`) the language supplies:
   an instantiation's type arguments (CIL generics), the kinds of the arguments at a call site

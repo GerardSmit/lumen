@@ -5763,6 +5763,21 @@ fn date_setter_order_and_invalid() {
 }
 
 #[test]
+fn math_extrema_keep_argument_order_and_signed_zeros() {
+    assert_eq!(
+        run(r#"
+            var seen = [];
+            function v(n) { return { valueOf() { seen.push(n); return n; } }; }
+            [Object.is(Math.min(0, -0), -0), Object.is(Math.max(-0, 0), 0),
+             Object.is(Math.min(-0, 0, 1), -0), Object.is(Math.max(0, -0, -1), 0),
+             Math.min(), Math.max(), Math.max(v(1), NaN, v(2)), seen.join('')].join(',')
+        "#),
+        "true,true,true,true,Infinity,-Infinity,NaN,12"
+    );
+    assert_eq!(throws("Math.min(NaN, Symbol())"), "TypeError");
+}
+
+#[test]
 fn math_constants_and_hypot() {
     // All Math constants exist and are non-writable/enumerable/configurable.
     assert_eq!(

@@ -1,5 +1,7 @@
 //! The `math` library (`lmathlib.cpp`), with Luau's PCG32 `random` and Perlin `noise`.
 
+use lumen_vm::numeric::Extremum;
+
 use crate::error::{LResult, LuauError};
 use crate::ops;
 use crate::runtime::{LuauCtx, Runtime};
@@ -33,13 +35,11 @@ fn check_num(v: &Value, argn: usize, fname: &str) -> LResult<f64> {
     })
 }
 
-fn min_max(first: f64, rest: &[Value], fname: &str, better: fn(f64, f64) -> bool) -> LResult<f64> {
+fn min_max(first: f64, rest: &[Value], fname: &str, op: Extremum) -> LResult<f64> {
     let mut r = first;
     for (i, v) in rest.iter().enumerate() {
         let d = check_num(v, i + 2, fname)?;
-        if better(d, r) {
-            r = d;
-        }
+        r = op.ordered(r, d);
     }
     Ok(r)
 }
@@ -273,11 +273,11 @@ pub mod math {
     }
     #[op(coerce)]
     pub fn min(x: f64, #[varargs] rest: &[Value]) -> LResult<f64> {
-        min_max(x, rest, "min", |d, r| d < r)
+        min_max(x, rest, "min", Extremum::Min)
     }
     #[op(coerce)]
     pub fn max(x: f64, #[varargs] rest: &[Value]) -> LResult<f64> {
-        min_max(x, rest, "max", |d, r| d > r)
+        min_max(x, rest, "max", Extremum::Max)
     }
 
     #[op(coerce)]

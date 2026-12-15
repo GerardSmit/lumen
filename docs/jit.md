@@ -20,9 +20,9 @@ return an exit word, and the interpreter resumes at that pc with the materialize
 
 Backends: x86-64 and AArch64 machine code (AAPCS64 and Apple ABIs; not on iOS, which forbids
 runtime code generation), and on wasm32 a WebAssembly module over the engine's own memory and
-function table, instantiated by the embedder (`lumen::set_wasm_jit_host`; `lumen-wasm` does it
+function table, instantiated by the embedder. `lumen-wasm` uses `lumen_vm::wasm_host::install()`
 with the synchronous `WebAssembly.Module`, which browsers may limit on the main thread — run
-lumen in a Worker).
+lumen in a Worker.
 
 Verification: test262 passes unchanged with `LUMEN_JIT_EAGER=1`; a differential suite compares
 JIT, wasm32 and Node output. Env flags: `LUMEN_NO_JIT`, `LUMEN_TIER_LOG`, `LUMEN_JIT_DUMP=<dir>`.

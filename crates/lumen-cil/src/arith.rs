@@ -3,6 +3,8 @@
 //! values. The interpreter's extension ops, the slow paths of the core ops and the JIT's helpers
 //! all run these.
 
+use lumen_vm::numeric::Extremum;
+
 use crate::extops::{conv, AOp, Cond};
 use crate::value::{Value, W};
 
@@ -40,19 +42,6 @@ fn bits(v: &Value) -> i64 {
     v.as_integer().unwrap_or(0)
 }
 
-// CoreLib propagates NaNs (including their payloads) and orders -0 below +0.
-macro_rules! select_float {
-    ($op:expr, $x:expr, $y:expr) => {{
-        let (x, y) = ($x, $y);
-        let min = $op == AOp::Min;
-        if x.is_nan() || (!y.is_nan() && (if x == y { x.is_sign_negative() == min } else { (x < y) == min })) {
-            x
-        } else {
-            y
-        }
-    }};
-}
-
 /// `op` on two values of one domain.
 pub fn binary(op: AOp, a: &Value, b: &Value) -> R {
     use AOp::*;
@@ -63,12 +52,14 @@ pub fn binary(op: AOp, a: &Value, b: &Value) -> R {
             Mul => x * y,
             Div => x / y,
             Rem => x % y,
-            Min | Max => select_float!(op, *x, *y),
+            Min => Extremum::Min.ieee_f32(*x, *y),
+            Max => Extremum::Max.ieee_f32(*x, *y),
             _ => return Err(ArithError::Invalid),
         }));
     }
     if let (Min | Max, Value::R8(x), Value::R8(y)) = (op, a, b) {
-        return Ok(Value::R8(select_float!(op, *x, *y)));
+        let which = if op == Min { Extremum::Min } else { Extremum::Max };
+        return Ok(Value::R8(which.ieee_f64(*x, *y)));
     }
     if matches!(op, Shl | Shr | ShrUn) {
         return shift(op, a, b);

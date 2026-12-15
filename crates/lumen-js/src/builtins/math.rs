@@ -1,5 +1,7 @@
 //! Split out of builtins/mod.rs (behavior-preserving move).
 
+use lumen_vm::numeric::Extremum;
+
 use super::*;
 
 pub(crate) fn nf_math_sqrt(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -37,40 +39,34 @@ pub(crate) fn nf_math_imul(i: &mut Interp, _this: Value, a: &[Value]) -> Result<
     Ok(Value::Num(x.wrapping_mul(y) as f64))
 }
 
-pub(crate) fn nf_math_max(i: &mut Interp, _this: Value, a: &[Value]) -> Result<Value, Value> {
-    // ToNumber every argument (side effects in order, even after a NaN), reducing as we go —
-    // no per-call buffer. +0 is larger than -0.
-    let mut m = f64::NEG_INFINITY;
-    let mut nan = false;
-    for v in a {
-        let n = match v {
-            Value::Num(n) => *n,
-            _ => ab(i.to_number(v))?,
+#[inline]
+fn math_extremum(i: &mut Interp, args: &[Value], op: Extremum) -> Result<Value, Value> {
+    let result = if let [Value::Num(x), Value::Num(y)] = args {
+        op.ieee_f64(*x, *y)
+    } else {
+        // ToNumber every argument in order, even after a NaN.
+        let mut best = match op {
+            Extremum::Min => f64::INFINITY,
+            Extremum::Max => f64::NEG_INFINITY,
         };
-        if n.is_nan() {
-            nan = true;
-        } else if n > m || (n == 0.0 && m == 0.0 && n.is_sign_positive() && m.is_sign_negative()) {
-            m = n;
+        for v in args {
+            let n = match v {
+                Value::Num(n) => *n,
+                _ => ab(i.to_number(v))?,
+            };
+            best = op.ieee_f64(best, n);
         }
-    }
-    Ok(Value::Num(if nan { f64::NAN } else { m }))
+        best
+    };
+    Ok(Value::Num(if result.is_nan() { f64::NAN } else { result }))
+}
+
+pub(crate) fn nf_math_max(i: &mut Interp, _this: Value, a: &[Value]) -> Result<Value, Value> {
+    math_extremum(i, a, Extremum::Max)
 }
 
 pub(crate) fn nf_math_min(i: &mut Interp, _this: Value, a: &[Value]) -> Result<Value, Value> {
-    let mut m = f64::INFINITY;
-    let mut nan = false;
-    for v in a {
-        let n = match v {
-            Value::Num(n) => *n,
-            _ => ab(i.to_number(v))?,
-        };
-        if n.is_nan() {
-            nan = true;
-        } else if n < m || (n == 0.0 && m == 0.0 && n.is_sign_negative() && m.is_sign_positive()) {
-            m = n;
-        }
-    }
-    Ok(Value::Num(if nan { f64::NAN } else { m }))
+    math_extremum(i, a, Extremum::Min)
 }
 
 pub(super) fn install_math(it: &mut Interp) {

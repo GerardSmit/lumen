@@ -28,7 +28,7 @@ pub enum Exit<V> {
 }
 
 /// Push a frame for closure `c` whose window starts at slot `func` with `nargs` arguments.
-/// Returns whether to run the callee.s native code (see [`jit`]).
+/// Returns whether to run the callee's native code (see [`jit`]).
 ///
 /// # Safety
 /// `c` is the closure held by the value in slot `func`; the window is inside the stack.
@@ -824,7 +824,6 @@ fn dispatch_loop<L: Lang>(
 
                 match std::mem::transmute::<u8, Op>(op) {
                     Op::Nop | Op::Capture => {}
-                    Op::Move => set!(a_of(w), dup!(&r!(b_of(w)))),
                     Op::LoadNil => {
                         let a = a_of(w);
                         for i in a..=a + b_of(w) {
@@ -836,7 +835,6 @@ fn dispatch_loop<L: Lang>(
                         ip = ip.add(c_of(w));
                     }
                     Op::LoadInt => set!(a_of(w), L::from_int(d_of(w) as i64)),
-                    Op::LoadK => set!(a_of(w), dup!(&k!((w >> 16) as usize))),
                     Op::LoadKX => {
                         let x = *ip as usize;
                         ip = ip.add(1);
@@ -965,7 +963,31 @@ fn dispatch_loop<L: Lang>(
                     Op::JumpIfLe => cmp_jump!(CmpOp::Le),
                     Op::JumpIfGt => cmp_jump!(CmpOp::Gt),
                     Op::JumpIfGe => cmp_jump!(CmpOp::Ge),
-                    Op::Call => {
+                    Op::LoadK | Op::Move | Op::Call => {
+                        // Form the call window without redispatching each argument.
+                        // Copy in bytecode order (registers can overlap). Both ops
+                        // fall through, so verification guarantees another word.
+                        // A patched BREAK ends the run just like any other opcode.
+                        if op != Op::Call as u8 {
+                            let mut src = if op == Op::LoadK as u8 {
+                                consts.add((w >> 16) as usize)
+                            } else {
+                                regs.add(b_of(w)).cast_const()
+                            };
+                            loop {
+                                set!(a_of(w), dup!(&*src));
+                                w = *ip;
+                                if op_of(w) != Op::Move as u8 {
+                                    break;
+                                }
+                                ip = ip.add(1);
+                                src = regs.add(b_of(w));
+                            }
+                            if op_of(w) != Op::Call as u8 {
+                                continue;
+                            }
+                            ip = ip.add(1);
+                        }
                         let (a, b) = (a_of(w), b_of(w));
                         let func = base!() + a;
                         let nargs = if b != 0 { b - 1 } else { th.top.saturating_sub(func + 1) };

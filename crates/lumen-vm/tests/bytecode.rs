@@ -295,6 +295,92 @@ fn three() -> Value {
 }
 
 #[test]
+fn call_window_moves_preserve_aliases_and_breakpoints() {
+    use lumen_vm::bytecode::debug::{self, Action, Debugger, Event};
+    use std::cell::RefCell;
+
+    struct Stops(Rc<RefCell<Vec<usize>>>);
+    impl Debugger<Toy> for Stops {
+        fn event(&mut self, _: &mut Toy, th: &mut Thread<Toy>, ev: Event<'_, Value>) -> Action {
+            assert!(matches!(ev, Event::Breakpoint));
+            self.0.borrow_mut().push(th.debug_frames()[0].pc);
+            Action::Continue
+        }
+    }
+
+    let mut b = Builder::<Toy>::new("window", 1, false);
+    let k = b.konst(three());
+    b.load_k(1, k);
+    b.abc(Op::Move, 2, 0, 0);
+    b.abc(Op::Move, 3, 2, 0);
+    b.abc(Op::Move, 3, 3, 0);
+    b.abc(Op::Move, 4, 3, 0);
+    b.abc(Op::Call, 1, 4, 0);
+    b.abc(Op::Return, 1, 0, 0);
+    let p = build(b);
+    let f = func(p.clone());
+    let mut toy = Toy::default();
+    let value = Rc::new("owned".to_string());
+    let check = |toy: &mut Toy| {
+        let out = ok(toy, &f, &[Value::Str(value.clone())]);
+        assert_eq!(out, [s("owned"), s("owned"), s("owned")]);
+        drop(out);
+        assert_eq!(Rc::strong_count(&value), 1);
+    };
+    check(&mut toy);
+    let stops = Rc::new(RefCell::new(Vec::new()));
+    toy.debug.attach(Box::new(Stops(stops.clone())));
+    assert!(debug::set_breakpoint(&p, 2));
+    assert!(debug::set_breakpoint(&p, 5));
+    check(&mut toy);
+    assert_eq!(*stops.borrow(), [2, 5]);
+}
+
+#[test]
+fn tiny_leaf_calls_preserve_tier_results_fallback_and_debugging() {
+    use lumen_vm::bytecode::debug::{self, Action, Debugger, Event};
+    use std::cell::Cell;
+
+    struct Stop(Rc<Cell<bool>>);
+    impl Debugger<Toy> for Stop {
+        fn event(&mut self, _: &mut Toy, th: &mut Thread<Toy>, ev: Event<'_, Value>) -> Action {
+            assert!(matches!(ev, Event::Breakpoint));
+            assert_eq!(th.debug_frames()[0].pc, 1);
+            self.0.set(true);
+            Action::Continue
+        }
+    }
+
+    let mut b = Builder::<Toy>::new("sum", 2, false);
+    b.abc(Op::Add, 2, 0, 1);
+    b.abc(Op::Return, 2, 2, 0);
+    let sum = build(b);
+    let mut w = Builder::<Toy>::new("wrapper", 3, false);
+    w.abc(Op::Move, 3, 0, 0);
+    w.abc(Op::Move, 4, 1, 0);
+    w.abc(Op::Move, 5, 2, 0);
+    w.abc(Op::Call, 3, 3, 2);
+    w.abc(Op::Return, 3, 2, 0);
+    let caller = func(build(w));
+    let mut toy = Toy::default();
+    let args = [func(sum.clone()), num(3.0), num(4.0)];
+    assert_eq!(ok(&mut toy, &caller, &args), [num(7.0)]);
+    assert_eq!(first(&mut toy, &caller, &[func(sum.clone()), s("a"), s("b")]), s("ab"));
+    let e = thrown(&mut toy, &caller, &[func(sum.clone()), s("x"), Value::Nil]);
+    assert!(format!("{e:?}").contains("arithmetic"));
+    // Once compiled, entries no longer advance the interpreter counter.
+    if !jit_eager() {
+        assert_eq!(sum.tier.calls.get(), 3);
+    }
+
+    let stopped = Rc::new(Cell::new(false));
+    toy.debug.attach(Box::new(Stop(stopped.clone())));
+    assert!(debug::set_breakpoint(&sum, 1));
+    assert_eq!(ok(&mut toy, &caller, &args), [num(7.0)]);
+    assert!(stopped.get());
+}
+
+#[test]
 fn fixed_and_variable_results() {
     let mut toy = Toy::default();
     let f = three();

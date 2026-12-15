@@ -946,6 +946,17 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
     }
 
+    /// The source is either trivial or has already had its reference count incremented.
+    fn copy_boxed(&mut self, dst: usize, src: Src) {
+        self.drop_reg(dst);
+        let (b, o) = self.src_addr(src);
+        let w0 = self.fb.load(MemKind::I64, b, o);
+        let w1 = self.fb.load(MemKind::I64, b, o + 8);
+        let s = self.slots();
+        self.fb.store(MemKind::I64, s, w0, Self::roff(dst));
+        self.fb.store(MemKind::I64, s, w1, Self::roff(dst) + 8);
+    }
+
     /// Copy the value at `src` into boxed register `dst` (a clone): inline for trivial values
     /// and shared handles, else `fallback` (a helper running the op at `pc`).
     fn move_boxed(&mut self, dst: usize, src: Src, pc: usize, fallback: Fallback) {
@@ -975,13 +986,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.fb.jump(slow, &[]);
         }
         self.fb.switch_to_block(copy);
-        self.drop_reg(dst);
-        let (b, o) = self.src_addr(src);
-        let w0 = self.fb.load(MemKind::I64, b, o);
-        let w1 = self.fb.load(MemKind::I64, b, o + 8);
-        let s = self.slots();
-        self.fb.store(MemKind::I64, s, w0, Self::roff(dst));
-        self.fb.store(MemKind::I64, s, w1, Self::roff(dst) + 8);
+        self.copy_boxed(dst, src);
         self.fb.jump(cont, &[]);
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
@@ -1532,7 +1537,13 @@ impl<L: Lang> Tr<'_, '_, L> {
                         }
                         None => {
                             self.boxed(a)?;
-                            self.move_boxed(a, Src::Const(k), pc, Fallback::Op);
+                            // Constant tags are fixed. A bit-copy constant needs neither a
+                            // source tag test nor a clone helper in the generated code.
+                            if L::trivial(&self.p.consts[k]) {
+                                self.copy_boxed(a, Src::Const(k));
+                            } else {
+                                self.move_boxed(a, Src::Const(k), pc, Fallback::Op);
+                            }
                         }
                     },
                 }

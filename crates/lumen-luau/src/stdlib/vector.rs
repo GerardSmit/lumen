@@ -1,5 +1,7 @@
 //! The `vector` library (`lveclib.cpp`): three f32 components.
 
+use lumen_vm::numeric::Extremum;
+
 use crate::error::{LResult, LuauError};
 use crate::obj::{new_native, new_table};
 use crate::ops;
@@ -40,17 +42,12 @@ fn cross(a: Vec3, b: Vec3) -> [f32; 3] {
     [a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x]
 }
 
-fn fold(v: Vec3, rest: &[Value], fname: &str, better: fn(f32, f32) -> bool) -> LResult<Vec3> {
-    let mut r = v.to_array();
+fn fold(mut v: Vec3, rest: &[Value], fname: &str, op: Extremum) -> LResult<Vec3> {
     for (i, b) in rest.iter().enumerate() {
-        let b = check_vec(b, i + 2, fname)?.to_array();
-        for k in 0..3 {
-            if better(b[k], r[k]) {
-                r[k] = b[k];
-            }
-        }
+        let b = check_vec(b, i + 2, fname)?;
+        v = v.zip(b, |x, y| op.ordered(x, y));
     }
-    Ok(Vec3::from_array(r))
+    Ok(v)
 }
 
 /// The vector metatable's `__index` (`vector_index`).
@@ -172,12 +169,12 @@ pub mod vector {
 
     #[op(coerce)]
     pub fn max(v: Vec3, #[varargs] rest: &[Value]) -> LResult<Vec3> {
-        fold(v, rest, "max", |b, r| b > r)
+        fold(v, rest, "max", Extremum::Max)
     }
 
     #[op(coerce)]
     pub fn min(v: Vec3, #[varargs] rest: &[Value]) -> LResult<Vec3> {
-        fold(v, rest, "min", |b, r| b < r)
+        fold(v, rest, "min", Extremum::Min)
     }
 
     #[op(coerce)]

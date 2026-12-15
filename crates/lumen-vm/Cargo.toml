@@ -17,10 +17,14 @@ doctest = false
 workspace = true
 
 [features]
+# Browser embeds can opt into the shared WebAssembly JIT host.
+wasm-host = ["dep:wasm-bindgen", "dep:js-sys"]
 # Exact slab-chunk counters in `lumen_common::fastalloc` (the engine's memory report).
 mem-stats = ["lumen-common/mem-stats"]
 
 [dependencies]
+wasm-bindgen = { version = "0.2.127", optional = true }
+js-sys = { version = "0.3", optional = true }
 lumen-common = { path = "../lumen-common" }
 # Page size and page release for the object slab.
 lumen-os = { path = "../lumen-os" }

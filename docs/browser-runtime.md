@@ -73,9 +73,9 @@ page ──postMessage──▶ Worker: lumen-wasm (engine + lumen-runtime)
 
 The shared `lumen-vm` JIT emits WebAssembly at run time (whole functions and loops of every
 language on the shared loop: JS, GDScript, Luau, Python). Each compiled function becomes one small module that imports the
-engine's own `env.memory` and `env.table`; the embedder's host (`jit_instantiate` in
-`crates/lumen-wasm/src/lib.rs`, installed with `lumen::set_wasm_jit_host`, which feeds
-`lumen_vm::exec::native::set_wasm_host`) compiles it with a synchronous `new WebAssembly.Module`,
+engine's own `env.memory` and `env.table`. A wasm-bindgen embedder enables the `wasm-host`
+feature on `lumen-vm` and calls `lumen_vm::wasm_host::install()`. The shared host compiles
+each module with a synchronous `new WebAssembly.Module`,
 instantiates it, appends its export `f0` to the indirect-function table (linked with
 `--growable-table`) and returns that index. A function pointer on wasm32 is a table index, so the
 engine calls the code with `call_indirect`, and compiled code calls helpers and other compiled
@@ -92,10 +92,13 @@ offset, and its `bool` byte is at 1 (`VmValue::BOOL_OFFSET`). Python has no `_ss
 (`lumen-tls` is a desktop-Unix dependency of `lumen-py`; `lumen-tls` itself uses the bundled
 Mozilla roots on wasm32), and `--timeout` is not enforced there (no watchdog thread).
 
-Embedders without a process environment pick modes with `setVmJit("off" | "on" | "eager")`
+Embedders without a process environment pick modes with `setVmJit("off" | "on" | "leaf-loops" | "eager")`
 (`JitMode::set_process_default`) and `Session.setJit(bool)` (`Engine::set_jit_mode` for one JS
 session), and see the JIT with `jitStats()` and `enableVmJitLog()`
-(`lumen_vm::bytecode::jit::set_log_sink`, logging to `console.log`).
+(`lumen_vm::bytecode::jit::set_log_sink`, logging to `console.log`). Use `leaf-loops` to
+limit automatic compilation to hot loops in functions without calls or unconditional
+interpreter exits. `lumen_vm::wasm_host::stats()` returns the number of loaded modules,
+the failure count and the last error. Failed compilations leave the interpreter available.
 
 ### Measuring
 

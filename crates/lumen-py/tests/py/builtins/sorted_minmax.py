@@ -84,3 +84,9 @@ except TypeError as e:
     print(type(e).__name__)
 print(sorted(["b", "a"], reverse=True)[0], sorted([1, 1.0, True]))
 print(list(reversed(sorted([2, 3, 1]))))
+print(min(0.0, -0.0), max(-0.0, 0.0), min(float("nan"), 2.0), max(1.0, float("nan")))
+print(min(9007199254740993, 9007199254740992), max(2, 1, key=lambda x: -x))
+try:
+    min(1, 2, default=3)
+except TypeError:
+    print("default rejected")

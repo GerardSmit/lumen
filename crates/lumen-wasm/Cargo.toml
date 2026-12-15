@@ -19,7 +19,7 @@ lumen-runtime = { path = "../lumen-runtime", optional = true }
 lumen-gdscript = { path = "../lumen-gdscript", optional = true }
 lumen-luau = { path = "../lumen-luau", optional = true }
 lumen-py = { path = "../lumen-py", optional = true }
-lumen-vm = { path = "../lumen-vm" }
+lumen-vm = { path = "../lumen-vm", features = ["wasm-host"] }
 wasm-bindgen = "=0.2.127"
 js-sys = "0.3"
 

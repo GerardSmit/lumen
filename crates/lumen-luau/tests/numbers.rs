@@ -173,6 +173,17 @@ fn arithmetic() {
 }
 
 #[test]
+fn math_extrema_keep_first_on_ties_and_unordered_inputs() {
+    let rt = &mut rt();
+    for op in ["math.min", "math.max"] {
+        let x = ok1(rt, op, &[n(-0.0), n(0.0)]).as_num().unwrap();
+        assert_eq!(x.to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(ok1(rt, op, &[n(1.0), n(f64::NAN)]).as_num(), Some(1.0));
+        assert!(ok1(rt, op, &[n(f64::NAN), n(1.0)]).as_num().unwrap().is_nan());
+    }
+}
+
+#[test]
 fn math_and_bit32() {
     let rt = &mut rt();
     check(&ok(rt, "math.floor", &[n(-1.5)]), &[n(-2.0)]);
