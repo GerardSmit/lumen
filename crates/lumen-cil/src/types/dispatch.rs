@@ -128,7 +128,8 @@ impl TypeSystem {
         }
 
         let has_finalizer = vtable.iter().any(|&m| &*self.method(m).name == "Finalize" && &*self.ty(self.method(m).owner).name != "System.Object");
-        let iface_mts: Vec<*const super::MethodTable> = all.iter().map(|&i| &*self.ty(i).mt as *const super::MethodTable).collect();
+        // CoreLib indexes this vector with an eight-byte stride on every host.
+        let iface_mts: Vec<u64> = all.iter().map(|&i| &*self.ty(i).mt as *const super::MethodTable as u64).collect();
         let td = &mut self.types[t.0 as usize];
         td.interfaces = declared;
         *td.obj.all_interfaces.borrow_mut() = all;
@@ -136,7 +137,7 @@ impl TypeSystem {
         td.interface_map = map;
         td.mt.num_virtuals = td.vtable.len() as u16;
         td.mt.interface_count = iface_mts.len() as u16;
-        td.mt.interface_map = if iface_mts.is_empty() { std::ptr::null() } else { Box::leak(iface_mts.into_boxed_slice()).as_ptr() };
+        td.mt.interface_map = if iface_mts.is_empty() { std::ptr::null() } else { Box::leak(iface_mts.into_boxed_slice()).as_ptr().cast() };
         if has_finalizer {
             td.mt.flags |= flags::HAS_FINALIZER;
         }

@@ -254,7 +254,7 @@ impl Translator<'_> {
         Ok(())
     }
 
-    fn convert(&mut self, flags: u32, to: Kind) -> Result<()> {
+    pub(super) fn convert(&mut self, flags: u32, to: Kind) -> Result<()> {
         let (e, r) = self.pop()?;
         if !(e.kind.is_int() || e.kind.is_float() || e.kind == Kind::Ptr) {
             return Err(format!("conversion of {:?}", e.kind));

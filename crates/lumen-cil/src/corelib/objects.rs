@@ -172,6 +172,7 @@ pub(crate) fn simple_name(full: &str) -> &str {
 /// The natives for non-virtual and static members.
 pub fn lookup(key: &str) -> Option<NativeEntry> {
     Some(match key {
+        "System.Array::Clear(?)" | "System.Array::Clear(?,i4,i4)" => array_clear,
         "System.Array::Copy(?,?,i4)" | "System.Array::Copy(?,?,i8)" => |rt, a| array_copy(rt, &a[0], 0, &a[1], 0, &a[2]),
         "System.Array::Copy(?,i4,?,i4,i4)" | "System.Array::Copy(?,i8,?,i8,i8)" => |rt, a| array_copy(rt, &a[0], int_arg(&a[1]), &a[2], int_arg(&a[3]), &a[4]),
         "System.String::get_Length()" => |_, a| Ok(Value::i4(obj_of(&a[0]).map_or(0, |o| o.len()) as i32)),
@@ -452,6 +453,41 @@ fn arg_error(rt: &mut Runtime, ty: &str, message: &str) -> Value {
     rt.exc(RtExc::Other { type_name: ty.into(), message: message.into() })
 }
 
+fn array_clear(rt: &mut Runtime, args: &[Value]) -> R {
+    let Some(o) = obj_of(&args[0]).filter(|o| o.is_managed()) else {
+        return Err(arg_error(rt, "System.ArgumentNullException", "Value cannot be null. (Parameter 'array')"));
+    };
+    let mt = o.method_table();
+    if !matches!(mt.shape, Shape::SzArray | Shape::MdArray) {
+        return Err(arg_error(rt, "System.ArgumentException", "The object must be an array."));
+    }
+    let (start, count) = if args.len() == 3 {
+        let lower = md_dim(o, 0).map_or(0, |(_, lower)| lower);
+        (int_arg(&args[1]) - i64::from(lower), int_arg(&args[2]))
+    } else {
+        (0, o.len() as i64)
+    };
+    if start < 0 || count < 0 || start + count > o.len() as i64 {
+        return Err(rt.exc(RtExc::IndexOutOfRange));
+    }
+    // Clear the actual backing store, including external arrays, releasing
+    // references in each element before overwriting them.
+    let stride = mt.component_size();
+    let base = o.body() as usize + start as usize * stride;
+    let refs = mt.ref_offsets();
+    // SAFETY: the range is inside the array and the layout comes from its own method table.
+    unsafe {
+        if refs.is_empty() {
+            super::mem::fill(base, 0, count as usize * stride);
+        } else {
+            for i in 0..count as usize {
+                crate::valuetypes::zero_value(base + i * stride, stride, refs);
+            }
+        }
+    }
+    Ok(Value::Null)
+}
+
 /// `Array.Copy` of one-dimensional arrays: references moved are counted, and a copy between
 /// arrays of different reference types checks each element.
 fn array_copy(rt: &mut Runtime, src: &Value, src_index: i64, dst: &Value, dst_index: i64, len: &Value) -> Result<Value, Value> {
@@ -518,4 +554,36 @@ fn array_copy(rt: &mut Runtime, src: &Value, src_index: i64, dst: &Value, dst_in
         }
     }
     Ok(Value::Null)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metadata::Universe;
+    use crate::objects::load_elem;
+    use crate::types::Store;
+    use std::path::Path;
+
+    #[test]
+    fn clear_external_array_preserves_header_and_other_references() {
+        let mut rt = Runtime::new(Universe::new());
+        rt.ts.universe.configure_for(Path::new("app.dll"));
+        if rt.ts.type_named("System", "Object").is_none() {
+            return;
+        }
+        let item = rt.new_string("kept").unwrap();
+        let arr = rt.new_object_array(&vec![item.clone(); 128]).unwrap();
+        let o = obj_of(&arr).unwrap();
+        assert_eq!(o.at(8) as usize, o.ref_addr() + 8);
+        assert_eq!(o.at(16), o.body());
+        let clear = lookup("System.Array::Clear(?,i4,i4)").unwrap();
+        assert!(clear(&mut rt, &[arr.clone(), Value::i4(127), Value::i4(2)]).is_err());
+        clear(&mut rt, &[arr.clone(), Value::i4(1), Value::i4(126)]).unwrap();
+        assert_eq!(o.len(), 128);
+        for i in 0..128 {
+            // SAFETY: the array has 128 object reference slots.
+            let v = unsafe { load_elem(o, Store::Ref, i) };
+            assert_eq!(v.identity(), if i == 0 || i == 127 { item.identity() } else { 0 });
+        }
+    }
 }

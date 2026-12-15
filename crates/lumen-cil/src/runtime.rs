@@ -218,6 +218,15 @@ impl Runtime {
 
     // ---- method values ------------------------------------------------------------------------
 
+    /// Bind an embedding host implementation before any caller has been translated.
+    pub fn bind_method(&mut self, m: MethodId, f: impl Fn(&mut Runtime, &[Value]) -> Result<Value, Value> + 'static) {
+        let index = m.0 as usize;
+        if self.funcs.len() <= index {
+            self.funcs.resize(index + 1, None);
+        }
+        self.funcs[index] = Some(Value::Obj(alloc(NO_TYPE, ObjData::Op(std::rc::Rc::new(f)))));
+    }
+
     /// The callable value of a method (created on first use; a managed method translates when
     /// first called).
     pub fn method_value(&mut self, m: MethodId) -> Value {

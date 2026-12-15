@@ -90,9 +90,12 @@ pub struct Obj {
     sync: Cell<u32>,
     /// The method table word; the managed reference is this field's address.
     pub mt: *const MethodTable,
+    // CoreLib reads an eight-byte MethodTable word even on wasm32.
+    mt_high: [u8; 8 - size_of::<usize>()],
 }
 
 const BOX_BYTES: usize = std::mem::size_of::<GcBox<Obj>>();
+const _: () = assert!(BOX_BYTES == REF_BIAS + 8);
 
 /// Slot sizes (box included): the inline body of an object is the slot minus [`BOX_BYTES`].
 pub const SLOT_CLASSES: [usize; 8] = [BOX_BYTES, 32, 48, 64, 96, 160, 288, 544];
@@ -229,8 +232,12 @@ impl Obj {
     pub fn at(&self, off: usize) -> *mut u8 {
         if self.external() {
             let d = self.method_table().data_off as usize;
-            // SAFETY: as for `body`; `off >= data_off` for everything stored in the body.
-            unsafe { self.body().add(off.wrapping_sub(d)) }
+            // Array lengths, bounds and string lengths stay in the inline header.
+            if off < d {
+                return (self.ref_addr() + off) as *mut u8;
+            }
+            // SAFETY: the remaining offset is relative to the external body.
+            unsafe { self.body().add(off - d) }
         } else {
             (self.ref_addr() + off) as *mut u8
         }
@@ -427,7 +434,7 @@ fn alloc_slot(class: usize, mt: *const MethodTable) -> Gc<Obj> {
         // SAFETY: `p` is a fresh slot of `SLOT_CLASSES[class]` bytes; the box is written whole
         // before anything observes it, and the tail is zeroed.
         unsafe {
-            p.write(GcBox::new(Obj { scratch: GcScratch::new(), sync: Cell::new(0), mt }));
+            p.write(GcBox::new(Obj { scratch: GcScratch::new(), sync: Cell::new(0), mt, mt_high: Default::default() }));
             let tail = (p as *mut u8).add(BOX_BYTES);
             std::ptr::write_bytes(tail, 0, SLOT_CLASSES[class] - BOX_BYTES);
             Gc::from_raw(p)

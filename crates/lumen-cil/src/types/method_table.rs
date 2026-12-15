@@ -38,6 +38,7 @@ pub struct AuxiliaryData(pub [u64; 4]);
 
 #[repr(C)]
 pub struct MethodTable {
+    // Keep CoreLib's eight-byte pointer slots on little-endian 32-bit hosts.
     /// `0x00`: flags; the low `u16` is `ComponentSize` when `HAS_COMPONENT_SIZE` is set.
     pub flags: u32,
     /// `0x04`: instance size including the method table word and the sync block word.
@@ -50,16 +51,22 @@ pub struct MethodTable {
     pub interface_count: u16,
     /// `0x10`
     pub parent: *const MethodTable,
+    parent_high: [u8; 8 - size_of::<usize>()],
     /// `0x18`: `m_pModule`.
     pub module: *const u8,
+    module_high: [u8; 8 - size_of::<usize>()],
     /// `0x20`
     pub auxiliary_data: *const AuxiliaryData,
+    auxiliary_data_high: [u8; 8 - size_of::<usize>()],
     /// `0x28`: `m_pEEClass` / canonical method table.
     pub canon: *const u8,
+    canon_high: [u8; 8 - size_of::<usize>()],
     /// `0x30`: element type (arrays, byrefs, pointers) or `PerInstInfo` (generic instances).
     pub element_type: *const u8,
+    element_type_high: [u8; 8 - size_of::<usize>()],
     /// `0x38`: interface map, or the nullable unbox data.
     pub interface_map: *const *const MethodTable,
+    interface_map_high: [u8; 8 - size_of::<usize>()],
     /// `0x40`: Lumen's side data (not part of CoreCLR's record): the owning `TypeId`.
     pub type_id: u32,
     /// `0x44`: what an object of this type looks like in memory ([`Shape`]).
@@ -124,11 +131,17 @@ impl MethodTable {
             num_virtuals: 0,
             interface_count: 0,
             parent: std::ptr::null(),
+            parent_high: Default::default(),
             module: std::ptr::null(),
+            module_high: Default::default(),
             auxiliary_data: aux,
+            auxiliary_data_high: Default::default(),
             canon: std::ptr::null(),
+            canon_high: Default::default(),
             element_type: std::ptr::null(),
+            element_type_high: Default::default(),
             interface_map: std::ptr::null(),
+            interface_map_high: Default::default(),
             type_id,
             shape: Shape::Object,
             rank: 0,

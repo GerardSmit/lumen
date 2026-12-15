@@ -92,7 +92,7 @@ pub unsafe fn store(p: *mut u8, st: Store, v: &Value) {
                 }
             }
             let old = p.cast::<usize>().read_unaligned();
-            p.cast::<usize>().write_unaligned(new);
+            p.cast::<u64>().write_unaligned(new as u64);
             if old != 0 {
                 Gc::decrement_strong_count((old - crate::heap::REF_BIAS) as *const lumen_vm::heap::GcBox<Obj>);
             }

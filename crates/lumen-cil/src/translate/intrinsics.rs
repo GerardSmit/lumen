@@ -73,6 +73,21 @@ impl Translator<'_> {
         };
         let targs: Vec<TypeId> = self.rt.ts.generics.method_inst(m).map(|mi| mi.args.method.clone()).unwrap_or_default();
         match (&*owner, &*name) {
+            // The CoreLib implementation recursively calls the JIT intrinsic for primitive targets.
+            ("System.Single" | "System.Double", "ConvertToIntegerNative" | "ConvertToInteger") if targs.len() == 1 => {
+                use crate::extops::conv;
+                use crate::types::Prim;
+                let (flags, kind) = match self.rt.ts.prim_of_type(targs[0]) {
+                    Some(Prim::I4) => (conv::I4, Kind::I4),
+                    Some(Prim::U4) => (conv::U4, Kind::I4),
+                    Some(Prim::I8) => (conv::I8, Kind::I8),
+                    Some(Prim::U8) => (conv::U8, Kind::I8),
+                    Some(Prim::IntPtr) => (conv::I, Kind::NI),
+                    Some(Prim::UIntPtr) => (conv::U, Kind::NI),
+                    _ => return Ok(false),
+                };
+                self.convert(flags, kind)?;
+            }
             (HELPERS, "IsReferenceOrContainsReferences") if targs.len() == 1 => {
                 let (_, refs) = self.size_and_refs(targs[0])?;
                 self.push_const_i4(refs as i32)?;

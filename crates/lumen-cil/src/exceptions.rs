@@ -707,7 +707,7 @@ impl Runtime {
     }
 
     /// What CoreCLR prints to stderr when `e` leaves the entry point.
-    pub(crate) fn unhandled_text(&mut self, e: &Value) -> String {
+    pub fn unhandled_text(&mut self, e: &Value) -> String {
         if self.is_stack_overflow(e) {
             let frames = self.trace_frames(e);
             let mut s = String::from("Stack overflow.");

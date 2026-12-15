@@ -26,7 +26,8 @@ pub struct W<T: Copy>(pub T);
 pub const NATIVE_BITS: u32 = 64;
 
 #[derive(Clone, Default)]
-#[repr(u8)]
+#[cfg_attr(target_pointer_width = "64", repr(u8))]
+#[cfg_attr(target_pointer_width = "32", repr(C, u8))]
 pub enum Value {
     /// `null`, and the zero value of every reference-typed local.
     #[default]
@@ -50,7 +51,7 @@ pub enum Value {
 }
 
 // SAFETY: 16 bytes, tag at 0, number payloads at 8 (the narrow ones through `W`), `bool` at
-// byte 1 (checked below); handles are one-pointer refcounted `Gc` / `Utf8Str`; tag 0 is `Null`.
+// the VM boolean offset (checked below); handles are one-pointer refcounted `Gc` / `Utf8Str`; tag 0 is `Null`.
 unsafe impl lumen_vm::value::VmValue for Value {
     const BOOL_TAG: u8 = T_BOOL;
 }

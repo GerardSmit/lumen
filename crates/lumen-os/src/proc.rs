@@ -163,6 +163,11 @@ pub fn entropy(buf: &mut [u8]) -> R<()> {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static ENV: std::cell::RefCell<std::collections::BTreeMap<String, String>> = Default::default();
+}
+
 /// The process environment as raw byte pairs.
 pub fn environ() -> Vec<(Vec<u8>, Vec<u8>)> {
     #[cfg(unix)]
@@ -172,7 +177,11 @@ pub fn environ() -> Vec<(Vec<u8>, Vec<u8>)> {
             .map(|(k, v)| (k.into_vec(), v.into_vec()))
             .collect()
     }
-    #[cfg(not(unix))]
+    #[cfg(target_arch = "wasm32")]
+    {
+        ENV.with(|env| env.borrow().iter().map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec())).collect())
+    }
+    #[cfg(not(any(unix, target_arch = "wasm32")))]
     {
         std::env::vars_os()
             .map(|(k, v)| {
@@ -189,6 +198,9 @@ pub fn setenv(key: &str, value: &str) -> R<()> {
     if key.is_empty() || key.contains('=') || key.contains('\0') || value.contains('\0') {
         return Err(FsError("EINVAL"));
     }
+    #[cfg(target_arch = "wasm32")]
+    ENV.with(|env| env.borrow_mut().insert(key.into(), value.into()));
+    #[cfg(not(target_arch = "wasm32"))]
     std::env::set_var(key, value);
     Ok(())
 }
@@ -197,6 +209,9 @@ pub fn unsetenv(key: &str) -> R<()> {
     if key.is_empty() || key.contains('=') || key.contains('\0') {
         return Err(FsError("EINVAL"));
     }
+    #[cfg(target_arch = "wasm32")]
+    ENV.with(|env| env.borrow_mut().remove(key));
+    #[cfg(not(target_arch = "wasm32"))]
     std::env::remove_var(key);
     Ok(())
 }
