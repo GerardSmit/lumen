@@ -620,7 +620,7 @@ pub enum JitMode {
     /// Explicit requests for native code still take precedence.
     LeafLoops,
     /// Compile regions around hot backedges and frequently called computational
-    /// leaf methods. A loop trace has only a header entry. Calls and edges out
+    /// methods, including fixed-arity calls. A loop trace has only a header entry. Calls and edges out
     /// of the region return to the interpreter.
     Traces,
 }
@@ -667,6 +667,38 @@ impl JitMode {
             _ => JitMode::On,
         })
     }
+}
+
+/// A checked address in a tagged slot. The optional header describes an
+/// inline allocation with a non-null type pointer and flags that must be clear.
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryBase {
+    pub reg: u8,
+    pub tag: u8,
+    pub offset: i32,
+    pub header: Option<(i32, i32, u32)>,
+}
+
+/// Fixed-width, reference-free memory operations. A failed guard resumes at
+/// the original instruction, before changing any register or memory.
+#[derive(Clone, Copy, Debug)]
+pub enum MemoryOp {
+    Address { base: MemoryBase, dst: u8, tag: u8 },
+    Load { base: MemoryBase, dst: u8, tag: u8, wide: bool },
+    Store { base: MemoryBase, src: u8, tag: u8, wide: bool },
+    Copy { dst: MemoryBase, src: Option<MemoryBase>, bytes: u8 },
+}
+
+/// A leaf operation on boxed 32-bit scalars. Conversions read B, comparisons
+/// read B and C, and both write only A. Comparisons produce i32 zero or one.
+#[derive(Clone, Copy, Debug)]
+pub enum ScalarOp {
+    /// Round a signed or unsigned integer to the nearest single-precision value.
+    I32ToF32 { unsigned: bool },
+    /// Truncate with saturation at the integer bounds and convert NaN to zero.
+    F32ToI32 { unsigned: bool },
+    /// IEEE comparison, optionally inverting the result (including on NaN).
+    F32Compare { op: CmpOp, negate: bool },
 }
 
 /// How native code runs an extension instruction (`Lang::jit_ext`).
@@ -1230,8 +1262,7 @@ pub(super) fn on_entry<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) 
     let calls = p.tier.calls.get();
     let hot = calls >= FN_CALLS_PER_OP.saturating_mul(p.code.len() as u32);
     let due = match mode {
-        JitMode::Traces => hot
-            && calls >= METHOD_CALLS
+        JitMode::Traces => calls >= METHOD_CALLS
             && !p.tier.has_code.get()
             && (th.frames.len() > 1 || p.code.len() > super::run::SHORT_ENTRY)
             && *p.jit.hot_method.get_or_init(|| method_candidate(p)),
@@ -1247,38 +1278,55 @@ pub(super) fn on_entry<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) 
 
 // Crossing a module boundary on every call is more expensive than entering
 // once for many loop iterations. Require several independent call-counter
-// periods, especially in a browser where each method needs a module.
-const METHOD_CALLS: u32 = if cfg!(target_family = "wasm") { 16_384 } else { 4_096 };
+// periods. Long, computation-heavy methods can repay compilation earlier
+// than the generic per-word call threshold would allow.
+const METHOD_CALLS: u32 = 4_096;
 
-/// A bounded leaf with enough inline computation to amortize a native entry.
+/// Estimate useful inline work separately from expensive runtime crossings.
 /// Cheap accessors stay interpreted. Loops use their own OSR policy, even
 /// when their containing function is called frequently.
 fn method_candidate<L: Lang>(p: &Proto<L>) -> bool {
-    if p.vararg || p.bind || p.code.len() > 128 {
+    if p.vararg || p.bind || p.code.len() > 512 {
         return false;
     }
     let mut work = 0;
     let mut helpers = 0;
+    let mut memory = 0;
+    let mut calls = 0;
     for (pc, i) in p.insns() {
         // Front ends can also encode a cycle with a conditional or long jump.
         if i.target(pc).is_some_and(|target| target <= pc) {
             return false;
         }
         match i.op() {
+            Some(Op::Call) if i.b() != 0 && i.c() != 0 && L::jit_helper(Op::Call) => calls += 1,
             Some(op) if ArithOp::of(op).is_some() || CmpOp::of(op).is_some() || op == Op::Neg => work += 1,
             Some(Op::Nop | Op::Move | Op::LoadNil | Op::LoadBool | Op::LoadInt | Op::LoadK | Op::LoadKX
                 | Op::GetUpval | Op::Not | Op::Jump | Op::JumpX | Op::JumpIf | Op::JumpIfNot | Op::Return) => {}
             Some(_) => return false,
+            None if L::jit_memory(&i).is_some() => memory += 1,
             None => match L::jit_ext(&i) {
                 ExtJit::I32 { .. } | ExtJit::Int32 { .. } | ExtJit::Int64 { .. }
                 | ExtJit::Equal { .. } | ExtJit::ToNum { .. } => work += 1,
                 ExtJit::Pass { .. } | ExtJit::Clear { .. } | ExtJit::Move { .. } => {}
                 ExtJit::Leaf { .. } | ExtJit::LeafRead { .. } | ExtJit::Store { .. } => helpers += 1,
+                ExtJit::Call { branch: None, .. } => helpers += 2,
                 ExtJit::LeafBranch { .. } | ExtJit::Call { .. } | ExtJit::Deopt => return false,
             },
         }
     }
-    work >= 6 && work >= 4 * helpers && 4 * work >= p.code.len()
+    // Entering an interpreted callee requires a nested dispatch loop. Only
+    // expand the compilation budget when there is enough local computation
+    // to pay for these transitions. Helper-heavy glue stays interpreted.
+    let budget = if calls == 0 {
+        if p.code.len() > 128 {
+            return false;
+        }
+        5
+    } else {
+        16 + 3 * calls
+    };
+    work + memory >= budget + 2 * helpers
 }
 
 /// The compiler emits the whole prototype, including code outside the hot
@@ -1823,6 +1871,9 @@ fn install<L: Lang>(
     match loaded {
         Ok(l) => {
             if log_enabled() {
+                #[cfg(target_arch = "wasm32")]
+                log(format_args!("{}: compiled at Wasm table slot {}, {} loop entries, {} words, heat {}", p.name, l.entry, rest.osr.len(), p.code.len(), p.tier.calls.get().wrapping_add(p.tier.ticks.get())));
+                #[cfg(not(target_arch = "wasm32"))]
                 log(format_args!("{}: {} bytes at {:p}, {} loop entries, {} words, heat {}", p.name, l.len, l.start, rest.osr.len(), p.code.len(), p.tier.calls.get().wrapping_add(p.tier.ticks.get())));
             }
             let mut s = p.jit.starved.get();

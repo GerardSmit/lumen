@@ -56,7 +56,11 @@ unsafe fn fail<L: Lang>(f: *mut Frame<L>, th: &mut Thread<L>, e: L::Value) -> u3
 }
 
 fn calls_may_nest<L: Lang>(th: &Thread<L>) -> bool {
-    !th.yieldable && lumen_common::stack::headroom().is_some_and(|r| r > CALL_HEADROOM)
+    // Wasm has no native stack headroom probe. Beyond a bounded number
+    // of nested calls the interpreter can continue without host recursion.
+    !th.yieldable
+        && (!cfg!(target_arch = "wasm32") || th.nest < 16)
+        && lumen_common::stack::headroom().is_some_and(|r| r > CALL_HEADROOM)
 }
 
 fn arith_of(op: Op) -> ArithOp {
@@ -556,12 +560,54 @@ pub(super) unsafe extern "C" fn h_forgen<L: Lang>(f: *mut Frame<L>, pc: u32) -> 
     STATUS_OK
 }
 
+/// Run a straight-line group of verified extension operations. Return the
+/// end pc or the exact pc which threw. A slow operation can grow the stack,
+/// so every subsequent operation uses the refreshed frame slots.
+pub(super) unsafe extern "C" fn h_ext_run<L: Lang>(f: *mut Frame<L>, start: u32, end: u32) -> u32 {
+    let p = proto(f);
+    let mut pc = start as usize;
+    while pc < end as usize {
+        let word = p.code[pc];
+        let op = word as u8;
+        // A newly installed breakpoint keeps the original opcode and length
+        // in debug metadata. Native frames finish the block on original code.
+        let i = if op == crate::bytecode::debug::BREAK {
+            super::insn_at(p, pc)
+        } else {
+            let len = L::ext_len(op, word).max(1);
+            Insn {
+                word,
+                aux: if len > 1 { p.code[pc + 1] } else { 0 },
+                aux2: if len > 2 { p.code[pc + 2] } else { 0 },
+                len: len as u8,
+            }
+        };
+        let lang = (*(*f).interp).lang;
+        if !(L::EXT_FAST && ((*lang).ext_fast_for(&i, (*f).slots, p.consts.as_ptr())
+            || (*lang).ext_fast_state((*(*f).interp).th as usize, &i, (*f).slots)))
+            && run_ext(f, p, pc, i) == STATUS_THROW
+        {
+            return pc as u32;
+        }
+        pc += i.len as usize;
+    }
+    end
+}
+
 /// An extension op lowered to a call (`ExtJit::Call`): 0 next, 3 its branch, or a throw.
 pub(super) unsafe extern "C" fn h_ext<L: Lang>(f: *mut Frame<L>, pc: u32) -> u32 {
-    let (lang, th) = parts(f);
     let p = proto(f);
     let pc = pc as usize;
     let insn = super::insn_at(p, pc);
+    let ctx = &*(*f).interp;
+    if L::EXT_FAST && (*ctx.lang).ext_fast_state(ctx.th as usize, &insn, (*f).slots) {
+        return STATUS_OK;
+    }
+    run_ext(f, p, pc, insn)
+}
+
+unsafe fn run_ext<L: Lang>(f: *mut Frame<L>, p: &Proto<L>, pc: usize, insn: Insn) -> u32 {
+    let (lang, th) = parts(f);
     let (base, _) = window(th);
     let fr = th.frames.last_mut().unwrap_unchecked();
     fr.pc = (pc + insn.len as usize) as u32;

@@ -110,8 +110,21 @@ impl Lang for Runtime {
     const JIT_F32: Option<u8> = Some(crate::value::T_R4);
     const JIT_RESOLVE: Option<unsafe extern "C" fn(*const u8) -> *const u8> = Some(crate::jit::resolve_direct);
 
+    fn jit_memory(i: &Insn) -> Option<lumen_vm::bytecode::jit::MemoryOp> {
+        crate::jit::memory(i)
+    }
+
+    fn jit_scalar(i: &Insn) -> Option<lumen_vm::bytecode::jit::ScalarOp> {
+        crate::jit::scalar(i)
+    }
+
     fn jit_ext(i: &Insn) -> ExtJit {
         crate::jit::lower(i)
+    }
+
+    fn jit_ext_fast(i: &Insn) -> bool {
+        // A folded generic lookup has a JIT-specific leaf.
+        i.opcode() != crate::generics::GLOOKUP
     }
 
     fn jit_ext_reads(_p: &Proto<Self>, i: &Insn) -> Option<[(u8, u8); 2]> {
@@ -342,6 +355,14 @@ impl Lang for Runtime {
 
     fn ext_len(op: u8, _word: u32) -> usize {
         extops::len(op)
+    }
+
+    #[inline(always)]
+    unsafe fn ext_fast_state(&mut self, key: usize, i: &Insn, regs: *mut Value) -> bool {
+        match i.opcode() {
+            extops::FRAME | extops::FRAME_END | extops::RETV => self.fast_frame(key, i, regs),
+            _ => false,
+        }
     }
 
     #[inline(always)]

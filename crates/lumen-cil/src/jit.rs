@@ -17,8 +17,9 @@
 //!   `STFLD`, `LDELEM`, `STELEM`, `LDLEN`, `NULLCHK`, `LEA`, `LDIND`, `STIND`, `ADDR`,
 //!   `LDELEMA`) run the leaf: the bounds, null and type checks of `ext_fast`, then the access at
 //!   the CoreCLR offset; anything it declines throws through the helper.
-//! - Allocation, type tests, boxing, statics (which may run a `.cctor`), virtual lookup,
-//!   delegates and struct copies are helper calls.
+//! - Initialized statics, cached virtual targets and small unmanaged struct copies use
+//!   the interpreter's fast path. Class initialization, cache misses and managed copies,
+//!   allocation, type tests, boxing and delegates run through the full helper.
 //! - Exception regions, `endfinally`, async suspension and the debugger's trap leave native code.
 
 use lumen_vm::bytecode::jit::{CallSpec, EqSpec, ExtJit, ExtLeaf, I32Op, IntDivSpec, IntRound, JitSpec, RcSpec, Truth};
@@ -32,6 +33,70 @@ use crate::metadata::{MethodSignature, SigType};
 use crate::runtime::Runtime;
 use crate::types::MethodId;
 use crate::value::{Value, T_BOOL, T_CELL, T_FUNC, T_I8, T_NULL, T_OBJ, T_R8, T_STR};
+
+/// Describe operations with an exact scalar representation. The ordinary
+/// extension handles conversions, atomic operations, external bodies and GC.
+pub fn memory(i: &Insn) -> Option<lumen_vm::bytecode::jit::MemoryOp> {
+    use crate::heap::{EXTERNAL, REF_BIAS, SYNC_OFFSET};
+    use crate::types::Store;
+    use crate::value::{T_I4, T_NINT, T_PTR, T_R4};
+    use lumen_vm::bytecode::jit::{MemoryBase, MemoryOp};
+    let pointer = |reg: usize| MemoryBase { reg: reg as u8, tag: T_PTR, offset: 0, header: None };
+    let (a, b) = (i.a(), i.b());
+    let store = matches!(i.opcode(), extops::STIND | extops::STFLD);
+    let reg = if store { a } else { b };
+    let (base, st) = match i.opcode() {
+        extops::COPY | extops::TAKE | extops::ZERO
+            if (1..=32).contains(&i.c()) && i.c() % 4 == 0 && i.aux & (extops::BLOCK | extops::ELEMS) == 0 =>
+        {
+            return Some(MemoryOp::Copy {
+                dst: pointer(a),
+                src: (i.opcode() != extops::ZERO).then(|| pointer(b)),
+                bytes: i.c() as u8,
+            });
+        }
+        extops::LEA => {
+            let base = MemoryBase { offset: i.aux.try_into().ok()?, ..pointer(b) };
+            return Some(MemoryOp::Address { base, dst: a as u8, tag: T_PTR });
+        }
+        extops::LDIND | extops::STIND
+            if i.aux & (extops::ATOMIC_XCHG | extops::ATOMIC_ADD | extops::ATOMIC_CAS) == 0 =>
+        {
+            (pointer(reg), Store::from_u8(i.aux as u8))
+        }
+        extops::LDFLD | extops::STFLD | extops::ADDR => {
+            let (off, st, from_ptr) = crate::objects::field_parts(i.aux);
+            let base = if from_ptr {
+                MemoryBase { offset: off as i32, ..pointer(reg) }
+            } else {
+                MemoryBase {
+                    reg: reg as u8,
+                    tag: T_OBJ,
+                    offset: (REF_BIAS + off) as i32,
+                    header: Some((REF_BIAS as i32, SYNC_OFFSET as i32, EXTERNAL)),
+                }
+            };
+            if i.opcode() == extops::ADDR {
+                return Some(MemoryOp::Address { base, dst: a as u8, tag: T_PTR });
+            }
+            (base, st)
+        }
+        _ => return None,
+    };
+    let (tag, wide) = match st {
+        Store::I4 => (T_I4, false),
+        Store::I8 => (T_I8, true),
+        Store::NInt => (T_NINT, true),
+        Store::R4 => (T_R4, false),
+        Store::R8 => (T_R8, true),
+        _ => return None,
+    };
+    Some(if store {
+        MemoryOp::Store { base, src: b as u8, tag, wide }
+    } else {
+        MemoryOp::Load { base, dst: a as u8, tag, wide }
+    })
+}
 
 /// `Lang::JIT` of CIL.
 pub const SPEC: JitSpec = JitSpec {
@@ -96,8 +161,8 @@ pub unsafe extern "C" fn resolve_direct(v: *const u8) -> *const u8 {
 /// changed).
 ///
 /// # Safety
-/// As `ExtLeaf`: `proto` is the running `Proto<Runtime>`, `regs` its frame's register 0.
-pub unsafe extern "C" fn fast_leaf(_lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
+/// As `ExtLeaf`: `lang` is the runtime, `proto` the running `Proto<Runtime>`, `regs` its frame's register 0.
+pub unsafe extern "C" fn fast_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
     let p = &*(proto as *const Proto<Runtime>);
     let Some(i) = p.insn(pc as usize) else { return 1 };
     let regs = regs as *mut Value;
@@ -111,10 +176,41 @@ pub unsafe extern "C" fn fast_leaf(_lang: *mut u8, proto: *const u8, pc: u32, re
             }
         };
     }
-    if <Runtime as Lang>::ext_fast(&i, regs, p.consts.as_ptr()) {
+    if (*(lang as *const Runtime)).ext_fast_for(&i, regs, p.consts.as_ptr()) {
         0
     } else {
         1
+    }
+}
+
+/// Scalar leaf alternatives. Keep checked conversions on the throwing helper.
+pub(crate) fn scalar(i: &Insn) -> Option<lumen_vm::bytecode::jit::ScalarOp> {
+    use lumen_vm::bytecode::{jit::ScalarOp, CmpOp};
+
+    match i.opcode() {
+        extops::CONV => match i.aux {
+            conv::I4 | conv::U4 => Some(ScalarOp::F32ToI32 { unsigned: i.aux == conv::U4 }),
+            conv::R4 => Some(ScalarOp::I32ToF32 { unsigned: false }),
+            flags if flags == (conv::R4 | conv::UN) => Some(ScalarOp::I32ToF32 { unsigned: true }),
+            _ => None,
+        },
+        extops::CMP => {
+            // Unordered relations pass on NaN, so negate the opposite ordered predicate.
+            let (op, negate) = match Cond::from_u32(i.aux)? {
+                Cond::Eq => (CmpOp::Eq, false),
+                Cond::Ne => (CmpOp::Ne, false),
+                Cond::Lt => (CmpOp::Lt, false),
+                Cond::Le => (CmpOp::Le, false),
+                Cond::Gt => (CmpOp::Gt, false),
+                Cond::Ge => (CmpOp::Ge, false),
+                Cond::LtUn => (CmpOp::Ge, true),
+                Cond::LeUn => (CmpOp::Gt, true),
+                Cond::GtUn => (CmpOp::Le, true),
+                Cond::GeUn => (CmpOp::Lt, true),
+            };
+            Some(ScalarOp::F32Compare { op, negate })
+        }
+        _ => None,
     }
 }
 
@@ -179,16 +275,18 @@ pub fn lower(i: &Insn) -> ExtJit {
         },
         extops::CONV if i.aux == conv::R8 => ExtJit::ToNum { dst: a, src: b },
         extops::CONV => leaf,
-        extops::LDSFLD | GLDSFLD | GVMTARGET => call,
-        GLOOKUP => leaf,
-        extops::STSFLD | GSTSFLD => effect,
+        GLDSFLD | GVMTARGET => call,
+        GLOOKUP | extops::LDSFLD => leaf,
+        extops::STSFLD => store,
+        GSTSFLD => effect,
         extops::NEWOBJ | extops::CASTCLASS | extops::ISINST | extops::NEWARR | extops::BOX | extops::UNBOX | extops::NEWMDARR => call,
         extops::LDFLD | extops::LDELEM | extops::LDLEN => leaf,
         extops::STFLD | extops::STELEM | extops::NULLCHK => store,
         // `LDVIRT` rewrites the receiver in `R(A+1)` for a value-type target.
-        extops::LDVIRT if b == a.wrapping_add(1) => ExtJit::Call { writes: Some((a, 2)), branch: None },
+        extops::LDVIRT if b == a.wrapping_add(1) => ExtJit::Leaf { writes: Some((a, 2)), leaf: fast_leaf },
         extops::MDELEM if i.aux & extops::MD_ADDR == 0 && i.aux & extops::MD_SET != 0 => effect,
         extops::MDELEM => call,
+        extops::COPY | extops::ZERO | extops::TAKE if c != 0 && i.aux & (extops::BLOCK | extops::ELEMS) == 0 => store,
         extops::INITARR | extops::FRAME_END | extops::COPY | extops::ZERO | extops::TAKE | extops::XFER => effect,
         extops::FRAME | extops::BOXV | extops::UNBOXV | extops::RETV | extops::LDSFLDA | extops::LOCALLOC | extops::FNPTR => call,
         extops::LEA | extops::LDIND | extops::ADDR | extops::LDELEMA => leaf,

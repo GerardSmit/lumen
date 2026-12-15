@@ -20,7 +20,8 @@
 //! child of `x` — `t`'s tree emitted inline. Label depths come from a stack of the enclosing
 //! constructs. Every emitted path ends in a branch, `return` or `unreachable`, so no construct
 //! ever falls through except a `block` into the tree it is followed by; an `unreachable` after
-//! each `if`/`loop` tells the validator so.
+//! each `loop` tells the validator so. An `if` transfers control on its true arm, then falls
+//! through to its false arm.
 //!
 //! An irreducible CFG (a retreating edge whose target does not dominate its source) is emitted
 //! as a dispatch loop instead: a `loop` around a `br_table` over a label local selects the
@@ -29,8 +30,8 @@
 //! **Values.** Constants are rematerialized at each use; a pure single-result instruction with
 //! one use in its own block is emitted as a nested expression at that use (moving a pure
 //! operation later is safe: its operands' locals cannot change before the block's terminator).
-//! Every other value lives in its own local; the entry block's parameters are the wasm
-//! parameters. Branch arguments are parallel copies: every source is pushed on the operand
+//! Other values share locals when their live intervals do not overlap; entry parameters
+//! are the wasm parameters. Branch arguments are parallel copies: every source is pushed on the operand
 //! stack first, then the target's parameters are popped in reverse, so no temporaries are needed
 //! when a parameter is also a source.
 
@@ -71,6 +72,9 @@ struct Emitter<'a> {
     types: &'a mut Types,
     resolve: &'a dyn Fn(u32) -> Option<u32>,
     home: Vec<Home>,
+    uses: Vec<u32>,
+    // Result and byte range of the last local.set, for set/get folding.
+    last_set: Option<(Value, usize, usize)>,
     /// Forward in-edges per block, counted per branch slot.
     fwd_in: Vec<u32>,
     loop_header: Vec<bool>,
@@ -82,48 +86,41 @@ struct Emitter<'a> {
     code: Vec<u8>,
 }
 
-/// A result that needs a local, before [ssign_result_locals] picks it.
+/// A result or block parameter that needs a local.
 const PENDING: Home = Home::Local(u32::MAX);
 
-/// Give every [PENDING] result a local. A value used outside its own block gets a local of
-/// its own; values used only in the block that defines them share locals of their type across
-/// blocks and wherever their live ranges in the block do not overlap, so a long function needs
-/// about as many locals as it has values live at once instead of one per value (fewer locals
-/// for engines to track and spill at every merge point, and a smaller module).
+/// Allocate locals in reverse postorder. Cross-block values and merge
+/// parameters are numerous in generated code (especially around helper calls).
+/// Keeping every such value in a dedicated local makes even short-lived
+/// temporaries inflate every loop merge and every invocation's frame.
 fn assign_result_locals(
     f: &Function,
     cfg: &Cfg,
     home: &mut [Home],
     new_local: &mut dyn FnMut(Type) -> u32,
 ) {
-    let nv = f.values.len();
-    let mut def_block = vec![None; nv];
-    for &b in &cfg.rpo {
-        for &inst in &f.blocks[b.index()].insts {
-            for &r in f.results(inst) {
-                def_block[r.index()] = Some(b);
-            }
-        }
-    }
-    let mut escapes = vec![false; nv];
-    for &b in &cfg.rpo {
-        for &inst in &f.blocks[b.index()].insts {
-            f.inst(inst).for_each_arg(|v| {
-                if def_block[v.index()] != Some(b) {
-                    escapes[v.index()] = true;
-                }
-            });
-        }
-    }
-    // The last instruction (index in its block) reading each value. An inline value is
-    // evaluated where it is used, so its operands are read there too.
-    let mut last = vec![0usize; nv];
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let mut last = vec![0; f.values.len()];
+    let mut starts = vec![0; f.blocks.len()];
+    let mut backedges = Vec::new();
     let mut stack = Vec::new();
+    let mut pos = 0;
     for &b in &cfg.rpo {
-        for (k, &inst) in f.blocks[b.index()].insts.iter().enumerate() {
+        pos += 1;
+        starts[b.index()] = pos;
+        for &inst in &f.blocks[b.index()].insts {
+            pos += 1;
+            // An inline expression reads its operands at the eventual use,
+            // not at the instruction defining that expression.
+            if f.inst(inst).is_pure() && f.results(inst).iter().all(|r| home[r.index()] != PENDING)
+            {
+                continue;
+            }
             f.inst(inst).for_each_arg(|v| stack.push(v));
             while let Some(v) = stack.pop() {
-                last[v.index()] = last[v.index()].max(k);
+                last[v.index()] = pos;
                 if home[v.index()] == Home::Inline {
                     if let ValueDef::Result(d, _) = f.values[v.index()].def {
                         f.inst(d).for_each_arg(|a| stack.push(a));
@@ -131,40 +128,55 @@ fn assign_result_locals(
                 }
             }
         }
+        for t in f.successors(b) {
+            let start = starts[t.index()];
+            if start != 0 {
+                backedges.push((start, pos));
+            }
+        }
     }
-    let mut pool: Vec<(Type, u32)> = Vec::new();
-    // Block-local values holding a pooled local: (last use, type, local).
-    let mut busy: Vec<(usize, Type, u32)> = Vec::new();
+    // Extending over one retreating edge may cross another target. Visiting
+    // targets in order covers nested and overlapping (irreducible) regions.
+    backedges.sort_unstable();
+    let mut free: [Vec<u32>; 5] = Default::default();
+    let mut busy: BinaryHeap<Reverse<(usize, usize, u32)>> = BinaryHeap::new();
+    let mut assign = |values: &[Value], pos: usize| {
+        for &r in values {
+            if home[r.index()] != PENDING {
+                continue;
+            }
+            // Instruction operands are read before any result is written.
+            while let Some(&Reverse((end, kind, slot))) = busy.peek() {
+                if end > pos {
+                    break;
+                }
+                busy.pop();
+                free[kind].push(slot);
+            }
+            let mut end = last[r.index()].max(pos + 1);
+            for &(target, source) in &backedges {
+                if target > end {
+                    break;
+                }
+                // A definition at or after the target is executed again
+                // before its next use (SSA dominance, including block params).
+                if pos < target {
+                    end = end.max(source);
+                }
+            }
+            let ty = f.value_type(r);
+            let kind = ty as usize;
+            let slot = free[kind].pop().unwrap_or_else(|| new_local(ty));
+            home[r.index()] = Home::Local(slot);
+            busy.push(Reverse((end, kind, slot)));
+        }
+    };
     for &b in &cfg.rpo {
-        pool.extend(busy.drain(..).map(|(_, t, l)| (t, l)));
-        for (k, &inst) in f.blocks[b.index()].insts.iter().enumerate() {
-            // Reading happens before the result is written, so a value last read here frees
-            // its local for this instruction's result.
-            let mut i = 0;
-            while i < busy.len() {
-                if busy[i].0 <= k {
-                    let (_, t, l) = busy.swap_remove(i);
-                    pool.push((t, l));
-                } else {
-                    i += 1;
-                }
-            }
-            for &r in f.results(inst) {
-                if home[r.index()] != PENDING {
-                    continue;
-                }
-                let ty = f.value_type(r);
-                if escapes[r.index()] {
-                    home[r.index()] = Home::Local(new_local(ty));
-                    continue;
-                }
-                let l = match pool.iter().position(|&(t, _)| t == ty) {
-                    Some(at) => pool.swap_remove(at).1,
-                    None => new_local(ty),
-                };
-                home[r.index()] = Home::Local(l);
-                busy.push((last[r.index()].max(k), ty, l));
-            }
+        let start = starts[b.index()];
+        let block = &f.blocks[b.index()];
+        assign(&block.params, start);
+        for (i, &inst) in block.insts.iter().enumerate() {
+            assign(f.results(inst), start + i + 1);
         }
     }
 }
@@ -208,7 +220,7 @@ pub(super) fn compile(
         if b != entry {
             for &p in &f.blocks[b.index()].params {
                 if uses[p.index()] > 0 {
-                    home[p.index()] = new_local(f.value_type(p), &mut locals);
+                    home[p.index()] = PENDING;
                 }
             }
         }
@@ -236,10 +248,15 @@ pub(super) fn compile(
             }
         }
     }
-    assign_result_locals(f, &cfg, &mut home, &mut |ty| match new_local(ty, &mut locals) {
-        Home::Local(l) => l,
-        _ => unreachable!(),
-    });
+    assign_result_locals(
+        f,
+        &cfg,
+        &mut home,
+        &mut |ty| match new_local(ty, &mut locals) {
+            Home::Local(l) => l,
+            _ => unreachable!(),
+        },
+    );
 
     // Loop headers, merge nodes, reducibility.
     let rpo_of = |b: Block| cfg.rpo_index[b.index()];
@@ -273,6 +290,8 @@ pub(super) fn compile(
         types,
         resolve,
         home,
+        uses,
+        last_set: None,
         fwd_in,
         loop_header,
         merge_children,
@@ -410,18 +429,21 @@ impl Emitter<'_> {
                     return self.branch(x, then);
                 }
                 self.open(0x04, Frame::Other);
+                // The true arm always transfers control. Emit the false
+                // path as straight-line code, avoiding a nested else and
+                // the unreachable that would follow the empty-typed if.
                 self.branch(x, then)?;
-                self.op(0x05);
-                self.branch(x, else_)?;
                 self.close();
-                self.op(0x00);
-                Ok(())
+                self.branch(x, else_)
             }
             InstData::BrTable {
                 index,
                 targets,
                 default,
             } => {
+                if targets.iter().all(|t| t == default) {
+                    return self.branch(x, default);
+                }
                 // br_table cannot copy per edge, so each distinct edge gets a trampoline block:
                 // `block … block { br_table } <edge 0> … end <edge k-1>`.
                 let mut edges: Vec<&BlockCall> = Vec::new();
@@ -478,32 +500,38 @@ impl Emitter<'_> {
         }
     }
 
+    /// Coalesced source/parameter locals require no move. Recognize these
+    /// before selecting br_if as well as when emitting parallel copies.
+    fn copy_target(&self, a: Value, p: Value) -> Option<u32> {
+        match self.home[p.index()] {
+            Home::Local(l) if self.home[a.index()] != Home::Local(l) => Some(l),
+            _ => None,
+        }
+    }
+
     fn has_copies(&self, call: &BlockCall) -> bool {
         let params = &self.f.blocks[call.block.index()].params;
         call.args
             .iter()
             .zip(params)
-            .any(|(&a, &p)| a != p && self.home[p.index()] != Home::Unused)
+            .any(|(&a, &p)| self.copy_target(a, p).is_some())
     }
 
-    /// Take the edge `x → call`: assign the target's parameters, then transfer control.
+    /// Take the edge from x to call, copying all sources before writing
+    /// any destination (including loop-carried swaps).
     fn branch(&mut self, x: Block, call: &BlockCall) -> Result<(), String> {
         let params = &self.f.blocks[call.block.index()].params;
-        let moves: Vec<(Value, u32)> = call
-            .args
-            .iter()
-            .zip(params)
-            .filter_map(|(&a, &p)| match self.home[p.index()] {
-                Home::Local(l) if a != p => Some((a, l)),
-                _ => None,
-            })
-            .collect();
-        for &(a, _) in &moves {
-            self.operand(a)?;
+        let pairs = call.args.iter().zip(params);
+        for (&a, &p) in pairs.clone() {
+            if self.copy_target(a, p).is_some() {
+                self.operand(a)?;
+            }
         }
-        for &(_, l) in moves.iter().rev() {
-            self.op(0x21);
-            self.u(l as u64);
+        for (&a, &p) in pairs.rev() {
+            if let Some(l) = self.copy_target(a, p) {
+                self.op(0x21);
+                self.u(l as u64);
+            }
         }
 
         let t = call.block;
@@ -517,7 +545,13 @@ impl Emitter<'_> {
         if self.cfg.rpo_index[t.index()] <= self.cfg.rpo_index[x.index()] {
             self.br(Frame::Loop(t))
         } else if self.fwd_in[t.index()] >= 2 {
-            self.br(Frame::Block(t))
+            // The very next byte closes this block. A branch to its end
+            // would only jump over the end instruction itself.
+            if self.stack.last() == Some(&Frame::Block(t)) {
+                Ok(())
+            } else {
+                self.br(Frame::Block(t))
+            }
         } else {
             // The only forward edge into t: t is x's dominator-tree child, emitted here.
             self.tree(t)
@@ -546,8 +580,10 @@ impl Emitter<'_> {
             for &r in results.iter().rev() {
                 match self.home[r.index()] {
                     Home::Local(l) => {
+                        let start = self.code.len();
                         self.op(0x21);
                         self.u(l as u64);
+                        self.last_set = Some((r, start, self.code.len()));
                     }
                     _ => self.op(0x1a), // drop
                 }
@@ -560,6 +596,16 @@ impl Emitter<'_> {
     fn operand(&mut self, v: Value) -> Result<(), String> {
         match self.home[v.index()] {
             Home::Local(l) => {
+                if let Some((r, start, end)) = self.last_set.take() {
+                    if r == v && end == self.code.len() {
+                        if self.uses[v.index()] == 1 {
+                            self.code.truncate(start);
+                        } else {
+                            self.code[start] = 0x22; // local.tee
+                        }
+                        return Ok(());
+                    }
+                }
                 self.op(0x20);
                 self.u(l as u64);
                 Ok(())
@@ -711,6 +757,14 @@ impl Emitter<'_> {
             InstData::CheckedBinary { .. } => return Err("unlegalized checked arithmetic".into()),
             InstData::IntCmp { cc, args } => {
                 self.operand(args[0])?;
+                if *cc == IntCC::Eq {
+                    if let ValueDef::Result(d, _) = f.values[args[1].index()].def {
+                        if matches!(f.inst(d), InstData::Iconst { imm: 0, .. }) {
+                            self.op(if ty(args[0]) == Type::I32 { 0x45 } else { 0x50 });
+                            return Ok(());
+                        }
+                    }
+                }
                 self.operand(args[1])?;
                 use IntCC::*;
                 let i = [Eq, Ne, Slt, Ult, Sgt, Ugt, Sle, Ule, Sge, Uge]
@@ -809,9 +863,16 @@ impl Emitter<'_> {
                 let ext = &f.funcs[func.index()];
                 let idx = (self.resolve)(ext.id)
                     .ok_or_else(|| format!("wasm: unresolved fn {}", ext.id))?;
-                self.op(0x41);
-                sleb(&mut self.code, idx as i32 as i64);
-                self.call_indirect(ext.sig);
+                if self.types.link {
+                    let ty = self.types.index(&f.sigs[ext.sig.index()]);
+                    let target = self.types.import(idx, ty);
+                    self.op(0x10); // call
+                    self.u(target as u64);
+                } else {
+                    self.op(0x41);
+                    sleb(&mut self.code, idx as i32 as i64);
+                    self.call_indirect(ext.sig);
+                }
             }
             InstData::CallIndirect { sig, callee, args } => {
                 for &a in args {

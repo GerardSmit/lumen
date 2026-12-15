@@ -19,7 +19,9 @@ use crate::value::{VmValue, VALUE_LAYOUT};
 use std::rc::Rc;
 
 mod inline;
+mod memory;
 mod params;
+mod scalar;
 mod splice;
 mod table;
 
@@ -125,6 +127,12 @@ struct Tr<'a, 'f, L: Lang> {
     vars: Vec<[Option<Variable>; 3]>,
     /// The instruction being translated and its registers' kinds before it.
     cur: usize,
+    /// Boxed tags proven on the current straight-line path. Cleared on
+    /// control-flow joins and after any instruction without a transfer rule.
+    tags: Vec<Option<u8>>,
+    /// Payload and non-null proof for a pointer in an unchanged slot.
+    pointers: Vec<Option<(V, bool)>>,
+    keep_tags: bool,
     kv: Vec<Kind>,
     blocks: Vec<Option<Block>>,
     /// Exit blocks by the unboxed registers they write back.
@@ -142,6 +150,8 @@ struct Tr<'a, 'f, L: Lang> {
     cells: Vec<Box<[super::CallCell<L>; super::CALL_WAYS]>>,
     /// Prototypes run in place of a call: held weakly so the address the code compares stays theirs.
     inlined: Vec<std::rc::Weak<Proto<L>>>,
+    /// Commit guards whose addresses the inlined calls embed.
+    inline_checks: Vec<Box<inline::Check<L>>>,
     call_epoch: usize,
     aot: bool,
     syms: Vec<Sym>,
@@ -257,6 +267,9 @@ pub(super) fn build_region<L: Lang>(
         slots,
         vars,
         cur: 0,
+        tags: vec![None; n],
+        pointers: vec![None; n],
+        keep_tags: false,
         kv: vec![Kind::Boxed; n],
         blocks: vec![None; nblocks],
         tails: Vec::new(),
@@ -269,6 +282,7 @@ pub(super) fn build_region<L: Lang>(
         speculate: h.speculate,
         cells: Vec::new(),
         inlined: Vec::new(),
+        inline_checks: Vec::new(),
         call_epoch: h.call_epoch,
         aot: h.aot,
         syms: Vec::new(),
@@ -322,6 +336,7 @@ pub(super) fn build_region<L: Lang>(
         fb,
         cells,
         inlined,
+        inline_checks,
         syms,
         ..
     } = tr;
@@ -343,7 +358,7 @@ pub(super) fn build_region<L: Lang>(
             guarded,
             read_guards,
             entries,
-            cells: Box::new((cells, inlined)),
+            cells: Box::new((cells, inlined, inline_checks)),
         },
     ))
 }
@@ -853,7 +868,9 @@ impl<L: Lang> Tr<'_, '_, L> {
         let call = self.fb.create_block();
         self.fb.brif(triv, cont, &[], not_triv, &[]);
         self.fb.switch_to_block(not_triv);
-        if let Some(rc) = self.spec.rc {
+        // On wasm the rare drop helper is cheaper than duplicating a
+        // full reference-counting slow path at every scalar write.
+        if let Some(rc) = self.spec.rc.filter(|_| !cfg!(target_family = "wasm")) {
             let is_rc = self.in_mask(rc.tags, t);
             let rcb = self.fb.create_block();
             let dec = self.fb.create_block();
@@ -885,8 +902,9 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.mark_cold();
         let f = self.helper(helpers::h_drop::<L> as helpers::HDrop<L> as usize, &[PTR, Type::I32], None);
         let rv = self.i32c(idx as i64);
+        // h_drop writes a single slot. It cannot reenter the VM or move
+        // the stack, so the fast and slow arms retain the same slots base.
         self.fb.call_fn(f, &[self.frame, rv]);
-        self.reload();
         self.fb.jump(cont, &[]);
         self.fb.switch_to_block(cont);
     }
@@ -917,7 +935,6 @@ impl<L: Lang> Tr<'_, '_, L> {
                 self.fb.call_fn(f, &[self.frame, base, bits]);
             }
         }
-        self.reload();
     }
 
     /// Release what the registers `regs` hold (and make them nil when `nil`): inline for one or
@@ -965,6 +982,10 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
     }
 
+    fn known_trivial(&self, reg: usize) -> bool {
+        self.tags[reg].is_some_and(|tag| tag < 64 && self.spec.trivial & (1 << tag) != 0)
+    }
+
     /// The source is either trivial or has already had its reference count incremented.
     fn copy_boxed(&mut self, dst: usize, src: Src) {
         self.drop_reg(dst);
@@ -981,6 +1002,17 @@ impl<L: Lang> Tr<'_, '_, L> {
     fn move_boxed(&mut self, dst: usize, src: Src, pc: usize, fallback: Fallback) {
         if let Src::Reg(s) = src {
             if s == dst {
+                return;
+            }
+        }
+        if let (false, Src::Const(k), Some(rc)) = (self.aot, src, self.spec.rc) {
+            // SAFETY: immutable constant, VmValue tag at byte zero. Known
+            // counted constants (including functions) need no type dispatch.
+            let tag = unsafe { *std::ptr::from_ref(&self.p.consts[k]).cast::<u8>() };
+            if tag < 64 && rc.tags & (1 << tag) != 0 {
+                let (b, off) = self.src_addr(src);
+                self.rc_inc(b, off);
+                self.copy_boxed(dst, src);
                 return;
             }
         }
@@ -1384,8 +1416,9 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     fn body(&mut self, region: Option<&Region>) -> Result<(), String> {
+        let mut emitted = 0;
         for k in 0..self.an.insns.len() {
-            if !self.an.reachable[k] {
+            if k < emitted || !self.an.reachable[k] {
                 continue;
             }
             let (pc, insn) = self.an.insns[k];
@@ -1402,6 +1435,11 @@ impl<L: Lang> Tr<'_, '_, L> {
             } else if self.fb.is_filled() {
                 continue;
             }
+            if !self.keep_tags || self.an.leader[k] {
+                self.tags.fill(None);
+                self.pointers.fill(None);
+            }
+            self.keep_tags = false;
             self.begin(k);
             if action == Action::Exit {
                 // No part of this instruction has executed. Sync the live-in
@@ -1415,8 +1453,14 @@ impl<L: Lang> Tr<'_, '_, L> {
             if self.spec.num_ints {
                 self.ints_as_nums(&insn);
             }
-            self.op(pc, &insn).map_err(|e| format!("{e} (pc {pc}, {:?})", insn.op()))?;
-            let next = pc + insn.len as usize;
+            let next = if insn.is_ext() && self.ext_run(k, region) {
+                emitted = self.cur + 1;
+                let (last, i) = self.an.insns[self.cur];
+                last + i.len as usize
+            } else {
+                self.op(pc, &insn).map_err(|e| format!("{e} (pc {pc}, {:?})", insn.op()))?;
+                pc + insn.len as usize
+            };
             if !self.fb.is_filled() && next < self.p.code.len() {
                 let nk = self.an.at[next];
                 if nk != u32::MAX && self.an.leader[nk as usize] && !self.an.reachable[nk as usize] {
@@ -1541,7 +1585,16 @@ impl<L: Lang> Tr<'_, '_, L> {
                     let v = self.fb.use_var(vb);
                     self.store_kind(a, self.kind(b), v)?;
                 }
-                (Kind::Boxed, None) => self.move_boxed(a, Src::Reg(b), pc, Fallback::Move(a, b)),
+                (Kind::Boxed, None) => {
+                    if self.known_trivial(b) {
+                        self.copy_boxed(a, Src::Reg(b));
+                    } else {
+                        self.move_boxed(a, Src::Reg(b), pc, Fallback::Move(a, b));
+                    }
+                    self.tags[a] = self.tags[b];
+                    self.pointers[a] = self.pointers[b];
+                    self.keep_tags = true;
+                }
                 (_, None) => return Err(format!("move of boxed {b} into unboxed {a}")),
             },
             Op::LoadNil => {
@@ -1589,6 +1642,13 @@ impl<L: Lang> Tr<'_, '_, L> {
                             // source tag test nor a clone helper in the generated code.
                             if L::trivial(&self.p.consts[k]) {
                                 self.copy_boxed(a, Src::Const(k));
+                                if !self.aot {
+                                    // SAFETY: VmValue puts the tag at offset zero. JIT
+                                    // constants belong to this immutable prototype.
+                                    self.tags[a] = Some(unsafe { *std::ptr::from_ref(&self.p.consts[k]).cast::<u8>() });
+                                    self.pointers[a] = None;
+                                    self.keep_tags = true;
+                                }
                             } else {
                                 self.move_boxed(a, Src::Const(k), pc, Fallback::Op);
                             }
@@ -2510,7 +2570,64 @@ impl<L: Lang> Tr<'_, '_, L> {
         st
     }
 
+    /// Share a native call and register synchronization across straight-line
+    /// extensions with the same unboxed live-ins. Every possible throw can
+    /// then use one exit tail without overwriting an earlier result.
+    fn ext_run(&mut self, first: usize, region: Option<&Region>) -> bool {
+        if self.spec.num_ints || L::JIT_FRAME_VISIBLE {
+            return false;
+        }
+        let start = self.an.insns[first].0;
+        let mut end = start;
+        let mut last = first;
+        let mut used = RegSet::default();
+        for k in first..self.an.insns.len() {
+            let (pc, i) = self.an.insns[k];
+            if pc != end || !i.is_ext() || !self.an.reachable[k]
+                || (k != first && self.an.leader[k])
+                || region.is_some_and(|r| r.actions[pc] != Action::Emit)
+                || self.an.kin[k] != self.an.kin[first]
+                || self.an.kdef[k] != [RegSet::default(); 3]
+                || !L::jit_ext_fast(&i)
+                || L::jit_memory(&i).is_some()
+                || L::jit_scalar(&i).is_some()
+                || !matches!(L::jit_ext(&i), ExtJit::Leaf { .. } | ExtJit::Call { branch: None, .. })
+            {
+                break;
+            }
+            used = used.union(&uses_of::<L>(self.p, &i, self.n()));
+            end += i.len as usize;
+            last = k;
+        }
+        if last == first {
+            return false;
+        }
+        self.sync_set(&used);
+        let addr = helpers::h_ext_run::<L> as helpers::H2<L> as usize;
+        let at = self.call_pc(addr, start, Some(end as u32));
+        let done = self.i32c(end as i64);
+        let ok = self.fb.icmp(IntCC::Eq, at, done);
+        let cont = self.fb.create_block();
+        let bad = self.fb.create_block();
+        self.fb.brif(ok, cont, &[], bad, &[]);
+        self.fb.switch_to_block(bad);
+        self.fb.mark_cold();
+        let at = self.fb.convert(ConvOp::Uext, Type::I64, at);
+        let shift = self.i64c(8);
+        let at = self.fb.binary(BinaryOp::Ishl, at, shift);
+        let thrown = self.i64c(EXIT_THROW as i64);
+        let word = self.fb.binary(BinaryOp::Bor, at, thrown);
+        let tail = self.exit_tail(self.an.sig_in(first));
+        self.fb.jump(tail, &[word]);
+        self.fb.switch_to_block(cont);
+        self.begin(last);
+        true
+    }
+
     fn ext(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
+        if L::jit_memory(insn).is_some_and(|op| self.memory(pc, op)) {
+            return Ok(());
+        }
         match L::jit_ext(insn) {
             ExtJit::Deopt => self.exit(pc, EXIT_RESUME),
             ExtJit::Int32 { op, dst, x, y } => self.int32(pc, insn, op, dst, x as usize, y as usize)?,
@@ -2541,16 +2658,16 @@ impl<L: Lang> Tr<'_, '_, L> {
             return self.generic(pc, insn);
         }
         self.boxed(dst)?;
-        let fast = self.fb.create_block();
-        let slow = self.fb.create_block();
-        let join = self.fb.create_block();
-        let tx = self.tag(x);
-        let ty = self.tag(y);
-        let ok_x = self.is_tag(tx, tag);
-        let ok_y = self.is_tag(ty, tag);
-        let ok = self.fb.binary(BinaryOp::Band, ok_x, ok_y);
-        self.fb.brif(ok, fast, &[], slow, &[]);
-        self.fb.switch_to_block(fast);
+        let proven = self.tags[x] == Some(tag) && self.tags[y] == Some(tag);
+        let slow = (!proven).then(|| self.fb.create_block());
+        if let Some(miss) = slow {
+            let tx = self.tag(x);
+            let ty = self.tag(y);
+            let ok_x = self.is_tag(tx, tag);
+            let ok_y = self.is_tag(ty, tag);
+            let ok = self.fb.binary(BinaryOp::Band, ok_x, ok_y);
+            self.guard_or(ok, miss);
+        }
         let slots = self.slots();
         let a = self.fb.load(MemKind::F32, slots, Self::roff(x) + PAYLOAD);
         let b = self.fb.load(MemKind::F32, slots, Self::roff(y) + PAYLOAD);
@@ -2561,17 +2678,30 @@ impl<L: Lang> Tr<'_, '_, L> {
             _ => BinaryOp::Fdiv,
         };
         let z = self.fb.binary(bop, a, b);
-        self.drop_reg(dst);
-        self.fb.store(MemKind::F32, slots, z, Self::roff(dst) + PAYLOAD);
-        self.store_tag(dst, tag);
-        self.fb.jump(join, &[]);
-        self.fb.switch_to_block(slow);
-        self.fb.mark_cold();
-        self.generic(pc, insn)?;
-        if !self.fb.is_filled() {
-            self.fb.jump(join, &[]);
+        // Both input tags were checked above. Reusing an operand slot
+        // changes only its payload and needs no drop or tag write.
+        if dst != x && dst != y {
+            if !self.known_trivial(dst) {
+                self.drop_reg(dst);
+            }
+            self.store_tag(dst, tag);
         }
-        self.fb.switch_to_block(join);
+        self.fb.store(MemKind::F32, slots, z, Self::roff(dst) + PAYLOAD);
+        if let Some(miss) = slow {
+            let join = self.fb.create_block();
+            self.fb.jump(join, &[]);
+            self.fb.switch_to_block(miss);
+            self.fb.mark_cold();
+            self.generic(pc, insn)?;
+            if !self.fb.is_filled() {
+                self.fb.jump(join, &[]);
+            }
+            self.fb.switch_to_block(join);
+        } else {
+            self.tags[dst] = Some(tag);
+            self.pointers[dst] = None;
+            self.keep_tags = true;
+        }
         Ok(())
     }
 
@@ -3285,6 +3415,9 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// An [`ExtJit::Leaf`]: the language's leaf, else the op's helper.
     fn ext_leaf(&mut self, pc: usize, insn: &Insn, writes: Option<(u8, u8)>, leaf: super::ExtLeaf) -> Result<(), String> {
+        if let Some(op) = L::jit_scalar(insn) {
+            return self.scalar_leaf(pc, insn, writes, leaf, op);
+        }
         self.ext_leaf_branch(pc, insn, writes, leaf, None)
     }
 
@@ -3612,6 +3745,14 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// limit, a full frame or slab buffer, too short a register stack) takes `h_call`. `nargs` is
     /// `None` for `B == 0` (the arguments up to the top).
     fn direct_call(&mut self, pc: usize, a: usize, nargs: Option<usize>, c: usize) {
+        if c == 2 && nargs.is_some_and(|n| self.inline_constant_call(pc, a, n) || self.forward_call(pc, a, n)) {
+            return;
+        }
+        if self.compact_call(pc, a) {
+            let st = self.call_pc(helpers::h_call::<L> as helpers::H1<L> as usize, pc, None);
+            self.status(st, pc);
+            return;
+        }
         let cs = self.spec.call.expect("call spec");
         let lay = &self.lay;
         let (fs, f_closure, f_func, f_base, f_extent, f_pc, f_nvarargs, f_handlers, f_want) = (

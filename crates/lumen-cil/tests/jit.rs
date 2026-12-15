@@ -24,6 +24,43 @@ fn check(src: &str) {
 }
 
 #[test]
+fn guarded_fields_byrefs_and_overlapping_struct_copies() {
+    check(
+        r#"
+using System;
+using System.Runtime.InteropServices;
+struct Triple { public int A, B, C; }
+[StructLayout(LayoutKind.Explicit)]
+struct Window {
+    [FieldOffset(0)] public Triple Left;
+    [FieldOffset(4)] public Triple Right;
+}
+class Box { public Window Data; public float F; public long L; }
+class P {
+    static int Read(Box b) => b.Data.Right.C;
+    static void Set(ref int p, int x) => p = x;
+    static void Shift(ref Window w) { w.Right = w.Left; }
+    static int Main() {
+        var b = new Box();
+        b.F = -0.0f;
+        b.L = 1L << 46;
+        b.Data.Left = new Triple { A = 10, B = 20, C = 30 };
+        Set(ref b.Data.Left.B, 22);
+        Shift(ref b.Data);
+        if (b.Data.Right.A != 10 || b.Data.Right.B != 22 || Read(b) != 30) return 1;
+        if (b.L != 1L << 46 || BitConverter.SingleToInt32Bits(b.F) != int.MinValue) return 2;
+        b.Data.Right = default;
+        if (Read(b) != 0 || b.Data.Left.A != 10) return 3;
+        try { Read(null); return 4; } catch (NullReferenceException) {}
+        Console.WriteLine(b.Data.Left.A);
+        return 0;
+    }
+}
+"#,
+    );
+}
+
+#[test]
 fn getter_struct_copy_and_numeric_intrinsics() {
     check(
         r#"

@@ -71,6 +71,37 @@ class P {
 }
 
 #[test]
+fn adjacent_static_helpers_stop_at_the_failing_initializer() {
+    let Some(dll) = dotnet::build("cil-dispatch", r#"
+using System;
+class Broken {
+    public static int Value;
+    static Broken() { throw new Exception(); }
+}
+class P {
+    static int source = 7, first, last = 9;
+    static void Copy() {
+        first = source;
+        last = Broken.Value;
+        first = last;
+    }
+    static int Main() {
+        for (int i = 0; i < 2; ++i) {
+            first = 0;
+            try { Copy(); return 1; } catch (TypeInitializationException) {}
+            if (first != 7 || last != 9) return 2;
+        }
+        return 0;
+    }
+}
+"#) else { return };
+    for mode in ["off", "eager"] {
+        let r = dotnet::run(&dll, Some(mode), Duration::from_secs(60));
+        assert_eq!(r.code, 0, "{mode}: {}{}", r.stdout, r.stderr);
+    }
+}
+
+#[test]
 fn static_fields_observe_initialization_and_address_promotion() {
     let Some(dll) = dotnet::build("cil-dispatch", r#"
 using System;

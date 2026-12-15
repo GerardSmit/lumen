@@ -661,6 +661,19 @@ pub trait Lang: Sized + 'static {
         Self::ext_fast(insn, regs, consts)
     }
 
+    /// A non-reentrant extension needing mutable language state, e.g. a
+    /// thread-local temporary arena. Called on a fast-path miss before the
+    /// interpreter or JIT saves the frame for a full extension call.
+    ///
+    /// # Safety
+    /// Same register contract as [`Lang::ext_fast`]. The thread key is
+    /// opaque. Do not follow it, reenter the VM, or relocate the stack.
+    /// On decline, leave the language state and frame unchanged.
+    #[inline(always)]
+    unsafe fn ext_fast_state(&mut self, _thread_key: usize, _insn: &Insn, _regs: *mut Self::Value) -> bool {
+        false
+    }
+
     /// Frames of some prototypes catch every exception their own handlers leave
     /// ([`Lang::frame_catch`]), with no `PushHandler` run at each entry.
     const FRAME_CATCH: bool = false;
@@ -799,11 +812,28 @@ pub trait Lang: Sized + 'static {
     }
     /// A call also reads the register below its function (a receiver the language passes there).
     const CALL_RECEIVER: bool = false;
+    /// Describe a memory operation only when tag and header checks suffice
+    /// to guarantee valid access, trivial scalar tags and no write barrier.
+    fn jit_memory(_insn: &Insn) -> Option<super::jit::MemoryOp> {
+        None
+    }
+    /// A boxed scalar operation that can replace an extension leaf when
+    /// operand tags match. Other inputs still reach the original leaf.
+    fn jit_scalar(_insn: &Insn) -> Option<super::jit::ScalarOp> {
+        None
+    }
     /// How native code runs extension instruction `insn`; the default exits to the
     /// interpreter at its pc.
     fn jit_ext(insn: &Insn) -> ExtJit {
         let _ = insn;
         ExtJit::Deopt
+    }
+    /// Allow a run of non-branching `Call` or `Leaf` extensions to share a
+    /// native helper. [`Lang::ext_fast_for`] followed on decline by [`Lang::ext`]
+    /// must implement the same operation as the JIT lowering, including all
+    /// reads, writes and exceptions. No fast path is required for a slow op.
+    fn jit_ext_fast(_insn: &Insn) -> bool {
+        false
     }
     /// Whether the slow paths of core op `op` run as helper calls from native code (the
     /// default) or exit to the interpreter.

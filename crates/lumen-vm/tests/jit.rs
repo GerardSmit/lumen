@@ -163,7 +163,17 @@ fn traces_leave_conditional_cycles_to_the_loop_policy() {
 }
 
 #[test]
-fn traces_skip_accessors_calls_and_oversized_methods_even_when_hot() {
+fn traces_compile_computation_across_a_runtime_call() {
+    let mut vm = toy(JitMode::Traces);
+    let f = arithmetic_method(32, true);
+    let p = proto_of(&f);
+    p.tier.calls.set(65_535);
+    assert_eq!(run_fn(&mut vm, caller_of(f), &[num(10.0)]), Ok(vec![num(42.0), num(42.0)]));
+    assert!(p.jit.has_code());
+}
+
+#[test]
+fn traces_skip_accessors_short_calls_and_oversized_methods_even_when_hot() {
     let mut vm = toy(JitMode::Traces);
     for (ops, call) in [(0, false), (1, false), (12, true), (140, false)] {
         let f = arithmetic_method(ops, call);
@@ -841,6 +851,85 @@ fn caller_of(f: Value) -> Value {
     b.abc(Op::Call, 2, 2, 2);
     b.abc(Op::Return, 1, 3, 0);
     func(build(b))
+}
+
+fn forward_to(f: Value) -> Value {
+    let mut b = Builder::<Toy>::new("forward", 1, false);
+    let k = b.konst(f);
+    b.load_k(1, k);
+    b.abc(Op::Move, 2, 0, 0);
+    b.abc(Op::Call, 1, 2, 2);
+    b.abc(Op::Move, 0, 1, 0);
+    b.abc(Op::Return, 0, 2, 0);
+    func(build(b))
+}
+
+#[test]
+fn nested_constant_calls_skip_frames_until_a_guard_or_debugger_intervenes() {
+    let mut vm = toy(JitMode::Eager);
+    let add = arithmetic_method(3, false);
+    let wrapper = forward_to(add.clone());
+    let outer = forward_to(wrapper.clone());
+    assert_eq!(run_fn(&mut vm, outer.clone(), &[num(39.0)]), Ok(vec![num(42.0)]));
+    assert!(proto_of(&outer).jit.has_code());
+    assert_eq!(proto_of(&wrapper).tier.calls.get(), 0, "wrapper ran in place");
+    assert_eq!(proto_of(&add).tier.calls.get(), 0, "inner arithmetic ran in place");
+    assert!(debug::set_breakpoint(&proto_of(&add), 0));
+    assert_eq!(run_fn(&mut vm, outer.clone(), &[num(4.0)]), Ok(vec![num(7.0)]));
+    assert!(proto_of(&wrapper).jit.has_code(), "patching a nested target takes the real call");
+    assert!(!proto_of(&add).jit.has_code());
+    assert!(debug::clear_breakpoint(&proto_of(&add), 0));
+    assert!(run_fn(&mut vm, outer, &[s("wrong")]).is_err());
+}
+
+#[test]
+fn forwarding_wrapper_skips_its_frame_but_runs_the_effectful_target_once() {
+    let mut vm = toy(JitMode::Eager);
+    let add = guarded_add();
+    let wrapper = forward_to(add.clone());
+    let outer = forward_to(wrapper.clone());
+    let table = table(&[num(2.0), num(3.0)]);
+    t_set_n(&table, 0.0);
+    for i in 1..=3 {
+        assert_eq!(run_fn(&mut vm, outer.clone(), std::slice::from_ref(&table)), Ok(vec![num(5.0)]));
+        assert_eq!(field(&table, "n"), num(i as f64));
+    }
+    assert!(proto_of(&outer).jit.has_code());
+    assert!(proto_of(&add).jit.has_code());
+    assert!(!proto_of(&wrapper).jit.has_code());
+    assert!(debug::set_breakpoint(&proto_of(&wrapper), 0));
+    assert_eq!(run_fn(&mut vm, outer, std::slice::from_ref(&table)), Ok(vec![num(5.0)]));
+    assert_eq!(field(&table, "n"), num(4.0));
+}
+
+#[test]
+fn forwarded_recursion_keeps_the_logical_depth_limit() {
+    let mut vm = toy(JitMode::Eager);
+    let recursive = self_closure(&mut vm, depth_proto());
+    let outer = forward_to(forward_to(recursive));
+    assert_eq!(run_depth(&mut vm, outer.clone(), &[num(9.0)], 12), Ok(vec![num(9.0)]));
+    let err = run_depth(&mut vm, outer, &[num(10.0)], 12).unwrap_err();
+    assert!(matches!(err, Value::Str(m) if m.contains("stack overflow")));
+}
+
+#[test]
+fn inline_constant_prediction_is_guarded_across_a_control_flow_join() {
+    // When the branch is taken, the nearest constant in bytecode order is wrong.
+    let mut b = Builder::<Toy>::new("choose", 2, false);
+    let first = b.konst(arithmetic_method(1, false));
+    let second = b.konst(arithmetic_method(2, false));
+    b.load_k(2, first);
+    let jump = b.jump(Op::JumpIf, 0);
+    b.load_k(2, second);
+    b.here(jump).unwrap();
+    b.abc(Op::Move, 3, 1, 0);
+    b.abc(Op::Call, 2, 2, 2);
+    b.abc(Op::Return, 2, 2, 0);
+    let f = func(build(b));
+    let mut vm = toy(JitMode::Eager);
+    for (flag, n) in [(false, 42.0), (true, 41.0), (false, 42.0)] {
+        assert_eq!(run_fn(&mut vm, f.clone(), &[Value::Bool(flag), num(40.0)]), Ok(vec![num(n)]));
+    }
 }
 
 #[test]

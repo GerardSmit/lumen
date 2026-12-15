@@ -390,6 +390,74 @@ impl Runtime {
         (td.obj.size.get() as usize, td.mt.ref_offsets())
     }
 
+    // Frame operations that need the current thread identity but cannot
+    // invoke user code. The full extension owns exceptions and heap anchors.
+    pub(crate) unsafe fn fast_frame(&mut self, key: usize, i: &Insn, regs: *mut Value) -> bool {
+        let dst = regs.add(i.a());
+        let addr = match i.opcode() {
+            extops::FRAME if i.aux & FRAME_HEAP == 0 => {
+                let t = TypeId(i.aux & !extops::FRAME_TRIM);
+                let (size, _) = self.struct_facts(t);
+                let Some(p) = self.vt.alloc(key, size, FRAME_HEADER, t.0) else { return false };
+                p
+            }
+            extops::FRAME_END => {
+                if let Value::Ptr(body) = *dst {
+                    self.end_frame(key, body, *i);
+                }
+                return true;
+            }
+            extops::RETV => {
+                let Value::Ptr(src) = *regs.add(i.b()) else { return false };
+                if src == 0 {
+                    return false;
+                }
+                self.return_buffer(src, *i)
+            }
+            _ => return false,
+        };
+        *dst = Value::Ptr(addr);
+        true
+    }
+
+    fn end_frame(&mut self, key: usize, body: usize, i: Insn) {
+        self.unwind_frames(key, body);
+        if i.aux & extops::FRAME_TRIM != 0 {
+            // SAFETY: the block of this frame is still allocated.
+            unsafe { self.vt.trim(key, body) };
+            return;
+        }
+        let (_, refs) = self.struct_facts(TypeId(i.aux & !FRAME_HEAP & !extops::FRAME_TRIM));
+        // SAFETY: the block of this frame is still allocated; its references are released once.
+        unsafe {
+            release_refs(body, refs);
+            self.vt.release(key, body);
+        }
+    }
+
+    fn return_buffer(&mut self, src: usize, i: Insn) -> usize {
+        let td = self.ts.ty(TypeId(i.aux));
+        let size = td.obj.size.get() as usize;
+        let refs = td.mt.ref_offsets();
+        let words = size.div_ceil(8).max(1);
+        if self.vt.retbuf.len() < words {
+            self.vt.retbuf.resize(words, 0);
+        }
+        let dst = self.vt.retbuf.as_mut_ptr() as usize;
+        // SAFETY: the buffer holds `size` bytes; its old contents are borrowed, so only
+        // the new references are counted.
+        unsafe {
+            crate::corelib::mem::copy(dst, src, size);
+            for &o in refs {
+                let w = crate::corelib::mem::read::<usize>(dst + o as usize);
+                if w != 0 {
+                    retain_word(w);
+                }
+            }
+        }
+        dst
+    }
+
     pub(crate) fn exec_value_op(&mut self, th: &mut VmThread, i: Insn, base: usize) -> R<()> {
         let key = th as *mut VmThread as usize;
         let (a, b, c) = (base + i.a(), base + i.b(), base + i.c());
@@ -409,18 +477,7 @@ impl Runtime {
             }
             extops::FRAME_END => {
                 if let Value::Ptr(body) = *th.slot(a) {
-                    self.unwind_frames(key, body);
-                    if i.aux & extops::FRAME_TRIM != 0 {
-                        // SAFETY: the block of this frame is still allocated.
-                        unsafe { self.vt.trim(key, body) };
-                        return Ok(());
-                    }
-                    let (_, refs) = self.struct_facts(TypeId(i.aux & !FRAME_HEAP & !extops::FRAME_TRIM));
-                    // SAFETY: the block of this frame is still allocated; its references are released once.
-                    unsafe {
-                        release_refs(body, refs);
-                        self.vt.release(key, body);
-                    }
+                    self.end_frame(key, body, i);
                 }
             }
             extops::LEA => {
@@ -588,26 +645,7 @@ impl Runtime {
             }
             extops::RETV => {
                 let src = self.target(th.slot(b))?;
-                let td = self.ts.ty(TypeId(i.aux));
-                let size = td.obj.size.get() as usize;
-                let refs = td.mt.ref_offsets();
-                let words = size.div_ceil(8).max(1);
-                if self.vt.retbuf.len() < words {
-                    self.vt.retbuf.resize(words, 0);
-                }
-                let dst = self.vt.retbuf.as_mut_ptr() as usize;
-                // SAFETY: the buffer holds `size` bytes; its old contents are borrowed, so only
-                // the new references are counted.
-                unsafe {
-                    crate::corelib::mem::copy(dst, src, size);
-                    for &o in refs {
-                        let w = crate::corelib::mem::read::<usize>(dst + o as usize);
-                        if w != 0 {
-                            retain_word(w);
-                        }
-                    }
-                }
-                th.set_slot(a, Value::Ptr(dst));
+                th.set_slot(a, Value::Ptr(self.return_buffer(src, i)));
             }
             extops::TAKE => {
                 let (dst, src) = (self.target(th.slot(a))?, self.target(th.slot(b))?);

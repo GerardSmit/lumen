@@ -9,9 +9,13 @@ pub fn install() {
     crate::exec::native::set_wasm_host(jit_instantiate);
 }
 
-fn jit_instantiate(bytes: &[u8]) -> Option<u32> {
+pub(crate) fn jit_instantiate(bytes: &[u8]) -> Option<u32> {
+    instantiate_linked(bytes, &[])
+}
+
+pub(crate) fn instantiate_linked(bytes: &[u8], slots: &[u32]) -> Option<u32> {
     use std::sync::atomic::Ordering::Relaxed;
-    match instantiate(bytes) {
+    match instantiate(bytes, slots) {
         Ok(index) => {
             JIT_MODULES.fetch_add(1, Relaxed);
             Some(index)
@@ -24,14 +28,23 @@ fn jit_instantiate(bytes: &[u8]) -> Option<u32> {
     }
 }
 
-fn instantiate(bytes: &[u8]) -> Result<u32, JsValue> {
+fn instantiate(bytes: &[u8], slots: &[u32]) -> Result<u32, JsValue> {
     use js_sys::{Object, Reflect, WebAssembly};
     use wasm_bindgen::JsCast;
-    let module = WebAssembly::Module::new(&js_sys::Uint8Array::from(bytes).into())?;
+    // Module construction is synchronous and copies the binary before
+    // returning. No Rust allocation or memory growth between view and use.
+    let binary = unsafe { js_sys::Uint8Array::view(bytes) };
+    let module = WebAssembly::Module::new(&binary.into())?;
     let table: WebAssembly::Table = wasm_bindgen::function_table().dyn_into()?;
     let env = Object::new();
     Reflect::set(&env, &"memory".into(), &wasm_bindgen::memory())?;
     Reflect::set(&env, &"table".into(), &table)?;
+    for &slot in slots {
+        // These slots contain the runtime's fixed helper functions. Dynamic
+        // callees always go through the table and can change after linking.
+        let helper = table.get(slot)?;
+        Reflect::set_u32(&env, slot, &helper)?;
+    }
     let imports = Object::new();
     Reflect::set(&imports, &"env".into(), &env)?;
     let instance = WebAssembly::Instance::new(&module, &imports)?;

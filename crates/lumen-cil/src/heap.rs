@@ -77,7 +77,8 @@ pub enum ObjData {
 pub const NO_TYPE: TypeId = TypeId(u32::MAX);
 
 /// `sync` bit: the body lives outside the slot, behind the pointer at the start of the body.
-const EXTERNAL: u32 = 1 << 31;
+pub(crate) const SYNC_OFFSET: usize = GcBox::<Obj>::VALUE_OFFSET + std::mem::offset_of!(Obj, sync);
+pub(crate) const EXTERNAL: u32 = 1 << 31;
 /// `sync` bits holding the identity hash code (0: not assigned yet).
 const HASH_MASK: u32 = 0x03ff_ffff;
 

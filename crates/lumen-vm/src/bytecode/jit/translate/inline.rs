@@ -11,7 +11,8 @@ use super::{fcc, Fallback, Src, Tr, PAYLOAD};
 use crate::bytecode::jit::analyze::Kind;
 use crate::bytecode::jit::{off, EntryReg, ExtJit, PackFns};
 use crate::bytecode::op::{CmpOp, Op, CMP_NEGATE};
-use crate::bytecode::{Lang, Proto};
+use crate::bytecode::{ArithOp, Callee, Lang, Proto};
+use crate::exec::native::PTR;
 use crate::value::VmValue;
 
 /// Code words of the longest body run in place.
@@ -477,4 +478,455 @@ fn leaf_refusal<L: Lang>(q: &Proto<L>) -> Option<String> {
         at += i.len as usize;
     }
     (!returns).then(|| "does not return".into())
+}
+// Constant script callees can be evaluated without frame hooks or call-site
+// feedback. Flatten only small, pure expressions and exact-arity forwarders.
+// Keep the original call intact until every guard has passed.
+const MAX_INLINE_WORDS: usize = 32;
+const MAX_INLINE_CALLS: usize = 3;
+const MAX_INLINE_SITES: usize = 8;
+
+struct Target<L: Lang> {
+    proto: std::rc::Weak<Proto<L>>,
+    generation: u32,
+    /// None for the actual caller slot, otherwise (parent, constant).
+    source: Option<(usize, usize)>,
+}
+
+pub(super) struct Check<L: Lang> {
+    slot: usize,
+    extent: usize,
+    targets: Vec<Target<L>>,
+    /// A pure identity or projection returns an argument by moving it.
+    projection: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+enum Input {
+    Arg(usize),
+    Constant(usize),
+    Value(usize),
+}
+
+#[derive(Clone, Copy)]
+enum Calc {
+    F64(f64),
+    F32(f32),
+    I32(i32),
+    Bin(Type, BinaryOp, Input, Input),
+}
+
+struct Expression<L: Lang> {
+    check: Check<L>,
+    ops: Vec<Calc>,
+    words: usize,
+}
+
+impl<L: Lang> Expression<L> {
+    fn push(&mut self, op: Calc) -> Input {
+        self.ops.push(op);
+        Input::Value(self.ops.len() - 1)
+    }
+
+    fn number(&mut self, k: &L::Value) -> Option<Input> {
+        if let Some(n) = L::num(k) {
+            Some(self.push(Calc::F64(n)))
+        } else if let Some(n) = L::int32(k).filter(|_| L::JIT_I32.is_some()) {
+            Some(self.push(Calc::I32(n)))
+        } else {
+            Some(self.push(Calc::F32(L::float32(k).filter(|_| L::JIT_F32.is_some())?)))
+        }
+    }
+
+    fn expand(&mut self, q: &Rc<Proto<L>>, args: &[Input], source: Option<(usize, usize)>, base: usize) -> Option<Input> {
+        if self.check.targets.len() >= MAX_INLINE_CALLS || self.words + q.code.len() > MAX_INLINE_WORDS
+            || q.vararg || q.bind || q.debug.locked() || q.nparams as usize != args.len()
+            || q.max_stack > 64 || q.nupvals != 0
+            || self.check.targets.iter().any(|t| std::ptr::eq(t.proto.as_ptr(), Rc::as_ptr(q)))
+        {
+            return None;
+        }
+        let parent = self.check.targets.len();
+        self.check.targets.push(Target {
+            proto: Rc::downgrade(q),
+            generation: q.tier.generation.get(),
+            source,
+        });
+        self.check.extent = self.check.extent.max(base + q.max_stack as usize);
+        self.words += q.code.len();
+        let mut env = vec![None; q.max_stack as usize];
+        for (r, &v) in args.iter().enumerate() {
+            env[r] = Some(v);
+        }
+        for (_, i) in q.insns() {
+            let (a, b, c) = (i.a(), i.b(), i.c());
+            let op = i.op()?;
+            let result = match op {
+                Op::Nop => continue,
+                Op::Move => env[b]?,
+                Op::LoadInt => self.number(&L::from_int(i.d() as i64))?,
+                Op::LoadK | Op::LoadKX => {
+                    let k = if op == Op::LoadK { i.du() } else { i.aux as usize };
+                    self.number(q.consts.get(k)?).unwrap_or(Input::Constant(k))
+                }
+                Op::Call if b > 0 && c == 2 => {
+                    let Input::Constant(k) = env[a]? else { return None };
+                    let Callee::Closure(cl) = L::callee(q.consts.get(k)?) else { return None };
+                    let actual: Vec<_> = env.get(a + 1..a + b)?.iter().copied().collect::<Option<_>>()?;
+                    if actual.iter().any(|v| matches!(v, Input::Constant(_))) {
+                        return None;
+                    }
+                    // A completed call clears its argument and temporary window.
+                    env[a..].fill(None);
+                    self.expand(&cl.proto, &actual, Some((parent, k)), base + a + 1)?
+                }
+                Op::Return if b == 2 => return env[a].filter(|v| !matches!(v, Input::Constant(_))),
+                _ => {
+                    let ty = match op {
+                        Op::AddI32 | Op::SubI32 | Op::MulI32 if L::TYPED_ARITH && L::JIT_I32.is_some() => Type::I32,
+                        Op::AddF32 | Op::SubF32 | Op::MulF32 | Op::DivF32 if L::TYPED_ARITH && L::JIT_F32.is_some() => Type::F32,
+                        Op::Add | Op::Sub | Op::Mul | Op::Div | Op::AddK | Op::SubK | Op::MulK | Op::DivK
+                        | Op::AddF64 | Op::SubF64 | Op::MulF64 | Op::DivF64 => Type::F64,
+                        _ => return None,
+                    };
+                    if ty == Type::F64 && !L::JIT?.ieee.contains(&ArithOp::of(op)?) {
+                        return None;
+                    }
+                    let op = match (ty, op.untyped()) {
+                        (Type::I32, Op::Add) => BinaryOp::Iadd,
+                        (Type::I32, Op::Sub) => BinaryOp::Isub,
+                        (Type::I32, Op::Mul) => BinaryOp::Imul,
+                        (_, Op::Add | Op::AddK) => BinaryOp::Fadd,
+                        (_, Op::Sub | Op::SubK) => BinaryOp::Fsub,
+                        (_, Op::Mul | Op::MulK) => BinaryOp::Fmul,
+                        _ => BinaryOp::Fdiv,
+                    };
+                    let y = if matches!(i.op()?, Op::AddK | Op::SubK | Op::MulK | Op::DivK) {
+                        self.number(q.consts.get(c)?)?
+                    } else {
+                        env[c]?
+                    };
+                    self.push(Calc::Bin(ty, op, env[b]?, y))
+                }
+            };
+            env[a] = Some(result);
+        }
+        None
+    }
+}
+
+// Check every target against the live call chain. A generation change includes
+// debugger patching. Keep weak references so the addresses cannot be reused.
+// SAFETY: native code passes a live JIT frame and a Check owned by its payload.
+unsafe extern "C" fn commit<L: Lang>(frame: *mut crate::bytecode::jit::Frame<L>, check: *const Check<L>) -> u32 {
+    let check = &*check;
+    let th = &mut *(*(*frame).interp).th;
+    let count = check.targets.len();
+    if th.attention != 0 || th.frames.len() + count >= th.limit as usize
+        || (L::SAFEPOINTS && th.entry_budget <= count as i32)
+    {
+        return 0;
+    }
+    let func = th.frames.last().unwrap_unchecked().base as usize + check.slot;
+    for target in &check.targets {
+        let parent;
+        let v = match target.source {
+            None => &th.stack[func],
+            Some((index, k)) => {
+                let Some(p) = check.targets[index].proto.upgrade() else { return 0 };
+                parent = p;
+                &parent.consts[k]
+            }
+        };
+        let Callee::Closure(c) = L::callee(v) else { return 0 };
+        if !std::ptr::eq(Rc::as_ptr(&c.proto), target.proto.as_ptr())
+            || c.proto.tier.generation.get() != target.generation || c.proto.debug.locked()
+        {
+            return 0;
+        }
+    }
+    if L::SAFEPOINTS {
+        th.entry_budget -= count as i32;
+    }
+    // A real fixed-result return clears all the slots touched by the calls
+    // and leaves top immediately past its result. No frame was pushed.
+    let result = check.projection.map(|r| std::mem::take(&mut th.stack[func + 1 + r]));
+    let hi = (func + 1 + check.extent).max(th.top).min(th.stack.len());
+    th.clear(func, hi);
+    th.top = func + 1;
+    if let Some(v) = result {
+        th.stack[func] = v;
+    }
+    1
+}
+
+impl<L: Lang> Tr<'_, '_, L> {
+    /// Resolve a candidate from the argument setup. This is only a prediction:
+    /// control flow can reach the call with a different value in the same slot.
+    fn constant_callee(&self, pc: usize, a: usize) -> Option<Callee<'_, L>> {
+        let mut at = pc;
+        let k = loop {
+            at = at.checked_sub(1)?;
+            if pc - at > 16 {
+                return None;
+            }
+            if !self.p.is_start(at) {
+                continue;
+            }
+            let i = self.p.insn(at)?;
+            match i.op()? {
+                Op::LoadK if i.a() == a => break i.du(),
+                Op::LoadKX if i.a() == a => break i.aux as usize,
+                Op::Move | Op::LoadInt | Op::LoadK | Op::LoadKX if i.a() != a => {}
+                _ => return None,
+            }
+        };
+        Some(L::callee(self.p.consts.get(k)?))
+    }
+
+    /// Avoid generating an entire direct-entry sequence in each Wasm module
+    /// for known script targets without native entries and known host calls.
+    /// The helper still resolves the live callee, including later upgrades.
+    pub(super) fn compact_call(&self, pc: usize, a: usize) -> bool {
+        if !cfg!(target_family = "wasm") || self.aot || L::JIT_FRAME.is_some() {
+            return false;
+        }
+        match self.constant_callee(pc, a) {
+            Some(Callee::Closure(c)) => c.proto.jit.dentry.get() == 0,
+            Some(Callee::Native | Callee::Other) => true,
+            None => false,
+        }
+    }
+
+    fn expression(&self, pc: usize, a: usize, n: usize) -> Option<(Expression<L>, Input)> {
+        if self.aot || self.outer.is_some() || L::FRAME_HOOKS || L::CALL_RECEIVER
+            || L::JIT_FRAME_VISIBLE || self.inline_checks.len() >= MAX_INLINE_SITES || n > 8
+        {
+            return None;
+        }
+        let Callee::Closure(c) = self.constant_callee(pc, a)? else { return None };
+        let mut expr = Expression {
+            check: Check { slot: a, extent: 0, targets: Vec::new(), projection: None },
+            ops: Vec::new(),
+            words: 0,
+        };
+        let args = (0..n).map(Input::Arg).collect::<Vec<_>>();
+        let output = expr.expand(&c.proto, &args, None, 0)?;
+        if let Input::Arg(i) = output {
+            expr.check.projection = Some(i);
+        }
+        Some((expr, output))
+    }
+
+    fn scalar_input(&mut self, a: usize, input: Input, ty: Type, values: &[(Type, V)], slow: Block) -> Option<V> {
+        match input {
+            Input::Value(index) => Some(values[index].1).filter(|_| values[index].0 == ty),
+            Input::Constant(_) => None,
+            Input::Arg(i) => {
+                let r = a + 1 + i;
+                let (tag, kind) = match ty {
+                    Type::I32 => (L::JIT_I32?, MemKind::I32),
+                    Type::F32 => (L::JIT_F32?, MemKind::F32),
+                    _ => (self.spec.num_tag, MemKind::F64),
+                };
+                let actual = self.tag(r);
+                let ok = self.is_tag(actual, tag);
+                self.guard_or(ok, slow);
+                let slots = self.slots();
+                Some(self.fb.load(kind, slots, Self::roff(r) + PAYLOAD))
+            }
+        }
+    }
+
+    fn emit_expression(&mut self, expr: Expression<L>, output: Input, slow: Block, join: Block) -> Option<()> {
+        let a = expr.check.slot;
+        let mut values = Vec::new();
+        for op in expr.ops {
+            let item = match op {
+                Calc::F64(v) => (Type::F64, self.fb.f64const(v)),
+                Calc::F32(v) => (Type::F32, self.fb.f32const(v)),
+                Calc::I32(v) => (Type::I32, self.i32c(v as i64)),
+                Calc::Bin(ty, op, x, y) => {
+                    let x = self.scalar_input(a, x, ty, &values, slow)?;
+                    let y = self.scalar_input(a, y, ty, &values, slow)?;
+                    (ty, self.fb.binary(op, x, y))
+                }
+            };
+            values.push(item);
+        }
+        let check = Box::new(expr.check);
+        let ptr = self.ptrc(&*check as *const Check<L> as i64);
+        self.inline_checks.push(check);
+        let helper = self.helper(commit::<L> as *const () as usize, &[PTR, PTR], Some(Type::I32));
+        let ok = self.fb.call_fn(helper, &[self.frame, ptr])[0];
+        self.guard_or(ok, slow);
+        if let Input::Value(index) = output {
+            let (ty, v) = values[index];
+            let (tag, kind) = match ty {
+                Type::I32 => (L::JIT_I32.expect("guarded i32"), MemKind::I32),
+                Type::F32 => (L::JIT_F32.expect("guarded f32"), MemKind::F32),
+                _ => (self.spec.num_tag, MemKind::F64),
+            };
+            let slots = self.slots();
+            self.fb.store(kind, slots, v, Self::roff(a) + PAYLOAD);
+            self.store_tag(a, tag);
+        }
+        self.fb.jump(join, &[]);
+        Some(())
+    }
+
+    /// The caller already synced its call window. Every guard precedes
+    /// mutation and can run the exact original call, including on coroutines.
+    pub(super) fn inline_constant_call(&mut self, pc: usize, a: usize, n: usize) -> bool {
+        let Some((expr, output)) = self.expression(pc, a, n) else { return false };
+        if crate::bytecode::jit::log_enabled() {
+            crate::bytecode::jit::log(format_args!("{}@{pc}: inline {} callees, {} words",
+                self.p.name, expr.check.targets.len(), expr.words));
+        }
+        let slow = self.fb.create_block();
+        let join = self.fb.create_block();
+        if self.emit_expression(expr, output, slow, join).is_none() {
+            self.fb.jump(slow, &[]);
+        }
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        let st = self.call_pc(super::helpers::h_call::<L> as super::helpers::H1<L> as usize, pc, None);
+        self.status(st, pc);
+        self.fb.jump(join, &[]);
+        self.fb.switch_to_block(join);
+        true
+    }
+}
+
+// Fixed-arity wrappers that return a script call unchanged. The final body
+// may branch, throw or call other functions. It still runs as a normal call.
+impl<L: Lang> Tr<'_, '_, L> {
+    fn forward_target(&self, pc: usize, a: usize, n: usize) -> Option<Rc<Proto<L>>> {
+        if self.aot || self.outer.is_some() || L::FRAME_HOOKS || L::CALL_RECEIVER
+            || L::JIT_FRAME_VISIBLE || L::UNWIND_HOOK || L::FRAME_CATCH
+            || n > 8 || self.inlined.len() >= MAX_INLINE_SITES
+        {
+            return None;
+        }
+        let Callee::Closure(c) = self.constant_callee(pc, a)? else { return None };
+        let q = &c.proto;
+        if q.debug.locked() || q.vararg || q.bind || q.nupvals != 0 || q.nparams as usize != n
+            || q.code.len() > n + 4
+        {
+            return None;
+        }
+        let mut code = q.insns().map(|(_, i)| i);
+        let load = code.next()?;
+        let r = load.a();
+        if load.op() != Some(Op::LoadK) || r < n {
+            return None;
+        }
+        for arg in 0..n {
+            let m = code.next()?;
+            if m.op() != Some(Op::Move) || m.a() != r + 1 + arg || m.b() != arg {
+                return None;
+            }
+        }
+        let call = code.next()?;
+        if call.op() != Some(Op::Call) || call.a() != r || call.b() != n + 1 || call.c() != 2 {
+            return None;
+        }
+        let mut ret = code.next()?;
+        let mut result = r;
+        if ret.op() == Some(Op::Move) && ret.b() == r {
+            result = ret.a();
+            ret = code.next()?;
+        }
+        if ret.op() != Some(Op::Return) || ret.a() != result || ret.b() != 2 || code.next().is_some() {
+            return None;
+        }
+        let Callee::Closure(inner) = L::callee(q.consts.get(load.du())?) else { return None };
+        if Rc::ptr_eq(&inner.proto, q) || inner.proto.vararg || inner.proto.bind || inner.proto.nparams as usize != n {
+            return None;
+        }
+        Some(q.clone())
+    }
+
+    pub(super) fn forward_call(&mut self, pc: usize, a: usize, n: usize) -> bool {
+        let Some(q) = self.forward_target(pc, a, n) else { return false };
+        if crate::bytecode::jit::log_enabled() {
+            crate::bytecode::jit::log(format_args!("{}@{pc}: forward through {}", self.p.name, q.name));
+        }
+        self.inlined.push(Rc::downgrade(&q));
+        let target = self.ptrc(Rc::as_ptr(&q) as i64);
+        let generation = self.i32c(q.tier.generation.get() as i64);
+        let pos = self.i32c(pc as i64);
+        let helper = self.helper(forward::<L> as *const () as usize, &[PTR, Type::I32, PTR, Type::I32], Some(Type::I32));
+        let status = self.fb.call_fn(helper, &[self.frame, pos, target, generation])[0];
+        self.reload();
+        self.status(status, pc);
+        true
+    }
+}
+
+// SAFETY: the live frame's original call at pc has the fixed shape checked
+// above. The weak target only identifies the wrapper, it is never dereferenced.
+unsafe extern "C" fn forward<L: Lang>(
+    frame: *mut crate::bytecode::jit::Frame<L>, pc: u32, target: *const Proto<L>, generation: u32,
+) -> u32 {
+    let th = &mut *(*(*frame).interp).th;
+    let call = (*(*frame).chunk).insn(pc as usize).unwrap_unchecked();
+    let func = th.frames.last().unwrap_unchecked().base as usize + call.a();
+    let next = match L::callee(&th.stack[func]) {
+        Callee::Closure(c) if std::ptr::eq(Rc::as_ptr(&c.proto), target)
+            && c.proto.tier.generation.get() == generation && !c.proto.debug.locked()
+            && th.frames.len() + 2 < th.limit as usize && th.attention == 0 && !th.yieldable
+            && (!L::SAFEPOINTS || th.entry_budget > 2) => {
+            let q = &c.proto;
+            let load = q.insn(0).unwrap_unchecked();
+            let inner = &q.consts[load.du()];
+            match L::callee(inner) {
+                Callee::Closure(i) if !i.proto.vararg && !i.proto.bind && i.proto.nparams == q.nparams
+                    && !i.proto.debug.locked() => Some((inner.clone(), q.max_stack as usize)),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let Some((next, extent)) = next else { return super::helpers::h_call(frame, pc) };
+    if L::SAFEPOINTS {
+        th.entry_budget -= 1;
+    }
+    let old = std::mem::replace(&mut th.stack[func], next);
+    // Keep the skipped wrapper charged against the logical depth cap for
+    // recursive calls made by the real callee.
+    let max = th.max_depth;
+    th.max_depth -= 1;
+    th.limit -= 1;
+    let status = super::helpers::h_call(frame, pc);
+    let th = &mut *(*(*frame).interp).th;
+    if th.max_depth == max - 1 {
+        th.max_depth = max;
+        if th.limit != 0 {
+            th.limit = th.limit.saturating_add(1);
+        }
+    }
+    if status == crate::bytecode::jit::STATUS_DEOPT {
+        th.stack[func] = old;
+        if L::SAFEPOINTS {
+            th.entry_budget += 1;
+        }
+    } else {
+        th.clear(func + 1, (func + 1 + extent).min(th.stack.len()));
+        // Preserve the omitted call site's contribution to the traceback.
+        // Its call follows one constant load and one move per parameter.
+        if status == crate::exec::STATUS_THROW {
+            if let Callee::Closure(c) = L::callee(&old) {
+                let lang = &mut *(*(*frame).interp).lang;
+                lang.throw_at(&mut (*frame).exception, crate::bytecode::Site {
+                    proto: &c.proto,
+                    closure: c,
+                    pc: 1 + c.proto.nparams as usize,
+                    raised: (*frame).tail.raised != 0,
+                });
+                (*frame).tail.raised = 0;
+            }
+        }
+    }
+    status
 }

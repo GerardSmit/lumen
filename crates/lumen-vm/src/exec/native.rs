@@ -174,11 +174,21 @@ mod backend {
         _evict: &mut dyn FnMut(usize) -> bool,
     ) -> Result<Loaded, String> {
         let wcfg = lumen_codegen::wasm::Config { ptr32: true };
-        let bytes = lumen_codegen::wasm::compile_module(std::slice::from_ref(&func), &wcfg, |id| {
-            resolve(id, &[]).map(|a| a as u32)
-        })?;
         let host = cfg.host.ok_or("no wasm JIT host")?;
-        let index = host(&bytes).ok_or("the wasm JIT host did not instantiate the module")?;
+        // Only the built-in host knows how to bind stable helpers as
+        // function imports. A custom host still receives a table-only module.
+        #[cfg(feature = "wasm-host")]
+        let linked = std::ptr::fn_addr_eq(host, crate::wasm_host::jit_instantiate as WasmHost)
+            .then_some(crate::wasm_host::instantiate_linked as fn(&[u8], &[u32]) -> Option<u32>);
+        #[cfg(not(feature = "wasm-host"))]
+        let linked: Option<fn(&[u8], &[u32]) -> Option<u32>> = None;
+        let (bytes, slots) = lumen_codegen::wasm::compile_jit(
+            func, &wcfg, |id| resolve(id, &[]).map(|a| a as u32), linked.is_some(),
+        )?;
+        let index = match linked {
+            Some(bind) => bind(&bytes, &slots),
+            None => host(&bytes),
+        }.ok_or("the wasm JIT host did not instantiate the module")?;
         Ok(Loaded {
             keep: Box::new(()),
             entry: index as usize,

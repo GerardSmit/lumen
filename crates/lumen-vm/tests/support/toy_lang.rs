@@ -108,6 +108,8 @@ pub const EXT_TRAP: u8 = EXT_BASE + 4;
 /// `R(A) = R(B)`, throwing when `R(B)` holds a native function (the toy's stand-in for a hole: a
 /// value only constants produce).
 pub const EXT_CHECKED: u8 = EXT_BASE + 5;
+/// An unimplemented operation (always raises BadOp).
+pub const EXT_BAD: u8 = EXT_BASE + 6;
 
 /// When prototypes compile: eager in the `*_jit` test binaries (the suite again with every
 /// prototype compiled at its first entry), else as `LUMEN_VM_JIT` says.
@@ -158,6 +160,7 @@ pub struct Toy {
     pub pool: FramePool<Value>,
     pub hot_entries: u32,
     pub hot_backedges: u32,
+    pub slow_adds: u32,
     pub global_misses: u32,
     /// `Lang::safepoint` calls.
     pub safepoints: u32,
@@ -268,6 +271,8 @@ impl Lang for Toy {
 
     fn jit_ext(insn: &Insn) -> ExtJit {
         match insn.opcode() {
+            EXT_ADDI => ExtJit::Call { writes: Some((insn.a() as u8, 1)), branch: None },
+            EXT_BAD => ExtJit::Call { writes: None, branch: None },
             EXT_CHECKED => ExtJit::Move {
                 dst: insn.a() as u8,
                 src: insn.b() as u8,
@@ -275,6 +280,10 @@ impl Lang for Toy {
             },
             _ => ExtJit::Deopt,
         }
+    }
+
+    fn jit_ext_fast(insn: &Insn) -> bool {
+        matches!(insn.opcode(), EXT_ADDI | EXT_BAD)
     }
 
     #[inline(always)]
@@ -656,6 +665,7 @@ impl Lang for Toy {
         match i.opcode() {
             // R(A) = R(B) + C
             EXT_ADDI => {
+                self.slow_adds += 1;
                 let v = th.slot(cx.base + i.b()).num() + i.c() as f64;
                 th.set_slot(cx.base + i.a(), Value::Num(v));
                 Ok(ExtFlow::Next)
