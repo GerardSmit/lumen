@@ -22,9 +22,8 @@ jobs:
         os:
           - ubuntu-latest
           - ubuntu-24.04-arm
-          # x86-64 is covered by ubuntu-latest and windows-latest; hosted macOS Intel runners are
-          # no longer handed out to this repository (jobs time out waiting for one).
-          - macos-latest
+          # macOS runs in jit-macos.yml: hosted macOS runners are often not assigned at all, and a job
+          # that never gets one should not turn this workflow red.
           - windows-latest
     runs-on: ${{ matrix.os }}
     steps:
