@@ -18,7 +18,7 @@ mod translate;
 
 use std::rc::Rc;
 
-use lumen_vm::bytecode::{call_closure, Closure, FrameEntry};
+use lumen_vm::bytecode::{call_closure, call_closure_with, Closure, FrameEntry};
 
 pub use lang::JsLang;
 use lang::JsThread;
@@ -143,6 +143,42 @@ impl State {
         self.cur_env = self.frames.last().map_or(0, |f| env_bits(&f.env));
         f
     }
+
+    /// [`pop_frame`](Self::pop_frame) of the innermost frame, handing out what the exit needs
+    /// (bits, chunk, saved `new.target`) so a frame that owns nothing is discarded without
+    /// running its drop glue.
+    #[inline(always)]
+    fn pop_direct(&mut self) -> Option<(u8, *const Chunk, Option<Value>)> {
+        let n = self.frames.len();
+        let top = self.frames.last_mut()?;
+        let (bits, chunk, nt) = (top.bits, top.chunk, top.saved_nt.take());
+        if bits & F_OWNED == 0 {
+            // SAFETY: the frame's environment is borrowed (never dropped) and `saved_nt` was
+            // taken, so nothing is left to drop.
+            unsafe { self.frames.set_len(n - 1) };
+        } else {
+            self.frames.pop();
+        }
+        self.cur_env = self.frames.last().map_or(0, |f| env_bits(&f.env));
+        Some((bits, chunk, nt))
+    }
+}
+
+/// Drop `v`, running its drop glue only when it holds a count.
+#[inline(always)]
+fn discard(v: Value) {
+    if matches!(v, Value::Undefined | Value::Empty | Value::Null | Value::Bool(_) | Value::Num(_)) {
+        std::mem::forget(v);
+    } else {
+        drop(v);
+    }
+}
+
+/// `*slot = v` without the drop glue call when the old value holds no count.
+#[inline(always)]
+fn store(slot: &mut Value, v: Value) {
+    // SAFETY: `slot` is a valid, initialised value; `put` drops the old one only when counted.
+    unsafe { put(slot, v) }
 }
 
 fn env_bits(e: &Env) -> usize {
@@ -191,6 +227,51 @@ pub(crate) fn run_frame(
     let lang = JsLang::of(i);
     // SAFETY: the chunk owns `c` and outlives this call.
     let r = unsafe { call_closure(lang, &mut th, c, ExactLen(args, chunk.n_slots + 1)) };
+    let out = match r {
+        Ok(rets) => {
+            let v = th.rets(rets).first().cloned().unwrap_or_default();
+            th.pop_rets(rets);
+            Ok(v)
+        }
+        Err(Value::Empty) => Err(i
+            .vm_shared
+            .abrupt
+            .take()
+            .unwrap_or_else(|| Abrupt::Throw(Value::Undefined))),
+        Err(e) => Err(Abrupt::Throw(e)),
+    };
+    i.vm_shared.pop_frame();
+    i.vm_shared.threads.push(th);
+    out
+}
+
+/// [`run_frame`] with the parameters written by `seed` straight into the thread's argument
+/// window (no intermediate slot vector); `this_val` is moved in.
+#[inline(never)]
+pub(crate) fn run_frame_seeded(
+    i: &mut Interp,
+    chunk: &Chunk,
+    c: &Closure<JsLang>,
+    env: &Env,
+    this_val: Value,
+    seed: impl FnOnce(&mut super::seed::Seed),
+) -> Result<Value, Abrupt> {
+    let mut th = i.vm_shared.threads.pop().unwrap_or_default();
+    i.vm_shared.push_frame(Frame::root(chunk, env.clone()));
+    let lang = JsLang::of(i);
+    let n_slots = chunk.n_slots;
+    // SAFETY: the chunk owns `c` and outlives this call.
+    let r = unsafe {
+        call_closure_with(lang, &mut th, c, n_slots + 1, |win| {
+            // SAFETY: the window holds `n_slots + 1` default (`undefined`) values, which need no
+            // drop, and the seed writes at most `min(n_params, n_slots)` of them.
+            super::seed::seed_raw(win.as_mut_ptr(), chunk, seed);
+            for &s in &chunk.var_force_resets {
+                win[s as usize] = Value::Undefined;
+            }
+            win[n_slots] = this_val;
+        })
+    };
     let out = match r {
         Ok(rets) => {
             let v = th.rets(rets).first().cloned().unwrap_or_default();
@@ -466,7 +547,12 @@ fn enter_plain(
         return Err(e);
     }
     let this_in = std::mem::take(&mut th.window_mut(at.func - 1, at.func)[0]);
-    let this_val = i.bind_compiled_this_flags(strict, chunk, this_in, false);
+    let this_val = if chunk.uses_this() {
+        i.bind_compiled_this_flags(strict, chunk, this_in, false)
+    } else {
+        discard(this_in);
+        Value::Undefined
+    };
     let saved_ctor = std::mem::replace(&mut i.constructing, false);
     let saved_nt = if !arrow && !matches!(i.new_target, Value::Undefined) {
         Some(std::mem::replace(&mut i.new_target, Value::Undefined))
@@ -493,9 +579,9 @@ fn enter_plain(
     let (base, nargs, np, ns) = (at.base, at.nargs, chunk.n_params, chunk.n_slots);
     let args = th.window_mut(base, base + nargs.max(ns + 1));
     for v in &mut args[np.min(nargs)..nargs] {
-        *v = Value::Undefined;
+        store(v, Value::Undefined);
     }
-    args[ns] = this_val;
+    store(&mut args[ns], this_val);
     i.vm_shared.push_frame(Frame {
         chunk: chunk as *const Chunk,
         env,
@@ -517,11 +603,11 @@ pub(crate) fn leave_direct(i: &mut Interp, th: &mut JsThread, ret: Option<(usize
     if !in_direct_frame(i) {
         return;
     }
-    let f = i.vm_shared.pop_frame().expect("a direct frame");
-    if f.bits & F_CONSTRUCT != 0 {
+    let (bits, chunk, nt) = i.vm_shared.pop_direct().expect("a direct frame");
+    if bits & F_CONSTRUCT != 0 {
         if let (Some((src, n)), Some((func, base))) = (ret, th.frame_func_base()) {
             // SAFETY: the frame's chunk outlives it.
-            let ns = unsafe { (*f.chunk).n_slots };
+            let ns = unsafe { (*chunk).n_slots };
             let inst = th.slot(base + ns).clone();
             if let (Value::Obj(ctor), Value::Obj(o)) = (th.slot(func), &inst) {
                 i.observe_construct_capacity(ctor, o);
@@ -535,7 +621,7 @@ pub(crate) fn leave_direct(i: &mut Interp, th: &mut JsThread, ret: Option<(usize
     if i.call_trace.is_some() {
         i.trace_exit(i.fn_frames.len());
     }
-    leave_state(i, f);
+    leave_state(i, bits, nt);
 }
 
 #[inline]
@@ -543,10 +629,10 @@ pub(crate) fn in_direct_frame(i: &Interp) -> bool {
     i.vm_shared.frames.last().is_some_and(|f| f.bits & F_DIRECT != 0)
 }
 
-/// Put back the engine state direct frame `f` (popped) saved when it was entered.
+/// Put back the engine state a direct frame (popped) saved when it was entered: its `bits` and
+/// saved `new.target`.
 #[inline(always)]
-fn leave_state(i: &mut Interp, mut f: Frame) {
-    let b = f.bits;
+fn leave_state(i: &mut Interp, b: u8, nt: Option<Value>) {
     i.strict = b & F_STRICT != 0;
     i.tco_ok = b & F_TCO != 0;
     i.in_field_init_code = b & F_FIELD_INIT != 0;
@@ -554,8 +640,8 @@ fn leave_state(i: &mut Interp, mut f: Frame) {
     let top = i.fn_frames.pop().expect("the frame's call record");
     i.cur_site = top.caller_site;
     i.constructing = b & F_CTOR != 0;
-    if let Some(nt) = f.saved_nt.take() {
-        i.new_target = nt;
+    if let Some(nt) = nt {
+        discard(std::mem::replace(&mut i.new_target, nt));
     }
     i.depth -= 1;
 }
@@ -624,6 +710,16 @@ pub(super) fn bind_site(i: &Interp, callee: &Value, caller: &lumen_vm::bytecode:
     [Rc::as_ptr(&u.env) as u64, fn_ptr as u64, w, Rc::as_ptr(chunk) as u64]
 }
 
+/// Move `words` ([`bind_site`]) on to another function of the same code.
+#[inline]
+pub(super) fn rebind_site(callee: &Value, words: &mut [u64; 4]) {
+    let Value::Obj(o) = callee else { return };
+    if let crate::value::Callable::User(u) = &o.borrow().call {
+        words[0] = Rc::as_ptr(&u.env) as u64;
+        words[1] = crate::value::Gc::as_ptr(o) as u64;
+    }
+}
+
 /// `FrameLeaves::enter`: [`enter_direct`] for an ordinary call of a function bound by
 /// [`bind_site`], when nothing unusual is due (a construct, the depth limit, a collector
 /// poll, a call trace); it declines otherwise, having changed nothing.
@@ -683,7 +779,7 @@ pub(super) unsafe extern "C" fn enter_fast(lang: *mut u8, words: *const u64, reg
     i.cur_site = NO_SITE;
     let this_in = std::mem::take(&mut *regs.sub(2));
     let this_val = if w & SITE_THIS == 0 {
-        drop(this_in);
+        discard(this_in);
         Value::Undefined
     } else if strict || construct || matches!(this_in, Value::Obj(_)) {
         this_in
@@ -761,8 +857,8 @@ pub(super) unsafe extern "C" fn leave_fast(lang: *mut u8, regs: *mut u8, ret: *m
             *ret = inst.clone();
         }
     }
-    let f = i.vm_shared.pop_frame().expect("a direct frame");
-    leave_state(i, f);
+    let (bits, _, nt) = i.vm_shared.pop_direct().expect("a direct frame");
+    leave_state(i, bits, nt);
     0
 }
 

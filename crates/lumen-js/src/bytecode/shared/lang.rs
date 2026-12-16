@@ -192,6 +192,7 @@ impl Lang for JsLang {
             ext::STORE_NAME => [(a, 1), NONE],
             ext::NEW_PREP => [(a, b.saturating_add(1)), NONE],
             ext::APPLY_PREP => [(a, 3), (0, p.data.s0 - 1)],
+            ext::APPEND_PROP => [(a, 3), NONE],
             _ => return None,
         })
     }
@@ -211,6 +212,15 @@ impl Lang for JsLang {
                     writes: Some((a, 255 - a)),
                     leaf: super::ext::apply_leaf,
                     branch: insn.aux2 as usize,
+                    idle: None,
+                }
+            }
+            ext::APPEND_PROP => {
+                return ExtJit::LeafBranch {
+                    writes: range(a, 3),
+                    leaf: super::ext::append_leaf,
+                    branch: insn.aux2 as usize,
+                    idle: Some((a + 1, a + 2)),
                 }
             }
             ext::NEW_PREP => {
@@ -218,6 +228,7 @@ impl Lang for JsLang {
                     writes: range(a, b as u16 + 2),
                     leaf: super::ext::new_leaf,
                     branch: insn.aux2 as usize,
+                    idle: None,
                 }
             }
             ext::LOOSE_EQ | ext::LOOSE_NE => {
@@ -302,6 +313,16 @@ impl Lang for JsLang {
             let r = crate::bytecode::step_value(&mut self.0, kind, a, |_, _| Ok(()));
             return self.lift(r).map(|v| v.unwrap_or_default());
         }
+        if op == ArithOp::Add {
+            let joined = match (&a, &b) {
+                (Value::Str(s), Value::Num(n)) => concat_int(s, *n, true),
+                (Value::Num(n), Value::Str(s)) => concat_int(s, *n, false),
+                _ => None,
+            };
+            if let Some(s) = joined {
+                return Ok(Value::Str(s));
+            }
+        }
         let r = self.0.binary(binary_name(op), a, b);
         self.lift(r)
     }
@@ -362,7 +383,10 @@ impl Lang for JsLang {
     #[inline]
     fn get_index_fast(&mut self, obj: &Value, key: &Value) -> Option<Value> {
         match (obj, key) {
-            (Value::Obj(o), Value::Num(n)) => self.0.fast_get_elem(o, *n),
+            (Value::Obj(o), Value::Num(n)) => match self.0.elem_hit(o, *n) {
+                Some(v) => Some(v),
+                None => self.0.fast_get_elem(o, *n),
+            },
             (Value::Str(s), Value::Num(n)) => {
                 crate::bytecode::str_index_fast(s, *n).or_else(|| crate::bytecode::str_index_units(&mut self.0, s, *n))
             }
@@ -396,8 +420,12 @@ impl Lang for JsLang {
     }
 
     #[inline(always)]
-    fn get_field_fast(&mut self, obj: &Value, _: &Value, ic: &Cell<IcState>) -> Option<Value> {
-        Interp::ic_data_hit(obj, ic)
+    fn get_field_fast(&mut self, obj: &Value, name: &Value, ic: &Cell<IcState>) -> Option<Value> {
+        match obj {
+            Value::Obj(_) => Interp::ic_data_hit(obj, ic),
+            Value::Str(_) => self.0.ic_string_proto_hit(self.field_name_ref(name), ic),
+            _ => None,
+        }
     }
 
     fn get_field_slow(&mut self, _: &mut JsThread, obj: Value, name: &Value, ic: &Cell<IcState>) -> Result<Value, Value> {
@@ -410,8 +438,10 @@ impl Lang for JsLang {
     fn set_field_fast(&mut self, obj: &Value, name: &Value, val: &Value, ic: &Cell<IcState>) -> bool {
         match obj {
             Value::Obj(o) => {
-                let name = self.field_name_ref(name);
-                self.0.try_ic_set(o, name, val, ic)
+                Interp::ic_set_hit(o, val, ic) || {
+                    let name = self.field_name_ref(name);
+                    self.0.try_ic_set(o, name, val, ic)
+                }
             }
             _ => false,
         }
@@ -516,7 +546,7 @@ impl Lang for JsLang {
     }
 
     fn ext_target_aux(insn: &Insn) -> Option<usize> {
-        matches!(insn.opcode(), ext::NEW_PREP | ext::APPLY_PREP).then_some(2)
+        matches!(insn.opcode(), ext::NEW_PREP | ext::APPLY_PREP | ext::APPEND_PROP).then_some(2)
     }
 
     fn fold_uses(insn: &Insn) -> Option<FoldUses> {
@@ -592,6 +622,11 @@ impl Lang for JsLang {
         super::bind_site(&self.0, callee, caller, pc)
     }
 
+    #[inline]
+    fn jit_rebind(&mut self, callee: &Value, words: &mut [u64; 4], _: &lumen_vm::bytecode::Proto<Self>, _: usize) {
+        super::rebind_site(callee, words);
+    }
+
     fn jit_call_epoch(&self) -> *const u32 {
         super::call_epoch()
     }
@@ -600,6 +635,8 @@ impl Lang for JsLang {
     const JIT_ELEM: Option<ElemSpec> = Some(ElemSpec {
         get: elem_get,
         set_num: Some(elem_set_num),
+        get_native: Some(elem_get_native),
+        set_num_native: Some(elem_set_num_native),
         words: PackFns::of::<crate::value::JsPack>(),
     });
 
@@ -608,7 +645,11 @@ impl Lang for JsLang {
         get: field_get,
         words: PackFns::of::<crate::value::JsPack>(),
         num: Some(lumen_vm::bytecode::jit::FieldNum { key: length_key, get: length_get }),
-        set: Some(lumen_vm::bytecode::jit::FieldSet { num: field_set_num, create: field_create }),
+        set: Some(lumen_vm::bytecode::jit::FieldSet {
+            plain_ref: field_plain_ref,
+            plain_put: super::emit::layout::prop_put_plain,
+            create: field_create,
+        }),
     });
 
     #[cfg(feature = "jit")]
@@ -624,7 +665,7 @@ impl Lang for JsLang {
     }
 
     fn ext_len(op: u8, _: u32) -> usize {
-        if op == ext::NEW_PREP || op == ext::APPLY_PREP {
+        if op == ext::NEW_PREP || op == ext::APPLY_PREP || op == ext::APPEND_PROP {
             3
         } else {
             2
@@ -633,6 +674,57 @@ impl Lang for JsLang {
 
     fn ext(&mut self, th: &mut JsThread, cx: ExtCtx<'_, Self>) -> Result<ExtFlow<Value>, Value> {
         super::ext::run(self, th, cx)
+    }
+
+    const EXT_LEAF: bool = true;
+
+    #[inline(always)]
+    unsafe fn ext_leaf(&mut self, p: &lumen_vm::bytecode::Proto<Self>, pc: usize, insn: &Insn, regs: *mut Value) -> bool {
+        let (a, b, c) = (insn.a(), insn.b(), insn.c());
+        let op = insn.opcode();
+        match op {
+            ext::LOAD_LOCAL => {
+                let src = &*regs.add(b);
+                if matches!(src, Value::Empty) {
+                    return false;
+                }
+                put_reg(regs.add(a), src.clone());
+                true
+            }
+            ext::LOOSE_EQ | ext::LOOSE_NE => {
+                let eq = match (&*regs.add(b), &*regs.add(c)) {
+                    (Value::Num(x), Value::Num(y)) => x == y,
+                    (Value::Undefined | Value::Null, Value::Undefined | Value::Null) => true,
+                    (Value::Undefined | Value::Null, Value::Num(_) | Value::Bool(_))
+                    | (Value::Num(_) | Value::Bool(_), Value::Undefined | Value::Null) => false,
+                    (Value::Bool(x), Value::Bool(y)) => x == y,
+                    _ => return false,
+                };
+                put_reg(regs.add(a), Value::Bool(eq != (op == ext::LOOSE_NE)));
+                true
+            }
+            op if (ext::BIT..ext::BIT_END).contains(&op) => {
+                let (Value::Num(x), Value::Num(y)) = (&*regs.add(b), &*regs.add(c)) else {
+                    return false;
+                };
+                let v = Value::Num(BIT_KINDS[(op - ext::BIT) as usize].num(*x, *y));
+                put_reg(regs.add(a), v);
+                true
+            }
+            ext::APPEND_PROP => {
+                !matches!((&*regs.add(a + 1), &*regs.add(a + 2)), (Value::Str(_), Value::Str(_)))
+            }
+            ext::LOAD_NAME | ext::LOAD_NAME_CALL => {
+                super::ext::name_leaf(self as *mut Self as *mut u8, p as *const _ as *const u8, pc as u32, regs as *mut u8) == 0
+            }
+            ext::STORE_NAME => {
+                super::ext::store_leaf(self as *mut Self as *mut u8, p as *const _ as *const u8, pc as u32, regs as *mut u8) == 0
+            }
+            ext::OP_LEAF => {
+                super::ext::op_leaf(self as *mut Self as *mut u8, p as *const _ as *const u8, pc as u32, regs as *mut u8) == 0
+            }
+            _ => false,
+        }
     }
 
     fn vm_error(&mut self, e: VmError<'_, Value>) -> Value {
@@ -667,6 +759,19 @@ impl Lang for JsLang {
     }
 }
 
+/// Overwrite register `dst`, skipping the drop of a trivial old value.
+///
+/// # Safety
+/// `dst` points to an initialized register.
+#[inline(always)]
+unsafe fn put_reg(dst: *mut Value, v: Value) {
+    if <JsLang as Lang>::trivial(&*dst) {
+        std::ptr::write(dst, v);
+    } else {
+        *dst = v;
+    }
+}
+
 /// `Lang::JIT_ELEM`: dense elements of plain arrays and ordinary objects (the engine's layout
 /// emitters).
 #[cfg(feature = "jit")]
@@ -693,20 +798,16 @@ fn site_cells<'a>(cells: *const Cell<crate::bytecode::IcState>) -> &'a [Cell<cra
     unsafe { std::slice::from_raw_parts(cells, lumen_vm::bytecode::IC_WAYS) }
 }
 
-/// `FieldSet::num`: the engine's numeric property store over the site's own-property ways.
+/// `FieldSet::plain_ref`: the own writable property the site's ways resolve, its value droppable.
 #[cfg(feature = "jit")]
-fn field_set_num(
+fn field_plain_ref(
     fb: &mut lumen_codegen::FunctionBuilder<'_>,
     cells: *const Cell<crate::bytecode::IcState>,
     obj: lumen_codegen::Value,
-    n: lumen_codegen::Value,
     miss: lumen_codegen::Block,
-) -> bool {
-    let Some(ic) = super::emit::layout::prop_ic_cells(site_cells(cells)).filter(|ic| ic.has_own()) else {
-        return false;
-    };
-    super::emit::layout::prop_set_num(fb, obj, &ic, n, miss);
-    true
+) -> Option<lumen_codegen::Value> {
+    let ic = super::emit::layout::prop_ic_cells(site_cells(cells)).filter(|ic| ic.has_own())?;
+    Some(super::emit::layout::prop_plain_ref(fb, obj, &ic, miss))
 }
 
 /// `JIT_SLOT_FIELD`'s store: the value word of the own writable property the site's ways resolve.
@@ -747,6 +848,24 @@ fn elem_set_num(
     miss: lumen_codegen::Block,
 ) {
     super::emit::layout::elem_set_num(fb, obj, idx, n, miss)
+}
+
+/// `ElemSpec::get_native`: the same, and typed arrays through the element window.
+#[cfg(feature = "jit")]
+fn elem_get_native(fb: &mut lumen_codegen::FunctionBuilder<'_>, obj: lumen_codegen::Value, idx: lumen_codegen::Value, miss: lumen_codegen::Block) -> lumen_codegen::Value {
+    super::emit::layout::elem_get_word_native(fb, obj, idx, miss)
+}
+
+/// `ElemSpec::set_num_native`: the same, and typed arrays through the element window.
+#[cfg(feature = "jit")]
+fn elem_set_num_native(
+    fb: &mut lumen_codegen::FunctionBuilder<'_>,
+    obj: lumen_codegen::Value,
+    idx: lumen_codegen::Value,
+    n: lumen_codegen::Value,
+    miss: lumen_codegen::Block,
+) {
+    super::emit::layout::elem_set_num_native(fb, obj, idx, n, miss)
 }
 
 /// `Lang::JIT_RESOLVE`: the closure native code calls directly for the value at `v`.
@@ -907,4 +1026,43 @@ fn length_key(proto: *const u8, k: usize) -> bool {
 #[cfg(feature = "jit")]
 fn length_get(fb: &mut lumen_codegen::FunctionBuilder<'_>, obj: lumen_codegen::Value, miss: lumen_codegen::Block) -> lumen_codegen::Value {
     super::emit::layout::length(fb, obj, miss)
+}
+
+/// `s + n` or `n + s` for a short string and an integral number: the digits are copied into the
+/// result directly, with no string made for the number. `None` leaves the case to the generic path.
+fn concat_int(s: &crate::lstr::LStr, n: f64, str_first: bool) -> Option<crate::lstr::LStr> {
+    if s.len() >= crate::lstr::CONS_MIN || s.is_cons() {
+        return None;
+    }
+    let (buf, at) = crate::eval::int_str(n)?;
+    // SAFETY: `int_str` writes ASCII digits (and a sign) only.
+    let digits = unsafe { std::str::from_utf8_unchecked(&buf[at..]) };
+    // Digits are ASCII, so no smuggled surrogate pair can form at the seam.
+    Some(if str_first {
+        crate::lstr::LStr::concat2(s.as_str(), digits)
+    } else {
+        crate::lstr::LStr::concat2(digits, s.as_str())
+    })
+}
+
+#[cfg(test)]
+mod concat_int_tests {
+    use super::concat_int;
+    use crate::lstr::LStr;
+
+    #[test]
+    fn joins_digits_on_either_side() {
+        let s = LStr::from("item");
+        assert_eq!(concat_int(&s, 42.0, true).unwrap().as_str(), "item42");
+        assert_eq!(concat_int(&s, -7.0, false).unwrap().as_str(), "-7item");
+        assert_eq!(concat_int(&s, -0.0, true).unwrap().as_str(), "item0");
+    }
+
+    #[test]
+    fn leaves_other_cases_to_the_generic_path() {
+        let s = LStr::from("item");
+        assert!(concat_int(&s, 1.5, true).is_none());
+        assert!(concat_int(&s, f64::NAN, true).is_none());
+        assert!(concat_int(&LStr::from("x".repeat(300)), 1.0, true).is_none());
+    }
 }

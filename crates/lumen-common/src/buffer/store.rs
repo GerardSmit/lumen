@@ -128,6 +128,31 @@ pub struct ByteStore {
     snap: UnsafeCell<Option<Weak<Snapshot>>>,
 }
 
+/// Where compiled code finds the fields of a [`ByteStore`] it reads and writes in place, as
+/// byte offsets from the store's address: the data pointer, the `usize` byte length, the `i32`
+/// borrow count (negative: an exclusive guard), the `u32` lend count and the `u8` flags.
+/// A write needs the borrow count and the lend count at zero and none of the `write_blocked`
+/// flag bits (the same conditions as [`ByteStore::quiet_for_write`]); a read needs a
+/// non-negative borrow count and no lend.
+#[derive(Clone, Copy, Debug)]
+pub struct NativeLayout {
+    pub ptr: usize,
+    pub len: usize,
+    pub borrow: usize,
+    pub lends: usize,
+    pub flags: usize,
+    pub write_blocked: u8,
+}
+
+pub const NATIVE_LAYOUT: NativeLayout = NativeLayout {
+    ptr: std::mem::offset_of!(ByteStore, ptr),
+    len: std::mem::offset_of!(ByteStore, len),
+    borrow: std::mem::offset_of!(ByteStore, borrow),
+    lends: std::mem::offset_of!(ByteStore, lends),
+    flags: std::mem::offset_of!(ByteStore, flags),
+    write_blocked: READONLY | SNAPPED,
+};
+
 /// A lent allocation that is no longer the store's current bytes.
 struct Retired {
     gen: u32,
@@ -278,6 +303,23 @@ impl ByteStore {
     #[inline(always)]
     pub fn is_readonly(&self) -> bool {
         self.flags.get() & READONLY != 0
+    }
+
+    /// Whether the bytes can be read in place through [`as_ptr_ro`](Self::as_ptr_ro): no
+    /// exclusive guard and no lend is live, so reading cannot alias or move them.
+    #[inline(always)]
+    pub fn quiet_for_read(&self) -> bool {
+        self.borrow.get() >= 0 && self.lends.get() == 0
+    }
+
+    /// Whether the bytes can be written in place through a pointer taken with
+    /// [`as_ptr_escaping`](Self::as_ptr_escaping): no guard or lend is live, the store is not
+    /// readonly and no [`Snapshot`] shares it.
+    #[inline(always)]
+    pub fn quiet_for_write(&self) -> bool {
+        self.borrow.get() == 0
+            && self.lends.get() == 0
+            && self.flags.get() & NATIVE_LAYOUT.write_blocked == 0
     }
 
     #[inline]

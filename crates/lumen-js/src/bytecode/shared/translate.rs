@@ -57,6 +57,12 @@ pub(crate) mod ext {
     /// count in the register above the window, for the `Call` of that count; anything else
     /// runs here, its result in `R(A)`. `B` is the count's slot, `C` the first argument's.
     pub(crate) const APPLY_PREP: u8 = BIT_END + 6;
+    /// The in-place string append of `AppendProp` at the aux pc over `[obj, old, rhs]` at
+    /// `R(A..A+3)`, three words (the JS pc, then the pc after the `+` and the store that
+    /// follow): when `old` is the string the property holds and `rhs` a string, the property
+    /// is appended to in place and the code after is skipped; anything else falls through to
+    /// that `+` and store.
+    pub(crate) const APPEND_PROP: u8 = BIT_END + 7;
 }
 
 /// The bitwise operators of [`ext::BIT`]`..`, in opcode order.
@@ -910,6 +916,20 @@ impl T<'_> {
                 }
                 for l in ends {
                     self.b.here(l).map_err(|e| e.to_string())?;
+                }
+            }
+            Op::AppendProp(n, _) => {
+                let k = self.name_key(n);
+                let (obj, old, rhs) = (top(3), top(2), top(1));
+                self.b.ext(ext::APPEND_PROP, obj, 0, 0);
+                self.b.aux(pc as u32);
+                // The `+` is one word, the keyed store two.
+                let after = self.b.pc() + 1 + 1 + 2;
+                self.b.aux(after as u32);
+                self.b.abc(V::Add, old, old, rhs);
+                self.b.keyed(V::SetField, old, obj, k);
+                if self.b.pc() != after {
+                    return Err("AppendProp layout".into());
                 }
             }
             Op::ToPropKeyLocal(_) => self.ext(ext::TO_KEY, top(1), 1, 1, pc),

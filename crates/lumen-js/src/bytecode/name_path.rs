@@ -451,6 +451,17 @@ mod tests {
     }
 
     #[test]
+    fn nested_global_reads_follow_shadowing_and_writes() {
+        let mut engine = Engine::new();
+        let src = "globalThis.GV = 1; (function () { function get() { return GV; } const o = []; \
+                   for (let i = 0; i < 3; i++) o.push(get()); globalThis.GV = 2; o.push(get()); \
+                   eval('var GV = 5'); o.push(get()); return o.join(); })()";
+        assert!(
+            matches!(engine.eval(src, false).unwrap(), crate::Completion::Value(v) if v == "1,1,1,2,5")
+        );
+    }
+
+    #[test]
     fn global_paths_reject_accessors_deletion_and_other_realms() {
         let mut engine = Engine::new();
         engine.eval("globalThis.pathValue=3", false).unwrap();

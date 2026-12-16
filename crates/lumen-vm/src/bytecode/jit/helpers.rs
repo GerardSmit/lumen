@@ -3,6 +3,8 @@
 //! hooks (the same fast-then-slow sequence as the dispatch loop), write results to the frame's
 //! slots, refresh `frame.slots` (a hook may grow the stack) and return a status.
 
+use std::rc::Rc;
+
 use super::{Frame, STATUS_DEOPT, STATUS_SUSPEND};
 use crate::bytecode::insn::{a_of, b_of, c_of, Insn};
 use crate::bytecode::step;
@@ -95,6 +97,21 @@ pub(super) unsafe extern "C" fn h_num<L: Lang>(f: *mut Frame<L>, op: u32) -> u32
     }
 }
 
+/// Reset `v` to the empty value; a trivial value only gets the nil tag (no drop glue call).
+#[inline(always)]
+fn clear_slot<L: Lang>(v: &mut L::Value) {
+    if let Some(s) = L::JIT {
+        // SAFETY: the tag byte lies inside the value.
+        let tag = unsafe { (v as *mut L::Value as *mut u8).add(VALUE_LAYOUT.tag_offset) };
+        // SAFETY: as above.
+        if s.trivial >> (unsafe { *tag } & 63) & 1 != 0 {
+            unsafe { *tag = s.nil_tag };
+            return;
+        }
+    }
+    *v = Default::default();
+}
+
 /// Overwrite slot `r` of the frame (signed: -1 is the callee slot) with the empty value,
 /// dropping what it held.
 pub(super) unsafe extern "C" fn h_drop<L: Lang>(f: *mut Frame<L>, r: u32) {
@@ -185,15 +202,15 @@ pub(super) type HLeave<L> = unsafe extern "C" fn(*mut Frame<L>, u32, u32);
 /// is the caller's (`STATUS_THROW`).
 pub(super) unsafe extern "C" fn h_enter<L: Lang>(f: *mut Frame<L>, jf: *mut Frame<L>, nargs: u32) -> u32 {
     let (lang, th) = parts(f);
-    let fr = *th.frames.last().unwrap_unchecked();
-    let (base, nargs) = (fr.base as usize, nargs as usize);
+    let fr = th.frames.last().unwrap_unchecked();
+    let (base, func, nargs) = (fr.base as usize, fr.func as usize, nargs as usize);
     let np = fr.proto().nparams as usize;
     if nargs < np {
         for v in th.window_mut(base + nargs, base + np) {
-            *v = Default::default();
+            clear_slot::<L>(v);
         }
     }
-    match crate::bytecode::run::frame_enter(lang, th, fr.func as usize, base, nargs) {
+    match crate::bytecode::run::frame_enter(lang, th, func, base, nargs) {
         Ok(()) => {
             (*jf).slots = th.stack.as_mut_ptr().add(base);
             STATUS_OK
@@ -224,20 +241,38 @@ pub(super) unsafe extern "C" fn h_bind<L: Lang>(f: *mut Frame<L>, site: *mut sup
         _ => return std::ptr::null(),
     };
     let scratch = &mut (*f).tail.scratch as *mut [f64; 2] as *mut usize;
-    let binds = (*site).rebinds;
-    if binds >= super::CALL_REBINDS {
-        *scratch = 0;
-        return cl as *const u8;
-    }
-    (*site).rebinds = binds + 1;
-    let c = &mut *site.add(binds as usize % super::CALL_WAYS);
+    let ways = std::slice::from_raw_parts_mut(site, super::CALL_WAYS);
+    let e = lang.jit_call_epoch();
+    let epoch = if e.is_null() { 0 } else { *e };
+    let binds = ways[0].rebinds;
+    let first = ways[1].rebinds as usize;
+    // SAFETY: a bound way pins its callee, which holds the closure.
+    let twin = (0..super::CALL_WAYS).map(|k| (first + k) % super::CALL_WAYS).find(|&k| {
+        ways[k].key != 0 && ways[k].epoch == epoch && Rc::ptr_eq(&(*ways[k].closure).proto, &(*cl).proto)
+    });
+    let way = match twin {
+        Some(k) if binds as usize >= super::CALL_WAYS => {
+            ways[1].rebinds = (k as u32 + 1) % super::CALL_WAYS as u32;
+            lang.jit_rebind(v, &mut ways[k].words, proto(f), pc as usize);
+            k
+        }
+        _ if binds >= super::CALL_REBINDS => {
+            *scratch = 0;
+            return cl as *const u8;
+        }
+        _ => {
+            ways[0].rebinds = binds + 1;
+            let k = binds as usize % super::CALL_WAYS;
+            ways[k].words = lang.jit_bind(v, proto(f), pc as usize);
+            k
+        }
+    };
+    let c = &mut ways[way];
     *scratch = c as *mut super::CallCell<L> as usize;
     c.key = 0;
-    c.words = lang.jit_bind(v, proto(f), pc as usize);
     c.pin = v.clone();
     c.closure = cl;
-    let e = lang.jit_call_epoch();
-    c.epoch = if e.is_null() { 0 } else { *e };
+    c.epoch = epoch;
     // Pointer-wide: on 32-bit hosts the payload's upper half is padding.
     c.key = *((v as *const L::Value as *const u8).add(crate::value::VALUE_LAYOUT.payload_offset) as *const usize) as u64;
     cl as *const u8

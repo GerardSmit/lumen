@@ -387,18 +387,46 @@ impl PackFns {
 pub struct ElemSpec {
     /// `get(fb, obj, index, miss)`: `obj` the address of the indexed value (any tag), `index` an
     /// `F64`; returns the element's word in the encoding `words` (borrowed: nothing retained).
-    pub get: for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, lumen_codegen::Value, lumen_codegen::Value, lumen_codegen::Block) -> lumen_codegen::Value,
+    pub get: ElemGetFn,
     /// `set_num(fb, obj, index, n, miss)`: overwrite the element with the number `n` (`F64`).
-    pub set_num: Option<
-        for<'f> fn(
-            &mut lumen_codegen::FunctionBuilder<'f>,
-            lumen_codegen::Value,
-            lumen_codegen::Value,
-            lumen_codegen::Value,
-            lumen_codegen::Block,
-        ),
-    >,
+    pub set_num: Option<ElemSetFn>,
+    /// `get` for code that runs in this process only: it may embed addresses of the running
+    /// process's memory (for example a table of element views). Used instead of `get` unless
+    /// the code is compiled ahead of time.
+    pub get_native: Option<ElemGetFn>,
+    /// `set_num` for code that runs in this process only (see `get_native`).
+    pub set_num_native: Option<ElemSetFn>,
     pub words: PackFns,
+}
+
+/// An emitter of [`ElemSpec::get`].
+pub type ElemGetFn = for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, lumen_codegen::Value, lumen_codegen::Value, lumen_codegen::Block) -> lumen_codegen::Value;
+
+/// An emitter of [`ElemSpec::set_num`].
+pub type ElemSetFn = for<'f> fn(
+    &mut lumen_codegen::FunctionBuilder<'f>,
+    lumen_codegen::Value,
+    lumen_codegen::Value,
+    lumen_codegen::Value,
+    lumen_codegen::Block,
+);
+
+impl ElemSpec {
+    /// The read emitter for code compiled ahead of time (`aot`) or for this process.
+    pub fn get_fn(&self, aot: bool) -> ElemGetFn {
+        match self.get_native {
+            Some(native) if !aot => native,
+            _ => self.get,
+        }
+    }
+
+    /// The store emitter for code compiled ahead of time (`aot`) or for this process.
+    pub fn set_num_fn(&self, aot: bool) -> Option<ElemSetFn> {
+        match self.set_num_native {
+            Some(native) if !aot => Some(native),
+            _ => self.set_num,
+        }
+    }
 }
 
 /// Field access (`GetField` / `SetField`) a language emits as IR from the site's inline cache
@@ -467,20 +495,23 @@ pub type SlotFn<I> = for<'f> fn(
 /// `SetField` stores a language emits from the site's cache cells (`cells`: the site's
 /// [`IC_WAYS`](crate::bytecode::IC_WAYS) consecutive cells), into `obj` (the address of the
 /// receiver value, any tag). Every guard branches to `miss`, nothing is written before the last,
-/// and an emitter returns `false`, emitting nothing, when the cells hold nothing it can store
-/// through. Between `num` and `create` a store of any value over an existing field goes through
-/// `Lang::JIT_SLOT_FIELD`'s `set` (a [`SlotSpec`]).
+/// and an emitter that finds nothing in the cells it can store through emits nothing and returns
+/// `None` or `false`. Between a store through `plain_ref` and `create` a store of any value over
+/// an existing field goes through `Lang::JIT_SLOT_FIELD`'s `set` (a [`SlotSpec`]).
 #[derive(Clone, Copy)]
 pub struct FieldSet<I: 'static> {
-    /// `num(fb, cells, obj, n, miss)`: overwrite the existing field with number `n` (`F64`)
-    /// when its old value needs no release.
-    pub num: for<'f> fn(
+    /// `plain_ref(fb, cells, obj, miss)`: where an existing field whose value needs no release
+    /// is held, for `plain_put`; emits reads only. While nothing but `plain_put` writes, the
+    /// address stays good and is the field of no other key constant and no element.
+    pub plain_ref: for<'f> fn(
         &mut lumen_codegen::FunctionBuilder<'f>,
         *const std::cell::Cell<I>,
         lumen_codegen::Value,
-        lumen_codegen::Value,
         lumen_codegen::Block,
-    ) -> bool,
+    ) -> Option<lumen_codegen::Value>,
+    /// `plain_put(fb, at, word)`: overwrite the field `plain_ref` found with `word` (encoding
+    /// [`IcFieldSpec::words`]), a value that needs no release either.
+    pub plain_put: for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, lumen_codegen::Value, lumen_codegen::Value),
     /// `create(fb, cells, obj, word, miss)`: add the field as the cells' creation states
     /// record, holding `word` (encoding [`IcFieldSpec::words`]; its reference moves in).
     pub create: for<'f> fn(
@@ -515,8 +546,9 @@ pub struct CallCell<L: Lang> {
     pub(super) closure: *const super::Closure<L>,
     /// `*Lang::jit_call_epoch()` when the cell was bound.
     pub(super) epoch: u32,
-    /// In a site's first way: binds of the site so far; past [`CALL_REBINDS`] its ways stay
-    /// as they are (a megamorphic site resolves the other callees each call).
+    /// In a site's first way: binds of the site so far; past [`CALL_REBINDS`] a way only moves
+    /// on to another closure of its prototype (a megamorphic site resolves the other callees
+    /// each call). In the second: the way to look at first for such a move.
     pub(super) rebinds: u32,
     pub(super) words: [u64; CALL_WORDS],
     pub(super) pin: L::Value,
@@ -845,8 +877,9 @@ pub enum ExtJit {
     State { writes: Option<(u8, u8)> },
     /// [`ExtJit::Leaf`] for an op that may branch: `leaf` returns 0 having done the op and
     /// continuing, 2 having done it and taking the branch; when it declines, the op runs like
-    /// `Call { writes, branch: Some(branch) }`.
-    LeafBranch { writes: Option<(u8, u8)>, leaf: ExtLeaf, branch: usize },
+    /// `Call { writes, branch: Some(branch) }`. The op does nothing and continues when a
+    /// register of `idle` holds a number.
+    LeafBranch { writes: Option<(u8, u8)>, leaf: ExtLeaf, branch: usize, idle: Option<(u8, u8)> },
     /// [`ExtJit::Leaf`] whose result the language can also read inline from its own caches
     /// (see [`ExtRead`]): the inline read first, then the leaf, then the helper.
     LeafRead { writes: Option<(u8, u8)>, leaf: ExtLeaf, read: ExtRead },
@@ -1192,6 +1225,8 @@ pub struct ProtoJit {
     num_regs: Cell<[u64; 4]>,
     /// Registers that stay boxed (their entry guards failed).
     widen_regs: Cell<[u64; 4]>,
+    /// Registers that held a denied tag when a loop was entered: their checked moves check.
+    hole_regs: Cell<[u64; 4]>,
     /// Pcs that left native code `DEOPT_LIMIT` times without a speculation to widen there (a
     /// helper that deopts, an op native code does not run): their loops stay interpreted, so a
     /// loop does not pay a native entry and exit per iteration.
@@ -1266,6 +1301,7 @@ impl ProtoJit {
             num_pcs: self.num_pcs.borrow().clone(),
             num_regs: self.num_regs.get(),
             widen_regs: self.widen_regs.get(),
+            hole_regs: self.hole_regs.get(),
             exit_pcs: self.exit_pcs.borrow().clone(),
             loose_pcs: self.loose_pcs.borrow().clone(),
             plain: Vec::new(),
@@ -1938,6 +1974,16 @@ fn entry_failed<L: Lang>(th: &Thread<L>, p: &Proto<L>, native: &Native, entry: u
             set[r as usize / 64] |= 1 << (r % 64);
             any = true;
         }
+    }
+    if !any {
+        let mut holes = p.jit.hole_regs.get();
+        for (r, deny) in analyze::checked_regs(p) {
+            if th.stack.get(base + r as usize).is_some_and(|v| analyze::denied::<L>(v, deny)) {
+                holes[r as usize / 64] |= 1 << (r % 64);
+                any = true;
+            }
+        }
+        p.jit.hole_regs.set(holes);
     }
     if !any {
         // An integer outside the bounds its guard checks.

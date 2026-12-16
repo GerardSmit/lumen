@@ -679,6 +679,23 @@ pub trait Lang: Sized + 'static {
         Self::ext_fast(insn, regs, consts)
     }
 
+    /// The interpreter offers extension instructions to [`Lang::ext_leaf`] after the fast hooks
+    /// above and before [`Lang::ext`].
+    const EXT_LEAF: bool = false;
+    /// Run extension instruction `insn` (at `pc` of `p`) when that needs no frame bookkeeping:
+    /// `true` when it did the op and continues at the next instruction, `false` to decline having
+    /// changed nothing (`Lang::ext` runs). It may write registers and language state, but never
+    /// throws, runs guest code, moves the stack or suspends.
+    ///
+    /// # Safety
+    /// `regs` is the innermost frame's register 0; the operands of `insn` index it in bounds
+    /// only as far as the language's own encoding guarantees.
+    #[inline(always)]
+    unsafe fn ext_leaf(&mut self, p: &Proto<Self>, pc: usize, insn: &Insn, regs: *mut Self::Value) -> bool {
+        let _ = (p, pc, insn, regs);
+        false
+    }
+
     /// A non-reentrant extension needing mutable language state, e.g. a
     /// thread-local temporary arena. Called on a fast-path miss before the
     /// interpreter or JIT saves the frame for a full extension call.
@@ -884,6 +901,12 @@ pub trait Lang: Sized + 'static {
     fn jit_bind(&mut self, callee: &Self::Value, caller: &Proto<Self>, pc: usize) -> [u64; CALL_WORDS] {
         let _ = (callee, caller, pc);
         [0; CALL_WORDS]
+    }
+    /// [`Lang::jit_bind`] for a `callee` whose closure shares its prototype with the one `words`
+    /// were bound to at this site.
+    #[inline]
+    fn jit_rebind(&mut self, callee: &Self::Value, words: &mut [u64; CALL_WORDS], caller: &Proto<Self>, pc: usize) {
+        *words = self.jit_bind(callee, caller, pc);
     }
     /// The address of a counter the language bumps whenever a value [`Lang::callee`] resolved
     /// to a closure may no longer do so (or to another one); null when that never happens.

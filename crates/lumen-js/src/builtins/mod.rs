@@ -8290,6 +8290,25 @@ fn find_str(h: &str, n: &str) -> Option<usize> {
     (0..=last).find(|&k| h[k] == first && &h[k + 1..k + n.len()] == rest)
 }
 
+/// The ASCII string `s` in one case. A short one is converted on the stack and copied once into
+/// the result, with no intermediate `String`.
+fn ascii_case_value(s: &str, upper: bool) -> Value {
+    const SMALL: usize = 128;
+    if s.len() > SMALL {
+        return Value::from_string(lumen_common::scan::ascii_case(s, upper));
+    }
+    let mut buf = [0u8; SMALL];
+    let out = &mut buf[..s.len()];
+    out.copy_from_slice(s.as_bytes());
+    if upper {
+        out.make_ascii_uppercase();
+    } else {
+        out.make_ascii_lowercase();
+    }
+    // SAFETY: `s` is ASCII and the conversion keeps it so.
+    Value::Str(crate::lstr::LStr::from(unsafe { std::str::from_utf8_unchecked(out) }))
+}
+
 fn str_fast_this(k: StrFast, this: &Value, args: &[Value]) -> Option<Value> {
     match this {
         Value::Str(s) => str_fast(k, s, args),
@@ -8384,14 +8403,14 @@ pub(crate) fn str_fast(k: StrFast, s: &crate::lstr::LStr, args: &[Value]) -> Opt
         }
         StrFast::ToUpperCase => {
             if s.bytes().any(|b| b.is_ascii_lowercase()) {
-                Value::from_string(lumen_common::scan::ascii_case(s, true))
+                ascii_case_value(s, true)
             } else {
                 Value::Str(s.clone())
             }
         }
         StrFast::ToLowerCase => {
             if s.bytes().any(|b| b.is_ascii_uppercase()) {
-                Value::from_string(lumen_common::scan::ascii_case(s, false))
+                ascii_case_value(s, false)
             } else {
                 Value::Str(s.clone())
             }

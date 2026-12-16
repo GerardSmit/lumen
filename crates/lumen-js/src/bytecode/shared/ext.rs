@@ -16,6 +16,15 @@ pub(super) fn run(l: &mut JsLang, th: &mut JsThread, cx: ExtCtx<'_, JsLang>) -> 
     match cx.insn.opcode() {
         ext::NEW_PREP => new_prep(l, th, &cx),
         ext::APPLY_PREP => apply_prep(l, th, &cx),
+        ext::APPEND_PROP => {
+            let Op::AppendProp(n, _) = chunk.ops[cx.insn.aux as usize] else { unreachable!("not an AppendProp") };
+            let regs = th.slots_mut(base + a, 3);
+            if append_in_place(&mut l.0, &chunk.names[n as usize], regs) {
+                Ok(ExtFlow::Jump(cx.insn.aux2 as usize))
+            } else {
+                Ok(ExtFlow::Next)
+            }
+        }
         ext::LOAD_LOCAL => {
             let v = th.slot(base + b).clone();
             if matches!(v, Value::Empty) {
@@ -156,6 +165,43 @@ pub(super) unsafe extern "C" fn apply_leaf(_lang: *mut u8, proto: *const u8, pc:
     u32::from(!apply_forward(regs, at, s as usize, base, chunk.n_params - base))
 }
 
+/// `ext::APPEND_PROP` on `[obj, old, rhs]`: append the string `rhs` to the property `name` of
+/// `obj` in place when `old` is the string it holds. Whether it did, the registers then spent;
+/// when not, they are as they were.
+fn append_in_place(i: &mut crate::interpreter::Interp, name: &str, regs: &mut [Value]) -> bool {
+    let [obj, old, rhs] = regs else { return false };
+    let (Value::Obj(o), Value::Str(x)) = (&*obj, &*rhs) else { return false };
+    if !matches!(old, Value::Str(_)) {
+        return false;
+    }
+    match i.append_prop_fast(o, name, std::mem::take(old), x) {
+        Ok(()) => {
+            *obj = Value::Undefined;
+            *rhs = Value::Undefined;
+            true
+        }
+        Err(back) => {
+            *old = back;
+            false
+        }
+    }
+}
+
+/// `ExtJit::LeafBranch` of `ext::APPEND_PROP`: [`append_in_place`], which never needs the
+/// helper.
+pub(super) unsafe extern "C" fn append_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
+    let i = &mut (*(lang as *mut JsLang)).0;
+    let p = &*(proto as *const lumen_vm::bytecode::Proto<JsLang>);
+    let at = lumen_vm::bytecode::insn::a_of(p.code[pc as usize]);
+    let Op::AppendProp(n, _) = p.data.chunk().ops[p.code[pc as usize + 1] as usize] else { return 1 };
+    let regs = std::slice::from_raw_parts_mut((regs as *mut Value).add(at), 3);
+    if append_in_place(i, &p.data.chunk().names[n as usize], regs) {
+        2
+    } else {
+        0
+    }
+}
+
 /// Whether `new callee(args)` is this realm's `new Array(..)` making the array of its arguments:
 /// not the one-Number form, which sets a length and may throw. Its prototype is always
 /// `%Array.prototype%` (`Array.prototype` is not writable).
@@ -189,7 +235,7 @@ pub(super) unsafe extern "C" fn new_leaf(lang: *mut u8, proto: *const u8, pc: u3
     if let Some((plan, proto)) = ctor_plan::planned(i, callee, callee) {
         i.gc_tick = tick;
         i.cur_site = SITE_PC | p.code[pc as usize + 1];
-        let v = plan.instantiate(proto, std::slice::from_raw_parts(regs.add(1), argc));
+        let v = plan.instantiate_taking(proto, std::slice::from_raw_parts_mut(regs.add(1), argc));
         for k in 1..=argc {
             *regs.add(k) = Value::Undefined;
         }
@@ -217,7 +263,6 @@ pub(super) unsafe extern "C" fn new_leaf(lang: *mut u8, proto: *const u8, pc: u3
 /// `ExtStore::leaf` of `ext::STORE_NAME`: a free-name write that hits the chunk's name cache (a
 /// live mutable binding, or a writable data property of the global object); anything else
 /// declines with the value still in its register.
-#[cfg(feature = "jit")]
 pub(super) unsafe extern "C" fn store_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
     let l = &*(lang as *const JsLang);
     let p = &*(proto as *const lumen_vm::bytecode::Proto<JsLang>);
@@ -278,6 +323,54 @@ fn names(l: &mut JsLang, th: &mut JsThread, cx: &ExtCtx<'_, JsLang>) -> Result<E
     }
 }
 
+/// `IterStepL` on an encoded for-of state (see `iter_fast`), straight into the stack registers:
+/// `[value, true]`, or `[undefined, false]` once done. `false`: not an encoded state, or one
+/// that just materialized; the op then runs the protocol.
+fn iter_step_direct(l: &mut JsLang, th: &mut JsThread, cx: &ExtCtx<'_, JsLang>, is: u16, nx: u16) -> bool {
+    let data = &cx.proto.data;
+    let at = cx.insn.a() - data.s0 as usize;
+    let regs = th.slots_mut(cx.base, cx.proto.max_stack as usize);
+    let (slots, rest) = regs.split_at_mut(data.chunk().n_slots);
+    let Some(step) = crate::bytecode::iter_fast::step_slots(&l.0, slots, is, nx) else {
+        return false;
+    };
+    let sregs = &mut rest[1..];
+    match step {
+        Some(v) => {
+            sregs[at] = v;
+            sregs[at + 1] = Value::Bool(true);
+        }
+        None => {
+            sregs[at] = Value::Undefined;
+            sregs[at + 1] = Value::Bool(false);
+        }
+    }
+    true
+}
+
+/// `DestructureArr(n)` of a pristine Array, its elements written over the operand in the stack
+/// registers. `false`: nothing was touched, the op runs whole.
+fn destructure_direct(l: &mut JsLang, th: &mut JsThread, cx: &ExtCtx<'_, JsLang>, n: u16) -> bool {
+    let data = &cx.proto.data;
+    let at = cx.insn.a() - data.s0 as usize;
+    let regs = th.slots_mut(cx.base, cx.proto.max_stack as usize);
+    let (_, rest) = regs.split_at_mut(data.chunk().n_slots);
+    let sregs = &mut rest[1..];
+    if at + n as usize > sregs.len() {
+        return false;
+    }
+    let input = std::mem::take(&mut sregs[at]);
+    let mut k = 0;
+    let ok = crate::bytecode::array_destructure::try_dense(&l.0, &input, n, |x| {
+        sregs[at + k] = x;
+        k += 1;
+    });
+    if !ok {
+        sregs[at] = input;
+    }
+    ok
+}
+
 /// Run the JS op at the instruction's aux pc on the JS interpreter (one step), its operands
 /// the stack registers `R(A..A+B)`.
 #[inline(never)]
@@ -288,6 +381,11 @@ fn generic(l: &mut JsLang, th: &mut JsThread, cx: &ExtCtx<'_, JsLang>) -> Result
     let (a, pops) = (cx.insn.a(), cx.insn.b());
     let ns = chunk.n_slots;
     let s0 = data.s0 as usize;
+    match chunk.ops[jpc] {
+        Op::IterStepL(is, nx) if iter_step_direct(l, th, cx, is, nx) => return Ok(ExtFlow::Next),
+        Op::DestructureArr(n) if destructure_direct(l, th, cx, n) => return Ok(ExtFlow::Next),
+        _ => {}
+    }
     // `Env::clone`, not `.clone()`: the frame's field is a `ManuallyDrop`, whose clone would
     // never release its count.
     let env = crate::interpreter::Env::clone(&l.0.vm_shared.frames.last().expect("a JS frame runs").env);

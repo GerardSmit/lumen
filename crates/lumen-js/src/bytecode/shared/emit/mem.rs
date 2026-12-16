@@ -38,6 +38,12 @@ pub(super) const STR: AliasClass = AliasClass(19);
 pub(super) const ICS: AliasClass = AliasClass(20);
 /// Environments.
 pub(super) const SCOPE: AliasClass = AliasClass(21);
+/// Entries of the typed-array element window (`builtins::typedarray`).
+pub(super) const TAW: AliasClass = AliasClass(22);
+/// Header fields of a typed array's byte store.
+pub(super) const TST: AliasClass = AliasClass(23);
+/// The bytes of typed arrays; outside `HEAP`, nothing else lives there.
+pub(super) const TAB: AliasClass = AliasClass(24);
 
 const _: () = {
     assert!(
@@ -71,4 +77,16 @@ pub(super) fn scope() -> MemFlags {
 
 pub(super) fn rc() -> MemFlags {
     MemFlags::new(RC)
+}
+
+pub(super) fn taw() -> MemFlags {
+    MemFlags::new(TAW)
+}
+
+pub(super) fn tst() -> MemFlags {
+    MemFlags::new(TST)
+}
+
+pub(super) fn tab() -> MemFlags {
+    MemFlags::new(TAB)
 }

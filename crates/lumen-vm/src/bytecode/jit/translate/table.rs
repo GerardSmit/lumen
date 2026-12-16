@@ -878,7 +878,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         let join = self.fb.create_block();
         let idx = self.num_or(c, slow);
         let obj = self.slot_addr(b);
-        let w = (es.get)(&mut self.fb, obj, idx, slow);
+        let get = es.get_fn(self.aot);
+        let w = get(&mut self.fb, obj, idx, slow);
         self.finish_word(pc, insn, a, w, es.words, slow, join)
     }
 
@@ -971,10 +972,13 @@ impl<L: Lang> Tr<'_, '_, L> {
         if matches!(kind, Kind::Num | Kind::Boxed) {
             let miss = self.fb.create_block();
             let n = self.num_or(a, miss);
-            if (set.num)(&mut self.fb, cells, obj, n, miss) {
-                self.fb.jump(join, &[]);
-            } else {
-                self.fb.jump(miss, &[]);
+            match (set.plain_ref)(&mut self.fb, cells, obj, miss) {
+                Some(at) => {
+                    let w = self.num_word_of(fs.words.layout, n);
+                    (set.plain_put)(&mut self.fb, at, w);
+                    self.fb.jump(join, &[]);
+                }
+                None => self.fb.jump(miss, &[]),
             }
             self.fb.switch_to_block(miss);
         }
@@ -1181,7 +1185,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.binary(BinaryOp::Bor, tagw, p)
     }
 
-    fn num_word_of(&mut self, lay: PackLayoutInfo, v: V) -> V {
+    pub(super) fn num_word_of(&mut self, lay: PackLayoutInfo, v: V) -> V {
         let bits = self.fb.convert(ConvOp::Bitcast, Type::I64, v);
         let ord = self.fb.fcmp(FloatCC::Eq, v, v);
         let canon = self.i64c(lay.canon_nan as i64);
@@ -1191,7 +1195,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// `SetIndex a, b, c` of a number through the language's element emitter.
     pub(super) fn set_index_elem(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
         let es = L::JIT_ELEM.ok_or("no elem spec")?;
-        let set = es.set_num.ok_or("no elem store")?;
+        let set = es.set_num_fn(self.aot).ok_or("no elem store")?;
         let (a, b, c) = (insn.a(), insn.b(), insn.c());
         let slow = self.fb.create_block();
         let join = self.fb.create_block();

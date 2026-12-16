@@ -1002,6 +1002,9 @@ pub struct Interp {
         crate::value::WeakGc,
         Rc<crate::bytecode::ctor_plan::CtorPlan>,
     )>,
+    /// Direct-mapped cache of resolved `new F(..)` constructions, keyed by the constructor's
+    /// address (see [`crate::bytecode::ctor_plan::NewEntry`]).
+    pub(crate) new_cache: Vec<Option<crate::bytecode::ctor_plan::NewEntry>>,
     /// The global `eval` function object, so a *direct* eval call (`eval(src)` by that name) can be
     /// distinguished from an indirect one and run in the caller's scope.
     pub(crate) eval_fn: Option<Gc>,
@@ -1106,6 +1109,8 @@ pub struct Interp {
     /// Recently read `typed_arrays` entries, for repeated lookups of the same views (native
     /// byte-slice arguments). Cleared whenever an existing entry changes or a sweep may free a key.
     ta_cache: [std::cell::Cell<(usize, TaInfo)>; 2],
+    /// Clears the element window (`builtins::typedarray::win_get`) with this interpreter.
+    _ta_win: crate::builtins::typedarray::WinGuard,
     /// Object pointers of async generator instances (the AsyncGenerator brand).
     pub(crate) async_gens: std::collections::HashSet<usize>,
     /// The global environment's [[VarNames]]: names declared by `var`/function in global code, for
@@ -2040,6 +2045,7 @@ impl Interp {
             class_info: Default::default(),
             ctor_plans: Default::default(),
             plan_cache: None,
+            new_cache: (0..crate::bytecode::ctor_plan::NEW_CACHE_SIZE).map(|_| None).collect(),
             eval_fn: None,
             eval_realm_fns: Default::default(),
             elems_protector: std::cell::Cell::new((0, false)),
@@ -2104,6 +2110,7 @@ impl Interp {
             agent: None,
             typed_arrays: Default::default(),
             ta_cache: Default::default(),
+            _ta_win: Default::default(),
             async_gens: std::collections::HashSet::new(),
             global_var_names: std::collections::HashSet::new(),
             gc_pins: Default::default(),
@@ -4085,6 +4092,9 @@ impl Interp {
         // (See `fast_get_str`.)
         crate::eval::array_index(n)?;
         if !o.borrow().ic_plain.get() {
+            if let Some(v) = crate::builtins::typedarray::win_get(o, n as usize) {
+                return Some(v);
+            }
             // A split view reads its own elements without touching the property map (a miss
             // past its length takes the generic path: the prototype chain).
             if let Some(v) = crate::split_view::fast_get(o, n as usize) {
@@ -4134,7 +4144,12 @@ impl Interp {
     /// `ta[idx]` for an integer index on a Number-kind TypedArray (IntegerIndexedElementGet:
     /// an invalid index reads `undefined` — never the prototype chain).
     #[inline(never)]
-    pub(crate) fn fast_ta_get(&self, o: &Gc, idx: usize) -> Option<Value> {
+    pub(crate) fn fast_ta_get(&mut self, o: &Gc, idx: usize) -> Option<Value> {
+        if crate::builtins::typedarray::win_fill(self, o) {
+            if let Some(v) = crate::builtins::typedarray::win_get(o, idx) {
+                return Some(v);
+            }
+        }
         let (info, len, store) = self.ta_fast_view(o)?;
         if idx >= len {
             return Some(Value::Undefined);
@@ -4154,6 +4169,10 @@ impl Interp {
         let Value::Num(n) = v else {
             return Err(v);
         };
+        let win = crate::builtins::typedarray::win_set;
+        if win(o, idx, n) || (crate::builtins::typedarray::win_fill(self, o) && win(o, idx, n)) {
+            return Ok(());
+        }
         let Some((info, len, store)) = self.ta_fast_view(o) else {
             return Err(v);
         };
@@ -4337,6 +4356,78 @@ impl Interp {
         }
         let p = hb.props.entry_at(st.slot as usize)?;
         (!p.accessor()).then(|| p.value())
+    }
+
+    /// [`Interp::ic_data_hit`] for a primitive string receiver: a data property of
+    /// `String.prototype` itself (the state [`Interp::get_prop_ic`] caches for `"x".method`).
+    /// `length` is the string's own and never read from the prototype.
+    #[inline(always)]
+    pub(crate) fn ic_string_proto_hit(
+        &self,
+        name: &str,
+        cache: &std::cell::Cell<crate::bytecode::IcState>,
+    ) -> Option<Value> {
+        let st = cache.get();
+        if st.depth != 0 || name == "length" {
+            return None;
+        }
+        let b = self.string_proto.borrow();
+        if !matches!(b.exotic, Exotic::None | Exotic::StrWrap)
+            || !b.ic_plain.get()
+            || b.props.shape() != st.recv_shape
+        {
+            return None;
+        }
+        let p = b.props.entry_at(st.slot as usize)?;
+        (!p.accessor()).then(|| p.value())
+    }
+
+    /// The most common store, inlined ahead of [`Interp::try_ic_set`]: an own writable data
+    /// property found by the site's first way. A hit needs no property name (which costs a
+    /// walk to the frame's chunk); anything else answers `false` and `try_ic_set` decides.
+    #[inline(always)]
+    pub(crate) fn ic_set_hit(o: &Gc, v: &Value, cache: &std::cell::Cell<crate::bytecode::IcState>) -> bool {
+        let st = cache.get();
+        if st.depth != 0 {
+            return false;
+        }
+        let mut b = o.borrow_mut();
+        if !b.ic_plain.get() || !matches!(b.exotic, Exotic::None) || b.props.shape() != st.recv_shape {
+            return false;
+        }
+        match b.props.entry_at_mut(st.slot as usize) {
+            Some(p) if !p.accessor() && p.writable() => {
+                p.set_value(v.clone());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// `o[n]` read for an own dense element of a plain array or object under one borrow, ahead
+    /// of [`Interp::fast_get_elem`]; `None` means "ask `fast_get_elem`".
+    #[inline(always)]
+    pub(crate) fn elem_hit(&self, o: &Gc, n: f64) -> Option<Value> {
+        if !self.module_ns.is_empty() || !self.deferred_ns.is_empty() {
+            return None;
+        }
+        let idx = crate::eval::array_index(n)?;
+        let b = o.borrow();
+        if !b.ic_plain.get() {
+            drop(b);
+            return crate::builtins::typedarray::win_get(o, idx as usize);
+        }
+        if !matches!(b.exotic, Exotic::Array | Exotic::None) {
+            return None;
+        }
+        if let Some(f) = b.props.mirror_get(idx) {
+            return Some(Value::Num(f));
+        }
+        let p = b.props.get_index(idx)?;
+        if p.accessor() {
+            return None;
+        }
+        Some(p.value())
     }
 
     /// `obj.name` read with a per-site inline cache (bytecode `GetProp`/`GetMethod`). The cache
@@ -6304,6 +6395,7 @@ impl Interp {
         for slot in &self.ta_cache {
             slot.set(Default::default());
         }
+        crate::builtins::typedarray::win_clear();
     }
 
     pub(crate) fn ta_len(&self, info: &TaInfo) -> Option<usize> {

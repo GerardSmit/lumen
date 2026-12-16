@@ -493,13 +493,30 @@ pub unsafe fn call_closure<L: Lang>(
     c: *const Closure<L>,
     args: impl ExactSizeIterator<Item = L::Value>,
 ) -> Result<Rets, L::Value> {
-    let at = th.call_base();
     let nargs = args.len();
+    call_closure_with(lang, th, c, nargs, |win| {
+        for (w, a) in win.iter_mut().zip(args) {
+            *w = a;
+        }
+    })
+}
+
+/// [`call_closure`] with the `nargs` arguments written in place: `fill` gets the argument
+/// window, every element of which holds the default value.
+///
+/// # Safety
+/// `c` stays alive and unmoved until the call returns.
+pub unsafe fn call_closure_with<L: Lang>(
+    lang: &mut L,
+    th: &mut Thread<L>,
+    c: *const Closure<L>,
+    nargs: usize,
+    fill: impl FnOnce(&mut [L::Value]),
+) -> Result<Rets, L::Value> {
+    let at = th.call_base();
     th.ensure(at + 1 + nargs);
     th.stack[at] = Default::default();
-    for (i, a) in args.enumerate().take(nargs) {
-        th.stack[at + 1 + i] = a;
-    }
+    fill(&mut th.stack[at + 1..at + 1 + nargs]);
     th.top = at + 1 + nargs;
     let floor = th.floor;
     let r = (|| {

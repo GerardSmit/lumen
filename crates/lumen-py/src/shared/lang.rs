@@ -266,6 +266,7 @@ impl Lang for Interp {
                 writes: Some((a.min(b), a.abs_diff(b) + 1)),
                 leaf: super::leaf::for_iter_leaf,
                 branch: insn.aux as usize,
+                idle: None,
             },
             BUILD_TUPLE | BUILD_LIST | BUILD_SET | BUILD_STRING | BUILD_SLICE => ExtJit::Call {
                 writes: Some((a, b.max(1))),

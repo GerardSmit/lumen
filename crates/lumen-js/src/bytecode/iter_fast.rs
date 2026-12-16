@@ -30,7 +30,7 @@ use std::cell::{Cell, RefCell};
 
 use crate::builtins::collection_data::CollectionKind;
 use crate::interpreter::{Abrupt, Interp};
-use crate::value::{proto_epoch, Exotic, Gc, Value};
+use crate::value::{proto_epoch, Callable, Exotic, Gc, Value};
 
 /// Iteration kinds (the `__ai_kind` / `__ci_kind` codes).
 const VALUES: u8 = 0;
@@ -154,6 +154,13 @@ pub(crate) fn array_ok(i: &Interp, o: &Gc) -> bool {
         }
     }
     array_ok_slow(i, o, shape)
+}
+
+/// The protector for lazy split results (see `crate::split_view`): iterating `o` yields its
+/// pieces in order and runs no user code.
+#[inline]
+fn view_ok(i: &Interp, o: &Gc) -> bool {
+    crate::split_view::is_view(o) && i.pristine_view_iteration(o)
 }
 
 #[cold]
@@ -329,7 +336,7 @@ pub(crate) fn open(i: &Interp, v: &Value) -> Option<f64> {
     let Value::Obj(o) = v else {
         return None;
     };
-    if array_ok(i, o) {
+    if array_ok(i, o) || view_ok(i, o) {
         return Some(0.0);
     }
     match coll_ok(i, o)? {
@@ -518,6 +525,21 @@ fn step_encoded(i: &Interp, target: &Gc, idx: f64, kind: u8) -> Option<Option<(V
         super::array_iterator_step::note_success();
         return Some(Some((v, idx + 1.0)));
     }
+    if b.exotic == Exotic::SplitView {
+        let Callable::SplitView(view) = &b.call else {
+            return None;
+        };
+        if idx >= view.len() as f64 {
+            return Some(None);
+        }
+        let v = Value::Str(view.piece(idx as usize));
+        let v = match kind {
+            VALUES => v,
+            1 => Value::Num(idx),
+            _ => i.make_array(vec![Value::Num(idx), v]),
+        };
+        return Some(Some((v, idx + 1.0)));
+    }
     let data = i.map_data.get(&(Gc::as_ptr(target) as usize))?;
     let mut cur = idx as u64;
     match data.next(&mut cur) {
@@ -543,7 +565,7 @@ pub(crate) fn materialize(i: &Interp, it: &mut Value, nx: &mut Value) {
     let Value::Obj(target) = nx.clone() else {
         return;
     };
-    let is_array = matches!(target.borrow().exotic, Exotic::Array);
+    let is_array = target.borrow().exotic.is_array();
     if is_array {
         let (idx, kind) = if f == DONE { (0.0, VALUES) } else { decode(f) };
         let obj = crate::builtins::make_array_iterator_pub(
@@ -638,7 +660,7 @@ pub(crate) fn close_pair_is_noop(i: &Interp, it: &mut Value, nx: &mut Value) -> 
         return true;
     }
     let absent = match &*nx {
-        Value::Obj(t) if matches!(t.borrow().exotic, Exotic::Array) => i.array_iter_return_absent(),
+        Value::Obj(t) if t.borrow().exotic.is_array() => i.array_iter_return_absent(),
         Value::Obj(t) => {
             let set = i
                 .map_data

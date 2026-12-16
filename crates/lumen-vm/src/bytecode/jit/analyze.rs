@@ -769,6 +769,11 @@ pub(crate) fn uses<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> RegSet {
     use_kill(p, insn, n).0
 }
 
+/// Whether an [`ExtJit::LeafBranch`] with this `idle` is known to do nothing.
+pub(super) fn idles(idle: Option<(u8, u8)>, kinds: &[Kind]) -> bool {
+    idle.is_some_and(|(x, y)| [x, y].iter().any(|&r| matches!(kinds.get(r as usize), Some(Kind::Num | Kind::Int))))
+}
+
 /// Register writes of an instruction with their kinds, given the current kinds.
 fn writes<L: Lang>(
     p: &Proto<L>,
@@ -786,6 +791,7 @@ fn writes<L: Lang>(
     let n = kinds.len();
     let Some(op) = insn.op() else {
         match L::jit_ext(insn) {
+            ExtJit::LeafBranch { idle, .. } if idles(idle, kinds) => {}
             ExtJit::Call {
                 writes: Some((first, count)),
                 ..
@@ -981,6 +987,8 @@ pub(crate) struct Assume<'a, V> {
     /// Registers that enter as numbers, whatever integers they hold (`JitSpec::num_ints`).
     pub num_regs: RegSet,
     pub widen_regs: RegSet,
+    /// Registers that may hold a denied tag at a loop entry (see [`Analysis::entry_holes`]).
+    pub hole_regs: RegSet,
     /// Guard operands of unknown kinds as numbers (`arith_numeric`).
     pub speculate: bool,
 }
@@ -1568,7 +1576,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: &Assume<'_,
         }
     }
 
-    let (move_init, entry_holes) = checked_moves_proven::<L>(p, &insns, &flows, &at, &reachable, &entry_ks, &defs, &live_in, &kin, n);
+    let (move_init, entry_holes) = checked_moves_proven::<L>(p, &insns, &flows, &at, &reachable, &entry_ks, &defs, &live_in, &kin, &assume.hole_regs, n);
 
     Ok(Analysis {
         move_init,
@@ -1590,6 +1598,21 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: &Assume<'_,
         entry_ints,
         int_consts,
     })
+}
+
+/// The registers `p`'s checked [`ExtJit::Move`]s read, with the tags each denies.
+pub(crate) fn checked_regs<L: Lang>(p: &Proto<L>) -> impl Iterator<Item = (u8, u64)> + '_ {
+    p.insns().filter(|(_, i)| i.op().is_none()).filter_map(|(_, i)| match L::jit_ext(&i) {
+        ExtJit::Move { src, deny, .. } if deny != 0 => Some((src, deny)),
+        _ => None,
+    })
+}
+
+/// Whether the tag of `v` is in `deny`.
+pub(crate) fn denied<L: Lang>(v: &L::Value, deny: u64) -> bool {
+    // SAFETY: every value starts with its tag byte (the layout contract).
+    let tag = unsafe { *(v as *const L::Value as *const u8) };
+    tag >= 64 || deny >> tag & 1 != 0
 }
 
 /// Forward dataflow over the native-reachable code finding the [`ExtJit::Move`]s (a language's
@@ -1615,19 +1638,16 @@ fn checked_moves_proven<L: Lang>(
     defs: &[RegSet],
     live_in: &[RegSet],
     kin: &[[RegSet; 3]],
+    hole_regs: &RegSet,
     n: usize,
 ) -> (Vec<bool>, Vec<Vec<(u8, u64)>>) {
     let count = insns.len();
     let mut deny = vec![0u64; n];
     let mut tracked = RegSet::default();
-    for (_, i) in insns {
-        if i.op().is_none() {
-            if let ExtJit::Move { src, deny: d, .. } = L::jit_ext(i) {
-                if d != 0 && (src as usize) < n {
-                    deny[src as usize] |= d;
-                    tracked.insert(src as usize);
-                }
-            }
+    for (src, d) in checked_regs(p) {
+        if (src as usize) < n {
+            deny[src as usize] |= d;
+            tracked.insert(src as usize);
         }
     }
     let mut proven = vec![false; count];
@@ -1638,9 +1658,7 @@ fn checked_moves_proven<L: Lang>(
     let deny_all = deny.iter().fold(0u64, |m, d| m | d);
     let const_denied = |k: usize| -> bool {
         let Some(v) = p.consts.get(k) else { return true };
-        // SAFETY: every value starts with its tag byte (the layout contract).
-        let tag = unsafe { *(v as *const L::Value as *const u8) };
-        tag >= 64 || deny_all >> tag & 1 != 0
+        denied::<L>(v, deny_all)
     };
     let step = |k: usize, m: &RegSet| -> RegSet {
         let i = &insns[k].1;
@@ -1698,7 +1716,7 @@ fn checked_moves_proven<L: Lang>(
         }
         let mut m = RegSet::default();
         for r in tracked.intersect(&live_in[ek]).iter() {
-            if e == 0 {
+            if e == 0 || hole_regs.contains(r) {
                 m.insert(r);
             } else if !kin[ek].iter().any(|s| s.contains(r)) {
                 entry_holes[e].push((r as u8, deny[r]));

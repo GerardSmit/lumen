@@ -36,10 +36,11 @@
 //! - `LStr`: pointer to a header with a `u32` UTF-8 byte length and a `u32` capacity whose top
 //!   bit is the all-ASCII hint (byte length == UTF-16 length only when it is set).
 //!
-//! Typed arrays are not handled by these emitters: their element kind, offset and length live
-//! in `Interp::typed_arrays` and their bytes in `Interp::array_buffers`, both hash maps keyed by
-//! object / buffer pointer, so nothing is reachable from the object itself. Typed arrays have
-//! `ic_plain` clear, so every emitter here misses on them.
+//! Typed arrays keep their element kind, offset and length in `Interp::typed_arrays` and their
+//! bytes in `Interp::array_buffers`, both hash maps keyed by object / buffer pointer, so nothing
+//! is reachable from the object itself. They have `ic_plain` clear, so every emitter here
+//! misses on them, except the typed-array element emitters at the end of this section, which
+//! look the view up in the element window (`builtins::typedarray`).
 
 use super::{PTR, PTR_MEM, TAG_OBJ, TAG_STR, VALUE_PAYLOAD};
 use crate::value::{
@@ -582,6 +583,325 @@ pub(crate) fn elem_set_num(
     fb.store_with(MemKind::I64, word, packed, 0, super::mem::val());
 }
 
+// ----- typed arrays ----------------------------------------------------------------------------
+//
+// Typed arrays are found through the element window (`builtins::typedarray::TaWin`): a
+// direct-mapped table at a fixed address per thread, filled by the interpreter's element paths.
+// The emitters below embed that address, so AOT code never uses them (`ElemSpec::get_native`).
+
+/// Offsets into a window entry and into the byte store it names.
+struct TaGeo {
+    entry_size: i64,
+    obj: i32,
+    store: i32,
+    off: i32,
+    end: i32,
+    len: i32,
+    code: i32,
+    s_ptr: i32,
+    s_len: i32,
+    s_borrow: i32,
+    s_lends: i32,
+    s_flags: i32,
+    blocked: i64,
+}
+
+fn ta_geo() -> Option<TaGeo> {
+    use crate::builtins::typedarray::TaWin;
+    use std::mem::{offset_of, size_of};
+    let s = lumen_common::buffer::NATIVE_LAYOUT;
+    let i = |x: usize| i32::try_from(x).ok();
+    Some(TaGeo {
+        entry_size: size_of::<TaWin>() as i64,
+        obj: i(offset_of!(TaWin, obj))?,
+        store: i(offset_of!(TaWin, store))?,
+        off: i(offset_of!(TaWin, off))?,
+        end: i(offset_of!(TaWin, end))?,
+        len: i(offset_of!(TaWin, len))?,
+        code: i(offset_of!(TaWin, code))?,
+        s_ptr: i(s.ptr)?,
+        s_len: i(s.len)?,
+        s_borrow: i(s.borrow)?,
+        s_lends: i(s.lends)?,
+        s_flags: i(s.flags)?,
+        blocked: s.write_blocked as i64,
+    })
+}
+
+/// The element kinds of the window in the order compiled code tests them (`win_code`): the
+/// code, the access, and how a number is converted for a store.
+#[derive(Clone, Copy)]
+enum TaElem {
+    U8,
+    F64,
+    I32,
+    I8,
+    U8Clamped,
+    I16,
+    U16,
+    U32,
+    F32,
+}
+
+const TA_ELEMS: [TaElem; 9] = [
+    TaElem::U8,
+    TaElem::F64,
+    TaElem::I32,
+    TaElem::I8,
+    TaElem::U8Clamped,
+    TaElem::I16,
+    TaElem::U16,
+    TaElem::U32,
+    TaElem::F32,
+];
+
+const _: () = {
+    assert!(crate::builtins::typedarray::TA_WIN_SLOTS.is_power_of_two());
+};
+
+impl TaElem {
+    fn size_shift(self) -> i64 {
+        match self {
+            TaElem::U8 | TaElem::I8 | TaElem::U8Clamped => 0,
+            TaElem::I16 | TaElem::U16 => 1,
+            TaElem::I32 | TaElem::U32 | TaElem::F32 => 2,
+            TaElem::F64 => 3,
+        }
+    }
+}
+
+/// Guard that the typed array in the value at `v` has a window entry the number `index` is
+/// inside, and that its store is long enough and not lent; returns `(entry, element number,
+/// store)`. Nothing is written.
+fn ta_entry(
+    fb: &mut FunctionBuilder,
+    g: &TaGeo,
+    v: IrValue,
+    index: IrValue,
+    miss: Block,
+) -> (IrValue, IrValue, IrValue) {
+    let tag = fb.load(MemKind::I32U8, v, 0);
+    let is_obj = cmp_imm(fb, IntCC::Eq, Type::I32, tag, TAG_OBJ as i64);
+    guard(fb, is_obj, miss);
+    let gc = fb.load(PTR_MEM, v, VALUE_PAYLOAD);
+    let i = index_ptr(fb, index, miss);
+    let a = bin_imm(fb, BinaryOp::Ushr, PTR, gc, 4);
+    let b = bin_imm(fb, BinaryOp::Ushr, PTR, gc, 8);
+    let h = fb.binary(BinaryOp::Bxor, a, b);
+    let h = bin_imm(
+        fb,
+        BinaryOp::Band,
+        PTR,
+        h,
+        crate::builtins::typedarray::TA_WIN_SLOTS as i64 - 1,
+    );
+    let base = fb.iconst(PTR, crate::builtins::typedarray::win_addr() as i64);
+    let entry = scaled(fb, base, h, g.entry_size);
+    let obj = fb.load_with(PTR_MEM, entry, g.obj, super::mem::taw());
+    let same = fb.icmp(IntCC::Eq, obj, gc);
+    guard(fb, same, miss);
+    let len = fb.load_with(PTR_MEM, entry, g.len, super::mem::taw());
+    let inb = fb.icmp(IntCC::Ult, i, len);
+    guard(fb, inb, miss);
+    let store = fb.load_with(PTR_MEM, entry, g.store, super::mem::taw());
+    let end = fb.load_with(PTR_MEM, entry, g.end, super::mem::taw());
+    let slen = fb.load_with(PTR_MEM, store, g.s_len, super::mem::tst());
+    let long = fb.icmp(IntCC::Uge, slen, end);
+    guard(fb, long, miss);
+    let lends = fb.load_with(MemKind::I32, store, g.s_lends, super::mem::tst());
+    let free = cmp_imm(fb, IntCC::Eq, Type::I32, lends, 0);
+    guard(fb, free, miss);
+    (entry, i, store)
+}
+
+/// The address of element `i` (a `PTR` element number) for the entry and store from
+/// [`ta_entry`], without the element size: the first byte of the view.
+fn ta_base(fb: &mut FunctionBuilder, g: &TaGeo, entry: IrValue, store: IrValue) -> IrValue {
+    let ptr = fb.load_with(PTR_MEM, store, g.s_ptr, super::mem::tst());
+    let off = fb.load_with(PTR_MEM, entry, g.off, super::mem::taw());
+    fb.binary(BinaryOp::Iadd, ptr, off)
+}
+
+/// Branch on the entry's element code: calls `arm` once per kind, in a block of its own, and
+/// leaves the builder where the arms rejoin (an arm falls through by returning; it must end its
+/// block with a jump to the `done` block it is given). The last kind needs no test.
+fn ta_dispatch(
+    fb: &mut FunctionBuilder,
+    g: &TaGeo,
+    entry: IrValue,
+    done: Block,
+    mut arm: impl FnMut(&mut FunctionBuilder, TaElem),
+) {
+    let code = fb.load_with(MemKind::I32U8, entry, g.code, super::mem::taw());
+    for (c, kind) in TA_ELEMS.iter().enumerate() {
+        if c + 1 == TA_ELEMS.len() {
+            arm(fb, *kind);
+            break;
+        }
+        let hit = fb.create_block();
+        let next = fb.create_block();
+        let is = cmp_imm(fb, IntCC::Eq, Type::I32, code, c as i64);
+        fb.brif(is, hit, &[], next, &[]);
+        fb.seal_block(hit);
+        fb.seal_block(next);
+        fb.switch_to_block(hit);
+        arm(fb, *kind);
+        fb.switch_to_block(next);
+    }
+    fb.seal_block(done);
+    fb.switch_to_block(done);
+}
+
+/// The NaN-boxed word of element `i` of the typed array at `v` (see [`ta_entry`]). Misses on
+/// anything the window does not hold, an index outside the view, a store that is lent or being
+/// written, or a non-number `index`.
+fn ta_get_word(
+    fb: &mut FunctionBuilder,
+    g: &TaGeo,
+    v: IrValue,
+    index: IrValue,
+    miss: Block,
+) -> IrValue {
+    let (entry, i, store) = ta_entry(fb, g, v, index, miss);
+    let borrow = fb.load_with(MemKind::I32, store, g.s_borrow, super::mem::tst());
+    let readable = cmp_imm(fb, IntCC::Sge, Type::I32, borrow, 0);
+    guard(fb, readable, miss);
+    let base = ta_base(fb, g, entry, store);
+    let done = fb.create_block();
+    let word = fb.append_block_param(done, Type::I64);
+    ta_dispatch(fb, g, entry, done, |fb, kind| {
+        let at = scaled(fb, base, i, 1i64 << kind.size_shift());
+        let flags = super::mem::tab();
+        let w = match kind {
+            TaElem::F64 => {
+                let f = fb.load_with(MemKind::F64, at, 0, flags);
+                num_word(fb, f)
+            }
+            TaElem::F32 => {
+                let f = fb.load_with(MemKind::F32, at, 0, flags);
+                let f = fb.convert(ConvOp::Promote, Type::F64, f);
+                num_word(fb, f)
+            }
+            TaElem::U32 => {
+                let x = fb.load_with(MemKind::I64U32, at, 0, flags);
+                let f = fb.convert(ConvOp::FromSint, Type::F64, x);
+                fb.convert(ConvOp::Bitcast, Type::I64, f)
+            }
+            _ => {
+                let k = match kind {
+                    TaElem::U8 | TaElem::U8Clamped => MemKind::I32U8,
+                    TaElem::I8 => MemKind::I32S8,
+                    TaElem::I16 => MemKind::I32S16,
+                    TaElem::U16 => MemKind::I32U16,
+                    _ => MemKind::I32,
+                };
+                let x = fb.load_with(k, at, 0, flags);
+                let f = fb.convert(ConvOp::FromSint, Type::F64, x);
+                fb.convert(ConvOp::Bitcast, Type::I64, f)
+            }
+        };
+        fb.jump(done, &[w]);
+    });
+    word
+}
+
+/// `v[index] = n` (n F64) for a typed array of the window: the number converted as the element
+/// kind does (`ToInt32` wrapping, clamping, rounding to single precision) and stored in place.
+/// Misses unless the store is quiet and writable (see `ByteStore::quiet_for_write`); every
+/// guard precedes the store.
+fn ta_set_num(fb: &mut FunctionBuilder, g: &TaGeo, v: IrValue, index: IrValue, n: IrValue, miss: Block) {
+    let (entry, i, store) = ta_entry(fb, g, v, index, miss);
+    let borrow = fb.load_with(MemKind::I32, store, g.s_borrow, super::mem::tst());
+    let idle = cmp_imm(fb, IntCC::Eq, Type::I32, borrow, 0);
+    guard(fb, idle, miss);
+    let flags = fb.load_with(MemKind::I32U8, store, g.s_flags, super::mem::tst());
+    let blocked = bin_imm(fb, BinaryOp::Band, Type::I32, flags, g.blocked);
+    let open = cmp_imm(fb, IntCC::Eq, Type::I32, blocked, 0);
+    guard(fb, open, miss);
+    let base = ta_base(fb, g, entry, store);
+    let done = fb.create_block();
+    ta_dispatch(fb, g, entry, done, |fb, kind| {
+        let at = scaled(fb, base, i, 1i64 << kind.size_shift());
+        let flags = super::mem::tab();
+        match kind {
+            TaElem::F64 => fb.store_with(MemKind::F64, at, n, 0, flags),
+            TaElem::F32 => {
+                let f = fb.convert(ConvOp::Demote, Type::F32, n);
+                fb.store_with(MemKind::F32, at, f, 0, flags);
+            }
+            TaElem::U8Clamped => {
+                let zero = fb.f64const(0.0);
+                let positive = fb.fcmp(FloatCC::Gt, n, zero);
+                let x = fb.select(positive, n, zero);
+                let top = fb.f64const(255.0);
+                let below = fb.fcmp(FloatCC::Lt, x, top);
+                let x = fb.select(below, x, top);
+                let x = fb.unary(lumen_codegen::UnaryOp::Nearest, x);
+                let x = fb.convert(ConvOp::ToSintSat, Type::I32, x);
+                fb.store_with(MemKind::I32U8, at, x, 0, flags);
+            }
+            _ => {
+                let k = match kind {
+                    TaElem::U8 | TaElem::I8 => MemKind::I32U8,
+                    TaElem::I16 | TaElem::U16 => MemKind::I32U16,
+                    _ => MemKind::I32,
+                };
+                let x = fb.convert(ConvOp::ToJsInt32, Type::I32, n);
+                fb.store_with(k, at, x, 0, flags);
+            }
+        }
+        fb.jump(done, &[]);
+    });
+}
+
+/// [`elem_get_word`], then typed arrays through the element window when the object is not a
+/// plain array or object.
+pub(crate) fn elem_get_word_native(
+    fb: &mut FunctionBuilder,
+    v: IrValue,
+    index: IrValue,
+    miss: Block,
+) -> IrValue {
+    let Some(g) = ta_geo() else {
+        return elem_get_word(fb, v, index, miss);
+    };
+    let ta = fb.create_block();
+    let bits = elem_get_word(fb, v, index, ta);
+    let join = fb.create_block();
+    let out = fb.append_block_param(join, Type::I64);
+    fb.jump(join, &[bits]);
+    fb.seal_block(ta);
+    fb.switch_to_block(ta);
+    let t = ta_get_word(fb, &g, v, index, miss);
+    fb.jump(join, &[t]);
+    fb.seal_block(join);
+    fb.switch_to_block(join);
+    out
+}
+
+/// [`elem_set_num`], then typed arrays through the element window.
+pub(crate) fn elem_set_num_native(
+    fb: &mut FunctionBuilder,
+    v: IrValue,
+    index: IrValue,
+    n: IrValue,
+    miss: Block,
+) {
+    let Some(g) = ta_geo() else {
+        return elem_set_num(fb, v, index, n, miss);
+    };
+    let ta = fb.create_block();
+    elem_set_num(fb, v, index, n, ta);
+    let join = fb.create_block();
+    fb.jump(join, &[]);
+    fb.seal_block(ta);
+    fb.switch_to_block(ta);
+    ta_set_num(fb, &g, v, index, n, miss);
+    fb.jump(join, &[]);
+    fb.seal_block(join);
+    fb.switch_to_block(join);
+}
+
 /// `v.length` for an `Array`, a string or a typed array, as F64. Misses otherwise.
 pub(crate) fn length(fb: &mut FunctionBuilder, v: IrValue, miss: Block) -> IrValue {
     array_len_i64(fb, v, miss).1
@@ -1074,20 +1394,14 @@ pub(crate) fn prop_create(
     fb.switch_to_block(done);
 }
 
-/// `v.<prop> = n` (n F64) through the baked IC: overwrite an existing own writable data
-/// property of an ordinary object holding a trivially-droppable value. Misses otherwise
-/// (setters, frozen / non-writable, shared copy-on-write entries, new properties...). Every
-/// guard precedes the store.
-pub(crate) fn prop_set_num(
-    fb: &mut FunctionBuilder,
-    v: IrValue,
-    ic: &PropIc,
-    n: IrValue,
-    miss: Block,
-) {
+/// The `Property` a store `v.<prop> = x` of a number, a boolean or nil through the baked IC
+/// overwrites ([`prop_put_plain`]): an existing own writable data property of an ordinary object holding a
+/// trivially-droppable value. Misses otherwise (setters, frozen / non-writable, shared
+/// copy-on-write entries, new properties...).
+pub(crate) fn prop_plain_ref(fb: &mut FunctionBuilder, v: IrValue, ic: &PropIc, miss: Block) -> IrValue {
     let Some(l) = layout() else {
         always_miss(fb, miss);
-        return;
+        return fb.iconst(PTR, 0);
     };
     let prop = prop_ref_l(fb, l, v, ic, miss);
     let old = fb.load_with(MemKind::I64, prop, l.prop_packed, super::mem::val());
@@ -1101,7 +1415,7 @@ pub(crate) fn prop_set_num(
     let bad = fb.binary(BinaryOp::Bor, bad, obj);
     let droppable = cmp_imm(fb, IntCC::Eq, Type::I32, bad, 0);
     guard(fb, droppable, miss);
-    prop_put_num(fb, prop, n);
+    prop
 }
 
 /// How a binding's value is read: environment memory, valid once the cache that names the
@@ -1176,13 +1490,12 @@ fn prop_ref_l(
     prop
 }
 
-/// Store the Number `n` (F64) into the `Property` at `prop`, whose old value needs no drop.
-pub(crate) fn prop_put_num(fb: &mut FunctionBuilder, prop: IrValue, n: IrValue) {
-    let Some(l) = layout() else {
-        return;
-    };
-    let packed = num_word(fb, n);
-    fb.store_with(MemKind::I64, prop, packed, l.prop_packed, super::mem::val());
+/// Store the packed `word` into the `Property` at `prop`; neither it nor the old value needs a
+/// drop.
+pub(crate) fn prop_put_plain(fb: &mut FunctionBuilder, prop: IrValue, word: IrValue) {
+    if let Some(l) = layout() {
+        fb.store_with(MemKind::I64, prop, word, l.prop_packed, super::mem::val());
+    }
 }
 
 /// The address of data entry `slot` (a `PTR` entry number) of the object at `gc` (a live `Gc`

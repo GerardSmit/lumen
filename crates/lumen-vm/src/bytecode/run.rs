@@ -846,8 +846,10 @@ fn dispatch_loop<L: Lang>(
                             aux2: if len > 2 { *ip.add(1) } else { 0 },
                             len: len as u8,
                         };
-                        if !L::EXT_FAST || (!lang.ext_fast_for(&insn, regs, consts)
-                            && !lang.ext_fast_state(th as *mut _ as usize, &insn, regs))
+                        if (!L::EXT_FAST
+                            || (!lang.ext_fast_for(&insn, regs, consts)
+                                && !lang.ext_fast_state(th as *mut _ as usize, &insn, regs)))
+                            && (!L::EXT_LEAF || !lang.ext_leaf(&*proto!(), start, &insn, regs))
                         {
                             save!(start + len);
                             step::frame_entry(th);

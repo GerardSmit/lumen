@@ -86,7 +86,7 @@ pub(crate) struct JsCodec {
 impl ImageCodec<JsLang> for JsCodec {
     fn version(&self) -> u64 {
         let mut h = lumen_common::fasthash::FNV1A64_OFFSET;
-        for part in [TRANSLATION, serialize::FINGERPRINT, translate::ext::APPLY_PREP as u64] {
+        for part in [TRANSLATION, serialize::FINGERPRINT, translate::ext::APPEND_PROP as u64] {
             h = lumen_common::fasthash::fnv1a64(h, &part.to_le_bytes());
         }
         h

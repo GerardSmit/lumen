@@ -231,21 +231,6 @@ fn call_compiled_prepared(
         i.in_field_init_code = false;
         i.in_async_gen_body = false;
     }
-    let slots = &mut c.slots;
-    slots.clear();
-    slots.reserve(chunk.n_slots);
-    // SAFETY: the seed writes at most `min(n_params, n_slots)` values into the reserved
-    // capacity, which then become the vector's first elements.
-    unsafe {
-        let n = super::seed::seed_raw(slots.as_mut_ptr(), chunk, seed);
-        slots.set_len(n);
-    }
-    while slots.len() < chunk.n_slots {
-        slots.push(Value::Undefined);
-    }
-    for &s in &chunk.var_force_resets {
-        slots[s as usize] = Value::Undefined;
-    }
     // The shared loop runs the body; a chunk it cannot translate runs on the stack interpreter.
     #[cfg(feature = "compiler")]
     let shared = super::shared_closure(chunk);
@@ -253,24 +238,42 @@ fn call_compiled_prepared(
     let shared: Option<()> = None;
     let r = match shared {
         #[cfg(feature = "compiler")]
-        Some(sc) => super::shared::run_frame(i, chunk, sc, &c.env, slots, this_val.clone()).map(VmStep::Done),
-        _ => drive_vm(
-            i,
-            chunk,
-            &c.env,
-            slots,
-            &mut c.stack,
-            &mut 0usize,
-            &this_val,
-            &mut c.handlers,
-            None,
-        ),
+        Some(sc) => super::shared::run_frame_seeded(i, chunk, sc, &c.env, this_val, seed).map(VmStep::Done),
+        _ => {
+            let slots = &mut c.slots;
+            slots.clear();
+            slots.reserve(chunk.n_slots);
+            // SAFETY: the seed writes at most `min(n_params, n_slots)` values into the reserved
+            // capacity, which then become the vector's first elements.
+            unsafe {
+                let n = super::seed::seed_raw(slots.as_mut_ptr(), chunk, seed);
+                slots.set_len(n);
+            }
+            while slots.len() < chunk.n_slots {
+                slots.push(Value::Undefined);
+            }
+            for &s in &chunk.var_force_resets {
+                slots[s as usize] = Value::Undefined;
+            }
+            let r = drive_vm(
+                i,
+                chunk,
+                &c.env,
+                slots,
+                &mut c.stack,
+                &mut 0usize,
+                &this_val,
+                &mut c.handlers,
+                None,
+            );
+            clear_values_fast(&mut c.slots);
+            clear_values_fast(&mut c.stack);
+            c.handlers.clear();
+            drop_value_fast(this_val);
+            r
+        }
     };
     // leave_frame
-    clear_values_fast(&mut c.slots);
-    clear_values_fast(&mut c.stack);
-    c.handlers.clear();
-    drop_value_fast(this_val);
     i.strict = saved_strict;
     i.tco_ok = saved_tco;
     i.in_field_init_code = saved_field_init;

@@ -70,6 +70,8 @@ pub(crate) struct CtorPlan {
     /// Whether any slot is private (then the instance's private entries are re-stamped with
     /// their attributes after the plain fill).
     has_private: bool,
+    /// Whether every argument feeds at most one slot (so a discarded argument can be moved).
+    args_once: bool,
     /// Keys first created by a body assignment (OrdinarySet): the prototype chain must prove
     /// them creatable.
     set_keys: Vec<Rc<str>>,
@@ -104,10 +106,20 @@ impl CtorPlan {
             template.insert(s.key.clone(), Property::plain(Value::Undefined));
         }
         let has_private = slots.iter().any(|s| s.private);
+        let mut seen = 0u64;
+        let mut args_once = true;
+        for s in &slots {
+            if let PlanSrc::Arg(k) = s.src {
+                let bit = 1u64 << (k & 63);
+                args_once &= k < 64 && seen & bit == 0;
+                seen |= bit;
+            }
+        }
         CtorPlan {
             slots,
             template,
             has_private,
+            args_once,
             set_keys,
             proven: RefCell::new(Vec::new()),
             guards,
@@ -178,7 +190,29 @@ impl CtorPlan {
         let obj = Object::new_from_template(
             Some(proto),
             &self.template,
-            self.slots.iter().map(|s| Self::value_of(&s.src, args)),
+            CloneVals {
+                slots: self.slots.iter(),
+                args,
+            },
+        );
+        if self.has_private {
+            self.stamp_private(&obj);
+        }
+        obj
+    }
+
+    /// [`CtorPlan::instantiate`] for a caller that discards `args` afterwards: an argument
+    /// read by exactly one slot is moved out (left `undefined`) instead of cloned.
+    #[inline]
+    pub(crate) fn instantiate_taking(&self, proto: Gc, args: &mut [Value]) -> Gc {
+        let obj = Object::new_from_template(
+            Some(proto),
+            &self.template,
+            TakeVals {
+                slots: self.slots.iter(),
+                args,
+                once: self.args_once,
+            },
         );
         if self.has_private {
             self.stamp_private(&obj);
@@ -199,6 +233,54 @@ impl CtorPlan {
         }
     }
 }
+
+struct CloneVals<'a> {
+    slots: std::slice::Iter<'a, PlanSlot>,
+    args: &'a [Value],
+}
+
+impl Iterator for CloneVals<'_> {
+    type Item = Value;
+    #[inline(always)]
+    fn next(&mut self) -> Option<Value> {
+        let s = self.slots.next()?;
+        Some(CtorPlan::value_of(&s.src, self.args))
+    }
+    #[inline(always)]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.slots.size_hint()
+    }
+}
+
+impl ExactSizeIterator for CloneVals<'_> {}
+
+struct TakeVals<'a> {
+    slots: std::slice::Iter<'a, PlanSlot>,
+    args: &'a mut [Value],
+    once: bool,
+}
+
+impl Iterator for TakeVals<'_> {
+    type Item = Value;
+    #[inline(always)]
+    fn next(&mut self) -> Option<Value> {
+        let s = self.slots.next()?;
+        Some(match &s.src {
+            PlanSrc::Arg(k) if self.once => self
+                .args
+                .get_mut(*k as usize)
+                .map(std::mem::take)
+                .unwrap_or(Value::Undefined),
+            src => CtorPlan::value_of(src, self.args),
+        })
+    }
+    #[inline(always)]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.slots.size_hint()
+    }
+}
+
+impl ExactSizeIterator for TakeVals<'_> {}
 
 /// OrdinarySet would create each of `keys` as an own data property on a fresh extensible
 /// ordinary object whose prototype is `proto` (see `Interp::try_ic_create`, whose walk this is).
@@ -645,9 +727,16 @@ pub(crate) fn planned(i: &mut Interp, callee: &Value, new_target: &Value) -> Opt
     let (Value::Obj(c), Value::Obj(nt)) = (callee, new_target) else {
         return None;
     };
+    let same = Gc::ptr_eq(c, nt);
+    if same {
+        if let Some(hit) = new_entry_hit(i, c) {
+            return Some(hit);
+        }
+    }
     if i.multi_realm() {
         return None;
     }
+    let epoch = crate::value::proto_epoch();
     if !i.proxies.is_empty()
         && (i.proxies.contains_key(&(Gc::as_ptr(c) as usize))
             || i.proxies.contains_key(&(Gc::as_ptr(nt) as usize)))
@@ -662,15 +751,96 @@ pub(crate) fn planned(i: &mut Interp, callee: &Value, new_target: &Value) -> Opt
         return None;
     }
     i.materialize_fn(nt);
-    let proto = match super::class_fields::own_prototype(nt)? {
-        Value::Obj(p) => p,
+    let (proto, own) = match super::class_fields::own_prototype(nt)? {
+        Value::Obj(p) => (p, true),
         // (Single realm: GetFunctionRealm is the current one.)
-        _ => i.object_proto.clone(),
+        _ => (i.object_proto.clone(), false),
     };
     if !plan.proto_ok(&proto) {
         return None;
     }
+    if same && own {
+        new_entry_fill(i, c, &plan, &proto, epoch);
+    }
     Some((plan, proto))
+}
+
+/// Constructors the resolved-construct cache holds (a power of two).
+pub(crate) const NEW_CACHE_SIZE: usize = 8;
+
+/// One resolved `new C(..)` (new.target is `C`): the plan and the prototype object `C.prototype`
+/// held when it was proven. Valid while `C` still has the shape it had, its `prototype` slot still
+/// holds that object, no multi-realm state exists, the plan's super links hold, and (when the
+/// plan creates keys through OrdinarySet) the proto epoch is unchanged. The handles are weak:
+/// the cache must not keep a constructor or prototype alive, and a weak handle keeps its address
+/// from being reused by another object.
+pub(crate) struct NewEntry {
+    callee: WeakGc,
+    plan: Rc<CtorPlan>,
+    proto: WeakGc,
+    shape: u32,
+    slot: u32,
+    epoch: u32,
+}
+
+#[inline]
+fn new_index(c: &Gc) -> usize {
+    (Gc::as_ptr(c) as usize >> 5) & (NEW_CACHE_SIZE - 1)
+}
+
+#[inline]
+fn new_entry_hit(i: &Interp, c: &Gc) -> Option<(Rc<CtorPlan>, Gc)> {
+    let e = i.new_cache.get(new_index(c))?.as_ref()?;
+    if e.callee.as_ptr() != Gc::as_ptr(c)
+        || i.multi_realm()
+        || matches!(i.tier, super::Tier::Interp)
+        || !e.plan.guards_ok()
+    {
+        return None;
+    }
+    if !e.plan.set_keys.is_empty() {
+        let epoch = crate::value::proto_epoch();
+        if epoch != e.epoch || epoch == u32::MAX {
+            return None;
+        }
+    }
+    {
+        let b = c.try_borrow().ok()?;
+        if b.props.shape() != e.shape {
+            return None;
+        }
+        let p = b.props.entry_at(e.slot as usize)?;
+        if !p.holds_obj_ptr(e.proto.as_ptr()) {
+            return None;
+        }
+    }
+    let proto = e.proto.upgrade()?;
+    Some((e.plan.clone(), proto))
+}
+
+#[inline(never)]
+fn new_entry_fill(i: &mut Interp, c: &Gc, plan: &Rc<CtorPlan>, proto: &Gc, epoch: u32) {
+    let (shape, slot) = {
+        let Ok(b) = c.try_borrow() else { return };
+        let Some(slot) = b.props.prototype_slot() else {
+            return;
+        };
+        match b.props.entry_at(slot as usize) {
+            Some(p) if p.holds_obj_ptr(Gc::as_ptr(proto)) => (b.props.shape(), slot),
+            _ => return,
+        }
+    };
+    let k = new_index(c);
+    if let Some(slot_ref) = i.new_cache.get_mut(k) {
+        *slot_ref = Some(NewEntry {
+            callee: Gc::downgrade(c),
+            plan: plan.clone(),
+            proto: Gc::downgrade(proto),
+            shape,
+            slot,
+            epoch,
+        });
+    }
 }
 
 /// `if (<test>) …` (no `else`) whose side-effect-free test is false whenever `new.target` is an
@@ -757,6 +927,91 @@ mod tests {
             }
             cur = c.borrow().proto.clone();
         }
+    }
+
+    #[test]
+    fn cached_construct_follows_prototype_reassignment() {
+        assert_eq!(
+            run("function F(a) { this.a = a; } const A = { k: 'A' }, B = { k: 'B' }; \
+                 function mk() { return new F(1); } const out = []; \
+                 for (const p of [A, A, B, B, 5, A, null]) { F.prototype = p; out.push(String(mk().k)); } \
+                 out.join()"),
+            "A,A,B,B,undefined,A,undefined"
+        );
+    }
+
+    #[test]
+    fn cached_construct_follows_binding_changes() {
+        assert_eq!(
+            run("let C = class { constructor(a) { this.a = a; } get t() { return 'one'; } }; \
+                 function mk() { return new C(1); } const out = []; \
+                 for (let i = 0; i < 3; i++) out.push(mk().t); \
+                 C = class { constructor(a) { this.a = a + 10; } get t() { return 'two'; } }; \
+                 for (let i = 0; i < 2; i++) { const o = mk(); out.push(o.t + o.a); } out.join()"),
+            "one,one,one,two11,two11"
+        );
+    }
+
+    #[test]
+    fn cached_construct_rechecks_super_links() {
+        assert_eq!(
+            run("class A { constructor(x) { this.x = x; } } \
+                 class B extends A { constructor(x) { super(x); this.y = 1; } } \
+                 function mk() { return new B(7); } const out = []; \
+                 for (let i = 0; i < 2; i++) out.push(JSON.stringify(mk())); \
+                 Object.setPrototypeOf(B, function P(v) { this.p = v; }); \
+                 out.push(JSON.stringify(mk())); out.join(';')"),
+            "{\"x\":7,\"y\":1};{\"x\":7,\"y\":1};{\"p\":7,\"y\":1}"
+        );
+    }
+
+    #[test]
+    fn construct_site_mixing_planned_and_returning_constructors() {
+        assert_eq!(
+            run("function R(a) { this.a = a; return { r: a }; } function F(a) { this.a = a; } \
+                 function mk(c) { return new c(5); } const out = []; \
+                 for (const c of [F, R, F, R]) out.push(JSON.stringify(mk(c))); out.join(';')"),
+            "{\"a\":5};{\"r\":5};{\"a\":5};{\"r\":5}"
+        );
+    }
+
+    #[test]
+    fn cached_construct_sees_prototype_setters_added_later() {
+        assert_eq!(
+            run("class S { constructor(v) { this.v = v; } } function mk(v) { return new S(v); } \
+                 const log = [], out = []; \
+                 for (let i = 0; i < 3; i++) out.push(Object.keys(mk(i)).length); \
+                 Object.defineProperty(S.prototype, 'v', { set(x) { log.push(x); }, configurable: true }); \
+                 for (let i = 0; i < 2; i++) out.push(Object.keys(mk(i)).length); \
+                 delete S.prototype.v; out.push(Object.keys(mk(9)).length); \
+                 out.join() + '|' + log.join()"),
+            "1,1,1,0,0,1|0,1"
+        );
+    }
+
+    #[test]
+    fn cached_construct_with_a_second_realm() {
+        assert_eq!(
+            run("function F(a) { this.a = a; } function mk() { return new F(2); } const out = []; \
+                 for (let i = 0; i < 2; i++) out.push(mk().a); \
+                 const other = $262.createRealm(); \
+                 const G = other.global.eval('(function G(a) { this.a = a; this.g = 1; })'); \
+                 out.push(mk().a); out.push(JSON.stringify(new G(3))); \
+                 out.push(Object.getPrototypeOf(new G(1)) === G.prototype); \
+                 out.push(Object.getPrototypeOf(mk()) === F.prototype); out.join()"),
+            "2,2,2,{\"a\":3,\"g\":1},true,true"
+        );
+    }
+
+    #[test]
+    fn taking_instantiation_moves_single_use_arguments_only() {
+        let src = "class P { constructor(a, b) { this.a = a; this.b = b; } } \
+                   class Q { constructor(a) { this.x = a; this.y = a; } } \
+                   function run() { let s = []; for (let i = 0; i < 3; i++) { \
+                     const o = {}; const p = new P(o, i); const q = new Q(o); \
+                     s.push([p.a === o, p.b, q.x === o, q.y === o].join()); } return s.join(';'); } \
+                   run()";
+        assert_eq!(run(src), "true,0,true,true;true,1,true,true;true,2,true,true");
     }
 
     #[test]

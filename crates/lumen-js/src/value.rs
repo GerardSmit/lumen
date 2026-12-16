@@ -1813,6 +1813,11 @@ impl Property {
     pub(crate) fn holds_obj(&self, g: &Gc) -> bool {
         !self.accessor() && self.packed.is_obj(g)
     }
+    /// Whether this data property holds the object at `p` (no clone).
+    #[inline]
+    pub(crate) fn holds_obj_ptr(&self, p: *const ObjCell) -> bool {
+        !self.accessor() && self.packed.obj_ptr() == Some(p)
+    }
     /// The packed element word of a plain data property (holes included), or the property
     /// back when it needs its descriptor bits.
     #[inline]

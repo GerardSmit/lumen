@@ -4028,11 +4028,69 @@ impl Chunk {
     /// throws the proper error).
     #[inline]
     pub(crate) fn name_ic_hit(&self, i: &Interp, env: &Env, c: u32) -> Option<Value> {
-        if let Some(value) = self.name_path_hit(i, env, c) {
+        if let Some(value) = self.name_ic_modes(i, env, c) {
             return Some(value);
         }
+        self.name_path_hit(i, env, c)
+    }
+
+    /// The static-global mode of [`NameIc`] (tag 4), as the native code validates it: the anchor
+    /// scope (the env, or the pristine activation's parent), each scope of the chain at its
+    /// recorded generation, the chain's end being the global scope at its recorded generation,
+    /// then the global object's entry at the recorded shape.
+    fn name_static_hit(&self, i: &Interp, env: &Env, c: u32, ic: NameIc) -> Option<Value> {
+        let chain = self.name_chains[c as usize].get();
+        let depth = chain.depth as usize;
+        if !(1..=STATIC_CHAIN).contains(&depth) {
+            return None;
+        }
+        let mut word: *const std::cell::RefCell<crate::interpreter::Scope> =
+            if self.activation_layout.is_some() {
+                let act = env.try_borrow().ok()?;
+                if act.vars.generation() != 0 {
+                    return None;
+                }
+                Rc::as_ptr(act.parent.as_ref()?)
+            } else {
+                Rc::as_ptr(env)
+            };
+        if ic.env != word as usize | 4 {
+            return None;
+        }
+        for hop in 0..depth {
+            // SAFETY: `word` is the anchor (held by the caller's env chain) or a parent of a
+            // scope just borrowed, which owns it; no JS runs during this walk.
+            let scope = unsafe { &*word }.try_borrow().ok()?;
+            let want = if hop == 0 { ic.gen } else { chain.gens[hop - 1] };
+            if scope.vars.generation() != want {
+                return None;
+            }
+            word = Rc::as_ptr(scope.parent.as_ref()?);
+        }
+        if word != Rc::as_ptr(&i.global_env) {
+            return None;
+        }
+        if i.global_env.try_borrow().ok()?.vars.generation() != ic.act_gen {
+            return None;
+        }
+        let g = i.global.borrow();
+        if !matches!(g.exotic, crate::value::Exotic::None) || g.props.shape() != (ic.binding >> 32) as u32 {
+            return None;
+        }
+        let p = g.props.entry_at(ic.binding as u32 as usize)?;
+        if p.accessor() {
+            return None;
+        }
+        Some(p.value())
+    }
+
+    #[inline]
+    fn name_ic_modes(&self, i: &Interp, env: &Env, c: u32) -> Option<Value> {
         let ic = self.name_caches[c as usize].get();
         let raw = Rc::as_ptr(env) as usize;
+        if ic.env & 7 == 4 {
+            return self.name_static_hit(i, env, c, ic);
+        }
         if ic.env == raw {
             let b = env.borrow();
             if b.vars.generation() != ic.gen {

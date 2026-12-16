@@ -49,6 +49,8 @@ pub(crate) struct Hints<'a, V> {
     pub num_pcs: Vec<u32>,
     pub num_regs: [u64; 4],
     pub widen_regs: [u64; 4],
+    /// See `ProtoJit::hole_regs`.
+    pub hole_regs: [u64; 4],
     /// Pcs that kept leaving native code where nothing can be widened (see
     /// `ProtoJit::exit_pcs`): loops containing one get no entry.
     pub exit_pcs: Vec<u32>,
@@ -208,6 +210,7 @@ fn assumed<L: Lang>(p: &Proto<L>, spec: &JitSpec, h: &Hints<'_, L::Value>) -> Re
         num_pcs: &nums,
         num_regs: RegSet::from_bits(h.num_regs),
         widen_regs: RegSet::from_bits(h.widen_regs),
+        hole_regs: RegSet::from_bits(h.hole_regs),
         speculate: h.speculate,
     };
     let an = analyze::analyze(p, spec, &assume)?;
@@ -2731,7 +2734,22 @@ impl<L: Lang> Tr<'_, '_, L> {
             ExtJit::Store { reg, store } => self.ext_store(pc, insn, reg as usize, store)?,
             ExtJit::Leaf { writes, leaf } => self.ext_leaf(pc, insn, writes, leaf)?,
             ExtJit::State { writes } => self.ext_state(pc, insn, writes)?,
-            ExtJit::LeafBranch { writes, leaf, branch } => self.ext_leaf_branch(pc, insn, writes, leaf, branch)?,
+            ExtJit::LeafBranch { idle, .. } if analyze::idles(idle, &self.kv) => self.keep_tags = true,
+            ExtJit::LeafBranch { writes, leaf, branch, idle: None } => self.ext_leaf_branch(pc, insn, writes, leaf, branch)?,
+            ExtJit::LeafBranch { writes, leaf, branch, idle: Some((x, y)) } => {
+                let (run, join) = (self.fb.create_block(), self.fb.create_block());
+                self.before_leaf(insn, writes)?;
+                let (x, y) = (self.tag(x as usize), self.tag(y as usize));
+                let (x, y) = (self.is_tag(x, self.spec.num_tag), self.is_tag(y, self.spec.num_tag));
+                let any = self.fb.binary(BinaryOp::Bor, x, y);
+                self.fb.brif(any, join, &[], run, &[]);
+                self.fb.switch_to_block(run);
+                self.ext_leaf_branch(pc, insn, writes, leaf, branch)?;
+                if !self.fb.is_filled() {
+                    self.fb.jump(join, &[]);
+                }
+                self.fb.switch_to_block(join);
+            }
             ExtJit::LeafRead { writes, leaf, read } => self.ext_leaf_read(pc, insn, writes, leaf, read)?,
             ExtJit::Int64 { op, dst, x, y } => self.int64(pc, insn, op, dst as usize, x as usize, y as usize)?,
             ExtJit::ToNum { dst, src } => self.to_num(pc, insn, dst as usize, src as usize)?,

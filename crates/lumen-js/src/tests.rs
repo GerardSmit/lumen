@@ -6002,6 +6002,31 @@ fn array_sort_holes_and_delete() {
 }
 
 #[test]
+fn sort_moves_keep_stability_and_survive_throws() {
+    // 100 objects with 5 distinct keys: stable, and every element survives exactly once.
+    assert_eq!(
+        run("var a=[];for(var k=0;k<100;k++)a.push({k:(k*7)%5,id:k});\
+             a.sort((x,y)=>x.k-y.k);\
+             var ok=true;for(var k=1;k<100;k++){var p=a[k-1],q=a[k];\
+             if(p.k>q.k||(p.k==q.k&&p.id>q.id))ok=false;}\
+             ok+'|'+new Set(a.map(x=>x.id)).size"),
+        "true|100"
+    );
+    // A comparator that throws midway leaves every element present.
+    assert_eq!(
+        run("var a=[];for(var k=0;k<50;k++)a.push('s'+((k*13)%50));var n=0;\
+             try{a.sort((x,y)=>{if(++n>120)throw 1;return x<y?-1:x>y?1:0;});}catch(e){}\
+             new Set(a).size"),
+        "50"
+    );
+    assert_eq!(
+        run("var a=new Float64Array(40);for(var k=0;k<40;k++)a[k]=(k*17)%40;\
+             a.sort((x,y)=>y-x);a[0]+','+a[39]"),
+        "39,0"
+    );
+}
+
+#[test]
 fn array_flat_flatmap_holes() {
     // flatMap validates the callback and skips holes; flat skips holes too.
     assert_eq!(
@@ -12421,4 +12446,198 @@ fn own_data_read_fast_path_falls_back_on_changes() {
     let expected = "m2,own,got,same-shape,other";
     assert_eq!(run_bytecode(src), expected);
     assert_eq!(run(src), expected);
+}
+
+#[test]
+fn property_append_assignment_keeps_its_semantics_on_the_shared_loop() {
+    // `o.k += v` appends to a string in place, adds numbers, reads before the right-hand side,
+    // evaluates the base once, and goes through setters, frozen objects and non-primitive operands.
+    let src = "function app(o, v) { o.k += v; return o.k; } \
+        var out = [], a = {k: ''}, n = {k: 1}, s = {k: 'x'}; \
+        for (var i = 0; i < 20; i++) { app(a, 'ab'); app(n, 2); } \
+        out.push(a.k.length, n.k); \
+        var snap = a.k; app(a, 'z'); out.push(snap.length, a.k.length); \
+        out.push(app({k: 'a'}, 1), app({k: 1}, 'a'), app({k: 1n}, 2n), app({k: 'q'}, {toString() { return 'T'; }})); \
+        var log = [], g = {get k() { log.push('get'); return 'g'; }, set k(v) { log.push('set' + v); }}; \
+        app(g, 's'); out.push(log.join('-')); \
+        var order = [], base = {k: 'b'}; \
+        function pick() { order.push('base'); return base; } \
+        function rhs() { order.push('rhs'); base.k = 'changed'; return 'r'; } \
+        pick().k += rhs(); out.push(order.join('-'), base.k); \
+        var fr = Object.freeze({k: 'f'}); app(fr, 'g'); out.push(fr.k); \
+        var strict = Object.freeze({k: 'f'}), threw = false; \
+        try { (function () { 'use strict'; strict.k += 'g'; })(); } catch (e) { threw = e.name; } out.push(threw); \
+        out.join()";
+    let expected = "40,41,40,41,a1,1a,3,qT,get-setgs,base-rhs,br,f,TypeError";
+    assert_eq!(run_bytecode(src), expected);
+    assert_eq!(run(src), expected);
+}
+
+#[test]
+fn extension_leaf_ops_keep_their_semantics_on_the_shared_loop() {
+    // A read of a binding in its temporal dead zone declines the inline path and throws.
+    let src = "var out = []; \
+        function tdz(n) { var z = 0; for (var i = 0; i < n; i++) { \
+            if (i == 2) { try { z = x; } catch (e) { out.push(e.name); } } let x = i; z += x; } return z; } \
+        out.push(tdz(5)); out.join()";
+    assert_eq!(run_bytecode(src), "ReferenceError,10");
+    assert_eq!(run(src), "ReferenceError,10");
+    // Loose equality and the bitwise operators: numbers, nullish values, booleans inline;
+    // strings, objects with `valueOf`, wide numbers and fractions through the generic path.
+    let src = "function f(a, b) { return a == b; } function n(a, b) { return a != b; } \
+        function g(a, b) { return [a & b, a | b, a ^ b, a << b, a >> b, a >>> b].join(); } \
+        [f(null, undefined), f(null, 0), f(undefined, false), f(NaN, NaN), f(1, true), f('1', 1), f(0, -0), \
+         n(null, undefined), n(2, 3), g(5, 3), g(-1, 33), g(4294967301, 1.9), g('6', 3), \
+         g({valueOf() { return 12; }}, 10)].join('|')";
+    let expected = "true|false|false|false|true|true|true|false|true|1,7,6,40,0,0|\
+        33,-1,-34,-2,-1,2147483647|1,5,4,10,2,2|2,7,5,48,0,0|8,14,6,12288,0,0";
+    assert_eq!(run_bytecode(src), expected);
+    assert_eq!(run(src), expected);
+    // Stores through a warm site: an own data property, then frozen, read-only, an own setter
+    // and an inherited setter at the same site; a replaced object value; a strict frozen store.
+    let src = "function setx(o, v) { o.x = v; return o.x; } var out = [], log = []; \
+        var a = {x: 1}; for (var i = 0; i < 5; i++) setx(a, i); out.push(setx(a, 9)); \
+        out.push(setx(Object.freeze({x: 1}), 2)); \
+        var ro = {}; Object.defineProperty(ro, 'x', {value: 1, writable: false}); out.push(setx(ro, 5)); \
+        var acc = {get x() { return 'g'; }, set x(v) { log.push('set' + v); }}; out.push(setx(acc, 7), log.join()); \
+        var child = Object.create({set x(v) { log.push('proto' + v); }}); out.push(setx(child, 3), log.join()); \
+        var h = {x: {}}; setx(h, 1); setx(h, {y: 2}); out.push(h.x.y); \
+        var fr = Object.freeze({x: 1}); \
+        out.push((function () { 'use strict'; try { fr.x = 3; } catch (e) { return e.name; } })()); \
+        out.join()";
+    let expected = "9,1,1,g,set7,,set7,proto3,2,TypeError";
+    assert_eq!(run_bytecode(src), expected);
+    assert_eq!(run(src), expected);
+    // Element reads: dense, holes (also filled from the prototype), negative and fractional
+    // keys, accessor elements, typed arrays and strings.
+    let src = "function ge(o, i) { return o[i]; } var arr = [1, 2, 3]; arr[5] = 6; \
+        for (var k = 0; k < 3; k++) ge(arr, 1); \
+        var oe = {0: 'a'}; Object.defineProperty(oe, 1, {get() { return 'g'; }}); \
+        var out = [ge(arr, 1), ge(arr, 3), ge(arr, 5), ge(arr, -1), ge(arr, 1.5), ge(oe, 0), ge(oe, 1), \
+            ge(new Uint8Array([7, 8]), 1), ge('abc', 1)]; \
+        Array.prototype[3] = 'P'; out.push(ge(arr, 3)); delete Array.prototype[3]; out.join()";
+    let expected = "2,,6,,,a,g,8,b,P";
+    assert_eq!(run_bytecode(src), expected);
+    assert_eq!(run(src), expected);
+}
+
+fn run_with_jit(src: &str, jit: crate::JitMode) -> String {
+    let mut e = Engine::new();
+    e.set_tier(crate::bytecode::Tier::Bytecode);
+    e.set_tier_threshold(0);
+    e.set_jit_mode(jit);
+    match e.eval(src, false).expect("parse") {
+        Completion::Value(v) => v,
+        Completion::Throw { name, message } => panic!("threw {name}: {message}"),
+    }
+}
+
+/// The result of `src` without the JIT, which must equal the result with it compiling every
+/// function on its first call.
+fn same_with_and_without_jit(src: &str) -> String {
+    let plain = run_with_jit(src, crate::JitMode::Disabled);
+    assert_eq!(run_with_jit(src, crate::JitMode::Eager), plain);
+    plain
+}
+
+#[test]
+fn typed_array_element_stores_convert_like_the_interpreter() {
+    let src = r#"(function () {
+        function put(a, i, v) { a[i] = v; }
+        function get(a, i) { return a[i]; }
+        var vals = [0, 1, -1, 2.5, 3.5, -5, 127, 128, 255, 256, 300, 65535, 65536, -129, -32769,
+            2147483647, 2147483648, 4294967295, 4294967301, 1e20, -1e20, 0.1, 1.5, -0, NaN,
+            Infinity, -Infinity, 16777217, 1e300, 0.5, -0.5, 254.5, 255.5];
+        var ctors = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array,
+            Uint32Array, Float32Array, Float64Array];
+        var out = [];
+        for (var c = 0; c < ctors.length; c++) {
+            var a = new ctors[c](4);
+            var row = [];
+            for (var r = 0; r < 3; r++) {
+                for (var v = 0; v < vals.length; v++) {
+                    put(a, v % 4, vals[v]);
+                    var x = get(a, v % 4);
+                    row.push(Object.is(x, -0) ? '-0' : String(x));
+                }
+            }
+            row.push(String(get(a, 4)), String(get(a, -1)), String(get(a, 1.5)), String(get(a, NaN)));
+            put(a, 4, 9); put(a, -1, 9); put(a, 1.5, 9);
+            row.push(a.length, Object.keys(a).length);
+            out.push(row.join(','));
+        }
+        return out.join('|');
+    })()"#;
+    let out = same_with_and_without_jit(src);
+    let rows: Vec<&str> = out.split('|').collect();
+    assert_eq!(rows.len(), 9);
+    // The last values stored per slot, read back, for `Uint8ClampedArray`: ties round to even.
+    let clamped: Vec<&str> = rows[2].split(',').collect();
+    assert_eq!(&clamped[3..5], ["2", "4"]);
+    assert_eq!(&clamped[29..33], ["0", "0", "254", "255"]);
+    // The out-of-range reads are undefined, the stores to them are dropped.
+    assert!(rows[1].ends_with(",undefined,undefined,undefined,undefined,4,4"));
+}
+
+#[test]
+fn typed_array_element_access_follows_resizes_and_detaches() {
+    let src = r#"(function () {
+        function get(a, i) { return a[i]; }
+        function put(a, i, v) { a[i] = v; }
+        var out = [];
+        var buf = new ArrayBuffer(8, { maxByteLength: 16 });
+        var fixed = new Uint8Array(buf, 0, 8), track = new Uint8Array(buf), mid = new Int16Array(buf, 2, 2);
+        for (var k = 0; k < 20; k++) {
+            put(fixed, k % 8, k); put(mid, k % 2, -k);
+            get(fixed, k % 8); get(track, k % 8); get(mid, k % 2);
+        }
+        out.push(fixed.join(), mid.join());
+        buf.resize(4);
+        out.push(String(get(fixed, 0)), String(get(fixed, 2)), String(get(track, 3)),
+            String(get(track, 4)), String(get(mid, 0)), fixed.length, track.length);
+        put(fixed, 0, 77); put(track, 0, 88);
+        out.push(String(get(track, 0)));
+        buf.resize(8);
+        out.push(String(get(fixed, 0)), String(get(fixed, 7)), String(get(mid, 1)));
+        var b2 = new ArrayBuffer(8), u = new Uint8Array(b2);
+        for (var k = 0; k < 20; k++) { put(u, k % 8, k); get(u, k % 8); }
+        var b3 = b2.transfer();
+        out.push(String(get(u, 0)), String(get(u, 7)));
+        put(u, 0, 5);
+        out.push(u.length, new Uint8Array(b3).join());
+        return out.join('|');
+    })()"#;
+    let out = same_with_and_without_jit(src);
+    let parts: Vec<&str> = out.split('|').collect();
+    assert_eq!(parts.len(), 17);
+    // Shrunk below the fixed views' ranges: they are out of bounds, the tracking view is not.
+    assert_eq!([parts[2], parts[3], parts[5], parts[6]], ["undefined"; 4]);
+    assert_eq!(&parts[7..10], ["0", "4", "88"]);
+    // Grown back: the fixed view is in bounds again, over zero-filled bytes past the old end.
+    assert_eq!(&parts[10..13], ["88", "0", "0"]);
+    // Detached: reads are undefined, stores are dropped, the bytes went to the new buffer.
+    assert_eq!(&parts[13..], ["undefined", "undefined", "0", "16,17,18,19,12,13,14,15"]);
+}
+
+#[test]
+fn element_sites_mix_typed_arrays_arrays_and_objects() {
+    let src = r#"(function () {
+        function get(a, i) { return a[i]; }
+        function put(a, i, v) { a[i] = v; }
+        var targets = [[1, 2, 3], new Float64Array([4, 5, 6]), { 0: 7, 1: 8, 2: 9 },
+            new Uint16Array([10, 11, 12]), new Float32Array(3), 'abc'];
+        var out = [];
+        for (var r = 0; r < 30; r++) {
+            for (var t = 0; t < targets.length; t++) {
+                if (t !== 5) put(targets[t], r % 3, r + t);
+                out.push(get(targets[t], r % 3));
+            }
+        }
+        var ro = new Uint8Array(2);
+        Object.freeze([1]);
+        try { Object.freeze(ro); } catch (e) { out.push(e.name); }
+        return out.join();
+    })()"#;
+    let out = same_with_and_without_jit(src);
+    assert!(out.ends_with(",TypeError"));
 }

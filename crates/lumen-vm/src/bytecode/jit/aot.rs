@@ -127,6 +127,7 @@ fn hints<'a, L: Lang>(lang: &L, p: &Proto<L>, regs: &'a [L::Value]) -> translate
         num_pcs: Vec::new(),
         num_regs: [0; 4],
         widen_regs: [0; 4],
+        hole_regs: [0; 4],
         exit_pcs: Vec::new(),
         loose_pcs: Vec::new(),
         plain: translate::plain_regs(lang, p),

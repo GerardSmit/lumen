@@ -435,6 +435,7 @@ impl<'s> ArgCx<'s> {
             return None;
         }
         let buf = ctx.array_buffers.remove(&key)?;
+        ctx.ta_cache_clear();
         let p = buf.as_ptr();
         self.scratch().lent.push((key, buf));
         Some(p)

@@ -1304,7 +1304,7 @@ pub(super) fn sort_values(
 
 /// Stable merge sort driven by a fallible "a > b" predicate (JS comparators may be
 /// inconsistent or throw, so std's sort — which may panic on a non-total order — is unusable).
-fn merge_sort_by(
+pub(super) fn merge_sort_by(
     i: &mut Interp,
     items: &mut [Value],
     gt: &mut dyn FnMut(&mut Interp, &Value, &Value) -> Result<bool, Value>,
@@ -1342,16 +1342,18 @@ fn merge_sort_by(
             let hi = (lo + 2 * width).min(n);
             // Already ordered across the seam: nothing to merge.
             if gt(i, &items[mid - 1], &items[mid])? {
+                // Elements are moved, never cloned: the left run goes to `buf` (leaving
+                // `undefined`), and `items[lo..b]` always has room for what is left of it.
                 buf.clear();
-                buf.extend_from_slice(&items[lo..mid]);
+                buf.extend(items[lo..mid].iter_mut().map(std::mem::take));
                 let (mut a, mut b, mut k) = (0usize, mid, lo);
                 let res = (|| -> Result<(), Value> {
                     while a < buf.len() && b < hi {
                         if gt(i, &buf[a], &items[b])? {
-                            items[k] = items[b].clone();
+                            items[k] = std::mem::take(&mut items[b]);
                             b += 1;
                         } else {
-                            items[k] = buf[a].clone();
+                            items[k] = std::mem::take(&mut buf[a]);
                             a += 1;
                         }
                         k += 1;
@@ -1361,7 +1363,7 @@ fn merge_sort_by(
                 // Restore the remaining left run either way (on error the multiset stays
                 // intact, as the spec's abrupt sort leaves the receiver untouched anyway).
                 while a < buf.len() {
-                    items[k] = buf[a].clone();
+                    items[k] = std::mem::take(&mut buf[a]);
                     a += 1;
                     k += 1;
                 }

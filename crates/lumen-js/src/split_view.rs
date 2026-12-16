@@ -168,11 +168,24 @@ pub(crate) fn split_offsets(src: &LStr, sep: &str, limit: usize) -> Option<Split
     }
     let mut starts: Vec<u32> = Vec::new();
     starts.push(0);
-    for (at, _) in s.match_indices(sep) {
-        if starts.len() >= limit {
-            break;
+    // A one-byte ASCII separator searches as a `char`, which scans with `memchr`.
+    match sep.as_bytes() {
+        &[b] if b.is_ascii() => {
+            for (at, _) in s.match_indices(b as char) {
+                if starts.len() >= limit {
+                    break;
+                }
+                starts.push((at + 1) as u32);
+            }
         }
-        starts.push((at + sep.len()) as u32);
+        _ => {
+            for (at, _) in s.match_indices(sep) {
+                if starts.len() >= limit {
+                    break;
+                }
+                starts.push((at + sep.len()) as u32);
+            }
+        }
     }
     let pieces = starts.len();
     if pieces < min {
@@ -604,6 +617,28 @@ mod tests {
             let b = 0; for (let k = 0; k < 20; k++) lines.forEach(l => { b += l.length; });
             let c = 0; for (let k = 0; k < 20; k++) { const x = lines; for (let i = x.length - 1; i >= 0; i--) c += x[i].charCodeAt(0); }
             JSON.stringify([out, a, b, c, lines.map(l => l.length).reduce((x, y) => x + y)])
+            "#,
+        );
+    }
+
+    #[test]
+    fn for_of_over_a_view_matches_eager_split() {
+        same(
+            r#"
+            const out = [];
+            const s = "a,b,,c,d,e";
+            for (const x of s.split(",")) out.push(x);
+            for (const [i, x] of s.split(",").entries()) out.push(i + x);
+            { const p = s.split(","); for (const x of p) { out.push(x); if (x === "b") break; } out.push(p.length); }
+            { const p = s.split(","); try { for (const x of p) { if (x === "c") throw 1; out.push(x); } } catch (e) { out.push("t" + e); } }
+            { const p = s.split(","); for (const x of p) { if (x === "a") p.push("z"); out.push(x); } }
+            { const p = s.split(","); for (const x of p) { if (x === "b") p.length = 3; out.push(x); } }
+            { const p = s.split(","); for (const x of p) { if (x === "b") p[4] = "Q"; out.push(x); } }
+            { const p = s.split(","); const it = p[Symbol.iterator](); out.push(it.next().value, [...it].length); }
+            { const p = s.split(","); const [a, b, c] = p; out.push(a + b + c); }
+            { const orig = Array.prototype[Symbol.iterator]; Array.prototype[Symbol.iterator] = function* () { yield "patched"; };
+              for (const x of s.split(",")) out.push(x); Array.prototype[Symbol.iterator] = orig; }
+            JSON.stringify(out)
             "#,
         );
     }
