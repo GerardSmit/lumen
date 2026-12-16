@@ -1,7 +1,24 @@
 # Corpus scripts that are known to fail: `path  # reason`, one per line.
+osmods/fcntl_basic.py  # Windows: no fcntl
+osmods/fork_wait.py  # Windows: no fork
+osmods/mmap_314.py  # Windows: mmap not implemented
+osmods/mmap_basic.py  # Windows: mmap not implemented
+osmods/multiprocessing_sync.py  # Windows: no _socket module
+osmods/posix_misc.py  # Windows: no os.statvfs
+osmods/pwd_grp.py  # Windows: no pwd and grp databases
+osmods/resource_basic.py  # Windows: no resource limits
 realworld/hermes_plugin.py  # Windows: os.O_NONBLOCK missing (shutil.rmtree)
 realworld/home_automation.py  # Windows: no _socket module
 realworld/llm_client.py  # Windows: os.WNOHANG missing (subprocess)
+realworld/project_audit.py  # Windows: os.WNOHANG missing (subprocess)
+ssl/constants_errors.py  # Windows: no _ssl module
+ssl/memory_bio.py  # Windows: no _ssl module
+ssl/objects_context.py  # Windows: no _ssl module
+stdlib/archives_dbm.py  # Windows: no _socket module
 stdlib/asyncio_basic.py  # Windows: no _socket module
 stdlib/asyncio_mod.py  # Windows: no _socket module
+stdlib/struct_basic.py  # Windows: a C long is 4 bytes (as in CPython there)
+stdlib/struct_mod.py  # Windows: a C long is 4 bytes (as in CPython there)
+stdlib/xml_modules.py  # Windows: no _socket module
+threads/interrupt.py  # Windows: no signal.SIGUSR1
 tracing/opcode_stack_effect.py  # written for 3.12 opcodes; rewrite for 3.14 (fails on python3 3.14 too)

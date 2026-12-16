@@ -321,7 +321,7 @@ fn request_sync_with_timeout_on_cancellable(
         Some(timer)
     };
     let result =
-        request_cancellable_with_config(method, target, headers, body, &cancellation, config);
+        request_cancellable_with_config(method, target, headers, body, cancellation, config);
     let _ = state.compare_exchange(
         0,
         1,
@@ -504,7 +504,7 @@ fn open_request_cancellable_with_redirect_origin(
             &method,
             &u,
             &headers,
-            body.as_deref(),
+            body,
             cancellation,
             config,
             upload.as_deref(),
@@ -746,7 +746,7 @@ fn one_request(
 
     let req = lumen_common::http_body::request_head(
         method,
-        &u,
+        u,
         headers,
         body.map(<[u8]>::len),
         concat!("lumen/", env!("CARGO_PKG_VERSION")),
@@ -873,6 +873,9 @@ mod tests {
                     break;
                 }
             }
+            // Windows resets a connection that closes with unread data.
+            let length = request.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse().ok());
+            std::io::copy(&mut reader.take(length.unwrap_or(0)), &mut std::io::sink()).unwrap();
             stream.write_all(response.as_bytes()).unwrap();
             request
         })

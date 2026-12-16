@@ -201,7 +201,11 @@ pub fn catchable(sig: i32) -> bool {
     {
         sig != libc::SIGKILL && sig != libc::SIGSTOP
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        imp::C_RUNTIME.iter().any(|&(s, _)| s == sig)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = sig;
         false
@@ -458,7 +462,134 @@ mod imp {
     }
 }
 
-#[cfg(not(unix))]
+/// The C runtime's signals. Ctrl-C and Ctrl-Break arrive on a thread of their own; the rest only
+/// come from [`raise`].
+#[cfg(windows)]
+mod imp {
+    use super::*;
+
+    const SIG_DFL: usize = 0;
+    const SIG_IGN: usize = 1;
+    const SIG_ERR: usize = usize::MAX;
+
+    /// Every signal the C runtime accepts (it ends the process for other numbers), described.
+    pub(super) const C_RUNTIME: [(i32, &str); 7] = [
+        (2, "Interrupt"),
+        (4, "Illegal instruction"),
+        (8, "Floating-point exception"),
+        (11, "Segmentation fault"),
+        (15, "Terminated"),
+        (21, "Break"),
+        (22, "Aborted"),
+    ];
+
+    extern "C" {
+        fn signal(sig: i32, handler: usize) -> usize;
+        #[link_name = "raise"]
+        fn c_raise(sig: i32) -> i32;
+    }
+
+    fn ours() -> usize {
+        on_signal as extern "C" fn(i32) as usize
+    }
+
+    extern "C" fn on_signal(sig: i32) {
+        // SAFETY: the C runtime restored the default action before this call and passes a signal
+        // it accepts.
+        unsafe { signal(sig, ours()) };
+        repend(sig);
+    }
+
+    fn unsupported<T>() -> R<T> {
+        Err(FsError("ENOSYS"))
+    }
+
+    /// Installs `handler`; returns the previous one.
+    fn swap(sig: i32, handler: usize) -> R<usize> {
+        if !catchable(sig) {
+            return Err(FsError("EINVAL"));
+        }
+        // SAFETY: an accepted signal, and a handler that is ours, a constant or one the C runtime
+        // returned.
+        match unsafe { signal(sig, handler) } {
+            SIG_ERR => Err(FsError("EINVAL")),
+            old => Ok(old),
+        }
+    }
+
+    fn of_handler(handler: usize) -> Disposition {
+        match handler {
+            SIG_DFL => Disposition::Default,
+            SIG_IGN => Disposition::Ignore,
+            h if h == ours() => Disposition::Catch,
+            _ => Disposition::Foreign,
+        }
+    }
+
+    pub fn disposition(sig: i32) -> R<Disposition> {
+        if !catchable(sig) {
+            return Ok(Disposition::Default);
+        }
+        // The C runtime only tells the handler when another one is set.
+        let old = swap(sig, SIG_IGN)?;
+        swap(sig, old)?;
+        Ok(of_handler(old))
+    }
+
+    pub fn set_disposition(sig: i32, d: Disposition, _restart: bool) -> R<Disposition> {
+        let handler = match d {
+            Disposition::Default => SIG_DFL,
+            Disposition::Ignore => SIG_IGN,
+            Disposition::Catch => ours(),
+            Disposition::Foreign => return disposition(sig),
+        };
+        swap(sig, handler).map(of_handler)
+    }
+
+    pub fn valid_signals() -> Vec<i32> {
+        C_RUNTIME.iter().map(|&(s, _)| s).collect()
+    }
+
+    pub fn raise(sig: i32) -> R<()> {
+        // SAFETY: an accepted signal.
+        if !catchable(sig) || unsafe { c_raise(sig) } != 0 {
+            return Err(FsError("EINVAL"));
+        }
+        Ok(())
+    }
+
+    pub fn strsignal(sig: i32) -> Option<String> {
+        C_RUNTIME.iter().find(|&&(s, _)| s == sig).map(|&(_, text)| text.to_string())
+    }
+
+    pub fn set_restart(_sig: i32, _restart: bool) -> R<()> {
+        unsupported()
+    }
+    pub fn sigmask(_how: i32, _sigs: &[i32]) -> R<Vec<i32>> {
+        unsupported()
+    }
+    pub fn sigpending() -> R<Vec<i32>> {
+        unsupported()
+    }
+    pub fn sigwait(_sigs: &[i32]) -> R<i32> {
+        unsupported()
+    }
+    pub fn pthread_kill(_thread: u64, _sig: i32) -> R<()> {
+        unsupported()
+    }
+    pub fn alarm(_secs: u32) -> u32 {
+        0
+    }
+    pub fn setitimer(_which: i32, _value: f64, _interval: f64) -> R<(f64, f64)> {
+        unsupported()
+    }
+    pub fn getitimer(_which: i32) -> R<(f64, f64)> {
+        unsupported()
+    }
+    pub fn restore_child_defaults() {}
+}
+
+#[cfg(not(any(unix, windows)))]
 mod imp {
     use super::*;
 
@@ -508,3 +639,23 @@ mod imp {
 }
 
 pub use imp::*;
+
+#[cfg(all(test, any(unix, windows)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_raised_signal_is_pending_until_taken() {
+        let term = number("SIGTERM").unwrap();
+        assert!(catchable(term));
+        assert_eq!(set_disposition(term, Disposition::Catch, true), Ok(Disposition::Default));
+        assert_eq!(disposition(term), Ok(Disposition::Catch));
+        for _ in 0..2 {
+            raise(term).unwrap();
+            assert!(any_pending());
+            assert_eq!(take_pending(), [term]);
+        }
+        assert_eq!(set_disposition(term, Disposition::Default, true), Ok(Disposition::Catch));
+        assert!(!any_pending());
+    }
+}
