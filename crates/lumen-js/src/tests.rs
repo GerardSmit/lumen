@@ -12468,7 +12468,7 @@ fn property_append_assignment_keeps_its_semantics_on_the_shared_loop() {
         var strict = Object.freeze({k: 'f'}), threw = false; \
         try { (function () { 'use strict'; strict.k += 'g'; })(); } catch (e) { threw = e.name; } out.push(threw); \
         out.join()";
-    let expected = "40,41,40,41,a1,1a,3,qT,get-setgs,base-rhs,br,f,TypeError";
+    let expected = "40,41,40,41,a1,1a,3,qT,get-setgs-get,base-rhs,br,f,TypeError";
     assert_eq!(run_bytecode(src), expected);
     assert_eq!(run(src), expected);
 }
@@ -12640,4 +12640,73 @@ fn element_sites_mix_typed_arrays_arrays_and_objects() {
     })()"#;
     let out = same_with_and_without_jit(src);
     assert!(out.ends_with(",TypeError"));
+}
+
+/// The result of `src` without the JIT, which must equal the result once its hot code is
+/// compiled with what the interpreter saw.
+fn same_when_hot(src: &str) -> String {
+    let plain = run_with_jit(src, crate::JitMode::Disabled);
+    assert_eq!(run_with_jit(src, crate::JitMode::Hot), plain);
+    assert_eq!(run_with_jit(src, crate::JitMode::Eager), plain);
+    plain
+}
+
+#[test]
+fn inlined_methods_storing_several_fields_keep_their_semantics() {
+    let src = r#"(function () {
+        class P { constructor(x, y) { this.x = x; this.y = y; this.on = false; }
+            step(o, dt) { this.x = this.x + o.x * dt; this.y = this.y + this.x * dt; this.on = true; return this.y; }
+            swap(o) { this.x = o.y; o.y = this.x; return o.y; } }
+        var out = [], a = new P(1, 2), b = new P(3, 4);
+        function run(p, q, dt) { return p.step(q, dt); }
+        function turn(p, q) { return p.swap(q); }
+        for (var i = 0; i < 20000; i++) { run(a, b, 0.5); turn(a, b); }
+        out.push(a.x, a.y, a.on, b.x, b.y);
+        a.x = 1; a.y = 2;
+        // The receiver is also the argument, then a store meets a value that is no number.
+        out.push(run(a, a, 1), a.x, a.y, turn(a, a), a.x, a.y);
+        a.x = 1; a.y = 'n';
+        out.push(run(a, b, 1), a.x, a.y);
+        return out.join();
+    })()"#;
+    same_when_hot(src);
+}
+
+#[test]
+fn call_site_follows_closures_sharing_their_code() {
+    let src = r#"(function () {
+        function adder(n) { return function (x) { return x + n; }; }
+        function other(x) { return x - 1; }
+        function call(f, x) { return f(x); }
+        var total = 0;
+        for (var i = 0; i < 5000; i++) {
+            total += call(adder(i), 1);
+            if (i % 7 === 0) total += call(other, i);
+        }
+        return total;
+    })()"#;
+    assert_eq!(same_when_hot(src), "14288570");
+}
+
+#[test]
+fn appends_to_fields_and_maybe_uninitialized_bindings_survive_compilation() {
+    let src = r#"(function () {
+        function bump(o, v) { o.n += v; o.s += v; return o.n; }
+        var o = { n: 0, s: '' }, out = [];
+        for (var i = 0; i < 3000; i++) bump(o, 1);
+        out.push(o.n, o.s.length, bump(o, 'x'), o.s.length);
+        function loop(k) {
+            var seen = 0;
+            for (var i = 0; i < k; i++) {
+                if (i > 2) seen += late;
+                if (i === 2) var unused = i;
+            }
+            let late = 1;
+            return seen;
+        }
+        for (var j = 0; j < 100; j++) out.push(loop(2) + '');
+        try { loop(5); } catch (e) { out.push(e.constructor.name); }
+        return out.slice(0, 4).join() + ',' + out[out.length - 1];
+    })()"#;
+    assert_eq!(same_when_hot(src), "3000,3000,3000x,3001,ReferenceError");
 }

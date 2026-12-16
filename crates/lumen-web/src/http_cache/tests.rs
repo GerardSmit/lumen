@@ -74,6 +74,9 @@ impl Server {
                     break;
                 }
             }
+            // Windows resets a connection that closes with unread data.
+            let length = request.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse().ok());
+            std::io::copy(&mut std::io::Read::take(reader, length.unwrap_or(0)), &mut std::io::sink()).unwrap();
             let index = {
                 let mut seen = seen.lock().unwrap();
                 seen.push(request.clone());
