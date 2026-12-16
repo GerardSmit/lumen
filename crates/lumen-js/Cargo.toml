@@ -28,6 +28,7 @@ lumen-bind = { path = "../lumen-bind" }
 [features]
 default = ["compiler", "intl", "typed", "jit"]
 compiler = []
+# Native code for hot functions (the shared JIT). Without it scripts run in the bytecode loop.
 jit = ["compiler", "dep:lumen-codegen"]
 # The typed tier's TypeScript/JSDoc analysis (`lumen::typescript::analyze`, the checker behind
 # `lumen typed`). TypeScript *syntax* is always parsed; this adds the type checker. Off for a

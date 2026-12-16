@@ -112,43 +112,49 @@ impl Lang for JsLang {
         identity: 1 << 3 | 1 << 4 | 1 << 8,
         unit: 1 << 0 | 1 << 2,
         distinct: 0x1ff,
-    });    const JIT: Option<JitSpec> = Some(JitSpec {
-        num_tag: 4,
-        nil_tag: 0,
-        // Undefined, Empty, Null, Bool, Num.
-        trivial: 0b1_1111,
-        truth: &[
-            Truth::False,
-            Truth::False,
-            Truth::False,
-            Truth::Bool,
-            Truth::NonzeroNotNan,
-            Truth::Slow,
-            Truth::Slow,
-            Truth::True,
-            Truth::Slow,
-        ],
-        ieee: &[ArithOp::Add, ArithOp::Sub, ArithOp::Mul, ArithOp::Div],
-        // Strings (`StrCore`) and objects (`Gc`) count in a saturating `u32` at the start of
-        // their allocation; symbols and BigInts are `Rc`s (released by helpers).
-        rc: Some(RcSpec {
-            tags: 1 << 6 | 1 << 8,
-            offset: 0,
-            wide: false,
-            sticky: true,
-        }),
-        cell: None,
-        call: Some(CallSpec {
-            tag: 8,
-            kind: None,
-            closure: || 0,
-        }),
-        int_tag: None,
-        num_ints: true,
-        int_div: None,
-        float_mod: Some(lumen_vm::bytecode::jit::FloatMod::Fmod),
-        vector: None,
     });
+
+    const JIT: Option<JitSpec> = if cfg!(feature = "jit") {
+        Some(JitSpec {
+            num_tag: 4,
+            nil_tag: 0,
+            // Undefined, Empty, Null, Bool, Num.
+            trivial: 0b1_1111,
+            truth: &[
+                Truth::False,
+                Truth::False,
+                Truth::False,
+                Truth::Bool,
+                Truth::NonzeroNotNan,
+                Truth::Slow,
+                Truth::Slow,
+                Truth::True,
+                Truth::Slow,
+            ],
+            ieee: &[ArithOp::Add, ArithOp::Sub, ArithOp::Mul, ArithOp::Div],
+            // Strings (`StrCore`) and objects (`Gc`) count in a saturating `u32` at the start of
+            // their allocation; symbols and BigInts are `Rc`s (released by helpers).
+            rc: Some(RcSpec {
+                tags: 1 << 6 | 1 << 8,
+                offset: 0,
+                wide: false,
+                sticky: true,
+            }),
+            cell: None,
+            call: Some(CallSpec {
+                tag: 8,
+                kind: None,
+                closure: || 0,
+            }),
+            int_tag: None,
+            num_ints: true,
+            int_div: None,
+            float_mod: Some(lumen_vm::bytecode::jit::FloatMod::Fmod),
+            vector: None,
+        })
+    } else {
+        None
+    };
 
     fn jit_mode(&self) -> JitMode {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
