@@ -87,7 +87,7 @@ fn module_fn(name: &str) -> Option<MathFn> {
         "pow" => f2!(fmath::powf),
         "atan2" => f2!(fmath::atan2),
         "copysign" => f2!(f64::copysign),
-        "fmod" => f2!(|x: f64, y: f64| x % y),
+        "fmod" => f2!(lumen_common::float::fmod),
         _ => return None,
     };
     // Domain and range errors show as a result that is not finite.

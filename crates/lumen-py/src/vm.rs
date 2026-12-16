@@ -618,7 +618,7 @@ pub fn dict_get_name(d: &Obj, name: &Obj) -> Option<Value> {
         let dd = dd.borrow();
         return dd
             .find_str(s.hash(), &s.s)
-            .and_then(|i| dd.get(i).map(|e| e.val.clone()));
+            .and_then(|i| dd.value(i));
     }
     None
 }
@@ -649,7 +649,7 @@ pub fn dict_get_str(d: &Obj, name: &str) -> Option<Value> {
         let dd = dd.borrow();
         return dd
             .find_str(hash_str(name), name)
-            .and_then(|i| dd.get(i).map(|e| e.val.clone()));
+            .and_then(|i| dd.value(i));
     }
     None
 }

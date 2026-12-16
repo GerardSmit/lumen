@@ -17,22 +17,83 @@ doctest = false
 workspace = true
 
 [features]
+default = ["runtime"]
+# Without runtime this crate exposes heap, collect and value (core + alloc).
+# Console hosts that link native code need neither the JIT nor OS libraries.
+runtime = ["dep:lumen-common", "dep:lumen-os", "dep:lumen-codegen", "dep:web-time"]
 # Browser embeds can opt into the shared WebAssembly JIT host.
-wasm-host = ["dep:wasm-bindgen", "dep:js-sys"]
+wasm-host = ["runtime", "dep:wasm-bindgen", "dep:js-sys"]
 # Exact slab-chunk counters in `lumen_common::fastalloc` (the engine's memory report).
-mem-stats = ["lumen-common/mem-stats"]
+mem-stats = ["runtime", "lumen-common/mem-stats"]
+# Pick one slab geometry for the entire executable. gc-minimal implies gc-embedded
+# so feature unification (including --all-features) always picks the smaller layout.
+gc-embedded = []
+gc-minimal = ["gc-embedded"]
+# Freestanding nightly builds can also report allocation failure during
+# heap setup (Rc::try_new currently requires allocator_api).
+gc-fallible-init = []
 
 [dependencies]
 wasm-bindgen = { version = "0.2.127", optional = true }
 js-sys = { version = "0.3", optional = true }
-lumen-common = { path = "../lumen-common" }
+lumen-common = { path = "../lumen-common", optional = true }
 # Page size and page release for the object slab.
-lumen-os = { path = "../lumen-os" }
+lumen-os = { path = "../lumen-os", optional = true }
 # `Instant` that works on wasm32-unknown-unknown (std's panics there); std's own elsewhere.
-web-time = "1"
+web-time = { version = "1", optional = true }
 # The JIT: IR, optimizer and backends the shared front end (`bytecode::jit`) compiles to.
-lumen-codegen = { path = "../lumen-codegen" }
+lumen-codegen = { path = "../lumen-codegen", optional = true }
 
 [[bench]]
 name = "bytecode"
 harness = false
+required-features = ["runtime"]
+
+# The standalone heap runs its own unit tests without linking the interpreter.
+[[test]]
+name = "bytecode"
+required-features = ["runtime"]
+
+[[test]]
+name = "bytecode_jit"
+required-features = ["runtime"]
+
+[[test]]
+name = "debug"
+required-features = ["runtime"]
+
+[[test]]
+name = "fold"
+required-features = ["runtime"]
+
+[[test]]
+name = "frame_returns"
+required-features = ["runtime"]
+
+[[test]]
+name = "inline"
+required-features = ["runtime"]
+
+[[test]]
+name = "jit"
+required-features = ["runtime"]
+
+[[test]]
+name = "jit_extensions"
+required-features = ["runtime"]
+
+[[test]]
+name = "jit_int"
+required-features = ["runtime"]
+
+[[test]]
+name = "jit_memory"
+required-features = ["runtime"]
+
+[[test]]
+name = "math_calls"
+required-features = ["runtime"]
+
+[[test]]
+name = "variants"
+required-features = ["runtime"]

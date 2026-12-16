@@ -246,7 +246,7 @@ fn int_key(n: f64) -> Option<i32> {
 #[inline]
 fn array_index(k: &Value) -> Option<usize> {
     match k {
-        Value::Num(n) if *n >= 1.0 && *n < 4294967296.0 && n.fract() == 0.0 => Some(*n as usize - 1),
+        Value::Num(n) => Some(lumen_common::float::exact_u32(*n)?.checked_sub(1)? as usize),
         _ => None,
     }
 }
@@ -288,14 +288,32 @@ impl Table {
 
     /// `luaH_new(narray, nhash)`: an array part of `narray` nils and room for `nhash` keys.
     pub fn with_capacity(narr: usize, nhash: usize) -> Table {
-        let mut t = Table::default();
-        if narr > 0 {
-            t.arr.resize_with(narr.min(MAX_SIZE), || Slot::pack(Value::Nil));
+        Self::try_filled(narr.min(MAX_SIZE), nhash, &Value::Nil).expect("table allocation")
+    }
+
+    /// Actual backing-store bytes for a constructor, including hash rounding.
+    pub(crate) fn storage_bytes(narr: usize, nhash: usize) -> Result<usize, KeyError> {
+        if narr > MAX_SIZE || nhash > MAX_SIZE {
+            return Err(KeyError::Overflow);
         }
-        if nhash > 0 {
-            t.set_node_vector(nhash);
+        let nodes = if nhash == 0 { 0 } else { nhash.next_power_of_two() };
+        let arr = narr.checked_mul(std::mem::size_of::<Slot>()).ok_or(KeyError::Overflow)?;
+        nodes.checked_mul(std::mem::size_of::<Node>())
+            .and_then(|bytes| arr.checked_add(bytes))
+            .ok_or(KeyError::Overflow)
+    }
+
+    /// Build directly in packed storage. In particular table.create does not
+    /// need a temporary vector of full-width Values alongside its final array.
+    pub(crate) fn try_filled(narr: usize, nhash: usize, fill: &Value) -> Result<Table, KeyError> {
+        let mut arr = Vec::new();
+        if narr != 0 {
+            arr.try_reserve_exact(narr).map_err(|_| KeyError::Memory)?;
+            arr.resize(narr, Slot::pack(fill.clone()));
         }
-        t
+        let mut t = Table { arr: arr.into(), ..Table::default() };
+        t.set_node_vector(Self::new_nodes(nhash)?);
+        Ok(t)
     }
 
     /// A table whose array part is `items` (nils included, like a constructor's list).
@@ -320,18 +338,20 @@ impl Table {
         self.nodes.len()
     }
 
-    fn set_node_vector(&mut self, size: usize) {
-        if size == 0 {
-            self.nodes = Vec::new();
-            self.lsizenode = 0;
-            self.lastfree.set(0);
-            return;
+    fn new_nodes(size: usize) -> Result<Vec<Node>, KeyError> {
+        let mut nodes = Vec::new();
+        if size != 0 {
+            let n = size.checked_next_power_of_two().ok_or(KeyError::Overflow)?;
+            nodes.try_reserve_exact(n).map_err(|_| KeyError::Memory)?;
+            nodes.resize_with(n, Node::default);
         }
-        let lsize = ceil_log2(size);
-        let n = 1usize << lsize;
-        self.nodes = vec![Node::default(); n];
-        self.lsizenode = lsize as u8;
-        self.lastfree.set(n as i32);
+        Ok(nodes)
+    }
+
+    fn set_node_vector(&mut self, nodes: Vec<Node>) {
+        self.lsizenode = ceil_log2(nodes.len()) as u8;
+        self.lastfree.set(nodes.len() as i32);
+        self.nodes = nodes;
     }
 
     #[inline]
@@ -510,19 +530,19 @@ impl Table {
     }
 
     /// `SETLIST`: store `vals` at `first..` (1-based), growing the array part to hold them.
-    pub fn set_list(&mut self, first: usize, vals: impl ExactSizeIterator<Item = Value>) {
-        let last = first + vals.len() - 1;
+    pub fn set_list(&mut self, first: usize, vals: impl ExactSizeIterator<Item = Value>) -> Result<(), KeyError> {
+        let start = first.checked_sub(1).ok_or(KeyError::Overflow)?;
+        let last = start.checked_add(vals.len()).ok_or(KeyError::Overflow)?;
         if vals.len() > 0 && last > self.arr.len() {
-            let _ = self.resize_array(last);
+            if last > MAX_SIZE {
+                return Err(KeyError::Overflow);
+            }
+            self.resize_array(last)?;
         }
         for (j, v) in vals.enumerate() {
-            let i = first - 1 + j;
-            if i < self.arr.len() {
-                self.arr[i] = Slot::pack(v);
-            } else {
-                self.set_int(i as i64 + 1, v);
-            }
+            self.arr[start + j] = Slot::pack(v);
         }
+        Ok(())
     }
 
     /// `newkeytagged`: the place for the new key `k` (`int`: `k` as an integer).
@@ -634,25 +654,31 @@ impl Table {
         if limit != 0 && (arr_bytes > limit || node_bytes > limit) {
             return Err(KeyError::Memory);
         }
+        let new_nodes = Self::new_nodes(nhsize)?;
         let old_arr_len = self.arr.len();
+        if nasize > old_arr_len {
+            // Luau arrays always own a heap buffer. Reuse it and restore it
+            // on a failed reservation before changing any table entries.
+            let mut arr = std::mem::take(&mut self.arr).into_vec(0);
+            let growth = arr.try_reserve_exact(nasize - old_arr_len);
+            self.arr = arr.into();
+            growth.map_err(|_| KeyError::Memory)?;
+            self.arr.resize_with(nasize, || Slot::pack(Value::Nil));
+        }
         let old_nodes = std::mem::take(&mut self.nodes);
-        let mut vanishing = Vec::new();
+        self.set_node_vector(new_nodes);
         if nasize < old_arr_len {
+            // Reinsert in the original order directly from the old tail.
+            // A second vector of full-width Values could exceed the budget.
             for i in nasize..old_arr_len {
                 let s = &self.arr[i];
                 if !s.is_hole() {
-                    vanishing.push((i, s.unpack()));
+                    let k = Value::Num((i + 1) as f64);
+                    let h = key_hash(&k);
+                    self.reinsert(k, s.unpack(), h, false);
                 }
             }
             self.arr.truncate(nasize);
-        } else if nasize > old_arr_len {
-            self.arr.resize_with(nasize, || Slot::pack(Value::Nil));
-        }
-        self.set_node_vector(nhsize);
-        for (i, v) in vanishing {
-            let k = Value::Num((i + 1) as f64);
-            let h = key_hash(&k);
-            self.reinsert(k, v, h, false);
         }
         for node in old_nodes.into_iter().rev() {
             if !node.val.is_nil() {

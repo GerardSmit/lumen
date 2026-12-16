@@ -11,6 +11,8 @@ use lumen_vm::heap::Gc;
 use std::any::TypeId;
 use std::collections::HashMap;
 
+mod gc;
+
 /// The dispatch loop's thread for Luau.
 pub type VmThread = lumen_vm::bytecode::Thread<Runtime>;
 
@@ -84,14 +86,9 @@ pub struct Runtime {
     /// The largest single allocation `table.create` may make, in bytes (0: no limit). Upstream's
     /// conformance runner fails large reallocations to test out-of-memory errors.
     pub(crate) alloc_limit: usize,
-    /// Allocation (in bytes, roughly) since the last automatic collection; the loop's hooks
-    /// collect once it passes `gc_threshold` ([`Runtime::gc_debt`]).
-    pub(crate) gc_debt: usize,
-    pub(crate) gc_threshold: usize,
+    gc: gc::Schedule,
     /// `collectgarbage("stop")`.
     pub(crate) gc_stopped: bool,
-    /// `collectgarbage("step")` work since the last collection, in bytes.
-    pub(crate) gc_work: usize,
     /// The continuation of a native yielding through [`Runtime::yield_with`].
     pub(crate) yield_cont: Option<Cont>,
     /// What a wrapped native asked to do after it returns ([`crate::yieldable`]).
@@ -193,10 +190,8 @@ impl Runtime {
             xp_active: Vec::new(),
             trace_native: false,
             alloc_limit: 0,
-            gc_debt: 0,
-            gc_threshold: GC_MIN_THRESHOLD,
+            gc: gc::Schedule::default(),
             gc_stopped: false,
-            gc_work: 0,
             yield_cont: None,
             pending_next: None,
             coverage: std::collections::HashMap::new(),
@@ -398,44 +393,6 @@ impl Runtime {
     }
 }
 
-/// The least allocation between two automatic collections.
-const GC_MIN_THRESHOLD: usize = 4 << 20;
-
-impl Runtime {
-    /// Count `bytes` of allocation toward the next automatic collection.
-    #[inline]
-    pub(crate) fn gc_debt(&mut self, bytes: usize) {
-        self.gc_debt += bytes;
-    }
-
-    /// Past the threshold, run the cycle collector (so weak tables clear without an explicit
-    /// `collectgarbage`). Called only at the loop's collection points, where no object is
-    /// borrowed.
-    #[inline]
-    pub(crate) fn gc_check(&mut self) {
-        if self.gc_debt > self.gc_threshold && !self.gc_stopped {
-            self.gc_full();
-        }
-    }
-
-    /// The heap size `collectgarbage("count")` reports: the live objects (estimated at 64 bytes
-    /// each) plus what was allocated since the last collection, so it grows and drops as a
-    /// tracing collector's heap does even though most objects are freed as soon as unreferenced.
-    pub fn heap_bytes(&self) -> usize {
-        crate::obj::live_objects().max(0) as usize * 64 + self.gc_debt
-    }
-
-    /// A full collection, then the next threshold (twice the live heap, as upstream's default
-    /// goal of 200%).
-    pub(crate) fn gc_full(&mut self) {
-        crate::obj::collect_garbage();
-        self.gc_debt = 0;
-        self.gc_work = 0;
-        let live = crate::obj::live_objects().max(0) as usize * 64;
-        self.gc_threshold = (2 * live).max(GC_MIN_THRESHOLD);
-    }
-}
-
 /// A native's continuation after it yields (`lua_yield` from a `lua_pushcclosurek` function):
 /// given the resume values, it returns the native call's results.
 pub type Cont = Box<dyn FnOnce(&mut Runtime, &[Value]) -> LResult<Vec<Value>>>;
@@ -470,21 +427,26 @@ impl Runtime {
     pub fn set_heap_limit(&mut self, bytes: usize) {
         self.heap = lumen_common::limits::HeapBudget::thread(bytes);
         self.slab_base = crate::obj::slab_bytes();
+        self.update_gc_threshold();
     }
 
-    /// Bytes counted against the heap limit: the larger of the object slabs mapped since the
-    /// limit was set (every GC object lives in them; exact without any allocator support) and
-    /// what this thread allocated through `ClassAlloc` when that is the global allocator (which
-    /// also sees string and table payloads, and may or may not see the slabs, by platform).
+    /// Bytes counted since the limit was set. ClassAlloc tracks the thread's
+    /// dynamic storage including slab allocations, except on Windows where
+    /// slabs are mapped outside the allocator. Without it only slabs are seen.
     pub fn heap_used(&self) -> usize {
         let slab = crate::obj::slab_bytes().saturating_sub(self.slab_base);
-        slab.max(self.heap.used().unwrap_or(0))
+        let allocated = self.heap.used().unwrap_or(0);
+        if cfg!(windows) {
+            slab.saturating_add(allocated)
+        } else {
+            slab.max(allocated)
+        }
     }
 
     /// Whether an interrupt handle or a heap limit is set.
     #[inline]
     pub fn has_limits(&self) -> bool {
-        self.interrupt.is_some() || self.heap.is_set()
+        self.interrupt.is_some() || self.heap.is_set() || self.gc.failed
     }
 
     /// The safepoint poll: the interrupt, then the heap limit.
@@ -494,6 +456,9 @@ impl Runtime {
             if h.is_interrupted() {
                 return Err(LuauError::thrown(Value::str(INTERRUPTED)));
             }
+        }
+        if std::mem::take(&mut self.gc.failed) {
+            return Err(crate::table::KeyError::Memory.error());
         }
         if self.heap.is_set() {
             return self.check_heap();
@@ -505,7 +470,8 @@ impl Runtime {
     #[inline(never)]
     fn check_heap(&mut self) -> LResult<()> {
         if self.heap_used() > self.heap.limit() {
-            self.gc_full();
+            self.collect_gc()?;
+            self.release_gc_memory();
             if self.heap_used() > self.heap.limit() {
                 return Err(LuauError::thrown(Value::str("not enough memory")));
             }

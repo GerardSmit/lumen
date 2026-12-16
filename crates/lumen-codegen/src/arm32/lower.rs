@@ -249,19 +249,7 @@ pub fn lower(
 
     let entry = f.entry();
     let pre_entry = !cfg.preds[entry.index()].is_empty();
-    let order = crate::cfg::sink_cold(
-        f,
-        cfg,
-        super::super::aarch64::lower::rotate_loops(
-            f,
-            cfg,
-            f.layout
-                .iter()
-                .copied()
-                .filter(|&b| cfg.is_reachable(b))
-                .collect(),
-        ),
-    );
+    let (order, _) = crate::cfg::native_layout(f, cfg);
     let mut bmap = vec![usize::MAX; f.blocks.len()];
     for (i, &b) in order.iter().enumerate() {
         bmap[b.index()] = i + pre_entry as usize;

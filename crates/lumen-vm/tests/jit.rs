@@ -310,6 +310,84 @@ fn trace_skips_a_loop_with_no_complete_native_iteration() {
 }
 
 #[test]
+fn native_leaves_borrow_arguments_and_recheck_the_callee_and_result_count() {
+    for mode in [JitMode::Off, JitMode::Eager] {
+        let mut vm = toy(mode);
+        for n in [1, 2] {
+            let mut b = Builder::<Toy>::new("apply", 3, false);
+            b.abc(Op::Call, 0, 3, n + 1);
+            b.abc(Op::Return, 0, n + 1, 0);
+            let f = func(build(b));
+            if mode == JitMode::Eager {
+                assert!(jit::compile_now(&mut vm, &proto_of(&f)));
+            }
+            let invoke = |vm: &mut Toy, callee| {
+                run_fn(vm, f.clone(), &[Value::Native(callee), num(8.0), num(5.0)])
+            };
+            let before = vm.native_leaves;
+            let mut count = vec![num(2.0)];
+            let mut sum = vec![num(13.0)];
+            if n == 2 {
+                count.push(Value::default());
+                sum.push(num(3.0));
+            }
+            assert_eq!(invoke(&mut vm, n_count), Ok(count.clone()));
+            assert_eq!(invoke(&mut vm, n_sumdiff), Ok(sum));
+            assert_eq!(invoke(&mut vm, n_error), Err(num(8.0)));
+            assert_eq!(invoke(&mut vm, n_count), Ok(count));
+            assert_eq!(vm.native_leaves - before, if n == 1 { 2 } else { 0 });
+        }
+    }
+}
+
+#[test]
+fn branch_feedback_is_lazy_without_read_kind_speculation() {
+    // Toy has a JIT but does not request speculative number reads.
+    let mut b = Builder::<Toy>::new("min", 2, false);
+    let lt = b.cmp_jump(Op::JumpIfLt, 0, 1, false);
+    b.abc(Op::Return, 1, 2, 0);
+    b.here(lt).unwrap();
+    b.abc(Op::Return, 0, 2, 0);
+    let f = func(build(b));
+    let p = proto_of(&f);
+    let warm = [num(5.0), num(2.0)];
+    for mode in [JitMode::Off, JitMode::AotOnly] {
+        assert_eq!(run_fn(&mut toy(mode), f.clone(), &warm), Ok(vec![num(2.0)]));
+        assert_eq!(p.jit.feedback_table_bytes(), 0);
+    }
+    let mut vm = toy(JitMode::On);
+    for _ in 0..15 {
+        assert_eq!(run_fn(&mut vm, f.clone(), &warm), Ok(vec![num(2.0)]));
+    }
+    assert_eq!(p.jit.feedback_table_bytes(), p.code.len());
+    assert!(jit::compile_now(&mut vm, &p));
+    // The never-taken branch still has its ordinary semantics in native code.
+    assert_eq!(run_fn(&mut vm, f, &[num(-1.0), num(3.0)]), Ok(vec![num(-1.0)]));
+}
+
+#[test]
+fn aot_only_interprets_hot_code_without_a_native_image() {
+    let mut vm = toy(JitMode::AotOnly);
+    let sum = sum_loop();
+    let p = proto_of(&sum);
+    for hint in [false, true] {
+        if hint {
+            p.request_native();
+        }
+        assert_eq!(run_fn(&mut vm, sum.clone(), &[num(10_000.0)]), Ok(vec![num(50_005_000.0)]));
+        assert!(!jit::compile_now(&mut vm, &p));
+        assert_eq!(p.jit.compiles(), 0);
+        assert!(!p.jit.has_code());
+    }
+    vm.jit = ToyJit(JitMode::Eager);
+    assert!(jit::compile_now(&mut vm, &p));
+    vm.jit = ToyJit(JitMode::AotOnly);
+    assert!(jit::compile_now(&mut vm, &p));
+    assert_eq!(run_fn(&mut vm, sum, &[num(10_000.0)]), Ok(vec![num(50_005_000.0)]));
+    assert_eq!(p.jit.compiles(), 1);
+}
+
+#[test]
 fn leaf_loops_selects_hot_backedges_and_honours_explicit_requests() {
     let mut vm = toy(JitMode::LeafLoops);
     let args = &[num(10_000.0)];
@@ -378,6 +456,102 @@ fn trivial_boxed_constants_still_release_the_previous_destination() {
     assert_eq!(run_fn(&mut vm, f.clone(), std::slice::from_ref(&old)), Ok(vec![Value::Bool(true)]));
     assert!(proto_of(&f).jit.has_code());
     assert_eq!(Rc::strong_count(t), count);
+}
+
+fn install_toy_image(vm: &mut Toy, f: &Value, twin: &Value) -> bool {
+    use jit::aot;
+    use lumen_common::aot::Language;
+
+    let version = [1; 16];
+    if aot::host_target(version, 1).is_none() {
+        return false;
+    }
+    let p = proto_of(f);
+    let protos = std::slice::from_ref(&p);
+    // Only the container needs a language ID. No frontend bytecode is embedded.
+    let (image, skipped) = aot::encode(vm, Language::JavaScript, version, 1, &[], protos, &[proto_of(twin)]).unwrap();
+    assert!(skipped.is_empty(), "{skipped:?}");
+    let image = image.unwrap();
+    let (_, _, metadata) = aot::parts(&image).unwrap();
+    assert_eq!(aot::load(vm, protos, &image, metadata, version, 1).unwrap(), 1);
+    assert!(p.jit.has_code());
+    true
+}
+
+#[test]
+fn image_returns_polymorphic_arithmetic_without_losing_native_code() {
+    let build_add = || {
+        let mut b = Builder::<Toy>::new("add", 2, false);
+        b.abc(Op::Add, 0, 0, 1);
+        b.abc(Op::Return, 0, 2, 0);
+        func(build(b))
+    };
+    let mut vm = toy(JitMode::AotOnly);
+    let f = build_add();
+    let p = proto_of(&f);
+    if !install_toy_image(&mut vm, &f, &build_add()) {
+        return;
+    }
+    let compiles = p.jit.compiles();
+    for _ in 0..tier::DEOPT_LIMIT * 2 {
+        assert_eq!(run_fn(&mut vm, f.clone(), &[s("a"), s("b")]), Ok(vec![s("ab")]));
+        assert_eq!(run_fn(&mut vm, f.clone(), &[num(11.0), num(12.0)]), Ok(vec![num(23.0)]));
+        assert!(run_fn(&mut vm, f.clone(), &[s("a"), num(2.0)]).is_err());
+    }
+    assert!(p.jit.has_code());
+    assert_eq!(p.jit.compiles(), compiles);
+}
+
+#[test]
+fn literal_string_additions_do_not_retire_native_code() {
+    // Predict both operand orders, a copied literal and the result of an
+    // earlier addition. The last operand is a boxed parameter, not a literal.
+    for reverse in [false, true] {
+        let mut b = Builder::<Toy>::new("concat", 1, false);
+        let prefix = b.konst(s("a"));
+        b.load_k(1, prefix);
+        b.abc(Op::Move, 2, 1, 0);
+        b.load_int(1, 0).unwrap();
+        let (x, y) = if reverse { (0, 2) } else { (2, 0) };
+        b.abc(Op::Add, 2, x, y);
+        b.abc(Op::Add, 0, 2, 0);
+        b.abc(Op::Return, 0, 2, 0);
+        let f = func(build(b));
+        let p = proto_of(&f);
+        let mut vm = toy(JitMode::Eager);
+        for _ in 0..tier::DEOPT_LIMIT * 2 {
+            let want = if reverse { "bab" } else { "abb" };
+            assert_eq!(run_fn(&mut vm, f.clone(), &[s("b")]), Ok(vec![s(want)]));
+        }
+        assert!(p.jit.has_code());
+        assert_eq!(p.jit.compiles(), 1);
+        assert!(run_fn(&mut vm, f, &[num(1.0)]).is_err());
+    }
+}
+
+#[test]
+fn arithmetic_after_a_mixed_join_keeps_both_paths_native() {
+    // At the join there is a literal string on one edge and a number on
+    // the other. The same additions must support both, even after warmup.
+    let mut b = Builder::<Toy>::new("mixed", 1, false);
+    let text = b.konst(s("a"));
+    let number = b.konst(num(2.0));
+    b.load_k(1, text);
+    let skip = b.jump(Op::JumpIfNot, 0);
+    b.load_k(1, number);
+    b.here(skip).unwrap();
+    b.abc(Op::Add, 1, 1, 1);
+    b.abc(Op::Add, 1, 1, 1);
+    b.abc(Op::Return, 1, 2, 0);
+    let f = func(build(b));
+    let p = proto_of(&f);
+    let mut vm = toy(JitMode::Eager);
+    for _ in 0..tier::DEOPT_LIMIT * 2 {
+        assert_eq!(run_fn(&mut vm, f.clone(), &[Value::Bool(true)]), Ok(vec![num(8.0)]));
+        assert_eq!(run_fn(&mut vm, f.clone(), &[Value::Bool(false)]), Ok(vec![s("aaaa")]));
+    }
+    assert!(p.jit.has_code());
+    assert_eq!(p.jit.compiles(), 1);
 }
 
 #[test]
@@ -538,6 +712,50 @@ fn throwing_loop() -> Value {
 
 fn native(f: NativeFn) -> Value {
     Value::Native(f)
+}
+
+#[test]
+fn nested_handlers_only_replace_the_exception_slot_on_throw() {
+    fn nested() -> Value {
+        let mut b = Builder::<Toy>::new("nested", 2, false);
+        let err = b.konst(native(n_error));
+        b.load_int(2, 31).unwrap();
+        b.load_int(3, 47).unwrap();
+        let outer = b.jump(Op::PushHandler, 2);
+        let inner = b.jump(Op::PushHandler, 3);
+        // Both slots still hold their original numbers on normal edges.
+        let normal = b.jump(Op::JumpIfNot, 0);
+        let keep = b.jump(Op::JumpIfNot, 1);
+        b.abc(Op::PopHandler, 0, 0, 0);
+        b.here(keep).unwrap();
+        b.load_k(4, err);
+        b.load_int(5, 83).unwrap();
+        b.abc(Op::Call, 4, 2, 1);
+        b.here(normal).unwrap();
+        b.abc(Op::PopHandler, 0, 0, 0);
+        b.here(inner).unwrap();
+        b.abc(Op::PopHandler, 0, 0, 0);
+        b.here(outer).unwrap();
+        b.abc(Op::Return, 2, 3, 0);
+        func(build(b))
+    }
+    for mode in [JitMode::Off, JitMode::On, JitMode::Eager, JitMode::AotOnly] {
+        let mut vm = toy(mode);
+        let f = nested();
+        let p = proto_of(&f);
+        match mode {
+            JitMode::AotOnly if !install_toy_image(&mut vm, &f, &nested()) => continue,
+            JitMode::On | JitMode::Eager => assert!(jit::compile_now(&mut vm, &p)),
+            _ => {}
+        }
+        for _ in 0..tier::DEOPT_LIMIT * 2 {
+            for (throw, pop, a, b) in [(false, false, 31.0, 47.0), (true, false, 31.0, 83.0), (true, true, 83.0, 47.0)] {
+                let args = [Value::Bool(throw), Value::Bool(pop)];
+                assert_eq!(run_fn(&mut vm, f.clone(), &args), Ok(vec![num(a), num(b)]), "{mode:?}, {args:?}");
+            }
+        }
+        assert_eq!(p.jit.has_code(), mode != JitMode::Off);
+    }
 }
 
 #[test]
@@ -1176,6 +1394,48 @@ fn two_loops() -> Value {
     b.here(exit2).unwrap();
     b.abc(Op::Return, 3, 2, 0);
     func(build(b))
+}
+
+#[test]
+fn nested_loops_with_two_backedges_to_the_outer_header_keep_both_tails() {
+    fn nested() -> Value {
+        let mut b = Builder::<Toy>::new("nested_loops", 2, false);
+        let one = b.konst(num(1.0));
+        b.load_int(2, 0).unwrap();
+        b.load_int(3, 0).unwrap();
+        let outer = b.pc();
+        let done = b.cmp_jump(Op::JumpIfLe, 0, 3, false);
+        b.load_int(4, 3).unwrap();
+        b.load_int(5, 1).unwrap();
+        b.load_int(6, 1).unwrap();
+        let exit = b.jump(Op::ForNPrep, 4);
+        let inner = b.pc();
+        b.abc(Op::Add, 2, 2, 6);
+        b.jump_to(Op::ForNLoop, 4, None, inner).unwrap();
+        b.here(exit).unwrap();
+        b.abc(Op::SubK, 0, 0, one as u8);
+        let tail = b.cmp_jump(Op::JumpIfLt, 0, 1, false);
+        b.jump_to(Op::JumpBack, 0, None, outer).unwrap();
+        b.here(tail).unwrap();
+        b.abc(Op::AddK, 2, 2, one as u8);
+        b.jump_to(Op::JumpBack, 0, None, outer).unwrap();
+        b.here(done).unwrap();
+        b.abc(Op::Return, 2, 2, 0);
+        func(build(b))
+    }
+    for mode in [JitMode::Off, JitMode::On, JitMode::Eager, JitMode::AotOnly] {
+        let mut vm = toy(mode);
+        let f = nested();
+        if mode == JitMode::AotOnly && !install_toy_image(&mut vm, &f, &nested()) {
+            continue;
+        }
+        for (n, threshold) in [(12_000.0_f64, 4_000.0), (0.0, 0.0), (13.0, 0.0), (11.0, 30.0)] {
+            let expected = 6.0 * n + n.min(threshold);
+            let got = run_fn(&mut vm, f.clone(), &[num(n), num(threshold)]);
+            assert_eq!(got, Ok(vec![num(expected)]), "{mode:?} {n} {threshold}");
+        }
+        assert_eq!(proto_of(&f).jit.has_code(), mode != JitMode::Off);
+    }
 }
 
 /// A loop entry releases the slots of registers that are unboxed later, once and exactly.

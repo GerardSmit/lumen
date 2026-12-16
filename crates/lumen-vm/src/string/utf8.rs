@@ -201,6 +201,22 @@ impl Utf8Str {
             .is_some_and(|c| smuggled_high(c).is_some())
     }
 
+    /// Join a short, flat string to an exact decimal integer in one
+    /// allocation. The signed zeros both give "0". The decimal text is
+    /// ASCII, so no smuggled surrogate pair can form at either seam.
+    pub fn concat_integer(&self, n: f64, string_first: bool) -> Option<Utf8Str> {
+        if self.len() >= super::CONS_MIN || self.is_cons() {
+            return None;
+        }
+        let mut buf = lumen_common::float::IntegerBuffer::default();
+        let digits = buf.exact(n)?;
+        Some(if string_first {
+            Self::concat2(self.as_str(), digits)
+        } else {
+            Self::concat2(digits, self.as_str())
+        })
+    }
+
     /// All of `parts` concatenated, `None` when a smuggled surrogate pair would form across a
     /// seam. A long first part (a growing accumulator in `s = s + a + b`) stays a lazy
     /// concatenation with the rest; everything else is one allocation.
@@ -389,5 +405,26 @@ impl From<&Utf8Str> for std::rc::Rc<str> {
 impl From<Utf8Str> for std::rc::Rc<str> {
     fn from(s: Utf8Str) -> std::rc::Rc<str> {
         std::rc::Rc::from(s.as_str())
+    }
+}
+
+#[cfg(test)]
+mod concat_int_tests {
+    use super::Utf8Str;
+
+    #[test]
+    fn joins_digits_on_either_side() {
+        let s = Utf8Str::from("item");
+        assert_eq!(s.concat_integer(42.0, true).unwrap().as_str(), "item42");
+        assert_eq!(s.concat_integer(-7.0, false).unwrap().as_str(), "-7item");
+        assert_eq!(s.concat_integer(-0.0, true).unwrap().as_str(), "item0");
+    }
+
+    #[test]
+    fn leaves_other_cases_to_the_generic_path() {
+        let s = Utf8Str::from("item");
+        assert!(s.concat_integer(1.5, true).is_none());
+        assert!(s.concat_integer(f64::NAN, true).is_none());
+        assert!(Utf8Str::from("x".repeat(300)).concat_integer(1.0, true).is_none());
     }
 }

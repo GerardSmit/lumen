@@ -101,6 +101,7 @@ pub mod scroll;
 pub mod search;
 pub mod siphash;
 pub mod smuggle;
+pub mod sort;
 pub mod stack;
 pub mod static_str;
 pub mod toggle_task;

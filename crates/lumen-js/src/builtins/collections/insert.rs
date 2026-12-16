@@ -24,30 +24,26 @@ pub(crate) fn map_set_owned(
     this: &Value,
     key: Value,
     value: Value,
-) -> Result<(), Value> {
-    let Some(data) = data(i, this, CollectionKind::Map) else {
-        return Err(i.make_error("TypeError", "method called on an incompatible receiver"));
-    };
+) -> Option<()> {
+    let data = data(i, this, CollectionKind::Map)?;
     data.insert(key, value);
-    Ok(())
+    Some(())
 }
 
-pub(crate) fn set_add_owned(i: &mut Interp, this: &Value, key: Value) -> Result<(), Value> {
-    let Some(data) = data(i, this, CollectionKind::Set) else {
-        return Err(i.make_error("TypeError", "method called on an incompatible receiver"));
-    };
+pub(crate) fn set_add_owned(i: &mut Interp, this: &Value, key: Value) -> Option<()> {
+    let data = data(i, this, CollectionKind::Set)?;
     // Set iteration exposes either side of the pair. Both must contain canonical +0.
     let key = canonicalize_map_key(key);
     data.insert(key.clone(), key);
-    Ok(())
+    Some(())
 }
 
 pub(super) fn map_set(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
-    map_set_owned(i, &this, arg(args, 0), arg(args, 1))?;
+    map_set_owned(i, &this, arg(args, 0), arg(args, 1)).ok_or_else(|| super::incompatible(i))?;
     Ok(this)
 }
 
 pub(super) fn set_add(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
-    set_add_owned(i, &this, arg(args, 0))?;
+    set_add_owned(i, &this, arg(args, 0)).ok_or_else(|| super::incompatible(i))?;
     Ok(this)
 }

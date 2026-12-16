@@ -809,23 +809,47 @@ fn decode(rt: &mut Runtime, bytes: &[u8]) -> Result<(Vec<(Rc<str>, Value)>, Vec<
     Ok((roots, dec.protos))
 }
 
+fn decode_protos(rt: &mut Runtime, path: &Path, bc: &[u8]) -> Result<Vec<Rc<lumen_vm::bytecode::Proto<Runtime>>>, String> {
+    crate::cli::setup_project(rt, path.parent().unwrap_or(Path::new("")));
+    crate::bind::enter(rt);
+    let (_, protos) = decode(rt, bc)?;
+    Ok(protos.iter().flat_map(lumen_vm::bytecode::jit::aot::tree).collect())
+}
+
+/// Add every function in the script and the scripts loaded with it.
+pub fn compile_llvm(path: &Path, compiler: &mut lumen_vm::bytecode::jit::llvm::Compiler) -> Result<(), String> {
+    let bc = compile_file(path)?;
+    let mut rt = Runtime::new();
+    for p in decode_protos(&mut rt, path, &bc)? {
+        // Even static methods reserve R0 for the implicit receiver.
+        let user = usize::from(p.data.is_static)..usize::from(p.nparams);
+        compiler.add_with_fields(&rt, &p, user, 0, |i, fields| {
+            if !p.data.is_static || p.data.rest || p.data.coroutine {
+                return None;
+            }
+            if i.opcode() == crate::lang::ext::SETF {
+                return Some(lumen_vm::bytecode::jit::llvm::RecordOp::Store {
+                    base: i.a(),
+                    src: i.b(),
+                    field: fields.index(p.consts.get(i.aux as usize)?.as_string_like()?)?,
+                });
+            }
+            fields.keyed(i, |k| p.consts.get(k)?.as_string_like())
+        })?;
+    }
+    Ok(())
+}
+
 /// Compile the script at `path` and every script it loads into a native image (AOT-MC); also
 /// the functions left to the interpreter and the JIT. No image when no function compiled.
 #[allow(clippy::type_complexity)]
 pub fn compile_native(path: &Path) -> Result<(Option<Vec<u8>>, Vec<(String, String)>), String> {
     use lumen_vm::bytecode::jit::aot;
     let bc = compile_file(path)?;
-    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-    let decoded = |rt: &mut Runtime| -> Result<Vec<_>, String> {
-        crate::cli::setup_project(rt, &dir);
-        crate::bind::enter(rt);
-        let (_, protos) = decode(rt, &bc)?;
-        Ok(protos.iter().flat_map(aot::tree).collect())
-    };
     let mut rt = Runtime::new();
-    let a = decoded(&mut rt)?;
+    let a = decode_protos(&mut rt, path, &bc)?;
     let mut twin = Runtime::new();
-    let b = decoded(&mut twin)?;
+    let b = decode_protos(&mut twin, path, &bc)?;
     aot::encode(&rt, Language::GDScript, lumen_version(), fingerprint(), &bc, &a, &b)
 }
 

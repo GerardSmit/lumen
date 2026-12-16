@@ -55,6 +55,151 @@ fn external_holder_keeps_cycle_and_what_it_reaches() {
 }
 
 #[test]
+fn wide_weak_payloads_schedule_exactly_one_sweep() {
+    struct CountSweeps;
+    impl CollectHost<Node> for CountSweeps {
+        fn weak_pass(&mut self, marker: &Marker<Node>) {
+            assert_eq!(marker.weak_holders.len(), 1);
+        }
+    }
+
+    let heap = new_heap();
+    let holder = heap.alloc_box(Node::new(1));
+    let live = heap.alloc_box(Node::new(2));
+    let dead = heap.alloc_box(Node::new(3));
+    for _ in 0..MARK_STEP * 3 {
+        link(&holder, E::Weak(live.clone()));
+        link(&holder, E::Weak(dead.clone()));
+    }
+    drop(dead);
+    let stats = collect(&heap, &mut CountSweeps);
+    assert_eq!((stats.marked, stats.garbage), (2, 1));
+    assert_eq!(holder.borrow().edges.len(), MARK_STEP * 3);
+    drop((holder, live));
+    assert_eq!(heap.live_objects(), 0);
+}
+
+#[test]
+fn overflow_preserves_host_edges_weak_sweeps_and_generation_boundaries() {
+    struct SideEdges {
+        children: Vec<Gc<Node>>,
+        seen: Vec<bool>,
+        diagnostics: bool,
+    }
+
+    impl CollectHost<Node> for SideEdges {
+        fn record_parents(&self) -> bool {
+            self.diagnostics
+        }
+
+        fn extra_edges(&mut self, counter: &mut Counter<Node>) {
+            for child in &self.children {
+                counter.edge(child);
+            }
+        }
+
+        fn extra_roots(&mut self, m: &mut Marker<Node>) {
+            let count = self.children.len();
+            assert_eq!(m.marked(), count);
+            assert!(m.has_work());
+            assert_eq!(m.queued() + m.deferred, count);
+            assert_eq!(
+                m.queued(),
+                if self.diagnostics {
+                    count
+                } else {
+                    count.min(MARK_QUEUE)
+                }
+            );
+        }
+
+        fn trace_node(&mut self, node: &Gc<Node>, m: &mut Marker<Node>) {
+            let index = node.borrow().tag as usize;
+            assert!(!self.seen[index], "traced a box twice");
+            self.seen[index] = true;
+            if index == self.seen.len() - 1 {
+                // Overflow again, this time behind the slab cursor. The
+                // children have no external holder and only this host edge.
+                for child in &self.children {
+                    m.mark(child);
+                }
+            }
+        }
+
+        fn weak_pass(&mut self, m: &Marker<Node>) {
+            assert!(!m.has_work());
+            assert!(self.seen.iter().all(|seen| *seen));
+            assert_eq!(m.weak_holders.len(), 1);
+            if self.diagnostics {
+                assert_eq!(m.parents().unwrap().len(), self.children.len());
+            } else {
+                assert!(m.objects.capacity() <= MARK_QUEUE);
+            }
+        }
+    }
+
+    let n = 3 * MARK_STEP;
+    for (scoped, diagnostics) in [(true, false), (false, false), (false, true)] {
+        let heap = new_heap();
+        let mut host = SideEdges {
+            children: (0..n)
+                .map(|i| heap.alloc_box(Node::new(i as u32)))
+                .collect(),
+            seen: vec![false; 2 * n],
+            diagnostics,
+        };
+        let roots: Vec<_> = (n..2 * n)
+            .map(|i| heap.alloc_box(Node::new(i as u32)))
+            .collect();
+        let last = roots.last().unwrap();
+        let dead = heap.alloc_box(Node::new(2 * n as u32));
+        link(last, E::Weak(dead));
+        let stats = if scoped {
+            let mut set = heap.snapshot();
+            let outside = heap.alloc_box(Node::new(u32::MAX));
+            let stats = collect_set(&heap, &mut set, &mut host);
+            assert_eq!(set.len(), 2 * n);
+            assert!(!outside.gc_marked() && !outside.gc_in_set());
+            stats
+        } else {
+            collect(&heap, &mut host)
+        };
+        assert_eq!((stats.marked, stats.garbage), (2 * n, 1));
+        assert!(last.borrow().edges.is_empty());
+        heap.for_each_live_gc(|node| {
+            assert_eq!(node.gc_refs(), 0);
+            assert!(!node.gc_marked() && !node.gc_in_set() && !node.gc_take_deferred());
+        });
+    }
+}
+
+#[test]
+fn partition_reuses_the_larger_group_and_preserves_order() {
+    let heap = new_heap();
+    for mask in 0..=31u32 {
+        for estimate in [0, mask.count_ones() as usize, 11] {
+            let set: Vec<_> = (0..5)
+                .map(|tag| {
+                    let g = heap.alloc_box(Node::new(tag));
+                    if mask & (1 << tag) != 0 {
+                        g.gc_set_mark();
+                    }
+                    g
+                })
+                .collect();
+            let original = set.as_ptr();
+            let (live, dead) = split_by_mark(set, estimate);
+            assert!(live.as_ptr() == original || dead.as_ptr() == original);
+            for (group, marked) in [(&live, true), (&dead, false)] {
+                let tags = group.iter().map(|g| g.borrow().tag);
+                assert!(tags.eq((0..5).filter(|tag| (mask & (1 << tag) != 0) == marked)));
+            }
+        }
+    }
+    assert_eq!(heap.live_objects(), 0);
+}
+
+#[test]
 fn wide_payloads_are_marked_in_steps() {
     let heap = new_heap();
     let hub = heap.alloc_box(Node::new(0));

@@ -372,19 +372,7 @@ pub fn load(kind: ElemKind, b: &[u8], order: ByteOrder) -> Scalar {
     }
 }
 
-/// `n` truncated toward zero and reduced modulo 2^32 (enough low bits for every width up to 32);
-/// non-finite values give 0. A plain `as i64` saturates at |n| >= 2^63, so 1e20 would store -1
-/// in an 8-bit element instead of 0.
-#[inline(always)]
-fn wrap_int(n: f64) -> i64 {
-    if !n.is_finite() {
-        0
-    } else if n.abs() < 9223372036854775808.0 {
-        n.trunc() as i64
-    } else {
-        n.trunc().rem_euclid(4294967296.0) as i64
-    }
-}
+use crate::float::trunc_i32_wrapping as wrap_int;
 
 /// ToUint8Clamp: NaN and negatives give 0, values above 255 give 255, otherwise round half to
 /// even.
@@ -425,7 +413,7 @@ pub fn store_f64(kind: ElemKind, n: f64, out: &mut [u8], order: ByteOrder) {
         ElemKind::F32 => put!(n as f32, out, order),
         ElemKind::F64 => put!(n, out, order),
         ElemKind::I64 | ElemKind::U64 => {
-            let i = if n.is_finite() { n.trunc() as i64 } else { 0 };
+            let i = if n.is_finite() { n as i64 } else { 0 };
             put!(i as u64, out, order)
         }
     }

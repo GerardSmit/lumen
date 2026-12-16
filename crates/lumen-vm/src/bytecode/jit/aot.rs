@@ -4,14 +4,15 @@
 //! the code embeds no address of this process, naming the prototype, its inline caches, its call
 //! sites, the call epoch and the binary's helpers through GOT symbols instead, and it takes no
 //! feedback. It keeps the JIT's speculation and deopt model: a failed guard exits to the
-//! interpreter, and a prototype whose guards keep failing is recompiled by the JIT as usual.
+//! interpreter. Dynamic modes can recompile a prototype whose guards keep failing.
+//! In `JitMode::AotOnly`, the interpreter handles misses without runtime compilation.
 //! Prototypes asked to run natively (`Proto::request_native`, typed code) compile without
 //! speculation, as they would at run time.
 //!
 //! Helpers are addressed relative to an anchor of this binary, so an image runs only under the
 //! build that made it; a hash of the helpers' first bytes checks that at load (the caller falls
 //! back to the image's bytecode on a mismatch). Images are compiled with
-//! `lumen_codegen::target_codegen::compile_aot`, linked by `aot_image::link` and framed in the
+//! `lumen_codegen::target_codegen::compile_aot_owned`, linked by `aot_image::link` and framed in the
 //! format-7 native container, like every other native image.
 
 use std::rc::Rc;
@@ -118,7 +119,7 @@ fn tag_kind(t: u8) -> Result<Kind, &'static str> {
     })
 }
 
-fn hints<'a, L: Lang>(lang: &L, p: &Proto<L>, regs: &'a [L::Value]) -> translate::Hints<'a, L::Value> {
+pub(super) fn hints<'a, L: Lang>(lang: &L, p: &Proto<L>, regs: &'a [L::Value]) -> translate::Hints<'a, L::Value> {
     translate::Hints {
         regs,
         header: None,
@@ -140,7 +141,7 @@ fn hints<'a, L: Lang>(lang: &L, p: &Proto<L>, regs: &'a [L::Value]) -> translate
 
 /// Whether `imm` may be an address in this binary (near one of its helpers): such a constant
 /// would not survive relocation.
-fn near_code(imm: i64, code: &[usize]) -> bool {
+pub(super) fn near_code(imm: i64, code: &[usize]) -> bool {
     const SPAN: usize = 256 << 20;
     let v = imm as u64 as usize;
     code.iter().any(|&c| v.abs_diff(c) < SPAN)
@@ -163,29 +164,38 @@ pub fn compile<L: Lang>(lang: &L, protos: &[Rc<Proto<L>>], twin: &[Rc<Proto<L>>]
     for (i, (p, q)) in protos.iter().zip(twin).enumerate() {
         let regs = super::hint::entry_regs(p);
         let built = translate::build(p, &hints(lang, p, &regs)).and_then(|a| Ok((a, translate::build(q, &hints(lang, q, &regs))?)));
-        let ((mut func, rest), (func2, rest2)) = match built {
+        let ((func, rest), (func2, rest2)) = match built {
             Ok(b) => b,
             Err(e) => {
                 skipped.push((p.name.to_string(), e));
                 continue;
             }
         };
-        if rest.syms != rest2.syms || format!("{func}") != format!("{func2}") {
-            skipped.push((p.name.to_string(), "the code embeds an address".into()));
+        // Compare both the input to codegen and the metadata we serialize.
+        // Pretty-printing omits e.g. imported signatures and alias information,
+        // and allocating two dumps per prototype is costly on large units.
+        if rest.syms != rest2.syms
+            || rest.sites != rest2.sites
+            || rest.osr != rest2.osr
+            || rest.guarded != rest2.guarded
+            || rest.read_guards != rest2.read_guards
+            || rest.entries != rest2.entries
+            || func != func2
+        {
+            skipped.push((p.name.to_string(), "independent decodes produced different code or metadata".into()));
             continue;
         }
+        drop((func2, rest2));
         let code: Vec<usize> = rest.syms.iter().filter_map(|s| if let Sym::Code(a) = s { Some(*a) } else { None }).collect();
         if func.insts.iter().any(|d| matches!(d, InstData::Iconst { imm, .. } if near_code(*imm, &code))) {
             skipped.push((p.name.to_string(), "the code embeds an address of the binary".into()));
             continue;
         }
-        let compiled = (|| {
-            lumen_codegen::verify::verify(&func).map_err(|e| format!("verify: {e}"))?;
-            lumen_codegen::opt::optimize(&mut func);
-            lumen_codegen::verify::verify(&func).map_err(|e| format!("verify after optimize: {e}"))?;
-            let base = syms.len() as u32;
-            lumen_codegen::target_codegen::compile_aot(&func, target, None, |id| Some((GotKind::Helper, base + id)))
-        })();
+        let base = syms.len() as u32;
+        let level = lumen_codegen::opt::OptLevel::configured_or(lumen_codegen::opt::OptLevel::Size);
+        let compiled = lumen_codegen::target_codegen::compile_aot_owned(func, target, None, level, |id| {
+            Some((GotKind::Helper, base + id))
+        });
         match compiled {
             Ok(f) => {
                 syms.extend(rest.syms.iter().map(|&s| (i as u32, s)));
@@ -383,6 +393,7 @@ pub fn load<L: Lang>(lang: &mut L, protos: &[Rc<Proto<L>>], bytes: &[u8], meta: 
             Native {
                 _keep: Box::new(keep.clone()),
                 entry,
+                log_image_entry: std::cell::Cell::new(super::log_enabled()),
                 trace: false,
                 next_trace: Default::default(),
                 osr: u.osr,
@@ -405,7 +416,12 @@ pub fn load<L: Lang>(lang: &mut L, protos: &[Rc<Proto<L>>], bytes: &[u8], meta: 
 /// interpreter and the JIT.
 pub fn install<L: Lang>(lang: &mut L, protos: &[Rc<Proto<L>>], bytes: &[u8], meta: &[u8], lumen_version: [u8; 16], bytecode_fp: u64) -> usize {
     match load(lang, protos, bytes, meta, lumen_version, bytecode_fp) {
-        Ok(n) => n,
+        Ok(n) => {
+            if super::log_enabled() {
+                super::log(format_args!("installed native image for {n} of {} prototypes", protos.len()));
+            }
+            n
+        }
         Err(e) => {
             if super::log_enabled() {
                 eprintln!("[vm-jit] native image not loaded: {e}");

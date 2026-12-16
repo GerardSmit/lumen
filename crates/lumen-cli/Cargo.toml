@@ -15,6 +15,7 @@ lumen-js = { path = "../lumen-js" }
 lumen-aot = { path = "../lumen-aot" }
 lumen-common = { path = "../lumen-common", features = ["hash", "executable"] }
 lumen-codegen = { path = "../lumen-codegen", features = ["standalone-object"] }
+lumen-vm = { path = "../lumen-vm" }
 lumen-host = { path = "../lumen-host" }
 lumen-os = { path = "../lumen-os" }
 lumen-crypto = { path = "../lumen-crypto", default-features = false, features = ["signatures-only"] }
@@ -35,6 +36,8 @@ serde_json = "1"
 toml = "0.8"
 
 [features]
+gc-embedded = ["lumen-vm/gc-embedded"]
+gc-minimal = ["gc-embedded", "lumen-vm/gc-minimal"]
 # The languages the CLI runs. JavaScript is always built; `js` only names it.
 js = []
 py = ["dep:lumen-py", "lumen-dap/python"]

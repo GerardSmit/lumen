@@ -10,7 +10,7 @@
 //! The original loop becomes unreachable. Side exits (breaks, returns, deopt exits) stay in each
 //! copy with that copy's values. Later passes fold the now-constant induction values.
 
-use crate::cfg::Cfg;
+use crate::cfg::{Cfg, Loop};
 use crate::eval;
 use crate::ir::*;
 use std::collections::HashMap;
@@ -25,28 +25,27 @@ const MAX_LOOPS: usize = 4;
 /// Unroll every qualifying loop (innermost first, up to [`MAX_LOOPS`]). Returns whether the
 /// function changed. Run [`crate::opt::optimize`]'s folding passes afterwards.
 pub fn unroll(func: &mut Function) -> bool {
+    unroll_cached(func, &mut None)
+}
+
+pub(crate) fn unroll_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
     let mut changed = false;
     for _ in 0..MAX_LOOPS {
         func.resolve_aliases();
-        if !unroll_one(func) {
+        let cfg = cfg_slot.get_or_insert_with(|| Cfg::new(func));
+        let Some(plan) = cfg
+            .natural_loops()
+            .iter()
+            .find_map(|lp| analyze(func, cfg, lp))
+        else {
             break;
-        }
+        };
+        apply(func, cfg, &plan);
+        *cfg_slot = None;
         changed = true;
         crate::opt::remove_unreachable(func);
     }
     changed
-}
-
-fn const_bits(func: &Function, v: Value) -> Option<u64> {
-    match func.values[func.resolve(v).index()].def {
-        ValueDef::Result(inst, 0) => match func.inst(inst) {
-            InstData::Iconst { ty, imm } => Some(eval::iconst(*ty, *imm)),
-            InstData::F32const { bits } => Some(*bits as u64),
-            InstData::F64const { bits } => Some(*bits),
-            _ => None,
-        },
-        _ => None,
-    }
 }
 
 fn def_inst(func: &Function, v: Value) -> Option<Inst> {
@@ -67,70 +66,18 @@ struct Plan {
     trips: u64,
 }
 
-fn unroll_one(func: &mut Function) -> bool {
-    let cfg = Cfg::with_loops(func);
-    // Innermost loops first: deepest headers first.
-    let mut headers: Vec<Block> = cfg
-        .rpo
-        .iter()
-        .copied()
-        .filter(|&h| cfg.preds[h.index()].iter().any(|&p| cfg.dominates(h, p)))
-        .collect();
-    headers.sort_by_key(|h| std::cmp::Reverse(cfg.loop_depth[h.index()]));
-    for h in headers {
-        if let Some(plan) = analyze(func, &cfg, h) {
-            apply(func, &cfg, &plan);
-            return true;
-        }
-    }
-    false
-}
-
-fn analyze(func: &Function, cfg: &Cfg, h: Block) -> Option<Plan> {
-    let entry = func.entry();
-    if h == entry {
-        return None;
-    }
-    // Exactly one entering edge and one back edge (count edges, not blocks).
-    let mut enter: Option<(Block, usize)> = None;
-    let mut back: Option<(Block, usize)> = None;
-    for &p in &cfg.preds[h.index()] {
-        let t = func.terminator(p)?;
-        for (slot, c) in func.inst(t).successors().iter().enumerate() {
-            if c.block != h {
-                continue;
-            }
-            let e = if cfg.dominates(h, p) {
-                &mut back
-            } else {
-                &mut enter
-            };
-            if e.is_some() {
-                return None;
-            }
-            *e = Some((p, slot));
-        }
-    }
-    let (pre, pre_slot) = enter?;
-    let (latch, latch_slot) = back?;
-    // The natural loop.
-    let mut in_loop = vec![false; func.blocks.len()];
-    in_loop[h.index()] = true;
-    let mut work = vec![latch];
-    while let Some(x) = work.pop() {
-        if in_loop[x.index()] {
-            continue;
-        }
-        in_loop[x.index()] = true;
-        work.extend(cfg.preds[x.index()].iter().copied());
-    }
+fn analyze(func: &Function, cfg: &Cfg, lp: &Loop) -> Option<Plan> {
+    let h = lp.header;
+    let edges = crate::opt::induction::Edges::new(func, cfg, h)?;
+    let (pre, pre_slot) = edges.enter;
+    let (latch, latch_slot) = edges.back;
     // The test.
     let term = func.terminator(h)?;
     let InstData::Brif { cond, then, else_ } = func.inst(term) else {
         return None;
     };
     let (body, exit, cont_on_true) =
-        match (in_loop[then.block.index()], in_loop[else_.block.index()]) {
+        match (lp.blocks.contains(&then.block), lp.blocks.contains(&else_.block)) {
             (true, false) => (then.block, else_.block, true),
             (false, true) => (else_.block, then.block, false),
             _ => return None,
@@ -150,12 +97,12 @@ fn analyze(func: &Function, cfg: &Cfg, h: Block) -> Option<Plan> {
         (None, Some(k)) => (k, args[0]),
         _ => return None,
     };
-    let limit = const_bits(func, other)?;
+    let limit = crate::opt::const_of(func, other)?;
     let p = params[k];
     // Start: the constant on the entering edge.
     let start = {
         let t = func.terminator(pre)?;
-        const_bits(func, func.inst(t).successors()[pre_slot].args[k])?
+        crate::opt::const_of(func, func.inst(t).successors()[pre_slot].args[k])?
     };
     // Step: `p + c` / `p - c` on the back edge.
     let next = {
@@ -180,7 +127,7 @@ fn analyze(func: &Function, cfg: &Cfg, h: Block) -> Option<Plan> {
         BinaryOp::Isub | BinaryOp::Fsub if func.resolve(sargs[0]) == p => sargs[1],
         _ => return None,
     };
-    let step_c = const_bits(func, step_const)?;
+    let step_c = crate::opt::const_of(func, step_const)?;
     // Count the trips by running the test and the step on constants.
     let mut v = start;
     let mut trips = 0u64;

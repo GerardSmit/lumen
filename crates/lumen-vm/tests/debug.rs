@@ -121,6 +121,41 @@ fn breakpoint_reports_locals_and_runs_the_original() {
 }
 
 #[test]
+fn consecutive_index_and_field_reads_stop_at_each_patched_word() {
+    let mut b = Builder::<Toy>::new("reads", 3, false);
+    let key = b.konst(Value::str("x"));
+    b.line(1);
+    b.abc(Op::SetIndex, 2, 0, 1);
+    b.line(2);
+    b.abc(Op::GetIndex, 3, 0, 1);
+    b.line(3);
+    b.abc(Op::GetIndex, 4, 0, 1);
+    b.line(4);
+    b.keyed(Op::GetField, 5, 0, key);
+    b.line(5);
+    b.keyed(Op::GetField, 6, 0, key);
+    b.abc(Op::Return, 3, 5, 0);
+    let p = build(b);
+    let mut toy = Toy::default();
+    let args = [Value::table(), Value::str("x"), num(41.0)];
+    let log = attach(&mut toy, &[]);
+    for enabled in [false, true, false] {
+        for line in [3, 5] {
+            debug::line_breakpoint(&p, line, enabled);
+        }
+        let result = run_fn(&mut toy, func(p.clone()), &args).unwrap();
+        assert_eq!(result, vec![num(41.0); 4]);
+        let stops = kinds(&log.borrow());
+        if enabled {
+            assert_eq!(stops, vec![s("bp", "reads", 3), s("bp", "reads", 5)]);
+        } else {
+            assert!(stops.is_empty());
+        }
+        log.borrow_mut().clear();
+    }
+}
+
+#[test]
 fn step_in_over_and_out() {
     let mut toy = Toy::default();
     let (f, g, fv) = setup(&mut toy);

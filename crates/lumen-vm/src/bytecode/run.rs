@@ -136,8 +136,8 @@ fn eager<L: Lang>(lang: &L) -> bool {
     L::JIT.is_some() && lang.jit_mode() == JitMode::Eager
 }
 
-/// Code words up to which an outermost frame without loop entries stays interpreted (not in
-/// `JitMode::Eager`).
+/// Maximum size of an outermost frame without loop entries that the
+/// automatic tiering policies leave interpreted.
 pub(super) const SHORT_ENTRY: usize = 32;
 
 #[inline(always)]
@@ -149,10 +149,12 @@ fn entry_hook<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) -> bool {
     if L::JIT.is_some() && p.tier.fstate.get() == crate::exec::tier::FS_CODE {
         // The outermost frame of a thread (a call from native code) running a short function
         // without loop entries returns before native code would pay for its entry and exit;
-        // calls it makes enter native code as usual. Eager (tests) always enters.
+        // calls it makes enter native code as usual. Explicit modes and
+        // installed LLVM bodies always enter, including tiny functions.
         let mode = lang.jit_mode();
         return mode != JitMode::Off
-            && (th.frames.len() > 1 || p.tier.has_code.get() || p.code.len() > SHORT_ENTRY || mode == JitMode::Eager);
+            && (th.frames.len() > 1 || p.tier.has_code.get() || p.code.len() > SHORT_ENTRY
+                || matches!(mode, JitMode::Eager | JitMode::AotOnly) || p.jit.llvm_imports.get() != 0);
     }
     if L::JIT.is_none() {
         hot_entry(lang, p);
@@ -301,14 +303,15 @@ pub(super) fn other<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, narg
     lang.call_other(th, NativeCall { func, nargs })
 }
 
-/// Run the call of the value at `func` with `nargs` arguments, made by the instruction of `p` whose
-/// last word is at `last`, when it is a math function on plain numbers ([`Lang::math_call`]).
+/// Run a single-result non-closure call in place. Pure math can inform
+/// later native lowering. Other built-ins must recheck the live callee
+/// every time, including in an AOT image.
 ///
 /// # Safety
 /// The call window is in the stack of `th`, and nothing lies above it.
 #[inline]
-pub(super) unsafe fn math<L: Lang>(
-    lang: &L,
+pub(super) unsafe fn builtin<L: Lang>(
+    lang: &mut L,
     th: &mut Thread<L>,
     p: &Proto<L>,
     last: usize,
@@ -321,13 +324,76 @@ pub(super) unsafe fn math<L: Lang>(
     }
     let w = th.stack.as_mut_ptr().add(func);
     let args = std::slice::from_raw_parts(w.add(1), nargs);
-    let Some(m) = lang.math_call(&*w, args) else { return false };
-    let Some(v) = args.get(m.at as usize..).and_then(|a| m.f.eval::<L>(a)) else { return false };
-    p.jit.note_math::<L>(last, &m, &*w, args);
+    let math = if L::MATH { lang.math_call(&*w, args) } else { None };
+    let v = if let Some(m) = math {
+        let Some(v) = args.get(m.at as usize..).and_then(|a| m.f.eval::<L>(a)) else { return false };
+        if jit_feedback(lang) {
+            p.jit.note_math::<L>(last, &m, &*w, args);
+        }
+        v
+    } else if L::NATIVE_LEAVES && th.attention == 0 && (!L::CALL_RECEIVER || func != 0) {
+        let receiver = L::CALL_RECEIVER.then(|| &*w.sub(1));
+        let Some(v) = lang.native_leaf(&*w, receiver, args) else { return false };
+        v
+    } else {
+        return false;
+    };
     step::put::<L>(w, v);
     for i in 1..=nargs {
         step::put::<L>(w.add(i), Default::default());
     }
+    true
+}
+
+/// Only dynamic compilation consumes call, branch and result samples.
+/// These predictions never affect interpreter semantics or inline caches.
+#[inline(always)]
+fn jit_feedback<L: Lang>(lang: &L) -> bool {
+    jit::backend_available::<L>() && !matches!(lang.jit_mode(), JitMode::Off | JitMode::AotOnly)
+}
+
+/// Complete a pure leaf call without a frame. Normal entry
+/// handles depth checks, pending polls, breakpoints and tier transitions.
+///
+/// # Safety
+/// The closure is held by the callee slot, and the complete call window
+/// (including the receiver, when present) is in the stack.
+#[inline]
+pub(super) unsafe fn direct_leaf<L: Lang>(
+    lang: &mut L,
+    th: &mut Thread<L>,
+    closure: *const Closure<L>,
+    func: usize,
+    nargs: usize,
+) -> bool {
+    let c = &*closure;
+    let p = &c.proto;
+    let depth = th.frames.len() as u32 + 1;
+    if (L::CALL_RECEIVER && func == 0) || depth >= th.limit || depth > th.max_depth || th.attention != 0
+        || (L::SAFEPOINTS && th.entry_budget <= 1)
+        || p.bind || p.vararg || (L::BIND_ARGS && nargs != p.nparams as usize) || p.debug.locked()
+    {
+        return false;
+    }
+    let base = func + 1;
+    let room = (th.limit - depth).min(th.max_depth - depth + 1);
+    let entries = if L::SAFEPOINTS { th.entry_budget as u32 - 1 } else { u32::MAX };
+    let budget = super::CallBudget::new(entries, room);
+    let Some((value, used)) = lang.direct_leaf(c, &th.stack[func], &th.stack[base..base + nargs], budget) else {
+        return false;
+    };
+    debug_assert!((1..=entries).contains(&used));
+    if L::SAFEPOINTS {
+        th.entry_budget -= used as i32;
+    }
+    let hi = (base + (p.max_stack as usize).max(nargs)).max(th.top).min(th.stack.len());
+    let stack = th.stack.as_mut_ptr();
+    if L::CALL_RECEIVER {
+        step::put::<L>(stack.add(func - 1), Default::default());
+    }
+    step::put::<L>(stack.add(func), value);
+    step::clear_frame::<L>(&mut th.stack[base..hi]);
+    th.top = base;
     true
 }
 
@@ -499,6 +565,9 @@ fn dispatch_loop<L: Lang>(
     mut pending: Option<(L::Value, usize, bool)>,
     jit_entry: bool,
 ) -> Result<Exit<L::Value>, L::Value> {
+    // A policy change during a callback may cost samples until the next
+    // dispatch. Entry and backedge checks always use the current policy.
+    let feedback = (L::CALL_FEEDBACK || L::KIND_FEEDBACK || L::BRANCH_FEEDBACK) && jit_feedback(lang);
     let mut start_native = jit_entry;
     // Only the instruction pointer, registers, constants and closure live in locals (they stay
     // in machine registers); everything else is re-derived from the frame on slower paths.
@@ -694,6 +763,26 @@ fn dispatch_loop<L: Lang>(
                         tri!(step::truthy(lang, th, &mut regs, $i, at!()))
                     };
                 }
+                // Keep adjacent reads of the same kind in one dispatch arm.
+                // Each step still materializes its result, takes its own slow
+                // path and reports feedback at the original pc. A patched
+                // breakpoint never matches the next opcode.
+                macro_rules! reads {
+                    ($op:ident, $body:block) => {{
+                        loop {
+                            $body
+                            if L::KIND_FEEDBACK && feedback {
+                                (*proto!()).jit.note_kind::<L>(pc!() - 1, &*regs.add(a_of(w)));
+                            }
+                            let next = *ip;
+                            if op_of(next) != Op::$op as u8 {
+                                break;
+                            }
+                            w = next;
+                            ip = ip.add(1);
+                        }
+                    }};
+                }
                 macro_rules! arith {
                     ($aop:expr, $y:expr) => {{
                         let (x, y) = (regs.add(b_of(w)) as *const L::Value, $y);
@@ -724,6 +813,17 @@ fn dispatch_loop<L: Lang>(
                         tri!(step::compare(lang, th, &mut regs, a_of(w), $cop, b_of(w), c_of(w), at!()));
                     }};
                 }
+                macro_rules! jump_if {
+                    ($taken:expr) => {{
+                        let taken = $taken;
+                        if L::BRANCH_FEEDBACK && feedback {
+                            (*proto!()).jit.note_branch(pc!() - 1, taken);
+                        }
+                        if taken {
+                            jump!(w);
+                        }
+                    }};
+                }
                 macro_rules! cmp_jump {
                     ($cop:expr) => {{
                         let aux = *ip;
@@ -733,9 +833,7 @@ fn dispatch_loop<L: Lang>(
                             Some(t) => t,
                             None => tri!(step::compare_truth_miss(lang, th, &mut regs, $cop, a_of(w), y, at!())),
                         };
-                        if t != (aux & CMP_NEGATE != 0) {
-                            jump!(w);
-                        }
+                        jump_if!(t != (aux & CMP_NEGATE != 0));
                     }};
                 }
                 macro_rules! keyic {
@@ -762,12 +860,20 @@ fn dispatch_loop<L: Lang>(
                             match L::callee(&*th.stack.as_ptr().add(func)) {
                                 Callee::Closure(c) => {
                                     let c = c as *const Closure<L>;
-                                    if L::CALL_FEEDBACK {
+                                    if L::CALL_FEEDBACK && feedback {
                                         (*proto!()).jit.note_callee::<L>(pc!() - 1, &(*c).proto);
                                     }
                                     if L::INLINE_CALLS {
                                         let receiver = (nargs != 0).then(|| &*th.stack.as_ptr().add(func + 1));
                                         (*proto!()).note_call(pc!() - 1, receiver);
+                                    }
+                                    // A rejected numeric plan is permanent for this prototype.
+                                    if L::DIRECT_LEAVES && !feedback && want == 1
+                                        && (&*c).proto.numeric.get().is_none_or(Option::is_some)
+                                        && (L::JIT.is_none() || lang.jit_mode() == JitMode::Off)
+                                        && direct_leaf(lang, th, c, func, nargs)
+                                    {
+                                        break;
                                     }
                                     let nat = tri!(enter(lang, th, c, func, nargs, want));
                                     load!();
@@ -777,7 +883,8 @@ fn dispatch_loop<L: Lang>(
                                     break;
                                 }
                                 Callee::Native | Callee::Other
-                                    if L::MATH && math(lang, th, &*proto!(), pc!() - 1, func, nargs, want) =>
+                                    if (L::MATH || L::NATIVE_LEAVES)
+                                        && builtin(lang, th, &*proto!(), pc!() - 1, func, nargs, want) =>
                                 {
                                     break;
                                 }
@@ -897,9 +1004,7 @@ fn dispatch_loop<L: Lang>(
                     }
                     ip = ip.add(1);
                     if op == Op::JumpIf as u8 || op == Op::JumpIfNot as u8 {
-                        if truthy!(a_of(w)) == (op == Op::JumpIf as u8) {
-                            jump!(w);
-                        }
+                        jump_if!(truthy!(a_of(w)) == (op == Op::JumpIf as u8));
                         continue 'dispatch;
                     }
                 }
@@ -964,21 +1069,15 @@ fn dispatch_loop<L: Lang>(
                         let (name, icc) = (&k!(ki), (*proto!()).ic(ic));
                         tri!(step::set_global(lang, th, &mut regs, &*cl, name, icc, a_of(w), at!()));
                     }
-                    Op::GetIndex => {
+                    Op::GetIndex => reads!(GetIndex, {
                         tri!(step::get_index(lang, th, &mut regs, a_of(w), b_of(w), c_of(w), at!()));
-                        if L::KIND_FEEDBACK {
-                            (*proto!()).jit.note_kind::<L>(pc!() - 1, &*regs.add(a_of(w)));
-                        }
-                    }
+                    }),
                     Op::SetIndex => tri!(step::set_index(lang, th, &mut regs, a_of(w), b_of(w), c_of(w), at!())),
-                    Op::GetField => {
+                    Op::GetField => reads!(GetField, {
                         let (ki, ic) = keyic!();
                         let (name, icc) = (&k!(ki), (*proto!()).ic(ic));
                         tri!(step::get_field(lang, th, &mut regs, a_of(w), b_of(w), name, icc, at!()));
-                        if L::KIND_FEEDBACK {
-                            (*proto!()).jit.note_kind::<L>(pc!() - 1, &*regs.add(a_of(w)));
-                        }
-                    }
+                    }),
                     Op::SetField => {
                         let (ki, ic) = keyic!();
                         let (name, icc) = (&k!(ki), (*proto!()).ic(ic));
@@ -1041,16 +1140,8 @@ fn dispatch_loop<L: Lang>(
                         backedge!();
                     }
                     Op::JumpX => ip = ip.offset(e_of(w)),
-                    Op::JumpIf => {
-                        if truthy!(a_of(w)) {
-                            jump!(w);
-                        }
-                    }
-                    Op::JumpIfNot => {
-                        if !truthy!(a_of(w)) {
-                            jump!(w);
-                        }
-                    }
+                    Op::JumpIf => jump_if!(truthy!(a_of(w))),
+                    Op::JumpIfNot => jump_if!(!truthy!(a_of(w))),
                     Op::JumpIfEq => cmp_jump!(CmpOp::Eq),
                     Op::JumpIfNe => cmp_jump!(CmpOp::Ne),
                     Op::JumpIfLt => cmp_jump!(CmpOp::Lt),
@@ -1058,10 +1149,18 @@ fn dispatch_loop<L: Lang>(
                     Op::JumpIfGt => cmp_jump!(CmpOp::Gt),
                     Op::JumpIfGe => cmp_jump!(CmpOp::Ge),
                     Op::LoadK | Op::Move => unreachable!("consumed in the fallthrough loop"),
-                    Op::Call => {
+                    Op::Call | Op::CallWide => {
                         let (a, b) = (a_of(w), b_of(w));
                         let func = base!() + a;
-                        let nargs = if b != 0 { b - 1 } else { th.top.saturating_sub(func + 1) };
+                        let nargs = if b != 0 {
+                            b - 1
+                        } else if op == Op::CallWide as u8 {
+                            let n = *ip as usize;
+                            ip = ip.add(1);
+                            n
+                        } else {
+                            th.top.saturating_sub(func + 1)
+                        };
                         call!(func, nargs, c_of(w) as i32 - 1);
                     }
                     Op::TailCall => {

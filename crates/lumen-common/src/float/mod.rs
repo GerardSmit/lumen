@@ -4,19 +4,23 @@
 
 pub mod complex;
 mod erf;
+mod fixed;
 pub mod format;
 mod fsum;
 mod gamma;
 mod norm;
 mod normal;
 mod shortest;
+mod truncate;
 
 pub use erf::{erf, erfc};
+pub use fixed::{push_short_fixed, IntegerBuffer};
 pub use fsum::{fsum, Fsum, FsumError};
 pub use gamma::{lgamma, sinpi, tgamma};
 pub use norm::{frexp, frexp_exp, hypot, ldexp, vector_norm};
 pub use normal::normal_inv_cdf;
 pub use shortest::{shortest, Digits};
+pub use truncate::{exact_u32, fmod, trunc_i32_wrapping};
 
 /// Why a math function has no finite result (C's `EDOM` / `ERANGE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

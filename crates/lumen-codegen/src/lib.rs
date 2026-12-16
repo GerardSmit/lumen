@@ -1,7 +1,8 @@
 //! lumen-codegen: a target-neutral optimizing compiler backend.
 //!
 //! Pipeline: front end → [`builder`] (SSA IR, [`ir`]) → [`opt`] → lowering → register
-//! allocation → machine code for x86-64, ARM64 or ARM32, or a WebAssembly module ([`wasm`]). [`interp`] runs IR directly and is the
+//! allocation → machine code for x86-64, ARM64 or ARM32. The same SSA graph can instead
+//! produce WebAssembly ([`wasm`]) or LLVM bitcode ([`llvm`]). [`interp`] runs IR directly and is the
 //! reference every later stage is differentially tested against. See docs/jit.md.
 
 pub mod aarch64;
@@ -19,6 +20,7 @@ pub mod ir;
 pub mod jitmem;
 pub mod legalize;
 pub mod licm;
+pub mod llvm;
 pub mod machinst;
 pub mod opt;
 pub mod regalloc;

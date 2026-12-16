@@ -33,6 +33,7 @@ impl Translator<'_> {
         if self.filter.is_none() {
             self.prologue()?;
         }
+        let mut wide = self.wide_calls();
         for i in first..end {
             if self.skip > 0 {
                 self.skip -= 1;
@@ -79,7 +80,11 @@ impl Translator<'_> {
             if self.filter.is_none() {
                 self.emit_pushes(i)?;
             }
-            self.insn(i, &ins.instruction).map_err(|e| format!("{e} (IL_{:04x} {})", ins.instruction.offset, ins.instruction.opcode.name()))?;
+            if wide.last().is_some_and(|p| p.start == i) {
+                self.emit_wide_call(wide.pop().unwrap())?;
+            } else {
+                self.insn(i, &ins.instruction).map_err(|e| format!("{e} (IL_{:04x} {})", ins.instruction.offset, ins.instruction.opcode.name()))?;
+            }
         }
         self.pc_of[end] = self.b.pc();
         self.emitted[end] = true;
@@ -110,6 +115,7 @@ impl Translator<'_> {
             if t.g.uses_ctx {
                 return Err(format!("filter of a shared instantiation: {NEEDS_EXACT}"));
             }
+            t.frame_patches()?;
             let p = t.finish(&fname, Vec::new())?;
             let v = self.rt.new_closure(Closure { proto: std::rc::Rc::new(p), upvals: Box::new([]) });
             out.push(v);
@@ -142,15 +148,14 @@ impl Translator<'_> {
     pub(super) fn finish(mut self, name: &str, filters: Vec<Value>) -> Result<lumen_vm::bytecode::Proto<Runtime>> {
         let eh = self.eh_tables(filters);
         let end = self.b.pc();
-        for i in 0..self.nargs {
+        for i in 0..self.nargs.min(self.anchor as usize) {
             let r = self.arg_reg(i)?;
             self.b.local(&format!("arg{i}"), r, 0, end, false);
         }
-        for i in 0..self.locals.len() {
+        for i in 0..(self.anchor as usize).saturating_sub(self.nargs) {
             let r = self.local_reg(i)?;
             self.b.local(&format!("local{i}"), r, 0, end, false);
         }
-        self.frame_patches()?;
         if self.g.uses_ctx {
             self.b.upvals(1);
         }
@@ -269,7 +274,12 @@ impl Translator<'_> {
     fn arith(&mut self, op: AOp) -> Result<()> {
         if op.is_unary() {
             let (e, r) = self.pop()?;
-            if !e.kind.is_int() && !(op == AOp::Neg && e.kind.is_float()) {
+            let valid = match op {
+                AOp::CkFinite => e.kind.is_float(),
+                AOp::Neg => e.kind.is_float() || e.kind.is_int(),
+                _ => e.kind.is_int(),
+            };
+            if !valid {
                 return Err(format!("{op:?} on {:?}", e.kind));
             }
             let dst = self.push_slot(e.kind)?;
@@ -282,6 +292,9 @@ impl Translator<'_> {
                 return Err(format!("shift of {:?} by {:?}", ea.kind, eb.kind));
             }
             ea.kind
+        } else if op == AOp::RemUn && ea.kind == Kind::Ptr && matches!(eb.kind, Kind::I4 | Kind::NI) {
+            // CoreLib checks vector alignment with (nuint)address % alignment.
+            Kind::NI
         } else {
             let k = promote(ea.kind, eb.kind).ok_or_else(|| format!("{op:?} on {:?} and {:?}", ea.kind, eb.kind))?;
             let int_only = !matches!(op, AOp::Add | AOp::Sub | AOp::Mul | AOp::Div | AOp::Rem | AOp::Neg);
@@ -477,6 +490,10 @@ impl Translator<'_> {
                 let c = self.body.insns[i].prefixes.constrained.unwrap_or(t);
                 self.constrained_call(t, c)?
             }
+            Jmp => {
+                let Operand::Method(t) = ins.operand else { return Err("bad jmp operand".into()) };
+                self.jmp_method(t)?;
+            }
             Call => {
                 let Operand::Method(t) = ins.operand else { return Err("bad call operand".into()) };
                 if !self.devirt_default_equals(i, t)? && !self.p15_call(i, t)? {
@@ -485,6 +502,9 @@ impl Translator<'_> {
             }
             Ret => {
                 if self.returns {
+                    if self.ret_kind == Some(Kind::NI) && self.stack.last().is_some_and(|e| e.kind == Kind::I4) {
+                        self.convert(conv::I, Kind::NI)?;
+                    }
                     let (e, r) = self.pop()?;
                     let addr = |k: Option<Kind>| matches!(k, Some(Kind::Ptr | Kind::NI));
                     if Some(e.kind) != self.ret_kind && !(addr(Some(e.kind)) && addr(self.ret_kind)) {
@@ -555,6 +575,7 @@ impl Translator<'_> {
             Shr => self.arith(AOp::Shr)?,
             ShrUn => self.arith(AOp::ShrUn)?,
             Neg => self.arith(AOp::Neg)?,
+            Ckfinite => self.arith(AOp::CkFinite)?,
             Not => self.arith(AOp::Not)?,
             AddOvf => self.arith(AOp::AddOvf)?,
             AddOvfUn => self.arith(AOp::AddOvfUn)?,
@@ -596,7 +617,7 @@ impl Translator<'_> {
             ConvOvfIUn => self.convert(conv::I | conv::OVF | conv::UN, Kind::NI)?,
             ConvOvfUUn => self.convert(conv::U | conv::OVF | conv::UN, Kind::NI)?,
             Ldsfld => {
-                if self.value_insn(i, ins)? {
+                if self.dynamic_numeric_cast(i)? || self.value_insn(i, ins)? {
                     return Ok(());
                 }
                 let Operand::Field(t) = ins.operand else { return Err("bad ldsfld operand".into()) };

@@ -239,6 +239,8 @@ fn relocs(rt: &Runtime, p: &Proto<Runtime>) -> Option<Vec<Reloc>> {
         let aux = i.aux;
         let (target, flags) = match i.opcode() {
             NEWOBJ | CASTCLASS | ISINST | NEWARR | NEWMDARR | BOX | UNBOX | BOXV | UNBOXV | RETV | TAKE | ISTYPE | NEWDELEGATE => (Target::Type(TypeId(aux)), 0),
+            MKREFANY | REFANYVAL => (Target::Type(TypeId(aux)), 0),
+            REFANYTYPE => continue,
             COPY | ZERO => {
                 if aux & BLOCK != 0 {
                     continue;

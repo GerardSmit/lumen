@@ -424,8 +424,12 @@ pub fn coroutine_await(i: &mut Interp, value: Value) -> Resume {
     park_message(i, WorkerMessage::Suspend(Suspend::Await(value)))
 }
 
-/// Thrown as a JS `Error` when a coroutine cannot start (wasm32 has no OS threads, so
-/// `std::thread::Builder::spawn` reports `Unsupported` there).
+/// A native scheduler can also fail to start a thread, e.g. when there
+/// isn't enough address space left to reserve another stack.
+#[cfg(not(target_arch = "wasm32"))]
+pub const UNSUPPORTED_MSG: &str = "could not start a generator or async worker thread";
+
+#[cfg(target_arch = "wasm32")]
 pub const UNSUPPORTED_MSG: &str =
     "generators and async functions require OS threads, which this WebAssembly build does not have";
 

@@ -42,14 +42,14 @@ pub fn properties(app: &Path) -> Vec<(String, String)> {
         props.push(("ENTRY_ASSEMBLY".into(), name.into()));
     }
     for (k, v) in config_properties(app) {
+        // ICU is unavailable. CoreLib can still create named cultures
+        // backed by invariant data when PredefinedCulturesOnly is false.
+        if k == "System.Globalization.Invariant" {
+            continue;
+        }
         match props.iter_mut().find(|(n, _)| *n == k) {
             Some(slot) => slot.1 = v,
             None => props.push((k, v)),
-        }
-    }
-    for forced in ["System.Globalization.Invariant", "System.Globalization.PredefinedCulturesOnly"] {
-        if let Some(slot) = props.iter_mut().find(|(n, _)| n == forced) {
-            slot.1 = "true".into();
         }
     }
     props
@@ -227,6 +227,14 @@ mod tests {
         assert_eq!(get("X.Count"), Some("3"));
         assert_eq!(get("X.Name"), Some("n"));
         assert!(get("APP_CONTEXT_BASE_DIRECTORY").unwrap().ends_with('/'));
+        std::fs::write(
+            app.with_extension("runtimeconfig.json"),
+            r#"{"runtimeOptions":{"configProperties":{"System.Globalization.PredefinedCulturesOnly":false}}}"#,
+        )
+        .unwrap();
+        let p = properties(&app);
+        assert!(p.iter().any(|(k, v)| k == "System.Globalization.Invariant" && v == "true"));
+        assert!(p.iter().any(|(k, v)| k == "System.Globalization.PredefinedCulturesOnly" && v == "false"));
         let _ = std::fs::remove_file(app.with_extension("runtimeconfig.json"));
     }
 

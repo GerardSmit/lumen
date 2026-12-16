@@ -21,7 +21,7 @@ fn init_name(init: &CapInit) -> &Rc<str> {
 }
 
 impl ActivationLayout {
-    pub(super) fn new(inits: &[CapInit], env_this: bool, names: &[Rc<str>]) -> Option<Self> {
+    pub(super) fn new(inits: &[CapInit], env_this: bool, derived: bool, names: &[Rc<str>]) -> Option<Self> {
         if inits.is_empty() && !env_this {
             return None;
         }
@@ -29,7 +29,8 @@ impl ActivationLayout {
             inits
                 .iter()
                 .map(|init| init_name(init).clone())
-                .chain(env_this.then(|| Rc::from("this"))),
+                .chain(env_this.then(|| Rc::from("this")))
+                .chain(derived.then(|| Rc::from("%newtarget%"))),
         );
         Some(Self {
             init_slots: inits
@@ -84,6 +85,12 @@ impl ActivationLayout {
             if let Some(slot) = self.this_slot {
                 *scope.vars.layout_binding_mut(&self.bindings, slot).unwrap() =
                     Binding::data(this.clone(), false, !chunk.derived);
+                // The same scope must outlive a nested super() in an arrow.
+                if chunk.derived {
+                    let target = self.bindings.slot("%newtarget%").unwrap();
+                    *scope.vars.layout_binding_mut(&self.bindings, target).unwrap() =
+                        Binding::data(interp.new_target.clone(), false, true);
+                }
             }
         }
         // Hoisted closures capture the completed activation and overwrite parameter/var

@@ -44,9 +44,10 @@
 //! Values of the original loop reaching code both copies now reach (the exits, and the blocks
 //! the cut edges enter) get block parameters merging the two definitions.
 
-use crate::cfg::Cfg;
+use crate::cfg::{Cfg, Loop};
 use crate::ir::*;
-use crate::licm::{find_loops, may_not_continue, Loop};
+use crate::licm::may_not_continue;
+use crate::opt::memory::{base_offset, cell_address, disjoint};
 use lumen_common::fasthash::FastMap;
 
 /// Loops above this many instructions are not copied.
@@ -99,14 +100,18 @@ pub(crate) fn version_loops_cached(func: &mut Function, cfg_slot: &mut Option<Cf
     let mut changed = false;
     for _ in 0..MAX_LOOPS {
         let cfg = cfg_slot.take().unwrap_or_else(|| Cfg::new(func));
-        let loops = find_loops(&cfg);
+        let loops = cfg.natural_loops();
+        if loops.is_empty() {
+            *cfg_slot = Some(cfg);
+            break;
+        }
         let entry = func.entry();
         let mut header_of = vec![u32::MAX; func.blocks.len()];
         for (k, lp) in loops.iter().enumerate() {
             header_of[lp.header.index()] = k as u32;
         }
         let mut applied = false;
-        for lp in &loops {
+        for lp in loops {
             let h = lp.header;
             if h == entry || done.get(h.index()).copied().unwrap_or(false) {
                 continue;
@@ -131,7 +136,9 @@ pub(crate) fn version_loops_cached(func: &mut Function, cfg_slot: &mut Option<Cf
                 continue;
             };
             let first_new = func.blocks.len();
-            apply(func, &cfg, lp, &plan);
+            // SSA repair already needs the new dominators. It changes only
+            // values and edge arguments, so retain that graph for the next pass.
+            *cfg_slot = Some(apply(func, &cfg, lp, &plan));
             done.resize(func.blocks.len(), false);
             done[h.index()] = true;
             for d in &mut done[first_new..] {
@@ -367,24 +374,29 @@ fn plan(func: &Function, cfg: &Cfg, lp: &Loop) -> Option<Plan> {
                 let Some(&r) = rep.get(&b) else { break };
                 let (b2, d2) = base_offset(func, r);
                 b = b2;
-                d += d2;
+                d = d.wrapping_add(d2);
             }
             (b, d)
         };
-        let (a, d) = canon(addr);
-        let lo = offset as i64 + d;
-        let hi = lo + kind.bytes() as i64;
+        let (a, lo) = cell_address(addr, offset as i64, canon(addr), func.cell(c));
         c.is_known()
             && !hot_writes.may_touch(c)
             && hot_stores.iter().all(|&(sc, sa, slo, shi)| {
                 if !sc.may_alias(c) {
                     return true;
                 }
-                let (sb, sd) = canon(sa);
                 // A store into a cell (a tagged value) clobbers the whole cell.
                 let g = func.cell(sc);
-                let (s0, s1) = ((slo + sd).div_euclid(g) * g, (shi + sd + g - 1).div_euclid(g) * g);
-                sb == a && (s1 <= lo || hi <= s0)
+                let (sb, start) = cell_address(sa, slo, canon(sa), g);
+                sb == a
+                    && disjoint(
+                        func.value_type(a),
+                        start,
+                        (shi - slo) as u32,
+                        g,
+                        lo,
+                        kind.bytes(),
+                    )
             })
     };
     let good = |b: Block| in_loop[b.index()] && !cut[b.index()];
@@ -742,7 +754,7 @@ fn plan(func: &Function, cfg: &Cfg, lp: &Loop) -> Option<Plan> {
 }
 
 /// Build the dispatcher and the fast copy of `lp` per `plan`.
-fn apply(func: &mut Function, cfg: &Cfg, lp: &Loop, plan: &Plan) {
+fn apply(func: &mut Function, cfg: &Cfg, lp: &Loop, plan: &Plan) -> Cfg {
     let h = lp.header;
     let hp = func.blocks[h.index()].params.clone();
     // Iterations the original loop finished since the loop was entered.
@@ -1084,13 +1096,14 @@ fn apply(func: &mut Function, cfg: &Cfg, lp: &Loop, plan: &Plan) {
     placed.extend(plan.order.iter().map(|b| twin[b]));
     func.layout.splice(at..at, placed);
 
-    repair(func, lp, &vmap, n_old_values);
+    let updated = Cfg::new(func);
+    repair(func, &updated, lp, &vmap, n_old_values);
+    updated
 }
 
 /// Give every value of the original loop a definition wherever both copies now reach a use
 /// of it: block parameters where the original value and its copy (`vmap`) meet.
-fn repair(func: &mut Function, lp: &Loop, vmap: &FastMap<Value, Value>, n_old: usize) {
-    let cfg = Cfg::new(func);
+fn repair(func: &mut Function, cfg: &Cfg, lp: &Loop, vmap: &FastMap<Value, Value>, n_old: usize) {
     let n = func.blocks.len();
     let mut inst_block = vec![Block(u32::MAX); func.insts.len()];
     for &b in &func.layout {
@@ -1233,30 +1246,4 @@ fn zero_data(ty: Type) -> InstData {
 fn zero_of(func: &mut Function, ty: Type) -> Value {
     let i = func.make_inst(zero_data(ty));
     func.results(i)[0]
-}
-
-/// `addr` as a base value plus a constant: `Iadd` chains with a constant operand folded.
-fn base_offset(func: &Function, addr: Value) -> (Value, i64) {
-    let mut v = func.resolve(addr);
-    let mut off = 0i64;
-    for _ in 0..8 {
-        let ValueDef::Result(inst, 0) = func.values[v.index()].def else { break };
-        let InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } = *func.inst(inst) else { break };
-        let konst = |w: Value| match func.values[func.resolve(w).index()].def {
-            ValueDef::Result(i, 0) => match *func.inst(i) {
-                InstData::Iconst { imm, .. } => Some(imm),
-                _ => None,
-            },
-            _ => None,
-        };
-        let (base, k) = match (konst(x), konst(y)) {
-            (_, Some(k)) => (x, k),
-            (Some(k), None) => (y, k),
-            (None, None) => break,
-        };
-        let Some(o) = off.checked_add(k) else { break };
-        off = o;
-        v = func.resolve(base);
-    }
-    (v, off)
 }

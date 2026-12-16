@@ -24,25 +24,91 @@
 //! The collector allocates almost nothing: it walks the slab chunks in place, keeps its
 //! per-node scratch inside the nodes ([`GcScratch`](crate::heap::GcScratch)), visits edges
 //! through a monomorphized [`Visitor`] instead of collecting them, and marks with a stack of raw
-//! pointers that steps through large payloads in bounded chunks ([`MARK_STEP`]). Only the
+//! pointers that steps through large payloads in bounded chunks ([`MARK_STEP`]). On small
+//! profiles, excess marks wait in the boxes themselves for a rescan. Only the
 //! garbage itself is held across the sweep, so its destructors cannot free a node whose
 //! side-table entries are still to be evicted.
 
 use crate::heap::{Gc, GcBox, GcPayload, Heap, Visitor};
 
+pub mod compact;
+#[cfg(feature = "runtime")]
 pub mod generations;
+#[cfg(not(feature = "runtime"))]
+use alloc::collections::BTreeMap as FastMap;
+use alloc::vec::Vec;
+use core::marker::PhantomData;
+use core::mem::ManuallyDrop;
+#[cfg(feature = "runtime")]
 use lumen_common::fasthash::FastMap;
-use std::marker::PhantomData;
-use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Edge positions one mark step visits before yielding, so the pending stack of a million-element
 /// array stays small.
-pub const MARK_STEP: usize = 1024;
+pub const MARK_STEP: usize = match crate::heap::PROFILE {
+    crate::heap::Profile::Standard => 1024,
+    crate::heap::Profile::Embedded => 256,
+    crate::heap::Profile::Minimal => compact::TRACE_BATCH,
+};
 
-/// Set while a collection runs: one that unwound leaves node scratch dirty, which the next
-/// collection (on any thread) clears before trusting it.
-static IN_COLLECTION: AtomicBool = AtomicBool::new(false);
+/// Limit the ordinary mark stack on small heaps. Two batches leave room
+/// for both keys and values of a table slice. A deferred box is already
+/// marked, and its payload will be found by a scan before the weak pass.
+const MARK_QUEUE: usize = match crate::heap::PROFILE {
+    crate::heap::Profile::Standard => usize::MAX,
+    _ => 2 * MARK_STEP,
+};
+
+/// Visit a resumable sequence of edge positions. Use iterators with cheap
+/// `nth` (such as slices) so later slices do not rescan all earlier values.
+/// The sequence may have shrunk or been replaced since the last safe point.
+#[inline]
+pub fn trace_slice<I: Iterator>(
+    values: I,
+    from: usize,
+    limit: usize,
+    visit: impl FnMut(I::Item),
+) -> Option<usize> {
+    let mut tail = values.skip(from);
+    tail.by_ref().take(limit).for_each(visit);
+    tail.next().map(|_| from + limit)
+}
+
+/// Scratch belongs to the heap, including when a heap changes threads. A global
+/// flag would let a collection of another heap forget an interrupted pass.
+#[derive(Clone, Copy)]
+pub(crate) enum Scratch {
+    Clean,
+    Dirty,
+    Probing(compact::Probe),
+}
+
+fn reset_boxes<T: GcPayload>(heap: &Heap<T>) {
+    heap.for_each_live(|b| unsafe { (*b).gc_reset() });
+}
+
+pub(crate) fn reset_probe<T: GcPayload>(heap: &Heap<T>) {
+    match heap.scratch.get() {
+        Scratch::Clean => {}
+        Scratch::Probing(_) => {
+            reset_boxes(heap);
+            heap.scratch.set(Scratch::Clean);
+        }
+        // Before absorb, clear the boxes even when host scratch will still
+        // need recovery on the next general collection of the source heap.
+        Scratch::Dirty => reset_boxes(heap),
+    }
+}
+
+fn begin<T: GcPayload, H: CollectHost<T>>(heap: &Heap<T>, host: &mut H) {
+    match heap.scratch.replace(Scratch::Dirty) {
+        Scratch::Clean => {}
+        Scratch::Dirty => {
+            reset_boxes(heap);
+            host.reset_scratch();
+        }
+        Scratch::Probing(_) => reset_boxes(heap),
+    }
+}
 
 /// What one collection did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -187,8 +253,11 @@ impl<T: GcPayload> Visitor<T> for Counter<T> {
 /// The mark phase's visitor and work list.
 pub struct Marker<T: GcPayload> {
     objects: Vec<*const GcBox<T>>,
-    /// Boxes whose trace stopped at a position to resume from.
-    wide: Vec<(*const GcBox<T>, usize)>,
+    queue_limit: usize,
+    deferred: usize,
+    /// Paused trace, resume position and whether a weak sweep is already
+    /// scheduled for this holder. A wide weak table is swept only once.
+    wide: Vec<(*const GcBox<T>, usize, bool)>,
     /// Guarded edges whose guard was not marked when they were traced: `(guard, target)`.
     pending: Vec<(*const GcBox<T>, *const GcBox<T>)>,
     /// Reachable boxes that reported a weak or guarded edge (they sweep their weak edges).
@@ -207,10 +276,17 @@ impl<T: GcPayload> Marker<T> {
         Marker {
             scoped,
             objects: Vec::new(),
+            // Parent diagnostics rely on the whole newly queued range.
+            queue_limit: if record_parents {
+                usize::MAX
+            } else {
+                MARK_QUEUE
+            },
+            deferred: 0,
             wide: Vec::new(),
             pending: Vec::new(),
             weak_holders: Vec::new(),
-            holder: std::ptr::null(),
+            holder: core::ptr::null(),
             holder_noted: false,
             marked: 0,
             parents: record_parents.then(FastMap::default),
@@ -224,9 +300,14 @@ impl<T: GcPayload> Marker<T> {
             return;
         }
         if !target.gc_marked() {
-            target.gc_set_mark();
             self.marked += 1;
-            self.objects.push(target);
+            if MARK_QUEUE != usize::MAX && self.objects.len() == self.queue_limit {
+                target.gc_defer_mark();
+                self.deferred += 1;
+            } else {
+                target.gc_set_mark();
+                self.objects.push(target);
+            }
         }
     }
 
@@ -243,7 +324,7 @@ impl<T: GcPayload> Marker<T> {
 
     /// Whether boxes are queued for tracing.
     pub fn has_work(&self) -> bool {
-        !self.objects.is_empty() || !self.wide.is_empty()
+        !self.objects.is_empty() || !self.wide.is_empty() || self.deferred != 0
     }
 
     /// Length of the queue, for [`Marker::note_parents_since`].
@@ -280,17 +361,11 @@ impl<T: GcPayload> Marker<T> {
         }
     }
 
-    #[inline]
-    fn set_holder(&mut self, p: *const GcBox<T>) {
-        self.holder = p;
-        self.holder_noted = false;
-    }
-
     /// Mark the targets of pending guarded edges whose guard is now marked. Returns whether
     /// any was.
     fn resolve_pending(&mut self) -> bool {
         let before = self.marked;
-        let mut pending = std::mem::take(&mut self.pending);
+        let mut pending = core::mem::take(&mut self.pending);
         pending.retain(|&(guard, target)| unsafe {
             if self.is_marked(&*guard) {
                 self.mark(&*target);
@@ -372,32 +447,76 @@ fn trace_step<T: GcPayload, H: CollectHost<T>>(
     m: &mut Marker<T>,
     p: *const GcBox<T>,
     from: usize,
+    noted: bool,
 ) {
     let queued = m.queued();
-    m.set_holder(p);
+    m.holder = p;
+    m.holder_noted = noted;
     // SAFETY: a marked box is alive and nothing is released during marking.
     let node = unsafe { view(p) };
     let next = T::trace(&node.borrow(), from, MARK_STEP, m);
-    if let Some(next) = next {
-        m.wide.push((p, next));
-    }
     if from == 0 {
         host.trace_node(&node, m);
     }
-    m.set_holder(std::ptr::null());
+    if let Some(next) = next {
+        m.wide.push((p, next, m.holder_noted));
+    }
+    m.holder = core::ptr::null();
     m.note_parents_since(queued, p as usize);
+}
+
+fn drain<T: GcPayload, H: CollectHost<T>>(host: &mut H, m: &mut Marker<T>) {
+    loop {
+        if let Some(p) = m.objects.pop() {
+            trace_step(host, m, p, 0, false);
+        } else if let Some((p, from, noted)) = m.wide.pop() {
+            trace_step(host, m, p, from, noted);
+        } else {
+            break;
+        }
+    }
+}
+
+/// A full queue leaves a bit on the target. Trace it exactly once, including
+/// the host's edges. Batch short traces and drain their descendants when
+/// the stack reaches half its capacity or a wide trace needs resuming.
+/// New overflow behind the cursor is picked up by the next pass.
+fn trace_deferred<T: GcPayload, H: CollectHost<T>>(
+    heap: &Heap<T>,
+    set: Option<&[Gc<T>]>,
+    host: &mut H,
+    m: &mut Marker<T>,
+) {
+    let mut found = false;
+    let mut visit = |node: &Gc<T>| {
+        if node.gc_take_deferred() {
+            found = true;
+            m.deferred -= 1;
+            trace_step(host, m, Gc::as_ptr(node), 0, false);
+            if !m.wide.is_empty() || m.objects.len() >= MARK_STEP {
+                drain(host, m);
+            }
+        }
+    };
+    match set {
+        Some(nodes) => nodes.iter().for_each(visit),
+        None => heap.for_each_live_gc(&mut visit),
+    }
+    assert!(found, "a deferred GC edge left the heap");
 }
 
 /// Mark until nothing is left: the box queue, the host's own nodes, pending guarded edges and
 /// the host's conditional edges, to a fixpoint.
-fn mark_all<T: GcPayload, H: CollectHost<T>>(host: &mut H, m: &mut Marker<T>) {
+fn mark_all<T: GcPayload, H: CollectHost<T>>(
+    heap: &Heap<T>,
+    set: Option<&[Gc<T>]>,
+    host: &mut H,
+    m: &mut Marker<T>,
+) {
     loop {
-        if let Some(p) = m.objects.pop() {
-            trace_step(host, m, p, 0);
-            continue;
-        }
-        if let Some((p, from)) = m.wide.pop() {
-            trace_step(host, m, p, from);
+        drain(host, m);
+        if MARK_QUEUE != usize::MAX && m.deferred != 0 {
+            trace_deferred(heap, set, host, m);
             continue;
         }
         if host.mark_step(m) {
@@ -415,11 +534,7 @@ fn mark_all<T: GcPayload, H: CollectHost<T>>(host: &mut H, m: &mut Marker<T>) {
 
 /// Collect the cycles of `heap`. See the module docs for the phases.
 pub fn collect<T: GcPayload, H: CollectHost<T>>(heap: &Heap<T>, host: &mut H) -> Stats {
-    // The scratch of every node is zero here: collections and allocation leave it so.
-    if IN_COLLECTION.swap(true, Ordering::Relaxed) {
-        heap.for_each_live(|b| unsafe { (*b).gc_reset() });
-        host.reset_scratch();
-    }
+    begin(heap, host);
 
     // Count references between heap nodes.
     let mut counter = Counter::new(false);
@@ -440,10 +555,10 @@ pub fn collect<T: GcPayload, H: CollectHost<T>>(heap: &Heap<T>, host: &mut H) ->
     });
     host.extra_roots(&mut m);
 
-    mark_all(host, &mut m);
+    mark_all(heap, None, host, &mut m);
     host.weak_pass(&m);
     let marked = m.marked;
-    let weak_holders = std::mem::take(&mut m.weak_holders);
+    let weak_holders = core::mem::take(&mut m.weak_holders);
     drop(m);
 
     // Hold the garbage strongly. Unless weak edges are to be swept or finalizers may run (both
@@ -475,7 +590,7 @@ pub fn collect<T: GcPayload, H: CollectHost<T>>(heap: &Heap<T>, host: &mut H) ->
         }
         heap.for_each_live(|b| unsafe { (*b).gc_reset() });
     }
-    sweep(host, garbage, &mut stats);
+    sweep(heap, host, garbage, &mut stats);
     heap.trim_after_collection();
     host.after_sweep(&stats);
     stats
@@ -484,7 +599,12 @@ pub fn collect<T: GcPayload, H: CollectHost<T>>(heap: &Heap<T>, host: &mut H) ->
 /// The end of a collection, with node scratch reset: the host may keep some garbage
 /// ([`CollectHost::retain`]); the rest is cleared to break its cycles, and once `garbage` drops,
 /// refcounts reach zero and the slots are freed.
-fn sweep<T: GcPayload, H: CollectHost<T>>(host: &mut H, mut garbage: Vec<Gc<T>>, stats: &mut Stats) {
+fn sweep<T: GcPayload, H: CollectHost<T>>(
+    heap: &Heap<T>,
+    host: &mut H,
+    mut garbage: Vec<Gc<T>>,
+    stats: &mut Stats,
+) {
     let before = garbage.len();
     host.retain(&mut garbage);
     stats.retained = before - garbage.len();
@@ -495,13 +615,13 @@ fn sweep<T: GcPayload, H: CollectHost<T>>(host: &mut H, mut garbage: Vec<Gc<T>>,
         T::clear_box(node);
     }
     host.after_clear();
-    IN_COLLECTION.store(false, Ordering::Relaxed);
+    heap.scratch.set(Scratch::Clean);
     drop(garbage);
     host.after_drop();
 }
 
 /// Collect the cycles among the boxes of `set` only (a generation of
-/// [`generations::Generations`]): references from boxes outside the set count as external, so
+/// the generational collector): references from boxes outside the set count as external, so
 /// everything outside is treated as reachable and is never traced, and the work is proportional
 /// to the set. On return `set` holds the survivors (reachable, resurrected) in their original
 /// order; the garbage was cleared and released. The heap is not trimmed (that walks every chunk).
@@ -513,10 +633,7 @@ pub fn collect_set<T: GcPayload, H: CollectHost<T>>(
     set: &mut Vec<Gc<T>>,
     host: &mut H,
 ) -> Stats {
-    if IN_COLLECTION.swap(true, Ordering::Relaxed) {
-        heap.for_each_live(|b| unsafe { (*b).gc_reset() });
-        host.reset_scratch();
-    }
+    begin(heap, host);
     for node in set.iter() {
         node.gc_enter_set();
     }
@@ -537,14 +654,13 @@ pub fn collect_set<T: GcPayload, H: CollectHost<T>>(
     }
     host.extra_roots(&mut m);
 
-    mark_all(host, &mut m);
+    mark_all(heap, Some(set), host, &mut m);
     host.weak_pass(&m);
     let marked = m.marked;
-    let weak_holders = std::mem::take(&mut m.weak_holders);
+    let weak_holders = core::mem::take(&mut m.weak_holders);
     drop(m);
 
-    let (live, mut garbage): (Vec<Gc<T>>, Vec<Gc<T>>) =
-        std::mem::take(set).into_iter().partition(|g| g.gc_marked());
+    let (live, mut garbage) = split_by_mark(core::mem::take(set), marked);
     *set = live;
     let mut stats = Stats {
         marked,
@@ -564,9 +680,25 @@ pub fn collect_set<T: GcPayload, H: CollectHost<T>>(
     for node in set.iter().chain(garbage.iter()) {
         node.gc_reset();
     }
-    sweep(host, garbage, &mut stats);
+    sweep(heap, host, garbage, &mut stats);
     host.after_sweep(&stats);
     stats
+}
+
+/// Preserve the order of both groups. Move the smaller group into a new
+/// allocation and compact the larger in place. A generation with no garbage
+/// needs no second vector of live handles. The count is only a capacity hint:
+/// finalizers can create new objects outside the original set.
+fn split_by_mark<T: GcPayload>(mut set: Vec<Gc<T>>, marked: usize) -> (Vec<Gc<T>>, Vec<Gc<T>>) {
+    let dead = set.len().saturating_sub(marked);
+    let take_marked = marked < dead;
+    let mut out = Vec::with_capacity(marked.min(dead));
+    out.extend(set.extract_if(.., |node| node.gc_marked() == take_marked));
+    if take_marked {
+        (out, set)
+    } else {
+        (set, out)
+    }
 }
 
 /// After finalizers ran: keep the garbage that is reachable from outside the garbage again.
@@ -589,6 +721,9 @@ fn recheck<T: GcPayload>(garbage: &mut Vec<Gc<T>>, scoped: bool) -> Vec<Gc<T>> {
         T::trace(&g.borrow(), 0, usize::MAX, &mut counter);
     }
     let mut m = Marker::new(false, scoped);
+    // A finalizer can allocate nodes outside the original candidate list.
+    // The resurrection walk has no closed set to rescan for deferred marks.
+    m.queue_limit = usize::MAX;
     for g in garbage.iter() {
         if g.strong() - 1 > g.gc_refs() {
             m.mark(g);
@@ -609,8 +744,9 @@ fn recheck<T: GcPayload>(garbage: &mut Vec<Gc<T>>, scoped: bool) -> Vec<Gc<T>> {
         }
         break;
     }
-    let (back, rest): (Vec<Gc<T>>, Vec<Gc<T>>) =
-        std::mem::take(garbage).into_iter().partition(|g| g.gc_marked());
+    let marked = m.marked;
+    drop(m);
+    let (back, rest) = split_by_mark(core::mem::take(garbage), marked);
     *garbage = rest;
     back
 }

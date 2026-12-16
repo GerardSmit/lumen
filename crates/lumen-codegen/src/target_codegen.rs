@@ -11,6 +11,14 @@ pub fn compile(
     target: &TargetSpec,
     traps: Option<x64::TrapConfig>,
 ) -> Result<x64::Compiled, String> {
+    compile_owned(func.clone(), target, traps)
+}
+
+fn compile_owned(
+    func: Function,
+    target: &TargetSpec,
+    traps: Option<x64::TrapConfig>,
+) -> Result<x64::Compiled, String> {
     target.validate().map_err(str::to_owned)?;
     if target.native_fp == 0 {
         return Err("target does not advertise a native ABI".into());
@@ -22,7 +30,7 @@ pub fn compile(
                 Abi::Win64 => aarch64::regs::windows(),
                 _ => aarch64::regs::aapcs64(),
             };
-            aarch64::compile(
+            aarch64::compile_owned(
                 func,
                 &aarch64::Config {
                     abi,
@@ -37,7 +45,7 @@ pub fn compile(
             } else {
                 x64::regs::sysv()
             };
-            x64::compile(
+            x64::compile_owned(
                 func,
                 &x64::Config {
                     abi,
@@ -60,9 +68,28 @@ pub fn compile_aot(
     traps: Option<x64::TrapConfig>,
     symbol: impl Fn(u32) -> Option<(lumen_common::aot::got::Kind, u32)>,
 ) -> Result<aot_image::Function, String> {
-    let mut optimized = func.clone();
-    crate::opt::optimize_for_size(&mut optimized);
-    let compiled = compile(&optimized, target, traps)?;
+    compile_aot_owned(
+        func.clone(),
+        target,
+        traps,
+        crate::opt::OptLevel::Size,
+        symbol,
+    )
+}
+
+/// Consume an unoptimized function, verify it before and after the selected
+/// pipeline, and pass ownership straight through to the requested backend.
+pub fn compile_aot_owned(
+    mut func: Function,
+    target: &TargetSpec,
+    traps: Option<x64::TrapConfig>,
+    level: crate::opt::OptLevel,
+    symbol: impl Fn(u32) -> Option<(lumen_common::aot::got::Kind, u32)>,
+) -> Result<aot_image::Function, String> {
+    let simd128 = matches!(target.arch, Arch::X86_64 | Arch::Aarch64);
+    let stats = crate::opt::optimize_verified(&mut func, level, simd128)?;
+    let compiled = compile_owned(func, target, traps)?;
+    stats.code_bytes(compiled.code.len());
     aot_image::function(target, compiled, symbol)
 }
 

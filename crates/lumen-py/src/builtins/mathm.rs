@@ -423,7 +423,7 @@ pub mod math {
         if y.is_infinite() && x.is_finite() {
             return Ok(x);
         }
-        math_2(x, y, x % y)
+        math_2(x, y, lumen_common::float::fmod(x, y))
     }
 
     /// Difference between x and the closest integer multiple of y.

@@ -2,7 +2,7 @@
 //! ("JS on the shared loop").
 //!
 //! A compiled [`Chunk`] is translated to a shared prototype on its first run ([`closure`]); a
-//! chunk that does not translate (a generator or async body, a derived constructor, a frame
+//! chunk that does not translate (a generator or async body, a frame
 //! too large for the register file) runs on the parent module's stack interpreter, which also
 //! carries out the ops the translation leaves to it (`ext::OP`). Calls between JS functions go
 //! through the engine's call path (`Interp::call`), which enters the callee's prototype on a
@@ -193,6 +193,44 @@ pub(crate) fn closure(chunk: &Chunk) -> Option<&Closure<JsLang>> {
     chunk.shared.get_or_init(|| make(chunk)).as_deref()
 }
 
+/// Resolve a property key in its source chunk during native export.
+#[cfg(feature = "compiler")]
+pub(crate) fn standalone_field<'a>(chunk: &'a Chunk, key: &Value) -> Option<&'a str> {
+    let Value::Num(index) = key else { return None };
+    if !plain_parameters(chunk) || !index.is_finite() || *index < 0.0 || index.fract() != 0.0 {
+        return None;
+    }
+    chunk.names.get(*index as usize).map(|name| name.as_ref())
+}
+
+/// Only direct parameter bindings can feed the VM's numeric evaluator.
+pub(super) fn numeric_leaf(
+    chunk: &Chunk,
+    c: &Closure<JsLang>,
+) -> Option<lumen_vm::bytecode::NumericLeaf<JsLang>> {
+    if chunk.uses_this() || !plain_parameters(chunk) {
+        return None;
+    }
+    lumen_vm::bytecode::NumericLeaf::prepare(&c.proto, chunk.n_params.min(chunk.n_slots))
+}
+
+/// Slot i holds argument i. Treat type information as a prediction and let
+/// the VM check it before unboxing. JavaScript callers can pass any value.
+#[cfg(feature = "typed")]
+pub(crate) fn guard_params(chunk: &Chunk, facts: &crate::typescript::FnTypes) {
+    use crate::typescript::{tag, TKind};
+    let masks: Vec<u64> = facts.params.iter().take(chunk.n_params).map(|p| match p {
+        TKind::Num => u64::from(tag::NUM),
+        TKind::Bool => u64::from(tag::BOOL),
+        _ => 0,
+    }).collect();
+    if masks.iter().any(|&m| m != 0) {
+        if let Some(c) = closure(chunk) {
+            c.proto.set_param_guards(masks);
+        }
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn make(chunk: &Chunk) -> Option<Box<Closure<JsLang>>> {
@@ -242,7 +280,14 @@ pub(crate) fn run_frame(
     };
     i.vm_shared.pop_frame();
     i.vm_shared.threads.push(th);
-    out
+    // The VM has returned past every handler in this body. A derived
+    // constructor that returns a primitive or an uninitialized receiver
+    // must raise its error in the caller, outside any body-local catch.
+    if chunk.is_derived() {
+        out.and_then(|v| i.derived_construct_result(env, v))
+    } else {
+        out
+    }
 }
 
 /// [`run_frame`] with the parameters written by `seed` straight into the thread's argument
@@ -343,7 +388,9 @@ fn resolve_direct_slow(u: &crate::value::UserCallable) -> Option<*const Closure<
     let Some(Some(chunk)) = u.func.code.get() else {
         return None;
     };
-    if chunk.reflect_args && super::reflect::enabled() {
+    // Derived constructors must enter through [[Construct]] and complete
+    // in run_frame, never through an ordinary call or an inline allocation.
+    if chunk.is_derived() || (chunk.reflect_args && super::reflect::enabled()) {
         return None;
     }
     let c = chunk.shared.get()?.as_deref()? as *const Closure<JsLang>;
@@ -402,7 +449,8 @@ pub(crate) fn enter_direct(i: &mut Interp, th: &mut JsThread, at: FrameEntry) ->
     if flags & FN_PLAIN != 0
         && !i.vm_shared.construct_next
         && !traced
-        && (i.class_info.is_empty() || !i.class_info.contains_key(&fn_ptr))
+        // An arrow has no [[Construct]] and cannot be a class constructor.
+        && (arrow || i.class_info.is_empty() || !i.class_info.contains_key(&fn_ptr))
     {
         return enter_plain(i, th, at, data.chunk(), env0, fn_ptr, caller_site, strict, arrow);
     }
@@ -508,14 +556,18 @@ pub(crate) fn enter_direct(i: &mut Interp, th: &mut JsThread, at: FrameEntry) ->
     Ok(())
 }
 
-/// [`translate::Data::fn_flags`] of a function's chunk.
-fn fn_flags_of(u: &crate::value::UserCallable, chunk: &Chunk) -> u8 {
-    use translate::{FN_ARROW, FN_KNOWN, FN_PLAIN, FN_STRICT};
-    let plain = chunk.activation_layout.is_none()
+fn plain_parameters(chunk: &Chunk) -> bool {
+    chunk.activation_layout.is_none()
         && chunk.arguments_slot.is_none()
         && chunk.rest_slot.is_none()
         && chunk.virt_base.is_none()
-        && chunk.var_force_resets.is_empty();
+        && chunk.var_force_resets.is_empty()
+}
+
+/// [`translate::Data::fn_flags`] of a function's chunk.
+fn fn_flags_of(u: &crate::value::UserCallable, chunk: &Chunk) -> u8 {
+    use translate::{FN_ARROW, FN_KNOWN, FN_PLAIN, FN_STRICT};
+    let plain = plain_parameters(chunk);
     FN_KNOWN
         | if u.func.is_strict { FN_STRICT } else { 0 }
         | if u.func.is_arrow { FN_ARROW } else { 0 }
@@ -677,6 +729,11 @@ pub(super) fn bind_site(i: &Interp, callee: &Value, caller: &lumen_vm::bytecode:
     let b = o.borrow();
     let crate::value::Callable::User(u) = &b.call else { return [0; 4] };
     let Some(Some(chunk)) = u.func.code.get() else { return [0; 4] };
+    // A native-to-native first call can precede enter_direct. Establish
+    // the same binding facts before considering a frame-free self call.
+    if caller.data.fn_flags.get() == 0 && std::ptr::eq(caller.data.chunk(), &**chunk) {
+        caller.data.fn_flags.set(fn_flags_of(u, chunk));
+    }
     let site = caller.data.call_site(pc).map_or(NO_SITE, |p| SITE_PC | p as u32);
     let simple = chunk.activation_layout.is_none()
         && (chunk.virt_base.is_some() || (chunk.arguments_slot.is_none() && chunk.rest_slot.is_none()))

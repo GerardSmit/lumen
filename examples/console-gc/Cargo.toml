@@ -1,0 +1,31 @@
+# A separate build so Cargo cannot unify the desktop VM and JIT into the console library.
+[workspace]
+
+[package]
+name = "lumen-console-gc"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[features]
+minimal = ["lumen-vm/gc-minimal"]
+# The cross builds already require nightly for build-std. Also make their
+# small setup allocations fallible without requiring nightly in hosted tests.
+fallible-init = ["lumen-vm/gc-fallible-init"]
+# Link a target object from move.luau at the final native link.
+luau-kernel = []
+
+[dependencies]
+lumen-vm = { path = "../../crates/lumen-vm", default-features = false, features = ["gc-embedded"] }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"

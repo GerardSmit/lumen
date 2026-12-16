@@ -14,7 +14,7 @@ use crate::metadata::MethodSignature;
 use crate::types::TypeId;
 
 /// Pin registers a frame has at most; more sites share them round-robin.
-const MAX_PINS: usize = 16;
+pub(super) const MAX_PINS: usize = 16;
 
 impl Translator<'_> {
     fn byref_like_tok(&mut self, asm: AsmId, tok: cildec::Token) -> bool {
@@ -28,6 +28,7 @@ impl Translator<'_> {
     /// managed pointer.
     fn holds_pointer(&mut self, asm: AsmId, t: &SigType) -> bool {
         match t {
+            SigType::TypedRef => true,
             SigType::ValueType(tok) => self.byref_like_tok(asm, *tok),
             SigType::GenericInst { def, value_type: true, .. } => self.byref_like_tok(asm, *def),
             SigType::Type(t) => self.rt.ts.is_byref_like(*t),

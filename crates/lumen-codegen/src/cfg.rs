@@ -27,7 +27,57 @@ impl std::ops::Index<usize> for Adj {
     }
 }
 
+pub(crate) struct Loop {
+    pub(crate) header: Block,
+    /// The header first, then the rest in reverse postorder.
+    pub(crate) blocks: Vec<Block>,
+    pub(crate) latches: Vec<Block>,
+}
+
+fn find_loops(cfg: &Cfg) -> Vec<Loop> {
+    let mut mark = vec![u32::MAX; cfg.idom.len()];
+    let mut loops = Vec::new();
+    let mut work = Vec::new();
+    for &h in &cfg.rpo {
+        let latches: Vec<Block> = cfg.preds[h.index()]
+            .iter()
+            .copied()
+            .filter(|&p| cfg.dominates(h, p))
+            .collect();
+        if latches.is_empty() {
+            continue;
+        }
+        let id = loops.len() as u32;
+        let mut blocks = vec![h];
+        mark[h.index()] = id;
+        work.clear();
+        work.extend(latches.iter().copied());
+        while let Some(x) = work.pop() {
+            if mark[x.index()] == id {
+                continue;
+            }
+            mark[x.index()] = id;
+            blocks.push(x);
+            work.extend(cfg.preds[x.index()].iter().copied());
+        }
+        blocks.sort_by_key(|b| cfg.rpo_index[b.index()]);
+        loops.push(Loop {
+            header: h,
+            blocks,
+            latches,
+        });
+    }
+    // Natural loops nest. A smaller body precedes any enclosing loop.
+    loops.sort_by_key(|lp| lp.blocks.len());
+    loops
+}
+
 pub struct Cfg {
+    /// Computed during dominance construction. A forward-only graph has no cycles.
+    forward: bool,
+    /// All consumers share this until the first control-flow edit discards the CFG.
+    loops: std::sync::OnceLock<Vec<Loop>>,
+    children: std::sync::OnceLock<Adj>,
     /// Reachable blocks in reverse postorder from the entry.
     pub rpo: Vec<Block>,
     /// Position of each block in `rpo`, or `usize::MAX` when unreachable.
@@ -68,10 +118,17 @@ impl Cfg {
     pub fn new(func: &Function) -> Cfg {
         let n = func.blocks.len();
         let mut succs = Adj::with_blocks(n);
+        let mut preds = Adj::with_blocks(n);
         for &b in &func.layout {
             let start = succs.items.len();
+            // The predecessor offsets are unused until the prefix sum below.
+            // Use them to mark each target's last source, so a large branch
+            // table costs one pass, even with repeated targets.
+            let mark = b.0 + 1;
             for x in func.successors(b) {
-                if !succs.items[start..].contains(&x) {
+                let last = &mut preds.ranges[x.index()].0;
+                if *last != mark {
+                    *last = mark;
                     succs.items.push(x);
                 }
             }
@@ -103,7 +160,6 @@ impl Cfg {
             rpo_index[b.index()] = i;
         }
 
-        let mut preds = Adj::with_blocks(n);
         for &b in &rpo {
             for &s in &succs[b.index()] {
                 preds.ranges[s.index()].1 += 1;
@@ -125,10 +181,13 @@ impl Cfg {
         }
 
         let mut idom: Vec<Option<Block>> = vec![None; n];
+        // Where every edge leads forward, one pass sees each block after all its predecessors.
+        let forward = rpo
+            .iter()
+            .enumerate()
+            .all(|(i, b)| preds[b.index()].iter().all(|p| rpo_index[p.index()] < i));
         if let Some(&entry) = rpo.first() {
             idom[entry.index()] = Some(entry);
-            // Where every edge leads forward, one pass sees each block after all its predecessors.
-            let forward = rpo.iter().enumerate().all(|(i, b)| preds[b.index()].iter().all(|p| rpo_index[p.index()] < i));
             let mut changed = true;
             while changed {
                 changed = false;
@@ -169,6 +228,9 @@ impl Cfg {
         }
 
         Cfg {
+            forward,
+            loops: Default::default(),
+            children: Default::default(),
             rpo,
             rpo_index,
             preds,
@@ -185,6 +247,15 @@ impl Cfg {
         let mut cfg = Cfg::new(func);
         cfg.compute_loops();
         cfg
+    }
+
+    /// One natural loop per header, in inner-first order. Irreducible
+    /// cycles with no dominating header deliberately do not qualify.
+    pub(crate) fn natural_loops(&self) -> &[Loop] {
+        if self.forward {
+            return &[];
+        }
+        self.loops.get_or_init(|| find_loops(self))
     }
 
     pub fn is_reachable(&self, b: Block) -> bool {
@@ -246,7 +317,16 @@ impl Cfg {
         ch
     }
 
+    /// GVN and range propagation make the same dominator walk. Reuse its
+    /// adjacency while the graph is unchanged, including across cleanup passes.
+    pub(crate) fn cached_dom_children(&self) -> &Adj {
+        self.children.get_or_init(|| self.dom_children_adj())
+    }
+
     fn compute_loops(&mut self) {
+        if self.forward {
+            return;
+        }
         // A back edge p -> h has h dominating p; the loop body is everything reaching p without
         // passing h.
         let mut depth = vec![0u32; self.idom.len()];
@@ -295,77 +375,179 @@ fn intersect(idom: &[Option<Block>], rpo_index: &[usize], mut a: Block, mut b: B
     a
 }
 
-/// Block placement: move the cold blocks — those from which every path ends the function
-/// (a return or trap: in JIT code, the exits) — after all the others, keeping the relative
-/// order of each group. The hot path then runs through fewer taken jumps and the exits' code
-/// stays out of its way. Values a cold block defines are only used in blocks it dominates,
-/// which are cold too, so no hot block reads one.
-pub fn sink_cold(f: &Function, cfg: &Cfg, order: Vec<Block>) -> Vec<Block> {
-    let cold = rarely_run(f, cfg, &order);
-    let entry = f.entry();
-    let (mut hot, rest): (Vec<Block>, Vec<Block>) = order
-        .into_iter()
-        .partition(|&b| b == entry || !cold[b.index()]);
-    hot.extend(rest);
-    hot
+/// Compute the native block order once for all native backends. Also return
+/// the explicit cold paths for call preservation in register allocation.
+pub(crate) fn native_layout(f: &Function, cfg: &Cfg) -> (Vec<Block>, Vec<bool>) {
+    let mut order: Vec<_> = f
+        .layout
+        .iter()
+        .copied()
+        .filter(|&b| cfg.is_reachable(b))
+        .collect();
+    if !cfg.forward {
+        rotate_loops(f, cfg, &mut order);
+    }
+    let marked = marked_paths(f, cfg);
+    (place_cold(f, cfg, order, &marked), marked)
 }
 
-/// The blocks [sink_cold] moves out of the way (indexed by block): those that only lead to
-/// the function's exits, and those dominated by a block marked cold.
+/// Move a loop's exit test after its last unconditional latch. The latch
+/// then falls through to the test and only the branch back to the body
+/// runs each iteration. A dedicated header can travel with its test.
+fn rotate_loops(f: &Function, cfg: &Cfg, order: &mut [Block]) {
+    use crate::ir::InstData;
+    let branch = |b| {
+        f.terminator(b)
+            .is_some_and(|t| matches!(f.inst(t), InstData::Brif { .. }))
+    };
+    let jump = |b| match f.inst(f.terminator(b)?) {
+        InstData::Jump { dest } => Some(dest.block),
+        _ => None,
+    };
+    let mut pos = vec![usize::MAX; f.blocks.len()];
+    for (i, &b) in order.iter().enumerate() {
+        pos[b.index()] = i;
+    }
+    for &header in &f.layout {
+        let start = pos[header.index()];
+        if start == usize::MAX || header == f.entry() {
+            continue;
+        }
+        let Some((end, latch)) = cfg.preds[header.index()]
+            .iter()
+            .copied()
+            .filter(|&p| cfg.dominates(header, p))
+            .map(|p| (pos[p.index()], p))
+            .max()
+        else {
+            continue;
+        };
+        if end <= start || jump(latch) != Some(header) {
+            continue;
+        }
+        let width = if branch(header) {
+            1
+        } else {
+            let Some(test) = jump(header) else { continue };
+            if end <= start + 1
+                || pos[test.index()] != start + 1
+                || cfg.preds[test.index()] != [header]
+                || !branch(test)
+            {
+                continue;
+            }
+            2
+        };
+        order[start..=end].rotate_left(width);
+        for (i, &b) in order[start..=end].iter().enumerate() {
+            pos[b.index()] = start + i;
+        }
+    }
+}
+
+/// Keep loop bodies together, followed by ordinary exits, then explicitly
+/// cold paths. Even in a loop-free function (where every path eventually
+/// returns), a frontend's slow paths should come after the normal return.
+pub fn sink_cold(f: &Function, cfg: &Cfg, order: Vec<Block>) -> Vec<Block> {
+    place_cold(f, cfg, order, &marked_paths(f, cfg))
+}
+
+fn place_cold(f: &Function, cfg: &Cfg, order: Vec<Block>, marked: &[bool]) -> Vec<Block> {
+    if cfg.forward && !marked.iter().any(|&v| v) {
+        return order;
+    }
+    let exits = (!cfg.forward).then(|| cold_blocks(f, cfg, &order));
+    let rank = |b: Block| {
+        if b == f.entry() {
+            0
+        } else if marked[b.index()] {
+            2
+        } else if exits.as_ref().is_some_and(|e| e[b.index()]) {
+            1
+        } else {
+            0
+        }
+    };
+    if order.windows(2).all(|pair| rank(pair[0]) <= rank(pair[1])) {
+        return order;
+    }
+    let mut result = Vec::with_capacity(order.len());
+    for r in 0..=2 {
+        result.extend(order.iter().copied().filter(|&b| rank(b) == r));
+    }
+    result
+}
+
+/// The blocks [sink_cold] moves out of the way, indexed by block.
 pub fn rarely_run(f: &Function, cfg: &Cfg, order: &[Block]) -> Vec<bool> {
     let mut cold = cold_blocks(f, cfg, order);
-    // Blocks dominated by one marked rarely executed (a slow path and what only it reaches)
-    // go last too: they read only values their dominators define, so no hot block reads one.
-    for (c, m) in cold.iter_mut().zip(marked_cold(f, cfg, order)) {
-        *c |= m;
+    let marked = marked_paths(f, cfg);
+    for &b in order {
+        cold[b.index()] |= marked[b.index()];
     }
     cold
 }
 
-/// The blocks marked cold by the front end ([crate::ir::BlockData::cold]) and those they
-/// dominate, indexed by block.
+/// Explicit cold paths, including all dominated blocks. Every immediate
+/// dominator precedes its children in reverse postorder, even in a loop.
+fn marked_paths(f: &Function, cfg: &Cfg) -> Vec<bool> {
+    let mut marked = vec![false; f.blocks.len()];
+    for &b in &cfg.rpo {
+        marked[b.index()] =
+            f.blocks[b.index()].cold || cfg.idom[b.index()].is_some_and(|d| marked[d.index()]);
+    }
+    marked
+}
+
+/// Blocks marked cold by the front end and those they dominate, in `order`.
 pub fn marked_cold(f: &Function, cfg: &Cfg, order: &[Block]) -> Vec<bool> {
+    let marked = marked_paths(f, cfg);
     let mut cold = vec![false; f.blocks.len()];
     for &b in order {
-        let mut x = b;
-        loop {
-            if f.blocks[x.index()].cold {
-                cold[b.index()] = true;
-                break;
-            }
-            match cfg.idom[x.index()] {
-                Some(d) if d != x => x = d,
-                _ => break,
-            }
-        }
+        cold[b.index()] = marked[b.index()] || f.blocks[b.index()].cold;
     }
     cold
 }
 
-/// The blocks from which every path ends the function (a return or trap), indexed by block.
-pub fn cold_blocks(f: &Function, cfg: &Cfg, order: &[Block]) -> Vec<bool> {
-    use crate::ir::InstData;
-    let n = f.blocks.len();
-    let mut cold = vec![false; n];
-    for &b in order {
-        if let Some(t) = f.terminator(b) {
-            if matches!(f.inst(t), InstData::Return { .. } | InstData::Trap { .. }) {
-                cold[b.index()] = true;
-            }
+/// Lower priority than the loop body, or explicitly marked cold. When
+/// every block leads to an exit only the explicit marks distinguish paths.
+pub(crate) fn slow_paths(f: &Function, cfg: &Cfg) -> Vec<bool> {
+    let mut slow = marked_paths(f, cfg);
+    if !cfg.forward {
+        for (s, exit) in slow.iter_mut().zip(cold_blocks(f, cfg, &cfg.rpo)) {
+            *s |= exit;
         }
     }
-    loop {
-        let mut changed = false;
-        for &b in order.iter().rev() {
-            let s = &cfg.succs[b.index()];
-            if !cold[b.index()] && !s.is_empty() && s.iter().all(|x| cold[x.index()]) {
-                cold[b.index()] = true;
-                changed = true;
-            }
+    slow
+}
+
+/// The blocks from which every path ends the function (a return or trap).
+/// In reverse postorder a backward edge reaches a DFS ancestor and thus a
+/// cycle. No path to such an edge is exit-only. All remaining successors
+/// are known in one backwards traversal, independent of layout order.
+pub fn cold_blocks(f: &Function, cfg: &Cfg, order: &[Block]) -> Vec<bool> {
+    use crate::ir::InstData;
+    let mut cold = vec![false; f.blocks.len()];
+    for &b in order {
+        cold[b.index()] = cfg.is_reachable(b)
+            || f.terminator(b).is_some_and(|t| {
+                matches!(f.inst(t), InstData::Return { .. } | InstData::Trap { .. })
+            });
+    }
+    for &b in cfg.rpo.iter().rev() {
+        if !cold[b.index()] {
+            continue;
         }
-        if !changed {
-            break;
-        }
+        let successors = &cfg.succs[b.index()];
+        cold[b.index()] = if successors.is_empty() {
+            f.terminator(b).is_some_and(|t| {
+                matches!(f.inst(t), InstData::Return { .. } | InstData::Trap { .. })
+            })
+        } else {
+            successors
+                .iter()
+                .all(|s| cfg.rpo_index[s.index()] > cfg.rpo_index[b.index()] && cold[s.index()])
+        };
     }
     cold
 }

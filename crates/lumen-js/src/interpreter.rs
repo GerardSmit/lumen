@@ -824,73 +824,6 @@ fn pattern_has_expr(pat: &Pattern) -> bool {
     }
 }
 
-/// One megamorphic-stub-cache entry (see [`Interp::stub_cache`]): the derived resolution for a
-/// (receiver shape, site name pointer) pair. `name` is the identity of the *site's* interned
-/// name `Rc<str>` data pointer — two sites reading the same property text through different
-/// `Rc`s simply use separate entries. The default (`name: 0`) can't match a real probe.
-#[derive(Clone, Copy)]
-pub(crate) struct StubEntry {
-    pub(crate) name: usize,
-    pub(crate) st: crate::bytecode::IcState,
-}
-
-impl Default for StubEntry {
-    fn default() -> StubEntry {
-        StubEntry {
-            name: 0,
-            st: crate::bytecode::IcState {
-                recv_shape: 0,
-                holder_shape: 0,
-                slot: 0,
-                depth: crate::bytecode::IC_EMPTY,
-                mid_ok: 0,
-                mid_shape: 0,
-                mid2_shape: 0,
-            },
-        }
-    }
-}
-
-/// Stub-cache capacities (powers of two): the starting size and the cap, 4096 entries = 128 KiB.
-const STUB_CACHE_MIN: usize = 256;
-const STUB_CACHE_MAX: usize = 4096;
-
-/// The table index for a (receiver shape, name pointer) pair. The name pointer's low bits are
-/// alignment zeros; shift them off before mixing so they contribute entropy.
-#[inline(always)]
-fn stub_slot(shape: u32, name: &str, len: usize) -> usize {
-    let n = name.as_ptr() as usize >> 3;
-    (shape as usize ^ n ^ (n >> 7)) & (len - 1)
-}
-
-impl Interp {
-    #[inline(always)]
-    fn stub_entry(&self, shape: u32, name: &str) -> StubEntry {
-        let table = self.stub_cache.borrow();
-        table[stub_slot(shape, name, table.len())].get()
-    }
-
-    /// Record a derived entry. The table starts small and grows (dropping its entries, which
-    /// are only a cache) once the stores since the last growth outnumber its slots several
-    /// times over, so a realm that rarely goes megamorphic never pays for the full table.
-    fn stub_store(&self, shape: u32, name: &str, entry: StubEntry) {
-        let stores = self.stub_stores.get() + 1;
-        let len = {
-            let table = self.stub_cache.borrow();
-            table[stub_slot(shape, name, table.len())].set(entry);
-            table.len()
-        };
-        if len >= STUB_CACHE_MAX || (stores as usize) < len * 4 {
-            self.stub_stores.set(stores);
-            return;
-        }
-        let grown = vec![std::cell::Cell::new(StubEntry::default()); len * 4].into_boxed_slice();
-        grown[stub_slot(shape, name, grown.len())].set(entry);
-        *self.stub_cache.borrow_mut() = grown;
-        self.stub_stores.set(0);
-    }
-}
-
 pub struct Interp {
     pub(crate) global: Gc,
     /// The `[[IsHTMLDDA]]` objects (`document.all`, `$262.IsHTMLDDA`): `typeof` "undefined", falsy,
@@ -933,16 +866,10 @@ pub struct Interp {
     /// JS on the shared loop (`bytecode::shared`).
     #[cfg(feature = "compiler")]
     pub(crate) vm_shared: crate::bytecode::shared::State,
-    /// Megamorphic stub cache: a global open-addressed table keyed by (receiver shape, site name
-    /// pointer) holding the last derived [`crate::bytecode::IcState`] for that pair. Probed when
-    /// both of a site's ways miss, so a site rotating through more receiver shapes than it has
-    /// ways (constraint hierarchies, visitor patterns) still resolves by shape compares instead
-    /// of re-walking the chain with hashed key lookups. Entries are validated by the same live
-    /// shape probe as the per-site ways, so stale entries are misses, never wrong hits — the
-    /// table needs no invalidation.
-    pub(crate) stub_cache: std::cell::RefCell<Box<[std::cell::Cell<StubEntry>]>>,
-    /// Stores into [`Interp::stub_cache`] since it last grew.
-    stub_stores: std::cell::Cell<u32>,
+    /// Resolutions shared across sites after the local ways miss. The
+    /// shared VM checks the shape and the name, including after an old
+    /// chunk is dropped. JS revalidates the live chain and descriptors.
+    pub(crate) stub_cache: RefCell<lumen_vm::exec::FieldCache<crate::bytecode::IcState>>,
     /// Prototype pins for property-*creation* inline caches (see
     /// [`crate::bytecode::IC_CREATE`]), keyed by prototype identity. Creation states rotate
     /// through a site's normal polymorphic ways, so tying a pin to a physical cache cell would
@@ -2085,10 +2012,7 @@ impl Interp {
             vm_frame_one: lumen_vm::exec::Pool::new(),
             #[cfg(feature = "compiler")]
             vm_shared: Default::default(),
-            stub_cache: std::cell::RefCell::new(
-                vec![std::cell::Cell::new(StubEntry::default()); STUB_CACHE_MIN].into_boxed_slice(),
-            ),
-            stub_stores: std::cell::Cell::new(0),
+            stub_cache: Default::default(),
             creation_pins: Default::default(),
             cur_coro: 0,
             inline_ic_safe: std::cell::Cell::new(true),
@@ -2806,7 +2730,9 @@ impl Interp {
                 ent_len += c.entries_len;
                 ent_cap += c.entries_cap;
             }
-            elem_entries += c.entries_len - c.named_len;
+            // A packed record has named slots but no descriptor entries.
+            let properties = c.entries_len.max(c.named_len);
+            elem_entries += properties - c.named_len;
             if c.owned_shape_keys != 0 {
                 owned_shapes += 1;
                 owned_keys += c.owned_shape_keys;
@@ -2814,10 +2740,10 @@ impl Interp {
             if c.has_sidecar {
                 with_sidecar += 1;
             }
-            if c.entries_len == 0 {
+            if properties == 0 {
                 empty_props += 1;
             }
-            hist[c.entries_len.min(8)] += 1;
+            hist[properties.min(8)] += 1;
             match (&b.call, &b.exotic) {
                 (Callable::User(_), _) => funcs += 1,
                 (_, Exotic::Array) => arrays += 1,
@@ -4107,15 +4033,7 @@ impl Interp {
             return None;
         }
         let b = o.borrow();
-        // One-load mirror hit (see `Props::mirror`); a miss only means "answer classically".
-        if let Some(f) = b.props.mirror_get(n as u32) {
-            return Some(Value::Num(f));
-        }
-        let p = b.props.get_index(n as u32)?;
-        if p.accessor() {
-            return None;
-        }
-        Some(p.value())
+        b.props.read_index(n as u32)
     }
 
     /// The store and element count behind a non-BigInt TypedArray over an ordinary (non-shared)
@@ -4165,12 +4083,9 @@ impl Interp {
     /// Number (so the spec's ToNumber is unobservable): TypedArraySetElement — an invalid index
     /// is a silent no-op. Immutable buffers and anything else hand `v` back for the generic path.
     #[inline(never)]
-    pub(crate) fn fast_ta_set(&mut self, o: &Gc, idx: usize, v: Value) -> Result<(), Value> {
-        let Value::Num(n) = v else {
-            return Err(v);
-        };
-        let win = crate::builtins::typedarray::win_set;
-        if win(o, idx, n) || (crate::builtins::typedarray::win_fill(self, o) && win(o, idx, n)) {
+    fn ta_set_miss(&mut self, o: &Gc, idx: usize, n: f64) -> Result<(), Value> {
+        let v = Value::Num(n);
+        if crate::builtins::typedarray::win_fill(self, o) && crate::builtins::typedarray::win_set(o, idx, n) {
             return Ok(());
         }
         let Some((info, len, store)) = self.ta_fast_view(o) else {
@@ -4243,21 +4158,30 @@ impl Interp {
     /// `o[n] = v` write fast path: overwrite an existing own writable dense data element.
     /// Correct regardless of the prototype chain — an own writable data property always wins
     /// OrdinarySet. Returns the value back on miss so the caller runs the generic path.
-    #[inline]
-    pub(crate) fn fast_set_elem(&mut self, o: &Gc, n: f64, mut v: Value) -> Result<(), Value> {
-        if crate::eval::array_index(n).is_none() {
+    #[inline(always)]
+    pub(crate) fn fast_set_elem(&mut self, o: &Gc, n: f64, v: Value) -> Result<(), Value> {
+        let Some(idx) = crate::eval::array_index(n) else {
             return Err(v);
-        }
+        };
         if !o.borrow().ic_plain.get() {
-            return self.fast_ta_set(o, n as usize, v);
+            let Value::Num(value) = v else { return Err(v) };
+            // Reuse the checked integer index. Only the first access or a
+            // changed backing store needs to resolve the view again.
+            if crate::builtins::typedarray::win_set(o, idx as usize, value) {
+                return Ok(());
+            }
+            return self.ta_set_miss(o, idx as usize, value);
         }
+        self.set_plain_index(o, idx, v)
+    }
+
+    fn set_plain_index(&mut self, o: &Gc, n: u32, mut v: Value) -> Result<(), Value> {
         if (!self.module_ns.is_empty() || !self.deferred_ns.is_empty()) && {
             let ptr = Gc::as_ptr(o) as usize;
             self.module_ns.contains_key(&ptr) || self.deferred_ns.contains_key(&ptr)
         } {
             return Err(v);
         }
-        let n = n as u32;
         let mut b = o.borrow_mut();
         if !matches!(b.exotic, Exotic::Array | Exotic::None) {
             return Err(v);
@@ -4332,7 +4256,9 @@ impl Interp {
         if st.depth > 1 {
             return None;
         }
-        let b = o.borrow();
+        // SAFETY: this probe only checks guards and unpacks a data
+        // value. No getter, mutation or collection runs with this borrow.
+        let b = unsafe { o.try_borrow_unguarded() }.ok()?;
         if !matches!(b.exotic, Exotic::None)
             || !b.ic_plain.get()
             || b.props.shape() != st.recv_shape
@@ -4343,11 +4269,9 @@ impl Interp {
             let p = b.props.entry_at(st.slot as usize)?;
             return (!p.accessor()).then(|| p.value());
         }
-        let hp = Gc::as_ptr(b.proto.as_ref()?);
-        drop(b);
-        // SAFETY: the receiver (alive through `base`) keeps its prototype alive, and no code
-        // runs during the read; `ic_shape_probe` walks the chain the same way.
-        let hb = unsafe { (*hp).borrow() };
+        // SAFETY: the receiver keeps its prototype alive through the
+        // same read-only probe. Accessors decline before any callback.
+        let hb = unsafe { b.proto.as_ref()?.try_borrow_unguarded() }.ok()?;
         if !matches!(hb.exotic, Exotic::None)
             || !hb.ic_plain.get()
             || hb.props.shape() != st.holder_shape
@@ -4371,7 +4295,8 @@ impl Interp {
         if st.depth != 0 || name == "length" {
             return None;
         }
-        let b = self.string_proto.borrow();
+        // SAFETY: the probe only copies an own data value.
+        let b = unsafe { self.string_proto.try_borrow_unguarded() }.ok()?;
         if !matches!(b.exotic, Exotic::None | Exotic::StrWrap)
             || !b.ic_plain.get()
             || b.props.shape() != st.recv_shape
@@ -4395,13 +4320,7 @@ impl Interp {
         if !b.ic_plain.get() || !matches!(b.exotic, Exotic::None) || b.props.shape() != st.recv_shape {
             return false;
         }
-        match b.props.entry_at_mut(st.slot as usize) {
-            Some(p) if !p.accessor() && p.writable() => {
-                p.set_value(v.clone());
-                true
-            }
-            _ => false,
-        }
+        b.props.write_data_slot(st.slot as usize, v)
     }
 
     /// `o[n]` read for an own dense element of a plain array or object under one borrow, ahead
@@ -4412,22 +4331,16 @@ impl Interp {
             return None;
         }
         let idx = crate::eval::array_index(n)?;
-        let b = o.borrow();
+        // SAFETY: the ordinary lookup only copies a dense data element.
+        // End the borrow before handing a non-plain object to the view path.
+        let b = unsafe { o.try_borrow_unguarded() }.ok()?;
         if !b.ic_plain.get() {
-            drop(b);
             return crate::builtins::typedarray::win_get(o, idx as usize);
         }
         if !matches!(b.exotic, Exotic::Array | Exotic::None) {
             return None;
         }
-        if let Some(f) = b.props.mirror_get(idx) {
-            return Some(Value::Num(f));
-        }
-        let p = b.props.get_index(idx)?;
-        if p.accessor() {
-            return None;
-        }
-        Some(p.value())
+        b.props.read_index(idx)
     }
 
     /// `obj.name` read with a per-site inline cache (bytecode `GetProp`/`GetMethod`). The cache
@@ -4436,12 +4349,11 @@ impl Interp {
     /// each hop below the holder is hash-checked to still lack an own `name`, the holder slot is
     /// key-compared — so staleness costs a re-derivation, never a wrong answer. Anything not a
     /// plain data property on an ordinary (or array) chain falls through to full `[[Get]]`.
-    /// `name` must be a site-interned chunk name alive for the chunk's lifetime: the global stub
-    /// cache keys on its data pointer, which a transient runtime key could recycle.
+    /// The property name is fixed for the lifetime of these per-site cache cells.
     pub(crate) fn get_prop_ic(
         &mut self,
         base: &Value,
-        name: &str,
+        name: &Rc<str>,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
     ) -> Result<Value, Abrupt> {
         match base {
@@ -4460,7 +4372,7 @@ impl Interp {
                     }
                 }
                 // A split view misses every IC; its `length` is the stored own data property.
-                if name == "length" {
+                if name.as_ref() == "length" {
                     if let Some(v) = crate::split_view::view_length(o) {
                         return Ok(v);
                     }
@@ -4470,8 +4382,8 @@ impl Interp {
             // on the wrapper prototype chain — cache that walk too. `length` and numeric keys
             // have primitive-specific handling in get_member; symbols get description handling.
             Value::Str(_) | Value::Num(_) | Value::Bool(_)
-                if name != "length"
-                    && name != "description"
+                if name.as_ref() != "length"
+                    && name.as_ref() != "description"
                     && !name.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) =>
             {
                 let proto = match base {
@@ -4511,7 +4423,7 @@ impl Interp {
     fn try_ic_get(
         &self,
         o: &Gc,
-        name: &str,
+        name: &Rc<str>,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
     ) -> Option<Value> {
         let head = Gc::as_ptr(o);
@@ -4525,12 +4437,11 @@ impl Interp {
             }
         }
         let shape = unsafe { (*head).borrow().props.shape() };
-        let e = self.stub_entry(shape, name);
-        if e.name == name.as_ptr() as usize && e.st.recv_shape == shape {
-            if let Some(v) = self.ic_shape_probe(head, name, e.st, false, false) {
-                // Promote into the site (demoting the other ways): the next access hits
-                // way-first.
-                self.ic_insert(cache, e.st);
+        let cached = self.stub_cache.borrow().get_field(shape, name);
+        if let Some(st) = cached {
+            if let Some(v) = self.ic_shape_probe(head, name, st, false, false) {
+                // Promote into the site so that the next access hits the first way.
+                self.ic_insert(cache, st);
                 return Some(v);
             }
         }
@@ -4676,7 +4587,7 @@ impl Interp {
             if recv_shape_ok && rb.ic_plain.get() && rb.props.shape() == st.recv_shape {
                 if depth == 0 {
                     if let Some(p) = rb.props.entry_at(st.slot as usize) {
-                        return read(p);
+                        return read(&p);
                     }
                 } else if let Some(pr) = rb.proto.as_ref() {
                     let mut hp = Gc::as_ptr(pr);
@@ -4705,7 +4616,7 @@ impl Interp {
                     if holder_exotic_ok && hb.ic_plain.get() && hb.props.shape() == st.holder_shape
                     {
                         if let Some(p) = hb.props.entry_at(st.slot as usize) {
-                            return read(p);
+                            return read(&p);
                         }
                     }
                 }
@@ -4719,7 +4630,7 @@ impl Interp {
     fn ic_get_rederive(
         &self,
         o: &Gc,
-        name: &str,
+        name: &Rc<str>,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
     ) -> Option<Value> {
         use crate::bytecode::{IcState, IC_MAX_DEPTH};
@@ -4746,7 +4657,7 @@ impl Interp {
         // outside their entries: for any other name, a level of theirs proves absence by shape
         // like an ordinary object.
         let named =
-            name != "length" && !name.as_bytes().first().is_some_and(|b| b.is_ascii_digit());
+            name.as_ref() != "length" && !name.as_bytes().first().is_some_and(|b| b.is_ascii_digit());
         let mut absent_exotic = false;
         unsafe {
             for depth in 0..=IC_MAX_DEPTH {
@@ -4812,14 +4723,7 @@ impl Interp {
                     }
                     // Mirror into the stub cache so OTHER shapes rotating through this
                     // site don't evict this resolution for good.
-                    self.stub_store(
-                        recv_shape,
-                        name,
-                        StubEntry {
-                            name: name.as_ptr() as usize,
-                            st,
-                        },
-                    );
+                    self.stub_cache.borrow_mut().insert_field(recv_shape, name, st);
                     return Some(v);
                 }
                 if depth == 1 && matches!(b.exotic, Exotic::None | Exotic::StrWrap) {
@@ -4850,14 +4754,7 @@ impl Interp {
                                 mid2_shape: absent_shapes[2],
                             };
                             self.ic_insert(cache, st);
-                            self.stub_store(
-                                recv_shape,
-                                name,
-                                StubEntry {
-                                    name: name.as_ptr() as usize,
-                                    st,
-                                },
-                            );
+                            self.stub_cache.borrow_mut().insert_field(recv_shape, name, st);
                             return Some(Value::Undefined);
                         }
                         return None;
@@ -5035,14 +4932,8 @@ impl Interp {
                 continue;
             }
             if st.depth == 0 {
-                if let Some(p) = b.props.entry_at(st.slot as usize) {
-                    if !p.accessor() && p.writable() {
-                        b.props
-                            .entry_at_mut(st.slot as usize)
-                            .unwrap()
-                            .set_value(v.clone());
-                        return true;
-                    }
+                if b.props.write_data_slot(st.slot as usize, v) {
+                    return true;
                 }
             } else if st.depth == crate::bytecode::IC_CREATE {
                 creation = true;
@@ -5081,29 +4972,19 @@ impl Interp {
         // this name at this slot", and accessor/writable are re-checked live either way): a
         // store site rotating through more shapes than its ways still resolves without the
         // hashed existence scan below. Promote into way 1 like the get path does.
-        {
-            let e = self.stub_entry(shape, name);
-            if e.name == name.as_ptr() as usize && e.st.recv_shape == shape && e.st.depth == 0 {
-                if let Some(p) = b.props.entry_at(e.st.slot as usize) {
-                    if !p.accessor() && p.writable() {
-                        b.props
-                            .entry_at_mut(e.st.slot as usize)
-                            .unwrap()
-                            .set_value(v.clone());
-                        self.ic_insert(cache, e.st);
-                        return true;
-                    }
-                }
+        let cached = self.stub_cache.borrow().get_field(shape, name);
+        if let Some(st) = cached {
+            if st.depth == 0 && b.props.write_data_slot(st.slot as usize, v) {
+                self.ic_insert(cache, st);
+                return true;
             }
         }
         match b.props.slot_of(name) {
             Some(slot) => {
-                let p = b.props.entry_at(slot).unwrap();
-                if p.accessor() || !p.writable() {
+                if !b.props.write_data_slot(slot, v) {
                     return false; // setter, or non-writable (strict-throw) — slow path
                 }
                 let shape = b.props.shape();
-                b.props.entry_at_mut(slot).unwrap().set_value(v.clone());
                 let st = crate::bytecode::IcState {
                     depth: 0,
                     slot: slot as u32,
@@ -5115,14 +4996,7 @@ impl Interp {
                 };
                 self.ic_insert(cache, st);
                 // Mirror into the stub cache (see the probe above).
-                self.stub_store(
-                    shape,
-                    name,
-                    StubEntry {
-                        name: name.as_ptr() as usize,
-                        st,
-                    },
-                );
+                self.stub_cache.borrow_mut().insert_field(shape, name, st);
                 true
             }
             None => self.try_ic_create(o, b, name, v, cache),
@@ -6631,15 +6505,71 @@ impl Interp {
     #[inline]
     pub(crate) fn gc_check_amortized(&mut self) -> Result<(), Abrupt> {
         self.gc_tick = self.gc_tick.wrapping_add(1);
-        if self.gc_tick & GC_CALL_POLL_MASK == 0
-            || self.terminating
-            || lumen_common::buffer::gc_pressure()
-            || (crate::cpuprof::pending() && self.cpu_prof.is_some())
-        {
+        if self.call_poll_due(self.gc_tick) {
             self.gc_check()
         } else {
             Ok(())
         }
+    }
+
+    #[inline(always)]
+    fn call_poll_due(&self, tick: u32) -> bool {
+        tick & GC_CALL_POLL_MASK == 0
+            || self.terminating
+            || lumen_common::buffer::gc_pressure()
+            || (crate::cpuprof::pending() && self.cpu_prof.is_some())
+    }
+
+    /// Count a frame-free call only if the ordinary entry would not poll.
+    /// On a miss, ordinary entry consumes this same tick with a real frame.
+    #[cfg(feature = "compiler")]
+    #[inline]
+    pub(crate) fn try_leaf_tick(&mut self) -> bool {
+        self.try_leaf_ticks(1)
+    }
+
+    /// Calls available before the next periodic GC/interrupt poll.
+    #[cfg(feature = "compiler")]
+    #[inline]
+    pub(crate) fn leaf_ticks_left(&self) -> u32 {
+        !self.gc_tick & GC_CALL_POLL_MASK
+    }
+
+    #[cfg(feature = "compiler")]
+    #[inline]
+    pub(crate) fn try_leaf_ticks(&mut self, count: u32) -> bool {
+        let next = self.gc_tick.wrapping_add(count);
+        if count > self.leaf_ticks_left() || self.call_poll_due(next) {
+            return false;
+        }
+        self.gc_tick = next;
+        true
+    }
+
+    /// A frame is unnecessary only if the call cannot invoke user code,
+    /// throw or poll. Leave the tick for normal dispatch on every miss.
+    #[cfg(feature = "compiler")]
+    #[inline]
+    pub(crate) fn try_native_leaf(
+        &mut self,
+        f: crate::value::NativeFn,
+        this: &Value,
+        args: &[Value],
+    ) -> Option<Value> {
+        let next = self.gc_tick.wrapping_add(1);
+        if self.depth + 1 >= self.depth_limit || self.depth >= self.max_depth
+            || self.pending_tail.is_some()
+            || self.vm_shared.debug.attached() || self.cpu_prof.is_some() || self.call_poll_due(next)
+        {
+            return None;
+        }
+        #[cfg(feature = "profiler")]
+        if self.call_trace.is_some() {
+            return None;
+        }
+        let v = crate::builtins::collections::try_call(self, f, this, args)?;
+        self.gc_tick = next;
+        Some(v)
     }
 
     /// Allocation safe point. When live objects pass the floating threshold, run the cycle
@@ -8168,11 +8098,13 @@ impl Interp {
 
         if !func.is_arrow {
             let scan = func.scan_flags();
-            // `new.target` resolves lexically (arrows and closures created here keep seeing this
-            // function's value, even after it returns). Skipped when nothing in the activation
-            // can name it — Expr::NewTarget peeks up the scope chain, so an unused binding here
-            // would only shadow an (equally unread) outer one.
-            if scan & crate::ast::SCAN_NEW_TARGET != 0 {
+            let class = self.class_info.get(&(Gc::as_ptr(fn_obj) as usize));
+            let is_class_fn = class.is_some();
+            let derived_tdz = is_construct && class.is_some_and(|ci| ci.derived);
+            // An arrow containing super() needs this binding even without
+            // an explicit new.target expression. It can escape the constructor
+            // or be called under a different construct (e.g. Reflect.construct).
+            if derived_tdz || scan & crate::ast::SCAN_NEW_TARGET != 0 {
                 scope.borrow_mut().vars.insert(
                     "%newtarget%".to_string(),
                     Binding {
@@ -8190,13 +8122,6 @@ impl Interp {
             // `super.x` resolves its receiver through it, and a constructor's non-object return
             // reads the *current* binding back out of the scope. Otherwise it exists only for
             // bodies that can name `this`.
-            let is_class_fn = self.class_info.contains_key(&(Gc::as_ptr(fn_obj) as usize));
-            let derived_tdz = is_construct
-                && self
-                    .class_info
-                    .get(&(Gc::as_ptr(fn_obj) as usize))
-                    .map(|ci| ci.derived)
-                    .unwrap_or(false);
             if scan & crate::ast::SCAN_THIS != 0 || func.is_method || is_class_fn || is_construct {
                 // Strict: pass through. Sloppy: undefined/null → global; primitive → box.
                 let this_val = if func.is_strict || is_construct {

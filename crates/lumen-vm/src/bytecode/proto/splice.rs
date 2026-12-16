@@ -130,7 +130,7 @@ fn core_operands(i: &Insn) -> Option<([Operand; 3], Option<u8>)> {
     ))
 }
 
-fn operands<L: Lang>(i: &Insn) -> Option<([Operand; 3], Option<u8>)> {
+pub(super) fn operands<L: Lang>(i: &Insn) -> Option<([Operand; 3], Option<u8>)> {
     match i.op() {
         Some(_) => core_operands(i),
         None => L::ext_operands(i).map(|o| (o, None)),
@@ -689,7 +689,7 @@ impl<L: Lang> Splicer<'_, L> {
 }
 
 /// `i` with its registers renamed by `regs` and its constants moved up by `konst`.
-fn rename<L: Lang>(mut i: Insn, regs: &[u8], konst: usize) -> Insn {
+pub(super) fn rename<L: Lang>(mut i: Insn, regs: &[u8], konst: usize) -> Insn {
     let (ops, aux) = operands::<L>(&i).expect("a known instruction");
     for (shift, op) in [8, 16, 24].into_iter().zip(ops) {
         if op != Operand::None {
@@ -709,7 +709,7 @@ fn rename<L: Lang>(mut i: Insn, regs: &[u8], konst: usize) -> Insn {
 }
 
 /// Load constant `k` into register `a`.
-fn load_const(a: u8, k: usize) -> Insn {
+pub(super) fn load_const(a: u8, k: usize) -> Insn {
     match i16::try_from(k) {
         Ok(d) => Insn { word: insn::ad(Op::LoadK as u8, a, d), aux: 0, aux2: 0, len: 1 },
         Err(_) => Insn { word: insn::abc(Op::LoadKX as u8, a, 0, 0), aux: k as u32, aux2: 0, len: 2 },
@@ -727,12 +727,12 @@ fn set(s: &mut Regs, r: usize, on: bool) {
     }
 }
 
-fn has(s: &Regs, r: usize) -> bool {
+pub(super) fn has(s: &Regs, r: usize) -> bool {
     s[(r / 64) & 3] >> (r % 64) & 1 != 0
 }
 
 /// Turn the registers live after `i` into the ones live before it.
-fn step_back<L: Lang>(i: &Insn, live: &mut Regs) {
+pub(super) fn step_back<L: Lang>(i: &Insn, live: &mut Regs) {
     if i.op() == Some(Op::Call) && i.b() != 0 && i.c() != 0 {
         // The window is gone once the call is over; its result is written back into it.
         for r in i.a()..256 {

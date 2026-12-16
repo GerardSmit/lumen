@@ -323,31 +323,6 @@ fn names(l: &mut JsLang, th: &mut JsThread, cx: &ExtCtx<'_, JsLang>) -> Result<E
     }
 }
 
-/// `IterStepL` on an encoded for-of state (see `iter_fast`), straight into the stack registers:
-/// `[value, true]`, or `[undefined, false]` once done. `false`: not an encoded state, or one
-/// that just materialized; the op then runs the protocol.
-fn iter_step_direct(l: &mut JsLang, th: &mut JsThread, cx: &ExtCtx<'_, JsLang>, is: u16, nx: u16) -> bool {
-    let data = &cx.proto.data;
-    let at = cx.insn.a() - data.s0 as usize;
-    let regs = th.slots_mut(cx.base, cx.proto.max_stack as usize);
-    let (slots, rest) = regs.split_at_mut(data.chunk().n_slots);
-    let Some(step) = crate::bytecode::iter_fast::step_slots(&l.0, slots, is, nx) else {
-        return false;
-    };
-    let sregs = &mut rest[1..];
-    match step {
-        Some(v) => {
-            sregs[at] = v;
-            sregs[at + 1] = Value::Bool(true);
-        }
-        None => {
-            sregs[at] = Value::Undefined;
-            sregs[at + 1] = Value::Bool(false);
-        }
-    }
-    true
-}
-
 /// `DestructureArr(n)` of a pristine Array, its elements written over the operand in the stack
 /// registers. `false`: nothing was touched, the op runs whole.
 fn destructure_direct(l: &mut JsLang, th: &mut JsThread, cx: &ExtCtx<'_, JsLang>, n: u16) -> bool {
@@ -381,10 +356,10 @@ fn generic(l: &mut JsLang, th: &mut JsThread, cx: &ExtCtx<'_, JsLang>) -> Result
     let (a, pops) = (cx.insn.a(), cx.insn.b());
     let ns = chunk.n_slots;
     let s0 = data.s0 as usize;
-    match chunk.ops[jpc] {
-        Op::IterStepL(is, nx) if iter_step_direct(l, th, cx, is, nx) => return Ok(ExtFlow::Next),
-        Op::DestructureArr(n) if destructure_direct(l, th, cx, n) => return Ok(ExtFlow::Next),
-        _ => {}
+    if let Op::DestructureArr(n) = chunk.ops[jpc] {
+        if destructure_direct(l, th, cx, n) {
+            return Ok(ExtFlow::Next);
+        }
     }
     // `Env::clone`, not `.clone()`: the frame's field is a `ManuallyDrop`, whose clone would
     // never release its count.
@@ -432,7 +407,7 @@ fn generic(l: &mut JsLang, th: &mut JsThread, cx: &ExtCtx<'_, JsLang>) -> Result
     flow
 }
 
-/// `ExtJit::Leaf` of `ext::OP_LEAF`: the ops of `translate::leafable` when they neither throw
+/// `ExtJit::Leaf` for encoded iterator steps and the ops of `translate::leafable` when they neither throw
 /// nor run code (allocations, a cached `instanceof`, a virtual `arguments` object's count and
 /// its elements below the count, `++` / `--` of a free name holding a Number through the name
 /// cache); anything else declines.
@@ -441,9 +416,21 @@ pub(super) unsafe extern "C" fn op_leaf(lang: *mut u8, proto: *const u8, pc: u32
     let p = &*(proto as *const lumen_vm::bytecode::Proto<JsLang>);
     let (w, jpc) = (p.code[pc as usize], p.code[pc as usize + 1] as usize);
     let chunk = p.data.chunk();
-    let slots = regs as *const Value;
-    let regs = (regs as *mut Value).add(lumen_vm::bytecode::insn::a_of(w));
+    let slots = regs as *mut Value;
+    let regs = slots.add(lumen_vm::bytecode::insn::a_of(w));
     let v = match chunk.ops[jpc] {
+        Op::IterStepL(it, next) => {
+            // SAFETY: the translator keeps locals below the output pair.
+            // A declined leaf leaves the pair and the iterator state alone.
+            let locals = std::slice::from_raw_parts_mut(slots, chunk.n_slots);
+            let Some(step) = crate::bytecode::iter_fast::try_step_slots(i, locals, it, next) else {
+                return 1;
+            };
+            let more = step.is_some();
+            *regs = step.unwrap_or(Value::Undefined);
+            *regs.add(1) = Value::Bool(more);
+            return 0;
+        }
         Op::UpdateNameCached(_, c, kind) => {
             use crate::bytecode::UpdKind;
             let Some(f) = i.vm_shared.frames.last() else { return 1 };

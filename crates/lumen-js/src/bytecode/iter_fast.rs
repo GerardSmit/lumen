@@ -455,6 +455,17 @@ fn decode(f: f64) -> (f64, u8) {
 /// the ordinary protocol on the (possibly rewritten) slots.
 #[inline]
 pub(crate) fn step(i: &Interp, it: &mut Value, nx: &mut Value) -> Option<Option<Value>> {
+    let result = try_step(i, it, nx);
+    if result.is_none() {
+        materialize(i, it, nx);
+    }
+    result
+}
+
+/// A failed VM leaf must leave both slots untouched. Only the ordinary
+/// protocol path may materialize an irregular state.
+#[inline]
+fn try_step(i: &Interp, it: &mut Value, nx: &Value) -> Option<Option<Value>> {
     let Value::Num(f) = *it else {
         return None;
     };
@@ -475,10 +486,7 @@ pub(crate) fn step(i: &Interp, it: &mut Value, nx: &mut Value) -> Option<Option<
             *it = Value::Num(DONE);
             Some(None)
         }
-        None => {
-            materialize(i, it, nx);
-            None
-        }
+        None => None,
     }
 }
 
@@ -624,18 +632,30 @@ pub(crate) fn step_slots(
     is: u16,
     ns: u16,
 ) -> Option<Option<Value>> {
+    let (it, nx) = encoded_slots(slots, is, ns)?;
+    step(i, it, nx)
+}
+
+/// As `step_slots`, but decline without materializing for a shared VM leaf.
+#[inline]
+pub(crate) fn try_step_slots(i: &Interp, slots: &mut [Value], is: u16, ns: u16) -> Option<Option<Value>> {
+    let (it, nx) = encoded_slots(slots, is, ns)?;
+    try_step(i, it, nx)
+}
+
+#[inline]
+fn encoded_slots(slots: &mut [Value], is: u16, ns: u16) -> Option<(&mut Value, &mut Value)> {
     let (is, ns) = (is as usize, ns as usize);
     if !matches!(slots.get(is), Some(Value::Num(_))) || is == ns || ns >= slots.len() {
         return None;
     }
-    let (it, nx) = if is < ns {
+    Some(if is < ns {
         let (a, b) = slots.split_at_mut(ns);
         (&mut a[is], &mut b[0])
     } else {
         let (a, b) = slots.split_at_mut(is);
         (&mut b[0], &mut a[ns])
-    };
-    step(i, it, nx)
+    })
 }
 
 /// IteratorClose on the (iterator, next) pair in `slots[s]` / `slots[s + 1]` (see

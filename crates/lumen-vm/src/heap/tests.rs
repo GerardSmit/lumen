@@ -1,7 +1,10 @@
 //! Heap tests, and the small payload type the collector tests share.
 
 use super::*;
+use alloc::boxed::Box;
 use std::rc::Rc;
+#[cfg(feature = "runtime")]
+use std::sync::Arc;
 
 /// One edge of a test node.
 pub(crate) enum E {
@@ -148,6 +151,149 @@ fn alloc_free_and_trim() {
 }
 
 #[test]
+#[cfg(not(feature = "runtime"))]
+fn native_handles_release_detached_chunks_after_heap_teardown() {
+    let heap = new_heap();
+    let stats = heap.stats();
+    let slots = (CHUNK_BYTES - SLOTS_OFF) / Node::SLOT_SIZES[0];
+    let first = heap.alloc_box(Node::new(1));
+    let weak = Gc::downgrade(&first);
+    let mut chain = first;
+    for i in 1..=slots {
+        let parent = heap.alloc_box(Node::new(i as u32));
+        parent.borrow_mut().edges.push(E::Strong(chain));
+        chain = parent;
+    }
+    // Leave one empty and two occupied chunks at teardown.
+    let temporary: Vec<_> = (0..slots).map(|_| heap.alloc_box(Node::new(0))).collect();
+    drop(temporary);
+    assert_eq!(heap.chunk_count(), 3);
+    drop(heap);
+    assert_eq!(stats.slab_bytes(), 2 * CHUNK_BYTES as u64);
+    assert_eq!(weak.upgrade().unwrap().borrow().tag, 1);
+    drop(chain);
+    assert_eq!(stats.live_objects(), 0);
+    assert_eq!(stats.slab_bytes(), CHUNK_BYTES as u64);
+    assert!(weak.upgrade().is_none());
+    drop(weak);
+    assert_eq!(stats.slab_bytes(), 0);
+}
+
+#[test]
+fn small_payload_links_allow_four_byte_slot_alignment() {
+    struct Tiny {
+        scratch: GcScratch,
+        data: [u32; 2],
+    }
+    // SAFETY: the default slot holds a complete Tiny and its scratch.
+    unsafe impl GcPayload for Tiny {
+        type HandleAlign = ();
+        const SCRATCH_OFFSET: usize = core::mem::offset_of!(Tiny, scratch);
+        fn trace<V: Visitor<Self>>(&self, _: usize, _: usize, _: &mut V) -> Option<usize> {
+            None
+        }
+        fn clear(&mut self) {}
+    }
+    let heap = Box::new(unsafe { Heap::new() });
+    let make = |n| {
+        heap.alloc_box(Tiny {
+            scratch: GcScratch::new(),
+            data: [n; 2],
+        })
+    };
+    let a = make(1);
+    let b = make(2);
+    let second = Gc::as_ptr(&b);
+    drop(b);
+    heap.trim(0);
+    let c = make(3);
+    assert_eq!(second, Gc::as_ptr(&c));
+    assert_eq!(a.borrow().data, [1; 2]);
+    assert_eq!(c.borrow().data, [3; 2]);
+}
+
+#[test]
+fn slab_budget_refuses_growth_reuses_slots_and_counts_only_successes() {
+    let heap = new_heap();
+    assert!(matches!(
+        heap.try_alloc_box(Node::new(0), CHUNK_BYTES - 1),
+        Err(SlabError::Limit)
+    ));
+    assert_eq!(heap.live_objects(), 0);
+    assert_eq!(heap.stats().slab_bytes(), 0);
+    let slots = (CHUNK_BYTES - SLOTS_OFF) / Node::SLOT_SIZES[0];
+    let mut held: Vec<_> = (0..slots)
+        .map(|i| {
+            heap.try_alloc_box(Node::new(i as u32), CHUNK_BYTES)
+                .unwrap()
+        })
+        .collect();
+    assert!(matches!(
+        heap.try_alloc_box(Node::new(0), CHUNK_BYTES),
+        Err(SlabError::Limit)
+    ));
+    assert_eq!(heap.live_objects(), slots as i64);
+    assert_eq!(heap.stats().slab_bytes(), CHUNK_BYTES as u64);
+    let last = Gc::as_ptr(held.last().unwrap());
+    drop(held.pop());
+    let again = heap.try_alloc_box(Node::new(1), CHUNK_BYTES).unwrap();
+    assert_eq!(Gc::as_ptr(&again), last);
+    assert_eq!(held[0].borrow().tag, 0);
+    drop((held, again));
+    // At the ceiling a different slot class can reclaim the empty chunk.
+    let p = heap.try_alloc(1, CHUNK_BYTES).unwrap();
+    let tailed = unsafe {
+        p.write(GcBox::new(Node::new(2)));
+        Gc::from_raw(p)
+    };
+    assert_eq!(heap.census()[0].0, 0);
+    assert_eq!(heap.census()[1].0, 1);
+    assert_eq!(heap.live_objects(), 1);
+    drop(tailed);
+    heap.trim(0);
+    assert_eq!(heap.stats().slab_bytes(), 0);
+    assert_eq!(heap.live_objects(), 0);
+}
+
+#[test]
+fn automatic_trimming_obeys_the_profile_across_classes() {
+    let heap = new_heap();
+    let a = heap.alloc_box(Node::new(1));
+    let p = heap.alloc(1);
+    let b = unsafe {
+        p.write(GcBox::new(Node::new(2)));
+        Gc::from_raw(p)
+    };
+    drop((a, b));
+    heap.trim_after_collection();
+    let expected = match PROFILE {
+        Profile::Standard => 2,
+        Profile::Embedded => 1,
+        Profile::Minimal => 0,
+    };
+    assert_eq!(heap.chunk_count(), expected);
+    assert_eq!(heap.stats().slab_bytes(), (expected * CHUNK_BYTES) as u64);
+    assert!(!heap.trim_if_emptied(SPARE_CHUNKS));
+}
+
+#[test]
+fn a_prior_spare_counts_when_another_class_empties() {
+    if PROFILE == Profile::Standard {
+        return;
+    }
+    let heap = new_heap();
+    drop(heap.alloc_box(Node::new(0)));
+    heap.trim_after_collection();
+    let p = heap.alloc(1);
+    unsafe {
+        p.write(GcBox::new(Node::new(1)));
+        drop(Gc::from_raw(p));
+    }
+    assert!(heap.trim_if_emptied(SPARE_CHUNKS));
+    assert_eq!(heap.chunk_count(), SPARE_CHUNKS);
+}
+
+#[test]
 fn slot_classes_get_their_own_chunks() {
     let heap = new_heap();
     let plain = heap.alloc_box(Node::new(0));
@@ -232,9 +378,40 @@ fn counts_saturate_instead_of_wrapping() {
     let w2 = w.clone();
     drop((w, w2));
     assert_eq!(a.weak.get() & WEAK_MASK, WEAK_MASK);
-    // Immortal: dropping never frees it (its chunk is leaked with the heap).
+    // The saturated counts keep the box alive even after the last drop.
     drop(a);
     assert_eq!(heap.live_objects(), 1);
+    // Undo the synthetic counts so leak checking covers this test too.
+    let remaining = heap.snapshot();
+    assert_eq!(remaining.len(), 1);
+    remaining[0].strong.set(1);
+    remaining[0].weak.set(1);
+    drop(remaining);
+    assert_eq!(heap.live_objects(), 0);
+}
+
+#[test]
+#[cfg(not(feature = "runtime"))]
+fn pending_siblings_drop_even_after_heap_teardown() {
+    let heap = new_heap();
+    let stats = heap.stats();
+    let drops = Rc::new(Cell::new(0));
+    let mut root = Node::counted(0, &drops);
+    for i in 1..=16 {
+        let mut branch = Node::counted(i, &drops);
+        for j in 0..4 {
+            let leaf = heap.alloc_box(Node::counted(i * 4 + j, &drops));
+            branch.edges.push(E::Strong(leaf));
+        }
+        root.edges.push(E::Strong(heap.alloc_box(branch)));
+    }
+    let root = heap.alloc_box(root);
+    drop(heap);
+    assert_eq!(stats.live_objects(), 81);
+    drop(root);
+    assert_eq!(drops.get(), 81);
+    assert_eq!(stats.live_objects(), 0);
+    assert_eq!(stats.slab_bytes(), 0);
 }
 
 #[test]
@@ -277,7 +454,11 @@ fn absorb_moves_chunks_and_counts() {
     let a = new_heap();
     let b = new_heap();
     let objs: Vec<Gc<Node>> = (0..100).map(|i| b.alloc_box(Node::new(i))).collect();
+    assert!(b.owns(&objs[0]));
+    assert!(!a.owns(&objs[0]));
     a.absorb(&b);
+    assert!(a.owns(&objs[0]));
+    assert!(!b.owns(&objs[0]));
     assert_eq!(b.chunk_count(), 0);
     assert_eq!(b.live_objects(), 0);
     assert_eq!(a.live_objects(), 100);
@@ -287,11 +468,13 @@ fn absorb_moves_chunks_and_counts() {
     assert_eq!(a.chunk_count(), 1);
 }
 
+#[cfg(feature = "runtime")]
 struct TestState {
     heap: Heap<Node>,
     id: u32,
 }
 
+#[cfg(feature = "runtime")]
 fn test_state(id: u32) -> Arc<TestState> {
     // SAFETY: the heap is placed in its `Arc` before it allocates.
     Arc::new(TestState {
@@ -300,11 +483,13 @@ fn test_state(id: u32) -> Arc<TestState> {
     })
 }
 
+#[cfg(feature = "runtime")]
 crate::thread_state! {
     struct TestTls: TestState = test_state(0);
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn thread_state_take_put_and_swap() {
     assert!(TestTls::alive());
     let first = TestTls::with(|s| s.id);

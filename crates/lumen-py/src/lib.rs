@@ -49,7 +49,7 @@ pub mod weak;
 
 pub use cli::run_main;
 /// The binding macros (see `lumen_bind`; the Python host is [`bind`]).
-pub use lumen_bind::{class, methods, module, op};
+pub use lumen_bind::{class, methods, module, op, record};
 pub use lumen_common::limits::InterruptHandle;
 pub use parser::{parse, SyntaxError};
 pub use platform::{MemFs, MemPlatform, Platform, StdPlatform};

@@ -1,0 +1,17 @@
+{
+  "llvm-target": "mipsel-sony-psp",
+  "arch": "mips",
+  "cpu": "mips2",
+  "llvm-abiname": "o32",
+  "features": "+single-float,+noabicalls",
+  "llvm-args": ["-mno-check-zero-division"],
+  "data-layout": "e-m:m-p:32:32-i8:8:32-i16:16:32-i64:64-n32-S64",
+  "target-pointer-width": 32,
+  "max-atomic-width": 0,
+  "os": "psp",
+  "vendor": "sony",
+  "relocation-model": "static",
+  "panic-strategy": "abort",
+  "linker-flavor": "gnu-lld",
+  "linker": "rust-lld"
+}

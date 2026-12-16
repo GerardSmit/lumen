@@ -14,27 +14,27 @@ enum Arg {
     Boxed(usize),
 }
 
-impl<L: Lang> Tr<'_, '_, L> {
-    /// `op` on floats of either width; `None` for the forms that call a function.
-    pub(super) fn math_inline<A, B>(&mut self, op: &MathOp<A, B>, x: V, y: V) -> Option<V> {
-        Some(match *op {
-            MathOp::Copy => x,
-            MathOp::Abs => self.fb.unary(UnaryOp::Fabs, x),
-            MathOp::Sqrt => self.fb.unary(UnaryOp::Sqrt, x),
-            MathOp::Floor => self.fb.unary(UnaryOp::Floor, x),
-            MathOp::Ceil => self.fb.unary(UnaryOp::Ceil, x),
-            MathOp::Trunc => self.fb.unary(UnaryOp::Trunc, x),
-            MathOp::Min => self.fb.binary(BinaryOp::Fmin, x, y),
-            MathOp::Max => self.fb.binary(BinaryOp::Fmax, x, y),
-            MathOp::Select { op, swap } => {
-                let (x, y) = if swap { (y, x) } else { (x, y) };
-                let first = self.fb.fcmp(fcc(op), x, y);
-                self.fb.select(first, x, y)
-            }
-            MathOp::Call(_) | MathOp::Call2(_) => return None,
-        })
-    }
+/// `op` on floats of either width; `None` for the forms that call a function.
+pub(in crate::bytecode::jit) fn math_inline<A, B>(fb: &mut FunctionBuilder<'_>, op: &MathOp<A, B>, x: V, y: V) -> Option<V> {
+    Some(match *op {
+        MathOp::Copy => x,
+        MathOp::Abs => fb.unary(UnaryOp::Fabs, x),
+        MathOp::Sqrt => fb.unary(UnaryOp::Sqrt, x),
+        MathOp::Floor => fb.unary(UnaryOp::Floor, x),
+        MathOp::Ceil => fb.unary(UnaryOp::Ceil, x),
+        MathOp::Trunc => fb.unary(UnaryOp::Trunc, x),
+        MathOp::Min => fb.binary(BinaryOp::Fmin, x, y),
+        MathOp::Max => fb.binary(BinaryOp::Fmax, x, y),
+        MathOp::Select { op, swap } => {
+            let (x, y) = if swap { (y, x) } else { (x, y) };
+            let first = fb.fcmp(fcc(op), x, y);
+            fb.select(first, x, y)
+        }
+        MathOp::Call(_) | MathOp::Call2(_) => return None,
+    })
+}
 
+impl<L: Lang> Tr<'_, '_, L> {
     /// The call at `pc` of the value in `R(a)` with `n` arguments for one result, when the site
     /// called one math function so far; `used` are the registers a call reads.
     pub(super) fn math_call(&mut self, pc: usize, a: usize, n: usize, used: &RegSet) -> bool {
@@ -146,7 +146,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let g = self.helper(g as usize, &[Type::F64, Type::F64], Some(Type::F64));
                 self.fb.call_fn(g, &[x, y])[0]
             }
-            _ => self.math_inline(&f.op, x, y).expect("an operation of its own"),
+            _ => math_inline(&mut self.fb, &f.op, x, y).expect("an operation of its own"),
         };
         if f.finite {
             // Zero for a finite number, else NaN.

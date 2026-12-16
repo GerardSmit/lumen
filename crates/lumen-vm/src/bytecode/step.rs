@@ -310,7 +310,17 @@ pub(super) unsafe fn arith_miss<L: Lang>(
     y: *const L::Value,
     at: impl FnOnce() -> usize,
 ) -> Done<L::Value> {
-    let v = arith_slow(lang, th, at(), op, (*x).clone(), (*y).clone());
+    let after = at();
+    if op == ArithOp::Add {
+        // The active frame owns its closure. Finish all shared borrows
+        // before writing the destination, which may alias either operand.
+        let proto = &(*th.frames.last().unwrap_unchecked().closure).proto;
+        if let Some(value) = L::add_borrowed(proto, after, &*x, &*y) {
+            put::<L>((*regs).add(a), value);
+            return Ok(());
+        }
+    }
+    let v = arith_slow(lang, th, after, op, (*x).clone(), (*y).clone());
     settle(th, regs, a, v)
 }
 

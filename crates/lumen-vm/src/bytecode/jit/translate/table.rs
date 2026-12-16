@@ -7,15 +7,41 @@ use lumen_codegen::{BinaryOp, Block, ConvOp, FloatCC, IntCC, MemFlags, MemKind, 
 
 use super::{Sym, Tr, PAYLOAD, RC_CLASS, VS};
 use crate::bytecode::insn::Insn;
-use crate::bytecode::op::Op;
 use crate::bytecode::jit::analyze::{self, Kind};
-use crate::bytecode::jit::{helpers, off, ArraySpec, FieldSpec, PackFns, SlotLayout, SlotSpec, TableSpec, Width, Zero};
+use crate::bytecode::jit::{
+    helpers, off, ArraySpec, FieldSpec, PackFns, SlotAccess, SlotLayout, SlotSpec, TableSpec,
+    Width, Zero,
+};
+use crate::bytecode::op::Op;
 use crate::bytecode::Lang;
 use crate::exec::native::{HANDLE_AS_I64, PTR, PTR_MEM, U32_AS_PTR};
 use crate::heap::BORROW_MUT;
 use crate::table::packed_vec::{PACKED_FLAT, PACKED_LEN, PACKED_PLAIN, PACKED_PTR};
 use crate::value::{PackLayoutInfo, VmValue};
 
+impl PackLayoutInfo {
+    /// Classify a NaN-boxed word using this layout's first reserved tag.
+    pub fn emit_is_number(&self, fb: &mut lumen_codegen::FunctionBuilder<'_>, word: V) -> V {
+        let shift = fb.iconst(Type::I64, self.tag_shift as i64);
+        let top = fb.binary(BinaryOp::Ushr, word, shift);
+        let mask = fb.iconst(Type::I64, 0x7fff);
+        let tag = fb.binary(BinaryOp::Band, top, mask);
+        let canon = fb.iconst(Type::I64, ((self.canon_nan >> self.tag_shift) & 0x7fff) as i64);
+        fb.icmp(IntCC::Ule, tag, canon)
+    }
+
+    /// The packed word of an F64. Preserve signed zero and use the layout's
+    /// canonical NaN. Integer conversions already produce ordered numbers.
+    pub fn emit_number(&self, fb: &mut lumen_codegen::FunctionBuilder<'_>, n: V) -> V {
+        let bits = fb.convert(ConvOp::Bitcast, Type::I64, n);
+        if fb.func.is_int_to_float(n) {
+            return bits;
+        }
+        let ordered = fb.fcmp(FloatCC::Eq, n, n);
+        let nan = fb.iconst(Type::I64, self.canon_nan as i64);
+        fb.select(ordered, bits, nan)
+    }
+}
 
 fn array_spec<L: Lang>() -> Option<(TableSpec, ArraySpec)> {
     let t = L::JIT_TABLE?;
@@ -129,10 +155,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     fn num_index(&mut self, n: V, base: V, slow: Block) -> V {
-        let i = self.fb.convert(ConvOp::ToSintSat, Type::I64, n);
-        let back = self.fb.convert(ConvOp::FromSint, Type::F64, i);
-        let exact = self.fb.fcmp(FloatCC::Eq, back, n);
-        self.guard_or(exact, slow);
+        let i = self.fb.index_from_f64(n, Type::I64, slow);
         self.fb.binary(BinaryOp::Isub, i, base)
     }
 
@@ -141,23 +164,15 @@ impl<L: Lang> Tr<'_, '_, L> {
     fn element(&mut self, a: &ArraySpec, h: V, idx: V, slow: Block) -> V {
         let vec = (a.vec)();
         let len = self.fb.load(MemKind::I64U32, h, vec + PACKED_LEN as i32);
-        let inb = self.fb.icmp(IntCC::Ult, idx, len);
-        self.guard_or(inb, slow);
+        self.fb.guard_in_bounds(idx, len, slow);
         let elems = self.fb.load(PTR_MEM, h, vec + PACKED_PTR as i32);
         let idx = self.i64_to_ptr(idx);
-        let three = self.ptrc(3);
-        let off = self.fb.binary(BinaryOp::Ishl, idx, three);
-        self.fb.binary(BinaryOp::Iadd, elems, off)
+        self.fb.scaled_addr(elems, idx, 8)
     }
 
     /// Whether word `w` holds a number (its bits above the payload are no tag).
     pub(super) fn word_is_num(&mut self, lay: PackLayoutInfo, w: V) -> V {
-        let sh = self.i64c(lay.tag_shift as i64);
-        let hi = self.fb.binary(BinaryOp::Ushr, w, sh);
-        let m = self.i64c(0x7fff);
-        let hi = self.fb.binary(BinaryOp::Band, hi, m);
-        let canon = self.i64c(((lay.canon_nan >> lay.tag_shift) & 0x7fff) as i64);
-        self.fb.icmp(IntCC::Ule, hi, canon)
+        lay.emit_is_number(&mut self.fb, w)
     }
 
     /// The word of the number `v` (NaN canonicalized).
@@ -532,12 +547,9 @@ impl<L: Lang> Tr<'_, '_, L> {
 
         let idx = self.fb.binary(BinaryOp::Isub, hint, one);
         let cnt = self.fb.load(PTR_MEM, h, (fs.count)());
-        let inb = self.fb.icmp(IntCC::Ult, idx, cnt);
-        self.guard_or(inb, slow);
+        self.fb.guard_in_bounds(idx, cnt, slow);
         let base = self.fb.load(PTR_MEM, h, (fs.entries)());
-        let sz = self.ptrc(fs.entry_size as i64);
-        let off = self.fb.binary(BinaryOp::Imul, idx, sz);
-        let ent = self.fb.binary(BinaryOp::Iadd, base, off);
+        let ent = self.fb.scaled_addr(base, idx, fs.entry_size as i64);
         let kv = &self.p.consts[k];
         // SAFETY: the layout contract: the tag byte first, the handle word at the payload offset.
         let (ktag, kword) = unsafe {
@@ -733,6 +745,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             Some(Op::GetIndex) if self.get_index_elem_inlines(insn) => self.get_index_elem(pc, insn),
             Some(Op::GetField) if self.get_field_inlines(insn) => self.get_field_inline(pc, insn),
             Some(Op::GetField) if self.ic_field_inlines(insn) => self.ic_field_get(pc, insn),
+            _ if self.record_inlines(pc, insn) => self.record_access(pc, insn),
             Some(Op::GetField) if self.slot_field_inlines(insn) => self.slot_field_get(pc, insn),
             _ => self.generic(pc, insn),
         };
@@ -1186,10 +1199,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     pub(super) fn num_word_of(&mut self, lay: PackLayoutInfo, v: V) -> V {
-        let bits = self.fb.convert(ConvOp::Bitcast, Type::I64, v);
-        let ord = self.fb.fcmp(FloatCC::Eq, v, v);
-        let canon = self.i64c(lay.canon_nan as i64);
-        self.fb.select(ord, bits, canon)
+        lay.emit_number(&mut self.fb, v)
     }
 
     /// `SetIndex a, b, c` of a number through the language's element emitter.
@@ -1227,14 +1237,17 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     pub(super) fn slot_field_inlines(&self, insn: &Insn) -> bool {
-        !self.aot && L::JIT_SLOT_FIELD.is_some_and(|s| s.get.is_some() && self.slot_layout_ok(s.layout)) && self.kind(insn.b()) == Kind::Boxed
+        L::JIT_SLOT_FIELD.is_some_and(|s| {
+            let can_read = if self.aot { L::AOT_SLOT_FIELD.is_some() } else { s.get.is_some() };
+            can_read && self.slot_layout_ok(s.layout)
+        }) && self.kind(insn.b()) == Kind::Boxed
     }
 
     pub(super) fn slot_field_set_inlines(&self, insn: &Insn) -> bool {
-        if self.aot {
-            return false;
-        }
-        let Some(s) = L::JIT_SLOT_FIELD.filter(|s| s.set.is_some() && self.slot_layout_ok(s.layout)) else {
+        let Some(s) = L::JIT_SLOT_FIELD.filter(|s| {
+            let can_write = if self.aot { L::AOT_SLOT_FIELD.is_some() } else { s.set.is_some() };
+            can_write && self.slot_layout_ok(s.layout)
+        }) else {
             return false;
         };
         let int = matches!(s.layout, SlotLayout::Value) && self.kind(insn.a()) == Kind::Int;
@@ -1259,14 +1272,58 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.slot_get(pc, insn, spec, obj)
     }
 
+    /// Look through a few argument setup instructions for a call without
+    /// crossing a block boundary or an intervening definition of its callee.
+    fn read_callee(&self, reg: usize) -> bool {
+        for (k, (_, i)) in self.an.insns.iter().enumerate().skip(self.cur + 1).take(6) {
+            if self.an.leader[k] {
+                break;
+            }
+            if matches!(i.op(), Some(Op::Call | Op::TailCall)) {
+                return i.a() == reg;
+            }
+            if self.an.defs[k].contains(reg) {
+                break;
+            }
+        }
+        false
+    }
+
+    /// JIT emitters specialize on the current cell contents. An AOT
+    /// lookup instead receives a symbol linked to the loaded prototype.
+    fn resolve_slot(
+        &mut self,
+        insn: &Insn,
+        emit: Option<crate::bytecode::jit::SlotFn<L::Ic>>,
+        obj: V,
+        write: bool,
+        slow: Block,
+    ) -> Option<V> {
+        if self.aot {
+            let live = L::AOT_SLOT_FIELD?;
+            // The image linker relocates the symbol. In-process LLVM uses
+            // the live address in its import table instead.
+            let cells = self.sym(Sym::Ic(insn.ic() as u32), self.p.ic(insn.ic()) as *const _ as i64);
+            let access = if write {
+                SlotAccess::Write
+            } else if self.read_callee(insn.a()) {
+                SlotAccess::ReadCallee
+            } else {
+                SlotAccess::Read
+            };
+            live(&mut self.fb, cells, obj, access, slow)
+        } else {
+            let cells = self.p.ic(insn.ic()) as *const std::cell::Cell<L::Ic>;
+            let name = &self.p.consts[insn.k()] as *const L::Value as *const u8;
+            emit?(&mut self.fb, cells, name, obj, slow)
+        }
+    }
+
     fn slot_get(&mut self, pc: usize, insn: &Insn, spec: SlotSpec<L::Ic>, obj: V) -> Result<(), String> {
-        let get = spec.get.ok_or("no slot read")?;
         let a = insn.a();
-        let cells = self.p.ic(insn.ic()) as *const std::cell::Cell<L::Ic>;
-        let name = &self.p.consts[insn.k()] as *const L::Value as *const u8;
         self.boxed(a)?;
         let slow = self.fb.create_block();
-        let Some(at) = get(&mut self.fb, cells, name, obj, slow) else {
+        let Some(at) = self.resolve_slot(insn, spec.get, obj, false, slow) else {
             self.fb.jump(slow, &[]);
             self.fb.switch_to_block(slow);
             return self.generic(pc, insn);
@@ -1302,13 +1359,10 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// `SetField a, b, k` through the language's emitter: `R(a)` stored over the value it finds.
     pub(super) fn slot_field_set(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
         let spec = L::JIT_SLOT_FIELD.ok_or("no slot field spec")?;
-        let set = spec.set.ok_or("no slot field store")?;
         let (a, b) = (insn.a(), insn.b());
-        let cells = self.p.ic(insn.ic()) as *const std::cell::Cell<L::Ic>;
-        let name = &self.p.consts[insn.k()] as *const L::Value as *const u8;
         let slow = self.fb.create_block();
         let obj = self.slot_addr(b);
-        let Some(at) = set(&mut self.fb, cells, name, obj, slow) else {
+        let Some(at) = self.resolve_slot(insn, spec.set, obj, true, slow) else {
             self.fb.jump(slow, &[]);
             self.fb.switch_to_block(slow);
             return self.generic(pc, insn);

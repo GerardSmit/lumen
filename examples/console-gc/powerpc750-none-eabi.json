@@ -1,0 +1,16 @@
+{
+  "llvm-target": "powerpc-unknown-none",
+  "arch": "powerpc",
+  "cpu": "750",
+  "data-layout": "E-m:e-p:32:32-Fn32-i64:64-n32",
+  "target-pointer-width": 32,
+  "target-endian": "big",
+  "max-atomic-width": 32,
+  "os": "none",
+  "env": "eabi",
+  "relocation-model": "static",
+  "disable-redzone": true,
+  "panic-strategy": "abort",
+  "linker-flavor": "gnu-lld",
+  "linker": "rust-lld"
+}

@@ -20,11 +20,25 @@ pub struct OsScheduler {
     pool: OnceLock<Arc<Pool>>,
     driver: OnceLock<Arc<Driver>>,
     driver_start: Mutex<()>,
+    engine_stack_limit: usize,
 }
 
 impl OsScheduler {
     pub const fn new() -> Self {
-        Self { pool: OnceLock::new(), driver: OnceLock::new(), driver_start: Mutex::new(()) }
+        Self::with_engine_stack_limit(usize::MAX)
+    }
+
+    /// Bound explicit engine stack reservations on address-space constrained hosts.
+    /// The recursion guard must use the granted size in `ThreadStart`. Leave
+    /// platform-default requests, service threads and blocking workers alone.
+    pub const fn with_engine_stack_limit(bytes: usize) -> Self {
+        assert!(bytes > 0);
+        Self {
+            pool: OnceLock::new(),
+            driver: OnceLock::new(),
+            driver_start: Mutex::new(()),
+            engine_stack_limit: bytes,
+        }
     }
 
     fn pool(&self) -> &Arc<Pool> {
@@ -143,7 +157,11 @@ impl Scheduler for OsScheduler {
     }
 
     fn spawn_thread(&self, spec: ThreadSpec, main: ThreadMain) -> Result<ThreadHandle, SchedError> {
-        let stack_bytes = spec.stack_bytes;
+        let stack_bytes = if spec.purpose == super::Purpose::Engine {
+            spec.stack_bytes.min(self.engine_stack_limit)
+        } else {
+            spec.stack_bytes
+        };
         let mut builder = std::thread::Builder::new().name(spec.name.into_owned());
         if stack_bytes > 0 {
             builder = builder.stack_size(stack_bytes);

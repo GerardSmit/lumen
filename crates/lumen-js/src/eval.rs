@@ -3121,6 +3121,12 @@ impl Interp {
                 }
             }
         }
+        #[cfg(feature = "embed")]
+        if lumen_vm::table::record::inline_width(own)
+            && self.record_fields.hints.prefers_inline(obj.borrow().props.shape())
+        {
+            obj.borrow_mut().props.pack_numbers();
+        }
         Ok(Value::Obj(obj))
     }
 
@@ -3160,8 +3166,8 @@ impl Interp {
     }
 
     /// `super(...)`, before ArgumentListEvaluation: the super-call legality checks and
-    /// GetSuperConstructor, plus the `this` value the parent constructor will run on (read from
-    /// the TDZ `this` binding). Shared by the tree-walker and the bytecode tier's `SuperCtor`.
+    /// GetSuperConstructor and the lexical new.target. Shared by the tree-walker
+    /// and the bytecode tier's `SuperCtor`.
     pub(crate) fn super_call_prepare(&mut self, env: &Env) -> Result<(Value, Value), Abrupt> {
         // A super-call outside a derived constructor body (a method, a field initializer, or
         // anything reached via a direct `eval` from those) is illegal — but an arrow created
@@ -3182,8 +3188,9 @@ impl Interp {
         let this_ctor_for_parent = self.get_var("%thisctor%", env)?;
         let parent = crate::builtins::js_get_prototype_of(self, &this_ctor_for_parent)
             .map_err(Abrupt::Throw)?;
-        // Read the `this` binding directly (it is in TDZ until this very call completes);
-        // an already-initialized binding means super() ran twice.
+        // An arrow may run long after the derived constructor returns. Its
+        // new.target belongs to the same environment as the lexical this,
+        // which may still be uninitialized. Check for double binding later.
         let this_env = {
             let mut cur = Some(env.clone());
             let mut found = None;
@@ -3200,13 +3207,13 @@ impl Interp {
         let Some(this_env) = this_env else {
             return Err(self.throw("SyntaxError", "'super' keyword unexpected here"));
         };
-        let this = this_env
+        let new_target = this_env
             .borrow()
             .vars
-            .get("this")
+            .get("%newtarget%")
             .map(|b| b.value.clone())
-            .unwrap();
-        Ok((parent, this))
+            .unwrap_or_else(|| self.new_target.clone());
+        Ok((parent, new_target))
     }
 
     /// `super(...)` after its arguments evaluated: IsConstructor, Construct(parent, argv,
@@ -3216,7 +3223,7 @@ impl Interp {
         &mut self,
         env: &Env,
         parent: Value,
-        _this: Value,
+        new_target: Value,
         argv: Vec<Value>,
     ) -> Result<Value, Abrupt> {
         let this_env = {
@@ -3240,9 +3247,6 @@ impl Interp {
         if !self.value_is_constructor(&parent) {
             return Err(self.throw("TypeError", "super constructor is not a constructor"));
         }
-        // Construct(parent, args, GetNewTarget()): the parent runs with the derived
-        // constructor's active newTarget.
-        let new_target = self.new_target.clone();
         let returned = self.construct_nt(parent, &argv, new_target)?;
         // BindThisValue: an already-initialized `this` (a second super()) is a
         // ReferenceError — but only after the arguments and parent construct ran.
@@ -3562,10 +3566,10 @@ impl Interp {
                 }
             }
         }
-        // `super(...)`: invoke the parent constructor on the current `this`, then run this class's
+        // `super(...)`: invoke the parent with the lexical new.target, then run this class's
         // instance-field initializers.
         if matches!(callee, Expr::Super) {
-            let (parent, this) = self.super_call_prepare(env)?;
+            let (parent, new_target) = self.super_call_prepare(env)?;
             let argv = match args {
                 [ArrayElem::Spread(Expr::Ident(n))] if n == DEFAULT_CTOR_ARGS => {
                     let v = self.get_var(n, env)?;
@@ -3574,7 +3578,7 @@ impl Interp {
                 _ => self.eval_args(args, env)?,
             };
             self.cur_site = pos;
-            return self.super_call_complete(env, parent, this, argv);
+            return self.super_call_complete(env, parent, new_target, argv);
         }
         // `super.m(...)` / `super[k](...)`: method on the super prototype, called with current `this`.
         if let Expr::Member { obj, prop, .. } = callee {
@@ -5901,19 +5905,44 @@ impl Interp {
         I: IntoIterator<Item = Value>,
         I::IntoIter: ExactSizeIterator,
     {
-        let map = tmpl.get_or_init(|| {
+        let map = Self::plain_template(tmpl, keys);
+        let values = values.into_iter();
+        #[cfg(feature = "embed")]
+        if self.record_fields.hints.prefers_inline(map.shape()) && map.float_template(values.len()) {
+            return self.make_record_literal(map, values);
+        }
+        Value::Obj(crate::value::Object::new_from_template(
+            Some(self.object_proto.clone()),
+            map,
+            values,
+        ))
+    }
+
+    pub(crate) fn plain_template<'a>(
+        tmpl: &'a std::cell::OnceCell<crate::value::Props>,
+        keys: &[std::rc::Rc<str>],
+    ) -> &'a crate::value::Props {
+        tmpl.get_or_init(|| {
             let mut p = crate::value::Props::new();
             for k in keys {
                 p.insert(k.clone(), crate::value::Property::plain(Value::Undefined));
             }
             p
-        });
-        let obj = crate::value::Object::new_from_template(
-            Some(self.object_proto.clone()),
-            map,
-            values.into_iter(),
-        );
-        Value::Obj(obj)
+        })
+    }
+
+    #[cfg(feature = "embed")]
+    fn make_record_literal(
+        &self,
+        map: &crate::value::Props,
+        values: impl ExactSizeIterator<Item = Value>,
+    ) -> Value {
+        let proto = self.object_proto.clone();
+        let pack = |v: &Value| if let Value::Num(x) = v { Some(*x) } else { None };
+        Value::Obj(match lumen_vm::table::record::literal(values, pack, Value::Num) {
+            Ok(numbers) => crate::value::Object::new_float_record(proto, map, numbers),
+            Err(fields) => crate::value::Object::new_from_template(Some(proto), map, fields),
+        })
     }
 
     #[inline(never)]
@@ -7500,11 +7529,8 @@ impl Interp {
             Value::Undefined | Value::Empty => crate::lstr::LStr::from("undefined"),
             Value::Null => crate::lstr::LStr::from("null"),
             Value::Bool(b) => crate::lstr::LStr::from(if *b { "true" } else { "false" }),
-            Value::Num(n) => match int_str(*n) {
-                Some((buf, at)) => {
-                    // SAFETY: `int_str` writes ASCII digits (and a sign) only.
-                    crate::lstr::LStr::from(unsafe { std::str::from_utf8_unchecked(&buf[at..]) })
-                }
+            Value::Num(n) => match lumen_common::float::IntegerBuffer::default().exact(*n) {
+                Some(text) => crate::lstr::LStr::from(text),
                 None => crate::lstr::LStr::from(self.num_to_str(*n).as_str()),
             },
             Value::BigInt(n) => match self.bigint_to_string(n, 10)? {
@@ -7611,8 +7637,8 @@ impl Interp {
     pub(crate) fn num_to_str(&self, n: f64) -> String {
         // Integer fast path: array indices and loop counters dominate ToString(Number) traffic,
         // and integers never need the shortest-float machinery. (-0.0 correctly prints "0".)
-        if is_safe_integral(n) {
-            return (n as i64).to_string();
+        if let Some(text) = lumen_common::float::IntegerBuffer::default().exact(n) {
+            return text.to_owned();
         }
         if n.is_nan() {
             return "NaN".to_string();
@@ -8214,26 +8240,7 @@ fn block_declares_lexical(s: &Stmt) -> bool {
     )
 }
 
-#[inline(never)]
-pub(crate) fn js_mod(a: f64, b: f64) -> f64 {
-    if b == 0.0 || a.is_nan() || b.is_nan() || a.is_infinite() {
-        return f64::NAN;
-    }
-    if b.is_infinite() {
-        return a;
-    }
-    if a == 0.0 {
-        return a;
-    }
-    // Integral operands in the int32 range: integer remainder (the sign follows the dividend,
-    // so a zero result from a negative dividend is -0).
-    let (ai, bi) = (a as i32, b as i32);
-    if ai as f64 == a && bi as f64 == b && bi != 0 {
-        let r = (ai as i64) % (bi as i64);
-        return if r == 0 && a < 0.0 { -0.0 } else { r as f64 };
-    }
-    a % b
-}
+pub(crate) use lumen_common::float::{fmod as js_mod, trunc_i32_wrapping as to_int32};
 
 /// Number ⊕ Number for the operators with no coercion steps, dispatched on the operator's bytes
 /// (a length switch, then at most two byte compares) rather than a chain of string compares.
@@ -8263,79 +8270,15 @@ pub(crate) fn num_binary(op: &str, a: f64, b: f64) -> Option<Value> {
     })
 }
 
-#[inline]
-pub(crate) fn to_int32(n: f64) -> i32 {
-    // Truncation toward zero is exact below 2^31 in magnitude (NaN fails the compare); up to
-    // 2^63 the low 32 bits of the truncated i64 are the modular reduction.
-    let m = n.abs();
-    if m < 2147483648.0 {
-        return n as i32;
-    }
-    if m < 9223372036854775808.0 {
-        return n as i64 as i32;
-    }
-    to_int32_slow(n)
-}
-
-/// `n` as an array index (an integer in `0..2^32 - 1`; `-0` is 0). Uses a saturating cast
-/// instead of `f64::trunc`, which is a libm call on baseline x86_64 (no SSE4.1) and on ARM
-/// VFPv2 (Raspberry Pi 1); element access runs this on every `a[i]`.
+/// A JS array index excludes `u32::MAX`, which is a valid length.
+/// An index of negative zero addresses element zero.
 #[inline(always)]
 pub(crate) fn array_index(n: f64) -> Option<u32> {
-    let i = n as u32; // saturating; NaN becomes 0, which then fails the compare
-    (i as f64 == n && i != u32::MAX).then_some(i)
-}
-
-/// Whether `n` is an integer of magnitude at most 2^53 (`trunc(n) == n && |n| <= 2^53`
-/// without the `trunc` call; see [`array_index`]).
-#[inline(always)]
-pub(crate) fn is_safe_integral(n: f64) -> bool {
-    n.abs() <= 9_007_199_254_740_992.0 && n as i64 as f64 == n
-}
-
-#[inline(never)]
-fn to_int32_slow(n: f64) -> i32 {
-    if !n.is_finite() || n == 0.0 {
-        return 0;
-    }
-    let n = n.trunc();
-    let m = n.rem_euclid(4294967296.0);
-    if m >= 2147483648.0 {
-        (m - 4294967296.0) as i32
-    } else {
-        m as i32
-    }
+    lumen_common::float::exact_u32(n).filter(|&i| i != u32::MAX)
 }
 
 /// Parse a string to a Number per the (simplified) StringToNumber grammar: trimmed, empty → 0,
 /// supports decimals, `Infinity`, and `0x`/`0o`/`0b` radix prefixes.
-/// The decimal digits of an integral `n` below 2^53 in magnitude, right-aligned in the buffer
-/// from the returned index (ToString(Number) without the formatting machinery or a temporary
-/// `String`). `None` for anything else; `-0` prints as `0`.
-#[inline]
-pub(crate) fn int_str(n: f64) -> Option<([u8; 20], usize)> {
-    if !is_safe_integral(n) {
-        return None;
-    }
-    let neg = n < 0.0;
-    let mut v = n.abs() as u64;
-    let mut buf = [0u8; 20];
-    let mut at = buf.len();
-    loop {
-        at -= 1;
-        buf[at] = b'0' + (v % 10) as u8;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
-    }
-    if neg {
-        at -= 1;
-        buf[at] = b'-';
-    }
-    Some((buf, at))
-}
-
 fn parse_number(s: &str) -> f64 {
     // Plain decimal digits (ids, ports, counts): exact below 2^53, no trimming or validation.
     let b = s.as_bytes();
@@ -8910,7 +8853,7 @@ impl Interp {
 
 #[cfg(test)]
 mod integral_tests {
-    use super::{array_index, is_safe_integral};
+    use super::array_index;
 
     /// The cast-based checks agree with the `trunc` forms they replace.
     #[test]
@@ -8925,7 +8868,7 @@ mod integral_tests {
             let index = (n.trunc() == n && (0.0..u32::MAX as f64).contains(&n)).then_some(n as u32);
             assert_eq!(array_index(n), index, "array_index({n})");
             let integral = n.trunc() == n && n.abs() <= 9_007_199_254_740_992.0;
-            assert_eq!(is_safe_integral(n), integral, "is_safe_integral({n})");
+            assert_eq!(lumen_common::float::IntegerBuffer::default().exact(n).is_some(), integral, "{n:?}");
         }
     }
 }

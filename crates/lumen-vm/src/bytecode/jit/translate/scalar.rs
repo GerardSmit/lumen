@@ -3,6 +3,44 @@
 
 use super::*;
 use crate::bytecode::jit::{ExtLeaf, F32Op, IntOperand, IntWidth, MemWidth, ScalarOp};
+use crate::bytecode::op::RegType;
+
+pub(in crate::bytecode::jit) fn scalar_repr<L: Lang>(ty: RegType) -> Option<(u8, MemKind)> {
+    Some(match ty {
+        RegType::I32 => (L::JIT_I32?, MemKind::I32),
+        RegType::I64 => (L::JIT?.int_tag?, MemKind::I64),
+        RegType::F32 => (L::JIT_F32?, MemKind::F32),
+        RegType::F64 => (L::JIT?.num_tag, MemKind::F64),
+    })
+}
+
+pub(in crate::bytecode::jit) fn negate(fb: &mut FunctionBuilder<'_>, v: V) -> V {
+    let ty = fb.func.value_type(v);
+    if ty.is_float() {
+        fb.unary(UnaryOp::Fneg, v)
+    } else {
+        let zero = fb.iconst(ty, 0);
+        fb.binary(BinaryOp::Isub, zero, v)
+    }
+}
+
+/// Negate the result of the comparison so unordered inputs stay observable.
+pub(in crate::bytecode::jit) fn float_compare(fb: &mut FunctionBuilder<'_>, cmp: CmpOp, negate: bool, a: V, b: V) -> V {
+    let result = fb.fcmp(fcc(cmp), a, b);
+    if negate { fb.unary(UnaryOp::Eqz, result) } else { result }
+}
+
+pub(in crate::bytecode::jit) fn int_binary(op: I32Op) -> Option<BinaryOp> {
+    Some(match op {
+        I32Op::Add => BinaryOp::Iadd,
+        I32Op::Sub => BinaryOp::Isub,
+        I32Op::Mul => BinaryOp::Imul,
+        I32Op::And => BinaryOp::Band,
+        I32Op::Or => BinaryOp::Bor,
+        I32Op::Xor => BinaryOp::Bxor,
+        _ => return None,
+    })
+}
 
 impl<L: Lang> Tr<'_, '_, L> {
     pub(super) fn scalar_leaf(
@@ -18,9 +56,10 @@ impl<L: Lang> Tr<'_, '_, L> {
         };
         let (dst, x, y) = (i.a(), i.b(), i.c());
         let binary = match op {
-            ScalarOp::I32ToF32 { .. } | ScalarOp::F32ToI32 { .. } | ScalarOp::IntConvert { .. } => false,
+            ScalarOp::Neg { .. } | ScalarOp::I32ToF32 { .. } | ScalarOp::F32ToI32 { .. } | ScalarOp::IntConvert { .. } => false,
             ScalarOp::F32 { op } => op.binary(),
-            ScalarOp::F32Compare { .. } | ScalarOp::HandleCompare { .. } | ScalarOp::IntCompare { .. } | ScalarOp::Int { .. } => true,
+            ScalarOp::F32Compare { .. } | ScalarOp::F64Compare { .. } | ScalarOp::HandleCompare { .. }
+            | ScalarOp::IntCompare { .. } | ScalarOp::Int { .. } => true,
         };
         if writes != Some((dst as u8, 1)) || dst >= self.n()
             || x >= self.n() || self.var(x).is_some()
@@ -32,6 +71,11 @@ impl<L: Lang> Tr<'_, '_, L> {
         let before = self.facts.clone();
         let miss = self.fb.create_block();
         let (tag, kind, z) = match op {
+            ScalarOp::Neg { ty } => {
+                let (tag, kind) = scalar_repr::<L>(ty).ok_or("unsupported scalar negation")?;
+                let a = self.source(x, tag, kind, miss);
+                (tag, kind, negate(&mut self.fb, a))
+            }
             ScalarOp::I32ToF32 { unsigned } => {
                 let v = self.source(x, int, MemKind::I32, miss);
                 let convert = if unsigned { ConvOp::FromUint } else { ConvOp::FromSint };
@@ -42,15 +86,15 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let convert = if unsigned { ConvOp::ToUintSat } else { ConvOp::ToSintSat };
                 (int, MemKind::I32, self.fb.convert(convert, Type::I32, v))
             }
-            ScalarOp::F32Compare { op, negate } => {
-                let a = self.source(x, float, MemKind::F32, miss);
-                let b = self.source(y, float, MemKind::F32, miss);
-                let mut z = self.fb.fcmp(fcc(op), a, b);
-                if negate {
-                    let one = self.i32c(1);
-                    z = self.fb.binary(BinaryOp::Bxor, z, one);
-                }
-                (int, MemKind::I32, z)
+            ScalarOp::F32Compare { op: cmp, negate } | ScalarOp::F64Compare { op: cmp, negate } => {
+                let (tag, kind) = if matches!(op, ScalarOp::F64Compare { .. }) {
+                    (self.spec.num_tag, MemKind::F64)
+                } else {
+                    (float, MemKind::F32)
+                };
+                let a = self.source(x, tag, kind, miss);
+                let b = self.source(y, tag, kind, miss);
+                (int, MemKind::I32, float_compare(&mut self.fb, cmp, negate, a, b))
             }
             ScalarOp::F32 { op } => {
                 let a = self.source(x, float, MemKind::F32, miss);
@@ -63,7 +107,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                         self.fb.convert(ConvOp::Bitcast, Type::F32, z)
                     }
                     F32Op::Call2(none) => match none {},
-                    _ => self.math_inline(&op, a, b).expect("an operation of its own"),
+                    _ => math_inline(&mut self.fb, &op, a, b).expect("an operation of its own"),
                 };
                 if matches!(op, F32Op::Min | F32Op::Max) {
                     // Which NaN comes out is up to the machine.
@@ -88,26 +132,18 @@ impl<L: Lang> Tr<'_, '_, L> {
                 (int, MemKind::I32, self.fb.icmp(int_cc(op), a, b))
             }
             ScalarOp::Int { op, x: kx, y: ky, to } => {
-                let bop = match op {
-                    I32Op::Add => BinaryOp::Iadd,
-                    I32Op::Sub => BinaryOp::Isub,
-                    I32Op::Mul => BinaryOp::Imul,
-                    I32Op::And => BinaryOp::Band,
-                    I32Op::Or => BinaryOp::Bor,
-                    I32Op::Xor => BinaryOp::Bxor,
-                    _ => return self.ext_leaf_branch(pc, i, writes, leaf, None),
-                };
+                let Some(bop) = int_binary(op) else { return self.ext_leaf_branch(pc, i, writes, leaf, None) };
                 // The low half of the result takes only the low halves of the operands.
                 let ty = Self::int_type(to.width);
                 let a = self.int_source(x, kx, ty, miss);
                 let b = self.int_source(y, ky, ty, miss);
                 let z = self.fb.binary(bop, a, b);
-                let (kind, z) = self.int_result(z, to.width);
+                let (kind, z) = int_result(&mut self.fb, z, to.width);
                 (to.tag, kind, z)
             }
             ScalarOp::IntConvert { from, to } => {
                 let a = self.int_source(x, from, Self::int_type(to.width), miss);
-                let (kind, z) = self.int_result(a, to.width);
+                let (kind, z) = int_result(&mut self.fb, a, to.width);
                 (to.tag, kind, z)
             }
         };
@@ -152,55 +188,48 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// Integer register `r` as `ty`: extended as its width says, or cut.
     fn int_source(&mut self, r: usize, from: IntOperand, ty: Type, miss: Block) -> V {
-        let (kind, extend) = match from.width {
-            IntWidth::I64 => (MemKind::I64, ConvOp::Uext),
-            IntWidth::Pointer => (PTR_MEM, ConvOp::Uext),
-            IntWidth::U8 | IntWidth::U16 | IntWidth::U32 => (MemKind::I32, ConvOp::Uext),
-            IntWidth::I8 | IntWidth::I16 | IntWidth::I32 => (MemKind::I32, ConvOp::Sext),
-        };
         let v = match from.width {
             IntWidth::Pointer => self.address(r, from.tag, from.integer, miss).0,
-            _ => self.source(r, from.tag, kind, miss),
+            IntWidth::I64 => self.source(r, from.tag, MemKind::I64, miss),
+            _ => self.source(r, from.tag, MemKind::I32, miss),
         };
-        match (kind.ty(), ty) {
-            (a, b) if a == b => v,
-            (Type::I64, _) => self.fb.convert(ConvOp::Wrap, Type::I32, v),
-            _ => self.fb.convert(extend, Type::I64, v),
-        }
+        int_cast(&mut self.fb, v, from.width, ty)
     }
+}
 
-    /// The 64-bit integer `v` cut to `w` and extended again.
-    pub(super) fn narrow64(&mut self, v: V, w: IntWidth) -> V {
-        let extend = match w {
-            IntWidth::I64 => return v,
+pub(in crate::bytecode::jit) fn int_cast(fb: &mut FunctionBuilder<'_>, v: V, width: IntWidth, ty: Type) -> V {
+    let op = match fb.func.value_type(v) {
+        t if t == ty => return v,
+        Type::I64 => ConvOp::Wrap,
+        _ => match width {
             IntWidth::I8 | IntWidth::I16 | IntWidth::I32 => ConvOp::Sext,
-            IntWidth::U8 | IntWidth::U16 | IntWidth::U32 | IntWidth::Pointer => ConvOp::Uext,
-        };
-        if w == IntWidth::Pointer && PTR == Type::I64 {
-            return v;
-        }
-        let low = self.fb.convert(ConvOp::Wrap, Type::I32, v);
-        let low = match w {
-            IntWidth::Pointer => low,
-            w => self.int_result(low, w).1,
-        };
-        self.fb.convert(extend, Type::I64, low)
-    }
+            _ => ConvOp::Uext,
+        },
+    };
+    fb.convert(op, ty, v)
+}
 
-    /// `v` narrowed to `w`, as a payload.
-    fn int_result(&mut self, v: V, w: IntWidth) -> (MemKind, V) {
-        let mask = |t: &mut Self, m: i64| {
-            let m = t.i32c(m);
-            t.fb.binary(BinaryOp::Band, v, m)
-        };
-        match w {
-            IntWidth::I8 => (MemKind::I32, self.fb.unary(UnaryOp::Sext8, v)),
-            IntWidth::I16 => (MemKind::I32, self.fb.unary(UnaryOp::Sext16, v)),
-            IntWidth::U8 => (MemKind::I32, mask(self, 0xff)),
-            IntWidth::U16 => (MemKind::I32, mask(self, 0xffff)),
-            IntWidth::I32 | IntWidth::U32 => (MemKind::I32, v),
-            IntWidth::I64 => (MemKind::I64, v),
-            IntWidth::Pointer => (super::memory::payload(MemWidth::Pointer), v),
+/// The 64-bit integer `v` cut to `w` and extended again.
+pub(in crate::bytecode::jit) fn narrow64(fb: &mut FunctionBuilder<'_>, v: V, w: IntWidth) -> V {
+    if w == IntWidth::I64 || (w == IntWidth::Pointer && PTR == Type::I64) {
+        return v;
+    }
+    let low = fb.convert(ConvOp::Wrap, Type::I32, v);
+    let low = int_result(fb, low, w).1;
+    int_cast(fb, low, w, Type::I64)
+}
+
+/// `v` narrowed to `w`, as a payload.
+pub(in crate::bytecode::jit) fn int_result(fb: &mut FunctionBuilder<'_>, v: V, w: IntWidth) -> (MemKind, V) {
+    match w {
+        IntWidth::I8 => (MemKind::I32, fb.unary(UnaryOp::Sext8, v)),
+        IntWidth::I16 => (MemKind::I32, fb.unary(UnaryOp::Sext16, v)),
+        IntWidth::U8 | IntWidth::U16 => {
+            let mask = fb.iconst(Type::I32, if w == IntWidth::U8 { 0xff } else { 0xffff });
+            (MemKind::I32, fb.binary(BinaryOp::Band, v, mask))
         }
+        IntWidth::I32 | IntWidth::U32 => (MemKind::I32, v),
+        IntWidth::I64 => (MemKind::I64, v),
+        IntWidth::Pointer => (super::memory::payload(MemWidth::Pointer), v),
     }
 }

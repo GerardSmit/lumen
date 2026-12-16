@@ -28,6 +28,7 @@ mod aot_transport;
 mod aot_vm;
 mod dotenv;
 mod lang;
+mod llvm;
 mod options;
 mod render;
 mod typed;
@@ -46,7 +47,7 @@ fn main() {
 }
 
 fn real_main() -> i32 {
-    let all_args: Vec<String> = std::env::args().collect();
+    let mut all_args: Vec<String> = std::env::args().collect();
     if let Ok(Some(blob)) = lumen_os::embedded::blob() {
         if let Some(code) = aot_vm::run_embedded(blob, &all_args) {
             return code;
@@ -58,6 +59,9 @@ fn real_main() -> i32 {
     }
     if matches!(all_args.get(1).map(String::as_str), Some("dap" | "--dap")) {
         return dap_main(&all_args[2..]);
+    }
+    if let Err(message) = llvm::runtime_options(&mut all_args) {
+        die(1, &message);
     }
     match lang::select(&all_args[1..]) {
         Ok(lang::Selection::Help(l)) => print!("{}", lang::help_text(l)),
@@ -87,7 +91,7 @@ fn dap_main(args: &[String]) -> i32 {
             other => die(2, &format!("lumen-cli dap: unknown option '{other}'")),
         }
     }
-    let r = match lang::Lang::parse(&lang) {
+    let r: std::io::Result<()> = match lang::Lang::parse(&lang) {
         #[cfg(feature = "luau")]
         Some(lang::Lang::Luau) => {
             let adapter = lumen_dap::luau::Luau::new();
@@ -115,6 +119,10 @@ fn dap_main(args: &[String]) -> i32 {
 /// Python and Luau, through their libraries' command lines; an error when this build left the
 /// language out.
 fn run_other(lang: lang::Lang, args: &[String]) -> i32 {
+    if lang != lang::Lang::Cil && lumen_vm::bytecode::jit::llvm::on_demand() {
+        use lumen_vm::bytecode::jit::JitMode;
+        JitMode::set_process_default(Some(JitMode::Eager));
+    }
     match lang {
         #[cfg(feature = "py")]
         lang::Lang::Py => lumen_py::run_main(args),
@@ -366,6 +374,10 @@ fn js_main(all_args: Vec<String>) {
     }
     if let Some(n) = threshold {
         runtime.engine().set_tier_threshold(n);
+    } else if lumen_vm::bytecode::jit::llvm::enabled() {
+        // Even a short function called once needs to reach the shared VM
+        // before it can use its LLVM implementation.
+        runtime.engine().set_tier_threshold(0);
     }
     let heap_mb = match opts.string("--max-old-space-size") {
         None => None,

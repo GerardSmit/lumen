@@ -244,6 +244,21 @@ pub trait Lang: Sized + 'static {
         let _ = (op, a, b);
         None
     }
+    /// Optional pure addition for borrowed, non-numeric operands. The
+    /// result must be independent of operand ownership. No calls, stack
+    /// access, collection or exceptions are allowed. Check site-specific
+    /// semantics (such as an update) before accepting. A miss runs the
+    /// ordinary owned operation with a published frame and program counter.
+    #[inline]
+    fn add_borrowed(
+        proto: &Proto<Self>,
+        pc_after: usize,
+        a: &Self::Value,
+        b: &Self::Value,
+    ) -> Option<Self::Value> {
+        let _ = (proto, pc_after, a, b);
+        None
+    }
     /// Arithmetic on anything else (coercion, metamethods, dunders, errors).
     fn arith_slow(
         &mut self,
@@ -485,6 +500,28 @@ pub trait Lang: Sized + 'static {
     /// What kind of function `v` is. The closure must live in a heap object `v` keeps alive (the
     /// loop holds the reference while the value sits in a stack slot that may move).
     fn callee(v: &Self::Value) -> Callee<'_, Self>;
+    /// Allow a single-result interpreter call to return directly, for
+    /// example through a [`super::NumericLeaf`]. A hit must account for
+    /// language entry checks and accept the VM consuming the arguments
+    /// and receiver. Return the number of entries consumed, including
+    /// the first, without exceeding either bound of the supplied budget.
+    /// The interpreter may bypass this hook when the prototype has a
+    /// cached negative numeric plan. A miss must leave all state unchanged.
+    /// This hook cannot re-enter the VM, collect, run user code or relocate the stack.
+    const DIRECT_LEAVES: bool = false;
+
+    #[inline]
+    fn direct_leaf(
+        &mut self,
+        closure: &Closure<Self>,
+        callee: &Self::Value,
+        args: &[Self::Value],
+        budget: super::CallBudget,
+    ) -> Option<(Self::Value, u32)> {
+        let _ = (closure, callee, args, budget);
+        None
+    }
+
     /// Call the native at `call.func`: read the arguments with [`Thread::args`], push the
     /// results with [`Thread::push`].
     fn call_native(&mut self, th: &mut Thread<Self>, call: NativeCall) -> Result<NativeRet, Self::Value>;
@@ -576,11 +613,27 @@ pub trait Lang: Sized + 'static {
         let _ = insn;
         None
     }
+    /// Whether extension instruction `insn` replaces `R(reg)` on every
+    /// non-throwing continuation. A possible write in [`Lang::fold_uses`]
+    /// alone is insufficient. Reads and exceptional edges are checked
+    /// separately. Return false for partial, conditional or unknown writes.
+    fn fold_ext_defines(insn: &Insn, reg: usize) -> bool {
+        let _ = (insn, reg);
+        false
+    }
     /// The value extension instruction `insn` leaves in `R(A)` when that is all it does and the
     /// registers it reads ([`Lang::fold_uses`], known through `reg`) hold constants.
     fn fold_ext<'a>(insn: &Insn, reg: &dyn Fn(usize) -> Option<&'a Self::Value>) -> Option<Self::Value> {
         let _ = (insn, reg);
         None
+    }
+    /// Does this extension always fall through without effects immediately after
+    /// `prev`? The preceding core instruction has a temporary in A. The language
+    /// must check that it defines the operand in question. `known` is the current
+    /// constant in that register, if any. This is never asked at a branch target.
+    fn fold_ext_idle(insn: &Insn, prev: &Insn, known: Option<&Self::Value>) -> bool {
+        let _ = (insn, prev, known);
+        false
     }
     /// Folding moved the instructions of the prototype being built: correct the pcs in `data`.
     fn fold_moved(data: &mut Self::ProtoData, moved: &Moved) {
@@ -826,6 +879,10 @@ pub trait Lang: Sized + 'static {
     /// How the shared JIT front end reads this language's values (see [`JitSpec`]); `None`
     /// keeps every prototype interpreted (the tier hooks still run).
     const JIT: Option<JitSpec> = None;
+    /// An otherwise unguarded argument can be supplied as a number by a
+    /// standalone C caller. Leave this off when a missing guard could mean
+    /// a statically typed reference, pointer or other non-numeric parameter.
+    const DYNAMIC_NUMBER_PARAMS: bool = false;
     /// Equality tests native code decides inline (see [`EqSpec`]); `None` leaves every test of
     /// values that are not both numbers to the helper.
     const JIT_EQ: Option<EqSpec> = None;
@@ -875,10 +932,20 @@ pub trait Lang: Sized + 'static {
     const JIT_FAST_HOOKS: bool = false;
     /// Field reads the language emits as IR from the site cache (see [`IcFieldSpec`]).
     const JIT_FIELD: Option<IcFieldSpec<Self::Ic>> = None;
+    /// Like `JIT_SLOT_FIELD` for a language whose plain field can also be in
+    /// a numeric record. The probe returns both paths after shared guards.
+    const JIT_RECORD_FIELD: Option<super::jit::record::Field<Self::Ic>> = None;
+    /// Optional dynamic key probe into a numeric record. Exact int/float
+    /// loads and stores are emitted by the VM with the host's value tags.
+    const JIT_RECORD_INDEX: Option<super::jit::record::Index> = None;
     /// Field reads and stores over memory the language finds from the site cache (see
     /// [`SlotSpec`]): reads tried after `JIT_TABLE` and `JIT_FIELD`, stores of any value over an
     /// existing field after `JIT_TABLE` and `FieldSet::num`.
     const JIT_SLOT_FIELD: Option<SlotSpec<Self::Ic>> = None;
+    /// Optional AOT alternative to the compile-time field emitters. Uses
+    /// the layout from [`Lang::JIT_SLOT_FIELD`] and a relocated cache
+    /// address, so no pointer or shape from the compiler enters the image.
+    const AOT_SLOT_FIELD: Option<super::jit::LiveSlotFn> = None;
     /// `GetGlobal` reads of memory the language finds from the site cache (see [`SlotSpec`];
     /// the emitter's `obj` is the running closure's upvalue array), tried before the fast-hook
     /// leaf.
@@ -892,6 +959,11 @@ pub trait Lang: Sized + 'static {
     /// numbers; native code then keeps the result of a read that only produced numbers
     /// unboxed, behind a guard that exits to the interpreter (needs [`Lang::JIT`]).
     const KIND_FEEDBACK: bool = false;
+    /// Record the direction of core conditional jumps to improve native
+    /// layout on warm code. Shared by all JIT languages by default, even
+    /// without result-kind speculation. The table costs one byte per word
+    /// after the first sample. A frontend can opt out to save that space.
+    const BRANCH_FEEDBACK: bool = Self::JIT.is_some();
     /// The fast forms of the frame hooks native code calls at direct calls and returns (see
     /// [`FrameLeaves`]); `None` runs `frame_enter` / `frame_leave` through helpers.
     const JIT_FRAME: Option<FrameLeaves> = None;
@@ -914,6 +986,26 @@ pub trait Lang: Sized + 'static {
     fn jit_call_epoch(&self) -> *const u32 {
         std::ptr::null()
     }
+    /// Enables the single-result native leaf path in the interpreter and
+    /// the native call helper. This is independent of pure math feedback.
+    const NATIVE_LEAVES: bool = false;
+
+    /// Try a built-in that completes without reentering the VM, suspending,
+    /// polling, throwing or moving the stack. The callee and its arguments
+    /// are live, borrowed slots. The receiver is supplied for CALL_RECEIVER
+    /// languages. Check the actual callee and all language entry conditions
+    /// on every call. Return None without observable changes for ordinary
+    /// dispatch, including on a pending GC or interrupt poll.
+    fn native_leaf(
+        &mut self,
+        callee: &Self::Value,
+        receiver: Option<&Self::Value>,
+        args: &[Self::Value],
+    ) -> Option<Self::Value> {
+        let _ = (callee, receiver, args);
+        None
+    }
+
     /// The language names pure math functions ([`Lang::math_call`]).
     const MATH: bool = false;
     /// The pure math function a call of `f` with `args` runs. The answer depends only on `f`, and

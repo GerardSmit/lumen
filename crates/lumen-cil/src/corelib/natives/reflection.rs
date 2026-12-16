@@ -130,7 +130,7 @@ pub(crate) fn is_generic_definition(rt: &CilCtx, t: TypeId) -> bool {
     d.generic_params > 0 && d.generic_def.is_none()
 }
 
-fn contains_generic_parameters(rt: &CilCtx, t: TypeId) -> bool {
+pub(super) fn contains_generic_parameters(rt: &CilCtx, t: TypeId) -> bool {
     let d = rt.ts.ty(t);
     if is_generic_definition(rt, t) || matches!(d.kind, TypeKind::GenericParam { .. }) {
         return true;
@@ -417,6 +417,32 @@ pub mod reflection {
         let o = rt.new_object(t)?;
         set_out(out, &o);
         Ok(())
+    }
+
+    #[op(rename(cil = "System.RuntimeTypeHandle::IsGenericVariable"))]
+    pub fn is_generic_variable(rt: &mut CilCtx, ty: Value) -> Result<bool, Value> {
+        let t = receiver(rt, &ty)?;
+        Ok(matches!(rt.ts.ty(t).kind, TypeKind::GenericParam { .. }))
+    }
+
+    #[op(rename(cil = "QCall!RuntimeTypeHandle_GetDeclaringTypeHandle"))]
+    pub fn declaring_type_handle(rt: &mut CilCtx, handle: Addr) -> Result<Addr, Value> {
+        let t = type_of_mt(rt, handle.0)?;
+        let Some(def) = rt.ts.ty(t).def else { return Ok(Addr(0)) };
+        let Some(rid) = rt.ts.universe.get(def.asm).enclosing(def.rid) else { return Ok(Addr(0)) };
+        // The declaring type of a constructed nested type is its enclosing
+        // definition, not an instantiation with the nested type's arguments.
+        let result = rt.ts.type_from_def(crate::metadata::DefRef { rid, ..def });
+        let owner = rt.lift(result)?;
+        Ok(Addr(&*rt.ts.ty(owner).mt as *const crate::types::MethodTable as usize))
+    }
+
+    #[op(rename(cil = "System.RuntimeTypeHandle::GetNumVirtuals"))]
+    pub fn virtual_count(rt: &mut CilCtx, ty: Value) -> Result<i32, Value> {
+        let t = receiver(rt, &ty)?;
+        let result = rt.ts.ensure_dispatch(t);
+        rt.lift(result)?;
+        Ok(rt.ts.ty(t).vtable.len() as i32)
     }
 
     #[op(rename(cil = "System.RuntimeTypeHandle::GetModuleIfExists"))]

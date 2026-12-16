@@ -15,7 +15,6 @@ mod array_iterator;
 mod atomics;
 pub(crate) mod collection_data;
 pub(crate) mod collections;
-mod num_fmt;
 use collections::brand::{coll_ptr, coll_ptr_kind};
 pub(crate) mod dataview;
 mod date;
@@ -9496,10 +9495,7 @@ fn string_replacement(
 }
 
 fn to_uint32(n: f64) -> u32 {
-    if !n.is_finite() || n == 0.0 {
-        return 0;
-    }
-    n.trunc().rem_euclid(4294967296.0) as u32
+    lumen_common::float::trunc_i32_wrapping(n) as u32
 }
 
 /// `Math.random`: xorshift128+ per thread, seeded from the OS-keyed `RandomState` (std's per-process

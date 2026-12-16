@@ -878,7 +878,7 @@ impl crate::interpreter::Interp {
         eprintln!(
             "[mem]   module records {}; stub cache {}",
             self.module_recs.len(),
-            fmt_bytes(std::mem::size_of_val(&**self.stub_cache.borrow()))
+            fmt_bytes(self.stub_cache.borrow().heap_bytes())
         );
         let [retained, unevaluated, evaluating, completed, len, cap, source] =
             self.module_program_memory();

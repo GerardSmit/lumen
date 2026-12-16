@@ -1,3 +1,5 @@
+For the upstream dotnet/runtime projects, original xUnit assertions and CoreCLR comparison, see [RUNTIME.md](RUNTIME.md).
+
 Vendored from the .NET runtimelab checkout, `src/tests/JIT/CodeGenBringUpTests`
 (<https://github.com/dotnet/runtimelab>), MIT licensed, copyright .NET Foundation and Contributors.
 See `LICENSE` in this directory.

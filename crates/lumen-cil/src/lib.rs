@@ -10,6 +10,7 @@ pub mod crash;
 pub mod delegates;
 pub mod exceptions;
 pub mod extops;
+mod finalizers;
 pub mod generics;
 pub mod heap;
 pub mod image;

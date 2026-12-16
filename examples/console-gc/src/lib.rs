@@ -1,0 +1,341 @@
+//! An allocation and tracing smoke test for native console builds. Link the
+//! static library into the host and supply the three hooks in console_gc.h.
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(feature = "fallible-init", feature(allocator_api))]
+
+extern crate alloc;
+
+mod api;
+
+use alloc::boxed::Box;
+use core::mem::{offset_of, size_of};
+use lumen_vm::collect::compact::{Counted, Workspace};
+use lumen_vm::heap::{Gc, GcBox, GcPayload, GcScratch, Heap, Visitor, CHUNK_BYTES};
+use lumen_vm::value::{Packed, VmValue, CANON_NAN};
+
+#[cfg(not(test))]
+mod platform {
+    use core::alloc::{GlobalAlloc, Layout};
+
+    extern "C" {
+        fn console_alloc(size: usize, alignment: usize) -> *mut u8;
+        fn console_free(ptr: *mut u8, size: usize, alignment: usize);
+        fn console_panic() -> !;
+    }
+
+    struct Host;
+    // SAFETY: the host implements the allocator contract in console_gc.h.
+    unsafe impl GlobalAlloc for Host {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            console_alloc(layout.size(), layout.align())
+        }
+
+        unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+            console_free(p, layout.size(), layout.align())
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Host = Host;
+
+    #[panic_handler]
+    fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
+        unsafe { console_panic() }
+    }
+}
+
+#[derive(Default)]
+struct Entity {
+    scratch: GcScratch,
+    next: Option<Gc<Entity>>,
+    position: u32,
+}
+
+const FIELD_OFFSET: usize = size_of::<GcBox<Entity>>().next_multiple_of(8);
+
+// SAFETY: every class contains a complete Entity with a scratch word at
+// the declared offset. Classes 1..=7 also have aligned space for 1, 2,
+// 4, ... 64 doubles. Bare actors pay no storage for the optional fields.
+unsafe impl GcPayload for Entity {
+    type HandleAlign = ();
+    const SCRATCH_OFFSET: usize = offset_of!(Self, scratch);
+    const SLOT_SIZES: &'static [usize] = &[
+        size_of::<GcBox<Self>>(),
+        FIELD_OFFSET + 8,
+        FIELD_OFFSET + 16,
+        FIELD_OFFSET + 32,
+        FIELD_OFFSET + 64,
+        FIELD_OFFSET + 128,
+        FIELD_OFFSET + 256,
+        FIELD_OFFSET + 512,
+    ];
+
+    fn trace<V: Visitor<Self>>(&self, from: usize, _: usize, visit: &mut V) -> Option<usize> {
+        if from == 0 {
+            if let Some(next) = &self.next {
+                visit.strong(next);
+            }
+        }
+        None
+    }
+
+    fn clear(&mut self) {
+        self.next = None;
+    }
+}
+
+// SAFETY: next owns the only internal reference, reported exactly once above.
+unsafe impl Counted for Entity {}
+
+/// # Safety
+/// Box the resulting heap or its enclosing scene before allocating any
+/// actors. Never move it while it owns slab chunks.
+unsafe fn new_heap() -> Option<Heap<Entity>> {
+    #[cfg(feature = "fallible-init")]
+    return Heap::try_new().ok();
+    #[cfg(not(feature = "fallible-init"))]
+    Some(Heap::new())
+}
+
+fn try_box<T>(value: T) -> Option<Box<T>> {
+    #[cfg(feature = "fallible-init")]
+    return Box::try_new(value).ok();
+    #[cfg(not(feature = "fallible-init"))]
+    Some(Box::new(value))
+}
+
+// Align the value payloads explicitly even on ABIs with 4-byte aligned
+// doubles. Keep ordinary links and the GC workspace pointer-sized.
+#[derive(Clone)]
+#[repr(C, align(8))]
+struct Root(Gc<Entity>);
+
+#[repr(C, align(8))]
+struct Number(f64);
+
+// Exercise the shared 16-byte value and 8-byte packed root contract on the
+// target itself, including 32-bit handles in big-endian payload words.
+#[cfg_attr(target_pointer_width = "64", repr(u8))]
+#[cfg_attr(target_pointer_width = "32", repr(C, u8))]
+enum Value {
+    Nil,
+    Bool(bool),
+    Num(f64),
+    Obj(Root),
+}
+
+// SAFETY: the probes check the layout. Obj holds one counted pointer.
+unsafe impl VmValue for Value {
+    const BOOL_TAG: u8 = 1;
+}
+lumen_vm::assert_value_layout!(Value, num: Value::Num(-1.5), bool: Value::Bool(true));
+
+const NIL: u64 = 0x7ff9_0000_0000_0000;
+const BOOL: u64 = 0x7ffa_0000_0000_0000;
+const OBJ: u64 = 0x7ffb_0000_0000_0000;
+lumen_vm::pack_spec! {
+    enum Encoding for Value {
+        hole: NIL,
+        immediates: { Nil = 0 => NIL },
+        bool: Bool = 1 => BOOL,
+        number: Num = 2,
+        handles: { Obj(Root) = 3 => OBJ },
+    }
+}
+type Slot = Packed<Encoding>;
+
+// Luau also uses a repr(u8) boolean at byte 1 on 32-bit machines.
+#[repr(u8)]
+enum Inline {
+    Nil,
+    Bool(bool),
+    Num(Number),
+}
+
+// SAFETY: the layout is checked below, and there are no handle variants.
+unsafe impl VmValue for Inline {
+    const BOOL_TAG: u8 = 1;
+    const BOOL_OFFSET: usize = 1;
+}
+lumen_vm::assert_value_layout!(Inline, num: Inline::Num(Number(-1.5)), bool: Inline::Bool(true));
+
+fn check_values() -> bool {
+    use core::hint::black_box;
+    // Exercise both NaN conventions, including a signaling bit pattern.
+    // Inspect bits only so the probe can run with FP exceptions enabled.
+    for (bits, expected) in [
+        ((-1.5_f64).to_bits(), (-1.5_f64).to_bits()),
+        ((-0.0_f64).to_bits(), (-0.0_f64).to_bits()),
+        (f64::INFINITY.to_bits(), f64::INFINITY.to_bits()),
+        (0x7ff8_0000_0000_0001, CANON_NAN),
+        (0xfff0_0000_0000_0001, CANON_NAN),
+    ] {
+        let n = f64::from_bits(black_box(bits));
+        let slot = black_box(Slot::pack(Value::Num(n)));
+        if !matches!(slot.into_value(), Value::Num(x) if x.to_bits() == expected) {
+            return false;
+        }
+    }
+    let b = black_box(Slot::pack(Value::Bool(true)));
+    // SAFETY: the tag and bit spell the Bool(true) variant.
+    let b1: Inline = unsafe { lumen_vm::value::from_words(black_box(1 | 1 << 8), 0) };
+    let mut n = black_box(Inline::Num(Number(-1.5)));
+    // SAFETY: n is owned, initialized and can become the tag-zero Nil.
+    let moved = unsafe { lumen_vm::value::take_words(&mut n) };
+    size_of::<Slot>() == 8
+        && Slot::pack(Value::Nil).is_hole()
+        && matches!(b.unpack(), Value::Bool(true))
+        && matches!(b1, Inline::Bool(true))
+        && matches!(moved, Inline::Num(Number(-1.5)))
+        && core::mem::discriminant(&n) == core::mem::discriminant(&Inline::Nil)
+}
+
+// With this feature the linker must resolve the standalone Luau export.
+// The collector-only test can also run without an LLVM installation.
+#[cfg(all(feature = "luau-kernel", not(test)))]
+extern "C" {
+    fn lumen_move(position: f64, speed: f64) -> f64;
+}
+
+fn update(position: f64, speed: f64) -> f64 {
+    #[cfg(all(feature = "luau-kernel", not(test)))]
+    // SAFETY: move.luau is compiled for the host ABI with two F64 arguments
+    // and one F64 result. It never receives an uncounted heap pointer.
+    unsafe {
+        lumen_move(position, speed)
+    }
+    #[cfg(any(not(feature = "luau-kernel"), test))]
+    {
+        let next = position + speed;
+        if next >= 256.0 {
+            next - 256.0
+        } else {
+            next
+        }
+    }
+}
+
+/// Run a native workload with no bytecode or JIT. Return zero on success,
+/// or the failing stage. The native caller must supply the host hooks.
+#[no_mangle]
+pub extern "C" fn lumen_gc_probe() -> u32 {
+    run().err().unwrap_or(0)
+}
+
+fn run() -> Result<(), u32> {
+    const N: usize = 256;
+    if !check_values() {
+        return Err(8);
+    }
+    // SAFETY: Box keeps the heap at one address until every handle is gone.
+    let heap = try_box(unsafe { new_heap() }.ok_or(1u32)?).ok_or(1u32)?;
+    let mut gc = Workspace::fixed(N * size_of::<Gc<Entity>>()).map_err(|_| 1u32)?;
+    let spawn = || {
+        heap.try_alloc_box(Entity::default(), CHUNK_BYTES)
+            .map_err(|_| 2u32)
+    };
+    let first = spawn()?;
+    first.borrow_mut().position = update(20.25, 21.75) as u32;
+    let mut head = first.clone();
+    for i in 1..N {
+        let entity = spawn()?;
+        entity.borrow_mut().position = i as u32;
+        entity.borrow_mut().next = Some(head);
+        head = entity;
+    }
+    first.borrow_mut().next = Some(head);
+    // Let the compiled function update every entity across four frames.
+    // Check wraparound with independent integer arithmetic. Borrow guards
+    // are gone before polling, and both traversal roots are counted.
+    let mut actor = first.clone();
+    for _ in 0..4 {
+        for i in 1..=N {
+            let next = {
+                let mut entity = actor.borrow_mut();
+                let position = update(entity.position as f64, 1.0);
+                if position != ((entity.position + 1) & 255) as f64 {
+                    return Err(4);
+                }
+                entity.position = position as u32;
+                entity.next.clone().ok_or(4u32)?
+            };
+            actor = next;
+            if i % 16 == 0 {
+                if let Some(stats) = gc.step(&heap, 8).map_err(|_| 3u32)? {
+                    if stats.garbage != 0 {
+                        return Err(4);
+                    }
+                }
+            }
+        }
+        if !Gc::ptr_eq(&actor, &first) {
+            return Err(4);
+        }
+    }
+    drop(actor);
+    // Model a native frame spilling its owned reference into a raw ABI word.
+    let native = Gc::into_raw(first);
+    while gc.step(&heap, 16).map_err(|_| 3u32)?.is_none() {}
+    // SAFETY: the native word owns exactly one strong count across the polls.
+    let root = unsafe { Gc::from_raw(native) };
+    let slot = core::hint::black_box(Slot::pack(Value::Obj(Root(root))));
+    if gc.collect(&heap).map_err(|_| 5u32)?.marked != N {
+        return Err(4);
+    }
+    let Value::Obj(Root(copy)) = slot.unpack() else {
+        return Err(8);
+    };
+    if Gc::as_ptr(&copy) != native || Gc::strong_count(&copy) != 3 {
+        return Err(8);
+    }
+    drop(copy);
+    let Value::Obj(Root(root)) = slot.into_value() else {
+        return Err(8);
+    };
+    let position = root.borrow().position;
+    if heap.live_objects() != N as i64 || position != 46 || update(position as f64, 0.5) != 46.5 {
+        return Err(4);
+    }
+    drop(root);
+    let stats = gc.collect(&heap).map_err(|_| 5u32)?;
+    if stats.garbage != N || heap.live_objects() != 0 {
+        return Err(6);
+    }
+
+    // Exercise the non-recursive teardown path as well as cyclic garbage.
+    let mut chain = None;
+    for _ in 0..N {
+        let entity = spawn()?;
+        entity.borrow_mut().next = chain.take();
+        chain = Some(entity);
+    }
+    drop(chain);
+    heap.trim(0);
+    if heap.live_objects() != 0 || heap.chunk_count() != 0 || GcBox::<Entity>::VALUE_OFFSET != 8 {
+        return Err(7);
+    }
+
+    // A native reference can survive a scene unload. The last weak handle
+    // must release the detached slab without a new allocation.
+    let survivor = spawn()?;
+    let weak = Gc::downgrade(&survivor);
+    let stats = heap.stats();
+    drop(heap);
+    if weak.upgrade().is_none() {
+        return Err(7);
+    }
+    drop(survivor);
+    if weak.upgrade().is_some() || stats.slab_bytes() != CHUNK_BYTES as u64 {
+        return Err(7);
+    }
+    drop(weak);
+    if stats.live_objects() != 0 || stats.slab_bytes() != 0 {
+        return Err(7);
+    }
+    Ok(())
+}
+
+#[test]
+fn native_probe() {
+    assert_eq!(lumen_gc_probe(), 0);
+}

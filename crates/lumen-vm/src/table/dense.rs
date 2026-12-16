@@ -58,6 +58,15 @@ impl Default for Classic {
     }
 }
 
+/// Result of a dense element lookup. Only `Slot` needs the owner's
+/// descriptor and access checks. A failed lookup can still be a sparse
+/// or inherited property.
+pub enum DenseRead<'a, E> {
+    Packed(&'a E),
+    Number(f64),
+    Slot(u32),
+}
+
 /// An element sidecar. Packed mode (`packed` present) keeps the elements themselves, in order;
 /// otherwise the elements are the owner's entry slots, addressed through `classic`.
 #[repr(C)]
@@ -325,6 +334,27 @@ impl<E: DenseSlot> DenseStorage<E> {
         let dense = self.as_deref()?;
         (!dense.packed.is_none()).then_some(&dense.packed)
     }
+    /// Read the active representation once. A packed hole is absent,
+    /// whereas a mirror hole must still consult the authoritative slots.
+    #[inline(always)]
+    pub fn read(&self, index: usize) -> Option<DenseRead<'_, E>> {
+        let d = self.as_deref()?;
+        if !d.packed.is_none() {
+            let item = d.packed.get(index)?;
+            return (!item.is_hole()).then_some(DenseRead::Packed(item));
+        }
+        let classic = d.classic.as_deref()?;
+        if classic.mirror_flags & MIRROR_OK != 0 {
+            if let Some(&v) = classic.mirror.get(index) {
+                if v.to_bits() != MIRROR_HOLE {
+                    return Some(DenseRead::Number(v));
+                }
+            }
+        }
+        let slot = *classic.elems.get(index)?;
+        (slot != NO_SLOT).then_some(DenseRead::Slot(slot))
+    }
+
     #[inline]
     pub fn packed_ref(&self) -> Option<&[E]> {
         self.packed_vec().map(|p| &**p)
@@ -547,5 +577,31 @@ mod tests {
         }
         assert_eq!(d.packed_ref().unwrap().len(), 8);
         drop(d);
+    }
+}
+
+#[cfg(test)]
+mod read_tests {
+    use super::*;
+
+    #[test]
+    fn read_uses_only_the_current_representation_and_keeps_mirror_holes_distinct() {
+        let mut d = DenseStorage::<NoSlot>::default();
+        assert!(d.read(0).is_none());
+        d.push(5);
+        d.push(7);
+        d.push(NO_SLOT);
+        d.mirror_push(-0.0);
+        d.mirror_push(f64::from_bits(MIRROR_HOLE));
+        d.mirror_push(f64::from_bits(MIRROR_HOLE));
+        assert!(matches!(d.read(0), Some(DenseRead::Number(x)) if x.is_sign_negative()));
+        assert!(matches!(d.read(1), Some(DenseRead::Slot(7))));
+        assert!(d.read(2).is_none());
+        d.mirror_off();
+        assert!(matches!(d.read(0), Some(DenseRead::Slot(5))));
+        d.install_packed(PackedVec::from(vec![NoSlot::pack(0), NoSlot::pack(1)]));
+        assert!(d.read(0).is_none());
+        assert!(matches!(d.read(1), Some(DenseRead::Packed(_))));
+        assert!(d.read(2).is_none());
     }
 }

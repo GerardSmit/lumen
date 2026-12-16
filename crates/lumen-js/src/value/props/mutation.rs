@@ -123,6 +123,17 @@ impl Props {
     /// stale; see [`Props::shape`] for the one the map landed on).
     pub(crate) fn append_new(&mut self, key: Rc<str>, prop: Property, new_shape: u32) -> bool {
         self.note_structural();
+        if self.packed_record() {
+            if self.append_number(&key, &prop) {
+                if let Some(child) = shape_by_id(new_shape) {
+                    self.set_shape(child);
+                    return true;
+                }
+                self.transition_key(&key);
+                return false;
+            }
+            self.expand_record();
+        }
         let Some(child) = shape_by_id(new_shape) else {
             let slot = self.open_named_slot(prop);
             self.transition_key(&key);
@@ -139,6 +150,14 @@ impl Props {
 
     pub(crate) fn insert(&mut self, key: impl AsRef<str>, prop: Property) {
         let key = key.as_ref();
+        if self.packed_record() {
+            if self.find(key).is_none() && self.append_number(key, &prop) {
+                self.note_structural();
+                self.transition_key(key);
+                return;
+            }
+            self.expand_record();
+        }
         let index = canonical_index(key);
         if let Some(n) = index.filter(|_| self.elem_mode.get() && !self.has_far.get()) {
             self.unpack_for_sparse_fill(n);
@@ -232,6 +251,7 @@ impl Props {
     /// (`arr.length = n`). Entries compact and the dense map rebuilds once: O(n) total, where
     /// the per-key [`Props::remove`] loop it replaces was O(n) *per key*.
     pub(crate) fn remove_indices_from(&mut self, from: usize) {
+        self.expand_record();
         let packed_remove = self
             .elems
             .packed_ref()
@@ -320,6 +340,7 @@ impl Props {
         let Some(i) = self.slot_of(key) else {
             return false;
         };
+        self.expand_record();
         self.note_structural();
         if self.elems.mirror_flags() & MIRROR_OK != 0 {
             if let Some(n) = index {

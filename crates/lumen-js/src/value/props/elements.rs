@@ -62,11 +62,8 @@ impl Props {
             return Err(v);
         };
         let lp = &self.entries[slot];
-        let len = match lp.num_value() {
-            // `as u32` saturates (NaN and negatives to 0): the round trip proves a whole
-            // number in range without a libm `trunc` call.
-            Some(n) if lp.writable() && (n as u32) as f64 == n && n < u32::MAX as f64 => n as u32,
-            _ => return Err(v),
+        let Some(len) = lp.num_value().and_then(crate::eval::array_index).filter(|_| lp.writable()) else {
+            return Err(v);
         };
         let packed = match self.elems.packed_mut() {
             Some(p) if p.len() == len as usize && !self.has_far.get() && self.elem_mode.get() => p,

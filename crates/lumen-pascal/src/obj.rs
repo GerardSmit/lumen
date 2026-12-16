@@ -115,10 +115,14 @@ unsafe impl GcPayload for Obj {
     type HandleAlign = ();
     const SCRATCH_OFFSET: usize = std::mem::offset_of!(Obj, scratch);
 
-    fn trace<V: Visitor<Self>>(&self, _from: usize, _limit: usize, v: &mut V) -> Option<usize> {
+    fn trace<V: Visitor<Self>>(&self, from: usize, limit: usize, v: &mut V) -> Option<usize> {
         match &self.kind {
-            ObjKind::Array(a) | ObjKind::Record(a) => a.iter().for_each(|x| val(x, v)),
-            ObjKind::Closure(f) => f.cl.upvals.iter().for_each(|x| val(x, v)),
+            ObjKind::Array(a) | ObjKind::Record(a) => {
+                return lumen_vm::collect::trace_slice(a.iter(), from, limit, |x| val(x, v));
+            }
+            ObjKind::Closure(f) => {
+                return lumen_vm::collect::trace_slice(f.cl.upvals.iter(), from, limit, |x| val(x, v));
+            }
             ObjKind::Cell(x) => val(x, v),
             ObjKind::Ref(RefObj::Elem(x, _) | RefObj::Field(x, _)) => val(x, v),
             ObjKind::Ref(RefObj::Global(_)) | ObjKind::Set(_) | ObjKind::Native(_) | ObjKind::Host(_) | ObjKind::Exc(_) => {}
@@ -137,6 +141,24 @@ unsafe impl GcPayload for Obj {
     }
 
     fn sweep_weak(&mut self, _is_garbage: impl FnMut(&GcBox<Self>) -> bool) {}
+}
+
+// SAFETY: arrays, records, closure upvalues and references own one count
+// per stored object. Shared prototypes and native state keep external roots.
+unsafe impl lumen_vm::collect::compact::Counted for Obj {
+    fn trace_bound(&self) -> usize {
+        match &self.kind {
+            ObjKind::Array(a) | ObjKind::Record(a) => a.len(),
+            ObjKind::Closure(f) => f.cl.upvals.len(),
+            _ => 0,
+        }
+    }
+}
+
+impl lumen_vm::collect::compact::ThreadHeap for Obj {
+    fn with_heap<R>(f: impl FnOnce(&Heap<Self>) -> R) -> R {
+        PasHeap::with(|s| f(&s.heap))
+    }
 }
 
 pub struct HeapState {

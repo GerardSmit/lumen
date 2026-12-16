@@ -348,7 +348,7 @@ pub mod gd_utility {
     }
     #[op]
     pub fn fmod(x: f64, y: f64) -> f64 {
-        x % y
+        lumen_common::float::fmod(x, y)
     }
     #[op]
     pub fn fposmod(x: f64, y: f64) -> f64 {

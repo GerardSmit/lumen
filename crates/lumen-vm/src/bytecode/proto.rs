@@ -4,9 +4,11 @@
 mod compact;
 mod fold;
 mod inline;
+mod promote;
 mod splice;
 pub use fold::{Fold, FoldUses, Moved};
 pub use inline::LeafOp;
+pub use promote::{FrameField, FrameLayout, FrameSlot};
 pub use splice::{Inlined, Operand, Storage};
 
 use std::cell::{Cell, RefCell};
@@ -42,6 +44,8 @@ pub struct Proto<L: Lang> {
     pub ics: IcPages<L::Ic, IC_WAYS>,
     pub ic_count: u32,
     pub tier: TierCounters,
+    /// Optional interpreter specialization, independent of native code.
+    pub(super) numeric: std::cell::OnceCell<Option<Rc<super::numeric_leaf::Plan>>>,
     /// Native code and its tier bookkeeping (see [`jit`](super::jit)).
     pub jit: ProtoJit,
     pub nparams: u8,
@@ -49,7 +53,7 @@ pub struct Proto<L: Lang> {
     /// Every call runs `Lang::bind_args` first (`Builder::bind`), not only one whose argument
     /// count differs from `nparams`.
     pub bind: bool,
-    /// Registers the frame needs (above 256 only through [`Op::MoveFrom`] / [`Op::MoveTo`]).
+    /// Registers the frame needs, including wide slots and call windows.
     pub max_stack: u16,
     pub nupvals: u8,
     pub name: Rc<str>,
@@ -171,7 +175,7 @@ pub struct Builder<L: Lang> {
     name: Rc<str>,
     locals: Vec<LocalVar>,
     upval_names: Vec<UpvalName>,
-    fold: Option<Fold>,
+    fold: Option<(Fold, fold::Copies)>,
 }
 
 impl<L: Lang> Builder<L> {
@@ -225,7 +229,7 @@ impl<L: Lang> Builder<L> {
     }
 
     /// [`Builder::reserve`] for frames of more than 256 registers (at most [`MAX_REGS`]); the
-    /// registers past 255 are reached through [`Op::MoveFrom`] / [`Op::MoveTo`].
+    /// registers past 255 are reached through [`Op::MoveFrom`] / [`Op::MoveTo`] and call windows.
     pub fn reserve_wide(&mut self, n: usize) -> &mut Self {
         self.reserve = self.reserve.max(n.min(MAX_REGS) as u16);
         self
@@ -447,6 +451,8 @@ impl<L: Lang> Builder<L> {
     }
 
     fn finish_inner(mut self, mut data: L::ProtoData, ext_regs: Option<&dyn Fn(&Insn) -> usize>) -> Result<Proto<L>, VerifyError> {
+        #[cfg(not(target_family = "wasm"))]
+        let input_words = self.code.len();
         self.run_fold(&mut data);
         let Builder {
             code,
@@ -465,16 +471,17 @@ impl<L: Lang> Builder<L> {
             ..
         } = self;
         let (max_stack, starts) = verify::<L>(&code, consts.len(), &protos, nupvals, ics, vararg, reserve, ext_regs)?;
-        Ok(Proto {
+        let proto = Proto {
             debug: DebugInfo::new(locals, upval_names),
-            jit: ProtoJit::new::<L>(code.len()),
+            jit: ProtoJit::new(code.len()),
+            numeric: Default::default(),
+            tier: super::jit::llvm::initial_tier(code.len(), nparams, &name),
             code: Code::new(code),
             consts: consts.into(),
             protos: protos.into(),
             lines: lines.into(),
             ics: IcPages::new(ics as usize * IC_WAYS),
             ic_count: ics,
-            tier: TierCounters::default(),
             nparams,
             vararg,
             bind,
@@ -487,7 +494,18 @@ impl<L: Lang> Builder<L> {
             starts,
             inlined: None,
             splice: splice::Splice::default(),
-        })
+        };
+        #[cfg(not(target_family = "wasm"))]
+        {
+            static DUMP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *DUMP.get_or_init(|| std::env::var_os("LUMEN_VM_BC_DUMP").is_some()) {
+                eprintln!(
+                    "[vm] {} words={input_words}->{} registers={}\n{}",
+                    proto.name, proto.code.len(), proto.max_stack, proto.disassemble()
+                );
+            }
+        }
+        Ok(proto)
     }
 }
 
@@ -665,9 +683,14 @@ fn verify<L: Lang>(
                 reg(a);
                 reg(i.aux as usize);
             }
-            Op::Call | Op::Yield => {
+            Op::Call | Op::CallWide | Op::Yield => {
                 reg(a);
-                if b > 0 {
+                if op == Op::CallWide {
+                    if b != 0 || i.aux as usize >= MAX_REGS - a {
+                        return Err(err("invalid wide call window".into()));
+                    }
+                    reg(a + i.aux as usize);
+                } else if b > 0 {
                     reg(a + b - 1);
                 }
                 if c > 1 {
@@ -788,13 +811,14 @@ impl<L: Lang> Proto<L> {
         )?;
         Ok(Proto {
             debug: DebugInfo::default(),
-            jit: ProtoJit::new::<L>(code.len()),
+            jit: ProtoJit::new(code.len()),
             code: Code::new(code),
             consts: self.consts.clone(),
             protos: self.protos.clone(),
             lines: lines.into(),
             ics: IcPages::new(self.ic_count as usize * IC_WAYS),
             ic_count: self.ic_count,
+            numeric: Default::default(),
             tier: TierCounters::default(),
             nparams: self.nparams,
             vararg: self.vararg,

@@ -83,9 +83,14 @@ pub mod runtime {
     }
 
     #[op(rename(cil = "QCall!GCInterface_Collect"))]
-    pub fn collect(_generation: i32, _mode: i32, _low_memory: u8) {
-        crate::heap::collect_garbage();
+    pub fn collect(rt: &mut CilCtx, _generation: i32, _mode: i32, _low_memory: u8) {
+        rt.collect_managed();
         COLLECTIONS.with(|c| c.set(c.get() + 1));
+    }
+
+    #[op(rename(cil = "QCall!GCInterface_WaitForPendingFinalizers"))]
+    pub fn wait_for_pending_finalizers(rt: &mut CilCtx) -> R<()> {
+        rt.drain_finalizers()
     }
 
     #[op(rename(cil = "System.GC::GetAllocatedBytesForCurrentThread"))]
@@ -115,10 +120,21 @@ pub mod runtime {
     pub fn remove_memory_pressure(_bytes: u64) {}
 
     #[op(rename(cil = "System.GC::SuppressFinalizeInternal"))]
-    pub fn suppress_finalize(_object: Value) {}
+    pub fn suppress_finalize(rt: &mut CilCtx, object: Value) {
+        if let Value::Obj(g) = object {
+            rt.finalizers.suppress(&g);
+        }
+    }
 
     #[op(rename(cil = "QCall!GCInterface_ReRegisterForFinalize"))]
-    pub fn reregister_for_finalize(_object: Addr) {}
+    pub fn reregister_for_finalize(rt: &mut CilCtx, object: Addr) {
+        let value = crate::corelib::natives::reflection::slot_value(object);
+        if let Some(t) = rt.type_of_value(&value) {
+            if let (Value::Obj(g), Some(m)) = (value, rt.ts.ty(t).obj.finalizer.get()) {
+                rt.finalizers.register(&g, m);
+            }
+        }
+    }
 
     #[op(rename(cil = "QCall!DebugDebugger_IsManagedDebuggerAttached"))]
     pub fn debugger_attached() -> i32 {

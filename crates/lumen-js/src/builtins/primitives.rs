@@ -29,7 +29,7 @@ pub(super) fn install_number(it: &mut Interp) {
         }
         if radix == 10.0 {
             let mut out = String::new();
-            if super::num_fmt::fast_num_to_str(n, &mut out) {
+            if lumen_common::float::push_short_fixed(n, &mut out) {
                 return Ok(Value::from_string(out));
             }
             Ok(Value::from_string(i.num_to_str(n)))

@@ -257,22 +257,28 @@ unsafe impl GcPayload for Obj {
     type HandleAlign = ();
     const SCRATCH_OFFSET: usize = std::mem::offset_of!(Obj, scratch);
 
-    fn trace<V: Visitor<Self>>(&self, _from: usize, _limit: usize, v: &mut V) -> Option<usize> {
+    fn trace<V: Visitor<Self>>(&self, from: usize, limit: usize, v: &mut V) -> Option<usize> {
+        use lumen_vm::collect::trace_slice;
         match &self.kind {
-            ObjKind::Array(a) => a.items.iter().for_each(|x| val(x, v)),
+            ObjKind::Array(a) => return trace_slice(a.items.iter(), from, limit, |x| val(x, v)),
             ObjKind::Dict(d) => {
-                for e in d.map.iter() {
-                    val(&e.key, v);
-                    val(&e.val, v);
-                }
+                // Resume by physical position, including removed entries.
+                return trace_slice(0..d.map.slots(), from, limit, |pos| {
+                    if let Some(e) = d.map.get(pos) {
+                        val(&e.key, v);
+                        val(&e.val, v);
+                    } else if let Some(key) = d.map.key_at(pos) {
+                        val(key, v);
+                    }
+                });
             }
             ObjKind::Packed(p) => {
                 if let PackedData::Vals(_, xs) = &p.data {
-                    xs.iter().for_each(|x| val(x, v));
+                    return trace_slice(xs.iter(), from, limit, |x| val(x, v));
                 }
             }
-            ObjKind::Instance(i) => i.trace(v),
-            ObjKind::Class(c) => c.trace(v),
+            ObjKind::Instance(i) => return i.trace(from, limit, v),
+            ObjKind::Class(c) => return c.trace(from, limit, v),
             ObjKind::Callable(c) => match c {
                 CallableObj::Null => {}
                 CallableObj::Method { obj, .. } => val(obj, v),
@@ -287,19 +293,25 @@ unsafe impl GcPayload for Obj {
                     }
                 }
                 CallableObj::Bound { inner, args } => {
-                    val(inner, v);
-                    args.iter().for_each(|x| val(x, v));
+                    if from == 0 {
+                        val(inner, v);
+                    }
+                    return trace_slice(args.iter(), from, limit, |x| val(x, v));
                 }
                 CallableObj::Unbound { inner, .. } => val(inner, v),
             },
             ObjKind::Signal(s) => val(&s.obj, v),
-            ObjKind::Closure(f) | ObjKind::CoClosure(f) => f.cl.upvals.iter().for_each(|x| val(x, v)),
-            ObjKind::Native(n) => n.upvals.iter().for_each(|x| val(x, v)),
+            ObjKind::Closure(f) | ObjKind::CoClosure(f) => {
+                return trace_slice(f.cl.upvals.iter(), from, limit, |x| val(x, v));
+            }
+            ObjKind::Native(n) => return trace_slice(n.upvals.iter(), from, limit, |x| val(x, v)),
             ObjKind::Cell(x) => val(x, v),
             ObjKind::Host(h) => v.strong(&h.class),
             ObjKind::State(s) => {
-                s.waiters.iter().for_each(|x| val(x, v));
-                val(&s.result, v);
+                if from == 0 {
+                    val(&s.result, v);
+                }
+                return trace_slice(s.waiters.iter(), from, limit, |x| val(x, v));
             }
         }
         None
@@ -331,6 +343,31 @@ unsafe impl GcPayload for Obj {
     }
 
     fn sweep_weak(&mut self, _is_garbage: impl FnMut(&GcBox<Self>) -> bool) {}
+}
+
+// SAFETY: fields are counted edges. Shared method descriptors, prototypes,
+// native state and suspended thread stacks retain external counted roots.
+unsafe impl lumen_vm::collect::compact::Counted for Obj {
+    fn trace_bound(&self) -> usize {
+        match &self.kind {
+            ObjKind::Array(a) => a.items.len(),
+            ObjKind::Dict(d) => d.map.slots(),
+            ObjKind::Packed(PackedObj { data: PackedData::Vals(_, xs) }) => xs.len(),
+            ObjKind::Instance(i) => i.trace_len(),
+            ObjKind::Class(c) => c.trace_len(),
+            ObjKind::Callable(CallableObj::Bound { args, .. }) => args.len(),
+            ObjKind::Closure(f) | ObjKind::CoClosure(f) => f.cl.upvals.len(),
+            ObjKind::Native(n) => n.upvals.len(),
+            ObjKind::State(s) => s.waiters.len(),
+            _ => 0,
+        }
+    }
+}
+
+impl lumen_vm::collect::compact::ThreadHeap for Obj {
+    fn with_heap<R>(f: impl FnOnce(&Heap<Self>) -> R) -> R {
+        GdHeap::with(|s| f(&s.heap))
+    }
 }
 
 pub struct HeapState {

@@ -78,6 +78,10 @@ fn source_line_col(source: &str, offset: u32) -> (usize, usize) {
 }
 
 fn read(path: &Path) -> Result<String, String> {
+    read_with_types(path).map(|(src, _)| src)
+}
+
+fn read_with_types(path: &Path) -> Result<(String, Option<String>), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let text = match text.strip_prefix('\u{feff}') {
         Some(t) => t.to_string(),
@@ -86,10 +90,11 @@ fn read(path: &Path) -> Result<String, String> {
     // TypeScript: the engine's strip-only erasure (what it runs for a `.ts` file), every
     // offset kept, so the precompiled bytecode is plain JavaScript.
     if is_ts(path) {
-        return lumen_js::typescript::strip_types(&text)
-            .map_err(|e| format!("{}:{}:{}: {e}", path.display(), e.line, e.column));
+        let stripped = lumen_js::typescript::strip_types(&text)
+            .map_err(|e| format!("{}:{}:{}: {e}", path.display(), e.line, e.column))?;
+        return Ok((stripped, Some(text)));
     }
-    Ok(text)
+    Ok((text, None))
 }
 
 fn is_ts(path: &Path) -> bool {
@@ -577,6 +582,21 @@ struct Built {
 }
 
 pub fn bundle(base: &Path, spec: &Spec) -> Result<Bundle, String> {
+    bundle_with(base, spec, true, |src, kind, opts, jsx, _| {
+        CompiledUnit::compile_with_jsx_options(src, kind, opts, jsx)
+    })
+}
+
+/// Walk the same graph with a custom compiler for source files. The last
+/// argument preserves the original TypeScript text for type-aware backends.
+/// Set `force_esm` for standard ES bundles. With it off, apply Node's module
+/// rules to the entry too. The walker handles generated facades and JSON.
+pub fn bundle_with(
+    base: &Path,
+    spec: &Spec,
+    force_esm: bool,
+    mut compile: impl FnMut(&str, SourceKind, CompileOptions, Option<(bool, &lumen_js::JsxOptions)>, Option<&str>) -> Result<CompiledUnit, String>,
+) -> Result<Bundle, String> {
     if spec.closed_world && !spec.walk {
         return Err("closed-world compilation requires module walking".into());
     }
@@ -616,8 +636,8 @@ pub fn bundle(base: &Path, spec: &Spec) -> Result<Bundle, String> {
 
     for (i, script) in spec.scripts.iter().enumerate() {
         let path = abs(script);
-        let src = read(&path)?;
-        let unit = CompiledUnit::compile_with_options(&src, SourceKind::Script, opts(&path))
+        let (src, typed) = read_with_types(&path)?;
+        let unit = compile(&src, SourceKind::Script, opts(&path), None, typed.as_deref())
             .map_err(|e| format!("{}: {e}", path.display()))?;
         if spec.closed_world {
             if unit.computed_dynamic_imports() != 0 && spec.modules.is_empty() {
@@ -683,10 +703,11 @@ pub fn bundle(base: &Path, spec: &Spec) -> Result<Bundle, String> {
         queue.push_back(((abs(m), SourceKind::Module), None));
     }
     queue.extend(script_deps);
-    // Entry and `modules` are ES modules by contract, whatever their extension says.
+    // Explicit modules are ES modules by contract, whatever their extension says.
     let explicit: Vec<PathBuf> = spec
         .entry
         .iter()
+        .filter(|_| force_esm)
         .chain(spec.modules.iter())
         .map(&abs)
         .collect();
@@ -758,12 +779,12 @@ pub fn bundle(base: &Path, spec: &Spec) -> Result<Bundle, String> {
                 .map_err(|e| format!("{}: {e}", path.display()))?
             }
             (SourceKind::CommonJs, FileKind::Cjs) => {
-                let src = read(&path).map_err(with_importer)?;
-                CompiledUnit::compile_with_options(&src, SourceKind::CommonJs, opts(&path))
+                let (src, typed) = read_with_types(&path).map_err(with_importer)?;
+                compile(&src, SourceKind::CommonJs, opts(&path), None, typed.as_deref())
                     .map_err(|e| format!("{}: {e}", path.display()))?
             }
             (SourceKind::Module, FileKind::Esm) => {
-                let src = read(&path).map_err(with_importer)?;
+                let (src, typed) = read_with_types(&path).map_err(with_importer)?;
                 let extension = path.extension().and_then(|e| e.to_str());
                 let jsx_options = lumen_js::JsxOptions {
                     filename: path.display().to_string(),
@@ -771,7 +792,7 @@ pub fn bundle(base: &Path, spec: &Spec) -> Result<Bundle, String> {
                 };
                 let jsx = matches!(extension, Some("jsx" | "tsx"))
                     .then_some((extension == Some("tsx"), &jsx_options));
-                CompiledUnit::compile_with_jsx_options(&src, SourceKind::Module, opts(&path), jsx)
+                compile(&src, SourceKind::Module, opts(&path), jsx, typed.as_deref())
                     .map_err(|e| format!("{}: {e}", path.display()))?
             }
             (SourceKind::Script, _) => unreachable!("scripts are not walked"),

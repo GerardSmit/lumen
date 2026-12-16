@@ -36,7 +36,7 @@ use crate::types::MethodId;
 use crate::value::{Value, T_BOOL, T_CELL, T_FUNC, T_I4, T_I8, T_NINT, T_NULL, T_OBJ, T_PTR, T_R4, T_R8, T_STR};
 
 /// How a trivial value of storage kind `st` is laid out, with the tag of its stack value.
-fn scalar_width(st: crate::types::Store) -> Option<(u8, lumen_vm::bytecode::jit::MemWidth)> {
+pub(crate) fn scalar_width(st: crate::types::Store) -> Option<(u8, lumen_vm::bytecode::jit::MemWidth)> {
     use crate::types::Store;
     use lumen_vm::bytecode::jit::MemWidth;
     Some(match st {
@@ -303,6 +303,17 @@ pub(crate) fn scalar(i: &Insn) -> Option<lumen_vm::bytecode::jit::ScalarOp> {
         extops::ARITH => {
             let op = AOp::from_u32(i.aux)?;
             let (x, y) = extops::kinds(i.aux);
+            if op == AOp::Neg {
+                use lumen_vm::bytecode::op::RegType;
+                let ty = match x? {
+                    T_I4 => RegType::I32,
+                    T_I8 => RegType::I64,
+                    T_R4 => RegType::F32,
+                    T_R8 => RegType::F64,
+                    _ => return None,
+                };
+                return Some(ScalarOp::Neg { ty });
+            }
             if (x, y) == (Some(T_R4), Some(T_R4)) || (x == Some(T_R4) && matches!(op, AOp::Abs | AOp::Math)) {
                 let op = match op {
                     AOp::Abs => F32Op::Abs,
@@ -377,15 +388,16 @@ pub(crate) fn scalar(i: &Insn) -> Option<lumen_vm::bytecode::jit::ScalarOp> {
                 };
                 return Some(ScalarOp::IntCompare { op, x, y });
             }
-            match (x, y, cond) {
+            let double = match (x, y, cond) {
                 // `GtUn` with null is how a reference is tested for not being null.
                 (None, None, Cond::Eq | Cond::Ne | Cond::GtUn) => {
                     let tags = 1 << T_OBJ | 1 << T_STR | 1 << T_FUNC | 1 << T_CELL;
                     return Some(ScalarOp::HandleCompare { op: i32_cmp(cond), tags, nil: T_NULL });
                 }
-                (Some(T_R4), Some(T_R4), _) => {}
+                (Some(T_R4), Some(T_R4), _) => false,
+                (Some(T_R8), Some(T_R8), _) => true,
                 _ => return None,
-            }
+            };
             // Unordered relations pass on NaN, so negate the opposite ordered predicate.
             let (op, negate) = match cond {
                 Cond::Eq => (CmpOp::Eq, false),
@@ -399,7 +411,7 @@ pub(crate) fn scalar(i: &Insn) -> Option<lumen_vm::bytecode::jit::ScalarOp> {
                 Cond::GtUn => (CmpOp::Le, true),
                 Cond::GeUn => (CmpOp::Lt, true),
             };
-            Some(ScalarOp::F32Compare { op, negate })
+            Some(if double { ScalarOp::F64Compare { op, negate } } else { ScalarOp::F32Compare { op, negate } })
         }
         _ => None,
     }
@@ -485,6 +497,8 @@ pub fn lower(i: &Insn) -> ExtJit {
         extops::FRAME | extops::BOXV | extops::UNBOXV | extops::LDSFLDA | extops::LOCALLOC | extops::FNPTR => call,
         extops::LEA | extops::LDIND | extops::ADDR | extops::LDELEMA => leaf,
         extops::STIND => store,
+        extops::MKREFANY => effect,
+        extops::REFANYVAL | extops::REFANYTYPE => call,
         extops::LDFTN | extops::LDVIRTFTN | extops::NEWDELEGATE | extops::ADOPT => call,
         _ => ExtJit::Deopt,
     }
@@ -521,10 +535,12 @@ pub fn reads(i: &Insn) -> Option<[(u8, u8); 2]> {
         | extops::RETV
         | extops::LOCALLOC
         | extops::FNPTR
+        | extops::REFANYVAL
+        | extops::REFANYTYPE
         | extops::LDVIRTFTN
         | GVMTARGET => one(b),
         extops::LDIND if i.aux & atomic == 0 => one(b),
-        extops::STFLD | extops::STIND | extops::TAKE => two(a, b),
+        extops::STFLD | extops::STIND | extops::TAKE | extops::MKREFANY => two(a, b),
         extops::COPY if i.aux & (extops::BLOCK | extops::ELEMS) == 0 => two(a, b),
         extops::ZERO if i.aux & extops::BLOCK == 0 => one(a),
         extops::STELEM if c == b.wrapping_add(1) => [(a, 1), (b, 2)],
@@ -551,22 +567,50 @@ pub fn param_guards(sig: &MethodSignature) -> Vec<u64> {
         .collect()
 }
 
+/// LLVM can also remove repeated tag checks on 32-bit operands from the
+/// guarded entry. The direct scalar ABI uses the same declared types.
+pub(crate) fn llvm_guards(sig: &MethodSignature) -> Vec<u64> {
+    sig.has_this.then_some(0u64).into_iter()
+        .chain(sig.params.iter().map(|ty| scalar_tag(ty).map_or(0, |tag| 1u64 << tag)))
+        .collect()
+}
+
 /// Whether a method asks to skip tiering (`MethodImplOptions.AggressiveOptimization`): its
 /// prototype then gets native code at its first entry (`Proto::request_native`).
 pub fn aggressive(impl_flags: u16) -> bool {
     impl_flags & 0x0200 != 0
 }
 
+/// An application can itself ship libraries named System.* or Microsoft.*.
+/// Use the actual framework directory when available. This controls only
+/// eager LLVM compilation, never resolution of CoreLib calls.
+fn llvm_application(rt: &Runtime, asm: crate::metadata::AsmId) -> bool {
+    if !rt.ts.is_framework(asm) {
+        return true;
+    }
+    let universe = &rt.ts.universe;
+    let Some(dir) = universe.get(asm).path.as_deref().and_then(|p| p.parent()) else { return false };
+    universe.assemblies().iter().find(|a| a.name == "System.Private.CoreLib")
+        .and_then(|a| a.path.as_deref()?.parent()).is_some_and(|framework| framework != dir)
+}
+
 /// What the translated prototype of `method` tells the JIT beyond its code: the parameter
 /// guards its declared types give, and native code at the first entry for an
 /// `AggressiveOptimization` method. Async bodies keep the defaults.
 pub fn prepare(rt: &Runtime, method: MethodId, p: &Proto<Runtime>) {
-    if crate::async_rt::is_async(rt, method) {
+    if p.vararg || crate::async_rt::is_async(rt, method) {
         return;
     }
     let md = rt.ts.method(method);
-    p.set_param_guards(param_guards(md.sig()));
-    if aggressive(md.impl_flags) {
+    let guards = if lumen_vm::bytecode::jit::llvm::enabled() {
+        llvm_guards(md.sig())
+    } else {
+        param_guards(md.sig())
+    };
+    p.set_param_guards(guards);
+    if aggressive(md.impl_flags)
+        || (lumen_vm::bytecode::jit::llvm::on_demand() && llvm_application(rt, md.asm))
+    {
         p.request_native();
     }
 }

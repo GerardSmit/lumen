@@ -6,6 +6,11 @@ use crate::cfg::Cfg;
 use crate::ir::*;
 
 pub fn verify(func: &Function) -> Result<(), String> {
+    verify_and_cfg(func).map(drop)
+}
+
+/// Return the verified input graph so the optimizer can reuse its dominators.
+pub(crate) fn verify_and_cfg(func: &Function) -> Result<Cfg, String> {
     let mut errs = Vec::new();
     let mut err = |s: String| errs.push(s);
 
@@ -114,7 +119,7 @@ pub fn verify(func: &Function) -> Result<(), String> {
     }
 
     if errs.is_empty() {
-        Ok(())
+        Ok(cfg)
     } else {
         Err(format!("{}\n{func}", errs.join("\n")))
     }

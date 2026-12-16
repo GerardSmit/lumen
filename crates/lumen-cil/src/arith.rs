@@ -13,6 +13,7 @@ use crate::value::{Value, W};
 pub enum ArithError {
     DivideByZero,
     Overflow,
+    NonFinite,
     /// The operand types are not valid for the operation (invalid IL).
     Invalid,
 }
@@ -97,6 +98,7 @@ fn pointer_op(op: AOp, a: &Value, b: &Value) -> Option<R> {
         (AOp::Add | AOp::AddOvfUn, k, Value::Ptr(p)) => add(*p, n(k)?),
         (AOp::Sub | AOp::SubOvfUn, Value::Ptr(p), Value::Ptr(q)) => Some(Ok(Value::NInt((*p as i64).wrapping_sub(*q as i64)))),
         (AOp::Sub | AOp::SubOvfUn, Value::Ptr(p), k) => add(*p, n(k)?.wrapping_neg()),
+        (AOp::RemUn, Value::Ptr(p), k) => Some(int_op::<64>(op, *p as i64, n(k)?).map(Value::NInt)),
         (AOp::And | AOp::Or | AOp::Xor, Value::Ptr(p), k) => {
             let (x, y) = (*p as i64, n(k)?);
             Some(Ok(Value::NInt(match op {
@@ -207,7 +209,7 @@ fn int_op<const W: u32>(op: AOp, x: i64, y: i64) -> Result<i64, ArithError> {
         }
         Min => x.min(y),
         Max => x.max(y),
-        Abs | IsNaN | ToBits | FromBits | Math | Shl | Shr | ShrUn => return Err(ArithError::Invalid),
+        Abs | IsNaN | ToBits | FromBits | Math | CkFinite | Shl | Shr | ShrUn => return Err(ArithError::Invalid),
     })
 }
 
@@ -238,6 +240,9 @@ fn shift(op: AOp, a: &Value, count: &Value) -> R {
 
 pub fn unary(op: AOp, a: &Value) -> R {
     match (op, a) {
+        (AOp::CkFinite, Value::R4(W(x))) if x.is_finite() => return Ok(Value::r4(*x)),
+        (AOp::CkFinite, Value::R8(x)) if x.is_finite() => return Ok(Value::R8(*x)),
+        (AOp::CkFinite, Value::R4(_) | Value::R8(_)) => return Err(ArithError::NonFinite),
         (AOp::Abs, Value::R4(W(x))) => return Ok(Value::r4(x.abs())),
         (AOp::Abs, Value::R8(x)) => return Ok(Value::R8(x.abs())),
         (AOp::IsNaN, Value::R4(W(x))) => return Ok(Value::bool(x.is_nan())),

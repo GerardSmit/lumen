@@ -1889,6 +1889,8 @@ fn webassembly_memory_table_and_global_validate_and_share_identity() {
         "(() => { const t = new WebAssembly.Table({ element: 'anyfunc', initial: 2 }); const f = new WebAssembly.Instance(new WebAssembly.Module(ADD)).exports.add; t.set(0, f); return t.length === 2 && t.get(0) === f && t.get(1) === null && caught(() => t.set(1, () => {})) instanceof TypeError && caught(() => t.get(9)) instanceof RangeError && (t.set(0, null), t.get(0) === null); })()",
         "caught(() => new WebAssembly.Table()) instanceof TypeError && caught(() => new WebAssembly.Table({ element: 'externref', initial: 1 })) instanceof TypeError",
         "(() => { const g = new WebAssembly.Global({ value: 'i32', mutable: true }, 3); g.value = 9; return g.value === 9 && g.valueOf() === 9 && g instanceof WebAssembly.Global; })()",
+        "(() => { const g = new WebAssembly.Global({ value: 'i32', mutable: true }, 2 ** 63 + 2048); if (g.value !== 2048) return false; g.value = -(2 ** 63 + 4096); return g.value === -4096; })()",
+        "(() => { const add = new WebAssembly.Instance(new WebAssembly.Module(ADD)).exports.add; return add(Infinity, NaN) === 0 && add(2 ** 63 + 4096, -1.5) === 4095; })()",
         "(() => { const g = new WebAssembly.Global({ value: 'i64' }, 5n); return g.value === 5n && caught(() => { g.value = 1n; }) instanceof TypeError; })()",
         "caught(() => new WebAssembly.Global({ value: 'bogus' })) instanceof TypeError && caught(() => new WebAssembly.Global()) instanceof TypeError",
         "(() => { const i = new WebAssembly.Instance(new WebAssembly.Module(GLOBAL)); const g = i.exports.g; if (g.value !== 5) return false; g.value = 8; return g.value === 8 && g === i.exports.g; })()",

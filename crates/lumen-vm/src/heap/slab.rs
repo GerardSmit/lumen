@@ -1,4 +1,4 @@
-//! The object slab: every [`GcBox`] lives in a 256 KiB, size-aligned chunk owned by one
+//! The object slab: every [`GcBox`] lives in a size-aligned chunk owned by one
 //! [`Heap`](super::Heap). The collector enumerates objects by walking chunks, allocation pops a
 //! free list or bumps a chunk, and freeing a box needs no thread-local lookup because the chunk
 //! is found by masking the pointer.
@@ -23,28 +23,40 @@
 //! Exclusivity follows the heap: it is touched by one thread at a time, so chunk headers are
 //! plain fields.
 
-use super::{GcBox, GcPayload, LiveCount, RealmCounters};
-use std::alloc::Layout;
-use std::cell::{Cell, UnsafeCell};
-use std::ptr::NonNull;
+#[cfg(not(feature = "runtime"))]
+use super::single::Drops;
+use super::{GcBox, GcPayload, LiveCount, Profile, RealmCounters, SlabError, PROFILE};
+use alloc::alloc::Layout;
+#[cfg(feature = "runtime")]
+use alloc::boxed::Box;
+#[cfg(not(feature = "runtime"))]
+use alloc::rc::Rc;
+use alloc::vec::Vec;
+use core::cell::{Cell, UnsafeCell};
+use core::ptr::NonNull;
 
 /// Chunk size and alignment: a box's chunk header is at `ptr & !(CHUNK_BYTES - 1)`.
-pub const CHUNK_BYTES: usize = 256 << 10;
+pub const CHUNK_BYTES: usize = match PROFILE {
+    Profile::Standard => 256 << 10,
+    Profile::Embedded => 32 << 10,
+    Profile::Minimal => 8 << 10,
+};
 /// Slots start at a cache-line boundary after the header.
 pub const SLOTS_OFF: usize = 64;
 /// The most slot classes a payload may declare.
 pub const MAX_CLASSES: usize = 8;
 /// How long empty chunks must stay unused before [`ObjHeap::trim_if_emptied`] returns them.
-const PURGE_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+#[cfg(feature = "runtime")]
+const PURGE_DELAY: core::time::Duration = core::time::Duration::from_secs(1);
 
 #[repr(C)]
 struct ChunkHdr<T> {
     /// The free list this chunk's slots return to: its class's [`ClassHeap::free`] in the
-    /// owning heap (which must not move). Repointed at a leaked sink when the heap is dropped
-    /// with this chunk still in use.
+    /// owning heap (which must not move). A standalone chunk detached from
+    /// its heap has a null head and is returned on its last slot release.
     free_head: *const Cell<*mut GcBox<T>>,
     /// The owning heap's live-object count: a dying object decrements it through its chunk,
-    /// with no thread-local lookup. Repointed like `free_head`.
+    /// with no thread-local lookup. The standalone drop queue keeps it alive.
     live: *const LiveCount,
     /// The owning heap's [`ObjHeap::emptied`] counter. Repointed like `free_head`.
     emptied: *const Cell<u32>,
@@ -59,41 +71,49 @@ struct ChunkHdr<T> {
     committed: u32,
     /// Bit `g` set: the pages of granule `g` (see [`granule`]) were handed back to the system.
     /// Every slot overlapping a set granule is free, kept off the free list and never read
-    /// until [`ObjHeap::relist_released`] clears the bit. Granule 0 holds this header and is
+    /// until `relist_released` clears the bit. Granule 0 holds this header and is
     /// never released.
     released: u64,
+    #[cfg(not(feature = "runtime"))]
+    drops: Rc<Drops<T>>,
 }
 
 /// Compile-time checks of a payload's slot classes.
 const fn check_classes<T: GcPayload>() {
+    assert!(CHUNK_BYTES.is_power_of_two());
     let sizes = T::SLOT_SIZES;
     assert!(!sizes.is_empty() && sizes.len() <= MAX_CLASSES);
     assert!(T::SLOT_ALIGN.is_power_of_two());
-    assert!(T::SLOT_ALIGN >= std::mem::align_of::<GcBox<T>>());
+    assert!(T::SLOT_ALIGN >= core::mem::align_of::<GcBox<T>>());
     assert!(SLOTS_OFF.is_multiple_of(T::SLOT_ALIGN));
-    assert!(std::mem::size_of::<ChunkHdr<T>>() <= SLOTS_OFF);
+    assert!(core::mem::size_of::<ChunkHdr<T>>() <= SLOTS_OFF);
     // The free list's link must sit past the header (see `FREE_LINK_OFF`).
     assert!(
-        GcBox::<T>::VALUE_OFFSET + std::mem::size_of::<usize>() <= std::mem::size_of::<GcBox<T>>()
+        GcBox::<T>::VALUE_OFFSET + core::mem::size_of::<usize>()
+            <= core::mem::size_of::<GcBox<T>>()
     );
     let mut k = 0;
     while k < sizes.len() {
-        assert!(sizes[k] >= std::mem::size_of::<GcBox<T>>());
+        assert!(sizes[k] >= core::mem::size_of::<GcBox<T>>());
         assert!(sizes[k] % T::SLOT_ALIGN == 0);
         assert!(sizes[k] <= CHUNK_BYTES - SLOTS_OFF);
         k += 1;
     }
 }
 
-fn chunk_layout() -> Layout {
+pub(super) fn chunk_layout() -> Layout {
     Layout::from_size_align(CHUNK_BYTES, CHUNK_BYTES).expect("chunk layout")
 }
 
 /// Granule in which a chunk's memory is committed as bump allocation reaches it (Windows).
-#[cfg(windows)]
-const COMMIT_STEP: usize = 64 << 10;
+#[cfg(all(windows, feature = "runtime"))]
+const COMMIT_STEP: usize = if CHUNK_BYTES < 64 << 10 {
+    CHUNK_BYTES
+} else {
+    64 << 10
+};
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "runtime"))]
 mod os {
     use std::ffi::c_void;
     pub const MEM_COMMIT: u32 = 0x1000;
@@ -114,18 +134,22 @@ mod os {
 /// On Windows the system allocator serves an over-aligned request by allocating size + align
 /// from the heap and committing all of it — a 256 KiB chunk cost 512 KiB of private commit.
 /// Instead the chunk is reserved directly (an aligned reservation found by reserving twice the
-/// size, releasing it and re-reserving the aligned sub-range) and committed in [`COMMIT_STEP`]
+/// size, releasing it and re-reserving the aligned sub-range) and committed in `COMMIT_STEP`
 /// granules as bump allocation reaches them, so a class that holds a handful of objects
 /// commits 64 KiB, not 512. Elsewhere untouched pages cost no memory and the system allocator
 /// is used.
-fn chunk_alloc() -> (*mut u8, usize) {
-    #[cfg(windows)]
+fn chunk_alloc() -> Result<(NonNull<u8>, usize), SlabError> {
+    #[cfg(all(windows, feature = "runtime"))]
     unsafe {
         use os::*;
         for _ in 0..8 {
+            // Small chunks already fit Windows' allocation granularity. Keep
+            // an aligned reservation instead of racing other allocating threads
+            // by freeing it and trying to reserve the very same address.
+            let small = CHUNK_BYTES <= 64 << 10;
             let probe = VirtualAlloc(
-                std::ptr::null_mut(),
-                2 * CHUNK_BYTES,
+                core::ptr::null_mut(),
+                if small { CHUNK_BYTES } else { 2 * CHUNK_BYTES },
                 MEM_RESERVE,
                 PAGE_READWRITE,
             );
@@ -133,9 +157,13 @@ fn chunk_alloc() -> (*mut u8, usize) {
                 break;
             }
             let aligned = (probe as usize + CHUNK_BYTES - 1) & !(CHUNK_BYTES - 1);
-            VirtualFree(probe, 0, MEM_RELEASE);
-            // Another thread may take the range between the release and this reserve: retry.
-            let p = VirtualAlloc(aligned as *mut _, CHUNK_BYTES, MEM_RESERVE, PAGE_READWRITE);
+            let p = if small && aligned == probe as usize {
+                probe
+            } else {
+                VirtualFree(probe, 0, MEM_RELEASE);
+                // Another thread may take the range between the release and this reserve: retry.
+                VirtualAlloc(aligned as *mut _, CHUNK_BYTES, MEM_RESERVE, PAGE_READWRITE)
+            };
             if p.is_null() {
                 continue;
             }
@@ -146,26 +174,30 @@ fn chunk_alloc() -> (*mut u8, usize) {
             #[cfg(feature = "mem-stats")]
             lumen_common::fastalloc::note_slab(CHUNK_BYTES as isize);
             lumen_common::fastalloc::note_external(CHUNK_BYTES as isize);
-            return (p.cast(), COMMIT_STEP);
+            return Ok((NonNull::new_unchecked(p.cast()), COMMIT_STEP));
         }
-        std::alloc::handle_alloc_error(chunk_layout());
+        Err(SlabError::OutOfMemory)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(all(windows, feature = "runtime")))]
     {
-        let raw = unsafe { std::alloc::alloc(chunk_layout()) };
-        if raw.is_null() {
-            std::alloc::handle_alloc_error(chunk_layout());
-        }
-        (raw, CHUNK_BYTES)
+        let raw = unsafe { alloc::alloc::alloc(chunk_layout()) };
+        Ok((
+            NonNull::new(raw).ok_or(SlabError::OutOfMemory)?,
+            CHUNK_BYTES,
+        ))
     }
 }
 
 /// Commit the chunk's memory up to at least `end` bytes from its start (Windows; see
 /// [`chunk_alloc`]).
-#[cfg(windows)]
+#[cfg(all(windows, feature = "runtime"))]
 #[cold]
 #[inline(never)]
-fn chunk_commit<T>(hdr: &mut ChunkHdr<T>, chunk: *mut ChunkHdr<T>, end: usize) {
+fn chunk_commit<T>(
+    hdr: &mut ChunkHdr<T>,
+    chunk: *mut ChunkHdr<T>,
+    end: usize,
+) -> Result<(), SlabError> {
     let want = (end.div_ceil(COMMIT_STEP) * COMMIT_STEP).min(CHUNK_BYTES);
     let from = hdr.committed as usize;
     let p = unsafe {
@@ -177,27 +209,45 @@ fn chunk_commit<T>(hdr: &mut ChunkHdr<T>, chunk: *mut ChunkHdr<T>, end: usize) {
         )
     };
     if p.is_null() {
-        std::alloc::handle_alloc_error(chunk_layout());
+        return Err(SlabError::OutOfMemory);
     }
     hdr.committed = want as u32;
+    Ok(())
 }
 
 /// Release a chunk from [`chunk_alloc`].
 unsafe fn chunk_free<T>(c: *mut ChunkHdr<T>) {
-    #[cfg(windows)]
+    #[cfg(not(feature = "runtime"))]
+    core::ptr::drop_in_place(c);
+    #[cfg(all(windows, feature = "runtime"))]
     {
         os::VirtualFree(c.cast(), 0, os::MEM_RELEASE);
         #[cfg(feature = "mem-stats")]
         lumen_common::fastalloc::note_slab(-(CHUNK_BYTES as isize));
         lumen_common::fastalloc::note_external(-(CHUNK_BYTES as isize));
     }
-    #[cfg(not(windows))]
-    std::alloc::dealloc(c.cast(), chunk_layout());
+    #[cfg(not(all(windows, feature = "runtime")))]
+    alloc::alloc::dealloc(c.cast(), chunk_layout());
 }
 
 #[inline(always)]
 fn chunk_of<T>(p: *const GcBox<T>) -> *mut ChunkHdr<T> {
-    ((p as usize) & !(CHUNK_BYTES - 1)) as *mut ChunkHdr<T>
+    p.map_addr(|addr| addr & !(CHUNK_BYTES - 1))
+        .cast_mut()
+        .cast()
+}
+
+/// # Safety
+/// The handle pins the slot and its chunk for the whole comparison.
+pub(super) unsafe fn owned_by<T>(p: *const GcBox<T>, live: &LiveCount) -> bool {
+    core::ptr::eq((*chunk_of(p)).live, live)
+}
+
+/// # Safety
+/// The slot is still held by its implicit weak reference.
+#[cfg(not(feature = "runtime"))]
+pub(super) unsafe fn drops<T>(p: *const GcBox<T>) -> Rc<Drops<T>> {
+    (*chunk_of(p)).drops.clone()
 }
 
 #[inline(always)]
@@ -216,13 +266,14 @@ fn slot<T>(chunk: NonNull<ChunkHdr<T>>, i: usize) -> *mut GcBox<T> {
 /// weak count (bytes 4..6) marks the slot free. A pointer-sized step from the box start is the
 /// same place on 64-bit targets, but on 32-bit it lands on the header itself: the link
 /// overwrote the weak count, free slots read as live, their pages were never released and a
-/// free-list rebuild dropped them for good.
+/// free-list rebuild dropped them for good. A compact payload can also have
+/// four-byte alignment and a 20-byte stride on a host with 8-byte pointers.
 #[inline(always)]
 unsafe fn free_next<T>(p: *mut GcBox<T>) -> *mut GcBox<T> {
     p.cast::<u8>()
         .add(GcBox::<T>::VALUE_OFFSET)
         .cast::<*mut GcBox<T>>()
-        .read()
+        .read_unaligned()
 }
 
 #[inline(always)]
@@ -230,7 +281,7 @@ unsafe fn set_free_next<T>(p: *mut GcBox<T>, next: *mut GcBox<T>) {
     p.cast::<u8>()
         .add(GcBox::<T>::VALUE_OFFSET)
         .cast::<*mut GcBox<T>>()
-        .write(next)
+        .write_unaligned(next)
 }
 
 #[inline]
@@ -240,8 +291,9 @@ fn is_free<T>(b: *const GcBox<T>) -> bool {
 
 /// Bytes per releasable granule: the system page size, or zero where pages cannot be handed
 /// back (or the chunk would need more than the 64 bits of [`ChunkHdr::released`]).
+#[cfg(feature = "runtime")]
 pub fn granule() -> usize {
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     static GRANULE: AtomicUsize = AtomicUsize::new(usize::MAX);
     let g = GRANULE.load(Relaxed);
     if g != usize::MAX {
@@ -265,6 +317,12 @@ pub fn granule() -> usize {
     g
 }
 
+/// Standalone hosts return complete chunks to their allocator.
+#[cfg(not(feature = "runtime"))]
+pub const fn granule() -> usize {
+    0
+}
+
 /// The bits of [`ChunkHdr::released`] covering slot `i` of a chunk with `slot_size`-byte slots.
 #[inline]
 fn slot_granule_mask(i: usize, slot_size: usize, gs: usize) -> u64 {
@@ -283,6 +341,7 @@ fn slot_granule_mask(i: usize, slot_size: usize, gs: usize) -> u64 {
 ///
 /// # Safety
 /// `c` must be a chunk of this thread's heap with no outstanding reference into a free slot.
+#[cfg(feature = "runtime")]
 unsafe fn release_granules<T>(c: NonNull<ChunkHdr<T>>, gs: usize) -> usize {
     let hdr = &mut *c.as_ptr();
     let (size, slots, bump) = (
@@ -320,6 +379,11 @@ struct ClassHeap<T> {
     free: Cell<*mut GcBox<T>>,
     /// The chunk bump allocation draws from once the free list is empty, or null.
     cur: Cell<*mut ChunkHdr<T>>,
+    /// Full chunks before this index cannot acquire fresh bump space until a
+    /// trim. Rescanning that prefix on every 8 KiB growth would be quadratic.
+    next_bump: Cell<usize>,
+    #[cfg(feature = "runtime")]
+    next_released: Cell<usize>,
     /// Every chunk of this class. Only touched on the slow paths (a chunk switch, the
     /// collector's walk, trimming), never while a caller holds a reference into it.
     chunks: UnsafeCell<Vec<NonNull<ChunkHdr<T>>>>,
@@ -328,8 +392,11 @@ struct ClassHeap<T> {
 impl<T> ClassHeap<T> {
     const fn new() -> ClassHeap<T> {
         ClassHeap {
-            free: Cell::new(std::ptr::null_mut()),
-            cur: Cell::new(std::ptr::null_mut()),
+            free: Cell::new(core::ptr::null_mut()),
+            cur: Cell::new(core::ptr::null_mut()),
+            next_bump: Cell::new(0),
+            #[cfg(feature = "runtime")]
+            next_released: Cell::new(0),
             chunks: UnsafeCell::new(Vec::new()),
         }
     }
@@ -339,17 +406,43 @@ impl<T> ClassHeap<T> {
         // SAFETY: see the field docs; the heap is used by one thread at a time.
         unsafe { &mut *self.chunks.get() }
     }
+
+    fn find_bump_space(&self) -> Option<*mut ChunkHdr<T>> {
+        let chunks = self.chunks();
+        for &c in &chunks[self.next_bump.get()..] {
+            self.next_bump.set(self.next_bump.get() + 1);
+            let hdr = unsafe { c.as_ref() };
+            if hdr.bump < hdr.slots {
+                return Some(c.as_ptr());
+            }
+        }
+        None
+    }
 }
 
 /// The slab. Interior-mutable (plain cells, no `RefCell` flag on the allocation path): a heap
 /// is used by one thread at a time (see the module docs), and it must not move once a chunk
 /// exists (chunks point at its free-list heads).
-pub(super) struct ObjHeap<T> {
+pub(crate) struct ObjHeap<T> {
     classes: [ClassHeap<T>; MAX_CLASSES],
     /// Frees that left a chunk empty since the last trim (see [`ObjHeap::trim_if_emptied`]).
     emptied: Cell<u32>,
     /// When a pending purge of empty chunks is due.
+    #[cfg(feature = "runtime")]
     purge_at: Cell<Option<web_time::Instant>>,
+    #[cfg(not(feature = "runtime"))]
+    drops: Rc<Drops<T>>,
+}
+
+/// A speculative walk may span several safe points. Keep only indices: a slot
+/// can be reused or a whole chunk returned between polls. The chunk allowance
+/// makes a pass finite even if every poll also grows the heap.
+#[derive(Clone, Copy)]
+pub(crate) struct Cursor {
+    class: usize,
+    chunk: usize,
+    slot: usize,
+    left: usize,
 }
 
 impl<T: GcPayload> ObjHeap<T> {
@@ -357,9 +450,9 @@ impl<T: GcPayload> ObjHeap<T> {
     /// Both heaps must stay pinned, and no allocator or collector may run during
     /// the move. The caller transfers the live count.
     pub(super) fn absorb(&self, other: &Self, live: &LiveCount) {
-        assert!(!std::ptr::eq(self, other), "cannot absorb the same heap");
+        assert!(!core::ptr::eq(self, other), "cannot absorb the same heap");
         for (target, source) in self.classes.iter().zip(&other.classes) {
-            let mut head = source.free.replace(std::ptr::null_mut());
+            let mut head = source.free.replace(core::ptr::null_mut());
             if !head.is_null() {
                 let first = head;
                 unsafe {
@@ -370,28 +463,41 @@ impl<T: GcPayload> ObjHeap<T> {
                 }
                 target.free.set(first);
             }
-            source.cur.set(std::ptr::null_mut());
+            source.cur.set(core::ptr::null_mut());
+            source.next_bump.set(0);
+            #[cfg(feature = "runtime")]
+            source.next_released.set(0);
             for chunk in source.chunks().drain(..) {
                 unsafe {
                     let header = &mut *chunk.as_ptr();
                     header.free_head = &target.free;
                     header.live = live;
                     header.emptied = &self.emptied;
+                    #[cfg(not(feature = "runtime"))]
+                    {
+                        header.drops = self.drops.clone();
+                    }
                 }
                 target.chunks().push(chunk);
             }
         }
         self.emptied
             .set(self.emptied.get().saturating_add(other.emptied.replace(0)));
+        #[cfg(feature = "runtime")]
         other.purge_at.set(None);
     }
 
-    pub(super) const fn new() -> ObjHeap<T> {
+    pub(super) fn new(#[cfg(not(feature = "runtime"))] drops: Rc<Drops<T>>) -> ObjHeap<T> {
         const { check_classes::<T>() };
         ObjHeap {
-            classes: [const { ClassHeap::new() }; MAX_CLASSES],
+            // Materialize the initial array as a whole. Some small CPU
+            // backends miscompile the indexed loop for repeated copies.
+            classes: const { [const { ClassHeap::new() }; MAX_CLASSES] },
             emptied: Cell::new(0),
+            #[cfg(feature = "runtime")]
             purge_at: Cell::new(None),
+            #[cfg(not(feature = "runtime"))]
+            drops,
         }
     }
 
@@ -401,56 +507,74 @@ impl<T: GcPayload> ObjHeap<T> {
     ///
     /// The live count is bumped here (and decremented through the chunk by [`note_dead`]).
     #[inline(always)]
-    pub(super) fn alloc(&self, counters: &RealmCounters, class: usize) -> *mut GcBox<T> {
+    pub(super) fn try_alloc(
+        &self,
+        counters: &RealmCounters,
+        class: usize,
+        max_bytes: usize,
+    ) -> Result<*mut GcBox<T>, SlabError> {
         debug_assert!(class < T::SLOT_SIZES.len());
-        let live = counters.live();
-        live.set(live.get() + 1);
         // The mask keeps the class index in range without a bounds check; an out-of-range
         // class still fails in `alloc_slow`, which indexes `SLOT_SIZES`.
         let h = &self.classes[class & (MAX_CLASSES - 1)];
         let p = h.free.get();
-        if !p.is_null() {
+        let p = if !p.is_null() {
             unsafe {
                 h.free.set(free_next(p));
                 (*chunk_of(p)).used += 1;
             }
-            return p;
-        }
-        self.alloc_slow(counters, class)
+            p
+        } else {
+            self.alloc_slow(counters, class, max_bytes)?
+        };
+        // A failed reservation has no slot whose eventual drop could undo this.
+        let live = counters.live();
+        live.set(live.get() + 1);
+        Ok(p)
     }
 
     /// The free list is empty: bump-allocate from the current chunk, switching to another
     /// chunk with untouched slots (or a new one) when it is full.
     #[cold]
     #[inline(never)]
-    fn alloc_slow(&self, counters: &RealmCounters, class: usize) -> *mut GcBox<T> {
+    fn alloc_slow(
+        &self,
+        counters: &RealmCounters,
+        class: usize,
+        max_bytes: usize,
+    ) -> Result<*mut GcBox<T>, SlabError> {
         let slot_size = T::SLOT_SIZES[class];
         let live = counters.live();
         let emptied = &self.emptied;
         let h = &self.classes[class];
         let mut c = h.cur.get();
         if c.is_null() || unsafe { (*c).bump == (*c).slots } {
-            let spare = h
-                .chunks()
-                .iter()
-                .find(|c| unsafe { c.as_ref().bump < c.as_ref().slots })
-                .map(|c| c.as_ptr());
-            c = match spare {
+            c = match h.find_bump_space() {
                 Some(c) => c,
                 None => {
+                    #[cfg(feature = "runtime")]
                     if self.relist_released(h) {
                         let p = h.free.get();
                         unsafe {
                             h.free.set(free_next(p));
                             (*chunk_of(p)).used += 1;
                         }
-                        return p;
+                        return Ok(p);
+                    }
+                    // This class has no room. A spare in a different class must
+                    // not cause a false out-of-memory error at the slab ceiling.
+                    if max_bytes != usize::MAX && self.chunk_count() >= max_bytes / CHUNK_BYTES {
+                        self.trim_total(0);
+                        let count = self.chunk_count();
+                        counters.note_chunks(count);
+                        if count >= max_bytes / CHUNK_BYTES {
+                            return Err(SlabError::Limit);
+                        }
                     }
                     let chunks = h.chunks();
-                    let (raw, committed) = chunk_alloc();
-                    let Some(c) = NonNull::new(raw.cast::<ChunkHdr<T>>()) else {
-                        std::alloc::handle_alloc_error(chunk_layout());
-                    };
+                    chunks.try_reserve(1).map_err(|_| SlabError::OutOfMemory)?;
+                    let (raw, committed) = chunk_alloc()?;
+                    let c = raw.cast::<ChunkHdr<T>>();
                     unsafe {
                         c.as_ptr().write(ChunkHdr {
                             free_head: &h.free,
@@ -462,9 +586,14 @@ impl<T: GcPayload> ObjHeap<T> {
                             slots: ((CHUNK_BYTES - SLOTS_OFF) / slot_size) as u32,
                             committed: committed as u32,
                             released: 0,
+                            #[cfg(not(feature = "runtime"))]
+                            drops: self.drops.clone(),
                         })
                     };
                     chunks.push(c);
+                    h.next_bump.set(chunks.len());
+                    #[cfg(feature = "runtime")]
+                    h.next_released.set(chunks.len());
                     counters.chunk_added();
                     c.as_ptr()
                 }
@@ -473,22 +602,99 @@ impl<T: GcPayload> ObjHeap<T> {
         }
         unsafe {
             let hdr = &mut *c;
-            #[cfg(windows)]
+            #[cfg(all(windows, feature = "runtime"))]
             {
                 let end = SLOTS_OFF + (hdr.bump as usize + 1) * hdr.slot_size as usize;
                 if end > hdr.committed as usize {
-                    chunk_commit(hdr, c, end);
+                    chunk_commit(hdr, c, end)?;
                 }
             }
             let p = slot(NonNull::new_unchecked(c), hdr.bump as usize);
             hdr.bump += 1;
             hdr.used += 1;
-            p
+            Ok(p)
         }
     }
 }
 
 impl<T> ObjHeap<T> {
+    pub(crate) fn cursor(&self) -> Cursor {
+        Cursor {
+            class: 0,
+            chunk: 0,
+            slot: 0,
+            left: self.chunk_count(),
+        }
+    }
+
+    /// Visit at most `budget` positions in one chunk and report the work
+    /// consumed. A zero return ends the walk. Visit a resumable slot again
+    /// while the callback requests it. No pointers survive a poll.
+    ///
+    /// The second trace pass walks in reverse. The cursor always measures
+    /// offsets from the chosen end, even after a trim, a growth or a reuse.
+    /// A stale offset can miss work, so only final verification is exact.
+    pub(crate) fn visit_slice(
+        &self,
+        pos: &mut Cursor,
+        reverse: bool,
+        budget: usize,
+        mut visit: impl FnMut(Option<*mut GcBox<T>>) -> bool,
+    ) -> usize {
+        while pos.left > 0 && pos.class < MAX_CLASSES {
+            let class = if reverse {
+                MAX_CLASSES - 1 - pos.class
+            } else {
+                pos.class
+            };
+            let chunks = self.classes[class].chunks();
+            if pos.chunk >= chunks.len() {
+                pos.class += 1;
+                pos.chunk = 0;
+                pos.slot = 0;
+                continue;
+            }
+            let c = chunks[if reverse {
+                chunks.len() - 1 - pos.chunk
+            } else {
+                pos.chunk
+            }];
+            // SAFETY: this chunk belongs to the heap and tracing cannot
+            // mutate the graph or run the mutator. Recheck on the next poll.
+            let hdr = unsafe { c.as_ref() };
+            let end = if hdr.used == 0 { 0 } else { hdr.bump as usize };
+            let released = hdr.released;
+            let gs = if released != 0 { granule() } else { 0 };
+            let mut work = 0;
+            while work < budget && pos.slot < end {
+                let i = if reverse {
+                    end - 1 - pos.slot
+                } else {
+                    pos.slot
+                };
+                let absent = released != 0
+                    && slot_granule_mask(i, hdr.slot_size as usize, gs) & released != 0;
+                let p = slot(c, i);
+                let live = !absent && !is_free(p) && unsafe { (*p).strong.get() > 0 };
+                if !visit(live.then_some(p)) {
+                    pos.slot += 1;
+                }
+                work += 1;
+            }
+            if work < budget {
+                // Empty chunks also cost a unit. Forget a continuation if
+                // the rest of the chunk disappeared between polls.
+                pos.chunk += 1;
+                pos.slot = 0;
+                pos.left -= 1;
+                visit(None);
+                work += 1;
+            }
+            return work;
+        }
+        0
+    }
+
     /// Visit every box whose value is alive (strong count above zero). `f` must not allocate
     /// or free heap objects (it may take counted handles).
     pub(super) fn for_each_live(&self, mut f: impl FnMut(*mut GcBox<T>)) {
@@ -513,19 +719,29 @@ impl<T> ObjHeap<T> {
         }
     }
 
-    /// Return empty chunks to the system, keeping `keep` (at least one) spare per class so a
+    /// Return empty chunks to the system, keeping `keep` spares per class so a
     /// steady allocate/free cycle does not map and unmap chunks each time, and rebuild each
     /// class's free list: the kept empty chunks start over as untouched bump space, and the
     /// free slots of partly used chunks are listed fullest chunk first, so allocation refills
     /// dense chunks and sparse ones get a chance to drain and be returned.
     pub(super) fn trim(&self, keep: usize) {
-        self.trim_impl(keep.max(1), false);
+        self.trim_impl(keep, usize::MAX, false);
+    }
+
+    /// The small profiles have one allowance shared by all classes. Never let a
+    /// collection of a many-class language retain one empty chunk *per class*.
+    pub(super) fn trim_total(&self, keep: usize) {
+        if self.empty_chunks() > keep {
+            self.trim_impl(keep, keep, false);
+        } else {
+            self.emptied.set(0);
+        }
     }
 
     /// Return every empty chunk, and the whole pages inside runs of free slots of the others,
     /// to the system. For a quiescent host after a collection. Returns the bytes handed back.
     pub(super) fn release_unused(&self) -> usize {
-        self.trim_impl(0, true)
+        self.trim_impl(0, 0, true)
     }
 
     /// Bytes of slot memory currently handed back by page-level release.
@@ -538,11 +754,14 @@ impl<T> ObjHeap<T> {
             .sum()
     }
 
-    fn trim_impl(&self, keep: usize, release: bool) -> usize {
+    fn trim_impl(&self, keep: usize, mut remaining: usize, release: bool) -> usize {
         let gs = granule();
         let mut returned = 0;
         self.emptied.set(0);
+        #[cfg(feature = "runtime")]
         self.purge_at.set(None);
+        #[cfg(not(feature = "runtime"))]
+        let _ = release;
         for h in &self.classes {
             let chunks = h.chunks();
             let mut spare = 0;
@@ -551,8 +770,9 @@ impl<T> ObjHeap<T> {
                 if hdr.used != 0 {
                     return true;
                 }
-                if spare < keep {
+                if spare < keep && remaining != 0 {
                     spare += 1;
+                    remaining -= 1;
                     hdr.bump = 0;
                     hdr.released = 0;
                     return true;
@@ -562,6 +782,7 @@ impl<T> ObjHeap<T> {
                 returned += CHUNK_BYTES - already;
                 false
             });
+            #[cfg(feature = "runtime")]
             if release && gs != 0 {
                 for &c in chunks.iter() {
                     if unsafe { c.as_ref().used } != 0 {
@@ -569,11 +790,14 @@ impl<T> ObjHeap<T> {
                     }
                 }
             }
-            // Emptiest first: the list is built by pushing, so the fullest chunk's free slots
-            // end up at its head.
-            chunks.sort_by_key(|c| unsafe { c.as_ref().used });
-            let mut head: *mut GcBox<T> = std::ptr::null_mut();
-            for &c in chunks.iter() {
+            // Bump into a partially filled chunk before touching a spare.
+            // Keep a run of full chunks followed by a partial tail in that
+            // order so a trim needn't scramble the collector's scan. Walk
+            // backwards to push the fullest chunk's free slots last.
+            // Trimming under pressure must not allocate a sorting buffer.
+            chunks.sort_unstable_by_key(|c| core::cmp::Reverse(unsafe { c.as_ref().used }));
+            let mut head: *mut GcBox<T> = core::ptr::null_mut();
+            for &c in chunks.iter().rev() {
                 let hdr = unsafe { c.as_ref() };
                 if hdr.used == 0 {
                     continue;
@@ -593,12 +817,11 @@ impl<T> ObjHeap<T> {
                 }
             }
             h.free.set(head);
-            h.cur.set(
-                chunks
-                    .iter()
-                    .find(|c| unsafe { c.as_ref().bump < c.as_ref().slots })
-                    .map_or(std::ptr::null_mut(), |c| c.as_ptr()),
-            );
+            h.next_bump.set(0);
+            #[cfg(feature = "runtime")]
+            h.next_released.set(0);
+            h.cur
+                .set(h.find_bump_space().unwrap_or(core::ptr::null_mut()));
         }
         returned
     }
@@ -607,13 +830,15 @@ impl<T> ObjHeap<T> {
     /// is empty) so allocation reuses them before mapping a new chunk; touching them faults the
     /// pages back in, so later chunks stay released until this one fills. Returns whether any
     /// slot was listed.
+    #[cfg(feature = "runtime")]
     fn relist_released(&self, h: &ClassHeap<T>) -> bool {
         let gs = granule();
         let mut head = h.free.get();
         let mut any = false;
-        for &c in h.chunks().iter() {
+        for &c in &h.chunks()[h.next_released.get()..] {
+            h.next_released.set(h.next_released.get() + 1);
             let hdr = unsafe { &mut *c.as_ptr() };
-            let released = std::mem::take(&mut hdr.released);
+            let released = core::mem::take(&mut hdr.released);
             if released == 0 {
                 continue;
             }
@@ -638,7 +863,7 @@ impl<T> ObjHeap<T> {
     }
 
     /// Return empty chunks beyond `spare` once frees have emptied more than `spare` and they are
-    /// still empty [`PURGE_DELAY`] later, keeping a quarter of `spare` per class. The delay is
+    /// still empty `PURGE_DELAY` later, keeping a quarter of `spare` per class. The delay is
     /// the hysteresis: a program that drops a big structure and immediately builds another
     /// refills the same chunks instead of unmapping and faulting them back in. Returns whether
     /// chunks were freed.
@@ -647,14 +872,33 @@ impl<T> ObjHeap<T> {
     /// burst of frees), a clock read. Scans read one header per chunk.
     #[inline]
     pub(super) fn trim_if_emptied(&self, spare: usize) -> bool {
-        if (self.emptied.get() as usize) < spare && self.purge_at.get().is_none() {
+        #[cfg(feature = "runtime")]
+        if PROFILE == Profile::Standard {
+            if (self.emptied.get() as usize) < spare && self.purge_at.get().is_none() {
+                return false;
+            }
+            return self.trim_if_emptied_slow(spare);
+        }
+        let keep = match PROFILE {
+            Profile::Minimal => 0,
+            Profile::Embedded => spare.min(1),
+            Profile::Standard => unreachable!(),
+        };
+        // A spare from the previous trim can already occupy the allowance.
+        if self.emptied.get() == 0 {
             return false;
         }
-        self.trim_if_emptied_slow(spare)
+        if self.empty_chunks() > keep {
+            self.trim_impl(keep, keep, false);
+            return true;
+        }
+        self.emptied.set(0);
+        false
     }
 
     #[cold]
     #[inline(never)]
+    #[cfg(feature = "runtime")]
     fn trim_if_emptied_slow(&self, spare: usize) -> bool {
         let now = web_time::Instant::now();
         match self.purge_at.get() {
@@ -690,7 +934,7 @@ impl<T> ObjHeap<T> {
 
     /// Per slot class: `(chunks, slots in use, slots ever handed out, slot size)`.
     pub(super) fn census(&self) -> [(usize, usize, usize, usize); MAX_CLASSES] {
-        std::array::from_fn(|k| {
+        core::array::from_fn(|k| {
             let h = &self.classes[k];
             let (mut used, mut bumped, mut size) = (0, 0, 0);
             for c in h.chunks().iter() {
@@ -704,6 +948,7 @@ impl<T> ObjHeap<T> {
     }
 
     pub(super) fn expire_purge_delay(&self) {
+        #[cfg(feature = "runtime")]
         if self.purge_at.get().is_some() {
             self.purge_at.set(Some(web_time::Instant::now()));
         }
@@ -714,6 +959,28 @@ impl<T> ObjHeap<T> {
     }
 }
 
+#[cfg(not(feature = "runtime"))]
+impl<T> Drop for ObjHeap<T> {
+    fn drop(&mut self) {
+        for class in &mut self.classes {
+            for &chunk in class.chunks.get_mut().iter() {
+                // SAFETY: this heap owns the chunk. A nonempty chunk still
+                // owns the queue and counters, but must never touch a list
+                // or an emptied counter inside this heap after detaching.
+                let hdr = unsafe { &mut *chunk.as_ptr() };
+                if hdr.used == 0 {
+                    self.drops.counters.chunk_removed();
+                    unsafe { chunk_free(chunk.as_ptr()) };
+                } else {
+                    hdr.free_head = core::ptr::null();
+                    hdr.emptied = core::ptr::null();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "runtime")]
 impl<T> Drop for ObjHeap<T> {
     fn drop(&mut self) {
         // Boxes still in use belong to objects that outlive this heap's thread (process exit,
@@ -733,7 +1000,7 @@ impl<T> Drop for ObjHeap<T> {
                     keep_leaked_chunk(c.as_ptr() as usize);
                     hdr.live = *sink.get_or_insert_with(|| Box::leak(Box::new(LiveCount::new(0))));
                     let sink: *const Cell<*mut u8> = *free_sink.get_or_insert_with(|| {
-                        Box::leak(Box::new(Cell::new(std::ptr::null_mut())))
+                        Box::leak(Box::new(Cell::new(core::ptr::null_mut())))
                     });
                     hdr.free_head = sink.cast();
                     hdr.emptied =
@@ -748,6 +1015,7 @@ impl<T> Drop for ObjHeap<T> {
 /// chunk referenced, so leak checkers (LeakSanitizer in the fuzz and ASan jobs) see it and what
 /// its boxes own as still reachable instead of reporting the whole graph as leaked.
 #[cold]
+#[cfg(feature = "runtime")]
 fn keep_leaked_chunk(c: usize) {
     static LEAKED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     if let Ok(mut leaked) = LEAKED.lock() {
@@ -758,7 +1026,7 @@ fn keep_leaked_chunk(c: usize) {
 /// Count a box's object as dead (its value is about to be dropped).
 ///
 /// # Safety
-/// `p` must be a box allocated by [`ObjHeap::alloc`] whose chunk is still mapped.
+/// `p` must be a box allocated by [`ObjHeap::try_alloc`] whose chunk is still mapped.
 #[inline(always)]
 pub(super) unsafe fn note_dead<T>(p: *mut GcBox<T>) {
     let live = &*(*chunk_of(p)).live;
@@ -769,10 +1037,24 @@ pub(super) unsafe fn note_dead<T>(p: *mut GcBox<T>) {
 /// counts zero.
 ///
 /// # Safety
-/// `p` must be a box allocated by [`ObjHeap::alloc`] whose chunk is still mapped.
+/// `p` must be a box allocated by [`ObjHeap::try_alloc`] whose chunk is still mapped.
 #[inline]
 pub(super) unsafe fn free<T>(p: *mut GcBox<T>) {
-    let c = &mut *chunk_of(p);
+    // Keep the original allocation pointer. A reborrow of just the header
+    // does not cover the rest of the block when freeing a detached chunk.
+    let chunk = chunk_of(p);
+    let c = &mut *chunk;
+    #[cfg(not(feature = "runtime"))]
+    if c.free_head.is_null() {
+        // No heap remains to reuse this slot. A weak handle, or the
+        // implicit weak count of a queued destructor, still pins its own.
+        c.used -= 1;
+        if c.used == 0 {
+            c.drops.counters.chunk_removed();
+            chunk_free(chunk);
+        }
+        return;
+    }
     let head = &*c.free_head;
     (*p).weak.set(0);
     set_free_next(p, head.get());

@@ -72,9 +72,12 @@ materialised at joins, so all paths agree. Backward-branch targets get an empty 
 - Covered: `ldc.*`, `ldloc` / `stloc` / `ldarg` / `starg`, arithmetic with `.ovf` / `.un`, `conv.*` (all
   `.ovf` forms), comparisons, `br*` / `switch`, `call` to static methods and internal calls, `ret`, `pop`,
   `dup`, `nop`, `ldstr`, `ldnull`, `ldsfld` / `stsfld` with `.cctor` triggering.
-- Not yet (clear error naming the opcode): everything in P1 (objects, arrays, value types, byrefs, exceptions,
-  generics, delegates). Methods needing more than ~240 registers fail translation (wide frames: `MoveFrom` /
-  `MoveTo`). A conditional backward branch is a negated compare-and-jump over a `JumpBack`, so every loop
+- The translator spills excess locals into the typed frame. For large direct static numeric calls
+  with independent arguments, it can stage the values in order with `MoveTo`. `CallWide` stores the
+  argument count in an auxiliary word. The callee can consume a large argument list through the
+  VM's vararg area and `MoveFrom`. These wide windows use the interpreter. Complex evaluation
+  stacks, handlers, debugging and suspended frames still have register limits.
+- A conditional backward branch is a negated compare-and-jump over a `JumpBack`, so every loop
   ticks the tier counter and has a header the JIT enters at (OSR).
 - Debugger locals: every argument and local is registered with `Builder::local` (`arg0`, `local0`, ...); the
   line table carries IL offsets.
@@ -215,7 +218,20 @@ Details are in the module docs of `valuetypes.rs` and `translate/valuetypes.rs`;
   boxes, statics and frames. A managed pointer, a `ref` and an unmanaged pointer are the raw address (`Value::Ptr`),
   so `ldflda`, `ldelema`, `ldloca`, `ldind` / `stind` and `Unsafe`-style code are address arithmetic over the same
   memory that P1-1's `load` / `store` and CoreLib's natives read.
-- **A struct on the evaluation stack is a `Ptr` to its bytes** (translator kind `Val`); every store copies them
+- **Promoted locals and temporaries.** For dense, reference-free numeric structs up to 32 bytes,
+  `translate/promote.rs` describes the field layout to the shared VM's `proto/promote.rs` pass.
+  The pass replaces private frame slots with one register per field. Proven field accesses and
+  copies become scalar operations. Eligible calls inline before promotion, so fields can stay in
+  SSA across a constructor, operators, a dot product and a loop. A copy crossing into addressable
+  storage materializes the fields at that boundary. Aliasing, escaping addresses, visible debug
+  locals, handlers and suspension can require the original frame. `translate/vector.rs` recognizes
+  selected CoreLib `Vector2`, `Vector3` and `Vector4` operations after checking identity and layout.
+  These include arithmetic, dot products, lengths, distances, normalization, interpolation,
+  reflection and the three-dimensional cross product. A small static expression such as
+  `Advance(p, v, dt) => p + v * dt` can inline its operators into the caller. The translator
+  keeps a real call when a helper requests `NoInlining` or requires class initialization.
+  See [C# vector math](../llvm.md#c-vector-math) for a standalone LLVM example.
+- **Addressable structs** use a pointer to their bytes (translator kind `Val`). A store copies them
   (`COPY`, counting and releasing the references inside). Calls pass the pointer; a callee that stores to or
   takes the address of a struct argument copies it at entry. A returned struct goes through a return buffer
   (`RETV` / `TAKE`).
@@ -342,6 +358,19 @@ an application assembly throws `DllNotFoundException` and an unmanaged `calli` t
   structs returned in two registers (SysV/AArch64 9–16 bytes) and SysV structs over 16 bytes by value, `SafeHandle`
   reference counting during a call, freeing strings native code returns, `NativeLibrary`.
 
+## Managed finalizers
+
+The CIL runtime registers classes with a managed finalizer, including derived classes
+that inherit one. `GC.Collect()` finds unreachable receivers and queues them on the
+cooperative thread. The receiver and its graph stay live through the callback.
+`GC.WaitForPendingFinalizers()` drains pending work. `GC.SuppressFinalize` and
+`GC.ReRegisterForFinalize` update the registrations. A resurrected object needs a new
+registration for its finalizer to run again.
+
+Finalizers run after the collector releases its borrow of the heap. This host has no
+dedicated finalizer thread. An embedding application's separate heap poll keeps the
+registrations alive until a managed collection. See `tests/finalizers.rs`.
+
 ## Tests
 
 `tests/conformance.rs` builds each `tests/cs/<area>/<name>.cs` with the SDK (`tests/corpus/Prog.csproj`, net11.0;
@@ -350,9 +379,12 @@ runs the assembly on Lumen and compares stdout with the committed CoreCLR output
 Only building needs the SDK. `tests/conformance_status.txt` records `pass|fail|skip reason` per program; a
 regression fails the test; programs that are skipped or unlisted do not run (`CIL_CONFORMANCE_PROBE=1` runs the
 unlisted ones). `CIL_CONFORMANCE_UPDATE=1` rewrites the list (unlisted programs become `skip`),
-`CIL_CONFORMANCE_FILTER=x` runs a subset (skipped ones too) and prints output. Corpus: 208 programs in 19 areas
-plus the 15 P0 programs in `p0/`; see `tests/corpus/README.md`. `tests/il/` (vendored bring-up tests and the
-`IL_Conformance` manifest) is not wired into the harness yet. Unit tests: `corelib::format`.
+`CIL_CONFORMANCE_FILTER=x` runs a subset (skipped ones too) and prints output. See `tests/corpus/README.md`.
+
+`tests/promotion.rs` checks the translated instructions and the results in three VM modes.
+The [dotnet/runtime drivers](../../crates/lumen-cil/tests/il/RUNTIME.md) run upstream CoreCLR projects
+and the original `System.Numerics.Vectors` xUnit assembly. They record per-case comparisons, including
+hosted LLVM coverage, independently of the older vendored `tests/il/manifest.txt`.
 
 ## Status (P0)
 

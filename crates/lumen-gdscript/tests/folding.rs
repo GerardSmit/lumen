@@ -36,6 +36,24 @@ fn run(src: &'static str) -> (String, String) {
 }
 
 #[test]
+fn borrowed_string_addition_matches_constant_folding() {
+    let (out, _) = run("\
+func joined(a, b):
+\treturn a + b
+
+func main():
+\tprint(\"left\" + \"right\")
+\tprint(joined(\"left\", &\"right\"))
+\tvar a = &\"left\"
+\ta = joined(a, \"right\")
+\tprint(a)
+\tprint(typeof(a) == TYPE_STRING)
+\tprint(joined(3, 5))
+");
+    assert_eq!(out, "leftright\nleftright\nleftright\ntrue\n8\n");
+}
+
+#[test]
 fn pure_calls_with_constant_arguments_are_constants() {
     let (out, code) = run("\
 const HALF_TURN = deg_to_rad(180.0)

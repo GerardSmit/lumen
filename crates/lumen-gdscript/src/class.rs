@@ -118,38 +118,38 @@ impl ClassObj {
         }
     }
 
-    pub(crate) fn trace<V: Visitor<Obj>>(&self, v: &mut V) {
-        let val = |x: &Value, v: &mut V| {
-            if let Some(g) = x.as_obj() {
+    pub(crate) fn trace_len(&self) -> usize {
+        self.methods.len() + self.statics.len() + self.constants.len() + self.natives.len() + self.inner.len()
+    }
+
+    pub(crate) fn trace<V: Visitor<Obj>>(&self, from: usize, limit: usize, v: &mut V) -> Option<usize> {
+        if from == 0 {
+            for g in self.base.iter().chain(&self.outer).chain(self.init.as_ref().and_then(Value::as_obj)) {
                 v.strong(g);
             }
-        };
-        if let Some(b) = &self.base {
-            v.strong(b);
         }
-        if let Some(o) = &self.outer {
-            v.strong(o);
-        }
-        for m in self.methods.values() {
-            val(&m.func, v);
-        }
-        for s in &self.statics {
-            val(&s.value, v);
-        }
-        for c in self.constants.values() {
-            val(c, v);
-        }
-        if let Some(i) = &self.init {
-            val(i, v);
-        }
-        for n in self.natives.values() {
-            val(n, v);
-        }
+        // Inheritance and external descriptors can share one MethodInfo.
+        // Its function owns a single count regardless of the number of maps.
+        // Keep that count external until only one class owns the descriptor.
+        let methods = self.methods.values().map(|m| {
+            if Rc::strong_count(m) == 1 { m.func.as_obj() } else { None }
+        });
+        let edges = methods
+            .chain(self.statics.iter().map(|s| s.value.as_obj()))
+            .chain(self.constants.values().map(Value::as_obj))
+            .chain(self.natives.values().map(Value::as_obj))
+            .chain(self.inner.iter().map(Some));
+        lumen_vm::collect::trace_slice(edges, from, limit, |edge| {
+            if let Some(g) = edge {
+                v.strong(g);
+            }
+        })
     }
 
     pub(crate) fn clear(&mut self) {
         self.base = None;
         self.outer = None;
+        self.inner.clear();
         self.methods.clear();
         self.statics.clear();
         self.constants.clear();
@@ -207,23 +207,22 @@ pub struct Instance {
 }
 
 impl Instance {
-    pub(crate) fn trace<V: Visitor<Obj>>(&self, v: &mut V) {
-        v.strong(&self.class);
-        for f in &self.fields {
-            if let Some(g) = f.as_obj() {
+    pub(crate) fn trace_len(&self) -> usize {
+        self.fields.len() + self.conns.len() + self.meta.len()
+    }
+
+    pub(crate) fn trace<V: Visitor<Obj>>(&self, from: usize, limit: usize, v: &mut V) -> Option<usize> {
+        if from == 0 {
+            v.strong(&self.class);
+        }
+        let values = self.fields.iter()
+            .chain(self.conns.iter().map(|c| &c.callable))
+            .chain(self.meta.iter().map(|(_, m)| m));
+        lumen_vm::collect::trace_slice(values, from, limit, |value| {
+            if let Some(g) = value.as_obj() {
                 v.strong(g);
             }
-        }
-        for c in &self.conns {
-            if let Some(g) = c.callable.as_obj() {
-                v.strong(g);
-            }
-        }
-        for (_, m) in &self.meta {
-            if let Some(g) = m.as_obj() {
-                v.strong(g);
-            }
-        }
+        })
     }
 
     pub(crate) fn clear(&mut self) {

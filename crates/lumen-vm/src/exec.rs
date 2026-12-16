@@ -17,7 +17,7 @@ pub use coro::{Body, Coroutine, Delivery, Resumable, Resume, State, Suspend};
 pub use frame::{unwind, FrameOps, FramePool, Handler, HandlerStack, Pool, SingleFrame};
 pub use guard::{depth_ceiling, over_depth};
 pub use ic::{IcPages, IcSlot};
-pub use virtual_cache::VirtualCache;
+pub use virtual_cache::{FieldCache, VirtualCache};
 pub use tier::{
     exit, exit_kind, exit_pc, JitFrame, EXIT_ENTRY_FAIL, EXIT_RESUME, EXIT_RETURN, EXIT_THROW,
     SAFEPOINT_BUDGET, STATUS_OK, STATUS_THROW,

@@ -8,6 +8,10 @@ use crate::watch::{self, DictEvent};
 use lumen_vm::table::{KeyEq, OrderedMap};
 use std::cell::Cell;
 
+mod record;
+use record::Compact;
+pub(crate) use record::{key_id, train, Row};
+
 pub type Entry = lumen_vm::table::Entry<Value, Value>;
 pub type Lookup = lumen_vm::table::Lookup<Value>;
 
@@ -47,12 +51,55 @@ struct SetTable {
     fill: usize,
 }
 
+type Map = OrderedMap<Value, Value>;
+
+/// A set and a map were already mutually exclusive. Reuse the map's space for
+/// compact fields rather than adding a pointer or a buffer to every dictionary.
+/// With repr(u8) each variant is a C-layout (tag, payload) pair.
+#[repr(u8)]
+#[derive(Clone)]
+enum Storage {
+    Table(Map) = DictLayout::TABLE,
+    Set(Box<SetTable>) = DictLayout::SET,
+    Record(Compact) = DictLayout::RECORD,
+}
+
+impl Default for Storage {
+    fn default() -> Self {
+        Self::Table(Map::default())
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct PyDict {
-    map: OrderedMap<Value, Value>,
-    set: Option<Box<SetTable>>,
+    storage: Storage,
     version: Version,
     watch: Watch,
+}
+
+impl PyDict {
+    #[inline]
+    fn is_set(&self) -> bool {
+        matches!(self.storage, Storage::Set(_))
+    }
+
+    /// The public borrowed-entry API needs real, stable key/value pairs.
+    /// Project once on demand. A hot numeric read uses `value` instead.
+    fn entries(&self) -> Option<&Map> {
+        match &self.storage {
+            Storage::Table(m) => Some(m),
+            Storage::Set(_) => None,
+            Storage::Record(c) => Some(c.entries()),
+        }
+    }
+
+    fn table_mut(&mut self) -> &mut Map {
+        if let Storage::Record(c) = &mut self.storage {
+            self.storage = Storage::Table(c.take_map());
+        }
+        let Storage::Table(m) = &mut self.storage else { unreachable!() };
+        m
+    }
 }
 
 fn key_eq(a: &Value, b: &Value) -> KeyEq {
@@ -330,23 +377,38 @@ impl SetTable {
     }
 }
 
-/// Byte offsets inside a [`PyDict`] for native code: the map's entry vector, the set table
-/// (null for a dict), the version tag and the watcher bits.
+/// Byte offsets for native code. Check the byte at `kind` before accessing
+/// the payload. A materialized record retains its tag and has an empty row.
 pub struct DictLayout {
+    pub kind: usize,
     pub entries: usize,
-    pub set: usize,
+    pub record: usize,
     pub version: usize,
     pub watch: usize,
 }
 
+impl DictLayout {
+    /// An ordinary map. Only this tag permits access through `entries`.
+    pub const TABLE: u8 = 0;
+    /// The separate set table. Neither payload offset applies.
+    pub const SET: u8 = 1;
+    /// A compact cell. Check the borrow, length and key before using a slot.
+    pub const RECORD: u8 = 2;
+}
+
+#[repr(C)]
+struct Variant<T>(u8, T);
+
+const DATA: usize = std::mem::offset_of!(PyDict, storage);
 pub const DICT_LAYOUT: DictLayout = DictLayout {
-    entries: std::mem::offset_of!(PyDict, map) + OrderedMap::<Value, Value>::ENTRIES_OFFSET,
-    set: std::mem::offset_of!(PyDict, set),
+    kind: DATA,
+    entries: DATA + std::mem::offset_of!(Variant<Map>, 1) + Map::ENTRIES_OFFSET,
+    record: DATA + std::mem::offset_of!(Variant<Compact>, 1) + std::mem::offset_of!(Compact, row),
     version: std::mem::offset_of!(PyDict, version),
     watch: std::mem::offset_of!(PyDict, watch),
 };
 
-const _: () = assert!(std::mem::size_of::<Option<Box<SetTable>>>() == std::mem::size_of::<usize>());
+const _: () = assert!(size_of::<Storage>() <= size_of::<Map>() + align_of::<Map>());
 
 impl PyDict {
     pub fn new() -> PyDict {
@@ -354,16 +416,19 @@ impl PyDict {
     }
 
     pub fn new_set() -> PyDict {
-        let mut d = PyDict::default();
-        d.set = Some(Box::default());
-        d
+        PyDict {
+            storage: Storage::Set(Box::default()),
+            version: Version::default(),
+            watch: Watch::default(),
+        }
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        match &self.set {
-            Some(s) => s.live,
-            None => self.map.len(),
+        match &self.storage {
+            Storage::Set(s) => s.live,
+            Storage::Table(m) => m.len(),
+            Storage::Record(c) => c.len(),
         }
     }
 
@@ -374,18 +439,28 @@ impl PyDict {
 
     #[inline]
     pub fn slots(&self) -> usize {
-        match &self.set {
-            Some(s) => s.entries.len(),
-            None => self.map.slots(),
+        match &self.storage {
+            Storage::Set(s) => s.entries.len(),
+            Storage::Table(m) => m.slots(),
+            Storage::Record(c) => c.len(),
         }
     }
 
     #[inline]
     pub fn get(&self, idx: usize) -> Option<&Entry> {
-        match &self.set {
-            Some(s) => s.entries.get(idx).and_then(|e| e.as_ref()),
-            None => self.map.get(idx),
+        match &self.storage {
+            Storage::Set(s) => s.entries.get(idx).and_then(|e| e.as_ref()),
+            Storage::Table(m) => m.get(idx),
+            Storage::Record(c) => c.entries().get(idx),
         }
+    }
+
+    #[inline]
+    pub(crate) fn value(&self, idx: usize) -> Option<Value> {
+        if let Some(row) = self.row() {
+            return row.get(idx).map(record::value);
+        }
+        self.get(idx).map(|e| e.val.clone())
     }
 
     #[inline]
@@ -397,18 +472,29 @@ impl PyDict {
                 watch::dict_event(mask, me, DictEvent::Modified, Some(&e.key), Some(&val));
             }
         }
-        let slot = match &mut self.set {
-            Some(s) => match s.entries.get_mut(idx) {
-                Some(Some(e)) => Some(&mut e.val),
-                _ => None,
-            },
-            None => self.map.val_mut(idx),
+        let slot = match &mut self.storage {
+            Storage::Set(s) => s.entries.get_mut(idx).and_then(|e| e.as_mut()).map(|e| &mut e.val),
+            Storage::Record(c) if c.is_inline() => {
+                if let Some(n) = record::number(&val) {
+                    let row = c.row.get_mut();
+                    if let Some(old) = row.get(idx) {
+                        if !record::value(old).is(&val) {
+                            self.version.0.set(0);
+                        }
+                        row.set(idx, n);
+                    }
+                    return;
+                }
+                self.table_mut().val_mut(idx)
+            }
+            _ => self.table_mut().val_mut(idx),
         };
         if let Some(slot) = slot {
-            if !slot.is(&val) {
+            let changed = !slot.is(&val);
+            *slot = val;
+            if changed {
                 self.version.0.set(0);
             }
-            *slot = val;
         }
     }
 
@@ -452,8 +538,8 @@ impl PyDict {
 
     #[inline]
     pub fn next_live(&self, mut pos: usize) -> Option<usize> {
-        match &self.set {
-            Some(s) => {
+        match &self.storage {
+            Storage::Set(s) => {
                 while pos < s.entries.len() {
                     if s.entries[pos].is_some() {
                         return Some(pos);
@@ -462,27 +548,29 @@ impl PyDict {
                 }
                 None
             }
-            None => self.map.next_live(pos),
+            Storage::Table(m) => m.next_live(pos),
+            Storage::Record(c) => (pos < c.len()).then_some(pos),
         }
     }
 
     #[inline]
     pub fn last_live(&self) -> Option<usize> {
-        match &self.set {
-            Some(s) => (0..s.entries.len())
+        match &self.storage {
+            Storage::Set(s) => (0..s.entries.len())
                 .rev()
                 .find(|&i| s.entries[i].is_some()),
-            None => self.map.last_live(),
+            Storage::Table(m) => m.last_live(),
+            Storage::Record(c) => c.len().checked_sub(1),
         }
     }
 
     #[inline]
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Entry> {
-        let set: &[Option<Entry>] = match &self.set {
-            Some(s) => &s.entries,
-            None => &[],
+        let set: &[Option<Entry>] = match &self.storage {
+            Storage::Set(s) => &s.entries,
+            _ => &[],
         };
-        self.map.iter().chain(set.iter().flatten())
+        self.entries().into_iter().flat_map(Map::iter).chain(set.iter().flatten())
     }
 
     pub fn keys(&self) -> Vec<Value> {
@@ -495,25 +583,33 @@ impl PyDict {
 
     #[inline]
     pub fn lookup(&self, hash: i64, key: &Value) -> Lookup {
-        match &self.set {
-            Some(s) => s.lookup(hash as u64, key),
-            None => self.map.lookup(hash as u64, |k| key_eq(k, key)),
+        match &self.storage {
+            Storage::Table(m) => m.lookup(hash as u64, |k| key_eq(k, key)),
+            Storage::Set(s) => s.lookup(hash as u64, key),
+            Storage::Record(c) => {
+                if let Some(s) = record::exact_str(key) {
+                    return c.find_str(hash, &s.s).map_or(Lookup::Missing, Lookup::Found);
+                }
+                // Restore the original probe order for custom equality.
+                c.entries().lookup(hash as u64, |k| key_eq(k, key))
+            }
         }
     }
 
     #[inline]
     pub fn find_str(&self, hash: i64, s: &str) -> Option<usize> {
-        self.map.find(hash as u64, |k| match k {
-            Value::Obj(o) => matches!(&o.kind, Kind::Str(p) if &*p.s == s),
-            _ => false,
-        })
+        match &self.storage {
+            Storage::Set(_) => None,
+            Storage::Table(m) => record::find_str(m, hash, s),
+            Storage::Record(c) => c.find_str(hash, s),
+        }
     }
 
     /// Appends a key known to be absent.
     pub fn insert_new(&mut self, hash: i64, key: Value, val: Value) -> usize {
         self.version.0.set(0);
         let mask = self.watch.0.get();
-        if mask != 0 && self.set.is_none() {
+        if mask != 0 && !self.is_set() {
             watch::dict_event(
                 mask,
                 self as *const PyDict as usize,
@@ -522,17 +618,23 @@ impl PyDict {
                 Some(&val),
             );
         }
-        match &mut self.set {
-            Some(s) => s.insert(hash as u64, key, val),
-            None => self.map.insert_new(hash as u64, key, val),
+        match &mut self.storage {
+            Storage::Set(s) => s.insert(hash as u64, key, val),
+            Storage::Record(c) if c.is_inline() => {
+                if let Some(i) = c.append(hash, &key, &val) {
+                    return i;
+                }
+                self.table_mut().insert_new(hash as u64, key, val)
+            }
+            _ => self.table_mut().insert_new(hash as u64, key, val),
         }
     }
 
     pub fn remove(&mut self, idx: usize) -> Option<Entry> {
         self.version.0.set(0);
         let mask = self.watch.0.get();
-        if mask != 0 && self.set.is_none() {
-            if let Some(e) = self.map.get(idx) {
+        if mask != 0 && !self.is_set() {
+            if let Some(e) = self.get(idx) {
                 watch::dict_event(
                     mask,
                     self as *const PyDict as usize,
@@ -542,22 +644,21 @@ impl PyDict {
                 );
             }
         }
-        match &mut self.set {
-            Some(s) => s.remove(idx),
-            None => self.map.remove(idx),
+        match &mut self.storage {
+            Storage::Set(s) => s.remove(idx),
+            _ => self.table_mut().remove(idx),
         }
     }
 
     /// Empties the table and returns its former contents (so they can be released later).
     pub fn take_all(&mut self) -> PyDict {
-        let mut fresh = PyDict::default();
-        fresh.set = self.set.as_ref().map(|_| Box::default());
+        let fresh = if self.is_set() { Self::new_set() } else { Self::new() };
         std::mem::replace(self, fresh)
     }
 
     pub fn clear(&mut self) {
         let mask = self.watch.0.get();
-        if mask != 0 && self.set.is_none() {
+        if mask != 0 && !self.is_set() {
             watch::dict_event(
                 mask,
                 self as *const PyDict as usize,
@@ -566,18 +667,19 @@ impl PyDict {
                 None,
             );
         }
-        if self.len() > 0 {
+        if !self.is_empty() {
             self.version.0.set(0);
         }
-        match &mut self.set {
-            Some(s) => s.clear(),
-            None => self.map.clear(),
+        match &mut self.storage {
+            Storage::Set(s) => s.clear(),
+            Storage::Table(m) => m.clear(),
+            Storage::Record(_) => self.storage = Storage::default(),
         }
     }
 
     /// Mirrors CPython's `set_merge`; both tables must be sets.
     pub fn merge_set(&mut self, other: &PyDict) {
-        let (Some(me), Some(other)) = (&mut self.set, &other.set) else {
+        let (Storage::Set(me), Storage::Set(other)) = (&mut self.storage, &other.storage) else {
             return;
         };
         if other.live == 0 {
@@ -591,7 +693,7 @@ impl PyDict {
 impl Drop for PyDict {
     fn drop(&mut self) {
         let mask = self.watch.0.get();
-        if mask != 0 && self.set.is_none() {
+        if mask != 0 && !self.is_set() {
             watch::dict_event(
                 mask,
                 self as *const PyDict as usize,

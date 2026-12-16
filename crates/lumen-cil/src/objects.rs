@@ -222,7 +222,12 @@ impl Runtime {
         let r = self.ts.ensure_layout(t);
         self.lift(r)?;
         if self.ts.ty(t).kind == TypeKind::Interface { return self.bad_program(format!("cannot create an instance of the interface {}", self.ts.ty(t).name)) }
-        Ok(Value::Obj(alloc_object(&self.ts.ty(t).mt)))
+        let ty = self.ts.ty(t);
+        let object = alloc_object(&ty.mt);
+        if let Some(method) = ty.obj.finalizer.get() {
+            self.finalizers.register(&object, method);
+        }
+        Ok(Value::Obj(object))
     }
 
     /// A zeroed single-dimensional array of type `arr_t` (an array type) with `len` elements.
@@ -699,6 +704,9 @@ impl Runtime {
         unsafe { std::ptr::copy_nonoverlapping(o.body(), payload(&g).body(), n) };
         // SAFETY: `g` is the only handle to the new object.
         unsafe { payload(&g).retain_refs() };
+        if let Some(method) = self.ts.ty(o.type_id()).obj.finalizer.get() {
+            self.finalizers.register(&g, method);
+        }
         Ok(Value::Obj(g))
     }
 

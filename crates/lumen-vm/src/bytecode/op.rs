@@ -221,8 +221,7 @@ ops! {
     /// Suspend the coroutine yielding `R(A..A+B-1)` (`B == 0`: up to the top); the resume
     /// values land in `R(A..A+C-1)` (`C == 0`: all, setting the top).
     Yield = Abc, None;
-    /// `R(A) = R(aux)`: reads a register beyond the 8-bit operands (frames of more than 256
-    /// registers keep their extra registers out of every other op).
+    /// `R(A) = R(aux)`: reads a register beyond the 8-bit operands.
     MoveFrom = Abc, One;
     /// `R(aux) = R(A)`
     MoveTo = Abc, One;
@@ -249,6 +248,9 @@ ops! {
     MulF64 = Abc, None, SLOW;
     DivF64 = Abc, None, SLOW;
     RemF64 = Abc, None, SLOW;
+    /// Like [`Op::Call`] with a fixed argument count in the auxiliary word.
+    /// B must be zero. The window can extend beyond register 255.
+    CallWide = Abc, One, CALL, SLOW;
 }
 
 /// [`Op::Capture`] kind: the enclosing frame's register.

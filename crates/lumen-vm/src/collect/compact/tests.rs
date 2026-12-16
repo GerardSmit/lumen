@@ -1,0 +1,386 @@
+use super::*;
+use crate::collect::{collect, NoHost};
+use crate::heap::{GcScratch, WeakGc};
+use alloc::boxed::Box;
+use std::cell::Cell;
+
+#[derive(Default)]
+struct Link {
+    scratch: GcScratch,
+    // A boolean marks a counted weak edge.
+    edges: Vec<(bool, Gc<Link>)>,
+    traces: Cell<usize>,
+}
+
+// SAFETY: a bare box with the declared scratch and only counted edges.
+unsafe impl GcPayload for Link {
+    type HandleAlign = ();
+    const SCRATCH_OFFSET: usize = std::mem::offset_of!(Self, scratch);
+
+    fn trace<V: Visitor<Self>>(&self, from: usize, limit: usize, v: &mut V) -> Option<usize> {
+        self.traces.set(self.traces.get() + 1);
+        let end = self.edges.len().min(from.saturating_add(limit));
+        for (weak, target) in &self.edges[from.min(end)..end] {
+            if *weak {
+                v.weak(target);
+            } else {
+                v.strong(target);
+            }
+        }
+        (end < self.edges.len()).then_some(end)
+    }
+
+    fn clear(&mut self) {
+        self.edges.clear();
+    }
+
+    fn sweep_weak(&mut self, mut dead: impl FnMut(&GcBox<Self>) -> bool) {
+        self.edges.retain(|(weak, target)| !weak || !dead(target));
+    }
+}
+
+// SAFETY: every edge above owns a Gc. No external graph or host state.
+unsafe impl Counted for Link {
+    fn trace_bound(&self) -> usize {
+        self.edges.len()
+    }
+}
+
+fn heap() -> Box<Heap<Link>> {
+    // SAFETY: pinned by the Box before allocating.
+    Box::new(unsafe { Heap::new() })
+}
+
+fn cycle(h: &Heap<Link>) -> Gc<Link> {
+    let a = h.alloc_box(Link::default());
+    a.borrow_mut().edges.push((false, a.clone()));
+    a
+}
+
+fn assert_clean(h: &Heap<Link>) {
+    h.for_each_live_gc(|g| {
+        assert!(!g.gc_marked() && !g.gc_in_set());
+        assert_eq!(g.gc_refs(), 0);
+    });
+}
+
+#[test]
+fn weak_self_edge_survives_sweeping_other_targets() {
+    let h = heap();
+    let holder = h.alloc_box(Link::default());
+    let mut gc = Workspace::default();
+    holder.borrow_mut().edges.push((true, holder.clone()));
+    for compact in [false, true] {
+        holder.borrow_mut().edges.push((true, cycle(&h)));
+        let stats = if compact {
+            gc.collect(&h).unwrap()
+        } else {
+            collect(&h, &mut NoHost)
+        };
+        assert_eq!((stats.marked, stats.garbage), (1, 1));
+        let value = holder.borrow();
+        assert_eq!(value.edges.len(), 1);
+        assert!(Gc::ptr_eq(&value.edges[0].1, &holder));
+    }
+    drop(holder);
+    assert_eq!(gc.collect(&h).unwrap().garbage, 1);
+}
+
+#[test]
+fn insufficient_workspace_never_clears_a_partial_graph() {
+    let h = heap();
+    let holder = cycle(&h);
+    holder.borrow_mut().edges.push((true, cycle(&h)));
+    let mut tiny = Workspace::fixed(std::mem::size_of::<Gc<Link>>()).unwrap();
+    let before = Gc::strong_count(&holder);
+    assert_eq!(tiny.collect(&h), Err(WorkspaceError::Full));
+    assert_clean(&h);
+    assert_eq!(Gc::strong_count(&holder), before);
+    assert_eq!(holder.borrow().edges.len(), 2);
+    assert_eq!(h.live_objects(), 2);
+    assert_eq!(tiny.step(&h, usize::MAX), Err(WorkspaceError::Full));
+    assert_clean(&h);
+    assert_eq!(holder.borrow().edges.len(), 2);
+    let mut room = Workspace::fixed(2 * std::mem::size_of::<Gc<Link>>()).unwrap();
+    let capacity = room.capacity_bytes();
+    let stats = room.collect(&h).unwrap();
+    assert_eq!((stats.marked, stats.garbage), (1, 1));
+    assert_eq!(holder.borrow().edges.len(), 1);
+    drop(holder);
+    assert_eq!(room.collect(&h).unwrap().garbage, 1);
+    assert_eq!(room.capacity_bytes(), capacity);
+    assert_eq!(h.live_objects(), 0);
+}
+
+#[test]
+fn work_really_slices_wide_traces_and_does_not_pin_slots() {
+    let h = heap();
+    let holder = h.alloc_box(Link::default());
+    let leaf = h.alloc_box(Link::default());
+    let weak = Gc::downgrade(&leaf);
+    holder.borrow_mut().edges = vec![(false, leaf); TRACE_BATCH * 3];
+    let mut w = Workspace::default();
+    assert!(w.step(&h, 0).unwrap().is_none());
+    assert_eq!(holder.borrow().traces.get(), 0);
+    for calls in 1..=2 {
+        assert!(w.step(&h, 1).unwrap().is_none());
+        assert_eq!(holder.borrow().traces.get(), calls);
+    }
+    holder.borrow_mut().edges.clear();
+    assert!(weak.upgrade().is_none());
+    drop((weak, holder));
+    h.release_unused();
+    assert_eq!(h.chunk_count(), 0);
+    let replacement = cycle(&h);
+    let stats = w.step(&h, usize::MAX).unwrap().unwrap();
+    assert_eq!((stats.marked, stats.garbage), (1, 0));
+    assert_eq!(replacement.borrow().edges.len(), 1);
+    assert_clean(&h);
+    drop(replacement);
+    assert_eq!(w.collect(&h).unwrap().garbage, 1);
+}
+
+#[test]
+fn continuously_growing_holder_cannot_stall_a_pass() {
+    let h = heap();
+    let holder = h.alloc_box(Link::default());
+    let live = cycle(&h);
+    let mut workspace = Workspace::default();
+    let mut complete = false;
+    for _ in 0..64 {
+        holder
+            .borrow_mut()
+            .edges
+            .extend((0..TRACE_BATCH + 1).map(|_| (false, live.clone())));
+        if let Some(stats) = workspace.step(&h, 1).unwrap() {
+            assert_eq!(stats.marked, 2);
+            assert_eq!(stats.garbage, 0);
+            complete = true;
+            break;
+        }
+    }
+    assert!(complete);
+    drop((holder, live));
+    assert_eq!(workspace.collect(&h).unwrap().garbage, 1);
+}
+
+#[test]
+fn panic_does_not_consume_a_fixed_workspace_or_leave_a_hold() {
+    let h = heap();
+    let root = cycle(&h);
+    let bytes = std::mem::size_of::<Gc<Link>>();
+    let mut w = Workspace::fixed(bytes).unwrap();
+    let guard = root.borrow_mut();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.collect(&h)));
+    assert!(result.is_err());
+    drop(guard);
+    assert_eq!(w.capacity_bytes(), bytes);
+    assert_eq!(Gc::strong_count(&root), 2);
+    assert_eq!(w.step(&h, usize::MAX).unwrap().unwrap().marked, 1);
+    assert_clean(&h);
+    drop(root);
+    assert_eq!(w.collect(&h).unwrap().garbage, 1);
+}
+
+#[test]
+fn stale_estimate_cannot_clear_a_new_native_root_or_a_new_store() {
+    for native in [true, false] {
+        let h = heap();
+        let root = h.alloc_box(Link::default());
+        let target = cycle(&h);
+        let watch = Gc::downgrade(&target);
+        drop(target);
+        let mut w = Workspace::default();
+        // Wait until the root has been traced and will be excluded.
+        while !root.gc_in_set() {
+            assert!(w.step(&h, 1).unwrap().is_none());
+        }
+        let mut kept = watch.upgrade();
+        if !native {
+            root.borrow_mut().edges.push((false, kept.take().unwrap()));
+        }
+        let stats = w.step(&h, usize::MAX).unwrap().unwrap();
+        assert_eq!((stats.marked, stats.garbage), (2, 0));
+        assert_eq!(watch.upgrade().unwrap().borrow().edges.len(), 1);
+        assert_clean(&h);
+        drop((root, kept));
+        assert_eq!(w.collect(&h).unwrap().garbage, 1);
+        assert!(watch.upgrade().is_none());
+    }
+}
+
+#[test]
+fn a_full_collection_or_transfer_invalidates_partial_counts() {
+    let a = heap();
+    let b = heap();
+    let kept = cycle(&a);
+    let mut w = Workspace::default();
+    assert_eq!(w.step(&a, 1).unwrap(), None);
+    assert_eq!(kept.gc_refs(), 1);
+    assert_eq!(collect(&a, &mut NoHost).marked, 1);
+    assert_clean(&a);
+    assert_eq!(w.step(&a, 1).unwrap(), None);
+    drop(cycle(&b));
+    assert_eq!(w.step(&b, 1).unwrap(), None);
+    a.absorb(&b);
+    assert_clean(&a);
+    assert_eq!(w.step(&a, usize::MAX).unwrap().unwrap().garbage, 1);
+    drop(kept);
+    assert_eq!(w.collect(&a).unwrap().garbage, 1);
+}
+
+#[test]
+fn a_step_can_collect_with_storage_for_just_the_suspects() {
+    let h = heap();
+    let roots: Vec<_> = (0..100).map(|_| h.alloc_box(Link::default())).collect();
+    drop(cycle(&h));
+    let mut w = Workspace::fixed(std::mem::size_of::<Gc<Link>>()).unwrap();
+    let stats = w.step(&h, usize::MAX).unwrap().unwrap();
+    assert_eq!((stats.marked, stats.garbage), (100, 1));
+    assert_clean(&h);
+    drop(roots);
+    assert_eq!(h.live_objects(), 0);
+}
+
+#[test]
+fn reverse_chain_only_needs_workspace_for_unreachable_boxes() {
+    // Following edges in allocation order alone would mark at most one
+    // extra link per pass. Include a dead cycle and just one spare handle.
+    let h = heap();
+    let slots =
+        (crate::heap::CHUNK_BYTES - crate::heap::SLOTS_OFF) / std::mem::size_of::<GcBox<Link>>();
+    let live = slots + 16;
+    let mut tail = h.alloc_box(Link::default());
+    for _ in 1..live {
+        let next = h.alloc_box(Link::default());
+        next.borrow_mut().edges.push((false, tail));
+        tail = next;
+    }
+    // A trim must not move the partial last chunk before the full one.
+    h.trim(0);
+    drop(cycle(&h));
+    let mut w = Workspace::fixed(std::mem::size_of::<Gc<Link>>()).unwrap();
+    let stats = loop {
+        if let Some(stats) = w.step(&h, 7).unwrap() {
+            break stats;
+        }
+    };
+    assert_eq!((stats.marked, stats.garbage), (live, 1));
+    assert_clean(&h);
+    drop(tail);
+    assert_eq!(h.live_objects(), 0);
+}
+
+#[test]
+fn mutating_graph_preserves_every_current_strong_path() {
+    // Take a snapshot of addresses and strong edges only. Holding any extra
+    // Gc across a poll could mask the very bug this test is looking for.
+    fn reachable(roots: &[Gc<Link>]) -> alloc::collections::BTreeMap<usize, Vec<usize>> {
+        let mut graph = alloc::collections::BTreeMap::new();
+        let mut work = roots.to_vec();
+        while let Some(node) = work.pop() {
+            let key = Gc::as_ptr(&node) as usize;
+            if graph.contains_key(&key) {
+                continue;
+            }
+            let mut edges = Vec::new();
+            for (weak, target) in &node.borrow().edges {
+                if !weak {
+                    edges.push(Gc::as_ptr(target) as usize);
+                    work.push(target.clone());
+                }
+            }
+            graph.insert(key, edges);
+        }
+        graph
+    }
+
+    let h = heap();
+    let mut w = Workspace::default();
+    let mut rng = 537u32;
+    let mut next = || {
+        rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+        (rng >> 8) as usize
+    };
+    let mut roots: Vec<_> = (0..20).map(|_| cycle(&h)).collect();
+    let mut handles: Vec<_> = roots.iter().map(Gc::downgrade).collect();
+    let mut collections = 0;
+    for turn in 0..2048 {
+        let i = next() % roots.len();
+        match next() % 6 {
+            0 => {
+                let fresh = cycle(&h);
+                handles.push(Gc::downgrade(&fresh));
+                roots[i] = fresh;
+            }
+            1 => {
+                if let Some(new_root) = handles[next() % handles.len()].upgrade() {
+                    roots[i] = new_root;
+                }
+            }
+            2 => roots[i].borrow_mut().edges.truncate(next() % 3),
+            3 => h.trim(0),
+            _ => {
+                let other = roots[next() % roots.len()].clone();
+                roots[i].borrow_mut().edges.push((next() % 3 == 0, other));
+            }
+        }
+        let before = reachable(&roots);
+        if w.step(&h, 1 + next() % 16).unwrap().is_some() {
+            assert_clean(&h);
+            collections += 1;
+            handles.retain(|handle| handle.upgrade().is_some());
+        }
+        assert_eq!(reachable(&roots), before, "poll {turn}");
+    }
+    assert!(collections > 20);
+    drop((roots, handles));
+    w.collect(&h).unwrap();
+    assert_eq!(h.live_objects(), 0);
+}
+
+#[test]
+fn deterministic_graphs_match_the_general_collector() {
+    // Compare strong cycles, dead weak entries and survivors on identical graphs.
+    fn run(seed: u32, mode: u8) -> (Stats, Vec<Option<usize>>) {
+        let mut rng = seed;
+        let mut next = || {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            (rng >> 8) as usize
+        };
+        let h = heap();
+        let mut nodes: Vec<_> = (0..80).map(|_| h.alloc_box(Link::default())).collect();
+        let watches: Vec<WeakGc<Link>> = nodes.iter().map(Gc::downgrade).collect();
+        for n in &nodes {
+            for _ in 0..next() % 6 {
+                let edge = (next() % 4 == 0, nodes[next() % nodes.len()].clone());
+                n.borrow_mut().edges.push(edge);
+            }
+        }
+        nodes.truncate(next() % 9);
+        let mut w = Workspace::default();
+        let stats = match mode {
+            0 => collect(&h, &mut NoHost),
+            1 => w.collect(&h).unwrap(),
+            _ => loop {
+                if let Some(stats) = w.step(&h, 1 + next() % 7).unwrap() {
+                    break stats;
+                }
+            },
+        };
+        assert_clean(&h);
+        let result = watches
+            .iter()
+            .map(|g| g.upgrade().map(|g| g.borrow().edges.len()))
+            .collect();
+        drop(nodes);
+        collect(&h, &mut NoHost);
+        assert_eq!(h.live_objects(), 0);
+        (stats, result)
+    }
+    for seed in 0..128 {
+        let reference = run(seed, 0);
+        assert_eq!(run(seed, 1), reference, "full, seed {seed}");
+        assert_eq!(run(seed, 2), reference, "stepped, seed {seed}");
+    }
+}

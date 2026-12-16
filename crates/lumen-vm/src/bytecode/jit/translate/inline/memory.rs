@@ -19,10 +19,6 @@ enum Write {
     Copy { dst: V, offset: i32, src: Option<(V, i32)>, bytes: u8 },
 }
 
-fn scalar(wide: bool) -> MemKind {
-    if wide { MemKind::I64 } else { MemKind::I32 }
-}
-
 impl<L: Lang> Tr<'_, '_, L> {
     /// Fixed-size plans, no branches, no managed stores, no hidden frame state.
     fn memory_target(&self, pc: usize, a: usize, n: usize, c: usize) -> Option<(Rc<Proto<L>>, bool)> {
@@ -123,22 +119,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             match write {
                 Write::Store(p, offset, v, width) => self.store_width(p, offset, v, width),
                 Write::Copy { dst, offset, src, bytes } => {
-                    // Snapshot one copy, not the whole constructor. A later
-                    // copy may read the destination of an earlier one.
-                    let mut chunks = Vec::new();
-                    for i in (0..bytes as i32).step_by(8) {
-                        let wide = bytes as i32 - i >= 8;
-                        let kind = scalar(wide);
-                        let v = match src {
-                            Some((p, off)) => self.fb.load(kind, p, off + i),
-                            None if wide => self.i64c(0),
-                            None => self.i32c(0),
-                        };
-                        chunks.push((kind, v, i));
-                    }
-                    for (kind, v, i) in chunks {
-                        self.fb.store(kind, dst, v, offset + i);
-                    }
+                    self.fb.copy_words(dst, offset, src, bytes);
                 }
             }
         }

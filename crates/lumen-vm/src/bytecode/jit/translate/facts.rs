@@ -206,11 +206,18 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// Load trivial constant `k` into boxed register `r`.
     pub(super) fn load_trivial(&mut self, r: usize, k: usize) {
-        if self.aot {
-            self.copy_boxed(r, Src::Const(k));
-            return;
-        }
         let value: *const u8 = std::ptr::from_ref(&self.p.consts[k]).cast();
+        // Keep relocatable constants in the live pool. Plain numeric bits,
+        // like the existing i64/f64 immediates, are part of the compiled IR
+        // and its fingerprint. They cannot carry a reference or a layout id.
+        if self.aot {
+            // SAFETY: a VmValue starts with its tag.
+            let tag = unsafe { *value };
+            if !L::JIT_FACTS || !matches!(Self::payload_kind(tag), MemKind::F32 | MemKind::I32) {
+                self.copy_boxed(r, Src::Const(k));
+                return;
+            }
+        }
         // SAFETY: a `VmValue` has its tag at byte zero and its payload behind it; all of it is
         // initialized for the kinds read here. The constants outlive the translation.
         let (tag, kind, v) = unsafe {

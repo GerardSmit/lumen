@@ -618,7 +618,7 @@ fn enc_chunk(
         rest_slot,
         virt_base,
         cap_inits,
-        activation_layout: _, // recomputed from cap_inits/env_this/names
+        activation_layout: _, // recomputed from cap_inits/env_this/derived/names
         env_this,
         caches,
         obj_maps,
@@ -633,7 +633,6 @@ fn enc_chunk(
         reflect_args,
         positions,
         inline_cbs: _, // runtime state; rescanned from the ops
-        #[cfg(feature = "compiler")]
         #[cfg(feature = "compiler")]
         shared: _,
     } = chunk;
@@ -823,6 +822,7 @@ fn dec_chunk(
         return Err("bytecode: bad cache count".into());
     }
     let env_this = flags & 2 != 0;
+    let derived = flags & 16 != 0;
     // Runtime state below: built exactly as `compile` builds it.
     let cap_cache_len = names.len();
     let n_switch_tables = ops
@@ -836,7 +836,7 @@ fn dec_chunk(
     if n_switch_tables > ops.len() {
         return Err("bytecode: bad switch table count".into());
     }
-    let activation_layout = activation::ActivationLayout::new(&cap_inits, env_this, &names);
+    let activation_layout = activation::ActivationLayout::new(&cap_inits, env_this, derived, &names);
     Ok(Chunk {
         debug_name: "<precompiled>".into(),
         ops,
@@ -866,11 +866,10 @@ fn dec_chunk(
         cap_caches: vec![Cell::new(NameIc::EMPTY); cap_cache_len],
         cap_pins: RefCell::new(vec![None; cap_cache_len]),
         switch_tables: (0..n_switch_tables).map(|_| OnceCell::new()).collect(),
-        derived: flags & 16 != 0,
+        derived,
         reflect_args: flags & 32 != 0,
         positions,
         inline_cbs: Default::default(),
-        #[cfg(feature = "compiler")]
         #[cfg(feature = "compiler")]
         shared: Default::default(),
     })
@@ -949,7 +948,12 @@ pub(crate) fn encode_unit(funcs: &[Rc<Function>]) -> (Vec<u8>, SectionStats) {
                         stats.chunks += 1;
                         entries.push((i as u32, Some(buf)));
                     }
-                    Err(_) => stats.unserializable += 1,
+                    Err(why) => {
+                        if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() {
+                            eprintln!("[aot] #{} {}: no bytecode image ({why})", i, chunk.debug_name);
+                        }
+                        stats.unserializable += 1;
+                    }
                 }
             }
         }

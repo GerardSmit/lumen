@@ -12,6 +12,10 @@ doctest = false
 [lints]
 workspace = true
 
+[features]
+gc-embedded = ["lumen-vm/gc-embedded"]
+gc-minimal = ["gc-embedded", "lumen-vm/gc-minimal"]
+
 [dependencies]
 lumen-bind = { path = "../lumen-bind" }
 lumen-common = { path = "../lumen-common" }

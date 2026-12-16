@@ -19,6 +19,8 @@
 //!
 //! With no PATH it runs `language/expressions` + `language/statements` (a fast, meaningful slice).
 
+#[cfg(feature = "console")]
+mod console;
 mod frontmatter;
 mod report;
 
@@ -45,8 +47,8 @@ enum Outcome {
     Skip(String),
 }
 
-/// Tests per worker child process. Small keeps the blast radius of a crash tiny AND recycles the
-/// worker often — since lumen has no GC, exiting the process is what reclaims any leaked memory.
+/// Tests per worker child process. Recycle the worker periodically even when it stays
+/// below both soft limits. Native stacks of suspended coroutines can outlive an engine.
 const CHUNK: usize = 40;
 
 /// Max concurrent worker processes. lumen's per-op allocation caps keep each worker bounded (tens
@@ -57,7 +59,7 @@ const MAX_WORKERS: usize = 16;
 /// Hard per-process heap ceiling. macOS does not enforce `ulimit -v` (RLIMIT_AS), so the shell
 /// guard below is a no-op there — this counting allocator is the real backstop. Exceeding it
 /// returns null from `alloc`, which aborts the process (`handle_alloc_error`); the parent records
-/// the worker crash and respawns for the rest of the chunk. 512 MiB is ~10x any legitimate test.
+/// the worker crash and respawns for the rest of the chunk.
 /// Sized from measurement: the heaviest legitimate tests peak ~1 GiB (RegExp Unicode sweeps) to
 /// ~2.4 GiB (regress-610026's two-million-block parse) in a fresh worker.
 const MEM_CAP: usize = 2560 * 1024 * 1024;
@@ -141,6 +143,22 @@ fn main() {
     if argv.get(1).map(|s| s == "--worker").unwrap_or(false) {
         run_worker(&argv);
         return;
+    }
+
+    if argv.get(1).map(String::as_str) == Some("--console-cases") {
+        #[cfg(feature = "console")]
+        match console::export(&argv[2..]) {
+            Ok(()) => return,
+            Err(e) => {
+                eprintln!("cannot prepare console cases: {e}");
+                std::process::exit(2);
+            }
+        }
+        #[cfg(not(feature = "console"))]
+        {
+            eprintln!("build test262-runner with --features console for --console-cases");
+            std::process::exit(2);
+        }
     }
 
     std::panic::set_hook(Box::new(|_| {}));
@@ -450,6 +468,15 @@ fn worker_loop(
 }
 
 fn run_worker(argv: &[String]) {
+    // One file can suspend 25 generators in each of two execution modes.
+    // 50 x 16 MiB fits the remaining address space even just below the
+    // worker's retirement threshold. Leave the driver's own stack intact.
+    #[cfg(target_os = "linux")]
+    {
+        use lumen_os::sched::{install, OsScheduler};
+        static SCHEDULER: OsScheduler = OsScheduler::with_engine_stack_limit(16 << 20);
+        install(&SCHEDULER).expect("install worker stack limit");
+    }
     // Die with the parent: an interrupted orchestrator (Ctrl-C, kill, tool timeout) must not
     // leave workers running — orphans from successive runs stack up and exhaust RAM. When the
     // parent disappears we get reparented (parent id changes), which this watchdog polls for.
@@ -474,6 +501,45 @@ fn run_worker(argv: &[String]) {
         .expect("spawn worker thread")
         .join()
         .expect("worker thread");
+}
+
+/// The heap counter excludes stacks reserved by suspended generators and allocator
+/// arenas. Linux charges both against the worker's address-space ceiling. Retire
+/// between tests while several more threads can still start within a single test.
+/// When procfs is unavailable the heap and hard process limits still apply.
+#[cfg(target_os = "linux")]
+fn address_space_pressure(status: &str) -> bool {
+    status.lines().any(|line| {
+        line.strip_prefix("VmSize:")
+            .and_then(|tail| tail.split_whitespace().next())
+            .and_then(|kib| kib.parse::<u64>().ok())
+            .is_some_and(|kib| kib >= WORKER_AS_LIMIT_KIB / 2)
+    })
+}
+
+fn retire_worker() -> bool {
+    if ALLOC.live() > MEM_SOFT_CAP {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        return address_space_pressure(&status);
+    }
+    false
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn retire_for_reserved_address_space_even_when_rss_is_small() {
+    let threshold = WORKER_AS_LIMIT_KIB / 2;
+    assert!(address_space_pressure(&format!(
+        "VmRSS:\t2000 kB\nVmSize:\t{threshold} kB\n"
+    )));
+    assert!(!address_space_pressure(&format!(
+        "VmPeak: {threshold} kB\nVmSize: {} kB\n",
+        threshold - 1
+    )));
+    assert!(!address_space_pressure("VmSize: unknown"));
 }
 
 fn run_worker_inner(argv: &[String]) {
@@ -504,9 +570,8 @@ fn run_worker_inner(argv: &[String]) {
         // Flush per line so a stack overflow on the NEXT test still leaves this result on disk.
         let _ = writeln!(out, "{idx}\t{kind}\t{reason}");
         let _ = out.flush();
-        // Retire while still healthy once leaked heap accumulates — the parent respawns a fresh
-        // process for the rest of the chunk (this result is already on disk, so progress is made).
-        if ALLOC.live() > MEM_SOFT_CAP {
+        // The parent requeues only the unrecorded suffix on a fresh process.
+        if idx + 1 < hi && retire_worker() {
             std::process::exit(0);
         }
     }
@@ -547,6 +612,12 @@ fn worker_command(
         );
         let mut cmd = std::process::Command::new("/bin/sh");
         cmd.arg("-c").arg(worker_cmd);
+        // Keep glibc's per-thread arenas from exhausting the child's virtual
+        // address space in a single test with many simultaneous coroutines.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+            cmd.env("MALLOC_ARENA_MAX", "2");
+        }
         cmd
     } else {
         let mut cmd = std::process::Command::new(self_exe);

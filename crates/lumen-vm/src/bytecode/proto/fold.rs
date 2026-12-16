@@ -30,6 +30,13 @@ pub struct Fold {
     pub entries: Vec<usize>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Copies {
+    Off,
+    Adjacent,
+    Private,
+}
+
 /// The registers an extension instruction uses ([`Lang::fold_uses`]).
 #[derive(Clone, Copy, Debug)]
 pub struct FoldUses {
@@ -119,7 +126,7 @@ fn writes<L: Lang>(i: &Insn) -> Span {
         Op::LoadNil => Span::Of(a, b + 1),
         Op::Method => Span::Of(a, 2),
         Op::MoveTo => Span::Of(i.aux as usize, 1),
-        Op::Call | Op::Yield | Op::Varargs | Op::ForNPrep | Op::ForNLoop | Op::ForGenPrep | Op::ForGenCall
+        Op::Call | Op::CallWide | Op::Yield | Op::Varargs | Op::ForNPrep | Op::ForNLoop | Op::ForGenPrep | Op::ForGenCall
         | Op::ForGenLoop => Span::From(a),
         _ => Span::Of(a, 1),
     }
@@ -128,8 +135,8 @@ fn writes<L: Lang>(i: &Insn) -> Span {
 /// Whether `i` surely leaves nothing of the old value of `R(r)`.
 fn kills<L: Lang>(i: &Insn, r: usize) -> bool {
     match i.op() {
-        None
-        | Some(
+        None => L::fold_ext_defines(i, r),
+        Some(
             Op::PushHandler | Op::Yield | Op::Varargs | Op::ForNPrep | Op::ForNLoop | Op::ForGenPrep | Op::ForGenCall
             | Op::ForGenLoop,
         ) => false,
@@ -161,7 +168,7 @@ fn reads<L: Lang>(i: &Insn, words: &[u32], r: usize) -> bool {
         Op::JumpIfEq | Op::JumpIfNe | Op::JumpIfLt | Op::JumpIfLe | Op::JumpIfGt | Op::JumpIfGe => {
             r == a || r == (i.aux & 0xff) as usize
         }
-        Op::Call | Op::TailCall => {
+        Op::Call | Op::CallWide | Op::TailCall => {
             (L::CALL_RECEIVER && r + 1 == a) || if b == 0 { r >= a } else { Span::Of(a, b).has(r) }
         }
         Op::Return | Op::Yield => if b == 0 { r >= a } else { Span::Of(a, b - 1).has(r) },
@@ -265,10 +272,17 @@ struct Folder<'a, L: Lang> {
     at: Vec<u32>,
     /// Whether control can arrive at a pc other than from the instruction before it.
     target: Vec<bool>,
+    /// Earlier items can only execute without an installed handler.
+    protected_from: usize,
 }
 
 /// The most instructions looked at to find that nothing reads a register.
 const SEARCH: usize = 64;
+
+struct Catch {
+    entry: usize,
+    slot: usize,
+}
 
 impl<L: Lang> Folder<'_, L> {
     /// Rewrite what computes constants. Returns the items whose values that used, and for the
@@ -284,6 +298,13 @@ impl<L: Lang> Folder<'_, L> {
             }
             let (a, b, c) = (i.a(), i.b(), i.c());
             let Some(op) = i.op() else {
+                if n != 0 && !self.target[pc] {
+                    let prev = &self.items[n - 1].i;
+                    if prev.op().is_some() && prev.a() >= temps && L::fold_ext_idle(&i, prev, known.get(prev.a())) {
+                        self.items[n].act = Act::Drop;
+                        continue;
+                    }
+                }
                 let mut value = None;
                 if let Some(u) = L::fold_uses(&i) {
                     let regs: Vec<usize> =
@@ -409,20 +430,35 @@ impl<L: Lang> Folder<'_, L> {
 
     /// Whether nothing reads what item `n` writes to `R(A)`. `handlers` are the items where
     /// throws continue.
-    fn dead(&self, n: usize, handlers: &[usize]) -> bool {
-        let r = self.items[n].i.a();
-        let mut seen: Vec<usize> = Vec::new();
-        let mut work = handlers.to_vec();
-        work.push(n + 1);
-        while let Some(k) = work.pop() {
+    fn dead(&self, n: usize, handlers: &[Catch]) -> bool {
+        self.dead_after(n, self.items[n].i.a(), handlers)
+    }
+
+    fn dead_after(&self, n: usize, r: usize, handlers: &[Catch]) -> bool {
+        // A single bounded queue serves as both the visited set and the
+        // pending work. Most queries stop within two instructions.
+        // A later PushHandler contributes its own exception edge via
+        // successors. Only handlers already on the stack need seeding.
+        let handlers = if n < self.protected_from { &[][..] } else { handlers };
+        if handlers.len() >= SEARCH {
+            return false;
+        }
+        let mut work = [0usize; SEARCH];
+        // The unwind path stores the exception before the first instruction
+        // of a catch. Only that register loses its incoming value. Normal
+        // edges to the same instruction are still visited independently.
+        work[0] = n + 1;
+        let (mut next, mut end) = (0, 1);
+        for catch in handlers {
+            if catch.slot != r {
+                work[end] = catch.entry;
+                end += 1;
+            }
+        }
+        while next < end {
+            let k = work[next];
+            next += 1;
             let Some(it) = self.items.get(k) else { continue };
-            if seen.contains(&k) {
-                continue;
-            }
-            if seen.len() >= SEARCH {
-                return false;
-            }
-            seen.push(k);
             match it.act {
                 Act::Drop | Act::Nop | Act::Jump(_) => {}
                 Act::Load(_) | Act::K(..) => {
@@ -442,9 +478,186 @@ impl<L: Lang> Folder<'_, L> {
                     }
                 }
             }
-            successors::<L>(it, |pc| work.push(self.at[pc] as usize));
+            let mut overflow = false;
+            successors::<L>(it, |pc| {
+                let target = self.at[pc] as usize;
+                if !work[..end].contains(&target) {
+                    if end == SEARCH {
+                        overflow = true;
+                    } else {
+                        work[end] = target;
+                        end += 1;
+                    }
+                }
+            });
+            if overflow {
+                return false;
+            }
         }
         true
+    }
+
+    /// Store a single result directly where the following move puts it.
+    /// Neither a branch nor a source-line boundary may split the pair.
+    /// These instructions read all their inputs before defining their one
+    /// output, so the destination can also be one of the source registers.
+    fn coalesce_results(&mut self, temps: usize, lines: &[(u32, u32)]) {
+        for n in (1..self.protected_from).rev() {
+            let copy = &self.items[n];
+            if !matches!(copy.act, Act::Keep) || copy.i.op() != Some(Op::Move)
+                || copy.i.b() < temps || self.target[copy.pc]
+            {
+                continue;
+            }
+            let (dst, tmp) = (copy.i.a(), copy.i.b());
+            // A discarded expression (often a method call) can still have
+            // effects. Leave its producer and return convention intact,
+            // removing only the copy to an unobserved temporary.
+            if dst >= temps && self.dead_after(n, dst, &[]) {
+                self.items[n].act = Act::Drop;
+                continue;
+            }
+            let producer = &self.items[n - 1];
+            let i = producer.i;
+            if i.a() != tmp || dst == tmp {
+                continue;
+            }
+            match producer.act {
+                Act::K(..) | Act::Load(_) => {}
+                Act::Keep if matches!(i.op(), Some(
+                    Op::Move | Op::LoadInt | Op::LoadK | Op::LoadKX | Op::GetField | Op::GetIndex
+                    | Op::Neg | Op::Not | Op::Len | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::IDiv
+                    | Op::Mod | Op::Pow | Op::AddK | Op::SubK | Op::MulK | Op::DivK | Op::IDivK
+                    | Op::ModK | Op::PowK | Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge
+                )) => {}
+                _ => continue,
+            }
+            let line = lines.partition_point(|&(pc, _)| pc as usize <= producer.pc);
+            if lines.get(line).is_some_and(|l| l.0 as usize <= copy.pc) || !self.dead_after(n, tmp, &[]) {
+                continue;
+            }
+            self.items[n - 1].i.word = insn::abc(i.opcode(), dst as u8, i.b() as u8, i.c() as u8);
+            self.items[n].act = Act::Drop;
+        }
+    }
+
+    /// Forward a copy into one use, or a pair of uses of a private slot
+    /// (such as the read and write of a compound field update). Walk
+    /// backwards to collapse copy chains. A failed proof restores both
+    /// instructions. Never cross a join, source line, call or control transfer.
+    fn forward_copies(&mut self, temps: usize, handlers: &[Catch], lines: &[(u32, u32)], copies: Copies) {
+        for n in (0..self.items.len()).rev() {
+            let from = &self.items[n];
+            if !matches!(from.act, Act::Keep) || from.i.op() != Some(Op::Move) || from.i.a() < temps {
+                continue;
+            }
+            let (dst, src) = (from.i.a(), from.i.b());
+            let end = lines.partition_point(|&(pc, _)| pc as usize <= from.pc);
+            let stop = lines.get(end).map_or(self.code.len(), |l| l.0 as usize);
+            let private = copies == Copies::Private;
+            // A copy immediately back to the original temporary changes
+            // nothing. Installing a handler preserves every slot on its
+            // normal edge, but the handler itself can be a branch target.
+            if n > 0 && !self.target[from.pc] {
+                let prev = &self.items[n - 1];
+                let prior = if private && n >= 2 && prev.i.op() == Some(Op::PushHandler) && !self.target[prev.pc] {
+                    &self.items[n - 2]
+                } else {
+                    prev
+                };
+                if matches!(prior.act, Act::Keep) && prior.i.op() == Some(Op::Move)
+                    && (prior.i.a(), prior.i.b()) == (src, dst)
+                    && lines[..end].last().is_none_or(|&(pc, _)| pc as usize <= prior.pc)
+                {
+                    self.items[n].act = Act::Drop;
+                    continue;
+                }
+            }
+            let mut pending = None;
+            let window = if private { 12 } else { 6 };
+            for k in n + 1..self.items.len().min(n + 1 + window) {
+                let it = &self.items[k];
+                if self.target[it.pc] || it.pc >= stop {
+                    break;
+                }
+                let i = it.i;
+                let op = match it.act {
+                    Act::Drop | Act::Nop => continue,
+                    Act::Load(_) if i.a() != src && i.a() != dst => continue,
+                    Act::K(op, _) => op,
+                    Act::Keep => match i.op() {
+                        Some(op) if op.reg_type().is_none() => op,
+                        // A load from outside the frame (e.g. a captured
+                        // binding) can sit between a local copy and its
+                        // consumer. Do not cross a hidden read or a branch.
+                        None if private && L::ext_target_aux(&i).is_none() => {
+                            let Some(u) = L::fold_uses(&i) else { break };
+                            let out = u.writes.0 as usize;
+                            if u.reads.iter().all(|&(_, count)| count == 0)
+                                && u.writes.1 == 1 && out >= temps && out != src && out != dst
+                            {
+                                continue;
+                            }
+                            break;
+                        }
+                        _ => break,
+                    },
+                    _ => break,
+                };
+                let (mut a, mut b, mut c) = (i.a(), i.b(), i.c());
+                let mut aux = i.aux;
+                let replace = |r| if r == dst { src } else { r };
+                match op {
+                    Op::Move | Op::GetField | Op::Neg | Op::Not | Op::Len => b = replace(b),
+                    op if takes_k(op) => b = replace(b),
+                    Op::GetIndex | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::IDiv | Op::Mod | Op::Pow
+                    | Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge => {
+                        b = replace(b);
+                        c = replace(c);
+                    }
+                    Op::SetField | Op::SetIndex => {
+                        a = replace(a);
+                        b = replace(b);
+                        if op == Op::SetIndex {
+                            c = replace(c);
+                        }
+                    }
+                    Op::JumpIf | Op::JumpIfNot => a = replace(a),
+                    Op::JumpIfEq | Op::JumpIfNe | Op::JumpIfLt | Op::JumpIfLe | Op::JumpIfGt | Op::JumpIfGe => {
+                        a = replace(a);
+                        // Keep the negation flag and the branch displacement.
+                        aux = (aux & !0xff) | replace((aux & 0xff) as usize) as u32;
+                    }
+                    Op::Return if b == 2 => a = replace(a),
+                    Op::LoadInt | Op::LoadK | Op::LoadKX | Op::LoadNil => {}
+                    _ => break,
+                }
+                if (a, b, c, aux) != (i.a(), i.b(), i.c(), i.aux) {
+                    let overwritten = k < self.protected_from && kills::<L>(&i, dst);
+                    self.items[k].i.word = insn::abc(i.opcode(), a as u8, b as u8, c as u8);
+                    self.items[k].i.aux = aux;
+                    if overwritten || self.dead(n, handlers) {
+                        self.items[n].act = Act::Drop;
+                        pending = None;
+                        break;
+                    }
+                    if !private || pending.is_some() {
+                        self.items[k].i = i;
+                        break;
+                    }
+                    pending = Some((k, i));
+                }
+                let w = writes::<L>(&i);
+                if w.has(dst) || w.has(src) || op.has(flags::JUMP) || op.has(flags::TERM)
+                    || (!private && !matches!(op, Op::Move | Op::LoadInt | Op::LoadK | Op::LoadKX | Op::LoadNil))
+                {
+                    break;
+                }
+            }
+            if let Some((at, i)) = pending {
+                self.items[at].i = i;
+            }
+        }
     }
 
     /// The items that can run.
@@ -464,36 +677,46 @@ impl<L: Lang> Folder<'_, L> {
     /// Drop what cannot run and jumps to what follows them, but leave something of every run of a
     /// source line (`lines`).
     fn prune(&mut self, live: &[bool], lines: &[(u32, u32)]) {
-        for (it, &l) in self.items.iter_mut().zip(live) {
-            if !l {
+        // A forward jump is redundant if its target comes no later
+        // than the next surviving instruction. Many switch arms can
+        // share one exit, so never rescan the suffix of removed jumps.
+        let mut next = self.items.len();
+        for (n, it) in self.items.iter_mut().enumerate().rev() {
+            if !live[n] {
                 it.act = Act::Drop;
+                continue;
             }
-        }
-        let dropped = |items: &[Item<L::Value>]| items.iter().all(|it| matches!(it.act, Act::Drop));
-        for n in (0..self.items.len()).rev() {
-            let it = &self.items[n];
-            let t = match it.act {
+            let target = match it.act {
+                Act::Drop => continue,
                 Act::Jump(t) => Some(t),
                 Act::Keep if matches!(it.i.op(), Some(Op::Jump | Op::JumpX)) => it.i.target(it.pc),
                 _ => None,
             };
-            if let Some(t) = t {
+            if let Some(t) = target {
                 let to = self.at[t] as usize;
-                if to > n && dropped(&self.items[n + 1..to]) {
-                    self.items[n].act = Act::Drop;
+                if n < to && to <= next {
+                    it.act = Act::Drop;
+                    continue;
                 }
             }
+            next = n;
         }
         // Languages rely on nothing branching to pc 0.
-        let first = self.items.iter().position(|it| !matches!(it.act, Act::Drop)).unwrap_or(0);
-        if self.items[1..(first + 1).max(1)].iter().any(|it| self.target[it.pc]) {
+        if next < self.items.len() && self.items[1..next + 1].iter().any(|it| self.target[it.pc]) {
             self.items[0].act = Act::Nop;
         }
+        // Source runs and items both follow bytecode order.
+        let mut last = 0;
         for (k, &(start, _)) in lines.iter().enumerate() {
             let end = lines.get(k + 1).map_or(self.code.len(), |l| l.0 as usize);
-            let first = self.items.partition_point(|it| it.pc < start as usize);
-            let last = self.items.partition_point(|it| it.pc < end);
-            if first < last && dropped(&self.items[first..last]) {
+            while last < self.items.len() && self.items[last].pc < start as usize {
+                last += 1;
+            }
+            let first = last;
+            while last < self.items.len() && self.items[last].pc < end {
+                last += 1;
+            }
+            if self.items[first..last].iter().all(|it| matches!(it.act, Act::Drop)) {
                 if let Some(n) = (first..last).find(|&n| live[n]) {
                     self.items[n].act = Act::Nop;
                 }
@@ -535,9 +758,13 @@ impl<L: Lang> Folder<'_, L> {
                     code.push(insn::ad(op as u8, 0, i16::try_from(d).ok()?));
                 }
                 Act::Keep => {
-                    code.extend_from_slice(&self.code[it.pc..it.pc + it.len]);
+                    code.push(it.i.word);
+                    code.extend_from_slice(&self.code[it.pc + 1..it.pc + it.len]);
                     if let Some(t) = it.i.target(it.pc) {
                         code[pc] = branch(&it.i, moved.to(t) as i64 - (pc + it.i.len as usize) as i64)?;
+                        if it.len > 1 {
+                            code[pc + 1] = it.i.aux;
+                        }
                     } else if let Some(k) = it.i.is_ext().then(|| L::ext_target_aux(&it.i)).flatten() {
                         code[pc + k] = moved.to(code[pc + k] as usize) as u32;
                     }
@@ -568,7 +795,7 @@ impl<L: Lang> Folder<'_, L> {
 }
 
 /// Branch `i` with offset `d`.
-fn branch(i: &Insn, d: i64) -> Option<u32> {
+pub(super) fn branch(i: &Insn, d: i64) -> Option<u32> {
     let op = i.op()?;
     Some(match op {
         Op::LoadBool => insn::abc(op as u8, i.a() as u8, i.b() as u8, u8::try_from(d).ok()?),
@@ -580,13 +807,33 @@ fn branch(i: &Insn, d: i64) -> Option<u32> {
 impl<L: Lang> Builder<L> {
     /// Fold constants when the prototype is built (see [`Fold`]).
     pub fn fold(&mut self, f: Fold) -> &mut Self {
-        self.fold = Some(f);
+        self.fold = Some((f, Copies::Off));
+        self
+    }
+
+    /// Also forward single-use copies straight into core instructions. The
+    /// front end guarantees that a register cannot change externally across
+    /// adjacent copies and constant loads on the same source line, and that
+    /// temporaries have no observable lifetime outside their explicit uses.
+    pub fn fold_with_copies(&mut self, f: Fold) -> &mut Self {
+        self.fold = Some((f, Copies::Adjacent));
+        self
+    }
+
+    /// Like [`Self::fold_with_copies`], but also forward across arithmetic
+    /// and field reads and into two uses. The frontend guarantees that even
+    /// a user-defined getter or conversion cannot write this frame's slots
+    /// except through the instruction's explicit destinations. For an
+    /// extension reporting only an output via [`Lang::fold_uses`], that
+    /// output must be its only write, including to a local.
+    pub fn fold_with_private_locals(&mut self, f: Fold) -> &mut Self {
+        self.fold = Some((f, Copies::Private));
         self
     }
 
     /// Whether some operation could have a constant operand to fold: an overestimate, so that
     /// other code costs one walk.
-    fn foldable(&self, temps: usize) -> bool {
+    fn foldable(&self, temps: usize, copies: bool) -> bool {
         // A register once loaded keeps its mark: it may hold the constant on another path.
         let mut loaded = [false; 256];
         let mut pc = 0;
@@ -612,7 +859,7 @@ impl<L: Lang> Builder<L> {
                 }
                 Op::Move => {
                     loaded[a] |= a >= temps && loaded[b];
-                    false
+                    copies && (a >= temps || b >= temps)
                 }
                 Op::JumpIf | Op::JumpIfNot => loaded[a],
                 Op::JumpIfEq | Op::JumpIfNe | Op::JumpIfLt | Op::JumpIfLe | Op::JumpIfGt | Op::JumpIfGe => {
@@ -635,14 +882,14 @@ impl<L: Lang> Builder<L> {
 
     /// Run the pass. Code it cannot follow stays as it is, for the verifier to judge.
     pub(super) fn run_fold(&mut self, data: &mut L::ProtoData) {
-        let Some(f) = self.fold.take() else { return };
+        let Some((f, copies)) = self.fold.take() else { return };
         let consts = self.consts.len();
-        if self.foldable(f.temps) && self.fold_with(&f, data).is_none() {
+        if self.foldable(f.temps, copies != Copies::Off) && self.fold_with(&f, data, copies).is_none() {
             self.consts.truncate(consts);
         }
     }
 
-    fn fold_with(&mut self, f: &Fold, data: &mut L::ProtoData) -> Option<()> {
+    fn fold_with(&mut self, f: &Fold, data: &mut L::ProtoData, copies: Copies) -> Option<()> {
         let n = self.code.len();
         let mut items = Vec::new();
         let mut at = vec![u32::MAX; n + 1];
@@ -675,7 +922,8 @@ impl<L: Lang> Builder<L> {
         for &e in &f.entries {
             arrive(e)?;
         }
-        for it in &items {
+        let mut protected_from = items.len();
+        for (index, it) in items.iter().enumerate() {
             match it.i.op() {
                 None => {
                     if let Some(t) = ext_target::<L>(&it.i) {
@@ -686,18 +934,31 @@ impl<L: Lang> Builder<L> {
                 Some(op) if op.has(flags::JUMP) => {
                     let to = arrive(it.i.target(it.pc)?)?;
                     if op == Op::PushHandler {
-                        handlers.push(to);
+                        protected_from = protected_from.min(index);
+                        handlers.push(Catch { entry: to, slot: it.i.a() });
                     }
                 }
                 _ => {}
             }
         }
 
-        let mut w = Folder::<L> { code: &self.code, consts: &mut self.consts, items, at, target };
-        let (mut used, moves) = w.rewrite(f.temps);
-        if w.items.iter().all(|it| matches!(it.act, Act::Keep)) {
-            return None;
+        // A catch late in a function need not disable folding in an
+        // earlier loop. Include every side entry and close the suffix
+        // under backwards edges. Scanning in reverse visits newly added
+        // items too, even when several jumps lead back into the prefix.
+        if !handlers.is_empty() {
+            for &pc in &f.entries {
+                protected_from = protected_from.min(at[pc] as usize);
+            }
+            for (index, it) in items.iter().enumerate().rev() {
+                if index < protected_from {
+                    break;
+                }
+                successors::<L>(it, |pc| protected_from = protected_from.min(at[pc] as usize));
+            }
         }
+        let mut w = Folder::<L> { code: &self.code, consts: &mut self.consts, items, at, target, protected_from };
+        let (mut used, moves) = w.rewrite(f.temps);
         // The last first: a load that is gone reads nothing.
         while let Some(n) = used.pop() {
             if matches!(w.items[n].act, Act::Drop) || !w.dead(n, &handlers) {
@@ -708,27 +969,39 @@ impl<L: Lang> Builder<L> {
                 used.push(moves[m].1);
             }
         }
+        if copies != Copies::Off {
+            w.forward_copies(f.temps, &handlers, &self.lines, copies);
+            w.coalesce_results(f.temps, &self.lines);
+        }
+        if w.items.iter().all(|it| matches!(it.act, Act::Keep)) {
+            return None;
+        }
         let live = w.reachable(&f.entries);
         w.prune(&live, &self.lines);
         let (code, moved) = w.emit()?;
 
         self.code = code;
+        self.remap_lines(&moved.to);
+        L::fold_moved(data, &moved);
+        Some(())
+    }
+
+    pub(super) fn remap_lines(&mut self, to: &[u32]) {
+        let n = to.len() - 1;
         let mut lines: Vec<(u32, u32)> = Vec::with_capacity(self.lines.len());
         for &(pc, line) in &self.lines {
-            let pc = moved.to((pc as usize).min(n)) as u32;
+            let pc = to[(pc as usize).min(n)];
             if lines.last().is_some_and(|l| l.0 == pc) {
                 lines.pop();
             }
-            if (pc as usize) < moved.new_len() && lines.last().is_none_or(|l| l.1 != line) {
+            if pc < to[n] && lines.last().is_none_or(|l| l.1 != line) {
                 lines.push((pc, line));
             }
         }
         self.lines = lines;
         for l in &mut self.locals {
-            l.start = moved.to((l.start as usize).min(n)) as u32;
-            l.end = moved.to((l.end as usize).min(n)) as u32;
+            l.start = to[(l.start as usize).min(n)];
+            l.end = to[(l.end as usize).min(n)];
         }
-        L::fold_moved(data, &moved);
-        Some(())
     }
 }

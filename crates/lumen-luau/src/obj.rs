@@ -7,6 +7,7 @@ use crate::runtime::Runtime;
 use crate::table::{Table, WEAK_KEYS, WEAK_VALUES};
 use crate::value::Value;
 use lumen_common::buffer::ByteStore;
+use lumen_vm::collect::compact::Counted;
 use lumen_vm::collect::{collect, CollectHost, Stats};
 use lumen_vm::heap::{Gc, GcBox, GcPayload, GcScratch, Heap, Ref, RefMut, Visitor};
 use lumen_vm::bytecode::{Closure as VmClosure, Thread as VmThread};
@@ -154,6 +155,17 @@ fn val<V: Visitor<Obj>>(x: &Value, v: &mut V) {
     }
 }
 
+// Skip by position in slices, including a thread's disjoint stacks. A
+// resumed position can be beyond the end if the mutator shrank the object.
+fn trace_values<'a>(
+    values: impl Iterator<Item = &'a Value>,
+    from: usize,
+    limit: usize,
+    v: &mut impl Visitor<Obj>,
+) -> Option<usize> {
+    lumen_vm::collect::trace_slice(values, from, limit, |x| val(x, v))
+}
+
 // SAFETY: `scratch` is a `GcScratch` field; the default single slot class is used.
 unsafe impl GcPayload for Obj {
     type HandleAlign = lumen_vm::heap::Align8;
@@ -161,50 +173,57 @@ unsafe impl GcPayload for Obj {
 
     fn trace<V: Visitor<Self>>(&self, from: usize, limit: usize, v: &mut V) -> Option<usize> {
         match &self.kind {
-            ObjKind::Table(t) => return t.trace(from, limit, v),
+            ObjKind::Table(t) => t.trace(from, limit, v),
             ObjKind::Closure(c) => {
-                c.cl.upvals.iter().for_each(|u| val(u, v));
-                if let Some(e) = &c.env {
-                    v.strong(e);
+                if from == 0 {
+                    if let Some(e) = &c.env {
+                        v.strong(e);
+                    }
                 }
+                trace_values(c.cl.upvals.iter(), from, limit, v)
             }
-            ObjKind::Native(n) => n.upvals.iter().for_each(|x| val(x, v)),
+            ObjKind::Native(n) => trace_values(n.upvals.iter(), from, limit, v),
             ObjKind::Userdata(u) => {
                 if let Some(m) = &u.meta {
                     v.strong(m);
                 }
+                None
             }
             ObjKind::Thread(t) => {
-                val(&t.func, v);
-                if let Some(e) = &t.err {
-                    val(e, v);
-                }
-                for f in &t.finalizers {
-                    val(f, v);
-                }
-                for (f, _) in &t.dead_frames {
-                    val(f, v);
-                }
-                if let Some(fin) = &t.finishing {
-                    for x in fin.args.iter().chain(&fin.left).chain(&fin.result) {
-                        val(x, v);
+                if from == 0 {
+                    val(&t.func, v);
+                    if let Some(e) = &t.err {
+                        val(e, v);
                     }
                 }
-            }
-            ObjKind::Buffer(_) => {}
-            ObjKind::Upval(u) => val(&u.value, v),
-            ObjKind::Class(c) => {
-                for g in c.sup.iter().chain(&c.meta).chain(&c.inst_meta) {
-                    v.strong(g);
+                let frames = t.finalizers.iter().chain(t.dead_frames.iter().map(|(f, _)| f));
+                if let Some(fin) = &t.finishing {
+                    let values = frames.chain(&fin.args).chain(&fin.left).chain(&fin.result);
+                    trace_values(values, from, limit, v)
+                } else {
+                    trace_values(frames, from, limit, v)
                 }
-                c.statics.iter().for_each(|x| val(x, v));
+            }
+            ObjKind::Buffer(_) => None,
+            ObjKind::Upval(u) => {
+                val(&u.value, v);
+                None
+            }
+            ObjKind::Class(c) => {
+                if from == 0 {
+                    for g in c.sup.iter().chain(&c.meta).chain(&c.inst_meta) {
+                        v.strong(g);
+                    }
+                }
+                trace_values(c.statics.iter(), from, limit, v)
             }
             ObjKind::Object(o) => {
-                v.strong(&o.class);
-                o.members.iter().for_each(|x| val(x, v));
+                if from == 0 {
+                    v.strong(&o.class);
+                }
+                trace_values(o.members.iter(), from, limit, v)
             }
         }
-        None
     }
 
     fn clear(&mut self) {
@@ -387,23 +406,53 @@ fn mode_of(meta: &Gc<Obj>) -> u8 {
     }
 }
 
+// SAFETY: Obj and Table report counted strong and weak edges only. Suspended
+// stacks and native state keep ordinary counted roots. Table positions are
+// clamped to the current lengths on every trace, even after a resize.
+unsafe impl Counted for Obj {
+    fn trace_bound(&self) -> usize {
+        match &self.kind {
+            ObjKind::Table(t) => t.array_len() + t.hash_len(),
+            ObjKind::Closure(c) => c.cl.upvals.len(),
+            ObjKind::Native(n) => n.upvals.len(),
+            ObjKind::Thread(t) => {
+                t.finalizers.len() + t.dead_frames.len() + t.finishing.as_ref().map_or(0, |f| {
+                    f.args.len() + f.left.len() + f.result.len()
+                })
+            }
+            ObjKind::Class(c) => c.statics.len(),
+            ObjKind::Object(o) => o.members.len(),
+            ObjKind::Buffer(_) | ObjKind::Upval(_) | ObjKind::Userdata(_) => 0,
+        }
+    }
+
+    fn prepare(node: &Gc<Obj>) {
+        let mode = {
+            let obj = node.borrow();
+            let ObjKind::Table(t) = &obj.kind else { return };
+            let mode = t.meta.as_ref().map_or(0, mode_of);
+            if t.mode == mode {
+                return;
+            }
+            mode
+        };
+        // The table can be its own metatable. Release both shared borrows first.
+        table_mut(node).mode = mode;
+    }
+}
+
+impl lumen_vm::collect::compact::ThreadHeap for Obj {
+    fn with_heap<R>(f: impl FnOnce(&Heap<Self>) -> R) -> R {
+        LuauHeap::with(|s| f(&s.heap))
+    }
+}
+
 /// Run the shared cycle collector over the current thread's heap. Weak tables (`__mode`) drop
 /// entries whose key or value was collected; as in Luau, the values of a weak-keyed table are
 /// strong (no ephemerons).
 pub fn collect_garbage() -> Stats {
     LuauHeap::with(|s| {
-        s.heap.for_each_live_gc(|g| {
-            let meta = match &g.borrow().kind {
-                ObjKind::Table(t) => Some(t.meta.clone()),
-                _ => None,
-            };
-            if let Some(meta) = meta {
-                let mode = meta.as_ref().map_or(0, mode_of);
-                if let ObjKind::Table(t) = &mut g.borrow_mut().kind {
-                    t.mode = mode;
-                }
-            }
-        });
+        s.heap.for_each_live_gc(Obj::prepare);
         let mut host = LuauCollect::default();
         collect(&s.heap, &mut host)
     })

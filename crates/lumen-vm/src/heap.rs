@@ -1,7 +1,7 @@
 //! The object heap every language allocates its objects in: refcounted boxes ([`GcBox`]) in
 //! size-aligned slab chunks ([`Heap`]), counted handles ([`Gc`]), weak handles ([`WeakGc`]),
 //! `RefCell`-style borrows whose flag lives in the box header ([`Ref`] / [`RefMut`]), bounded
-//! deferred drop, heap counters and the per-thread binding of a heap ([`thread_state!`]).
+//! deferred drop, heap counters and the hosted thread binding (`thread_state!`).
 //!
 //! A language supplies one payload type `T` per heap and implements [`GcPayload`] for it: how
 //! the collector traces and clears it, which slot classes (inline tails) its boxes come in,
@@ -13,13 +13,52 @@
 //! reaches its maximum never changes again (the object becomes immortal rather than freed under
 //! a live handle).
 
-use std::cell::{Cell, RefCell, UnsafeCell};
-use std::ptr::NonNull;
-use std::sync::atomic::Ordering::Relaxed;
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize};
-use std::sync::Arc;
+#[cfg(not(feature = "runtime"))]
+use alloc::rc::Rc as Shared;
+#[cfg(feature = "runtime")]
+use alloc::sync::Arc as Shared;
+use alloc::vec::Vec;
+#[cfg(feature = "runtime")]
+use core::cell::RefCell;
+use core::cell::{Cell, UnsafeCell};
+use core::ptr::NonNull;
+#[cfg(feature = "runtime")]
+use core::sync::atomic::Ordering::Relaxed;
+#[cfg(feature = "runtime")]
+use core::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize};
 
+#[cfg(not(feature = "runtime"))]
+mod single;
 mod slab;
+#[cfg(not(feature = "runtime"))]
+use single::drop_slow;
+pub(crate) use slab::Cursor;
+
+/// Build-time heap policy. A handle finds its slab by masking its address, including
+/// during destruction when there need not be a current heap. All heaps in a binary
+/// therefore use the same chunk geometry. The object and value ABIs never change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Profile {
+    Standard,
+    Embedded,
+    Minimal,
+}
+
+pub const PROFILE: Profile = if cfg!(feature = "gc-minimal") {
+    Profile::Minimal
+} else if cfg!(feature = "gc-embedded") || !cfg!(feature = "runtime") {
+    Profile::Embedded
+} else {
+    Profile::Standard
+};
+
+/// Minimum allocation debt before polling for a cycle collection in a simple host.
+/// This is a scheduling parameter, not a memory cap.
+pub const MIN_GC_DEBT: usize = match PROFILE {
+    Profile::Standard => 4 << 20,
+    Profile::Embedded => 256 << 10,
+    Profile::Minimal => 32 << 10,
+};
 
 pub use slab::{granule as release_granule, CHUNK_BYTES, MAX_CLASSES, SLOTS_OFF};
 
@@ -41,9 +80,15 @@ const BORROW_MAX: u16 = BORROW_MUT - 1;
 const GC_MARK: u32 = 1 << 31;
 /// Set on the members of the candidate set of a set collection.
 const GC_IN_SET: u32 = 1 << 30;
+/// In small heaps a marked box can wait in its slot when the mark stack fills.
+const GC_DEFERRED: u32 = match PROFILE {
+    Profile::Standard => 0,
+    Profile::Embedded | Profile::Minimal => 1 << 29,
+};
+pub(crate) const MAX_GC_INDEX: usize = (!(GC_MARK | GC_IN_SET | GC_DEFERRED)) as usize;
 
-/// The collector's per-object scratch word: the internal-reference count (low bits) and the
-/// mark bit while a collection runs; stale between collections (each one leaves it zero).
+/// The collector's per-object scratch word. A collection can span several safe points.
+/// The low bits hold an internal-reference count or a link into a compact work list.
 ///
 /// Only the collector reads or writes it. It lives inside the payload, at
 /// [`GcPayload::SCRATCH_OFFSET`], so it can use the payload's padding: the header is the
@@ -98,10 +143,10 @@ pub unsafe trait GcPayload: Sized + 'static {
     /// larger than `size_of::<GcBox<Self>>()` gives its boxes an inline tail the payload
     /// manages itself (JS keeps small objects' properties and elements there). Class 0 is
     /// conventionally the bare box.
-    const SLOT_SIZES: &'static [usize] = &[std::mem::size_of::<GcBox<Self>>()];
+    const SLOT_SIZES: &'static [usize] = &[core::mem::size_of::<GcBox<Self>>()];
     /// Alignment every slot start satisfies (at least `GcBox<Self>`'s; more for a tail that
     /// needs it).
-    const SLOT_ALIGN: usize = std::mem::align_of::<GcBox<Self>>();
+    const SLOT_ALIGN: usize = core::mem::align_of::<GcBox<Self>>();
     /// Whether [`GcPayload::last_but_one`] is implemented (`Gc`'s drop tests [`WEAK_FLAG`] only
     /// then).
     const LAST_BUT_ONE: bool = false;
@@ -132,8 +177,12 @@ pub unsafe trait GcPayload: Sized + 'static {
     /// How the collector sweeps a reachable weak holder: [`GcPayload::sweep_weak`] under a
     /// mutable borrow (overridden like [`GcPayload::clear_box`]).
     #[inline]
-    fn sweep_weak_box(this: &GcBox<Self>, is_garbage: impl FnMut(&GcBox<Self>) -> bool) {
-        this.borrow_mut().sweep_weak(is_garbage);
+    fn sweep_weak_box(this: &GcBox<Self>, mut is_garbage: impl FnMut(&GcBox<Self>) -> bool) {
+        // Only reachable holders are swept. A self-edge therefore survives.
+        // Reading its mark through another handle would alias the exclusive
+        // payload reference passed to sweep_weak, including its scratch word.
+        this.borrow_mut()
+            .sweep_weak(|target| !core::ptr::eq(this, target) && is_garbage(target));
     }
 
     /// Fast teardown of a dying payload in its box. Returns `false`, touching nothing, to fall
@@ -188,14 +237,14 @@ pub type ObjCell<T> = GcBox<T>;
 
 impl<T> GcBox<T> {
     /// Byte offset from a handle word (the box address) to the payload.
-    pub const VALUE_OFFSET: usize = std::mem::offset_of!(GcBox<T>, value);
+    pub const VALUE_OFFSET: usize = core::mem::offset_of!(GcBox<T>, value);
     /// Byte offset of the strong count (a `u32`; the JIT's inline retain / release).
-    pub const STRONG_OFFSET: usize = std::mem::offset_of!(GcBox<T>, strong);
+    pub const STRONG_OFFSET: usize = core::mem::offset_of!(GcBox<T>, strong);
     /// Byte offset of the weak word (a `u16` with [`WEAK_FLAG`]).
-    pub const WEAK_OFFSET: usize = std::mem::offset_of!(GcBox<T>, weak);
+    pub const WEAK_OFFSET: usize = core::mem::offset_of!(GcBox<T>, weak);
     /// Byte offset of the borrow state (a `u16`: 0 free, [`BORROW_MUT`] mutably borrowed, else
     /// the number of shared borrows).
-    pub const BORROW_OFFSET: usize = std::mem::offset_of!(GcBox<T>, borrow);
+    pub const BORROW_OFFSET: usize = core::mem::offset_of!(GcBox<T>, borrow);
 
     /// A box holding one strong reference (and the strong owners' implicit weak one), to be
     /// written into a slot from [`Heap::alloc`].
@@ -294,13 +343,16 @@ impl<T: GcPayload> GcBox<T> {
     #[inline(always)]
     fn gc_scratch(&self) -> &Cell<u32> {
         const {
-            assert!(T::SCRATCH_OFFSET % std::mem::align_of::<GcScratch>() == 0);
+            assert!(T::SCRATCH_OFFSET % core::mem::align_of::<GcScratch>() == 0);
             assert!(
-                T::SCRATCH_OFFSET + std::mem::size_of::<GcScratch>() <= std::mem::size_of::<T>()
+                T::SCRATCH_OFFSET + core::mem::size_of::<GcScratch>() <= core::mem::size_of::<T>()
             );
         };
-        // SAFETY: only the scratch cell is referenced, never the rest of the payload, so this
-        // is valid whatever borrow state the payload is in.
+        if self.borrow.get() == BORROW_MUT {
+            borrow_panic();
+        }
+        // SAFETY: the payload has no exclusive borrow and the payload
+        // implementation guarantees a scratch cell at this offset.
         unsafe {
             &*self
                 .value
@@ -320,10 +372,25 @@ impl<T: GcPayload> GcBox<T> {
         let c = self.gc_scratch();
         c.set(c.get() | GC_MARK);
     }
+    #[inline]
+    pub(crate) fn gc_defer_mark(&self) {
+        debug_assert_ne!(GC_DEFERRED, 0);
+        let c = self.gc_scratch();
+        c.set(c.get() | GC_MARK | GC_DEFERRED);
+    }
+    #[inline]
+    pub(crate) fn gc_take_deferred(&self) -> bool {
+        let c = self.gc_scratch();
+        if c.get() & GC_DEFERRED == 0 {
+            return false;
+        }
+        c.set(c.get() & !GC_DEFERRED);
+        true
+    }
     /// References from other heap nodes counted by the running collection.
     #[inline]
     pub fn gc_refs(&self) -> u32 {
-        self.gc_scratch().get() & !(GC_MARK | GC_IN_SET)
+        self.gc_scratch().get() & MAX_GC_INDEX as u32
     }
     /// Whether the running collection is over an explicit set
     /// ([`collect_set`](crate::collect::collect_set)) that holds this box.
@@ -338,7 +405,19 @@ impl<T: GcPayload> GcBox<T> {
     #[inline]
     pub(crate) fn gc_add_ref(&self) {
         let c = self.gc_scratch();
-        c.set(c.get() + 1);
+        // A saturated count is a lower bound, which can only keep extra roots.
+        // Never carry into the set or mark bits.
+        if self.gc_refs() < MAX_GC_INDEX as u32 {
+            c.set(c.get() + 1);
+        }
+    }
+    /// Reuse the count after the root test. The compact collector stores a
+    /// one-based work list index here, then a weak-holder flag after tracing.
+    #[inline]
+    pub(crate) fn gc_set_index(&self, index: usize, marked: bool) {
+        debug_assert!(index <= MAX_GC_INDEX);
+        let mark_bit = if marked { GC_MARK } else { 0 };
+        self.gc_scratch().set(GC_IN_SET | mark_bit | index as u32);
     }
     #[inline]
     pub(crate) fn gc_reset(&self) {
@@ -371,7 +450,7 @@ pub struct Ref<'a, T>(&'a GcBox<T>);
 /// A mutable borrow of a payload, released on drop.
 pub struct RefMut<'a, T>(&'a GcBox<T>);
 
-impl<T> std::ops::Deref for Ref<'_, T> {
+impl<T> core::ops::Deref for Ref<'_, T> {
     type Target = T;
     #[inline(always)]
     fn deref(&self) -> &T {
@@ -384,14 +463,14 @@ impl<T> Drop for Ref<'_, T> {
         self.0.borrow.set(self.0.borrow.get() - 1);
     }
 }
-impl<T> std::ops::Deref for RefMut<'_, T> {
+impl<T> core::ops::Deref for RefMut<'_, T> {
     type Target = T;
     #[inline(always)]
     fn deref(&self) -> &T {
         unsafe { &*self.0.value.get() }
     }
 }
-impl<T> std::ops::DerefMut for RefMut<'_, T> {
+impl<T> core::ops::DerefMut for RefMut<'_, T> {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut T {
         unsafe { &mut *self.0.value.get() }
@@ -458,7 +537,7 @@ impl<T: GcPayload> Gc<T> {
     #[inline]
     pub fn into_raw(this: Gc<T>) -> *const GcBox<T> {
         let p = Gc::as_ptr(&this);
-        std::mem::forget(this);
+        core::mem::forget(this);
         p
     }
     /// # Safety
@@ -527,7 +606,7 @@ unsafe fn drop_last<T: GcPayload>(p: NonNull<GcBox<T>>) {
     }
 }
 
-impl<T: GcPayload> std::ops::Deref for Gc<T> {
+impl<T: GcPayload> core::ops::Deref for Gc<T> {
     type Target = GcBox<T>;
     #[inline]
     fn deref(&self) -> &GcBox<T> {
@@ -538,11 +617,18 @@ impl<T: GcPayload> std::ops::Deref for Gc<T> {
 /// Nesting of [`drop_slow`] beyond which a dying object's teardown is queued rather than run in
 /// place, so freeing a deeply nested structure (`a = [a]` a million times) takes bounded native
 /// stack.
-const DROP_NEST: u32 = 64;
+#[cfg(feature = "runtime")]
+const DROP_NEST: u32 = match PROFILE {
+    Profile::Standard => 64,
+    Profile::Embedded => 16,
+    Profile::Minimal => 4,
+};
 
 /// A queued teardown: the box and its payload type's [`drop_box`].
+#[cfg(feature = "runtime")]
 type PendingDrop = (NonNull<u8>, unsafe fn(NonNull<u8>));
 
+#[cfg(feature = "runtime")]
 thread_local! {
     static DROP_DEPTH: Cell<u32> = const { Cell::new(0) };
     /// Whether `DROP_PENDING` may be non-empty, so the outermost drop skips the queue (a
@@ -552,6 +638,7 @@ thread_local! {
 }
 
 #[inline(always)]
+#[cfg(feature = "runtime")]
 unsafe fn drop_slow<T: GcPayload>(p: NonNull<GcBox<T>>) {
     let depth = DROP_DEPTH.get();
     // During thread teardown the queue may be gone: fall back to dropping in place.
@@ -578,6 +665,7 @@ unsafe fn drop_slow<T: GcPayload>(p: NonNull<GcBox<T>>) {
     DROP_DEPTH.set(depth);
 }
 
+#[cfg(feature = "runtime")]
 unsafe fn drop_box_erased<T: GcPayload>(p: NonNull<u8>) {
     drop_box::<T>(p.cast());
 }
@@ -587,7 +675,7 @@ unsafe fn drop_box<T: GcPayload>(p: NonNull<GcBox<T>>) {
     slab::note_dead(p.as_ptr());
     let value = (*p.as_ptr()).value.get();
     if !T::drop_in_box(value) {
-        std::ptr::drop_in_place(value);
+        core::ptr::drop_in_place(value);
     }
     // Release the strong owners' implicit weak reference. The payload flag lives in the weak
     // word; clearing it here lets the count reach zero (the slot's free mark).
@@ -617,7 +705,7 @@ fn weak_bump<T>(b: &GcBox<T>) {
 }
 
 /// A non-owning [`Gc`]: upgrades while the object is alive. `WeakGc::new()` holds a dangling
-/// sentinel (never dereferenced), as `std::rc::Weak::new` does.
+/// sentinel (never dereferenced), as `alloc::rc::Weak::new` does.
 #[repr(transparent)]
 pub struct WeakGc<T: GcPayload>(NonNull<GcBox<T>>);
 
@@ -626,11 +714,12 @@ const WEAK_DANGLING: usize = usize::MAX;
 impl<T: GcPayload> WeakGc<T> {
     #[inline]
     pub fn new() -> WeakGc<T> {
-        WeakGc(unsafe { NonNull::new_unchecked(WEAK_DANGLING as *mut GcBox<T>) })
+        let sentinel = core::ptr::without_provenance_mut(WEAK_DANGLING);
+        WeakGc(NonNull::new(sentinel).unwrap())
     }
     #[inline]
     fn inner(&self) -> Option<&GcBox<T>> {
-        if self.0.as_ptr() as usize == WEAK_DANGLING {
+        if self.0.as_ptr().addr() == WEAK_DANGLING {
             None
         } else {
             Some(unsafe { self.0.as_ref() })
@@ -693,8 +782,14 @@ impl<T: GcPayload> Default for WeakGc<T> {
 /// The live-object count of one heap. Only the thread currently running on the heap writes it,
 /// so a relaxed load and store (no read-modify-write) keep the allocation path as cheap as a
 /// plain cell while another thread may read it.
+#[cfg(feature = "runtime")]
 pub struct LiveCount(AtomicI64);
 
+/// A standalone heap has one owner and no cross-thread readers.
+#[cfg(not(feature = "runtime"))]
+pub type LiveCount = Cell<i64>;
+
+#[cfg(feature = "runtime")]
 impl LiveCount {
     pub const fn new(value: i64) -> Self {
         Self(AtomicI64::new(value))
@@ -712,22 +807,29 @@ impl LiveCount {
     }
 }
 
+#[cfg(feature = "runtime")]
 impl Default for LiveCount {
     fn default() -> Self {
         Self::new(0)
     }
 }
 
-/// O(1) counters of one heap, written by the thread running on it and readable from any thread
-/// through [`HeapStats`]. Kept apart from the heap so a handle outliving it pins these few
-/// words, not the slab.
+/// O(1) counters of one heap, written by its owner. In hosted builds, other
+/// threads can read them through [`HeapStats`]. A handle outliving the heap
+/// keeps only the counters alive.
 #[derive(Default)]
 pub struct RealmCounters {
     live: LiveCount,
     /// Slab chunks mapped for this heap (each [`CHUNK_BYTES`] of address space).
+    #[cfg(feature = "runtime")]
     chunks: AtomicUsize,
+    #[cfg(not(feature = "runtime"))]
+    chunks: Cell<usize>,
     /// Wall time coroutine bodies ran on pooled workers while the heap's own thread waited.
+    #[cfg(feature = "runtime")]
     coroutine_nanos: AtomicU64,
+    #[cfg(not(feature = "runtime"))]
+    coroutine_nanos: Cell<u64>,
 }
 
 impl RealmCounters {
@@ -737,22 +839,36 @@ impl RealmCounters {
     }
     #[inline]
     pub fn chunk_added(&self) {
+        #[cfg(feature = "runtime")]
         self.chunks.fetch_add(1, Relaxed);
+        #[cfg(not(feature = "runtime"))]
+        self.chunks.set(self.chunks.get() + 1);
+    }
+    #[cfg(not(feature = "runtime"))]
+    fn chunk_removed(&self) {
+        self.chunks.set(self.chunks.get() - 1);
     }
     pub fn note_chunks(&self, chunks: usize) {
+        #[cfg(feature = "runtime")]
         self.chunks.store(chunks, Relaxed);
+        #[cfg(not(feature = "runtime"))]
+        self.chunks.set(chunks);
     }
     pub fn add_coroutine_nanos(&self, nanos: u64) {
+        #[cfg(feature = "runtime")]
         self.coroutine_nanos.fetch_add(nanos, Relaxed);
+        #[cfg(not(feature = "runtime"))]
+        self.coroutine_nanos
+            .set(self.coroutine_nanos.get().wrapping_add(nanos));
     }
 }
 
-/// A cheap, thread-safe view of one heap's counters: every read is a relaxed atomic load.
+/// A cheap view of one heap's counters. Hosted builds can share it across threads.
 #[derive(Clone)]
-pub struct HeapStats(Arc<RealmCounters>);
+pub struct HeapStats(Shared<RealmCounters>);
 
 impl HeapStats {
-    pub fn new(counters: Arc<RealmCounters>) -> HeapStats {
+    pub fn new(counters: Shared<RealmCounters>) -> HeapStats {
         HeapStats(counters)
     }
     /// Live objects right now (may lag one allocation behind on another thread).
@@ -761,17 +877,39 @@ impl HeapStats {
     }
     /// Bytes of address space the object slab holds (whole chunks, used or spare).
     pub fn slab_bytes(&self) -> u64 {
-        (self.0.chunks.load(Relaxed) as u64).saturating_mul(CHUNK_BYTES as u64)
+        #[cfg(feature = "runtime")]
+        let chunks = self.0.chunks.load(Relaxed);
+        #[cfg(not(feature = "runtime"))]
+        let chunks = self.0.chunks.get();
+        (chunks as u64).saturating_mul(CHUNK_BYTES as u64)
     }
     /// Total time coroutine bodies ran on pooled worker threads for this heap, measured as wall
     /// time between handoffs.
-    pub fn coroutine_time(&self) -> std::time::Duration {
-        std::time::Duration::from_nanos(self.0.coroutine_nanos.load(Relaxed))
+    pub fn coroutine_time(&self) -> core::time::Duration {
+        #[cfg(feature = "runtime")]
+        let nanos = self.0.coroutine_nanos.load(Relaxed);
+        #[cfg(not(feature = "runtime"))]
+        let nanos = self.0.coroutine_nanos.get();
+        core::time::Duration::from_nanos(nanos)
     }
 }
 
-/// Empty slab chunks a heap keeps between full trims (16 MiB).
-pub const SPARE_CHUNKS: usize = 64;
+/// Empty chunks retained between collections. The desktop limit is per class,
+/// the small profiles share one allowance across the entire heap.
+pub const SPARE_CHUNKS: usize = match PROFILE {
+    Profile::Standard => 64,
+    Profile::Embedded => 1,
+    Profile::Minimal => 0,
+};
+
+/// Why a fallible heap allocation could not obtain storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlabError {
+    /// Adding a whole chunk would exceed the supplied slab budget.
+    Limit,
+    /// The allocator could not reserve or commit more storage.
+    OutOfMemory,
+}
 
 /// One heap: the slab its boxes live in and its counters.
 ///
@@ -779,9 +917,11 @@ pub const SPARE_CHUNKS: usize = 64;
 /// strict handoff such as JS's coroutine ping-pong), so its bookkeeping is plain cells; the
 /// owning state type asserts `Send` / `Sync` for that protocol.
 pub struct Heap<T: GcPayload> {
-    slab: slab::ObjHeap<T>,
-    counters: Arc<RealmCounters>,
+    pub(crate) slab: slab::ObjHeap<T>,
+    pub(crate) scratch: Cell<crate::collect::Scratch>,
+    counters: Shared<RealmCounters>,
     /// The last [`Heap::trim_after_collection`] that kept a single spare chunk.
+    #[cfg(feature = "runtime")]
     last_full_trim: Cell<Option<web_time::Instant>>,
 }
 
@@ -790,9 +930,34 @@ impl<T: GcPayload> Heap<T> {
     /// The heap must not move once it has allocated (chunks point back at it): keep it in an
     /// `Arc`, a `Box` or a static before the first [`Heap::alloc`].
     pub unsafe fn new() -> Heap<T> {
+        let counters = Shared::new(RealmCounters::default());
+        let slab = slab::ObjHeap::new(
+            #[cfg(not(feature = "runtime"))]
+            Shared::new(single::Drops::new(counters.clone())),
+        );
+        Self::from_parts(slab, counters)
+    }
+
+    /// Like [`Self::new`], but report a failed allocation for the counters
+    /// or deferred drop queue. Available in standalone nightly builds.
+    ///
+    /// # Safety
+    /// The same address stability requirements apply as for [`Self::new`].
+    #[cfg(all(not(feature = "runtime"), feature = "gc-fallible-init"))]
+    pub unsafe fn try_new() -> Result<Self, SlabError> {
+        let counters =
+            Shared::try_new(RealmCounters::default()).map_err(|_| SlabError::OutOfMemory)?;
+        let drops = Shared::try_new(single::Drops::new(counters.clone()))
+            .map_err(|_| SlabError::OutOfMemory)?;
+        Ok(Self::from_parts(slab::ObjHeap::new(drops), counters))
+    }
+
+    fn from_parts(slab: slab::ObjHeap<T>, counters: Shared<RealmCounters>) -> Self {
         Heap {
-            slab: slab::ObjHeap::new(),
-            counters: Arc::new(RealmCounters::default()),
+            slab,
+            scratch: Cell::new(crate::collect::Scratch::Clean),
+            counters,
+            #[cfg(feature = "runtime")]
             last_full_trim: Cell::new(None),
         }
     }
@@ -802,25 +967,51 @@ impl<T: GcPayload> Heap<T> {
     /// the slot in use) and takes its strong count with [`Gc::from_raw`].
     #[inline(always)]
     pub fn alloc(&self, class: usize) -> *mut GcBox<T> {
-        self.slab.alloc(&self.counters, class)
+        self.try_alloc(class, usize::MAX)
+            .unwrap_or_else(|_| alloc::alloc::handle_alloc_error(slab::chunk_layout()))
+    }
+
+    /// Like [`Heap::alloc`], but only grow if the resulting slab fits in
+    /// `max_bytes` (including spare chunks). Existing slots can always be reused.
+    /// No collection runs here: a caller may hold borrows. On failure it can
+    /// release them, collect at a safe point and retry. This bounds the slab,
+    /// not storage owned by payloads such as strings and table buffers.
+    #[inline(always)]
+    pub fn try_alloc(&self, class: usize, max_bytes: usize) -> Result<*mut GcBox<T>, SlabError> {
+        self.slab.try_alloc(&self.counters, class, max_bytes)
     }
 
     /// A new object in a bare box (slot class 0).
     #[inline]
     pub fn alloc_box(&self, value: T) -> Gc<T> {
-        let p = self.alloc(0);
+        self.try_alloc_box(value, usize::MAX)
+            .unwrap_or_else(|_| alloc::alloc::handle_alloc_error(slab::chunk_layout()))
+    }
+
+    /// A bare box subject to the growth ceiling of [`Heap::try_alloc`].
+    #[inline]
+    pub fn try_alloc_box(&self, value: T, max_bytes: usize) -> Result<Gc<T>, SlabError> {
+        let p = self.try_alloc(0, max_bytes)?;
         unsafe {
             p.write(GcBox::new(value));
-            Gc::from_raw(p)
+            Ok(Gc::from_raw(p))
         }
     }
 
-    pub fn counters(&self) -> &Arc<RealmCounters> {
+    pub fn counters(&self) -> &Shared<RealmCounters> {
         &self.counters
     }
 
     pub fn stats(&self) -> HeapStats {
         HeapStats(self.counters.clone())
+    }
+
+    /// Does this object belong to this heap? Check handles at native store
+    /// boundaries before installing a traced edge. Ownership follows [`Self::absorb`].
+    #[inline]
+    pub fn owns(&self, object: &Gc<T>) -> bool {
+        // SAFETY: the handle keeps its chunk alive, including after detachment.
+        unsafe { slab::owned_by(Gc::as_ptr(object), self.counters.live()) }
     }
 
     #[inline]
@@ -841,7 +1032,7 @@ impl<T: GcPayload> Heap<T> {
     pub fn for_each_live_gc(&self, mut f: impl FnMut(&Gc<T>)) {
         self.slab.for_each_live(|b| {
             // SAFETY: a borrowed view of a live box; never dropped.
-            f(&std::mem::ManuallyDrop::new(unsafe { Gc::from_raw(b) }))
+            f(&core::mem::ManuallyDrop::new(unsafe { Gc::from_raw(b) }))
         })
     }
 
@@ -856,7 +1047,7 @@ impl<T: GcPayload> Heap<T> {
         live
     }
 
-    /// Return empty chunks to the system, keeping `keep` (at least one) spare per class, and
+    /// Return empty chunks to the system, keeping at most `keep` spares per class, and
     /// rebuild the free lists fullest chunk first.
     pub fn trim(&self, keep: usize) {
         self.slab.trim(keep);
@@ -868,9 +1059,19 @@ impl<T: GcPayload> Heap<T> {
     /// fresh chunks every collection costs more than the sweep of a churning program;
     /// everything but one spare goes back at most once a second.
     pub fn trim_after_collection(&self) {
+        #[cfg(feature = "runtime")]
+        if PROFILE == Profile::Standard {
+            return self.trim_hosted();
+        }
+        self.slab.trim_total(SPARE_CHUNKS);
+        self.counters.note_chunks(self.slab.chunk_count());
+    }
+
+    #[cfg(feature = "runtime")]
+    fn trim_hosted(&self) {
         let now = web_time::Instant::now();
         let full = match self.last_full_trim.get() {
-            Some(t) if now.duration_since(t) < std::time::Duration::from_secs(1) => false,
+            Some(t) if now.duration_since(t) < core::time::Duration::from_secs(1) => false,
             _ => {
                 self.last_full_trim.set(Some(now));
                 true
@@ -922,6 +1123,10 @@ impl<T: GcPayload> Heap<T> {
     /// preserving box addresses. No allocator or collector may run on either heap meanwhile;
     /// payload-level fixups (JS remaps shapes) are the caller's.
     pub fn absorb(&self, other: &Heap<T>) {
+        // A probe follows positions in one heap. Transferring chunks invalidates
+        // both walks, so no partial counts can be reused after a handoff.
+        crate::collect::reset_probe(self);
+        crate::collect::reset_probe(other);
         let live = self.counters.live();
         self.slab.absorb(&other.slab, live);
         live.set(live.get() + other.counters.live().replace(0));
@@ -948,6 +1153,7 @@ impl<T: GcPayload> Heap<T> {
 ///     pub(crate) struct HeapTls: MyState = MyState::new_arc();
 /// }
 /// ```
+#[cfg(feature = "runtime")]
 #[macro_export]
 macro_rules! thread_state {
     ($(#[$meta:meta])* $vis:vis struct $name:ident: $state:ty = $init:expr;) => {
@@ -955,7 +1161,7 @@ macro_rules! thread_state {
         $vis struct $name;
 
         const _: () = {
-            use ::std::cell::{Cell, RefCell};
+            use ::core::cell::{Cell, RefCell};
             use ::std::sync::Arc;
 
             /// Owner of the current state; clears `CUR` when the thread's locals are torn down,
@@ -964,7 +1170,7 @@ macro_rules! thread_state {
 
             impl Drop for Owner {
                 fn drop(&mut self) {
-                    let _ = CUR.try_with(|c| c.set(::std::ptr::null()));
+                    let _ = CUR.try_with(|c| c.set(::core::ptr::null()));
                 }
             }
 
@@ -972,7 +1178,7 @@ macro_rules! thread_state {
                 static OWNER: Owner = const { Owner(RefCell::new(None)) };
                 /// `Arc::as_ptr` of `OWNER`'s state, or null before first use / after teardown.
                 /// Const-initialized and destructor-free: reading it is a plain TLS load.
-                static CUR: Cell<*const $state> = const { Cell::new(::std::ptr::null()) };
+                static CUR: Cell<*const $state> = const { Cell::new(::core::ptr::null()) };
             }
 
             #[cold]
@@ -1034,7 +1240,7 @@ macro_rules! thread_state {
 
                 $vis fn take() -> Option<Arc<$state>> {
                     OWNER.with(|o| {
-                        CUR.with(|c| c.set(::std::ptr::null()));
+                        CUR.with(|c| c.set(::core::ptr::null()));
                         o.0.borrow_mut().take()
                     })
                 }

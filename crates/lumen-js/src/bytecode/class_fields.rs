@@ -141,52 +141,9 @@ fn run_class_body(
     derived: bool,
 ) -> Result<Value, Abrupt> {
     let saved_super = std::mem::replace(&mut i.super_call_ok, derived);
-    let mut rec = i.vm_frame_one.take().unwrap_or_default();
-    // SAFETY: `args` is only read (not moved from) with `move_args == false`.
-    unsafe {
-        super::enter_frame(
-            i,
-            &mut rec,
-            ctor.clone(),
-            Value::Undefined,
-            Some(inst),
-            ic,
-            args.as_ptr() as *mut Value,
-            args.len(),
-            false,
-        )
-    };
-    // `enter_frame` installed new.target = the constructor itself (its entry value is saved in
-    // the record and restored by `leave_frame`); a `super(…)` / `Reflect.construct` target
-    // differs.
-    i.new_target = new_target;
-    let r = {
-        let super::InlineFrame {
-            chunk,
-            env,
-            this_val,
-            pc,
-            slots,
-            stack,
-            handlers,
-            ..
-        } = &mut *rec;
-        // SAFETY: `enter_frame` filled both.
-        let (chunk, env) = unsafe {
-            (
-                chunk.as_deref().unwrap_unchecked(),
-                env.as_ref().unwrap_unchecked(),
-            )
-        };
-        super::drive_vm(i, chunk, env, slots, stack, pc, this_val, handlers, None)
-    };
-    super::leave_frame(i, &mut rec);
-    i.vm_frame_one.put(rec);
+    let r = super::run_frame_one(i, ctor.clone(), Value::Undefined, args, ic, Some((inst, new_target)));
     i.super_call_ok = saved_super;
-    match r? {
-        super::VmStep::Done(v) => Ok(v),
-        super::VmStep::Await(_) => unreachable!("a synchronous bytecode function cannot await"),
-    }
+    r
 }
 
 /// `construct_dispatch`'s shortcut for `new C(…)` / `Reflect.construct(C, …, nt)` of a class

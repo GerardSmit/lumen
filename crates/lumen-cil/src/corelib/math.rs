@@ -112,7 +112,7 @@ pub fn fmaf(x: f32, y: f32, z: f32) -> f32 {
 /// The IL `rem` opcode on floats and `Math.IEEERemainder`'s truncating cousin: C `fmod`.
 #[inline]
 pub fn fmod(x: f64, y: f64) -> f64 {
-    x % y
+    lumen_common::float::fmod(x, y)
 }
 
 /// `rem` on `float`.

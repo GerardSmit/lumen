@@ -22,51 +22,8 @@
 //! the shift or extension feeding one) whose single use stays in the same block is kept beside
 //! it, where the backends fold it into the addressing mode.
 
-use crate::cfg::Cfg;
+use crate::cfg::{Cfg, Loop};
 use crate::ir::*;
-
-pub(crate) struct Loop {
-    pub(crate) header: Block,
-    /// The header first, then the rest in reverse postorder.
-    pub(crate) blocks: Vec<Block>,
-    pub(crate) latches: Vec<Block>,
-}
-
-pub(crate) fn find_loops(cfg: &Cfg) -> Vec<Loop> {
-    let mut mark = vec![u32::MAX; cfg.idom.len()];
-    let mut loops = Vec::new();
-    let mut work = Vec::new();
-    for &h in &cfg.rpo {
-        let latches: Vec<Block> = cfg.preds[h.index()]
-            .iter()
-            .copied()
-            .filter(|&p| cfg.dominates(h, p))
-            .collect();
-        if latches.is_empty() {
-            continue;
-        }
-        let id = loops.len() as u32;
-        let mut blocks = vec![h];
-        mark[h.index()] = id;
-        work.clear();
-        work.extend(latches.iter().copied());
-        while let Some(x) = work.pop() {
-            if mark[x.index()] == id {
-                continue;
-            }
-            mark[x.index()] = id;
-            blocks.push(x);
-            work.extend(cfg.preds[x.index()].iter().copied());
-        }
-        blocks.sort_by_key(|b| cfg.rpo_index[b.index()]);
-        loops.push(Loop {
-            header: h,
-            blocks,
-            latches,
-        });
-    }
-    loops
-}
 
 /// The only block entering `h` from outside the loop, when it ends in a jump.
 fn existing_preheader(
@@ -309,7 +266,7 @@ pub(crate) fn licm_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bo
     func.resolve_aliases();
     let entry = func.entry();
     let mut cfg = cfg_slot.take().unwrap_or_else(|| Cfg::new(func));
-    let mut loops = find_loops(&cfg);
+    let loops = cfg.natural_loops();
     if loops.is_empty() {
         *cfg_slot = Some(cfg);
         return false;
@@ -351,14 +308,11 @@ pub(crate) fn licm_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bo
     }
     if made {
         cfg = Cfg::new(func);
-        loops = find_loops(&cfg);
     }
-    // Inner loops first: a loop's body contains every loop nested in it.
-    loops.sort_by_key(|l| l.blocks.len());
 
     let mut s = Scratch::new(func);
     let mut changed = made;
-    for lp in &loops {
+    for lp in cfg.natural_loops() {
         let h = lp.header;
         if h == entry {
             continue;

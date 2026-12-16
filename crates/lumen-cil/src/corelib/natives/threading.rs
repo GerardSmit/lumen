@@ -8,7 +8,7 @@
 //! (a mutex with one condition variable), which is a [`Sync::Monitor`] here.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crate::bind::{throw, Addr, CilCtx};
@@ -137,6 +137,8 @@ pub struct Threads {
     current: Option<Value>,
     /// `Thread` objects by native-thread handle.
     native: HashMap<i64, Value>,
+    /// Interrupts awaiting the target's next interruptible wait.
+    interrupts: HashSet<i64>,
     /// How many types were scanned for `[ThreadStatic]` fields, and the fields found so far.
     statics: (usize, Vec<FieldId>),
     /// Whether a dispatch of the thread pool's work queue is queued.
@@ -459,6 +461,31 @@ pub mod threading {
     #[op(rename(cil = "QCall!ThreadNative_GetThreadState"))]
     pub fn thread_state(_handle: Value) -> i32 {
         0
+    }
+
+    #[op(rename(cil = "QCall!ThreadNative_GetApartmentState"))]
+    pub fn apartment_state(_thread: Addr) -> i32 {
+        // A cooperative managed thread has no native COM apartment.
+        2 // ApartmentState.Unknown
+    }
+
+    #[op(rename(cil = "QCall!ThreadNative_Interrupt"))]
+    pub fn interrupt(rt: &mut CilCtx, handle: Addr) {
+        // SAFETY: the managed ThreadHandle contains the ID installed by attach_native_thread.
+        let id = unsafe { crate::corelib::mem::read::<i64>(handle.0) };
+        if rt.threads.native.contains_key(&id) {
+            rt.threads.interrupts.insert(id);
+        }
+    }
+
+    #[op(rename(cil = "QCall!ThreadNative_CheckForPendingInterrupt"))]
+    pub fn check_interrupt(rt: &mut CilCtx, handle: Addr) -> R<()> {
+        // SAFETY: same ThreadHandle contract as ThreadNative_Interrupt.
+        let id = unsafe { crate::corelib::mem::read::<i64>(handle.0) };
+        if rt.threads.interrupts.remove(&id) {
+            return Err(throw(rt, "System.Threading.ThreadInterruptedException", "Thread was interrupted from a waiting state."));
+        }
+        Ok(())
     }
 
     #[op(rename(cil = "QCall!ThreadNative_GetIsBackground"))]

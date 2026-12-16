@@ -219,7 +219,7 @@ pub mod math {
     }
     #[op(coerce)]
     pub fn fmod(a: f64, b: f64) -> f64 {
-        a % b
+        lumen_common::float::fmod(a, b)
     }
     #[op(coerce)]
     pub fn modf(x: f64) -> (f64, f64) {

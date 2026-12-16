@@ -19,11 +19,14 @@
 //! A conditional branch backwards is a forward branch over a `JumpBack`, so every loop has the
 //! header the tier counters and the JIT's loop entries key on.
 
+mod dynamic;
 mod eh;
 mod generic;
 pub use generic::NEEDS_EXACT;
 mod stack;
+mod promote;
 mod valuetypes;
+mod wide;
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -141,6 +144,8 @@ fn translate_fresh(rt: &mut Runtime, method: MethodId, args: &GenericArgs, const
             continue;
         }
         let filters = t.build_filters(&name)?;
+        t.frame_patches()?;
+        t.promote_structs();
         if t.rt.image_wanted() {
             *consts = t.named_consts();
         }
@@ -189,6 +194,8 @@ struct Translator<'a> {
     /// The callvirt EqualityComparer<T>.Equals (instruction index) a preceding get_Default call was folded into.
     devirt_equals: Option<usize>,
     homes: Vec<Home>,
+    /// Private value-type temporaries, including results of inlined constructors.
+    struct_temps: Vec<(u32, TypeId)>,
     /// Struct locals a load copies instead of aliasing: the ones written more than once or through an address.
     copy_locals: Vec<bool>,
     has_frame: bool,
@@ -233,7 +240,8 @@ fn kind_of(rt: &mut Runtime, asm: AsmId, t: &SigType) -> Result<Kind> {
             generic::kind_of_type(rt, t)?
         }
         SigType::Var(_) | SigType::MVar(_) => return Err("unbound generic parameter".into()),
-        SigType::Void | SigType::TypedRef => return Err(format!("{t:?} is not a value type of the stack")),
+        SigType::TypedRef => Kind::Val,
+        SigType::Void => return Err(format!("{t:?} is not a value type of the stack")),
     })
 }
 
@@ -269,12 +277,30 @@ impl<'a> Translator<'a> {
         };
         let nargs = arg_kinds.len();
         let scan = valuetypes::scan(&body, nargs);
-        let anchor = nargs + local_kinds.len();
         let pin_hint = if filter.is_some() { 0 } else { pin_hint };
+        // Filters, debug and suspended frames depend on fixed local indices.
+        // A wide call streams arguments into the call window as they are
+        // evaluated, without a second copy occupying the evaluation stack.
+        let spillable = body.handlers.is_empty() && !async_body && filter.is_none() && !rt.debug.attached();
+        let declared = body.max_stack as usize;
+        let eval = if spillable && declared + pin_hint + 11 > MAX_FRAME { MAX_FRAME / 2 } else { declared };
+        let mut anchor = nargs + local_kinds.len();
+        let limit = MAX_FRAME.saturating_sub(pin_hint + eval + 11);
+        if anchor > limit && spillable {
+            // A whole argument list that won't fit uses the VM's variable
+            // argument area. Copy into typed homes (including i1/i2 narrowing)
+            // before reusing the call window. Otherwise spill just the excess locals.
+            anchor = if nargs > limit && arg_kinds.iter().all(|k| k.is_int() || k.is_float()) {
+                0
+            } else {
+                limit.max(nargs)
+            };
+        }
         let pin_base = anchor + 1;
         let s = pin_base + pin_hint;
-        let eh = if filter.is_some() { eh::Eh::default() } else { eh::Eh::analyze(rt, asm, &body, s + body.max_stack as usize + 2)? };
-        let w = s + body.max_stack as usize + 2 + eh.reg_count();        if w + 8 > MAX_FRAME {
+        let eh = if filter.is_some() { eh::Eh::default() } else { eh::Eh::analyze(rt, asm, &body, &args, s + eval + 2)? };
+        let w = s + eval + 2 + eh.reg_count();
+        if w + 8 > MAX_FRAME {
             return Err(format!("{name}: frame too large ({w} registers); wide frames are not supported yet"));
         }
         let leaders = Self::find_leaders(&body);
@@ -285,7 +311,7 @@ impl<'a> Translator<'a> {
             Vec::new()
         };
         let n = body.insns.len();
-        let nparams = if filter.is_some() { s + 1 } else { nargs };
+        let nparams = if filter.is_some() { s + 1 } else { nargs.min(anchor) };
         let mut label_state = HashMap::new();
         for (i, kinds) in eh.entry_states() {
             if i < n {
@@ -297,10 +323,11 @@ impl<'a> Translator<'a> {
             leaders[i] = true;
         }
         let stack = if filter.is_some() { vec![Ent::new(Kind::Ref, Loc::Slot)] } else { Vec::new() };
-        let mut t = Translator {            rt,
+        let mut t = Translator {
+            rt,
             mid,
             asm,
-            b: Builder::new(name, nparams as u8, false),
+            b: Builder::new(name, nparams as u8, nargs > anchor),
             nargs,
             arg_kinds,
             locals,
@@ -328,6 +355,7 @@ impl<'a> Translator<'a> {
             skip: 0,
             devirt_equals: None,
             homes: Vec::new(),
+            struct_temps: Vec::new(),
             copy_locals: Vec::new(),
             has_frame: false,
             anchor: anchor as u8,
@@ -384,6 +412,9 @@ impl<'a> Translator<'a> {
     }
 
     fn slot(&self, depth: usize) -> Result<u8> {
+        if self.s + depth >= self.w && self.w < self.s + self.body.max_stack as usize + 2 {
+            return Err("evaluation stack exceeds the reduced register window".into());
+        }
         self.reg(self.s + depth)
     }
 
@@ -568,6 +599,7 @@ impl<'a> Translator<'a> {
 
 mod inline;
 mod intrinsics;
+mod vector;
 mod objects;
 mod pins;
 mod ops;

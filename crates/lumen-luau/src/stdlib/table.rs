@@ -423,11 +423,10 @@ pub mod table_lib {
         if size < 0 {
             return Err(LuauError::rt("invalid argument #1 to 'create' (size out of range)"));
         }
-        rt.check_alloc(size as usize * std::mem::size_of::<Value>())?;
-        Ok(match v {
-            Some(v) => new_table(Table::from_array(vec![v; size as usize])),
-            None => new_table(Table::from_array(vec![Value::Nil; size as usize])),
-        })
+        rt.check_alloc((size as usize).saturating_mul(std::mem::size_of::<Value>()))?;
+        let table = rt.script_table(size as usize, 0, &v.unwrap_or(Value::Nil))?;
+        rt.gc_check();
+        Ok(table)
     }
 
     #[op(coerce)]

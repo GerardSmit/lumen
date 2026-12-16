@@ -795,6 +795,41 @@ impl Object {
         }
     }
 
+    /// Allocate the usual plain object, with four unboxed numbers in the smallest
+    /// inline class which can hold them. There are no descriptor or sidecar allocations.
+    #[cfg(feature = "embed")]
+    #[inline]
+    pub(crate) fn new_float_record(
+        proto: Gc,
+        template: &Props,
+        values: [f64; lumen_vm::table::entry_vec::RECORD_SLOTS],
+    ) -> Gc {
+        use lumen_vm::table::entry_vec::InlineRecord;
+        const SLOTS: usize = size_of::<InlineRecord>().div_ceil(size_of::<Property>());
+        const _: () = assert!(align_of::<Property>() >= align_of::<InlineRecord>() && SLOTS <= heap::INLINE_PROPS);
+        debug_assert!(template.float_template(template.entries.len()));
+        let words = values.map(lumen_vm::value::num_word);
+        let mut props = template.instantiate_shell();
+        let class = heap::SlotClass::inline_for(SLOTS);
+        // SAFETY: this class has at least SLOTS aligned properties after the cell. The
+        // vector stays in this box. The words are numbers and have no destructor.
+        with_gc_state(|state| unsafe {
+            let p = state.heap.alloc(class as usize);
+            props.entries = props::EntryVec::inline_record(heap::inline_props(p), words);
+            p.write(ObjCell::new(Object {
+                proto: Some(proto),
+                props,
+                call: Callable::None,
+                exotic: Exotic::None,
+                extensible: true,
+                ic_plain: Cell::new(true),
+                is_constructor: false,
+                gc_internal: lumen_vm::heap::GcScratch::new(),
+            }));
+            Gc::from_raw(p)
+        })
+    }
+
     /// **Fast allocation entry (JIT-callable).** A plain-data object instantiated from a
     /// literal / constructor template: `template`'s shape, `proto`, and the `n` values at `vals`
     /// as its writable/enumerable/configurable data properties, in shape order — one slab pop
@@ -1307,9 +1342,8 @@ pub(crate) fn gc_released_slab_bytes() -> usize {
     with_gc_state(|state| state.heap.released_bytes())
 }
 
-/// Return empty slab chunks to the system once objects dying by reference count (no sweep,
-/// e.g. a big array dropped) have left more than [`SPARE_CHUNKS`] of them empty for a while
-/// (see `Heap::trim_if_emptied`). Polled from the interpreter's safe points.
+/// Return spare chunks emptied by refcounts at interpreter safe points.
+/// Only the standard profile delays purging (see `Heap::trim_if_emptied`).
 #[inline]
 pub(crate) fn gc_trim_emptied() {
     if with_gc_state(|state| state.heap.trim_if_emptied(SPARE_CHUNKS)) {

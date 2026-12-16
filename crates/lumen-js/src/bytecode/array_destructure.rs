@@ -86,10 +86,7 @@ fn array_length(b: &crate::value::Object) -> Option<usize> {
     let Value::Num(n) = p.value() else {
         return None;
     };
-    if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n > u32::MAX as f64 {
-        return None;
-    }
-    Some(n as usize)
+    Some(lumen_common::float::exact_u32(n)? as usize)
 }
 
 #[cfg(test)]

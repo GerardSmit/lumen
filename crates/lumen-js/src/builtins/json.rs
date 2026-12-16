@@ -294,7 +294,7 @@ impl JsonSer<'_> {
             Value::Num(n) => {
                 if !n.is_finite() {
                     self.out.push_str("null");
-                } else if !num_fmt::fast_num_to_str(n, &mut self.out) {
+                } else if !lumen_common::float::push_short_fixed(n, &mut self.out) {
                     self.out.push_str(&i.num_to_str(n));
                 }
                 Ok(true)

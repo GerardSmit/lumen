@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 
 use lumen_common::aot::wire::{Reader, Writer};
-use lumen_vm::bytecode::{Builder, Fold, Label, Moved, Op as V, Proto, EXT_BASE};
+use lumen_vm::bytecode::{Builder, Fold, Label, LocalFlow, Moved, Op as V, PendingLocals, Proto, EXT_BASE};
 
 use super::JsLang;
 use crate::bytecode::{ArithKind, Chunk, CmpKind, Op, UpdKind};
@@ -63,6 +63,9 @@ pub(crate) mod ext {
     /// is appended to in place and the code after is skipped; anything else falls through to
     /// that `+` and store.
     pub(crate) const APPEND_PROP: u8 = BIT_END + 7;
+    /// IterStepL at the aux pc writes [value, more] at A. B = 0 pops,
+    /// C = first iterator slot, below which no local is touched.
+    pub(crate) const ITER_STEP: u8 = BIT_END + 8;
 }
 
 /// The bitwise operators of [`ext::BIT`]`..`, in opcode order.
@@ -241,7 +244,7 @@ struct T<'c> {
     b: Builder<JsLang>,
     s0: usize,
     /// Slots that may hold the TDZ marker.
-    tdz: Vec<bool>,
+    tdz: PendingLocals,
     pc_map: Vec<u32>,
     /// Forward branches to JS pcs.
     fixups: Vec<(Label, usize)>,
@@ -331,7 +334,7 @@ fn unsupported(op: &Op) -> bool {
 /// Ops run by [`ext::OP_EXIT`]: they may continue anywhere (a switch table) or complete the
 /// function.
 fn exits(op: &Op) -> bool {
-    matches!(op, Op::SwitchLK(..) | Op::DerivedReturn | Op::Throw | Op::IterAbortL(_))
+    matches!(op, Op::SwitchLK(..) | Op::Throw | Op::IterAbortL(_))
 }
 
 /// Ops run by [`ext::OP_LEAF`]: `ext::op_leaf` has a fast path for them.
@@ -429,9 +432,6 @@ fn depths(chunk: &Chunk) -> Result<(Vec<Option<u32>>, u32), Bail> {
 
 /// Translate `chunk`, or say why it stays on the JS interpreter.
 pub(crate) fn translate(chunk: &Chunk) -> Result<Proto<JsLang>, Bail> {
-    if chunk.derived {
-        return Err("derived constructor".into());
-    }
     let (depth, max) = depths(chunk)?;
     let ns = chunk.n_slots;
     let s0 = ns + 1;
@@ -450,12 +450,22 @@ pub(crate) fn translate(chunk: &Chunk) -> Result<Proto<JsLang>, Bail> {
         return Err(format!("{} registers", s0 + max));
     }
     let nparams = u8::try_from(ns + 1).map_err(|_| "too many slots".to_string())?;
-    let mut tdz = vec![false; ns];
-    for op in &chunk.ops {
-        if let Op::Tdz(s) = op {
-            tdz[*s as usize] = true;
+    // Only Tdz writes Empty to a slot. A local assignment stores a JS
+    // value. Handler and switch targets can bypass ordinary fallthrough.
+    let tdz = PendingLocals::analyze(chunk.ops.len(), |pc| match chunk.ops[pc] {
+        Op::Tdz(s) => LocalFlow::Reset(s as u8),
+        // The frontend fuses some stores with the arithmetic producing
+        // their value. Reads of the same slot in the instruction still
+        // check the incoming state. Only normal fallthrough clears it.
+        Op::StoreLocal(s) | Op::UpdateLocal(s, _) | Op::ArithLL(_, s, ..) | Op::ArithLK(_, s, ..) => {
+            LocalFlow::Store(s as u8)
         }
-    }
+        Op::PushHandler(target) => LocalFlow::Handler(target as usize),
+        Op::SwitchLK(..) => LocalFlow::Unknown,
+        Op::Jump(target) => LocalFlow::Jump(target as usize),
+        op if terminal(&op) => LocalFlow::Exit,
+        op => crate::bytecode::jump_target(&op).map_or(LocalFlow::Next, LocalFlow::Branch),
+    });
     let mut b = Builder::<JsLang>::new(&chunk.debug_name, nparams, false);
     b.reserve((s0 + max) as u8);
     let k = [
@@ -523,7 +533,9 @@ pub(crate) fn translate(chunk: &Chunk) -> Result<Proto<JsLang>, Bail> {
         },
     };
     // A `SwitchLK` continues at the jumps of the chain after it, which are reached without it.
-    t.b.fold(Fold { temps: s0, entries: vec![end as usize] });
+    // Captured bindings live in environments. A getter or coercion can
+    // change the object a slot holds, but cannot rebind the slot itself.
+    t.b.fold_with_private_locals(Fold { temps: s0, entries: vec![end as usize] });
     t.b.finish(data).map_err(|e| e.to_string())
 }
 
@@ -573,7 +585,7 @@ impl T<'_> {
     /// A register holding slot `s` for a read: the slot itself, or (when it may be in its TDZ)
     /// the checked copy in `tmp`.
     fn read_slot(&mut self, s: u16, tmp: u8, pc: usize) -> u8 {
-        if self.tdz[s as usize] {
+        if self.tdz.needs_check(pc, s as u8) {
             self.ext(ext::LOAD_LOCAL, tmp, s as u8, 0, pc);
             tmp
         } else {
@@ -594,6 +606,10 @@ impl T<'_> {
         }
         if pushes > 255 || pops > 255 {
             return Err(format!("{op:?}: wide stack effect"));
+        }
+        if let Op::IterStepL(it, next) = op {
+            self.ext(ext::ITER_STEP, self.r(d), 0, it.min(next) as u8, pc);
+            return Ok(len);
         }
         let code = if exits(&op) {
             ext::OP_EXIT
@@ -636,7 +652,7 @@ impl T<'_> {
             Op::Debugger => self.ext(ext::DEBUGGER, 0, 0, 0, pc),
             Op::LoadLocal(s) => {
                 let dst = self.r(d);
-                if self.tdz[s as usize] {
+                if self.tdz.needs_check(pc, s as u8) {
                     self.ext(ext::LOAD_LOCAL, dst, s as u8, 0, pc);
                 } else {
                     self.b.abc(V::Move, dst, s as u8, 0);
@@ -933,7 +949,9 @@ impl T<'_> {
                 }
             }
             Op::ToPropKeyLocal(_) => self.ext(ext::TO_KEY, top(1), 1, 1, pc),
-            Op::Return => {
+            // The caller applies [[Construct]] to a derived body's raw
+            // result after the VM exits all of its exception regions.
+            Op::Return | Op::DerivedReturn => {
                 self.b.abc(V::Return, top(1), 2, 0);
             }
             Op::ReturnUndef => {

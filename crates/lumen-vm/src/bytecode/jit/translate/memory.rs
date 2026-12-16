@@ -89,8 +89,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     fn element_address(&mut self, array: V, index: (u8, u8), layout: ArrayLayout, size: Option<u32>, miss: Block) -> V {
         let i = self.source(index.0 as usize, index.1, MemKind::I32, miss);
         let len = self.fb.load(MemKind::I32, array, layout.len);
-        let inside = self.fb.icmp(IntCC::Ult, i, len);
-        self.guard_or(inside, miss);
+        self.fb.guard_in_bounds(i, len, miss);
         let flags = self.fb.load(MemKind::I32, array, layout.outside.0);
         let mask = self.i32c(layout.outside.1 as i64);
         let outside = self.fb.binary(BinaryOp::Band, flags, mask);
@@ -98,18 +97,13 @@ impl<L: Lang> Tr<'_, '_, L> {
         let inline = self.fb.binary(BinaryOp::Iadd, array, data);
         let elsewhere = self.fb.load(PTR_MEM, array, layout.data);
         let data = self.fb.select(outside, elsewhere, inline);
-        let size = match size {
-            Some(n) => self.i32c(n as i64),
-            None => {
-                let ty = self.fb.load(PTR_MEM, array, layout.size.0);
-                self.fb.load(MemKind::I32U16, ty, layout.size.1)
-            }
-        };
-        let (mut i, mut size) = (i, size);
-        if PTR == Type::I64 {
-            i = self.fb.convert(ConvOp::Uext, Type::I64, i);
-            size = self.fb.convert(ConvOp::Uext, Type::I64, size);
+        let i = if PTR == Type::I64 { self.fb.convert(ConvOp::Uext, PTR, i) } else { i };
+        if let Some(stride) = size {
+            return self.fb.scaled_addr(data, i, stride as i64);
         }
+        let ty = self.fb.load(PTR_MEM, array, layout.size.0);
+        let size = self.fb.load(MemKind::I32U16, ty, layout.size.1);
+        let size = if PTR == Type::I64 { self.fb.convert(ConvOp::Uext, PTR, size) } else { size };
         let offset = self.fb.binary(BinaryOp::Imul, i, size);
         self.fb.binary(BinaryOp::Iadd, data, offset)
     }
@@ -246,7 +240,6 @@ impl<L: Lang> Tr<'_, '_, L> {
         };
         let before = self.facts.clone();
         let miss = self.fb.create_block();
-        let scalar = |wide| if wide { MemKind::I64 } else { MemKind::I32 };
         match op {
             Address { base, dst, tag, body } => {
                 let outside = base.header.zip(body);
@@ -313,21 +306,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             Copy { dst, src, bytes } => {
                 let d = self.memory_base(dst, miss);
                 let source = src.map(|b| (self.memory_base(b, miss), b.offset));
-                // Read the full range before writing, including for partial overlap.
-                let mut chunks = Vec::new();
-                for i in (0..bytes as i32).step_by(8) {
-                    let wide = bytes as i32 - i >= 8;
-                    let kind = scalar(wide);
-                    let value = match source {
-                        Some((s, off)) => self.fb.load(kind, s, off + i),
-                        None if wide => self.i64c(0),
-                        None => self.i32c(0),
-                    };
-                    chunks.push((kind, value, i));
-                }
-                for (kind, value, i) in chunks {
-                    self.fb.store(kind, d, value, dst.offset + i);
-                }
+                self.fb.copy_words(d, dst.offset, source, bytes);
             }
         }
         let next = pc + insn.len as usize;

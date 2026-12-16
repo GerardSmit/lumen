@@ -1,0 +1,210 @@
+//! Optional LLVM target machines for optimization and object emission.
+use super::{api::*, Module};
+use std::ffi::{CStr, CString};
+use std::ptr;
+use std::sync::Once;
+
+/// Target selection for a module. Empty CPU and feature strings let LLVM
+/// choose the defaults for the triple.
+#[derive(Clone, Copy, Debug)]
+pub struct TargetSpec<'a> {
+    pub triple: &'a str,
+    pub cpu: &'a str,
+    /// Comma-separated LLVM subtarget features, for example `+vfp2,-neon`.
+    pub features: &'a str,
+}
+
+impl<'a> From<&'a str> for TargetSpec<'a> {
+    fn from(triple: &'a str) -> Self {
+        Self {
+            triple,
+            cpu: "",
+            features: "",
+        }
+    }
+}
+
+#[derive(PartialEq)]
+pub(super) struct Tuning {
+    cpu: CString,
+    features: CString,
+}
+
+impl Tuning {
+    fn new(spec: TargetSpec<'_>) -> Result<Self, String> {
+        if !spec.features.is_empty()
+            && spec.features.split(',').any(|f| {
+                f.len() < 2 || !f.starts_with(['+', '-']) || f.contains(char::is_whitespace)
+            })
+        {
+            return Err("expected LLVM features like +vfp2,-neon".into());
+        }
+        Ok(Self {
+            cpu: CString::new(spec.cpu).map_err(|_| "NUL in LLVM CPU")?,
+            features: CString::new(spec.features).map_err(|_| "NUL in LLVM features")?,
+        })
+    }
+
+    // Machine options alone disappear when the module is serialized. Carry
+    // them on each definition for downstream bitcode consumers as well.
+    pub(super) unsafe fn apply(&self, api: &Api, function: Val) {
+        for (attr, value) in [
+            (c"target-cpu", &self.cpu),
+            (c"target-features", &self.features),
+        ] {
+            if !value.as_bytes().is_empty() {
+                (api.LLVMAddTargetDependentFunctionAttr)(function, attr.as_ptr(), value.as_ptr());
+            }
+        }
+    }
+}
+
+pub(super) fn initialize(api: &Api) {
+    // All target registrations mutate LLVM's global registry. Finish them
+    // before any thread looks up a target. Distributions ship different sets.
+    static INIT: Once = Once::new();
+    INIT.call_once(|| unsafe {
+        // SAFETY: all initialization functions in llvm-c/Target.h take no
+        // arguments and return void. The library lives for the process.
+        (api.LLVMLinkInMCJIT)();
+        for arch in [
+            "X86",
+            "AArch64",
+            "ARM",
+            "Mips",
+            "PowerPC",
+            "RISCV",
+            "WebAssembly",
+            "SystemZ",
+            "LoongArch",
+            "Sparc",
+        ] {
+            let init = |component: &str| {
+                api.lib
+                    .function::<unsafe extern "C" fn()>(&format!("LLVMInitialize{arch}{component}"))
+            };
+            if let (Ok(info), Ok(target), Ok(mc), Ok(printer)) = (
+                init("TargetInfo"),
+                init("Target"),
+                init("TargetMC"),
+                init("AsmPrinter"),
+            ) {
+                info();
+                target();
+                mc();
+                printer();
+            }
+        }
+    });
+}
+
+impl Module {
+    /// The architecture, OS and ABI LLVM was built to run on.
+    pub fn host_triple(&self) -> String {
+        // SAFETY: LLVM returns an owned message.
+        unsafe { message(self.api, (self.api.LLVMGetDefaultTargetTriple)()) }
+    }
+
+    /// The module's target triple, if it has been specialized for a target.
+    pub fn target(&self) -> Option<String> {
+        // SAFETY: the module owns the NUL-terminated triple.
+        let s = unsafe { CStr::from_ptr((self.api.LLVMGetTarget)(self.raw)) };
+        (!s.is_empty()).then(|| s.to_string_lossy().into_owned())
+    }
+
+    /// Select a target *before* optimization. The front end is responsible for
+    /// any ABI-dependent constants or memory layouts already present in its IR.
+    /// A module with a target cannot be silently retargeted.
+    pub fn set_target(&mut self, triple: &str) -> Result<(), String> {
+        self.set_target_spec(triple.into())
+    }
+
+    /// As `set_target`, with explicit LLVM CPU and instruction set features.
+    pub fn set_target_spec(&mut self, spec: TargetSpec<'_>) -> Result<(), String> {
+        let tuning = Tuning::new(spec)?;
+        let api = self.api;
+        initialize(api);
+        let triple = CString::new(spec.triple).map_err(|_| "NUL in target triple")?;
+        // SAFETY: LLVM copies the triple, returns a borrowed target and
+        // transfers ownership of the machine to this module.
+        unsafe {
+            let name = message(api, (api.LLVMNormalizeTargetTriple)(triple.as_ptr()));
+            if let Some(old) = self.target() {
+                if old != name {
+                    return Err(format!("LLVM module already targets {old}"));
+                }
+                if self.machine != Machine::NULL {
+                    if self.tuning.as_ref() != Some(&tuning) {
+                        return Err("LLVM target CPU and features already set".into());
+                    }
+                    return Ok(());
+                }
+            }
+            let triple = CString::new(name).unwrap();
+            let mut target = Target::NULL;
+            let mut err = ptr::null_mut();
+            if (api.LLVMGetTargetFromTriple)(triple.as_ptr(), &mut target, &mut err) != 0 {
+                return Err(message(api, err));
+            }
+            // PIC on the host permits linking the result into shared libraries.
+            // Bare-metal targets retain their default relocation model.
+            let reloc = if triple.as_bytes() == self.host_triple().as_bytes() {
+                2
+            } else {
+                0
+            };
+            let machine = (api.LLVMCreateTargetMachine)(
+                target,
+                triple.as_ptr(),
+                tuning.cpu.as_ptr(),
+                tuning.features.as_ptr(),
+                3,
+                reloc,
+                0,
+            );
+            if machine == Machine::NULL {
+                return Err("cannot create LLVM target machine".into());
+            }
+            (api.LLVMSetTarget)(self.raw, triple.as_ptr());
+            self.machine = machine;
+            let layout = (api.LLVMCreateTargetDataLayout)(machine);
+            (api.LLVMSetModuleDataLayout)(self.raw, layout);
+            (api.LLVMDisposeTargetData)(layout);
+            let mut f = (api.LLVMGetFirstFunction)(self.raw);
+            while f != Val::NULL {
+                if (api.LLVMIsDeclaration)(f) == 0 {
+                    tuning.apply(api, f);
+                }
+                f = (api.LLVMGetNextFunction)(f);
+            }
+            self.tuning = Some(tuning);
+        }
+        Ok(())
+    }
+
+    /// Emit a relocatable object for the selected target, defaulting to the
+    /// host. Code generation can mutate the module, so this consumes it.
+    pub fn object(mut self) -> Result<Vec<u8>, String> {
+        self.verify()?;
+        if self.machine == Machine::NULL {
+            self.set_target(&self.target().unwrap_or_else(|| self.host_triple()))?;
+        }
+        let mut buf = Buffer::NULL;
+        let mut err = ptr::null_mut();
+        // SAFETY: the verified module has the same layout as the live machine.
+        // LLVMObjectFile = 1. Success transfers ownership of the output buffer.
+        unsafe {
+            if (self.api.LLVMTargetMachineEmitToMemoryBuffer)(
+                self.machine,
+                self.raw,
+                1,
+                &mut err,
+                &mut buf,
+            ) != 0
+            {
+                return Err(message(self.api, err));
+            }
+            Ok(self.take_buffer(buf))
+        }
+    }
+}

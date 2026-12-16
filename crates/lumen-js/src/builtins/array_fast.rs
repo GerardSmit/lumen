@@ -396,6 +396,64 @@ pub(super) fn array_for_each(i: &mut Interp, this: Value, args: &[Value]) -> Res
     Ok(Value::Undefined)
 }
 
+#[cfg(feature = "compiler")]
+enum NumericVisit<'a> {
+    Map(&'a mut Vec<Value>),
+    Filter(&'a mut Vec<Value>),
+    Reduce(&'a mut Value),
+}
+
+/// Walk a prefix under a single borrow. The callback has no side effects
+/// on this path and the output is unobservable. Stop *before* any poll,
+/// coercion or hole and retry that element through the ordinary call.
+/// No borrowed element survives a call into the realm or the collector.
+#[cfg(feature = "compiler")]
+fn numeric_run(
+    i: &mut Interp,
+    o: &Gc,
+    f: &PreparedCall,
+    step: &mut usize,
+    len: usize,
+    right: bool,
+    mut visit: NumericVisit<'_>,
+) {
+    // Growing the output may invoke an embedder's heap-limit hook.
+    if len - *step < 4 || i.heap_limit != 0 {
+        return;
+    }
+    let Some(leaf) = f.numbers(i) else { return };
+    let b = o.borrow();
+    if !plain_elems(&b) {
+        return;
+    }
+    let Some(packed) = b.props.packed_elements() else { return };
+    while *step < len {
+        let k = if right { len - 1 - *step } else { *step };
+        let Some(n) = packed.get(k).and_then(|p| p.as_num()) else { break };
+        let args = match &visit {
+            NumericVisit::Reduce(acc) => match acc {
+                Value::Num(x) => (*x, n),
+                _ => break,
+            },
+            _ => (n, k as f64),
+        };
+        let Some(v) = leaf.eval_numbers(args.0, args.1) else { break };
+        if !i.try_leaf_tick() {
+            break;
+        }
+        match &mut visit {
+            NumericVisit::Map(out) => crate::value::push_value(out, v),
+            NumericVisit::Filter(out) => {
+                if i.to_boolean(&v) {
+                    crate::value::push_value(out, Value::Num(n));
+                }
+            }
+            NumericVisit::Reduce(acc) => **acc = v,
+        }
+        *step += 1;
+    }
+}
+
 pub(super) fn array_map(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
     let o = arr_to_object(i, &this)?;
     let len = len_of(i, &o)?;
@@ -404,11 +462,20 @@ pub(super) fn array_map(i: &mut Interp, this: Value, args: &[Value]) -> Result<V
     let custom = species(i, &this, len)?;
     let mut out = Out::new(custom, len);
     let mut f = PreparedCall::new(i, cb, cb_this);
-    for k in 0..len {
+    let mut k = 0;
+    while k < len {
+        #[cfg(feature = "compiler")]
+        if out.slow.is_none() && out.fast.len() == k {
+            numeric_run(i, &o, &f, &mut k, len, false, NumericVisit::Map(&mut out.fast));
+            if k == len {
+                break;
+            }
+        }
         if let Some(v) = has_get(i, &o, &ov, k)? {
             let mapped = f.call3(i, v, Value::Num(k as f64), &ov)?;
             out.put(i, k, mapped)?;
         }
+        k += 1;
     }
     f.finish(i);
     out.finish(i, None)
@@ -428,7 +495,16 @@ pub(super) fn array_filter(i: &mut Interp, this: Value, args: &[Value]) -> Resul
     let mut out = Out::new(custom, 0);
     let mut to = 0usize;
     let mut f = PreparedCall::new(i, cb, cb_this);
-    for k in 0..len {
+    let mut k = 0;
+    while k < len {
+        #[cfg(feature = "compiler")]
+        if out.slow.is_none() {
+            numeric_run(i, &o, &f, &mut k, len, false, NumericVisit::Filter(&mut out.fast));
+            to = out.fast.len();
+            if k == len {
+                break;
+            }
+        }
         if let Some(v) = has_get(i, &o, &ov, k)? {
             let keep = f.call3(i, v.clone(), Value::Num(k as f64), &ov)?;
             if i.to_boolean(&keep) {
@@ -436,6 +512,7 @@ pub(super) fn array_filter(i: &mut Interp, this: Value, args: &[Value]) -> Resul
                 to += 1;
             }
         }
+        k += 1;
     }
     f.finish(i);
     out.finish(i, None)
@@ -540,10 +617,17 @@ pub(super) fn array_reduce(
     };
     let mut f = PreparedCall::new(i, cb, Value::Undefined);
     while s < len {
+        #[cfg(feature = "compiler")]
+        {
+            numeric_run(i, &o, &f, &mut s, len, right, NumericVisit::Reduce(&mut acc));
+            if s == len {
+                break;
+            }
+        }
         let k = at(s);
         s += 1;
         if let Some(v) = has_get(i, &o, &ov, k)? {
-            acc = ab(f.call(i, &mut [acc, v, Value::Num(k as f64), ov.clone()]))?;
+            acc = f.reduce(i, acc, v, k, &ov)?;
         }
     }
     f.finish(i);
@@ -1262,16 +1346,8 @@ pub(super) fn sort_values(
     }
     if cmp.is_callable() {
         let mut f = PreparedCall::new(i, cmp.clone(), Value::Undefined);
-        let mut cmp_fn = |i: &mut Interp, a: &Value, b: &Value| -> Result<bool, Value> {
-            // `a` goes after `b` (strictly greater).
-            let r = ab(f.call(i, &mut [a.clone(), b.clone()]))?;
-            let n = match r {
-                Value::Num(n) => n,
-                other => ab(i.to_number(&other))?,
-            };
-            Ok(n > 0.0)
-        };
-        merge_sort_by(i, items, &mut cmp_fn)?;
+        lumen_common::sort::try_sort_by(items, |a, b| ab(f.greater(i, a, b)))?;
+        f.finish(i);
     } else if items.iter().all(|v| {
         matches!(
             v,
@@ -1291,88 +1367,13 @@ pub(super) fn sort_values(
         keyed.sort_by(|a, b| cmp_str_units(&a.0, &b.0));
         items.extend(keyed.into_iter().map(|(_, v)| v));
     } else {
-        let mut cmp_fn = |i: &mut Interp, a: &Value, b: &Value| -> Result<bool, Value> {
+        lumen_common::sort::try_sort_by(items, |a, b| -> Result<bool, Value> {
             let sa = ab(i.to_string(a))?;
             let sb = ab(i.to_string(b))?;
             Ok(cmp_str_units(&sa, &sb) == Ordering::Greater)
-        };
-        merge_sort_by(i, items, &mut cmp_fn)?;
+        })?;
     }
     items.extend(std::iter::repeat_n(Value::Undefined, undefs));
-    Ok(())
-}
-
-/// Stable merge sort driven by a fallible "a > b" predicate (JS comparators may be
-/// inconsistent or throw, so std's sort — which may panic on a non-total order — is unusable).
-pub(super) fn merge_sort_by(
-    i: &mut Interp,
-    items: &mut [Value],
-    gt: &mut dyn FnMut(&mut Interp, &Value, &Value) -> Result<bool, Value>,
-) -> Result<(), Value> {
-    let n = items.len();
-    if n < 2 {
-        return Ok(());
-    }
-    // Binary insertion sort of small runs (fewest comparisons for short runs).
-    const RUN: usize = 8;
-    let mut start = 0;
-    while start < n {
-        let end = (start + RUN).min(n);
-        for j in start + 1..end {
-            // Find the insertion point: after every element <= items[j] (stability).
-            let (mut lo, mut hi) = (start, j);
-            while lo < hi {
-                let mid = (lo + hi) / 2;
-                if gt(i, &items[mid], &items[j])? {
-                    hi = mid;
-                } else {
-                    lo = mid + 1;
-                }
-            }
-            items[lo..=j].rotate_right(1);
-        }
-        start = end;
-    }
-    let mut buf: Vec<Value> = Vec::with_capacity(n);
-    let mut width = RUN;
-    while width < n {
-        let mut lo = 0;
-        while lo + width < n {
-            let mid = lo + width;
-            let hi = (lo + 2 * width).min(n);
-            // Already ordered across the seam: nothing to merge.
-            if gt(i, &items[mid - 1], &items[mid])? {
-                // Elements are moved, never cloned: the left run goes to `buf` (leaving
-                // `undefined`), and `items[lo..b]` always has room for what is left of it.
-                buf.clear();
-                buf.extend(items[lo..mid].iter_mut().map(std::mem::take));
-                let (mut a, mut b, mut k) = (0usize, mid, lo);
-                let res = (|| -> Result<(), Value> {
-                    while a < buf.len() && b < hi {
-                        if gt(i, &buf[a], &items[b])? {
-                            items[k] = std::mem::take(&mut items[b]);
-                            b += 1;
-                        } else {
-                            items[k] = std::mem::take(&mut buf[a]);
-                            a += 1;
-                        }
-                        k += 1;
-                    }
-                    Ok(())
-                })();
-                // Restore the remaining left run either way (on error the multiset stays
-                // intact, as the spec's abrupt sort leaves the receiver untouched anyway).
-                while a < buf.len() {
-                    items[k] = std::mem::take(&mut buf[a]);
-                    a += 1;
-                    k += 1;
-                }
-                res?;
-            }
-            lo = hi;
-        }
-        width *= 2;
-    }
     Ok(())
 }
 

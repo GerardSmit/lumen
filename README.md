@@ -123,8 +123,10 @@ cargo build --release -p lumen-cli
 
 Exit codes and uncaught-error output follow each language (`Uncaught ...` for JS, a traceback
 for Python, the message and `stacktrace:` for Luau). Language-specific flags work when that
-language is selected (`-m module` for Python, `--disasm` for Luau); the AOT and packaging commands
-(`compile`, `target`, `upload`, ...) and `typed` are JS-only. Cargo features `py` and `luau` (on
+language is selected (`-m module` for Python, `--disasm` for Luau). The `compile` command works
+across languages. The [LLVM backend](docs/llvm.md) emits binary bitcode by default with
+`lumen-cli compile app.ts --backend llvm`. Use `--llvm-function NAME` for a standalone scalar
+function with the C ABI. Cargo features `py` and `luau` (on
 by default) build those languages in; selecting one that is left out fails with "built without
 Python support". `lumen-py` and `lumen-luau` remain as standalone binaries over the same library
 entry points (`lumen_py::run_main`, `lumen_luau::cli::run`). The binary becomes `lumen` once
@@ -209,6 +211,15 @@ Errors print the message and a stack trace to stderr and exit with status 1.
 The shared JIT (JS, Luau, Python) reads `LUMEN_VM_JIT`: `0` or `off` disables it,
 `eager` compiles every function at its first entry or loop backedge, `background` compiles on a
 worker thread; unset compiles after a call-count threshold and enters loops by OSR.
+
+`LUMEN_OPT_LEVEL=fast|balanced|speed|size` controls shared IR optimization. The JIT
+defaults to `balanced` and native images to `size`. Set `LUMEN_OPT_STATS=1` for pass
+timings, IR counts and emitted bytes. See [Shared IR optimization](docs/ir-optimizer.md)
+for the level policies, memory contracts and compile-time benchmark.
+
+`LUMEN_VM_JIT=aot-only` runs installed native code with interpreter fallback and
+disables runtime compilation. See [Comparing JavaScript execution modes](docs/js-benchmark.md)
+for the interpreter and native image comparison against QuickJS-ng.
 
 ## Correctness checks
 

@@ -2070,7 +2070,9 @@ impl Session {
         }
         let reason =
             cstr(unsafe { (api.X509_verify_cert_error_string)(result) }).unwrap_or_default();
-        Some((result, reason))
+        // OpenSSL returns a C long (64 bits on LP64). Preserve the public
+        // i32 code and report any unrepresentable result as an unknown error.
+        Some((i32::try_from(result).unwrap_or(-1), reason))
     }
 
     pub fn protocol(&self) -> Option<String> {

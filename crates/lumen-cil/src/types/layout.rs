@@ -106,6 +106,8 @@ pub struct ObjInfo {
     pub size: Cell<u32>,
     pub align: Cell<u32>,
     pub has_refs: Cell<bool>,
+    /// The override of Object.Finalize, known before the first allocation.
+    pub finalizer: Cell<Option<MethodId>>,
     /// The primitive a CoreLib type is (`System.Int32` is `I4`).
     pub prim: Cell<Option<Prim>>,
     /// The type has `beforefieldinit`: its `.cctor` runs at the first static field access.
@@ -454,6 +456,22 @@ impl TypeSystem {
             }
             placed.push((*fid, off, l.store));
         }
+        if layout_kind == 2 && own_refs {
+            // Explicit fields may share bytes, but a counted reference must
+            // occupy an aligned slot in every overlapping view. This includes
+            // references held inside a nested value type. Count each slot once.
+            refs.sort_unstable();
+            refs.dedup();
+            for &r in refs.iter().filter(|&&r| r >= start) {
+                if !r.is_multiple_of(8) || placed.iter().zip(&order).any(|(&(_, off, _), &i)| {
+                    let l = &items[i].1;
+                    r < off + l.size && off < r + 8
+                        && (off > r || !l.refs.contains(&(r - off)))
+                }) {
+                    return Err(format!("System.TypeLoadException: invalid object field at offset {} in {}", r - start, self.ty(t).name));
+                }
+            }
+        }
         for (f, off, store) in placed {
             let fd = &mut self.fields[f.0 as usize];
             fd.offset = off;
@@ -488,8 +506,21 @@ impl TypeSystem {
         ob.size.set(size);
         ob.align.set(if is_value { max_align } else { 8 });
         ob.has_refs.set(has_refs);
+        if kind == TypeKind::Class && base.is_some() {
+            const NEW_SLOT: u16 = 0x0100;
+            let own = self.ty(t).methods.iter().copied().find(|&m| {
+                let method = self.method(m);
+                method.name == "Finalize" && method.is_virtual() && !method.is_static()
+                    && method.flags & NEW_SLOT == 0 && method.sig().params.is_empty() && method.sig().ret == SigType::Void
+            });
+            ob.finalizer.set(own.or_else(|| base.and_then(|b| self.ty(b).obj.finalizer.get())));
+        }
+        let finalizable = ob.finalizer.get().is_some();
 
         let mt = &mut *self.types[t.0 as usize].mt;
+        if finalizable {
+            mt.flags |= flags::HAS_FINALIZER;
+        }
         mt.base_size = (16 + align_up(size, 8)).max(MIN_OBJECT_SIZE);
         mt.shape = if is_value { Shape::Boxed } else { Shape::Object };
         mt.data_off = 8;

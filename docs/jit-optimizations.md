@@ -1,8 +1,9 @@
-> **Scope:** JavaScript only. A prioritized list of optimizations for the deleted JS JIT
-> (formerly `crates/lumen-js/src/bytecode/jit/`; file references are to git history), compared
-> against RyuJIT. JS now runs on the shared JIT of `lumen-vm` ([lumen-vm.md](lumen-vm.md)); items
-> here apply to it only where they are about the shared IR or `lumen-codegen`. Statements about the code and measured numbers date
-> from September 2026 and are not re-verified.
+> **Historical roadmap from September 2026.** The original JS JIT described
+> below was removed. Its file references and measurements describe that
+> implementation. JavaScript now uses [the shared VM](lumen-vm.md).
+> See [current coverage](ir-optimizer.md#roadmap-coverage) for the shared
+> implementation, remaining gaps, optimization levels and benchmarks.
+> The original checklist is preserved for context.
 
 # RyuJIT optimizations for lumen's JIT: prioritized todo
 

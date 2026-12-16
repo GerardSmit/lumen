@@ -114,10 +114,7 @@ pub extern "C" fn f64_max(a: f64, b: f64) -> f64 {
 }
 /// JavaScript `ToInt32`: truncate, reduce modulo 2^32; NaN and infinities give 0.
 pub extern "C" fn js_to_int32(a: f64) -> i32 {
-    if !a.is_finite() {
-        return 0;
-    }
-    ((a.trunc() % 4294967296.0) as i64) as i32
+    lumen_common::float::trunc_i32_wrapping(a)
 }
 
 pub fn addr<T>(f: T) -> usize

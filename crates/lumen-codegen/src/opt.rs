@@ -1,63 +1,205 @@
 //! Mid-level optimizations over SSA.
 //!
-//! [`optimize`] runs the pipeline: unreachable-block removal, trivial block-parameter removal,
-//! dominator-scoped GVN with constant folding, algebraic identities and branch folding,
-//! loop-invariant code motion ([`crate::licm`]), load forwarding, then dead-code elimination
-//! (including dead block parameters and their branch arguments).
+//! [`optimize`] uses [`OptLevel::Balanced`]. All levels simplify the control-flow graph,
+//! fold constants and guards, number values in dominance order, forward loads and
+//! eliminate dead code. The policy controls loop transformations, scalar promotion,
+//! range analysis, vectorization and code growth. Drivers can use [`optimize_verified`]
+//! to check their input and share the first control-flow analysis with the pipeline.
 
 use crate::cfg::Cfg;
 use crate::eval;
 use crate::ir::*;
 use lumen_common::fasthash::FastMap;
 
+mod flow;
+pub(crate) mod induction;
+pub(crate) mod memory;
+mod ranges;
+mod scalar;
+mod stats;
+#[cfg(test)]
+mod tests;
+mod vector;
+pub use stats::OptStats;
+
+/// Cost policy for the shared SSA optimizer. This is independent of when a
+/// frontend decides to compile, and of any subsequent LLVM optimization.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OptLevel {
+    /// Minimize compile latency. Skip loop rewrites and exit sinking.
+    Fast,
+    /// Normal JIT policy, including bounded unrolling and loop versioning.
+    #[default]
+    Balanced,
+    /// Spend more compile time simplifying hot code.
+    Speed,
+    /// Native image policy. Never duplicate loops or sink into multiple exits.
+    Size,
+}
+
+impl std::str::FromStr for OptLevel {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "fast" => Ok(Self::Fast),
+            "balanced" => Ok(Self::Balanced),
+            "speed" => Ok(Self::Speed),
+            "size" => Ok(Self::Size),
+            _ => Err("expected fast, balanced, speed or size"),
+        }
+    }
+}
+
+impl OptLevel {
+    /// Process-wide override for VM and native image drivers. Explicit library
+    /// calls remain deterministic. Read once so background jobs agree.
+    pub fn configured_or(default: Self) -> Self {
+        static LEVEL: std::sync::OnceLock<Option<OptLevel>> = std::sync::OnceLock::new();
+        LEVEL
+            .get_or_init(|| {
+                let raw = std::env::var("LUMEN_OPT_LEVEL").ok()?;
+                raw.parse()
+                    .map_err(|why| eprintln!("ignoring LUMEN_OPT_LEVEL={raw:?}, {why}"))
+                    .ok()
+            })
+            .unwrap_or(default)
+    }
+}
+
+/// Optimize with the normal JIT policy.
 pub fn optimize(func: &mut Function) {
-    optimize_impl(func, true);
+    optimize_with_level(func, OptLevel::Balanced);
 }
 
-/// AOT size mode keeps the scalar loop body instead of cloning it.
+/// Optimize for compact code, without cloning loops.
 pub fn optimize_for_size(func: &mut Function) {
-    optimize_impl(func, false);
+    optimize_with_level(func, OptLevel::Size);
 }
 
-fn optimize_impl(func: &mut Function, unroll: bool) {
-    // The CFG is reused while no pass changes a branch; removing unreachable blocks keeps it valid.
-    let mut cfg = None;
-    remove_unreachable(func);
-    invert_negated_branches(func);
-    simplify_params(func);
-    narrow_params(func);
-    gvn_cached(func, &mut cfg);
-    // Another GVN pass only has something to find after a change since the last one.
-    let mut dirty = remove_unreachable(func);
-    dirty |= simplify_params(func);
-    dirty |= narrow_params(func);
-    // Small constant-trip loops: unroll fully, then fold their induction values.
-    if unroll && crate::unroll::unroll(func) {
-        cfg = None;
-        simplify_params(func);
-        gvn_cached(func, &mut cfg);
-        remove_unreachable(func);
-        simplify_params(func);
-        dirty = true;
-    }
-    // After GVN has merged duplicates, so each invariant value is hoisted once; before load
-    // forwarding, which then sees the hoisted loads in the preheader.
-    dirty |= crate::licm::licm_cached(func, &mut cfg);
-    dirty |= crate::version::version_loops_cached(func, &mut cfg);
-    dirty |= forward_loads(func, &mut cfg);
-    // Parameters simplified away or loads forwarded can expose constant branch conditions.
-    if dirty {
-        gvn_cached(func, &mut cfg);
-        remove_unreachable(func);
-        simplify_params(func);
-    }
-    sink_into_exits(func, &mut cfg);
-    dce(func);
+/// Run exactly one optimization pipeline. The optional diagnostic handle lets
+/// an emitter report the final code size alongside the IR pass measurements.
+pub fn optimize_with_level(func: &mut Function, level: OptLevel) -> OptStats {
+    let simd128 = cfg!(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_feature = "simd128"
+    ));
+    optimize_for_target(func, level, simd128)
+}
+
+/// Cross-compilers specify whether the destination supports V128 operations.
+/// On targets without them no scalar input is widened.
+pub fn optimize_for_target(func: &mut Function, level: OptLevel, simd128: bool) -> OptStats {
+    let stats = pipeline(func, level, simd128, None);
     debug_assert!(
         crate::verify::verify(func).is_ok(),
         "{}",
         crate::verify::verify(func).unwrap_err()
     );
+    stats
+}
+
+/// For drivers that validate generated IR. Reuse the initial dominance
+/// analysis, then check the result against a freshly constructed CFG.
+pub fn optimize_verified(
+    func: &mut Function,
+    level: OptLevel,
+    simd128: bool,
+) -> Result<OptStats, String> {
+    let cfg = crate::verify::verify_and_cfg(func).map_err(|e| format!("verify: {e}"))?;
+    let stats = pipeline(func, level, simd128, Some(cfg));
+    crate::verify::verify(func).map_err(|e| format!("verify after optimize: {e}"))?;
+    Ok(stats)
+}
+
+fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option<Cfg>) -> OptStats {
+    let mut stats = stats::Stats::new(func, level);
+    macro_rules! pass {
+        ($name:literal, $expr:expr) => {{
+            let result = $expr;
+            stats.pass(func, $name);
+            result
+        }};
+    }
+    let speed = matches!(level, OptLevel::Balanced | OptLevel::Speed);
+    let fast = level == OptLevel::Fast;
+    // CFG and natural loops are valid until a pass changes an edge.
+    pass!("reachable", {
+        if let Some(graph) = &cfg {
+            func.layout.retain(|&b| graph.is_reachable(b));
+        } else {
+            remove_unreachable(func);
+        }
+    });
+    if matches!(level, OptLevel::Speed | OptLevel::Size) {
+        pass!("scalar", scalar::promote(func, &mut cfg));
+    }
+    pass!("invert", invert_negated_branches(func));
+    pass!("params", simplify_params(func));
+    if !fast {
+        pass!("narrow", narrow_params(func));
+    }
+    pass!("gvn", gvn_cached(func, &mut cfg));
+    // GVN invalidates cfg only after a terminator changes.
+    let mut dirty = cfg.is_none() && pass!("reachable", remove_unreachable(func));
+    dirty |= pass!("params", simplify_params(func));
+    if !fast {
+        dirty |= pass!("narrow", narrow_params(func));
+        let loops = pass!(
+            "loops",
+            !cfg.get_or_insert_with(|| Cfg::new(func))
+                .natural_loops()
+                .is_empty()
+        );
+        if speed && loops && pass!("unroll", crate::unroll::unroll_cached(func, &mut cfg)) {
+            pass!("params", simplify_params(func));
+            pass!("gvn", gvn_cached(func, &mut cfg));
+            if cfg.is_none() {
+                pass!("reachable", remove_unreachable(func));
+            }
+            pass!("params", simplify_params(func));
+            dirty = true;
+        }
+        if loops {
+            dirty |= pass!("licm", crate::licm::licm_cached(func, &mut cfg));
+            if speed {
+                dirty |= pass!(
+                    "version",
+                    crate::version::version_loops_cached(func, &mut cfg)
+                );
+            }
+        }
+    }
+    dirty |= pass!("forward", forward_loads(func, &mut cfg, level));
+    if matches!(level, OptLevel::Speed | OptLevel::Size) {
+        let graph = cfg.get_or_insert_with(|| Cfg::new(func));
+        let (seeds, changed) = pass!(
+            "induction",
+            induction::analyze(func, graph, level == OptLevel::Speed)
+        );
+        dirty |= changed;
+        dirty |= pass!("ranges", ranges::simplify(func, graph, &seeds));
+    }
+    if dirty && !fast {
+        pass!("gvn", gvn_cached(func, &mut cfg));
+        if cfg.is_none() {
+            pass!("reachable", remove_unreachable(func));
+        }
+        pass!("params", simplify_params(func));
+    }
+    if level == OptLevel::Speed && simd128 {
+        pass!("vectorize", vector::vectorize(func));
+    }
+    if speed && func.layout.len() > 1 {
+        pass!("sink", sink_into_exits(func, &mut cfg));
+    }
+    if !fast && func.layout.len() > 1 {
+        let graph = cfg.get_or_insert_with(|| Cfg::new(func));
+        pass!("flow", flow::simplify(func, graph, level));
+    }
+    pass!("dce", dce(func));
+    stats.finish()
 }
 
 /// `brif (b ^ 1), T, E` on a 0/1 value `b` becomes `brif b, E, T`, so backends can branch on
@@ -111,6 +253,21 @@ pub fn remove_unreachable(func: &mut Function) -> bool {
     }
     func.layout.retain(|b| seen[b.index()]);
     true
+}
+
+/// A single incoming conditional edge implies the tested value for the whole
+/// dominated subtree. The CFG deduplicates successors, so a branch that sends
+/// different arguments to the same block does not establish a condition.
+fn incoming_condition(func: &Function, cfg: &Cfg, b: Block) -> Option<(Value, bool)> {
+    let &[pred] = &cfg.preds[b.index()] else { return None };
+    if b == func.entry() {
+        return None;
+    }
+    let InstData::Brif { cond, then, else_ } = func.inst(func.terminator(pred)?) else {
+        return None;
+    };
+    let taken = then.block == b;
+    (taken != (else_.block == b)).then_some((*cond, taken))
 }
 
 /// Every block's incoming branch edges as (terminator, successor slot), in one allocation.
@@ -239,35 +396,6 @@ pub fn simplify_params(func: &mut Function) -> bool {
     any_change
 }
 
-/// The I32 `x` when `v` is `FromSint(x)` to F64.
-fn exact_i32_source(func: &Function, v: Value) -> Option<Value> {
-    let ValueDef::Result(inst, 0) = func.values[func.resolve(v).index()].def else {
-        return None;
-    };
-    match *func.inst(inst) {
-        InstData::Convert {
-            op: ConvOp::FromSint,
-            to: Type::F64,
-            arg,
-        } if func.value_type(arg) == Type::I32 => Some(func.resolve(arg)),
-        _ => None,
-    }
-}
-
-/// Whether `v` is an integer-to-float conversion: never NaN and never -0.0.
-fn is_int_to_float(func: &Function, v: Value) -> bool {
-    let ValueDef::Result(inst, 0) = func.values[func.resolve(v).index()].def else {
-        return false;
-    };
-    matches!(
-        func.inst(inst),
-        InstData::Convert {
-            op: ConvOp::FromSint | ConvOp::FromUint,
-            ..
-        }
-    )
-}
-
 /// Comparisons whose outcome is fixed because an operand comes from an integer conversion:
 /// `x == x` / `x != x` on a non-NaN, and a test for the -0.0 bit pattern.
 fn fold_int_float_compare(func: &Function, data: &InstData) -> Option<u64> {
@@ -276,7 +404,7 @@ fn fold_int_float_compare(func: &Function, data: &InstData) -> Option<u64> {
         InstData::FloatCmp {
             cc: cc @ (FloatCC::Eq | FloatCC::Ne),
             args: [a, b],
-        } if func.resolve(*a) == func.resolve(*b) && is_int_to_float(func, *a) => {
+        } if func.resolve(*a) == func.resolve(*b) && func.is_int_to_float(*a) => {
             Some((*cc == FloatCC::Eq) as u64)
         }
         InstData::IntCmp {
@@ -296,7 +424,7 @@ fn fold_int_float_compare(func: &Function, data: &InstData) -> Option<u64> {
                     op: ConvOp::Bitcast,
                     to: Type::I64,
                     arg,
-                } if func.value_type(arg) == Type::F64 && is_int_to_float(func, arg) => {
+                } if func.value_type(arg) == Type::F64 && func.is_int_to_float(arg) => {
                     Some((*cc == IntCC::Ne) as u64)
                 }
                 _ => None,
@@ -314,7 +442,7 @@ enum ExactI32 {
 }
 
 fn exact_i32_operand(func: &Function, v: Value) -> Option<ExactI32> {
-    if let Some(x) = exact_i32_source(func, v) {
+    if let Some(x) = func.exact_i32_source(v) {
         return Some(ExactI32::Value(x));
     }
     let f = f64::from_bits(const_of(func, v).filter(|_| func.value_type(v) == Type::F64)?);
@@ -368,6 +496,14 @@ fn materialize_i32(func: &mut Function, block: Block, at: &mut usize, e: ExactI3
 /// narrowed parameter's conversion can make another parameter's arguments qualify.
 fn narrow_params(func: &mut Function) -> bool {
     let entry = func.entry();
+    if !func.layout.iter().skip(1).any(|b| {
+        func.blocks[b.index()]
+            .params
+            .iter()
+            .any(|&v| func.value_type(v) == Type::F64)
+    }) {
+        return false;
+    }
     let mut any_change = false;
     for _ in 0..8 {
         let incoming = incoming_all(func);
@@ -377,7 +513,11 @@ fn narrow_params(func: &mut Function) -> bool {
             if b == entry || incoming.of(b).is_empty() {
                 continue;
             }
-            let old_params = func.blocks[b.index()].params.clone();
+            let params = &func.blocks[b.index()].params;
+            if !params.iter().any(|&v| func.value_type(v) == Type::F64) {
+                continue;
+            }
+            let old_params = params.clone();
             let mut drop = vec![false; old_params.len()];
             let mut narrowed: Vec<(usize, Value)> = Vec::new();
             for (i, &p) in old_params.iter().enumerate() {
@@ -386,7 +526,7 @@ fn narrow_params(func: &mut Function) -> bool {
                 }
                 let qualifies = incoming.of(b).iter().all(|&(t, slot)| {
                     let a = func.resolve(func.inst(t).successors()[slot as usize].args[i]);
-                    a == p || exact_i32_source(func, a).is_some()
+                    a == p || func.exact_i32_source(a).is_some()
                 });
                 let carries_value = incoming.of(b).iter().any(|&(t, slot)| {
                     func.resolve(func.inst(t).successors()[slot as usize].args[i]) != p
@@ -400,7 +540,7 @@ fn narrow_params(func: &mut Function) -> bool {
                     let arg = if a == p {
                         narrow
                     } else {
-                        exact_i32_source(func, a).unwrap()
+                        func.exact_i32_source(a).unwrap()
                     };
                     func.insts[t.index()].successor_mut(slot as usize).args.push(arg);
                 }
@@ -411,15 +551,13 @@ fn narrow_params(func: &mut Function) -> bool {
                 continue;
             }
             drop.resize(func.blocks[b.index()].params.len(), false);
-            let mut at = 0;
-            for &(i, narrow) in &narrowed {
+            for (at, &(i, narrow)) in narrowed.iter().enumerate() {
                 let widen = func.make_inst(InstData::Convert {
                     op: ConvOp::FromSint,
                     to: Type::F64,
                     arg: narrow,
                 });
                 func.blocks[b.index()].insts.insert(at, widen);
-                at += 1;
                 func.replace_uses(old_params[i], func.results(widen)[0]);
             }
             remove_params(func, b, &drop, incoming.of(b));
@@ -434,11 +572,27 @@ fn narrow_params(func: &mut Function) -> bool {
     any_change
 }
 
+// Both callers collect deletions in block order. A linear merge avoids
+// scanning a large block's removal list once for every instruction.
+fn remove_in_order(insts: &mut Vec<Inst>, mut removed: &[Inst]) {
+    if !removed.is_empty() {
+        insts.retain(|i| {
+            if removed.first() == Some(i) {
+                removed = &removed[1..];
+                false
+            } else {
+                true
+            }
+        });
+        debug_assert!(removed.is_empty());
+    }
+}
+
 /// Memory contents known at a program point: the value a load of `kind` at `addr + offset` yields.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Known {
     addr: Value,
-    offset: i32,
+    offset: i64,
     kind: MemKind,
     value: Value,
     class: AliasClass,
@@ -484,33 +638,70 @@ fn store_forwards(func: &Function, kind: MemKind, value: Value) -> bool {
     )
 }
 
-/// Redundant-load elimination and store-to-load forwarding. Each block starts from the memory
-/// facts at the end of its only predecessor (when that one is earlier in reverse postorder, so
-/// every fact's value dominates it) and from nothing otherwise. A store to another address value
+/// Redundant-load elimination and store-to-load forwarding. Acyclic joins
+/// can intersect facts or merge differing values on demand. A store to another address value
 /// in the same or an unknown alias class, an overlapping store, or a call writing the fact's
 /// class drops the facts it may affect; readonly facts survive everything. Terminators are
-/// untouched; whether anything changed.
-fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
+/// untouched. A marked store of the current value can also disappear.
+/// Only new SSA aliases require another round of value numbering.
+fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>, level: OptLevel) -> bool {
+    if !func.insts.iter().enumerate().any(|(i, data)| match data {
+        InstData::Load { .. } => true,
+        InstData::Store { .. } => func.mem_flags(Inst(i as u32)).writeback,
+        _ => false,
+    }) {
+        return false;
+    }
     let cfg = cfg_slot.take().unwrap_or_else(|| Cfg::new(func));
-    let incoming = incoming_all(func);
-    let mut ends: Vec<Option<Vec<Known>>> = vec![None; func.blocks.len()];
+    let local = level == OptLevel::Fast;
+    let mut ends: Vec<Vec<Known>> = if local {
+        vec![]
+    } else {
+        vec![Vec::new(); func.blocks.len()]
+    };
     let mut changed = false;
     let mut removed: Vec<Inst> = Vec::new();
+    let mut join_budget = 16;
     for &b in &cfg.rpo {
-        let mut known: Vec<Known> = match (incoming.of(b).len(), &cfg.preds[b.index()]) {
-            (1, &[p]) if cfg.rpo_index[p.index()] < cfg.rpo_index[b.index()] => {
-                ends[p.index()].clone().unwrap_or_default()
+        let preds = &cfg.preds[b.index()];
+        let mut merge = false;
+        // Duplicate edges from one predecessor have the same memory state.
+        let mut known = match &cfg.preds[b.index()] {
+            [p] if !local && cfg.rpo_index[p.index()] < cfg.rpo_index[b.index()] => {
+                if cfg.succs[p.index()].len() == 1 {
+                    std::mem::take(&mut ends[p.index()])
+                } else {
+                    ends[p.index()].clone()
+                }
+            }
+            [p, rest @ ..]
+                if matches!(level, OptLevel::Speed | OptLevel::Size)
+                    && cfg.preds[b.index()]
+                        .iter()
+                        .all(|q| cfg.rpo_index[q.index()] < cfg.rpo_index[b.index()]) =>
+            {
+                // A fact must have the same SSA value, access and effect metadata
+                // on *every* edge. Never import facts from a loop backedge.
+                merge = level == OptLevel::Speed && preds.len() <= 4;
+                let mut common = ends[p.index()].clone();
+                for q in rest {
+                    common.retain(|e| ends[q.index()].contains(e));
+                    if common.is_empty() {
+                        break;
+                    }
+                }
+                common
             }
             _ => Vec::new(),
         };
         removed.clear();
         for k in 0..func.blocks[b.index()].insts.len() {
             let inst = func.blocks[b.index()].insts[k];
-            match func.inst(inst).clone() {
+            match *func.inst(inst) {
                 InstData::Load { kind, addr, offset } => {
-                    let addr = func.resolve(addr);
                     let result = func.results(inst)[0];
                     let flags = func.mem_flags(inst);
+                    let (addr, offset) = memory::address(func, addr, offset, func.cell(flags.class));
                     let hit = known
                         .iter()
                         .find(|e| e.addr == addr && e.offset == offset && e.kind == kind);
@@ -523,14 +714,24 @@ fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
                         if known.len() == KNOWN_CAP {
                             known.remove(0);
                         }
-                        known.push(Known {
+                        let mut fact = Known {
                             addr,
                             offset,
                             kind,
                             value: result,
                             class: flags.class,
                             readonly: flags.readonly,
-                        });
+                        };
+                        if merge && join_budget > 0 {
+                            if let Some(v) = memory::join_value(func, &ends, preds, b, &fact) {
+                                fact.value = v;
+                                func.replace_uses(result, v);
+                                removed.push(inst);
+                                changed = true;
+                                join_budget -= 1;
+                            }
+                        }
+                        known.push(fact);
                     }
                 }
                 InstData::Store {
@@ -539,20 +740,40 @@ fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
                     value,
                     offset,
                 } => {
-                    let addr = func.resolve(addr);
-                    let class = func.mem_flags(inst).class;
-                    let (lo, hi) = (offset as i64, offset as i64 + kind.bytes() as i64);
+                    merge = false;
+                    let flags = func.mem_flags(inst);
+                    let class = flags.class;
+                    let cell = func.cell(class);
+                    let (addr, offset) = memory::address(func, addr, offset, cell);
+                    let value = func.resolve(value);
+                    let mut unchanged = false;
                     known.retain(|e| {
+                        // Compare SSA identities, never floating equality (signed
+                        // zero and NaN payloads matter). Keep the original fact
+                        // without extending it past any possible clobber.
+                        if flags.writeback
+                            && e.addr == addr
+                            && e.offset == offset
+                            && e.class == class
+                            && e.kind == kind
+                            && !e.readonly
+                            && func.resolve(e.value) == value
+                        {
+                            unchanged = true;
+                            return true;
+                        }
                         e.readonly
                             || (class.is_known()
                                 && e.class.is_known()
                                 && !class.may_alias(e.class))
-                            || e.addr == addr && {
-                                let (elo, ehi) =
-                                    (e.offset as i64, e.offset as i64 + e.kind.bytes() as i64);
-                                ehi <= lo || hi <= elo
-                            }
+                            || e.addr == addr && memory::disjoint(
+                                func.value_type(addr), offset, kind.bytes(), cell, e.offset, e.kind.bytes(),
+                            )
                     });
+                    if unchanged {
+                        removed.push(inst);
+                        continue;
+                    }
                     if store_forwards(func, kind, value) {
                         if known.len() == KNOWN_CAP {
                             known.remove(0);
@@ -561,7 +782,7 @@ fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
                             addr,
                             offset,
                             kind,
-                            value: func.resolve(value),
+                            value,
                             class,
                             readonly: false,
                         });
@@ -569,26 +790,28 @@ fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
                 }
                 InstData::Prefetch { .. } | InstData::TrapIf { .. } => {}
                 InstData::Call { .. } | InstData::CallIndirect { .. } => {
+                    merge = false;
                     let writes = func.writes(inst);
                     known.retain(|e| e.readonly || !writes.may_touch(e.class));
                 }
-                d if d.is_pure() || d.is_terminator() => {}
-                _ => known.clear(),
+                ref d if d.is_pure() || d.is_terminator() => {}
+                _ => {
+                    merge = false;
+                    known.clear();
+                }
             }
         }
-        if !removed.is_empty() {
-            func.blocks[b.index()]
-                .insts
-                .retain(|i| !removed.contains(i));
+        remove_in_order(&mut func.blocks[b.index()].insts, &removed);
+        if !local {
+            ends[b.index()] = known;
         }
-        ends[b.index()] = Some(known);
     }
     func.resolve_aliases();
     *cfg_slot = Some(cfg);
     changed
 }
 
-fn const_of(func: &Function, v: Value) -> Option<u64> {
+pub(crate) fn const_of(func: &Function, v: Value) -> Option<u64> {
     match func.values[func.resolve(v).index()].def {
         ValueDef::Result(inst, 0) => match func.inst(inst) {
             InstData::Iconst { ty, imm } => Some(eval::iconst(*ty, *imm)),
@@ -616,6 +839,40 @@ fn const_data(ty: Type, bits: u64) -> InstData {
     }
 }
 
+/// One-step absorption of a mask, even at low compilation budgets.
+/// Full inter-block known-bit reasoning lives in the ranges pass.
+fn redundant_mask(f: &Function, op: BinaryOp, value: Value, mask: Value) -> bool {
+    let ValueDef::Result(i, 0) = f.values[f.resolve(value).index()].def else {
+        return false;
+    };
+    match *f.inst(i) {
+        InstData::Binary { op: inner, args } if op == inner => {
+            if args.contains(&mask) {
+                return true;
+            }
+            let Some(outer) = const_of(f, mask) else {
+                return false;
+            };
+            args.iter().any(|&v| {
+                const_of(f, v).is_some_and(|bits| {
+                    if op == BinaryOp::Band {
+                        bits & !outer == 0
+                    } else {
+                        outer & !bits == 0
+                    }
+                })
+            })
+        }
+        InstData::Load { kind, .. }
+            if op == BinaryOp::Band && !kind.is_signed() && kind.bytes() < 8 =>
+        {
+            let max = (1u64 << (kind.bytes() * 8)) - 1;
+            const_of(f, mask).is_some_and(|m| max & !m == 0)
+        }
+        _ => false,
+    }
+}
+
 /// An identity that makes `inst` equal to one of its operands.
 fn identity(func: &Function, data: &InstData) -> Option<Value> {
     use BinaryOp::*;
@@ -628,12 +885,17 @@ fn identity(func: &Function, data: &InstData) -> Option<Value> {
                 Iadd | Bor | Bxor if cb == Some(0) => Some(*a),
                 Iadd | Bor | Bxor if ca == Some(0) => Some(*b),
                 Isub | Ishl | Ushr | Sshr | Rotl | Rotr if cb == Some(0) => Some(*a),
+                Imul | Band if cb == Some(0) => Some(*b),
+                Imul | Band if ca == Some(0) => Some(*a),
+                Bor if cb == Some(ones) => Some(*b),
+                Bor if ca == Some(ones) => Some(*a),
                 Imul if cb == Some(1) => Some(*a),
                 Imul if ca == Some(1) => Some(*b),
                 Sdiv | Udiv if cb == Some(1) => Some(*a),
                 Band if cb == Some(ones) => Some(*a),
                 Band if ca == Some(ones) => Some(*b),
-                Band | Bor if a == b => Some(*a),
+                Band | Bor if a == b || redundant_mask(func, *op, *a, *b) => Some(*a),
+                Band | Bor if redundant_mask(func, *op, *b, *a) => Some(*b),
                 _ => None,
             }
         }
@@ -649,6 +911,80 @@ fn identity(func: &Function, data: &InstData) -> Option<Value> {
         }
         _ => None,
     }
+}
+
+/// Reuse new immediates across blocks and insert them in one batch. Inserting
+/// ahead of each use separately is quadratic for large straight-line functions.
+#[derive(Default)]
+struct Constants {
+    pooled: FastMap<(Type, u64), Value>,
+    insts: Vec<Inst>,
+}
+
+impl Constants {
+    fn get(&mut self, f: &mut Function, ty: Type, bits: u64) -> Value {
+        *self.pooled.entry((ty, bits)).or_insert_with(|| {
+            let inst = f.make_inst(const_data(ty, bits));
+            self.insts.push(inst);
+            f.results(inst)[0]
+        })
+    }
+
+    fn insert(self, f: &mut Function) {
+        if !self.insts.is_empty() {
+            let entry = f.entry();
+            f.blocks[entry.index()].insts.splice(..0, self.insts);
+        }
+    }
+}
+
+/// Exact integer strength reductions. Keep signed division/remainder for the
+/// target unless the sign is proved: rounding towards zero differs from shift.
+fn reduce(f: &mut Function, i: Inst, constants: &mut Constants) {
+    use BinaryOp::*;
+    let (op, x, k) = match *f.inst(i) {
+        InstData::IntCmp { cc, args: [a, b] } if a == b => {
+            f.insts[i.index()] = const_data(Type::I32, eval::icmp(cc, f.value_type(a), 0, 0));
+            return;
+        }
+        InstData::Binary {
+            op: Isub | Bxor,
+            args: [a, b],
+        } if a == b => {
+            f.insts[i.index()] = const_data(f.value_type(a), 0);
+            return;
+        }
+        InstData::Binary {
+            op: op @ (Imul | Udiv | Urem),
+            args: [a, b],
+        } => {
+            if let Some(k) = const_of(f, b) {
+                (op, a, k)
+            } else if op == Imul {
+                let Some(k) = const_of(f, a) else { return };
+                (op, b, k)
+            } else {
+                return;
+            }
+        }
+        _ => return,
+    };
+    if !k.is_power_of_two() {
+        return;
+    }
+    let ty = f.value_type(x);
+    let (op, bits) = match op {
+        Urem if k == 1 => {
+            f.insts[i.index()] = const_data(ty, 0);
+            return;
+        }
+        Urem => (Band, k - 1),
+        Udiv => (Ushr, k.trailing_zeros() as u64),
+        Imul => (Ishl, k.trailing_zeros() as u64),
+        _ => unreachable!(),
+    };
+    let rhs = constants.get(f, ty, bits);
+    f.insts[i.index()] = InstData::Binary { op, args: [x, rhs] };
 }
 
 /// Canonical form for hashing: commutative operands ordered, constants to the right.
@@ -680,15 +1016,45 @@ pub fn gvn(func: &mut Function) {
     gvn_cached(func, &mut None);
 }
 
+/// Look up and install in one hash probe. Save a rollback key only inside
+/// a nested dominator scope. The entry block dominates the entire function.
+#[inline]
+fn value_number(
+    table: &mut FastMap<InstData, Value>,
+    log: &mut Vec<InstData>,
+    nested: bool,
+    key: InstData,
+    value: Value,
+) -> Option<Value> {
+    use std::collections::hash_map::Entry;
+    match table.entry(key) {
+        Entry::Occupied(entry) => Some(*entry.get()),
+        Entry::Vacant(entry) => {
+            if nested {
+                log.push(entry.key().clone());
+            }
+            entry.insert(value);
+            None
+        }
+    }
+}
+
 /// [`gvn`] over `cfg` when present (it must describe `func`); afterwards `cfg` is `None` if
 /// the pass changed a terminator, and otherwise still describes `func`.
 fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
     let cfg = cfg_slot.take().unwrap_or_else(|| Cfg::new(func));
-    let children = cfg.dom_children_adj();
+    let children = cfg.cached_dom_children();
+    let mut constants = Constants::default();
     let mut table: FastMap<InstData, Value> = FastMap::default();
+    // Bound the initial reservation for large straight-line functions.
+    let entry_size = func.blocks[func.entry().index()].insts.len();
+    if entry_size >= 32 {
+        table.reserve(entry_size.min(2048));
+    }
     let mut log: Vec<InstData> = Vec::new();
-    let incoming = incoming_all(func);
-    let mut facts: FastMap<Value, bool> = FastMap::default();
+    // SSA ids are dense. Allocate one byte per value only on the first
+    // useful assumption, and roll it back with the expression table.
+    let mut facts: Vec<Option<bool>> = Vec::new();
     let mut fact_log: Vec<Value> = Vec::new();
     let mut terminators_changed = false;
     enum Step {
@@ -704,7 +1070,7 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
                     table.remove(&k);
                 }
                 for v in fact_log.drain(fact_mark..) {
-                    facts.remove(&v);
+                    facts[v.index()] = None;
                 }
                 continue;
             }
@@ -712,12 +1078,8 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
         };
         let mark = log.len();
         let fact_mark = fact_log.len();
-        if let [(t, slot)] = *incoming.of(b) {
-            if b != func.entry() {
-                if let InstData::Brif { cond, .. } = func.inst(t) {
-                    assume(func, &mut facts, &mut fact_log, *cond, slot == 0);
-                }
-            }
+        if let Some((cond, taken)) = incoming_condition(func, &cfg, b) {
+            assume(func, &mut facts, &mut fact_log, cond, taken);
         }
         removed.clear();
         let mut at = 0;
@@ -745,31 +1107,19 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
                 arg,
             } = func.inst(inst)
             {
-                if let ValueDef::Result(source, 0) = func.values[arg.index()].def {
-                    if let InstData::Convert {
-                        op: ConvOp::FromSint,
-                        to: Type::F64,
-                        arg: integer,
-                    } = *func.inst(source)
-                    {
-                        if func.value_type(integer) == Type::I32 {
-                            match *to {
-                                Type::I32 => {
-                                    let result = func.results(inst)[0];
-                                    func.replace_uses(result, integer);
-                                    removed.push(inst);
-                                    continue;
-                                }
-                                Type::I64 => {
-                                    func.insts[inst.index()] = InstData::Convert {
-                                        op: ConvOp::Sext,
-                                        to: Type::I64,
-                                        arg: integer,
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
+                if let Some(integer) = func.exact_i32_source(*arg) {
+                    if *to == Type::I32 {
+                        let result = func.results(inst)[0];
+                        func.replace_uses(result, integer);
+                        removed.push(inst);
+                        continue;
+                    }
+                    if *to == Type::I64 {
+                        func.insts[inst.index()] = InstData::Convert {
+                            op: ConvOp::Sext,
+                            to: Type::I64,
+                            arg: integer,
+                        };
                     }
                 }
             }
@@ -804,7 +1154,7 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
                 InstData::Brif { cond, then, else_ } => {
                     let folded = if let Some(c) = const_of(func, *cond) {
                         Some(if c as u32 != 0 { then } else { else_ })
-                    } else if let Some(&t) = facts.get(&func.resolve(*cond)) {
+                    } else if let Some(&Some(t)) = facts.get(func.resolve(*cond).index()) {
                         Some(if t { then } else { else_ })
                     } else if then == else_ {
                         Some(then)
@@ -831,9 +1181,12 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
                     continue;
                 }
                 InstData::TrapIf { cond, code } => {
-                    match const_of(func, *cond) {
-                        Some(0) => removed.push(inst),
-                        Some(_) => {
+                    match const_of(func, *cond)
+                        .map(|c| c != 0)
+                        .or_else(|| facts.get(cond.index()).copied().flatten())
+                    {
+                        Some(false) => removed.push(inst),
+                        Some(true) => {
                             // Always traps: the rest of the block is dead.
                             let code = *code;
                             func.insts[inst.index()] = InstData::Trap { code };
@@ -841,9 +1194,22 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
                             terminators_changed = true;
                             break;
                         }
-                        None => {}
+                        // Executing the next instruction proves the guard passed.
+                        None => assume(func, &mut facts, &mut fact_log, *cond, false),
                     }
                     continue;
+                }
+                InstData::Select {
+                    cond,
+                    if_true,
+                    if_false,
+                } => {
+                    if let Some(&Some(truth)) = facts.get(cond.index()) {
+                        let value = if truth { *if_true } else { *if_false };
+                        func.replace_uses(func.results(inst)[0], value);
+                        removed.push(inst);
+                        continue;
+                    }
                 }
                 _ => {}
             }
@@ -859,20 +1225,22 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
                     args: [lhs, rhs],
                 };
             }
+            if let (InstData::IntCmp { cc, args: [a, b] }, Some(&cond)) =
+                (func.inst(inst), fact_log.last())
+            {
+                if let Some(truth) =
+                    ranges::adjacent(func, cond, facts[cond.index()].unwrap(), *cc, *a, *b)
+                {
+                    func.insts[inst.index()] = const_data(Type::I32, truth as u64);
+                }
+            }
             let data = func.inst(inst);
             // A readonly load equals any dominating load of the same location.
             if matches!(data, InstData::Load { .. }) && func.mem_flags(inst).readonly {
                 let result = func.results(inst)[0];
-                match table.get(data) {
-                    Some(&v) => {
-                        func.replace_uses(result, v);
-                        removed.push(inst);
-                    }
-                    None => {
-                        let key = data.clone();
-                        table.insert(key.clone(), result);
-                        log.push(key);
-                    }
+                if let Some(v) = value_number(&mut table, &mut log, b != func.entry(), data.clone(), result) {
+                    func.replace_uses(result, v);
+                    removed.push(inst);
                 }
                 continue;
             }
@@ -903,32 +1271,28 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
                 removed.push(inst);
                 continue;
             }
+            if !args_const {
+                reduce(func, inst, &mut constants);
+            }
             if !func.inst(inst).is_pure() {
                 continue;
             }
 
             let key = canonical(func, func.inst(inst));
-            match table.get(&key) {
-                Some(&v) => {
-                    func.replace_uses(result, v);
-                    removed.push(inst);
-                }
-                None => {
-                    table.insert(key.clone(), result);
-                    log.push(key);
-                }
+            if let Some(v) = value_number(&mut table, &mut log, b != func.entry(), key, result) {
+                func.replace_uses(result, v);
+                removed.push(inst);
             }
         }
-        if !removed.is_empty() {
-            func.blocks[b.index()]
-                .insts
-                .retain(|i| !removed.contains(i));
+        remove_in_order(&mut func.blocks[b.index()].insts, &removed);
+        if b != func.entry() && (mark != log.len() || fact_mark != fact_log.len()) {
+            stack.push(Step::Leave(mark, fact_mark));
         }
-        stack.push(Step::Leave(mark, fact_mark));
         for &c in children[b.index()].iter().rev() {
             stack.push(Step::Enter(c));
         }
     }
+    constants.insert(func);
     func.resolve_aliases();
     if !terminators_changed {
         *cfg_slot = Some(cfg);
@@ -939,7 +1303,7 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
 /// that implies for the operands of a defining Band (nonzero) or Bor (zero).
 fn assume(
     func: &Function,
-    facts: &mut FastMap<Value, bool>,
+    facts: &mut Vec<Option<bool>>,
     log: &mut Vec<Value>,
     cond: Value,
     truth: bool,
@@ -948,19 +1312,22 @@ fn assume(
     if func.value_type(cond) != Type::I32 {
         return;
     }
-    if let std::collections::hash_map::Entry::Vacant(e) = facts.entry(cond) {
-        e.insert(truth);
-        log.push(cond);
-    }
+    let mut record = |v: Value| {
+        if facts.len() <= v.index() {
+            facts.resize(func.values.len(), None);
+        }
+        let fact = &mut facts[v.index()];
+        if fact.is_none() {
+            *fact = Some(truth);
+            log.push(v);
+        }
+    };
+    record(cond);
     if let ValueDef::Result(inst, 0) = func.values[cond.index()].def {
         if let InstData::Binary { op, args } = func.inst(inst) {
             if (*op == BinaryOp::Band && truth) || (*op == BinaryOp::Bor && !truth) {
                 for &a in args {
-                    let a = func.resolve(a);
-                    if let std::collections::hash_map::Entry::Vacant(e) = facts.entry(a) {
-                        e.insert(truth);
-                        log.push(a);
-                    }
+                    record(func.resolve(a));
                 }
             }
         }
@@ -971,8 +1338,8 @@ fn is_foldable_trapping(data: &InstData) -> bool {
     matches!(data, InstData::Binary { .. } | InstData::Convert { .. })
 }
 
-/// Remove pure instructions, loads that cannot trap, and block parameters whose values are
-/// never used.
+/// Remove overwritten private stores, unused pure instructions, unused
+/// loads that cannot trap and unused block parameters.
 pub fn dce(func: &mut Function) {
     let removable = |func: &Function, i: Inst| {
         func.inst(i).is_pure()
@@ -988,11 +1355,22 @@ pub fn dce(func: &mut Function) {
     };
     // Branch edges into each block, for propagating parameter liveness.
     let edges = incoming_all(func);
+    let mut dead_writes = Vec::new();
     for &b in &func.layout {
-        for &inst in &func.blocks[b.index()].insts {
+        let insts = &func.blocks[b.index()].insts;
+        dead_writes.clear();
+        for (at, &inst) in insts.iter().enumerate() {
             let d = func.inst(inst);
             if removable(func, inst) {
                 continue;
+            }
+            if let InstData::Store { kind, addr, offset, .. } = *d {
+                if func.mem_flags(inst).writeback
+                    && memory::overwritten(func, &insts[at + 1..], kind, addr, offset)
+                {
+                    dead_writes.push(inst);
+                    continue;
+                }
             }
             // Effects and control flow: operands are live, except branch arguments, which
             // are live only through their parameter.
@@ -1004,6 +1382,7 @@ pub fn dce(func: &mut Function) {
             }
             // Side-effecting results are kept regardless.
         }
+        remove_in_order(&mut func.blocks[b.index()].insts, &dead_writes);
     }
     let entry = func.entry();
     for &p in &func.blocks[entry.index()].params {
@@ -1114,10 +1493,7 @@ fn sink_into_exits(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
 }
 
 fn sink_with(func: &mut Function, cfg: &Cfg) {
-    let mut cold = crate::cfg::cold_blocks(func, cfg, &cfg.rpo);
-    for &b in &cfg.rpo {
-        cold[b.index()] |= func.blocks[b.index()].cold;
-    }
+    let cold = crate::cfg::slow_paths(func, cfg);
     if !cold.iter().any(|&c| c) {
         return;
     }

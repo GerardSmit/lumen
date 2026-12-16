@@ -176,6 +176,30 @@ struct Field {
     ty: Vec<TokenTree>,
 }
 
+// Make the floating-point layout available even when descriptor types are compiled out.
+// Keep the ordinary conversions after these probes: a host can decline either direction.
+fn float_record(fields: &[Field]) -> (String, String) {
+    let n = fields.len();
+    if !(1..=8).contains(&n) || !fields.iter().all(|f| {
+        matches!(&f.ty[..], [t] if is_ident(t, "f32") || is_ident(t, "f64"))
+    }) {
+        return (String::new(), String::new());
+    }
+    let mut names = String::new();
+    let mut init = String::new();
+    let mut values = String::new();
+    for (i, f) in fields.iter().enumerate() {
+        names.push_str(&format!("{B}::Field::new({:?}, {:?}),", f.snake, f.camel));
+        init.push_str(&format!("{}: __numbers[{i}] as {},", f.ident, f.ty[0]));
+        values.push_str(&format!("self.{} as ::core::primitive::f64,", f.ident));
+    }
+    let layout = format!("const __FIELDS: &[{B}::Field] = &[{names}];");
+    (
+        format!("{layout} if let ::core::option::Option::Some(__numbers) = H::try_read_floats::<{n}>(cx, v, __FIELDS, ::core::option::Option::None) {{ return ::core::result::Result::Ok(Self {{ {init} }}); }}"),
+        format!("{layout} if let ::core::option::Option::Some(__record) = H::try_write_floats(ctx, __FIELDS, [{values}]) {{ return ::core::result::Result::Ok(__record); }}"),
+    )
+}
+
 pub fn expand_record(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
     let opts = parse_opts(attr)?;
     opts.check(&["name", "rename"])?;
@@ -224,6 +248,7 @@ pub fn expand_record(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
     }
 
     let n = fields.len();
+    let (read_floats, write_floats) = float_record(&fields);
     let descs = fields
         .iter()
         .map(|f| {
@@ -271,12 +296,14 @@ pub fn expand_record(attr: TokenStream, item: TokenStream) -> Res<TokenStream> {
          impl<'a, H: {B}::RecordHost> {B}::FromArg<'a, H> for {ty} where {from_bounds} {{\n\
            #[allow(unused_variables)]\n\
            fn from_arg(cx: &'a H::Cx<'_>, v: &'a H::Value, at: {B}::Slot) -> ::core::result::Result<Self, H::Error> {{\n\
+             {read_floats}\n\
              let __d = <{ty} as {B}::Record>::DESC;\n\
              ::core::result::Result::Ok({ty} {{\n{inits}}})\n\
            }}\n\
          }}\n\
          impl<H: {B}::RecordHost> {B}::IntoRet<H> for {ty} where {into_bounds} {{\n\
            fn into_ret(self, ctx: &mut H::Ctx) -> ::core::result::Result<H::Value, H::Error> {{\n\
+             {write_floats}\n\
              let __values: [H::Value; {n}] = [{values}];\n\
              H::record_of(ctx, <{ty} as {B}::Record>::DESC, &__values)\n\
            }}\n\

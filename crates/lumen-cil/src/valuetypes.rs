@@ -551,12 +551,15 @@ impl Runtime {
             }
             extops::COPY if i.aux == extops::BLOCK => {
                 let n = th.slot(c).as_integer().unwrap_or(0) as usize;
+                // A zero-length block operation does not dereference either address.
+                if n == 0 { return Ok(()); }
                 let (dst, src) = (self.target(th.slot(a))?, self.target(th.slot(b))?);
                 // SAFETY: the program asks for `n` valid bytes at both addresses.
                 unsafe { crate::corelib::mem::copy(dst, src, n) };
             }
             extops::ZERO if i.aux == extops::BLOCK => {
                 let n = th.slot(c).as_integer().unwrap_or(0) as usize;
+                if n == 0 { return Ok(()); }
                 let byte = th.slot(b).as_integer().unwrap_or(0) as u8;
                 let dst = self.target(th.slot(a))?;
                 // SAFETY: as above.
@@ -564,6 +567,7 @@ impl Runtime {
             }
             extops::COPY if i.aux & extops::ELEMS != 0 => {
                 let n = th.slot(c).as_integer().unwrap_or(0) as usize;
+                if n == 0 { return Ok(()); }
                 let (dst, src) = (self.target(th.slot(a))?, self.target(th.slot(b))?);
                 let (size, refs) = self.struct_facts(TypeId(i.aux & !extops::ELEMS));
                 // SAFETY: the program asks for `n` valid elements at both addresses.
@@ -669,6 +673,37 @@ impl Runtime {
                 // SAFETY: the box has room for the struct; `src` holds one.
                 unsafe { copy_value(payload(&g).body() as usize, src, size, refs) };
                 th.set_slot(a, Value::Obj(g));
+            }
+            extops::MKREFANY => {
+                let dst = self.target(th.slot(a))?;
+                let handle = self.type_handle(TypeId(i.aux));
+                // SAFETY: the translator reserved a TypedReference with two
+                // native slots. The pointer's owner stays pinned by its producer.
+                unsafe {
+                    store(dst as *mut u8, Store::Ptr, th.slot(b));
+                    store((dst + 8) as *mut u8, Store::NInt, &handle);
+                }
+            }
+            extops::REFANYVAL | extops::REFANYTYPE => {
+                let src = self.target(th.slot(b))?;
+                // SAFETY: the second field of a TypedReference is the native
+                // type handle. Compare identities before exposing the address.
+                let handle = unsafe { crate::corelib::mem::read::<i64>(src + 8) };
+                let value = if i.opcode() == extops::REFANYVAL {
+                    if self.type_handle(TypeId(i.aux)).as_integer() != Some(handle) {
+                        return Err(self.exc(RtExc::InvalidCast("Typed reference has a different type.".into())));
+                    }
+                    // SAFETY: the first field of the checked reference is its managed pointer.
+                    unsafe { load(src as *const u8, Store::Ptr) }
+                } else if handle == 0 {
+                    Value::Null
+                } else {
+                    let ty = (0..self.ts.type_count()).map(|n| TypeId(n as u32))
+                        .find(|&id| self.type_handle(id).as_integer() == Some(handle));
+                    let Some(ty) = ty else { return self.bad_program("invalid typed reference") };
+                    self.type_object(ty)?
+                };
+                th.set_slot(a, value);
             }
             extops::UNBOXV => {
                 let v = th.slot(b).clone();
@@ -787,6 +822,12 @@ impl Runtime {
                 let n = th.slot(b).as_integer().unwrap_or(0);
                 if !(0..=i32::MAX as i64).contains(&n) {
                     return Err(self.exc(RtExc::Overflow));
+                }
+                // localloc of zero produces a null native pointer. Do not give
+                // a subsequent write access to the next frame allocation.
+                if n == 0 {
+                    th.set_slot(a, Value::NInt(0));
+                    return Ok(());
                 }
                 match self.vt.alloc(key, n as usize, 0, 0) {
                     Some(p) => th.set_slot(a, Value::NInt(p as i64)),

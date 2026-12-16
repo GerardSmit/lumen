@@ -1115,6 +1115,8 @@ impl SplitUnit {
             aot: Some(Rc::new(crate::precompiled::AotBody {
                 unit: self.clone(),
                 idx: i,
+                #[cfg(feature = "compiler")]
+                native_children: OnceCell::new(),
             })),
             body_cache: None,
         };
@@ -1155,6 +1157,31 @@ impl SplitUnit {
             return Err("snapshot: trailing data in split unit".into());
         }
         Ok(body)
+    }
+
+    /// A native image installs code before any deferred body runs. A parent
+    /// without a chunk would lose its nested functions when the loader drops
+    /// its temporary list, then re-decode fresh prototypes on the first call.
+    /// Keep edges strictly parent to child. The unit itself owns only weak
+    /// references, so releasing a top-level function still releases its tree.
+    #[cfg(feature = "compiler")]
+    pub(crate) fn retain_native_children(&self, funcs: &[Rc<Function>]) -> R<()> {
+        for (i, f) in funcs.iter().enumerate() {
+            if matches!(f.code.get(), Some(Some(_))) {
+                continue;
+            }
+            let (_, end, _, _) = self.row(i);
+            let indices = self.stream(i + 1, end, 2 * i as u64 + 1)?;
+            if indices.is_empty() {
+                continue;
+            }
+            let lazy = f.lazy.borrow();
+            if let Some(aot) = lazy.as_ref().and_then(|l| l.aot.as_ref()) {
+                let children = indices.into_iter().map(|j| funcs[j].clone()).collect();
+                let _ = aot.native_children.set(children);
+            }
+        }
+        Ok(())
     }
 
     /// The deferred body of function `i`.

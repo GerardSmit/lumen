@@ -120,6 +120,7 @@ pub mod build {
 
     pub use crate::walk::Bundle;
     pub use crate::walk::Spec;
+    pub use crate::walk::bundle_with;
 
     /// Compile a bundle without writing an output file.
     pub fn compile(base: impl AsRef<Path>, spec: &Spec) -> Result<Bundle, String> {

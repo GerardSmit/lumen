@@ -177,6 +177,8 @@ pub struct Toy {
     pub global_misses: u32,
     /// Calls of the math natives that went through the native call protocol.
     pub math_calls: u32,
+    /// Single-result count calls completed without the native stack protocol.
+    pub native_leaves: u32,
     /// `Lang::safepoint` calls.
     pub safepoints: u32,
     pub jit: ToyJit,
@@ -726,6 +728,10 @@ impl Lang for Toy {
         (insn.opcode() == EXT_JNIL).then_some(1)
     }
 
+    fn fold_ext_defines(i: &Insn, reg: usize) -> bool {
+        i.opcode() == EXT_ADDI && i.a() == reg
+    }
+
     fn fold_uses(i: &Insn) -> Option<FoldUses> {
         let (a, b) = (i.a() as u8, i.b() as u8);
         match i.opcode() {
@@ -740,6 +746,18 @@ impl Lang for Toy {
             (EXT_ADDI, Value::Num(x)) => Some(Value::Num(x + i.c() as f64)),
             _ => None,
         }
+    }
+
+    const NATIVE_LEAVES: bool = true;
+
+    fn native_leaf(&mut self, f: &Value, receiver: Option<&Value>, args: &[Value]) -> Option<Value> {
+        let Value::Native(n) = f else { return None };
+        if *n as usize != n_count as NativeFn as usize {
+            return None;
+        }
+        assert!(receiver.is_none());
+        self.native_leaves += 1;
+        Some(Value::Num(args.len() as f64))
     }
 
     const MATH: bool = true;

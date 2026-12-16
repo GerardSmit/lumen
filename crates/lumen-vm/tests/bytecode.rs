@@ -71,6 +71,27 @@ fn loads_and_moves() {
 }
 
 #[test]
+fn wide_call_counts_the_window_without_using_top() {
+    let mut b = Builder::<Toy>::new("many", 0, false);
+    let callee = b.konst(native(n_count));
+    b.load_k(4, callee);
+    b.abc(Op::CallWide, 4, 0, 2);
+    b.aux(300);
+    b.abc(Op::Return, 4, 2, 0);
+    let p = build(b);
+    assert_eq!(p.max_stack, 305);
+    assert_eq!(ok(&mut Toy::default(), &func(p), &[]), [num(300.0)]);
+
+    for (b_field, count) in [(0, u32::MAX), (0, 65531), (1, 300)] {
+        let mut b = Builder::<Toy>::new("bad_window", 0, false);
+        b.abc(Op::CallWide, 4, b_field, 2);
+        b.aux(count);
+        b.abc(Op::Return, 4, 2, 0);
+        assert!(b.finish(()).is_err());
+    }
+}
+
+#[test]
 fn wide_registers_move_through_low_ones() {
     // R(1000) = a; R(700) = R(1000) + 1 through low registers; return R(700), R(1000).
     let mut b = Builder::<Toy>::new("wide", 1, false);

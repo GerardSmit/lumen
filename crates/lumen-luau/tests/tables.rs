@@ -15,6 +15,35 @@ fn len(v: &Value) -> usize {
 }
 
 #[test]
+fn nested_reads_allow_aliases_and_retry_index_metamethods_once() {
+    let mut vm = rt();
+    let f = vm.load(br#"
+        local function bykey(a, i, j) return a[i][j] end
+        local function named(a) return a.inner.value end
+        local a = {false, 12, value = 5}
+        a[1] = a
+        a.inner = a
+        local b = {inner = {value = 1}}
+        local v = named(a) + named(b) + bykey(a, 1, 2)
+        local calls = 0
+        local function fallback(t, k)
+            calls += 1
+            t[k] = 17
+            return t[k]
+        end
+        local child = setmetatable({}, {__index = fallback})
+        b.inner = child
+        local x = named(b) + named(b)
+        local y = bykey({child}, 1, 2)
+        local z = bykey({[0] = {[1.5] = 13}}, 0, 1.5)
+        local ok = pcall(bykey, {}, 1, 2)
+        return v, x, y, z, calls, ok
+    "#, "=nested-reads").unwrap_or_else(|e| panic!("{}", e.message()));
+    let got = vm.run_main(f, &[]).unwrap_or_else(|e| panic!("{}", e.message()));
+    check(&got, &[n(18.0), n(34.0), n(17.0), n(13.0), n(2.0), Value::Bool(false)]);
+}
+
+#[test]
 fn key_normalisation() {
     let mut t = Table::new();
     t.set(n(-0.0), s("zero")).unwrap();

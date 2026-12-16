@@ -77,6 +77,27 @@ impl Translator<'_> {
         let sig = md.sig();
         let mut math = 0;
         let (op, kind) = match (&*self.rt.ts.ty(md.owner).name, md.name, sig.params.as_slice(), &sig.ret) {
+            ("System.Single", "MultiplyAddEstimate", [R4, R4, R4], R4)
+            | ("System.Double", "MultiplyAddEstimate", [R8, R8, R8], R8) => {
+                // CoreLib's portable implementation uses separate operations.
+                // Its CoreCLR body recursively calls the named intrinsic.
+                let (kind, mul, add) = if sig.ret == R4 {
+                    (Kind::R4, Op::MulF32, Op::AddF32)
+                } else {
+                    (Kind::R8, Op::MulF64, Op::AddF64)
+                };
+                let Some(start) = self.stack.len().checked_sub(3) else { return Ok(false) };
+                if self.stack[start..].iter().any(|e| e.kind != kind) {
+                    return Ok(false);
+                }
+                let z = self.pop()?.1;
+                let y = self.pop()?.1;
+                let x = self.pop()?.1;
+                let dst = self.push_slot(kind)?;
+                self.abc(mul, dst, x, y);
+                self.abc(add, dst, dst, z);
+                return Ok(true);
+            }
             ("System.Math" | "System.MathF", "Abs", [R4], R4) => (AOp::Abs, Kind::R4),
             ("System.Math", "Abs", [R8], R8) => (AOp::Abs, Kind::R8),
             ("System.Math" | "System.MathF", "Min" | "Max", [x, y], ret) if x == y && x == ret => {
@@ -115,7 +136,7 @@ impl Translator<'_> {
 
     /// Replace the call of `m` when it is an intrinsic; `false` leaves the call to the caller.
     pub(super) fn try_intrinsic(&mut self, m: MethodId) -> Result<bool> {
-        if self.numeric_intrinsic(m)? {
+        if self.numeric_intrinsic(m)? || self.vector_intrinsic(m)? {
             return Ok(true);
         }
         let (owner, name) = {

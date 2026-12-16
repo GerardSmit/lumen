@@ -118,8 +118,11 @@ pub fn build(store: &mut Store, inst_idx: usize) -> Option<Box<NativeInstance>> 
         let body = if f as u32 >= m.imported_func_count {
             translate::translate_with(m, f as u32, !guarded)
                 .and_then(|mut func| {
-                    opt::optimize(&mut func);
-                    x64::compile(&func, &cfg)
+                    let level = opt::OptLevel::configured_or(opt::OptLevel::Balanced);
+                    let stats = opt::optimize_for_target(&mut func, level, true);
+                    let compiled = x64::compile_owned(func, &cfg)?;
+                    stats.code_bytes(compiled.code.len());
+                    Ok(compiled)
                 })
                 .map_err(|e| rejected.push((f, e)))
                 .ok()

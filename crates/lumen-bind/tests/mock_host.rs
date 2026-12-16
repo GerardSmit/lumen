@@ -402,6 +402,18 @@ impl<H: RecordHost> IntoRet<H> for Size {
 mod rec {
     use super::*;
 
+    #[record]
+    pub struct Bounds {
+        low_value: f32,
+        #[name("max")]
+        high_value: f64,
+    }
+
+    #[op]
+    pub fn bounds(v: Bounds) -> Bounds {
+        v
+    }
+
     #[op]
     pub fn area(s: Size) -> f64 {
         s.width * s.height
@@ -416,6 +428,16 @@ mod rec {
     pub fn total(v: View<f32>) -> (f64, bool) {
         (v.iter().map(|x| f64::from(*x)).sum(), v.is_borrowed())
     }
+}
+
+#[test]
+fn float_record_without_host_specialization_keeps_host_spelling() {
+    let mut ctx = MockCtx::default();
+    let m = <Mock as Host>::module_object::<rec::Module>(&mut ctx).unwrap();
+    let input = V::Map(vec![("max".into(), V::Num(7.5)), ("low_value".into(), V::Num(1.1))]);
+    let output = invoke(&mut ctx, &m.get("bounds"), &V::Nil, &[input], &[]).unwrap();
+    assert_eq!(output.get("low_value").num(), f64::from(1.1f32));
+    assert_eq!(output.get("max").num(), 7.5);
 }
 
 #[test]

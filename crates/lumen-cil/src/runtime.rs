@@ -116,6 +116,7 @@ pub struct Runtime {
     pub pinv: crate::pinvoke::State,
     pub(crate) image: crate::image::State,
     pub(crate) threads: crate::corelib::natives::threading::Threads,
+    pub(crate) finalizers: crate::finalizers::Finalizers,
     interrupt: Option<lumen_common::limits::InterruptHandle>,
     /// The arguments `Main(string[] args)` receives.
     pub args: Vec<String>,
@@ -148,6 +149,7 @@ impl Runtime {
             pinv: Default::default(),
             image: Default::default(),
             threads: Default::default(),
+            finalizers: Default::default(),
             interrupt: None,
             args: Vec::new(),
         }
@@ -379,6 +381,12 @@ impl Runtime {
                 if std::env::var_os("LUMEN_CIL_TRACE_ERRORS").is_some() {
                     eprintln!("cannot run {name}: {e}");
                 }
+                if let Some(message) = e.strip_prefix("System.TypeLoadException: ") {
+                    return Err(self.exc(RtExc::Other {
+                        type_name: "System.TypeLoadException".into(),
+                        message: message.into(),
+                    }));
+                }
                 Err(self.exc(RtExc::InvalidProgram(format!("cannot run {name}: {e}"))))
             }
         }
@@ -425,6 +433,82 @@ impl Runtime {
     }
 
     // ---- entry point --------------------------------------------------------------------------
+
+    /// Compile IL bodies in the application assembly without invoking Main, module
+    /// initializers or class constructors. Open generics need a runtime instantiation.
+    pub fn compile_llvm(&mut self, path: &Path, compiler: &mut lumen_vm::bytecode::jit::llvm::Compiler) -> Result<(), String> {
+        self.ts.universe.configure_for(path);
+        let id = self.ts.universe.load_file(path)?;
+        let assembly = self.ts.universe.get(id).clone();
+        for rid in 1..=assembly.method_count() {
+            if assembly.method_def(rid)?.rva == 0 {
+                continue;
+            }
+            let body = self.ts.method_from_def(id, rid).and_then(|method| {
+                let md = self.ts.method(method);
+                if md.sig().generic_arity != 0 || self.ts.ty(md.owner).generic_params != 0 {
+                    return Err("open generic method".into());
+                }
+                if compiler.standalone() && md.sig().has_this {
+                    return Err("instance method requires a receiver".into());
+                }
+                let guards = crate::jit::llvm_guards(md.sig());
+                let p = crate::translate::translate(self, method)?;
+                if !p.vararg && !crate::async_rt::is_async(self, method) {
+                    p.set_param_guards(guards);
+                }
+                Ok(p)
+            });
+            match body {
+                Ok(p) if compiler.wants_record(&p.name) => {
+                    use crate::extops::{LDFLD, STFLD};
+                    use crate::metadata::SigType;
+                    use crate::types::Store;
+                    use lumen_vm::bytecode::jit::llvm::RecordOp;
+                    let method = self.ts.method(p.data.method);
+                    let params = method.sig().params.get(..compiler.record_parameter_count())
+                        .ok_or("missing record parameter")?;
+                    let Some(parameter @ SigType::Class(_)) = params.first() else {
+                        return Err("a standalone record requires a class parameter".into());
+                    };
+                    if !params.iter().all(|p| p == parameter) {
+                        return Err("expected record parameters of the same class".into());
+                    }
+                    let parameter = parameter.clone();
+                    let owner = self.ts.type_of_sig(method.asm, &parameter)?;
+                    self.ts.ensure_layout(owner)?;
+                    // Resolve the original token's layout back to a name. The
+                    // C array has no managed object header or CLR offsets.
+                    let mut keys = HashMap::new();
+                    for &fid in &self.ts.ty(owner).fields {
+                        let fd = self.ts.field(fid);
+                        if !fd.is_static() && keys.insert(fd.offset as usize, fd).is_some() {
+                            return Err("ambiguous overlapping record fields".into());
+                        }
+                    }
+                    compiler.add_with_fields(self, &p, 0..usize::from(p.nparams), 0, |i, fields| {
+                        if !matches!(i.opcode(), LDFLD | STFLD) {
+                            return None;
+                        }
+                        let (offset, store, indirect) = crate::objects::field_parts(i.aux);
+                        let fd = keys.get(&offset.checked_sub(8)?)?;
+                        if indirect || store != Store::R8 || fd.store != Store::R8 {
+                            return None;
+                        }
+                        let field = fields.index(&fd.name)?;
+                        match i.opcode() {
+                            LDFLD => Some(RecordOp::Load { dst: i.a(), base: i.b(), field }),
+                            STFLD if !fd.is_init_only() => Some(RecordOp::Store { base: i.a(), src: i.b(), field }),
+                            _ => None,
+                        }
+                    })?;
+                }
+                Ok(p) => compiler.add(self, &p)?,
+                Err(e) => compiler.skipped.push((assembly.method_name(rid).to_owned(), e)),
+            }
+        }
+        Ok(())
+    }
 
     /// Load the assembly at `path` and run its entry point. Returns the process exit code.
     pub fn run_assembly(&mut self, path: &Path) -> i32 {

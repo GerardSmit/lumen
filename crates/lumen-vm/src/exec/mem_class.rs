@@ -7,7 +7,7 @@
 //! class of its address's origin, everything else is object memory (`HEAP`). Accesses whose
 //! class the emitter already set are left alone.
 
-use lumen_codegen::ir::{AliasClass, Function, InstData, MemFlags, Value};
+use lumen_codegen::ir::{AliasClass, Function, InstData};
 
 /// A frame field holding a pointer whose target memory has its own class.
 #[derive(Clone, Copy)]
@@ -46,6 +46,13 @@ fn field_bit(i: usize) -> u16 {
 
 /// Give each unclassified load and store of `func` the class its address's origin determines.
 pub fn classify(func: &mut Function, o: &Origins<'_>) {
+    classify_with_writebacks(func, o, &[]);
+}
+
+/// Like [`classify`], allowing the caller to identify private frame storage
+/// where valid stores of unchanged bits are unobservable. Explicitly
+/// classified memory (including reference counts) keeps its own policy.
+pub fn classify_with_writebacks(func: &mut Function, o: &Origins<'_>, private: &[AliasClass]) {
     assert!(o.fields.len() <= 13);
     let entry = func.entry();
     let Some(&frame) = func.blocks[entry.index()].params.first() else {
@@ -53,11 +60,11 @@ pub fn classify(func: &mut Function, o: &Origins<'_>) {
     };
     let mut origin = vec![0u16; func.values.len()];
     origin[frame.index()] = O_HEADER;
-    let blocks = func.layout.clone();
+    let inward = o.inward << 1;
     // Block parameters merge their arguments' origins; iterate to a fixpoint.
     loop {
         let mut changed = false;
-        for &b in &blocks {
+        for &b in &func.layout {
             for &i in &func.blocks[b.index()].insts {
                 let data = func.inst(i);
                 let res: u16 = match data {
@@ -74,27 +81,20 @@ pub fn classify(func: &mut Function, o: &Origins<'_>) {
                         {
                             field_bit(to)
                         } else {
-                            let inward = (0..o.fields.len())
-                                .filter(|&k| o.inward >> k & 1 != 0 && base & field_bit(k) != 0)
-                                .fold(0, |m, k| m | field_bit(k));
-                            inward | O_OTHER
+                            (base & inward) | O_OTHER
                         }
                     }
                     InstData::IntCmp { .. } | InstData::FloatCmp { .. } => 0,
                     InstData::Call { .. } | InstData::CallIndirect { .. } => O_OTHER,
                     d if d.is_terminator() => {
-                        let mut out: Vec<(Value, Value)> = Vec::new();
                         for c in d.successors().iter() {
                             let params = &func.blocks[c.block.index()].params;
-                            for (k, &a) in c.args.iter().enumerate() {
-                                out.push((params[k], func.resolve(a)));
-                            }
-                        }
-                        for (p, a) in out {
-                            let m = origin[p.index()] | origin[a.index()];
-                            if m != origin[p.index()] {
-                                origin[p.index()] = m;
-                                changed = true;
+                            for (&p, &a) in params.iter().zip(&c.args) {
+                                let m = origin[p.index()] | origin[func.resolve(a).index()];
+                                if m != origin[p.index()] {
+                                    origin[p.index()] = m;
+                                    changed = true;
+                                }
                             }
                         }
                         continue;
@@ -117,32 +117,88 @@ pub fn classify(func: &mut Function, o: &Origins<'_>) {
             break;
         }
     }
-    for &b in &blocks {
-        let insts = func.blocks[b.index()].insts.clone();
-        for i in insts {
-            let addr = match func.inst(i) {
-                InstData::Load { addr, .. } | InstData::Store { addr, .. } => *addr,
+    for n in 0..func.layout.len() {
+        let b = func.layout[n];
+        for at in 0..func.blocks[b.index()].insts.len() {
+            let i = func.blocks[b.index()].insts[at];
+            let (addr, store) = match func.inst(i) {
+                InstData::Load { addr, .. } => (*addr, false),
+                InstData::Store { addr, .. } => (*addr, true),
                 _ => continue,
             };
-            if func.mem_flags(i).class.is_known() {
+            let mut flags = func.mem_flags(i);
+            if flags.class.is_known() {
                 continue;
             }
             let m = origin[func.resolve(addr).index()];
-            let flags = match m {
-                0 | O_OTHER => MemFlags::new(AliasClass::HEAP),
-                O_HEADER => MemFlags::new(o.header).notrap(),
+            let (class, valid) = match m {
+                0 | O_OTHER => (AliasClass::HEAP, false),
+                O_HEADER => (o.header, true),
                 m if m.is_power_of_two() => {
                     let f = o.fields[m.trailing_zeros() as usize - 1];
-                    let fl = MemFlags::new(f.class);
-                    if f.notrap {
-                        fl.notrap()
-                    } else {
-                        fl
-                    }
+                    (f.class, f.notrap)
                 }
                 _ => continue,
             };
+            // Keep the emitter's other promises, e.g. a packable snapshot.
+            flags.class = class;
+            flags.notrap |= valid;
+            if store && valid && class.is_known() && private.contains(&class) {
+                flags = flags.writeback();
+            }
             func.set_mem_flags(i, flags);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lumen_codegen::{opt, FunctionBuilder, MemFlags, MemKind, Signature, Type::I64};
+
+    #[test]
+    fn only_private_writes_are_elided_and_existing_flags_survive() {
+        let mut f = Function::new("origins", Signature::new(vec![I64], vec![]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let frame = b.block_params(entry)[0];
+        let slots = b.load(MemKind::I64, frame, 0);
+        let heap = b.load(MemKind::I64, frame, 8);
+        let next = b.create_block();
+        let ptr = b.append_block_param(next, I64);
+        b.jump(next, &[slots]);
+        b.switch_to_block(next);
+        let value = b.load(MemKind::I64, ptr, 0);
+        b.store_with(MemKind::I64, ptr, value, 0, MemFlags::DEFAULT.packable());
+        let old = b.load(MemKind::I64, heap, 0);
+        b.store(MemKind::I64, heap, old, 0);
+        b.store_with(MemKind::I64, ptr, value, 0, MemFlags::new(AliasClass(6)));
+        b.ret(&[]);
+        b.finish();
+        let fields = [Field { offset: 0, class: AliasClass::STACK, notrap: true }];
+        let origins = Origins {
+            header: AliasClass::FRAME,
+            fields: &fields,
+            derived: &[],
+            marked: &[],
+            inward: 0,
+        };
+        let mut baseline = f.clone();
+        classify(&mut baseline, &origins);
+        classify_with_writebacks(&mut f, &origins, &[AliasClass::STACK]);
+        let stores = |f: &Function| {
+            f.layout.iter().flat_map(|b| &f.blocks[b.index()].insts)
+                .filter(|&&i| matches!(f.inst(i), InstData::Store { .. }))
+                .map(|&i| f.mem_flags(i)).collect::<Vec<_>>()
+        };
+        let expected = vec![
+            MemFlags::new(AliasClass::STACK).notrap().packable().writeback(),
+            MemFlags::new(AliasClass::HEAP),
+            MemFlags::new(AliasClass(6)),
+        ];
+        assert_eq!(stores(&f), expected);
+        assert!(stores(&baseline).iter().all(|flags| !flags.writeback));
+        opt::optimize_verified(&mut f, opt::OptLevel::Balanced, false).unwrap();
+        assert_eq!(stores(&f), &expected[1..]);
     }
 }

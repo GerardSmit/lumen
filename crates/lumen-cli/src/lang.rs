@@ -38,7 +38,7 @@ impl Lang {
         })
     }
 
-    fn from_extension(path: &str) -> Option<Lang> {
+    pub(crate) fn from_extension(path: &str) -> Option<Lang> {
         let ext = std::path::Path::new(path)
             .extension()?
             .to_str()?
@@ -306,12 +306,22 @@ pub fn help_text(lang: Lang) -> String {
   lumen-cli -e code [args...]      evaluate a string (-c too with --lang py)
   lumen-cli - [args...]            run standard input
   lumen-cli [repl]                 interactive prompt (stdin a terminal), else run stdin
+  lumen-cli compile FILE --backend llvm [--emit llvm-bc|llvm-ir|obj] [-o OUTPUT]
+  lumen-cli --llvm FILE            compile on first use with LLVM
+  lumen-cli --llvm-bitcode BC FILE use trusted LLVM bitcode with the original input
+  lumen-cli --llvm-library LIB FILE use a trusted linked LLVM module without LLVM
   lumen-cli dap [--lang luau] [--tcp host:port]
                                    Debug Adapter Protocol server (docs/debugging.md)
   --lang js|py|luau|gd|pascal|cs   choose the language (aliases: javascript, ts, python, lua,
                                    gdscript, pas, cil, csharp);
                                    applies to -e, stdin and the prompt too (default js)
   -h, --help                       this help;  --version  the version and languages
+
+Shared VM environment
+  LUMEN_OPT_LEVEL=LEVEL            fast, balanced, speed or size
+                                   JIT defaults to balanced, native images to size
+  LUMEN_OPT_STATS=1                report pass timings, IR counts and code size
+  LUMEN_VM_BC_DUMP=1               print folded bytecode and word counts
 
 languages compiled in: {}
 ",
@@ -322,7 +332,7 @@ languages compiled in: {}
             "
 JavaScript (Node-compatible options, e.g. -p code, -r module, --input-type=module,
   --tier=interp|bytecode, --max-old-space-size=MB, --timeout=MS):
-  lumen-cli compile | target | upload | ... | typed | render   JavaScript-only commands
+  lumen-cli target | upload | ... | typed | render   JavaScript-only commands
 "
         }
         Lang::Py => {

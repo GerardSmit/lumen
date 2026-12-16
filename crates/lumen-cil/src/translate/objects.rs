@@ -56,6 +56,38 @@ impl Translator<'_> {
 
     // ---- calls -------------------------------------------------------------------------------
 
+    /// IL jmp forwards the current argument values, including starg changes.
+    /// Only transfer independent values. Pointers into the departing frame,
+    /// generic contexts and pending exception handlers require separate care.
+    pub(super) fn jmp_method(&mut self, token: cildec::Token) -> Result<()> {
+        let CallTarget::Method(target) = self.rt.ts.resolve_callee_in(self.asm, token, &self.g.args)? else {
+            return Err("jmp requires a managed method".into());
+        };
+        let from = self.rt.ts.method(self.mid);
+        let to = self.rt.ts.method(target);
+        if !self.stack.is_empty() || !self.eh.regions.is_empty() || self.filter.is_some()
+            || self.async_body || !self.g.args.is_empty() || self.rt.ts.method_inst(target).is_some()
+            || from.asm != to.asm || from.sig() != to.sig() || (from.sig().has_this && from.owner != to.owner)
+            || self.arg_kinds.iter().any(|k| matches!(k, Kind::Val | Kind::Ptr))
+            || matches!(self.ret_kind, Some(Kind::Val | Kind::Ptr))
+        {
+            return Err("jmp requires a compatible, self-contained argument list".into());
+        }
+        let w = self.reg(self.w)?;
+        self.max_window = self.max_window.max(self.nargs + 1);
+        let f = self.rt.method_value(target);
+        self.load_const(w, Const::Method(target), f);
+        for i in 0..self.nargs {
+            self.ldarg(i)?;
+            let (_, src) = self.pop()?;
+            self.mov(self.reg(self.w + 1 + i)?, src);
+        }
+        self.frame_end();
+        self.b.abc(Op::TailCall, w, (self.nargs + 1) as u8, 0);
+        self.reachable = false;
+        Ok(())
+    }
+
     pub(super) fn call_site(&mut self, token: cildec::Token, mode: CallMode) -> Result<()> {
         let target = self.rt.ts.resolve_callee_in(self.asm, token, &self.g.args)?;
         let dynamic = match &target {
@@ -114,8 +146,8 @@ impl Translator<'_> {
 
         let mut direct = false;
         if mode == CallMode::Callvirt && sig.has_this {
-            if let (Some(ct), Some(m)) = (self.constrained.take(), method) {
-                if let Some(target) = self.constrained_this(ct, m, &mut args[0])? {
+            if let Some(ct) = self.constrained.take() {
+                if let Some(target) = self.constrained_this(ct, method, &mut args[0])? {
                     method = Some(target);
                     func = Some((Const::Method(target), self.rt.method_value(target)));
                     direct = true;
@@ -544,6 +576,23 @@ impl Translator<'_> {
         };
         let next_name = next.as_ref().filter(|n| n.opcode == OpCode::Call).and_then(|n| callee_name(self, n));
         let Operand::Tok(tok) = ins.operand else { return Err("bad ldtoken operand".into()) };
+        if next.as_ref().is_some_and(|n| n.opcode == OpCode::Pop) && !self.leaders[i + 1] {
+            // A discarded handle needs resolution, but no materialization.
+            match tok.table() {
+                Some(TableId::MethodDef | TableId::MethodSpec) => {
+                    self.rt.ts.resolve_callee_in(self.asm, tok, &self.g.args)?;
+                }
+                Some(TableId::TypeDef | TableId::TypeRef | TableId::TypeSpec) => {
+                    self.rt.ts.resolve_type_token(self.asm, tok, &self.g.args)?;
+                }
+                Some(TableId::Field) => {
+                    self.rt.ts.resolve_field_ref(self.asm, tok)?;
+                }
+                _ => return Err("unsupported ldtoken operand".into()),
+            }
+            self.skip = 1;
+            return Ok(());
+        }
         match (tok.table(), next_name.as_deref()) {
             (Some(TableId::TypeDef | TableId::TypeRef | TableId::TypeSpec), Some("GetTypeFromHandle")) => {
                 let exact = self.rt.ts.resolve_type_token(self.asm, tok, &self.g.args)?;

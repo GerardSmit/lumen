@@ -45,6 +45,10 @@ impl Runtime {
         self.exc(match e {
             ArithError::DivideByZero => RtExc::DivideByZero,
             ArithError::Overflow => RtExc::Overflow,
+            ArithError::NonFinite => RtExc::Other {
+                type_name: "System.ArithmeticException".into(),
+                message: "Overflow or underflow in the arithmetic operation.".into(),
+            },
             ArithError::Invalid => RtExc::InvalidProgram("operands of an operation have invalid types".into()),
         })
     }
@@ -202,7 +206,7 @@ impl Lang for Runtime {
             ArithOp::Sub => Some(a - b),
             ArithOp::Mul => Some(a * b),
             ArithOp::Div => Some(a / b),
-            ArithOp::Mod => Some(a % b),
+            ArithOp::Mod => Some(lumen_common::float::fmod(a, b)),
             _ => None,
         }
     }
@@ -656,7 +660,7 @@ impl Lang for Runtime {
             extops::XFER | extops::ADOPT => self.pin_op(th, i, base)?,
             extops::LDFTN | extops::LDVIRTFTN | extops::NEWDELEGATE => crate::delegates::ext(self, th, cx)?,
             extops::AWAIT | extops::ASYNC_START => return crate::async_rt::ext(self, th, cx),
-            extops::FRAME..=extops::FNPTR => self.exec_value_op(th, i, base)?,
+            extops::FRAME..=extops::FNPTR | extops::MKREFANY | extops::REFANYVAL | extops::REFANYTYPE => self.exec_value_op(th, i, base)?,
             op if (extops::range::GENERICS.0..=extops::range::GENERICS.1).contains(&op) => return crate::generics::ext(self, th, cx),
             op => return Err(self.vm_error(VmError::BadOp(op))),
         }

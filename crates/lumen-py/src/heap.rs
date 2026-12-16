@@ -131,7 +131,7 @@ unsafe impl GcPayload for Object {
 
     fn trace<V: Visitor<Self>>(&self, from: usize, _limit: usize, v: &mut V) -> Option<usize> {
         if from == 0 {
-            traverse(self, &mut |t: &Obj| v.strong(t.gc_box()));
+            traverse_edges(self, &mut |t: &Obj| v.strong(t.gc_box()), false);
         }
         None
     }
@@ -319,6 +319,10 @@ fn iter_state(st: &IterState, visit: &mut dyn FnMut(&Obj)) {
 
 /// Calls `visit` once for every strong reference `o` holds to an object.
 pub fn traverse(o: &Object, visit: &mut dyn FnMut(&Obj)) {
+    traverse_edges(o, visit, true);
+}
+
+fn traverse_edges(o: &Object, visit: &mut dyn FnMut(&Obj), reentrant: bool) {
     if let Some(c) = &*o.cls {
         visit(c);
     }
@@ -342,9 +346,27 @@ pub fn traverse(o: &Object, visit: &mut dyn FnMut(&Obj)) {
         }
         Kind::Dict(d) | Kind::Set(d) | Kind::FrozenSet(d) => {
             if let Ok(d) = d.try_borrow() {
-                for e in d.iter() {
-                    val(&e.key, visit);
-                    val(&e.val, visit);
+                if let Some(row) = d.row() {
+                    // A public visitor can call d.get() while inspecting a key.
+                    // That materializes the entries and moves the original keys.
+                    // Release the row borrow first. GC tracing visits the actual
+                    // edges without copying or changing their reference counts.
+                    let snapshot;
+                    let keys = if reentrant {
+                        snapshot = row.clone();
+                        drop(row);
+                        &snapshot
+                    } else {
+                        &*row
+                    };
+                    for key in keys.keys() {
+                        visit(key);
+                    }
+                } else {
+                    for e in d.iter() {
+                        val(&e.key, visit);
+                        val(&e.val, visit);
+                    }
                 }
             }
         }

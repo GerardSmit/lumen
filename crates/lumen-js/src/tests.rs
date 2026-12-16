@@ -1035,9 +1035,15 @@ fn gc_heap_reuses_dead_object_slots() {
 
 #[test]
 fn gc_heap_returns_chunks_emptied_by_refcount() {
+    use lumen_vm::heap::{Profile, CHUNK_BYTES, PROFILE, SPARE_CHUNKS};
+
+    // Generate a similar number of chunks for each slab geometry.
+    let count = 400_000 / ((256 << 10) / CHUNK_BYTES);
+    let delayed = PROFILE == Profile::Standard;
+    let retained = if delayed { 4 * 16 + 1 } else { SPARE_CHUNKS };
     let base = crate::value::gc_heap_chunks();
     let burst = || -> Vec<_> {
-        (0..400_000)
+        (0..count)
             .map(|_| crate::value::Object::new(None))
             .collect()
     };
@@ -1045,11 +1051,15 @@ fn gc_heap_returns_chunks_emptied_by_refcount() {
     let grown = crate::value::gc_heap_chunks();
     assert!(grown > base + 100, "{base} -> {grown} chunks");
 
-    // Dropped without a collection: the first poll only schedules the purge, so a burst that
-    // immediately refills the chunks keeps them.
+    // Only the standard profile waits for a second poll. Smaller heaps
+    // return empty chunks immediately, with one shared spare allowance.
     drop(objects);
     crate::value::gc_trim_emptied();
-    assert_eq!(crate::value::gc_heap_chunks(), grown);
+    if delayed {
+        assert_eq!(crate::value::gc_heap_chunks(), grown);
+    } else {
+        assert!(crate::value::gc_heap_chunks() <= base + retained);
+    }
     let objects = burst();
     crate::value::gc_expire_purge_delay();
     crate::value::gc_trim_emptied();
@@ -1062,27 +1072,28 @@ fn gc_heap_returns_chunks_emptied_by_refcount() {
     crate::value::gc_trim_emptied();
     let after = crate::value::gc_heap_chunks();
     assert!(
-        after <= base + 4 * 16 + 1,
+        after <= base + retained,
         "{base} -> {grown} -> {after} chunks"
     );
 
-    // Objects that die when a script's function returns are reclaimed through the engine's
-    // safe points (the interpreter's GC poll and the microtask checkpoint).
+    // Keep an explicit root until the peak is measured. A small heap can
+    // purge at the first safe point, before eval even returns.
     let mut e = Engine::new();
     let before = crate::value::gc_heap_chunks();
     e.eval(
-        "(function(){ var a=[]; for (var i=0;i<400000;i++) a.push({x:i,y:i}); return a.length })()",
+        &format!("var burst = (function(){{ var a=[]; for (var i=0;i<{count};i++) a.push({{x:i,y:i}}); return a }})();"),
         false,
     )
     .expect("parse");
     let peak = crate::value::gc_heap_chunks();
     assert!(peak > before + 100, "{before} -> {peak} chunks");
+    e.eval("burst = null;", false).expect("drop root");
     e.interp.drain_microtasks();
     crate::value::gc_expire_purge_delay();
     e.interp.drain_microtasks();
     let after = crate::value::gc_heap_chunks();
     assert!(
-        after <= before + 4 * 16 + 1,
+        after <= before + retained + usize::from(!delayed),
         "{before} -> {peak} -> {after} chunks"
     );
 }
@@ -12649,6 +12660,462 @@ fn same_when_hot(src: &str) -> String {
     assert_eq!(run_with_jit(src, crate::JitMode::Hot), plain);
     assert_eq!(run_with_jit(src, crate::JitMode::Eager), plain);
     plain
+}
+
+#[test]
+fn idle_string_append_preserves_unboxed_operands_for_numeric_add() {
+    // When the right operand is already unboxed the in-place string
+    // append cannot fire. The following Add must still see that number.
+    let src = r#"(function () {
+        function update(b, n) {
+            for (let i = 0; i < n; ++i) b[0].x += 1;
+            return b[0].x;
+        }
+        let out = [update([{x:0}], 5000), update([{x:0}], 5000)];
+        out.push(update([{x:'a'}], 2));
+        return out.join();
+    })()"#;
+    assert_eq!(same_when_hot(src), "5000,5000,a11");
+}
+
+#[test]
+fn initialized_local_reads_keep_tdz_errors_after_branches_and_loop_reentry() {
+    let src = r#"(function () {
+        function read(which) {
+            let count = 0;
+            for (let i = 0; i < 10; ++i) {
+                if (which === i) return v;
+                let v = i + count;
+                count += v;
+            }
+            return count;
+        }
+        let result = [];
+        for (let i of [-1, 0, 9]) {
+            try { result.push(read(i)); } catch (e) { result.push(e.name); }
+        }
+        function selfReference(t) { let a = t ? a : 2; return a; }
+        result.push(selfReference(false));
+        try { selfReference(true); } catch (e) { result.push(e.name); }
+        return result.join();
+    })()"#;
+    assert_eq!(same_when_hot(src), "1013,ReferenceError,ReferenceError,2,ReferenceError");
+}
+
+#[test]
+fn replaced_functions_do_not_reuse_an_old_property_slot() {
+    for mode in [crate::JitMode::Disabled, crate::JitMode::Eager] {
+        let mut engine = Engine::new();
+        engine.set_tier(crate::bytecode::Tier::Bytecode);
+        engine.set_tier_threshold(0);
+        engine.set_jit_mode(mode);
+        for (i, key) in ["x", "y", "xy", "z", "missing"].into_iter().cycle().take(30).enumerate() {
+            let code = format!(
+                "function read(v) {{ return v.{key}; }}
+                 function write(v) {{ v.{key} = 7; }}
+                 var v = {{x:1, y:2, xy:3, z:4}};
+                 var old = read(v); write(v); [old,v.x,v.y,v.xy,v.z,v.missing].join()"
+            );
+            let expected = ["1,7,2,3,4,", "2,1,7,3,4,", "3,1,2,7,4,", "4,1,2,3,7,", ",1,2,3,4,7"];
+            match engine.eval(&code, false).unwrap() {
+                Completion::Value(v) => assert_eq!(v, expected[i % 5], "{mode:?} {key}"),
+                Completion::Throw { name, message } => panic!("{name} {message}"),
+            }
+            engine.collect_garbage();
+        }
+    }
+}
+
+#[test]
+fn field_updates_keep_the_receiver_and_each_conversion() {
+    let src = r#"(function () {
+        const log = [];
+        let receiver;
+        const second = {x: 100};
+        const first = {
+            get x() { log.push("get"); receiver = second; return 10; },
+            set x(v) { log.push("set=" + v); }
+        };
+        function update(o, b) { o.x += b.y * 2; }
+        function captured(b) { receiver.x += b.y * 2; }
+        function assign(o) { o.x -= (o = second).x; }
+        const rhs = { get y() { log.push("rhs"); return { valueOf() { log.push("convert"); return 3; } }; } };
+        for (let i=0; i<500; ++i) update({x:0}, {y:i});
+        update(first, rhs);
+        receiver = first;
+        captured(rhs);
+        assign(first);
+        let a = {x:"v"};
+        update(a, {y:3});
+        let b = {x:2n};
+        try { update(b, {y:3n}); } catch (e) { log.push(e.name); }
+        log.push(a.x, b.x, second.x);
+        return log.join();
+    })()"#;
+    assert_eq!(same_when_hot(src), "get,rhs,convert,set=16,get,rhs,convert,set=16,get,set=-90,TypeError,v6,2,100");
+}
+
+#[test]
+fn direct_numeric_returns_keep_conditional_effects_and_class_checks() {
+    let src = r#"(function () {
+        let calls = 0;
+        function effect(x) { ++calls; return x * 2; }
+        const select = x => x < 3 ? 5 - x : effect(x);
+        let s = 0;
+        for (let i = 0; i < 4000; i++) s += select(i % 4);
+        const item = { valueOf() { ++calls; return 2; } };
+        const a = select(item);
+        let out = [s, a, calls];
+        class C { constructor(x) { return x * 2; } }
+        for (let i = 0; i < 4; i++) {
+            try { C(i); } catch (e) { out.push(e.name); }
+        }
+        return out.join();
+    })()"#;
+    assert_eq!(same_when_hot(src), "18000,3,1002,TypeError,TypeError,TypeError,TypeError");
+}
+
+#[test]
+fn string_addition_keeps_numeric_updates_and_coercion_order() {
+    let src = r#"(function () {
+        function add(x, y) { return x + y; }
+        function step(a) {
+            let b = a;
+            const prev = b++;
+            return [prev, b, +a, ++a].join(":");
+        }
+        let length = 0;
+        for (let i = 0; i < 2500; i++) length += add("v", i).length;
+        let calls = 0;
+        const obj = {valueOf() { calls++; return 3; }};
+        const face = add("\ud83d", "\ude00");
+        const out = [length, step("41"), add("x", -0), add(12, "xy"), add("a", "b"),
+            add("x", 1.5), add(-9007199254740992, "!"), face.length, face.codePointAt(0),
+            add("v", obj), add(1n, "x"), add("x", Infinity)];
+        let s = "";
+        for (const n of [-0, 3.25, 1e15, -1, 9007199254740992]) { s += n; s += "|"; }
+        out.push(s, calls);
+        try { add("v", Symbol()); } catch (e) { out.push(e.name); }
+        return out.join();
+    })()"#;
+    assert_eq!(
+        same_when_hot(src),
+        "11390,41:42:41:42,x0,12xy,ab,x1.5,-9007199254740992!,2,128512,v3,1x,xInfinity,0|3.25|1000000000000000|-1|9007199254740992|,1,TypeError"
+    );
+}
+
+#[test]
+fn builtin_calls_check_the_live_method_receiver_and_collection_kind() {
+    let src = r#"(function () {
+    const m = new Map(), s = new Set(), key = {};
+    let sum = 0, calls = 0, errors = 0;
+    function put(m, k, v) { return m.set(k, v); }
+    function get(m, k) { return m.get(k); }
+    function has(m, k) { return m.has(k); }
+    for (let i = 0; i < 6000; ++i) {
+        const k = [key, "abc", NaN, -0, 3n][i % 5];
+        if (put(m, k, i) !== m || s.add(k) !== s) throw new Error("receiver");
+        if (has(m, k) && has(s, k)) sum += get(m, k);
+    }
+    const before = [m.size, s.size, get(m, key), get(m, +0), s.has(-0)];
+    m.get = function (k) { calls++; return this === m ? 17 : -1; };
+    sum += get(m, key);
+    m.get = new Proxy(Map.prototype.get, {
+        apply(f, self, args) { calls++; return f.apply(self, args); }
+    });
+    sum += get(m, key);
+    m.set = function () { calls++; throw 31; };
+    try { put(m, key, 100); } catch (x) { sum += x; }
+    delete m.get;
+    delete m.set;
+    sum += get(m, key);
+    for (const bad of [{ get: m.get }, { get: s.has }, new Proxy(m, {})]) {
+        try { get(bad, key); } catch (x) { if (x instanceof TypeError) errors++; }
+    }
+    try { put({ set: m.set }, key, 1); } catch (x) { if (x instanceof TypeError) errors++; }
+    m.set();
+    s.add();
+    return [before, sum, calls, errors, m.has(), s.has(), get(m, key)].join("|");
+})()"#;
+    assert_eq!(same_when_hot(src), "5,5,5995,5998,true|18009038|3|4|true|true|5995");
+}
+
+#[test]
+fn branch_feedback_leaves_the_unseen_arm_executable() {
+    let src = r#"(function () {
+        function branch(x, slow) {
+            if (slow) {
+                let t = x * 7;
+                if (x > 12) t = t + 11;
+                return t;
+            }
+            return x + 3;
+        }
+        let sum = 0;
+        for (let i = 0; i < 18000; ++i) sum += branch(i % 30, false);
+        const rare = [branch(4, true), branch(14, true), branch(19, false)];
+        for (let i = 0; i < 5000; ++i) sum += branch(i % 30, true);
+        return [sum, ...rare].join();
+    })()"#;
+    assert_eq!(same_when_hot(src), "852919,28,109,22");
+}
+
+#[test]
+fn for_of_fast_step_rechecks_length_and_resumes_at_the_current_index() {
+    let src = r#"(function () {
+        function score(values, edit) {
+            let n = 0, sum = 0;
+            for (const x of values) {
+                ++n;
+                if (n === 1 && edit) edit(values);
+                if (x === -1) break;
+                sum += x === undefined ? 50 : x;
+            }
+            return n * 100 + sum;
+        }
+        let warm = 0, reads = 0, steps = 0, closed = 0;
+        for (let k = 0; k < 5000; k++) warm += score([1, 2, 3], null);
+        const grow = score([2, , 4], xs => xs.push(6));
+        const shrink = score([2, 3, 4], xs => { xs.length = 1; });
+        const getter = score([1, 2, 3], xs => {
+            Object.defineProperty(xs, 1, { get() { ++reads; return 30; } });
+        });
+        let thrown;
+        try {
+            score([1, 2], xs => {
+                Object.defineProperty(xs, 1, { get() { ++reads; throw 17; } });
+            });
+        } catch (e) { thrown = e; }
+        const custom = score({
+            [Symbol.iterator]() { return this; },
+            next() { return {value: ++steps === 2 ? -1 : 7, done: steps > 2}; },
+            return() { ++closed; return {}; }
+        });
+        const set = score(new Set([1, 2]), xs => xs.add(5));
+        return [warm, grow, shrink, getter, reads, thrown, custom, steps, closed, set].join();
+    })()"#;
+    assert_eq!(same_when_hot(src), "1530000,462,102,334,2,17,207,2,1,308");
+}
+
+#[test]
+fn nested_reads_keep_getters_keys_aliases_and_exceptions() {
+    let src = r#"(function () {
+        function named(o) { return o.inner.value; }
+        function at(a, i, j) { return a[i][j]; }
+        const obj = {inner:{value:3}};
+        const grid = [[2, 4], [6, 8]];
+        let total = 0, calls = 0;
+        for (let i = 0; i < 3000; ++i) total += named(obj) + at(grid, i & 1, (i >> 1) & 1);
+        const self = {value:9};
+        self.inner = self;
+        const row = [];
+        row.push(row, 10);
+        const out = [total, named(self), at(row, -0, 1)];
+        const inherited = Object.create({inner: Object.create({value:11})});
+        out.push(named(inherited));
+        const get = {get inner() { ++calls; return {get value() { ++calls; return 12; }}; }};
+        out.push(named(get));
+        Object.defineProperty(grid[0], 1, {get() { ++calls; grid[0] = [13]; return 14; }});
+        out.push(at(grid, 0, 1), at(grid, 0, 0), at([new Uint8Array([15])], 0, 0));
+        out.push(at([[16]], 0, {toString() { ++calls; return "0"; }}));
+        for (const bad of [[null], [17], []]) {
+            try { out.push(String(at(bad, 0, 0))); } catch (e) { out.push(e.name); }
+        }
+        try { named({inner:{get value() { ++calls; throw 18; }}}); } catch (e) { out.push(e); }
+        out.push(calls);
+        return out.join();
+    })()"#;
+    assert_eq!(
+        same_when_hot(src),
+        "24000,9,10,11,12,14,13,15,16,TypeError,undefined,TypeError,18,5"
+    );
+}
+
+#[test]
+fn bounded_numeric_calls_observe_reassigned_callees_throws_and_objects() {
+    let src = r#"(function () {
+        let rec = n => n <= 0 ? 1 : rec(n - 1) * n;
+        const old = rec;
+        const tree = (n, x) => n <= 0 ? x : tree(n - 1, x + 1) + tree(n - 1, x - 1);
+        let s = 0;
+        for (let j = 0; j < 1100; j++) s += rec(5) + tree(4, 3);
+        let calls = 0;
+        rec = x => { calls++; return 7 + x; };
+        const v = old(3);
+        rec = old;
+        const after = old(4);
+        const item = { valueOf() { calls++; return 3; } };
+        const object = old(item);
+        rec = x => { throw x; };
+        let thrown;
+        try { old(5); } catch (e) { thrown = e; }
+        return [s, v, after, object, calls, thrown, tree(7, 0.25)].join();
+    })()"#;
+    assert_eq!(same_when_hot(src), "184800,27,24,6,4,4,32");
+}
+
+#[test]
+fn reductions_keep_index_receiver_and_order_across_callback_tiering() {
+    let src = r#"(function () {
+        const out = [];
+        for (const a of [Array.from({length: 24}, (_, i) => i), new Uint16Array(24).fill(1)]) {
+            const add = (p, x) => p + x;
+            out.push(a.reduce(add), a.reduceRight(add, 10));
+            const trace = [];
+            out.push(a.reduceRight(function (p, x, k, obj) {
+                if (obj !== a || arguments.length !== 4) throw 'callback arguments';
+                if (k === 12) obj[3] = 100;
+                if (k === 23 || k === 3 || k === 0) trace.push(k + ':' + x);
+                return p + x;
+            }, 0), trace.join(';'));
+            try { a.reduce((p, x, k) => { if (k === 20) throw k; return p + x; }, 0); }
+            catch (e) { out.push(e); }
+        }
+        return out.join('|');
+    })()"#;
+    assert_eq!(same_when_hot(src), "276|286|373|23:23;3:100;0:0|20|24|34|123|23:1;3:100;0:1|20");
+}
+
+#[test]
+fn short_arrows_respect_species_mutations_and_replaced_methods() {
+    let src = r#"(function () {
+        const a = Array.from({length: 600}, (_, x) => x + 1);
+        let visits = 0;
+        a[17] = {valueOf() { visits++; a[18] = -3; delete a[19]; return 7; }};
+        let b = a.map(x => x * 2);
+        let sum = b.filter(x => x % 3 === 0).reduce((s, x) => s + x, 0);
+        const t = [2,3,4,5,6];
+        let writes = 0;
+        function Species() {
+            return new Proxy([], {defineProperty(o, k, v) {
+                if (writes++ === 0) t[1] = 100;
+                return Reflect.defineProperty(o, k, v);
+            }});
+        }
+        t.constructor = {[Symbol.species]: Species};
+        const c = t.map(v => v + 1);
+        t.map = function (fn) { return fn(91); };
+        let r = t.map(v => v + 1);
+        let d = [1,"a",2].reduce((s,x) => s+x);
+        return [visits, sum, b[17], b[18], 19 in b, writes, c[1], r, d].join("|");
+    })()"#;
+    assert_eq!(same_when_hot(src), "1|120558|14|-6|false|5|101|92|1a2");
+}
+
+#[test]
+fn forwarding_local_copies_preserves_live_binding_reads_and_throws() {
+    let src = r#"(function () {
+        function changing(n) {
+            const dec = () => --n;
+            let sum = 0;
+            for (let k=0; k<n; ++k) { sum += k; dec(); }
+            return sum;
+        }
+        let count = 0;
+        Object.defineProperty(globalThis, "bindingRead", {
+            configurable: true,
+            get() {
+                if (++count === 8) throw new RangeError();
+                return count + 1;
+            }
+        });
+        function test(x) { return x * bindingRead; }
+        let out = [changing(20), changing(19)];
+        try {
+            for (let i=0; i<10; i++) out.push(test(i));
+        } catch (e) { out.push(e.name); }
+        delete globalThis.bindingRead;
+        return out.join("|");
+    })()"#;
+    assert_eq!(same_when_hot(src), "45|45|0|3|8|15|24|35|48|RangeError");
+}
+
+#[test]
+fn arithmetic_stores_only_initialize_after_their_inputs_are_read() {
+    let src = r#"(function () {
+        function init(n) {
+            let hits = 0;
+            for (let i=1; i<=n; ++i) {
+                for (let j=i*2; j<n; j+=i) hits += j;
+            }
+            return hits;
+        }
+        function before(k) {
+            if (k === 1) { let a = a * 2; return a; }
+            if (k === 2) { let b = b + k; return b; }
+            if (k === 3) { let c = ++c; return c; }
+            let d = k + k; return d;
+        }
+        let out = [init(90)];
+        for (let k=0; k<=4; ++k) {
+            try { out.push(before(k)); } catch (e) { out.push(e.name); }
+        }
+        return out.join("|");
+    })()"#;
+    assert_eq!(same_when_hot(src), "16322|0|ReferenceError|ReferenceError|ReferenceError|8");
+}
+
+#[test]
+fn packed_callbacks_resume_after_polls_holes_coercions_and_accessors() {
+    let src = r#"(function () {
+        const twice = x => x * 2;
+        const odd = x => x % 2 !== 0;
+        const plus = (x, y) => x + y;
+        const minus = (x, y) => x - y;
+        const a = Array.from({length: 1031}, (_, k) => k);
+        const first = a.map(twice).reduce(plus, 3);
+        const sel = a.filter(odd);
+        const last = sel.reduceRight(minus);
+        let visits = 0;
+        a[300] = {valueOf() {
+            visits++;
+            a[301] = 77;
+            delete a[302];
+            Object.defineProperty(a, 303, {get() { visits++; return 88; }});
+            return 42;
+        }};
+        let b = a.map(twice);
+        let c = b.filter(odd);
+        let d = a.reduce((s, v, k) => s + k, 0);
+        const t = Array.from({length: 32}, (_, k) => k);
+        delete t[6];
+        let count = 0;
+        let parent = Object.create(Array.prototype);
+        Object.defineProperty(parent, 6, {get() { count++; return 91; }});
+        Object.setPrototypeOf(t, parent);
+        let r = t.map(twice);
+        let e = t.filter(odd);
+        let u = t.reduceRight(plus, 0);
+        const pick = (x, k, obj) => obj[k] * k;
+        return [first, sel.length, last, b[300], b[301], 302 in b, b[303], c.length,
+                visits, d, r[6], e[3], u, count, t.map(pick)[7]].join("|");
+    })()"#;
+    assert_eq!(
+        same_when_hot(src),
+        "1061933|515|-263167|84|154|false|176|0|3|530663|182|91|581|3|49"
+    );
+}
+
+#[test]
+fn prepared_numeric_callbacks_keep_coercions_throws_and_signed_zero() {
+    let src = r#"(function () {
+        const compare = (x, y) => x - y;
+        const double = x => x * 2;
+        const result = [];
+        for (let i = 0; i < 4; ++i) {
+            result.push([4, 2, 1, 3].sort(compare).join(''));
+            result.push(1 / [-0, 0].map(double)[0]);
+        }
+        let n = 0;
+        const item = { valueOf() { ++n; return 3; } };
+        result.push([item, 1].sort(compare)[0], n);
+        try {
+            [0, { valueOf() { throw 42; } }].sort(compare);
+        } catch (e) { result.push(e); }
+        result.push([3, '4', item].map(double).join(''), n);
+        return result.join();
+    })()"#;
+    assert_eq!(same_when_hot(src), "1234,-Infinity,1234,-Infinity,1234,-Infinity,1234,-Infinity,1,1,42,686,2");
 }
 
 #[test]

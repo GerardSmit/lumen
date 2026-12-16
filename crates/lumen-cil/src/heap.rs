@@ -333,10 +333,9 @@ impl Obj {
         let body = self.body();
         match mt.shape {
             Shape::Object | Shape::Boxed => {
-                for &o in offs {
+                lumen_vm::collect::trace_slice(offs.iter(), from, limit, |&o| {
                     f(unsafe { body.add(o as usize) } as *mut usize);
-                }
-                None
+                })
             }
             Shape::SzArray | Shape::MdArray => {
                 let n = self.len();
@@ -413,10 +412,17 @@ unsafe impl GcPayload for Obj {
         if self.mt.is_null() {
             match self.data() {
                 ObjData::Method(m) => {
-                    for c in m.closures() {
-                        c.upvals.iter().for_each(|x| val(x, v));
-                        c.proto.consts.iter().for_each(|x| val(x, v));
-                    }
+                    // A shared prototype owns one count per constant across
+                    // all its closures. Keep that count external while shared.
+                    let values = m.closures().flat_map(|c| {
+                        let constants = if Rc::strong_count(&c.proto) == 1 {
+                            &c.proto.consts[..]
+                        } else {
+                            &[]
+                        };
+                        c.upvals.iter().chain(constants)
+                    });
+                    return lumen_vm::collect::trace_slice(values, from, limit, |x| val(x, v));
                 }
                 ObjData::Native(_) | ObjData::Op(_) | ObjData::Trace(_) => {}
                 ObjData::Cell(x) => val(x, v),
@@ -446,6 +452,17 @@ unsafe impl GcPayload for Obj {
     }
 
     fn sweep_weak(&mut self, _is_garbage: impl FnMut(&GcBox<Self>) -> bool) {}
+}
+
+// SAFETY: every managed reference word owns a count. Methods report their
+// own upvalues and unique constants. Native closures keep counted roots.
+// Arrays have fixed length and a method can install a better body only once.
+unsafe impl lumen_vm::collect::compact::Counted for Obj {}
+
+impl lumen_vm::collect::compact::ThreadHeap for Obj {
+    fn with_heap<R>(f: impl FnOnce(&Heap<Self>) -> R) -> R {
+        CilHeap::with(|s| f(&s.heap))
+    }
 }
 
 pub struct HeapState {

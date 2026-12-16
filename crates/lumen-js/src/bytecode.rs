@@ -763,9 +763,9 @@ pub enum Op {
     SwitchLK(u16, u32),
     // ---- Derived constructors and generators (`bytecode/derived.rs`, `bytecode/generator.rs`) ----
     /// `super(…)` prologue (derived-mode chunks): the super-call checks and GetSuperConstructor;
-    /// pushes the parent constructor, then the `this` it will construct on.
+    /// pushes the parent constructor and the lexical `new.target`.
     SuperCtor,
-    /// `super(a, b)`: pops the arguments, the `this` and the parent pushed by `SuperCtor`, runs
+    /// `super(a, b)`: pops the arguments, `new.target` and the parent pushed by `SuperCtor`, runs
     /// the parent construct / BindThisValue / field initializers, pushes the bound `this`.
     SuperCall(u16),
     /// [`Op::SuperCall`] whose last argument is a spread (expanded via the iterator protocol).
@@ -1567,7 +1567,7 @@ unsafe fn enter_inline(
                 return Err(e);
             }
         }
-        Some(inst)
+        Some((inst, stack[at - 1].clone()))
     } else {
         None
     };
@@ -1613,7 +1613,7 @@ unsafe fn enter_frame(
     f: &mut InlineFrame,
     callee: Value,
     this: Value,
-    instance: Option<Gc>,
+    instance: Option<(Gc, Value)>,
     c: InlineCallee,
     args: *mut Value,
     argc: usize,
@@ -1626,11 +1626,11 @@ unsafe fn enter_frame(
         _ => unreachable!("inline callee is a function object"),
     };
     let this = match instance {
-        // A construct leaves `constructing` alone and installs new.target = the callee (the
-        // pending-new-target handoff of `construct_dispatch` → `call_user_inner`, net).
-        Some(inst) => {
+        // Install the actual target before seeding the activation. It can
+        // differ from the callee under super() or Reflect.construct.
+        Some((inst, target)) => {
             f.saved_ctor = i.constructing;
-            let nt = std::mem::replace(&mut i.new_target, callee.clone());
+            let nt = std::mem::replace(&mut i.new_target, target);
             std::ptr::write(&mut f.saved_nt, Some(nt));
             drop_value_fast(std::mem::take(&mut i.pending_new_target));
             drop_value_fast(this);
@@ -1852,7 +1852,7 @@ fn leave_frame(i: &mut Interp, f: &mut InlineFrame) {
 }
 
 /// `Interp::call`'s shortcut for a callee [`inline_callee`] accepted: run the compiled body on a
-/// fresh [`drive_vm`] (its own calls then run inline there) without the generic dispatch chain.
+/// fresh VM frame without the generic dispatch chain.
 /// The caller has already counted the recursion depth and polled the collector.
 pub(crate) fn call_compiled(
     i: &mut Interp,
@@ -1860,6 +1860,20 @@ pub(crate) fn call_compiled(
     this: Value,
     args: &[Value],
     c: InlineCallee,
+) -> Result<Value, Abrupt> {
+    run_frame_one(i, callee, this, args, c, None)
+}
+
+/// Ordinary calls and class constructors enter the same shared VM when
+/// possible. The constructor supplies its allocated instance and new.target
+/// before the activation environment is created, including on fallback.
+fn run_frame_one(
+    i: &mut Interp,
+    callee: Value,
+    this: Value,
+    args: &[Value],
+    c: InlineCallee,
+    instance: Option<(Gc, Value)>,
 ) -> Result<Value, Abrupt> {
     let mut rec = i.vm_frame_one.take().unwrap_or_default();
     // SAFETY: `args` is only read (not moved from) with `move_args == false`.
@@ -1869,7 +1883,7 @@ pub(crate) fn call_compiled(
             &mut rec,
             callee,
             this,
-            None,
+            instance,
             c,
             args.as_ptr() as *mut Value,
             args.len(),
@@ -4651,10 +4665,7 @@ pub(crate) fn str_index_units(
     s: &crate::lstr::LStr,
     n: f64,
 ) -> Option<Value> {
-    if !(0.0..u32::MAX as f64).contains(&n) || n.fract() != 0.0 {
-        return None;
-    }
-    i.unit_at(s, n as usize)
+    i.unit_at(s, crate::eval::array_index(n)? as usize)
         .map(|u| Value::Str(crate::jstr::unit_lstr(u)))
 }
 
@@ -4666,29 +4677,12 @@ pub(crate) fn str_index_units(
 /// instead of copying the whole accumulation per step. `false` = not applicable, nothing touched.
 #[inline]
 pub(crate) fn append_to_slot(slots: &mut [Value], d: usize, y: &Value) -> bool {
-    let mut buf = [0u8; 32];
+    let mut buf = lumen_common::float::IntegerBuffer::default();
     let rhs: &str = match y {
         Value::Str(s) => s,
         Value::Num(n) => {
-            // Integers are the common suffix (`s += i`); anything else takes the generic path.
-            if n.fract() != 0.0 || n.abs() >= 1e15 || (*n == 0.0 && n.is_sign_negative()) {
-                return false;
-            }
-            let mut v = n.abs() as u64;
-            let mut at = buf.len();
-            loop {
-                at -= 1;
-                buf[at] = b'0' + (v % 10) as u8;
-                v /= 10;
-                if v == 0 {
-                    break;
-                }
-            }
-            if *n < 0.0 {
-                at -= 1;
-                buf[at] = b'-';
-            }
-            std::str::from_utf8(&buf[at..]).unwrap_or("")
+            let Some(text) = buf.exact(*n) else { return false };
+            text
         }
         Value::Bool(true) => "true",
         Value::Bool(false) => "false",

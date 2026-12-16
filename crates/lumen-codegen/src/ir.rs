@@ -88,7 +88,7 @@ impl Signature {
 
 /// A function a [`Call`](InstData::Call) can target, resolved to an address when the caller is
 /// finalized.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExtFunc {
     pub sig: SigRef,
     /// Front-end identifier, passed back to the resolver.
@@ -420,6 +420,20 @@ pub struct MemFlags {
     /// was checked, not an element whose index was). In a loop where the address is invariant,
     /// the load may then run in the preheader once the invariant conditions leading to it hold.
     pub stable: bool,
+    /// Plain, non-atomic memory valid at this program point. Adjacent accesses
+    /// with these flags may be combined into an unaligned access of their
+    /// exact union. This does not authorize speculation across a guard.
+    pub packable: bool,
+    /// This store identifies a temporary field of an entry pointer. The
+    /// field is plain, valid memory, accessed only via this pointer or its
+    /// derivatives. Its final contents are unobservable on return or trap.
+    /// The optimizer must still prove that the pointer does not escape.
+    pub scratch: bool,
+    /// Private, writable, non-atomic storage. The store cannot trap and
+    /// only the bytes visible to later observations matter. This permits
+    /// removing an unchanged or completely overwritten write, never moving
+    /// the store across a guard or omitting a barrier.
+    pub writeback: bool,
 }
 
 impl MemFlags {
@@ -428,6 +442,9 @@ impl MemFlags {
         readonly: false,
         notrap: false,
         stable: false,
+        packable: false,
+        scratch: false,
+        writeback: false,
     };
 
     pub fn new(class: AliasClass) -> MemFlags {
@@ -445,6 +462,21 @@ impl MemFlags {
 
     pub fn notrap(mut self) -> MemFlags {
         self.notrap = true;
+        self
+    }
+
+    pub fn scratch(mut self) -> MemFlags {
+        self.scratch = true;
+        self
+    }
+
+    pub fn writeback(mut self) -> MemFlags {
+        self.writeback = true;
+        self
+    }
+
+    pub fn packable(mut self) -> MemFlags {
+        self.packable = true;
         self
     }
 
@@ -469,6 +501,15 @@ impl fmt::Display for MemFlags {
         }
         if self.notrap {
             write!(f, " notrap")?;
+        }
+        if self.scratch {
+            write!(f, " scratch")?;
+        }
+        if self.writeback {
+            write!(f, " writeback")?;
+        }
+        if self.packable {
+            write!(f, " packable")?;
         }
         if self.stable {
             write!(f, " stable")?;
@@ -1065,13 +1106,13 @@ pub enum ValueDef {
     Alias(Value),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValueData {
     pub ty: Type,
     pub def: ValueDef,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct BlockData {
     pub params: Vec<Value>,
     pub insts: Vec<Inst>,
@@ -1079,7 +1120,7 @@ pub struct BlockData {
     pub cold: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Function {
     pub name: String,
     pub sig: Signature,
@@ -1291,7 +1332,7 @@ impl Function {
     }
 
     /// The types an instruction produces: up to two directly, or a signature's results.
-    fn result_types(&self, data: &InstData) -> ([Option<Type>; 2], Option<usize>) {
+    pub(crate) fn result_types(&self, data: &InstData) -> ([Option<Type>; 2], Option<usize>) {
         let ty = |v: Value| self.value_type(v);
         let one = |t: Type| ([Some(t), None], None);
         match data {
@@ -1344,6 +1385,35 @@ impl Function {
         inst
     }
 
+    /// The I32 `x` when `v` is `FromSint(x)` to F64.
+    pub fn exact_i32_source(&self, v: Value) -> Option<Value> {
+        let ValueDef::Result(inst, 0) = self.values[self.resolve(v).index()].def else {
+            return None;
+        };
+        match *self.inst(inst) {
+            InstData::Convert {
+                op: ConvOp::FromSint,
+                to: Type::F64,
+                arg,
+            } if self.value_type(arg) == Type::I32 => Some(self.resolve(arg)),
+            _ => None,
+        }
+    }
+
+    /// Whether `v` is an integer-to-float conversion: never NaN and never -0.0.
+    pub fn is_int_to_float(&self, v: Value) -> bool {
+        let ValueDef::Result(inst, 0) = self.values[self.resolve(v).index()].def else {
+            return false;
+        };
+        matches!(
+            self.inst(inst),
+            InstData::Convert {
+                op: ConvOp::FromSint | ConvOp::FromUint,
+                ..
+            }
+        )
+    }
+
     /// Follow alias chains to the defining value.
     pub fn resolve(&self, mut v: Value) -> Value {
         while let ValueDef::Alias(to) = self.values[v.index()].def {
@@ -1370,13 +1440,30 @@ impl Function {
             return;
         }
         self.pending_aliases = false;
-        let values = &self.values;
+        let values = &mut self.values;
         for data in &mut self.insts {
-            data.map_args(|mut v| {
-                while let ValueDef::Alias(to) = values[v.index()].def {
-                    v = to;
+            data.map_args(|v| {
+                let ValueDef::Alias(first) = values[v.index()].def else {
+                    return v;
+                };
+                let mut root = first;
+                while let ValueDef::Alias(to) = values[root.index()].def {
+                    root = to;
                 }
-                v
+                // A backwards walk over block parameters can leave a chain
+                // with a use at every link. Flatten it once, without an
+                // extra scan or allocation for the usual single-hop case.
+                if first != root {
+                    let mut link = v;
+                    while let ValueDef::Alias(next) = values[link.index()].def {
+                        if next == root {
+                            break;
+                        }
+                        values[link.index()].def = ValueDef::Alias(root);
+                        link = next;
+                    }
+                }
+                root
             });
         }
     }

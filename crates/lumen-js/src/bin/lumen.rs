@@ -143,9 +143,16 @@ Options:
 Environment:
   LUMEN_TIER=TIER         Default execution tier (--tier overrides it)
   LUMEN_TIER_THRESHOLD=N  Default tier-up threshold (--tier-threshold overrides it)
+  LUMEN_VM_JIT=MODE       Native compilation policy (on, off, eager, background,
+                          leaf-loops, traces or aot-only)
+  LUMEN_OPT_LEVEL=LEVEL   Shared IR level (fast, balanced, speed or size)
+                          The native JIT defaults to balanced
 
 Diagnostics (env, unstable):
   LUMEN_TIER_LOG=1        Report the AST construct a compile bail came from
+  LUMEN_VM_BC_DUMP=1      Print folded bytecode and word counts
+  LUMEN_VM_JIT_DUMP=1     Print optimized native IR
+  LUMEN_OPT_STATS=1       Report per-pass timing, IR counts and code size
 "
     );
 }

@@ -1,0 +1,184 @@
+name: Console GC and native language tests
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/consoles.yml"
+      - "examples/console-gc/**"
+      - "crates/lumen-vm/**"
+      - "crates/lumen-os/**"
+      - "crates/lumen-cli/**"
+      - "crates/lumen-codegen/**"
+      - "crates/lumen-luau/**"
+      - "crates/lumen-gdscript/**"
+      - "crates/lumen-js/**"
+      - "crates/lumen-py/**"
+      - "crates/lumen-pascal/**"
+      - "crates/lumen-cil/**"
+      - "Cargo.lock"
+      - "crates/test262-runner/**"
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      hosted_test262:
+        description: "Also run the full Test262 checkout on the hosted VM"
+        type: boolean
+        default: false
+      all_consoles:
+        description: "Also run all eleven emulators on the provisioned Linux runner"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: console-GC-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  nintendo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.hosted_test262 && 165 || 75 }}
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_BUILD_JOBS: "2"
+      LUMEN_CONSOLE_RUST: nightly-2026-06-28
+      LUMEN_LLVM_LIB: /usr/lib/x86_64-linux-gnu/libLLVM.so.18.1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: tc39/test262
+          ref: be13516fb6441b950ba8a3df97eb34062c186972
+          path: target/test262
+          persist-credentials: false
+      # Match the Unicode 17 case mapping data in this Test262 checkout.
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target/consoles/host"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Install host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm lld libssl-dev pkg-config \
+            xvfb xauth libgl1 libgl1-mesa-dri libegl1 libopengl0 mesa-vulkan-drivers libvulkan1 \
+            libasound2t64 libjack-jackd2-0 libusb-1.0-0 libinih1 libgtk-3-0t64 libx11-xcb1 \
+            libxcb-dri3-0 libxcb-cursor0 libxkbcommon-x11-0 libsm6 fonts-dejavu-core
+          rustup toolchain install "$LUMEN_CONSOLE_RUST" --profile minimal --component rust-src
+          python -m pip install pillow==13.0.0 py-desmume==0.0.9 llvmlite==0.50.0 pyelftools==0.33 unicorn==2.1.4 mss==10.1.0
+      - name: Install the pinned DS toolchain on this fresh runner
+        run: |
+          sudo mkdir /opt/wonderful
+          sudo chown "$USER" /opt/wonderful
+          pins="$PWD/examples/console-gc/ds-linux.sha256"
+          cd "$RUNNER_TEMP"
+          while read -r hash file; do
+            site="wonderful.asie.pl"
+            if [[ "$file" == blocksds-* ]]; then site="blocksds.skylyrac.net"; fi
+            curl --fail --location --retry 3 "https://$site/packages/rolling/linux/x86_64/$file" --output "$file"
+            echo "$hash  $file" | sha256sum --check
+            tar --force-local -xJf "$file" -C /opt/wonderful
+          done < "$pins"
+      - name: Install pinned PowerPC and ARM tools and emulators
+        run: python -B examples/console-gc/setup_linux.py --out "$RUNNER_TEMP/nintendo"
+      - name: Check heap profiles, Test262 adapter and emulator failure handling
+        run: |
+          python -B -m unittest discover -s examples/console-gc -p test_runner.py
+          cargo test --locked -p lumen-vm --no-default-features --lib
+          cargo test --locked -p lumen-vm --no-default-features --features gc-embedded --lib
+          cargo test --locked -p lumen-vm --no-default-features --features gc-minimal --lib
+          cargo test --locked -p test262-runner --features console --target-dir target/consoles/host
+      - name: Boot the language and Test262 cases on six Nintendo targets
+        env:
+          HOSTED: ${{ inputs.hosted_test262 }}
+        run: |
+          source "$RUNNER_TEMP/nintendo/env.sh"
+          extra=()
+          if [[ "$HOSTED" == "true" ]]; then extra+=(--hosted-test262); fi
+          python -B examples/console-gc/ci.py --target-dir target/consoles --only ds gc wii wiiu gba 3ds \
+            --timeout 150 --test262 target/test262 "${extra[@]}"
+      - name: Check the remaining ARM and MIPS CPU models
+        run: |
+          python -B examples/console-gc/check.py --lumen target/consoles/host/debug/lumen-cli \
+            --target-dir target/consoles --client --only psp vita psx n64
+      - name: Test two actors across eight native inputs
+        run: |
+          source "$RUNNER_TEMP/nintendo/env.sh"
+          python -B examples/console-gc/library.py --lumen target/consoles/host/debug/lumen-cli \
+            --out target/game/exports --test examples/console-gc/game/check.c --only ds gc wii wiiu gba 3ds
+          python -B examples/console-gc/ci.py --target-dir target/game --only ds gc wii wiiu gba 3ds \
+            --archive-dir target/consoles --cases target/game/exports --timeout 150
+      - name: Verify every emulator reports the injected failure
+        run: |
+          source "$RUNNER_TEMP/nintendo/env.sh"
+          python -B examples/console-gc/negative_control.py --target-dir target/consoles \
+            --only ds gc wii wiiu gba 3ds --timeout 150
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: console-nintendo
+          path: |
+            target/consoles/reports/**/summary.json
+            target/consoles/reports/**/junit.xml
+            target/consoles/reports/**/runner.log
+            target/consoles/reports/**/screen.png
+            target/consoles/cases-*/unsupported.json
+            target/consoles/negative/summary.json
+            target/game/reports/**/summary.json
+            target/game/reports/**/junit.xml
+            target/game/reports/**/runner.log
+            target/game/reports/**/screen.png
+
+  # This runner has the SDKs and emulator binaries installed by its owner.
+  # Only an explicit dispatch from the trusted main branch can use it.
+  all-consoles:
+    if: github.event_name == 'workflow_dispatch' && inputs.all_consoles && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, linux, x64, lumen-consoles]
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile, link and boot every target
+        run: |
+          test -f "$LUMEN_CONSOLE_CONFIG"
+          test -d "$TEST262/test"
+          python3 -B examples/console-gc/ci.py --target-dir target/consoles \
+            --config "$LUMEN_CONSOLE_CONFIG" --test262 "$TEST262" --timeout 150
+      - name: Run the mixed-language game on every target
+        run: |
+          python3 -B examples/console-gc/library.py --lumen target/consoles/host/debug/lumen-cli \
+            --out target/game/exports --test examples/console-gc/game/check.c
+          python3 -B examples/console-gc/ci.py --target-dir target/game \
+            --archive-dir target/consoles --cases target/game/exports \
+            --config "$LUMEN_CONSOLE_CONFIG" --timeout 150
+      - name: Verify the guest failure path on every machine
+        run: |
+          python3 -B examples/console-gc/negative_control.py --target-dir target/consoles \
+            --config "$LUMEN_CONSOLE_CONFIG" --all --timeout 150
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: console-all
+          path: |
+            target/consoles/negative/summary.json
+            target/game/reports/**/summary.json
+            target/game/reports/**/junit.xml
+            target/game/reports/**/runner.log
+            target/game/reports/**/screen.png
+            target/consoles/reports/**/summary.json
+            target/consoles/reports/**/junit.xml
+            target/consoles/reports/**/runner.log
+            target/consoles/reports/**/screen.png
+            target/consoles/cases-*/unsupported.json

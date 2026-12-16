@@ -17,6 +17,7 @@ pub use trace::set_debugged;
 mod attr_ic;
 mod global_ic;
 mod jit_field;
+pub(crate) use jit_field::note_records;
 mod lang;
 pub mod translate;
 
@@ -313,6 +314,9 @@ impl Interp {
 
 #[derive(Default)]
 pub struct State {
+    /// Allocated on the first numeric binding. Pure Python runs pay no training cost.
+    pub(crate) records: Option<Box<crate::bind::Records>>,
+    pub(crate) ordinary_records: bool,
     pub segs: Vec<Seg>,
     threads: Vec<Box<PyThread>>,
     /// Scratch for argument binding.

@@ -245,6 +245,8 @@ pub fn compile(args: &[String]) -> Result<(), String> {
         println!("usage: lumen-cli compile [ENTRY] [--config FILE] [--tier bc|mc] [-o OUTPUT] [--target NAME|TARGET_FILE|@PORT] [--os linux|windows|macos] [--profile full|nojit] [--exe] [--mode stub|link] [--stub FILE|--runtime-lib FILE] [--trim false|modules]");
         println!("runtime: --runtime-catalog FILE --locales en,nl --asset GLOB --linker PROGRAM --link-arg ARG --icon APP.ico --windows-subsystem console|gui");
         println!("shared-VM languages: --signing-key env:NAME|file:PATH");
+        println!("LLVM: compile ENTRY --backend llvm [--emit llvm-bc|llvm-ir|obj] [--llvm-opt none|speed|size] [-o OUTPUT]");
+        println!("standalone numeric export: --llvm-function NAME [--llvm-record x,speed [--llvm-record-count N]] [--llvm-params f64,f64] [--target LLVM_TRIPLE [--llvm-cpu CPU] [--llvm-features +FEATURE,-FEATURE]]");
         println!("sources: --script --module FILE --node-modules --source-root DIR --keep-source --compression false|auto|lzh; default trim: modules");
         return Ok(());
     }
@@ -334,8 +336,35 @@ pub fn compile(args: &[String]) -> Result<(), String> {
     };
     let mut iter = args.iter();
     let mut positional_seen = false;
+    let mut llvm = false;
+    let mut emit = None;
+    let mut llvm_opt = None;
+    let mut llvm_function = None;
+    let mut llvm_params = None;
+    let mut llvm_record = None;
+    let mut llvm_record_count = None;
+    let mut llvm_cpu = None;
+    let mut llvm_features = None;
     while let Some(arg) = iter.next() {
         match arg.as_str() {
+            "--backend" => {
+                let backend = iter.next().ok_or("--backend requires llvm")?;
+                if backend != "llvm" {
+                    return Err(format!("unknown compile backend: {backend}"));
+                }
+                llvm = true;
+            }
+            "--emit" => emit = Some(iter.next().ok_or("--emit requires llvm-bc, llvm-ir or obj")?.as_str()),
+            "--llvm-opt" => llvm_opt = Some(iter.next().ok_or("--llvm-opt requires none, speed or size")?.as_str()),
+            "--llvm-function" => llvm_function = Some(iter.next().ok_or("--llvm-function requires a name")?.as_str()),
+            "--llvm-record" => llvm_record = Some(iter.next().ok_or("--llvm-record requires comma-separated field names")?.as_str()),
+            "--llvm-record-count" => {
+                let err = "--llvm-record-count requires the number of leading record arguments";
+                llvm_record_count = Some(iter.next().ok_or(err)?.parse::<usize>().map_err(|_| err)?);
+            }
+            "--llvm-params" => llvm_params = Some(iter.next().ok_or("--llvm-params requires comma-separated types")?.as_str()),
+            "--llvm-cpu" => llvm_cpu = Some(iter.next().ok_or("--llvm-cpu requires a CPU name")?.as_str()),
+            "--llvm-features" => llvm_features = Some(iter.next().ok_or("--llvm-features requires a feature list")?.as_str()),
             "--exe" => executable = true,
             "--mode" => {
                 mode = iter.next().ok_or("--mode requires stub or link")?.clone();
@@ -482,6 +511,49 @@ pub fn compile(args: &[String]) -> Result<(), String> {
             }
             _ => return Err(format!("unexpected compile argument: {arg}")),
         }
+    }
+    if llvm {
+        if executable || signing_key.is_some() || stub.is_some() || runtime_lib.is_some()
+            || args.iter().any(|a| matches!(a.as_str(), "--tier" | "--profile" | "--os" | "--linker" | "--link-arg" | "--asset" | "--icon" | "--windows-subsystem"))
+        {
+            return Err("LLVM output cannot be combined with Lumen image, signing or packaging options".into());
+        }
+        if named.is_some() {
+            return Err("LLVM expects a target triple instead of a named Lumen image target".into());
+        }
+        if llvm_record_count.is_some() && llvm_record.is_none() {
+            return Err("--llvm-record-count requires --llvm-record".into());
+        }
+        if llvm_record.is_some() && llvm_function.is_none() {
+            return Err("--llvm-record requires --llvm-function".into());
+        }
+        if llvm_params.is_some() && llvm_function.is_none() {
+            return Err("--llvm-params requires --llvm-function".into());
+        }
+        if target.is_some() && llvm_function.is_none() {
+            return Err("LLVM VM functions require the host runtime layout. Use --llvm-function for a standalone cross-target export".into());
+        }
+        if target.is_none() && (llvm_cpu.is_some() || llvm_features.is_some()) {
+            return Err("--llvm-cpu and --llvm-features require --target".into());
+        }
+        return crate::llvm::compile(
+            entry.ok_or("LLVM compilation requires an entry file")?,
+            output, crate::llvm::Options {
+                emit: emit.unwrap_or("llvm-bc"),
+                optimization: llvm_opt.unwrap_or("speed"),
+                function: llvm_function,
+                params: llvm_params,
+                record: llvm_record.map(|fields| (fields, llvm_record_count.unwrap_or(1))),
+                target: target.as_deref().map(|triple| lumen_codegen::llvm::TargetSpec {
+                    triple,
+                    cpu: llvm_cpu.unwrap_or(""),
+                    features: llvm_features.unwrap_or(""),
+                }),
+            }, script, spec, host_inputs,
+        );
+    }
+    if emit.is_some() || llvm_opt.is_some() || llvm_function.is_some() || llvm_params.is_some() || llvm_record.is_some() || llvm_record_count.is_some() || llvm_cpu.is_some() || llvm_features.is_some() {
+        return Err("--emit and LLVM options require --backend llvm".into());
     }
     if !matches!(tier.as_str(), "bc" | "mc") {
         return Err(format!("unknown AOT tier: {tier}"));

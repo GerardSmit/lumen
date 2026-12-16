@@ -181,13 +181,7 @@ unsafe fn read_utf8(s: *const c_char, len: usize) -> String {
 }
 
 /// ECMAScript ToInt32 — the coercion `napi_get_value_int32` applies to a non-integral number.
-fn to_int32(n: f64) -> i32 {
-    if !n.is_finite() {
-        return 0;
-    }
-    let m = n.trunc().rem_euclid(4294967296.0); // mod 2^32, always in [0, 2^32)
-    m as u32 as i32
-}
+use lumen_common::float::trunc_i32_wrapping as to_int32;
 
 // ---- the JS-function trampoline --------------------------------------------------------------
 

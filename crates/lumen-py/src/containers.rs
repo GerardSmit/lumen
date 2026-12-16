@@ -216,7 +216,7 @@ impl Interp {
         };
         let h = self.hash_key(key, what)?;
         match self.dict_find(d, h, key)? {
-            Some(i) => Ok(pydict_of(d).and_then(|p| p.borrow().get(i).map(|e| e.val.clone()))),
+            Some(i) => Ok(pydict_of(d).and_then(|p| p.borrow().value(i))),
             None => Ok(None),
         }
     }

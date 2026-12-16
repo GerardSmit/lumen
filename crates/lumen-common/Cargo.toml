@@ -35,6 +35,8 @@ lzma = ["compress", "dep:lzma-rust2", "dep:sha2"]
 crypt = ["dep:bcrypt"]
 
 [dependencies]
+# Stack-buffer formatting for exact integrals and decimal significands.
+itoa = "1"
 tiny-skia-path = { version = "=0.11.4", default-features=false, features=["no-std-float"], optional=true }
 parse-srcset = { version = "=0.1.1", path = "../../vendor/parse-srcset-0.1.1", default-features = false }
 libm = "0.2"

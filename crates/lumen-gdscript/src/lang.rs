@@ -860,6 +860,18 @@ impl Lang for Runtime {
         }
     }
 
+    #[inline]
+    fn add_borrowed(
+        _: &lumen_vm::bytecode::Proto<Self>,
+        _: usize,
+        a: &Value,
+        b: &Value,
+    ) -> Option<Value> {
+        let x = a.as_string_like()?;
+        let y = b.as_string_like()?;
+        Some(Value::Str(crate::value::GStr::concat2(x, y)))
+    }
+
     fn arith_slow(&mut self, th: &mut VmThread, op: ArithOp, a: Value, b: Value) -> R<Value> {
         self.set_th(th);
         let o = match op {

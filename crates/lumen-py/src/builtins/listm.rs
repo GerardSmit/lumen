@@ -59,7 +59,8 @@ impl Interp {
                 lumen_common::smuggle::cmp_code_points(sk[a], sk[b])
             })?;
         } else {
-            order = self.merge_sort_indices(order, &keys)?;
+            // Python compares the right key to the left with __lt__.
+            lumen_common::sort::try_sort_by(&mut order, |&a, &b| self.key_lt(&keys[b], &keys[a]))?;
         }
         if reverse {
             order.reverse();
@@ -122,41 +123,6 @@ impl Interp {
         self.truthy(&r)
     }
 
-    fn merge_sort_indices(&mut self, idx: Vec<usize>, keys: &[Value]) -> R<Vec<usize>> {
-        let n = idx.len();
-        if n <= 1 {
-            return Ok(idx);
-        }
-        if n <= 6 {
-            let mut v = idx;
-            for i in 1..n {
-                let mut j = i;
-                while j > 0 && self.key_lt(&keys[v[j]], &keys[v[j - 1]])? {
-                    v.swap(j, j - 1);
-                    j -= 1;
-                }
-            }
-            return Ok(v);
-        }
-        let mut right = idx;
-        let left_part: Vec<usize> = right.drain(..n / 2).collect();
-        let l = self.merge_sort_indices(left_part, keys)?;
-        let r = self.merge_sort_indices(right, keys)?;
-        let mut out = Vec::with_capacity(n);
-        let (mut i, mut j) = (0, 0);
-        while i < l.len() && j < r.len() {
-            if self.key_lt(&keys[r[j]], &keys[l[i]])? {
-                out.push(r[j]);
-                j += 1;
-            } else {
-                out.push(l[i]);
-                i += 1;
-            }
-        }
-        out.extend_from_slice(&l[i..]);
-        out.extend_from_slice(&r[j..]);
-        Ok(out)
-    }
 }
 
 /// A `list` (or subclass instance): the receiver of the list methods.

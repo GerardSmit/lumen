@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use super::super::mem;
 use super::super::sysnative as sn;
 use crate::bind::{Addr, CilCtx};
+use crate::value::Value;
 
 thread_local! {
     static ERRNO: Cell<i32> = const { Cell::new(0) };
@@ -81,6 +82,19 @@ pub mod sys {
     #[op(rename(cil = "libSystem.Native!SystemNative_GetSystemTimeAsTicks"))]
     pub fn system_time_ticks() -> i64 {
         sn::system_time_ticks()
+    }
+
+    /// The Windows CoreLib getter resolves a system function pointer at
+    /// runtime. Use the same portable clock as SystemNative instead. DateTime
+    /// is a reference-free 64-bit count of 100 ns ticks with two kind bits.
+    #[op(rename(cil = "override System.DateTime::get_UtcNow()"))]
+    pub fn utc_now(rt: &mut CilCtx) -> Value {
+        const UNIX_EPOCH_TICKS: u64 = 621_355_968_000_000_000;
+        const KIND_UTC: u64 = 1 << 62;
+        let ticks = UNIX_EPOCH_TICKS + sn::system_time_ticks() as u64;
+        rt.vt.retbuf.clear();
+        rt.vt.retbuf.push(ticks | KIND_UTC);
+        Value::Ptr(rt.vt.retbuf.as_mut_ptr() as usize)
     }
 
     #[op(rename(cil = "libSystem.Native!SystemNative_GetTimestamp"))]

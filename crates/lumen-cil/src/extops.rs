@@ -182,6 +182,12 @@ pub const ASYNC_CALL: u8 = 230;
 /// into pin register `R(A)` (one object, or an `object[]` of them).
 pub const XFER: u8 = 240;
 pub const ADOPT: u8 = 241;
+/// Form a TypedReference at R(A) from a managed pointer in R(B) and type aux.
+pub const MKREFANY: u8 = 242;
+/// Extract the managed pointer from R(B), checking type aux.
+pub const REFANYVAL: u8 = 243;
+/// Extract the RuntimeType object from the typed reference at R(B).
+pub const REFANYTYPE: u8 = 244;
 
 /// The debugger's trap (only in debugging twins; `lumen_vm::bytecode::debug::trap_op`).
 pub const TRAP: u8 = 254;
@@ -205,7 +211,7 @@ pub const fn len(op: u8) -> usize {
     match op {
         ARITH | CONV | CMP | LDSFLD | STSFLD | ISTYPE | EH_ENTER | ENDFINALLY | ENDFILTER => 2,
         NEWOBJ | LDFLD | STFLD | LDVIRT | CASTCLASS | ISINST | NEWARR | LDELEM | STELEM | BOX | UNBOX | NEWMDARR | MDELEM | INITARR => 2,
-        FRAME..=FNPTR => 2,
+        FRAME..=FNPTR | MKREFANY | REFANYVAL | REFANYTYPE => 2,
         LDFTN | LDVIRTFTN | NEWDELEGATE | AWAIT | ASYNC_START | ASYNC_RET | ASYNC_CALL => 2,
         crate::generics::GLOOKUP | crate::generics::GLDSFLD | crate::generics::GSTSFLD | crate::generics::GVMTARGET => 2,
         _ => 1,
@@ -227,7 +233,8 @@ pub fn operands(i: &Insn) -> Option<[Operand; 3]> {
         LDVIRT => [Write, Reads(1), No],
         LDSFLD | NEWOBJ | FRAME | LDSFLDA | LDFTN | ADOPT => [Write, No, No],
         STSFLD | NULLCHK | INITARR | FRAME_END => [Read, No, No],
-        STFLD | STIND => [Read, Read, No],
+        STFLD | STIND | MKREFANY => [Read, Read, No],
+        REFANYVAL | REFANYTYPE => [Write, Read, No],
         STELEM => [Read, Read, Read],
         COPY | ZERO if bulk => [Read, Read, Read],
         COPY | TAKE => [Read, Read, No],
@@ -297,6 +304,9 @@ pub const fn name(op: u8) -> Option<&'static str> {
         ENDFILTER => "EndFilter",
         XFER => "Xfer",
         ADOPT => "Adopt",
+        MKREFANY => "MkRefAny",
+        REFANYVAL => "RefAnyVal",
+        REFANYTYPE => "RefAnyType",
         TRAP => "Trap",
         _ => return None,
     })
@@ -335,10 +345,12 @@ pub enum AOp {
     FromBits,
     /// A function of one float, the one [`math_fn`] says.
     Math,
+    /// Preserve a finite R4 or R8 or raise ArithmeticException.
+    CkFinite,
 }
 
 impl AOp {
-    pub const ALL: [AOp; 28] = [
+    pub const ALL: [AOp; 29] = [
         AOp::Add,
         AOp::Sub,
         AOp::Mul,
@@ -367,6 +379,7 @@ impl AOp {
         AOp::ToBits,
         AOp::FromBits,
         AOp::Math,
+        AOp::CkFinite,
     ];
 
     /// The operation in the low byte of an `ARITH` aux word.
@@ -375,7 +388,7 @@ impl AOp {
     }
 
     pub fn is_unary(self) -> bool {
-        matches!(self, AOp::Neg | AOp::Not | AOp::Abs | AOp::IsNaN | AOp::ToBits | AOp::FromBits | AOp::Math)
+        matches!(self, AOp::Neg | AOp::Not | AOp::Abs | AOp::IsNaN | AOp::ToBits | AOp::FromBits | AOp::Math | AOp::CkFinite)
     }
 }
 

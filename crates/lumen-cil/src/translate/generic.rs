@@ -177,6 +177,20 @@ impl Translator<'_> {
     pub(super) fn constrained_call(&mut self, token: Token, constrained: Token) -> Result<()> {
         let ct = self.rt.ts.resolve_type_token(self.asm, constrained, &self.g.args)?;
         let target = self.rt.ts.resolve_callee_in(self.asm, token, &self.g.args)?;
+        // A core-library call can resolve straight to a native implementation,
+        // before there is a MethodId. Its object receiver still needs the
+        // constrained pointer load or box (for example T.GetType()).
+        if let CallTarget::Icall { key, sig } = &target {
+            if sig.has_this && (self.rt.ts.is_ref_type(ct) || key.starts_with("System.Object::")
+                || key.starts_with("System.ValueType::") || key.starts_with("System.Enum::"))
+            {
+                if self.rt.ts.contains_canon(ct) {
+                    return Err(format!("constrained call on a shared type: {NEEDS_EXACT}"));
+                }
+                self.constrained = Some(ct);
+                return self.call_target(target, None, super::objects::CallMode::Callvirt);
+            }
+        }
         let CallTarget::Method(decl) = target else { return self.call_target(target, None, super::objects::CallMode::Call) };
         let is_static = self.rt.ts.method(decl).is_static();
         if !is_static && self.rt.ts.method(decl).sig().has_this {

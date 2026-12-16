@@ -604,7 +604,7 @@ fn checked_i64_with_a_constant_legalizes_exactly() {
 
 /// A random structured program over two I64 and two F64 variables per class pair: straight
 /// code with overlapping temporaries, diamonds and small counted loops; returns an I64 digest.
-fn random_structured(seed: u64) -> Function {
+pub(crate) fn random_structured(seed: u64) -> Function {
     struct R(u64);
     impl R {
         fn next(&mut self) -> u64 {
@@ -761,7 +761,7 @@ fn wasm_modules_for_differential_execution() {
 /// A random control-flow graph, loops with several entries included: every block mixes its
 /// number into an accumulator and branches on it, until the fuel runs out. `f(fuel, seed, out)`
 /// stores the accumulator.
-fn random_graph(seed: u64) -> Function {
+pub(crate) fn random_graph(seed: u64) -> Function {
     let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     let mut pick = |n: usize| {
         state ^= state << 13;
@@ -1016,7 +1016,7 @@ fn constant_branches_fold_away() {
     b.finish();
     opt::optimize(&mut f);
     verify::verify(&f).unwrap();
-    assert_eq!(f.layout.len(), 3, "the then-block is unreachable\n{f}");
+    assert_eq!(f.layout, [f.entry()], "only the straight-line return remains\n{f}");
     assert!(f.blocks[j.index()].params.is_empty(), "{f}");
     assert_eq!(run(&f, &mut env(), &[]).unwrap(), vec![42]);
 }
@@ -1774,9 +1774,13 @@ fn gvn_branch_facts_do_not_reach_merge_blocks() {
     }
     b.finish();
     let original = f.clone();
+    let mut numbered = f.clone();
+    opt::gvn(&mut numbered);
+    verify::verify(&numbered).unwrap();
+    assert_eq!(brif_count(&numbered), 2, "both conditions survive GVN\n{numbered}");
     opt::optimize(&mut f);
     verify::verify(&f).unwrap();
-    assert_eq!(brif_count(&f), 2, "{f}");
+    assert_eq!(brif_count(&f), 1, "only the condition after the merge matters\n{f}");
     let mut e = env();
     for x in [0u64, 5, 6] {
         let want = run(&original, &mut e, &[x]).unwrap();
@@ -3087,7 +3091,7 @@ fn version_runs_the_loads_of_an_invariant_branch_only_on_the_side_taken() {
 
 /// `for i in 0..n { x = [p+24]; [p+16]:u8 = i; guard x == 0; acc += 9x + i }` over a class of
 /// its own.
-fn store_beside_a_load(cell: Option<u8>) -> Function {
+fn store_beside_a_load(cell: Option<u8>, shift: i64) -> Function {
     let mut f = Function::new("version_cell", licm_sig());
     let class = AliasClass(10);
     if let Some(n) = cell {
@@ -3100,6 +3104,12 @@ fn store_beside_a_load(cell: Option<u8>) -> Function {
         |b, p, i, _| {
             let join = b.create_block();
             let v = b.append_block_param(join, Type::I64);
+            let p = if shift == 0 {
+                p
+            } else {
+                let d = b.iconst(Type::I64, shift);
+                b.binary(BinaryOp::Iadd, p, d)
+            };
             let x = b.load_with(MemKind::I64, p, 24, flags);
             let byte = b.convert(ConvOp::Wrap, Type::I32, i);
             b.store_with(MemKind::I32U8, p, byte, 16, flags);
@@ -3118,8 +3128,11 @@ fn store_beside_a_load(cell: Option<u8>) -> Function {
 
 #[test]
 fn version_keeps_a_load_from_a_cell_the_loop_stores_into() {
-    assert!(loads_in_nine_iterations(&store_beside_a_load(None), licm_env, 24) <= 2);
-    assert_eq!(loads_in_nine_iterations(&store_beside_a_load(Some(16)), licm_env, 24), 9);
+    for shift in [0, 8] {
+        let addr = (24 + shift) as u64;
+        assert!(loads_in_nine_iterations(&store_beside_a_load(None, shift), licm_env, addr) <= 2);
+        assert_eq!(loads_in_nine_iterations(&store_beside_a_load(Some(16), shift), licm_env, addr), 9);
+    }
 }
 #[test]
 fn version_keeps_a_trapping_load_behind_a_trap() {

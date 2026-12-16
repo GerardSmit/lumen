@@ -29,7 +29,9 @@ use crate::value::Value;
 
 /// Bumped when the translation (`translate`, the extension ops) changes in a way that makes
 /// images made before it wrong.
-const TRANSLATION: u64 = 2;
+// Derived constructors now return the raw result to their JS caller.
+// Older images also predate the guarded iterator step and append fixes.
+const TRANSLATION: u64 = 4;
 
 const CONST_TAGS: prim_const::Tags = prim_const::Tags {
     undefined: 0,
@@ -86,7 +88,7 @@ pub(crate) struct JsCodec {
 impl ImageCodec<JsLang> for JsCodec {
     fn version(&self) -> u64 {
         let mut h = lumen_common::fasthash::FNV1A64_OFFSET;
-        for part in [TRANSLATION, serialize::FINGERPRINT, translate::ext::APPEND_PROP as u64] {
+        for part in [TRANSLATION, serialize::FINGERPRINT, translate::ext::ITER_STEP as u64] {
             h = lumen_common::fasthash::fnv1a64(h, &part.to_le_bytes());
         }
         h
@@ -122,11 +124,16 @@ fn lumen_version() -> [u8; 16] {
 /// What the bytecode section stores after `chunk`: the image fingerprint and the prototype
 /// image, or nothing when the chunk does not translate.
 pub(crate) fn trailer(chunk: &Chunk) -> Vec<u8> {
-    let Ok(proto) = translate::translate(chunk) else {
-        return Vec::new();
-    };
-    let Ok(bytes) = image::encode(&proto, &mut JsCodec { chunk }) else {
-        return Vec::new();
+    let bytes = match translate::translate(chunk)
+        .and_then(|proto| image::encode(&proto, &mut JsCodec { chunk }))
+    {
+        Ok(bytes) => bytes,
+        Err(why) => {
+            if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() {
+                eprintln!("[aot] {}: no shared prototype ({why})", chunk.debug_name);
+            }
+            return Vec::new();
+        }
     };
     let mut out = fingerprint().to_le_bytes().to_vec();
     out.extend_from_slice(&bytes);

@@ -198,7 +198,9 @@ const V128_JS: &str = "WebAssembly: v128 values cannot be converted to or from J
 
 fn js_to_val(ctx: &mut Ctx, v: &Value, ty: ValType) -> Val {
     match ty {
-        ValType::I32 => Val::I32(ctx.coerce_number(v).unwrap_or(0.0) as i64 as i32),
+        ValType::I32 => Val::I32(lumen_common::float::trunc_i32_wrapping(
+            ctx.coerce_number(v).unwrap_or(0.0),
+        )),
         ValType::I64 => Val::I64(
             v.bigint_as_i64()
                 .unwrap_or_else(|| ctx.coerce_number(v).unwrap_or(0.0) as i64),

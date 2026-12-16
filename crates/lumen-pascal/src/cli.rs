@@ -102,9 +102,21 @@ fn run_file(path: &Path, check: bool, rest: &[String], timeout_ms: Option<u64>) 
         }
     };
     let src = decode_source(&bytes);
+    let mut rt = file_runtime(path);
+    let watchdog = timeout_ms.map(|ms| {
+        let handle = InterruptHandle::new();
+        rt.set_interrupt(handle.clone());
+        Watchdog::start(handle, ms)
+    });
+    let code = compile_and_run(&mut rt, path, &src, check, rest);
+    let _ = std::io::stdout().flush();
+    watchdog.as_ref().and_then(|w| w.report("lumen-pascal")).unwrap_or(code)
+}
+
+fn file_runtime(path: &Path) -> Runtime {
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let include_dir = dir.clone();
-    let mut rt = Runtime::with_options(Options {
+    Runtime::with_options(Options {
         output: Box::new(|line| {
             let mut out = std::io::stdout().lock();
             let _ = writeln!(out, "{line}");
@@ -118,15 +130,59 @@ fn run_file(path: &Path, check: bool, rest: &[String], timeout_ms: Option<u64>) 
             std::fs::read(p).ok().map(|b| decode_source(&b))
         })),
         defines: Vec::new(),
-    });
-    let watchdog = timeout_ms.map(|ms| {
-        let handle = InterruptHandle::new();
-        rt.set_interrupt(handle.clone());
-        Watchdog::start(handle, ms)
-    });
-    let code = compile_and_run(&mut rt, path, &src, check, rest);
-    let _ = std::io::stdout().flush();
-    watchdog.as_ref().and_then(|w| w.report("lumen-pascal")).unwrap_or(code)
+    })
+}
+
+/// Compile the main block, units and procedures without running initializers.
+pub fn compile_llvm(path: &Path, compiler: &mut lumen_vm::bytecode::jit::llvm::Compiler) -> Result<(), String> {
+    use lumen_vm::bytecode::{Callee, Lang};
+    let src = decode_source(&std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?);
+    let mut rt = file_runtime(path);
+    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    let p = rt.load(&name, &src).map_err(|e| format!("{}{e}", path.display()))?;
+    for f in std::iter::once(&p.main).chain(&rt.globals[p.first_global as usize..]) {
+        let Callee::Closure(c) = Runtime::callee(f) else { continue };
+        if !compiler.wants_record(&c.proto.name) {
+            compiler.tree(&rt, &c.proto)?;
+            continue;
+        }
+        use crate::extops;
+        use crate::types::{RealTy, Type};
+        use lumen_vm::bytecode::jit::llvm::RecordOp;
+        // Only a var parameter has caller-visible writes. A by-value record
+        // normally gets copied at the call site and cannot use this ABI.
+        let params = p.procs.values()
+            .find(|info| std::ptr::eq(&rt.globals[info.slot as usize], f))
+            .and_then(|info| info.sig.params.get(..compiler.record_parameter_count()))
+            .ok_or("missing var record parameter")?;
+        let Some(ty @ Type::Record(record)) = params[0].ty.as_deref() else {
+            return Err("a standalone record requires a var record parameter".into());
+        };
+        if !params.iter().all(|q| matches!(q.mode, crate::ast::ParamMode::Var)
+            && q.ty.as_deref().is_some_and(|other| crate::types::same(ty, other)))
+        {
+            return Err("expected var record parameters of the same type".into());
+        }
+        compiler.add_with_fields(&rt, &c.proto, 0..usize::from(c.proto.nparams), 0, |i, fields| {
+            if i.opcode() == extops::REFGET {
+                return Some(RecordOp::Borrow { dst: i.a(), base: i.b() });
+            }
+            let (name, ty) = record.fields.get(i.aux as usize)?;
+            if !matches!(**ty, Type::Real(RealTy::Double)) {
+                return None;
+            }
+            let field = fields.index(name)?;
+            match i.opcode() {
+                extops::FIELD => Some(RecordOp::Load { dst: i.a(), base: i.b(), field }),
+                extops::SETFIELD => Some(RecordOp::Store { src: i.a(), base: i.b(), field }),
+                _ => None,
+            }
+        })?;
+        for child in c.proto.protos.iter() {
+            compiler.tree(&rt, child)?;
+        }
+    }
+    Ok(())
 }
 
 fn compile_and_run(rt: &mut Runtime, path: &Path, src: &str, check: bool, rest: &[String]) -> i32 {

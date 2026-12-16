@@ -1,5 +1,9 @@
 # Ahead-of-time compilation
 
+Use the [LLVM backend](llvm.md) for LLVM bitcode, relocatable objects or standalone
+numeric functions with a C ABI. It shares the VM translator with native images and
+has its own output formats and loading commands.
+
 Lumen implements AOT-BC (AST headers, deferred bytecode and optional source) for every
 language and AOT-MC (machine code from the shared JIT's ahead-of-time path) for the
 shared-VM languages and JavaScript, plus standalone packaging and link mode. AOT-BC retains
@@ -106,32 +110,46 @@ version, and images from another Lumen version are refused.
   with such an image decodes all its chunks and installs the code before anything runs.
   Output keeps the `.lmc` extension; it is a bytecode bundle, which `run` loads like `.lbc`.
 
-**Native images.** The shared JIT's own translator compiles each prototype ahead of time
-(`translate::Hints::aot`, `lumen_vm::bytecode::jit::aot`). In that mode the code embeds no
-address of the compiling process: the prototype, its inline-cache cells, its call-site
-caches, the call epoch and the binary's helpers and static tables are `symbol_addr` GOT
-symbols, string-key words are read from the frame's constants, and nothing is inlined from
-feedback (callee inlining, field-cache and language read/store emitters are off, so those
-sites call their helpers). The functions go through `target_codegen::compile_aot`,
-`aot_image::link` and the format-7 container, tagged with the language. The data payload
-holds the bytecode image and the per-prototype metadata (loop entries, guard pcs, entry
-register kinds, call-site counts, the GOT symbol table).
+**Native images.** The shared JIT translates each prototype ahead of time
+(`translate::Hints::aot`, `lumen_vm::bytecode::jit::aot`). The prototype, inline-cache
+cells, call-site caches, call epoch, helpers and static tables are `symbol_addr`
+GOT symbols. String keys come from the frame's constants. Code cannot depend on
+addresses, field shapes or call feedback observed in the process building the image.
 
-Speculation and deopt work as in the JIT: without feedback the code guards operands as
-numbers, a failed guard exits to the interpreter, and a prototype whose guards keep failing
-is recompiled by the JIT with the widened kinds. Prototypes the source asks to run
-natively (`@native` / `--!native` in Luau, typed parameters) compile without speculation,
-as they do at run time. Prototypes the translator refuses stay bytecode and tier up
-normally; `LUMEN_VM_JIT_LOG=1` lists them at compile time and reports load failures.
+A language can provide `Lang::AOT_SLOT_FIELD` to look up a field using the loaded
+prototype's live cache. The normal helper fills a cold cache. When a nearby call
+uses the result register, the VM passes a `SlotAccess::ReadCallee` hint. JavaScript
+checks own data properties and, at those call sites, one prototype hop. It checks
+the receiver and holder shapes, entry bounds and descriptor before reading the
+current value. Stores stay on the receiver and require a writable field and
+exclusive storage. Misses take the usual language path. Nested functions under an
+interpreted JavaScript parent keep their installed code across lazy body decodes.
 
-Two checks keep the output honest. Each prototype is compiled twice, from two independent
-decodes of the image: if the code differs, it embeds an address of its own and is left
-out. Any constant within reach of the binary's helpers is refused too. Helpers are
-addressed relative to an anchor function, so a native image runs only under the Lumen
-build that produced it: the loader hashes the first bytes of every helper it would call and
-compares them with the producer's hash. On a mismatch (or when the JIT is off) the image's
-bytecode runs instead. `--exe` embeds the image into the same binary, so standalone
-executables always match.
+Two independent decodes must produce matching IR, symbols and image metadata.
+The compiler compares the structures directly, including signatures, call
+effects, alias information, guard PCs and entry layouts. It omits a prototype
+whose translations differ or whose constants could point into the binary's
+helpers. `target_codegen::compile_aot_owned` verifies and optimizes
+the matching IR once before target lowering. The default [IR level](ir-optimizer.md)
+is `size`. `aot_image::link` produces the format-7 container with language, bytecode,
+loop entries, guard PCs, entry register kinds, call-site counts and GOT symbols.
+
+Without feedback the code guards numeric operations and resumes in the interpreter
+when a guard fails. Normally the JIT can recompile with wider types. Prototypes
+requested as native in source (`@native` or `--!native` in Luau, typed parameters)
+compile without speculation. Unsupported prototypes retain their bytecode.
+
+Set `LUMEN_VM_JIT=aot-only` to use installed native code and bytecode fallback
+without compiling at run time. `LUMEN_VM_JIT=off` disables native entry entirely.
+`LUMEN_VM_JIT_LOG=1` reports skipped prototypes, installation failures, installation
+counts and the first VM entry into each installed body. A direct native-to-native
+call need not pass through that entry hook. The [JS benchmark](js-benchmark.md)
+loads images in a separate process and checks for actual native execution.
+
+Helpers are addressed relative to an anchor function. The loader compares a hash
+of the first bytes of each helper with the producer's hash. Use the same build to
+compile and load an image. If the hashes differ the bytecode runs instead.
+`--exe` embeds the image into the same binary.
 
 **WebAssembly.** The wasm backend compiles a function into a module over the engine's own
 memory and function table, with helper calls as `call_indirect` through table slots the
@@ -142,8 +160,8 @@ that instantiates such modules against the engine's exports. That is a backend c
 
 **Remaining.** Python native images (its prototypes come from code objects at run time;
 the native path needs the translation done at compile time). Native images that survive a
-rebuild need a stable helper table instead of anchor-relative helper addresses. The field-cache and language read/store fast paths could
-be made relocatable (cells and keys through symbols, as `GetField` on tables already is).
+rebuild need a stable helper table instead of anchor-relative helper addresses. Further language-specific
+field layouts can opt into the relocated cache hook described above.
 JavaScript images move to the shared codec once every chunk translates (the bundle still
 carries the stack-VM chunks that generators, async functions and derived constructors run).
 

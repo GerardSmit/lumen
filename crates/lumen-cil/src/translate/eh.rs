@@ -55,7 +55,7 @@ impl Eh {
         self.nregs
     }
 
-    pub(super) fn analyze(rt: &mut Runtime, asm: AsmId, body: &IlBody, first_reg: usize) -> Result<Eh> {
+    pub(super) fn analyze(rt: &mut Runtime, asm: AsmId, body: &IlBody, args: &GenericArgs, first_reg: usize) -> Result<Eh> {
         let n = body.insns.len();
         let idx = |off: u32| -> Result<usize> {
             if off >= body.code_size {
@@ -77,8 +77,13 @@ impl Eh {
             };
             let (kind, f_start) = match h.kind {
                 HandlerKind::Catch(tok) => {
-                    let d = rt.ts.universe.resolve_type(asm, tok).ok_or("catch of a generic or unresolvable type is not supported yet (P1-4)")?;
-                    (CKind::Catch(rt.ts.type_from_def(d)?), None)
+                    let ty = rt.ts.resolve_type_token(asm, tok, args)?;
+                    // The exception table stores a concrete type and cannot
+                    // perform dictionary lookups during unwinding.
+                    if rt.ts.contains_canon(ty) {
+                        return Err(NEEDS_EXACT.into());
+                    }
+                    (CKind::Catch(ty), None)
                 }
                 HandlerKind::Filter { filter_offset } => (CKind::Filter, Some(idx(filter_offset)?)),
                 HandlerKind::Finally => (CKind::Finally, None),

@@ -1,0 +1,13 @@
+{
+  "ds": {"kind":"desmume", "frames":900},
+  "gba":{"kind":"libretro", "core":"mgba_libretro.so", "frames":1200},
+  "md": {"kind":"libretro", "core":"genesis_plus_gx_libretro.so", "frames":6000},
+  "psx":{"kind":"libretro", "core":"pcsx_rearmed_libretro.so", "frames":1800},
+  "gc": {"kind":"window", "size":[840,640], "command":["dolphin-emu","-u","{profile}/dolphin","-b","-v","OGL","-C","Dolphin.Interface.OnScreenDisplayMessages=False","-C","Dolphin.Analytics.Enabled=False","-C","Dolphin.Analytics.PermissionAsked=True","-C","Dolphin.DSP.Backend=No audio output","-C","Logger.Logs.OSREPORT=True","-C","Logger.Options.WriteToConsole=True","-e","{image}"]},
+  "wii":{"same_as":"gc"},
+  "wiiu":{"kind":"window", "logging":"cemu", "size":[960,540], "command":["Cemu","--verbose","-f","-g","{image}"], "env":{"GSETTINGS_BACKEND":"memory"}},
+  "3ds":{"kind":"window", "logging":"azahar", "size":[800,960], "command":["azahar","-f","{image}"]},
+  "psp":{"kind":"window", "logging":"ppsspp", "size":[960,544], "command":["PPSSPPSDL","--fullscreen","--skip-logo","--cpu=interpreter","{image}"]},
+  "vita":{"kind":"window", "size":[960,544], "command":["Vita3K","--frontend","sdl","--fullscreen","-B","OpenGL","{image}"]},
+  "n64":{"kind":"window", "size":[640,480], "command":["ares","--fullscreen","--no-file-prompt","--setting","Audio/Driver=None","--system","Nintendo 64","{image}"]}
+}

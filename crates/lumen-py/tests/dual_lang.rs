@@ -8,6 +8,17 @@ use lumen_py::vm::Interp;
 pub mod demo {
     use lumen_bind::{NativeError, NativeResult};
 
+    #[record]
+    pub struct Extent {
+        min_x: f32,
+        max_x: f64,
+    }
+
+    #[op]
+    pub fn stretch(p: Extent) -> Extent {
+        Extent { min_x: p.min_x, max_x: p.max_x * 2.0 }
+    }
+
     /// Clamps `x` into `[lo, hi]`.
     #[op]
     pub fn clamp(
@@ -93,6 +104,12 @@ fn js_true(e: &mut Engine, src: &str) {
 fn js_side() {
     let mut e = Engine::new();
     assert!(e.define_module::<demo::Module>().is_ok());
+    js_true(
+        &mut e,
+        r#"
+demo.stretch({maxX: 3, minX: 1}).maxX === 6
+"#,
+    );
     js_true(&mut e, "demo.clamp(5, 0, 2) === 2");
     js_true(&mut e, "demo.clamp(-1) === 0");
     js_true(
@@ -121,6 +138,7 @@ fn python_side() {
     let src = r#"
 import demo
 from demo import clamp
+assert demo.stretch({'max_x': 3, 'min_x': 1}) == {'min_x': 1, 'max_x': 6}
 assert clamp(5, 0, 2) == 2
 assert clamp(-1) == 0
 assert clamp(0.5, hi=0.25) == 0.25

@@ -262,8 +262,9 @@ RVA field must give a read-only pointer into the assembly image.
 
 ## 5. Globalization
 
-Start in invariant mode: `AppContext.Setup` gets `System.Globalization.Invariant=true` and
-`System.Globalization.PredefinedCulturesOnly=true` at startup. `CultureInfo` is then the invariant culture,
+Lumen starts in invariant mode. `AppContext.Setup` gets `System.Globalization.Invariant=true` and
+defaults to `System.Globalization.PredefinedCulturesOnly=true`. An application can set the latter
+to `false` in its runtime config to allow names such as `en-US` with invariant data. In both cases
 `Interop.Globalization` (37 entry points, all tier 3) is never called, and casing and `char` classification use
 CoreLib's own embedded Unicode data. Time zones are the exception: `TimeZoneInfo.Local` reads TZif data through
 file I/O (tier 2); `lumen_common::tzdata`, `tzrules` and `local_tz` hold the zones, what is missing is a TZif
@@ -358,8 +359,8 @@ collections, `StringBuilder`, `Convert`/`BitConverter`/`BinaryPrimitives`, `Rand
 - **Natives** are `lumen_bind` ops with `rename(cil = "<key>")` in `corelib/natives/` (`math`, `sys`, `win`,
   `runtime`, `intrinsics`) through the CIL host in `bind.rs`. `lumen-cil --icalls` lists every internal call of
   the loaded CoreLib as `ok` or `MISSING` (849 in the Windows 11.0.1 image).
-- **Start-up.** `corelib::bootstrap` hands CoreLib its runtime properties (`System.Globalization.Invariant` and
-  `PredefinedCulturesOnly` always `true`, the base directory, the `runtimeconfig.json` properties) through
+- **Start-up.** `corelib::bootstrap` hands CoreLib its runtime properties (`System.Globalization.Invariant`,
+  `PredefinedCulturesOnly`, the base directory and `runtimeconfig.json` properties) through
   `AppContext.Setup`, and the command line through `Environment.InitializeCommandLineArgs`. In .NET 11
   `AppContext.Setup` takes a fourth parameter after `(char**, char**, int)`; that call is wired but has not run
   against the object model yet.

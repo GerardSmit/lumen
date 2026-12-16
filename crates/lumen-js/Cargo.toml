@@ -26,6 +26,8 @@ lumen-common = { path = "../lumen-common", features = ["test-support"] }
 lumen-bind = { path = "../lumen-bind" }
 
 [features]
+gc-embedded = ["lumen-vm/gc-embedded"]
+gc-minimal = ["gc-embedded", "lumen-vm/gc-minimal"]
 default = ["compiler", "intl", "typed", "jit"]
 compiler = []
 # Native code for hot functions (the shared JIT). Without it scripts run in the bytecode loop.
@@ -61,6 +63,14 @@ profiler = []
 
 [lints]
 workspace = true
+
+[[example]]
+name = "native_image"
+required-features = ["jit"]
+
+[[example]]
+name = "image_compile_time"
+required-features = ["jit"]
 
 # Std-only benchmark harness (see benches/support/harness.rs) — no third-party bench crate.
 [[bench]]

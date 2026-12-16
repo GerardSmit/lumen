@@ -25,24 +25,7 @@ pub fn push_num(out: &mut String, n: f64) {
         out.push_str("inf");
         return;
     }
-    if n == 0.0 {
-        out.push('0');
-        return;
-    }
-    if n.fract() == 0.0 && n.abs() < 1e15 {
-        // Integral and short: the digits are exact.
-        let mut v = n.abs() as u64;
-        let mut buf = [0u8; 20];
-        let mut i = buf.len();
-        loop {
-            i -= 1;
-            buf[i] = b'0' + (v % 10) as u8;
-            v /= 10;
-            if v == 0 {
-                break;
-            }
-        }
-        out.push_str(std::str::from_utf8(&buf[i..]).unwrap_or_default());
+    if lumen_common::float::push_short_fixed(n.abs(), out) {
         return;
     }
     let d = shortest(n);

@@ -18,6 +18,8 @@ name = "lumen-py"
 path = "src/main.rs"
 
 [features]
+gc-embedded = ["lumen-vm/gc-embedded"]
+gc-minimal = ["gc-embedded", "lumen-vm/gc-minimal"]
 # Embed every vendored stdlib module, ignoring `stdlib-exclude.txt`.
 py-stdlib-full = []
 # Keep comments in the embedded stdlib sources (they are stripped by default, so

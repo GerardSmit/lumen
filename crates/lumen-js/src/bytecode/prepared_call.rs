@@ -28,6 +28,9 @@ pub(crate) struct PreparedCall {
 enum Kind {
     /// Anything else: every call takes [`Interp::call`].
     Generic,
+    /// The ordinary call counts entries and may install the chunk during
+    /// this iteration. Resolve again only until it makes that decision.
+    Pending,
     /// A plain native function (`Boolean`, `Number`, `Math.abs`, …).
     Native(NativeFn),
     /// A synchronous compiled user function without an activation environment, `arguments`
@@ -37,6 +40,8 @@ enum Kind {
 
 struct Compiled {
     chunk: Rc<Chunk>,
+    #[cfg(feature = "compiler")]
+    numeric: Option<lumen_vm::bytecode::NumericLeaf<shared::JsLang>>,
     env: Env,
     fn_ptr: usize,
     strict: bool,
@@ -60,6 +65,10 @@ impl PreparedCall {
     pub(crate) fn call(&mut self, i: &mut Interp, args: &mut [Value]) -> Result<Value, Abrupt> {
         match &mut self.kind {
             Kind::Compiled(c) if compiled_ok(i, c) => {
+                #[cfg(feature = "compiler")]
+                if let Some(result) = numeric_call(i, c, |leaf| leaf.eval(args)) {
+                    return Ok(result);
+                }
                 call_compiled_prepared(i, c, &self.this, |s| {
                     for v in args.iter_mut() {
                         if !s.wants() {
@@ -73,8 +82,48 @@ impl PreparedCall {
                 let f = *f;
                 call_native_prepared(i, f, &self.this, args)
             }
+            Kind::Pending => {
+                let result = i.call(self.callee.clone(), self.this.clone(), args)?;
+                self.kind = resolve(i, &self.callee);
+                Ok(result)
+            }
             _ => i.call(self.callee.clone(), self.this.clone(), args),
         }
+    }
+
+    /// Hold a numeric plan only across a run without a poll or user code.
+    /// The array walker must release borrowed storage before either one.
+    #[cfg(feature = "compiler")]
+    #[inline]
+    pub(crate) fn numbers(&self, i: &Interp) -> Option<&lumen_vm::bytecode::NumericLeaf<shared::JsLang>> {
+        let Kind::Compiled(c) = &self.kind else { return None };
+        if !compiled_ok(i, c) {
+            return None;
+        }
+        numeric_ready(i, c)
+    }
+
+    /// Compare borrowed values. Both ordinary and typed arrays use this
+    /// call, retaining the usual coercions when the leaf declines.
+    #[inline(always)]
+    pub(crate) fn greater(&mut self, i: &mut Interp, a: &Value, b: &Value) -> Result<bool, Abrupt> {
+        #[cfg(feature = "compiler")]
+        if let (Value::Num(x), Value::Num(y)) = (a, b) {
+            if let Some(leaf) = self.numbers(i) {
+                if let Some(result) = leaf.eval_numbers(*x, *y) {
+                    if i.try_leaf_tick() {
+                        return is_positive(i, result);
+                    }
+                }
+            }
+        }
+        self.greater_slow(i, a, b)
+    }
+
+    #[inline(never)]
+    fn greater_slow(&mut self, i: &mut Interp, a: &Value, b: &Value) -> Result<bool, Abrupt> {
+        let r = self.call(i, &mut [a.clone(), b.clone()])?;
+        is_positive(i, r)
     }
 
     /// The `(value, index, object)` call of the Array iteration methods, with a thrown value as
@@ -87,23 +136,55 @@ impl PreparedCall {
         b: Value,
         obj: &Value,
     ) -> Result<Value, Value> {
+        self.array_call(i, a, b, None, obj)
+    }
+
+    /// Both ordinary and typed array reductions pass the index before
+    /// the receiver. Only materialize those arguments if they are used.
+    #[inline]
+    pub(crate) fn reduce(
+        &mut self,
+        i: &mut Interp,
+        acc: Value,
+        v: Value,
+        index: usize,
+        obj: &Value,
+    ) -> Result<Value, Value> {
+        self.array_call(i, acc, v, Some(index), obj)
+    }
+
+    #[inline]
+    fn array_call(
+        &mut self,
+        i: &mut Interp,
+        a: Value,
+        b: Value,
+        index: Option<usize>,
+        obj: &Value,
+    ) -> Result<Value, Value> {
         let r = match &mut self.kind {
             Kind::Compiled(c) if compiled_ok(i, c) => {
+                #[cfg(feature = "compiler")]
+                if let Some(result) = numeric_call(i, c, |leaf| leaf.eval_pair(&a, &b)) {
+                    return Ok(result);
+                }
                 call_compiled_prepared(i, c, &self.this, |s| {
                     s.push(a);
                     s.push(b);
+                    if let Some(k) = index {
+                        s.push(Value::Num(k as f64));
+                    }
                     if s.wants() {
                         s.push(obj.clone());
                     }
                 })
             }
-            _ => self.call(i, &mut [a, b, obj.clone()]),
+            _ => match index {
+                Some(k) => self.call(i, &mut [a, b, Value::Num(k as f64), obj.clone()]),
+                None => self.call(i, &mut [a, b, obj.clone()]),
+            },
         };
-        match r {
-            Ok(v) => Ok(v),
-            Err(Abrupt::Throw(e)) => Err(e),
-            Err(_) => Err(Value::Undefined),
-        }
+        r.map_err(thrown)
     }
 
     /// [`PreparedCall::call`] with an explicit `this` (the callee stays prepared).
@@ -131,6 +212,22 @@ impl PreparedCall {
     }
 }
 
+fn thrown(e: Abrupt) -> Value {
+    match e {
+        Abrupt::Throw(e) => e,
+        _ => Value::Undefined,
+    }
+}
+
+#[inline]
+fn is_positive(i: &mut Interp, v: Value) -> Result<bool, Abrupt> {
+    Ok(match v {
+        Value::Num(n) => n > 0.0,
+        Value::Bool(v) => v,
+        other => i.to_number(&other)? > 0.0,
+    })
+}
+
 fn resolve(i: &mut Interp, callee: &Value) -> Kind {
     let Value::Obj(o) = callee else {
         return Kind::Generic;
@@ -153,8 +250,10 @@ fn resolve(i: &mut Interp, callee: &Value) -> Kind {
         }
         Callable::User(u) => {
             let f = &u.func;
-            let Some(Some(chunk)) = f.code.get() else {
-                return Kind::Generic;
+            let chunk = match f.code.get() {
+                Some(Some(chunk)) => chunk,
+                None if cfg!(feature = "compiler") && !f.is_generator && !f.is_async => return Kind::Pending,
+                _ => return Kind::Generic,
             };
             if f.is_generator
                 || f.is_async
@@ -169,6 +268,8 @@ fn resolve(i: &mut Interp, callee: &Value) -> Kind {
             let (slots, stack) = i.vm_pool.take();
             Kind::Compiled(Box::new(Compiled {
                 chunk: chunk.clone(),
+                #[cfg(feature = "compiler")]
+                numeric: shared_closure(chunk).and_then(|sc| shared::numeric_leaf(chunk, sc)),
                 env: u.env.clone(),
                 fn_ptr: key,
                 strict: f.is_strict,
@@ -180,6 +281,37 @@ fn resolve(i: &mut Interp, callee: &Value) -> Kind {
         }
         _ => Kind::Generic,
     }
+}
+
+/// Only numeric operations with no user callbacks can elide the body frame.
+/// The caller checks the depth limit. Fall through to the ordinary call for
+/// a pending tail call, a GC poll or when a debugger or profiler needs a frame.
+#[cfg(feature = "compiler")]
+#[inline]
+fn numeric_call(
+    i: &mut Interp,
+    c: &Compiled,
+    eval: impl FnOnce(&lumen_vm::bytecode::NumericLeaf<shared::JsLang>) -> Option<Value>,
+) -> Option<Value> {
+    let value = eval(numeric_ready(i, c)?)?;
+    i.try_leaf_tick().then_some(value)
+}
+
+#[cfg(feature = "compiler")]
+#[inline]
+fn numeric_ready<'a>(
+    i: &Interp,
+    c: &'a Compiled,
+) -> Option<&'a lumen_vm::bytecode::NumericLeaf<shared::JsLang>> {
+    let leaf = c.numeric.as_ref()?;
+    if i.vm_shared.debug.attached() || i.cpu_prof.is_some() || i.pending_tail.is_some() {
+        return None;
+    }
+    #[cfg(feature = "profiler")]
+    if i.call_trace.is_some() {
+        return None;
+    }
+    Some(leaf)
 }
 
 /// `Interp::call` → `call_compiled` → `enter_frame` / [`drive_vm`] / `leave_frame` for a

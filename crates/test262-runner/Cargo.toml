@@ -12,6 +12,10 @@ license.workspace = true
 name = "test262-runner"
 path = "src/main.rs"
 
+[features]
+# Export scalar assertion vectors with the engine's existing parser.
+console = ["lumen-js/bench"]
+
 [dependencies]
 lumen-js = { path = "../lumen-js" }
 lumen-common = { path = "../lumen-common" }

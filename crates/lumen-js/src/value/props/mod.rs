@@ -9,6 +9,7 @@ mod array_builder;
 mod elements;
 mod mirror;
 mod mutation;
+mod record;
 mod shapes;
 #[cfg(test)]
 mod tests;
@@ -21,6 +22,7 @@ pub(crate) use shapes::{jit_shared_shape, proto_epoch_addr};
 /// named (shape-keyed), whether a dense sidecar exists, and whether the shape is owned by this
 /// object alone (its key list is then per-object memory).
 pub struct PropsCensus {
+    /// Full descriptors only. An inline record contributes names but no descriptors.
     pub entries_len: usize,
     /// Owned capacity; zero for a map sharing a template's entry block.
     pub entries_cap: usize,
@@ -57,13 +59,16 @@ pub struct FnMaps {
 
 /// A property map. Keys live in the [`Shape`], values here.
 ///
-/// `entries` has two regions: slots `0..shape.len()` hold the *named* properties, in shape key
+/// A small numeric record has a packed word per named key and no descriptor entries
+/// (see [`record`]). Otherwise `entries` has two regions. The slots
+/// `0..shape.len()` hold the *named* properties, in shape key
 /// order (`entries[i]` is the value of `shape.keys[i]`, so a (shape, slot) pair recorded by an
 /// inline cache from one object is valid on every object of that shape); slots past the named
 /// prefix hold array *elements* (canonical-index keys that skipped the shape transition — see
 /// `elem_mode`), each addressed only through the dense sidecar `elems[n] = slot`. Inserting a
 /// named key while elements exist moves the element at the new named slot to the end, so the
-/// named prefix stays contiguous.
+/// named prefix stays contiguous. A small numeric record instead has zero descriptor entries
+/// and one in-box packed word per named slot (see `record`). Its shape still supplies order and presence.
 pub struct Props {
     pub(in crate::value) entries: EntryVec,
     /// This object serves (or once served) as some object's prototype: structural changes to it
@@ -267,7 +272,7 @@ impl Clone for Props {
     fn clone(&self) -> Props {
         let shape_rc = self.clone_shape_rc();
         Props {
-            entries: self.entries.clone(),
+            entries: self.expanded_record().unwrap_or_else(|| self.entries.clone()),
             proto_flag: std::cell::Cell::new(false),
             shape: shape_rc.as_ref().map_or(SHAPE_EMPTY, |s| s.id),
             shape_rc,
@@ -356,7 +361,7 @@ impl Props {
     /// template in an object's inline slots: a plain named map with no element sidecar.
     #[inline]
     pub(crate) fn can_instantiate_inline(&self) -> bool {
-        !self.elems.is_present() && !self.elem_mode.get()
+        !self.elems.is_present() && !self.elem_mode.get() && !self.packed_record()
     }
 
     /// An instance of this template with its shape but no entries yet (see

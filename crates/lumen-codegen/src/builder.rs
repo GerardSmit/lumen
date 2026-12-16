@@ -372,6 +372,74 @@ impl<'a> FunctionBuilder<'a> {
         debug_assert_eq!(self.func.value_type(a), self.func.value_type(b), "{op:?}");
         self.push1(InstData::Binary { op, args: [a, b] })
     }
+    /// Address of element `index` in a fixed-stride array. The caller establishes
+    /// bounds and converts the index to the base pointer's width.
+    pub fn scaled_addr(&mut self, base: Value, index: Value, stride: i64) -> Value {
+        let ty = self.func.value_type(base);
+        debug_assert!(ty.is_int() && self.func.value_type(index) == ty);
+        let stride = if ty == Type::I32 {
+            stride as u32 as i64
+        } else {
+            stride
+        };
+        let offset = match stride {
+            0 => return base,
+            1 => index,
+            n if (n as u64).is_power_of_two() => {
+                let shift = self.iconst(ty, n.trailing_zeros() as i64);
+                self.binary(BinaryOp::Ishl, index, shift)
+            }
+            n => {
+                let size = self.iconst(ty, n);
+                self.binary(BinaryOp::Imul, index, size)
+            }
+        };
+        self.binary(BinaryOp::Iadd, base, offset)
+    }
+
+    /// Continue on a nonzero condition. The continuation has one predecessor,
+    /// so sealing it immediately avoids intermediate SSA parameters for locals.
+    pub fn guard(&mut self, ok: Value, miss: Block) {
+        let next = self.create_block();
+        self.brif(ok, next, &[], miss, &[]);
+        self.seal_block(next);
+        self.switch_to_block(next);
+    }
+
+    /// Unsigned bounds check. Negative signed indices also miss for lengths
+    /// within the signed range. Keep the comparison visible to range analysis.
+    pub fn guard_in_bounds(&mut self, index: Value, len: Value, miss: Block) {
+        let ok = self.icmp(IntCC::Ult, index, len);
+        self.guard(ok, miss);
+    }
+
+    /// Convert a numeric array key to a signed integer, branching to `miss`
+    /// on fractions, NaNs or overflow. The caller still checks array bounds.
+    pub fn index_from_f64(&mut self, index: Value, ty: Type, miss: Block) -> Value {
+        debug_assert_eq!(self.func.value_type(index), Type::F64);
+        debug_assert!(ty.is_int());
+        // Every signed I32 is exactly representable. This shortcut would lose
+        // the rounding of an I64 outside the F64 significand's range.
+        if let Some(arg) = self.func.exact_i32_source(index) {
+            return if ty == Type::I32 {
+                arg
+            } else {
+                self.convert(ConvOp::Sext, ty, arg)
+            };
+        }
+        let i = self.convert(ConvOp::ToSintSat, ty, index);
+        let back = self.convert(ConvOp::FromSint, Type::F64, i);
+        let mut exact = self.fcmp(FloatCC::Eq, back, index);
+        if ty == Type::I64 {
+            // i64::MAX rounds up to 2^63 when converted back to F64.
+            let max = self.iconst(ty, i64::MAX);
+            let unsaturated = self.icmp(IntCC::Ne, i, max);
+            exact = self.binary(BinaryOp::Band, exact, unsaturated);
+        }
+        self.guard(exact, miss);
+        i
+    }
+
     pub fn vector_binary(&mut self, op: VectorOp, a: Value, b: Value) -> Value {
         self.push1(InstData::VectorBinary { op, args: [a, b] })
     }
@@ -422,6 +490,30 @@ impl<'a> FunctionBuilder<'a> {
     pub fn convert(&mut self, op: ConvOp, to: Type, arg: Value) -> Value {
         self.push1(InstData::Convert { op, to, arg })
     }
+    /// Copy an already guarded, plain-memory value in four-byte units,
+    /// or zero it when no source is supplied. Snapshot before writing to
+    /// preserve memmove semantics for overlapping ranges. See MemFlags::packable.
+    pub fn copy_words(&mut self, dst: Value, offset: i32, src: Option<(Value, i32)>, bytes: u8) {
+        assert_eq!(bytes % 4, 0);
+        let flags = MemFlags::DEFAULT.packable();
+        let mut chunks = Vec::with_capacity((bytes as usize).div_ceil(8));
+        for i in (0..bytes as i32).step_by(8) {
+            let kind = if bytes as i32 - i >= 8 {
+                MemKind::I64
+            } else {
+                MemKind::I32
+            };
+            let value = match src {
+                Some((p, off)) => self.load_with(kind, p, off + i, flags),
+                None => self.iconst(kind.ty(), 0),
+            };
+            chunks.push((kind, value, i));
+        }
+        for (kind, value, i) in chunks {
+            self.store_with(kind, dst, value, offset + i, flags);
+        }
+    }
+
     pub fn load(&mut self, kind: MemKind, addr: Value, offset: i32) -> Value {
         self.push1(InstData::Load { kind, addr, offset })
     }

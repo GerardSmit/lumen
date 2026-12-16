@@ -1492,7 +1492,7 @@ fn compile_fresh_with(func: &Function, virt_ok: bool, escaped: &mut bool, force_
         }
     }
     let cap_cache_len = c.names.len();
-    let activation_layout = activation::ActivationLayout::new(&c.cap_inits, c.env_this, &c.names);
+    let activation_layout = activation::ActivationLayout::new(&c.cap_inits, c.env_this, c.derived, &c.names);
     let positions = positions::encode(&c.ops, &c.sites);
     c.ops.shrink_to_fit();
     c.consts.shrink_to_fit();
@@ -1503,7 +1503,7 @@ fn compile_fresh_with(func: &Function, virt_ok: bool, escaped: &mut bool, force_
     c.classes.shrink_to_fit();
     c.cap_inits.shrink_to_fit();
     c.name_caches.shrink_to_fit();
-    Some(Rc::new(Chunk {
+    let chunk = Rc::new(Chunk {
         debug_name: func.name.clone().unwrap_or_else(|| "<anonymous>".into()),
         ops: c.ops,
         consts: c.consts,
@@ -1548,7 +1548,39 @@ fn compile_fresh_with(func: &Function, virt_ok: bool, escaped: &mut bool, force_
         positions,
         inline_cbs: Default::default(),
         shared: Default::default(),
-    }))
+    });
+    if lumen_vm::bytecode::jit::llvm::enabled() {
+        if let crate::ast::FnSource::Range { src, start, end } = &func.source {
+            // Compile application code on entry. Snapshot-backed runtime
+            // functions retain the ordinary hot-call and backedge policy.
+            if lumen_vm::bytecode::jit::llvm::on_demand() {
+                if let Some(c) = shared::closure(&chunk) {
+                    c.proto.request_native();
+                }
+            }
+            #[cfg(feature = "typed")]
+            {
+                use crate::srctext::Src;
+                let table;
+                let facts = match src {
+                    Src::Flat(text) => {
+                        table = crate::typescript::type_table(text);
+                        // The CommonJS wrapper and the first declaration in
+                        // the file can both start at zero but have different ends.
+                        table.as_ref().and_then(|t| t.fn_at(*start)).filter(|f| f.end == *end)
+                    }
+                    Src::Dyn(text) => text.jsdoc_at(*start, *end),
+                    Src::Mapped(_) => None,
+                };
+                if let Some(facts) = facts {
+                    shared::guard_params(&chunk, facts);
+                }
+            }
+            #[cfg(not(feature = "typed"))]
+            let _ = (src, start, end);
+        }
+    }
+    Some(chunk)
 }
 
 #[derive(Default)]
@@ -2387,10 +2419,14 @@ impl Compiler {
         (self.consts.len() - 1) as u32
     }
     fn name_idx(&mut self, name: &str) -> u32 {
-        if let Some(i) = self.names.iter().position(|n| &**n == name) {
+        // Literal and object-rest key ranges can contain chunk-local strings. Their
+        // addresses may be reused after the chunk dies. Only an interned name can
+        // serve as a property site's key in the interpreter-wide stub cache.
+        let name = intern_name(name);
+        if let Some(i) = self.names.iter().position(|n| Rc::ptr_eq(n, &name)) {
             return i as u32;
         }
-        self.names.push(intern_name(name));
+        self.names.push(name);
         (self.names.len() - 1) as u32
     }
     /// Compile `test` and a jump taken when it is falsy; returns the jump to patch. A comparison
@@ -2929,7 +2965,7 @@ impl Compiler {
                     /// body's handler region (a binding throw must IteratorClose in throw mode,
                     /// which is exactly what the body's abort pad does). Captured leaves live
                     /// in a per-iteration block env (carrier, parent, declarations).
-                    Pattern(DeclKind, Option<(u16, u16, Vec<(String, bool)>)>),
+                    Pattern(DeclKind, Option<(u16, u16, Vec<(String, bool)>)>, u16),
                 }
                 let bind = match (left, decl) {
                     (_, Some(DeclKind::Using | DeclKind::AwaitUsing)) => {
@@ -2985,7 +3021,7 @@ impl Compiler {
                             return Err(Bail);
                         }
                         match self.blk_flush() {
-                            Ok(blk) => Bind::Pattern(*kind, blk),
+                            Ok(blk) => Bind::Pattern(*kind, blk, self.fresh_slot("%item%")),
                             Err(b) => {
                                 self.scopes.pop();
                                 return Err(b);
@@ -3082,13 +3118,23 @@ impl Compiler {
                     Bind::BlkStore(c, n) => {
                         self.emit(Op::BlkStore(c, n));
                     }
-                    Bind::Pattern(..) => {} // bound below, inside the handler region
+                    Bind::Pattern(_, _, item) => {
+                        // The handler must save the depth *before* the item:
+                        // destructuring consumes it and can then throw. Keep
+                        // the step outside and the binding inside the region.
+                        self.emit(Op::StoreLocal(item));
+                    }
                 }
                 let push = self.emit(Op::PushHandler(0));
                 self.try_depth += 1;
                 self.loops.last_mut().expect("just pushed").body_try_depth = self.try_depth;
                 let r = match bind {
-                    Bind::Pattern(kind, ref blk) => {
+                    Bind::Pattern(kind, ref blk, item) => {
+                        self.emit(Op::LoadLocal(item));
+                        // The pattern owns the value now. Do not retain it
+                        // in a hidden local after an exit from the loop.
+                        self.emit(Op::Undef);
+                        self.emit(Op::StoreLocal(item));
                         if let Some((slot, parent, names)) = blk {
                             self.blk_renew(*slot, *parent, names);
                         }

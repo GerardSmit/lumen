@@ -74,6 +74,30 @@ fn spawn_thread_runs_and_joins() {
 }
 
 #[test]
+fn engine_reservations_report_the_granted_stack() {
+    let sched = OsScheduler::with_engine_stack_limit(2 << 20);
+    for (purpose, request, granted) in [
+        (Purpose::Engine, 4 << 20, 2 << 20),
+        (Purpose::Engine, 1 << 20, 1 << 20),
+        (Purpose::Engine, 0, 0),
+        (Purpose::Service, 4 << 20, 4 << 20),
+        (Purpose::Blocking, 4 << 20, 4 << 20),
+    ] {
+        let mut spec = ThreadSpec::new("stack-test", purpose);
+        spec.stack_bytes = request;
+        let (tx, rx) = mpsc::channel();
+        let handle = sched
+            .spawn_thread(
+                spec,
+                Box::new(move |start| tx.send(start.stack_bytes).unwrap()),
+            )
+            .unwrap();
+        handle.join().unwrap();
+        assert_eq!(rx.recv().unwrap(), granted);
+    }
+}
+
+#[test]
 fn joining_a_panicked_thread_reports_it() {
     let sched = OsScheduler::new();
     let spec = ThreadSpec::new("sched-panic", Purpose::Service);

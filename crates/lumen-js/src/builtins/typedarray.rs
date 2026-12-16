@@ -829,20 +829,14 @@ fn ta_merge_sort(
     let mut prepared = cmp
         .is_callable()
         .then(|| crate::bytecode::PreparedCall::new(i, cmp.clone(), Value::Undefined));
-    let mut gt = |i: &mut Interp, a: &Value, b: &Value| -> Result<bool, Value> {
-        match &mut prepared {
-            Some(f) => {
-                let r = ab(f.call(i, &mut [a.clone(), b.clone()]))?;
-                let n = match r {
-                    Value::Num(n) => n,
-                    other => ab(i.to_number(&other))?,
-                };
-                Ok(n > 0.0)
-            }
-            None => Ok(ta_sort_compare(i, a, b, cmp, is_bigint)? > 0),
-        }
-    };
-    super::array_fast::merge_sort_by(i, vals, &mut gt)
+    let result = lumen_common::sort::try_sort_by(vals, |a, b| match &mut prepared {
+        Some(f) => ab(f.greater(i, a, b)),
+        None => Ok(ta_sort_compare(i, a, b, cmp, is_bigint)? > 0),
+    });
+    if let Some(f) = prepared {
+        f.finish(i);
+    }
+    result
 }
 
 /// ToIntegerOrInfinity then clamp to a relative index in `[0, len]` (negatives count from the end).
@@ -993,11 +987,7 @@ fn ta_native(
         "reduce" | "reduceRight" => Some((|| {
             require_cb(i)?;
             let right = method == "reduceRight";
-            let order: Vec<usize> = if right {
-                (0..len).rev().collect()
-            } else {
-                (0..len).collect()
-            };
+            let at = |step: usize| if right { len - 1 - step } else { step };
             let mut acc: Value;
             let mut start = 0;
             if args.len() >= 2 {
@@ -1008,17 +998,16 @@ fn ta_native(
                         i.make_error("TypeError", "Reduce of empty array with no initial value")
                     );
                 }
-                acc = i.ta_read(&info, order[0]);
+                acc = i.ta_read(&info, at(0));
                 start = 1;
             }
-            for &k in &order[start..] {
+            let mut f = crate::bytecode::PreparedCall::new(i, cb.clone(), Value::Undefined);
+            for step in start..len {
+                let k = at(step);
                 let v = i.ta_read(&info, k);
-                acc = ab(i.call(
-                    cb.clone(),
-                    Value::Undefined,
-                    &[acc, v, Value::Num(k as f64), this.clone()],
-                ))?;
+                acc = f.reduce(i, acc, v, k, this)?;
             }
+            f.finish(i);
             Ok(acc)
         })()),
         "indexOf" | "lastIndexOf" => Some((|| {

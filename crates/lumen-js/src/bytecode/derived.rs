@@ -35,16 +35,16 @@ impl Compiler {
     }
 }
 
-/// `Op::SuperCtor`: push the parent constructor, then the `this` value it will run on.
+/// `Op::SuperCtor`: push the parent constructor and the lexical `new.target`.
 pub(crate) fn super_ctor(i: &mut Interp, env: &Env, stack: &mut Vec<Value>) -> Result<(), Abrupt> {
-    let (parent, this) = i.super_call_prepare(env)?;
+    let (parent, new_target) = i.super_call_prepare(env)?;
     stack.push(parent);
-    stack.push(this);
+    stack.push(new_target);
     Ok(())
 }
 
 /// `Op::SuperCall` / `Op::SuperCallSpread`: pops `argc` arguments (the last one an iterable to
-/// expand when `spread`), the `this` and the parent pushed by `SuperCtor`; pushes the bound
+/// expand when `spread`), `new.target` and the parent pushed by `SuperCtor`; pushes the bound
 /// `this`.
 pub(crate) fn super_call(
     i: &mut Interp,
@@ -65,9 +65,9 @@ pub(crate) fn super_call(
         };
         argv.extend(items);
     }
-    let this = stack.pop().expect("super() this");
+    let new_target = stack.pop().expect("super() new.target");
     let parent = stack.pop().expect("super() parent");
-    let v = i.super_call_complete(env, parent, this, argv)?;
+    let v = i.super_call_complete(env, parent, new_target, argv)?;
     stack.push(v);
     Ok(())
 }
@@ -102,7 +102,12 @@ mod tests {
         let Callable::User(u) = &o.call else {
             panic!("user function")
         };
-        matches!(u.func.code.get(), Some(Some(c)) if c.derived)
+        let Some(Some(chunk)) = u.func.code.get() else {
+            return false;
+        };
+        #[cfg(feature = "compiler")]
+        assert!(matches!(chunk.shared.get(), Some(Some(_))), "derived body stayed on the stack VM");
+        chunk.derived
     }
 
     #[test]
@@ -158,6 +163,97 @@ mod tests {
         for src in cases {
             run(src);
         }
+    }
+
+    #[test]
+    fn escaped_super_uses_the_deriving_activation_even_under_another_construct() {
+        let src = r#"(function () {
+        const seen = [];
+        class Base {
+            constructor() { seen.push(new.target.name); }
+        }
+        let later, receiver, inits = 0;
+        class Derived extends Base {
+            field = ++inits;
+            constructor(skip) {
+                later = () => super();
+                receiver = () => this;
+                if (!skip) super();
+            }
+        }
+        function Target() {}
+        function Invoke() { return later(); }
+        const caught = fn => { try { fn(); } catch (e) { return e.name; } };
+        for (let k = 0; k < 40; ++k) new Derived(false);
+        seen.length = 0;
+        inits = 0;
+        Reflect.construct(Derived, [false], Target);
+        const duplicate = caught(() => new Invoke());
+        const missing = caught(() => Reflect.construct(Derived, [true], Target));
+        const first = caught(receiver);
+        const instance = later();
+        const again = caught(later);
+        return [seen.join("-"), inits, duplicate, missing, first, instance === receiver(),
+            instance instanceof Target, again].join();
+    })()"#;
+        assert_eq!(
+            run(src),
+            "Target-Target-Target-Target,2,ReferenceError,ReferenceError,ReferenceError,true,true,ReferenceError"
+        );
+    }
+
+    #[test]
+    fn iterator_close_can_initialize_the_derived_receiver() {
+        let src = r#"(function () {
+        let finish, seen;
+        const values = {
+            [Symbol.iterator]() { return this; },
+            next() { return { done: false, value: 1 }; },
+            return() { finish(); return {done: true}; }
+        };
+        class Base {
+            constructor() { seen = new.target; }
+        }
+        class Mid extends Base {
+            constructor() {
+                finish = () => super();
+                for (const x of values) return;
+            }
+        }
+        class Child extends Mid {}
+        const o = new Child();
+        return [seen === Child, o instanceof Child].join();
+    })()"#;
+        assert_eq!(run(src), "true,true");
+    }
+
+    #[test]
+    fn constructor_completion_errors_escape_the_body_handlers() {
+        let src = r#"(function () {
+        let local = 0, log = [];
+        class Base {
+            constructor(x) { this.x = x; }
+        }
+        class Child extends Base {
+            constructor(x) {
+                try {
+                    if (x === 0) return 7;
+                    if (x === 1) return;
+                    if (x === 2) throw x;
+                    if (x === 3) return { x: 30 };
+                    super(x);
+                } catch (e) {
+                    ++local;
+                    super(20);
+                }
+            }
+        }
+        for (let x = 0; x < 5; ++x) {
+            try { log.push(new Child(x).x); } catch (e) { log.push(e.name); }
+        }
+        return log.concat(local).join();
+    })()"#;
+        assert_eq!(run(src), "TypeError,ReferenceError,20,30,4,1");
     }
 
     #[test]

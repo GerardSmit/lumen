@@ -114,6 +114,7 @@ impl Lang for JsLang {
         distinct: 0x1ff,
     });
 
+    const DYNAMIC_NUMBER_PARAMS: bool = true;
     const JIT: Option<JitSpec> = if cfg!(feature = "jit") {
         Some(JitSpec {
             num_tag: 4,
@@ -185,6 +186,7 @@ impl Lang for JsLang {
                 [(a, b), (0, p.data.s0 - 1)]
             }
             ext::OP | ext::OP_LEAF | ext::OP_EXIT => [(a, b), (p.data.s0 - 1, 1)],
+            ext::ITER_STEP => [(c, a - c), NONE],
             ext::LOAD_LOCAL => [(b, 1), NONE],
             ext::LOOSE_EQ | ext::LOOSE_NE => [(b, 1), (c, 1)],
             op if (ext::BIT..ext::BIT_END).contains(&op) => [(b, 1), (c, 1)],
@@ -206,6 +208,12 @@ impl Lang for JsLang {
         let writes = match insn.opcode() {
             ext::OP => range(a, c as u16),
             ext::OP_LEAF => return ExtJit::Leaf { writes: range(a, b.max(c) as u16), leaf: super::ext::op_leaf },
+            // The fallback may materialize the iterator pair. Keep unrelated
+            // locals below it (including loop counters) in their native form.
+            ext::ITER_STEP => return ExtJit::Leaf {
+                writes: range(c, (a - c) as u16 + 2),
+                leaf: super::ext::op_leaf,
+            },
             ext::OP_SLOTS => range(0, a as u16 + c as u16),
             ext::APPLY_PREP => {
                 return ExtJit::LeafBranch {
@@ -295,15 +303,27 @@ impl Lang for JsLang {
         })
     }
 
-    fn arith_slow(&mut self, th: &mut JsThread, op: ArithOp, a: Value, b: Value) -> Result<Value, Value> {
-        // String + string: never an update op's increment.
-        if let (ArithOp::Add, Value::Str(x), Value::Str(y)) = (op, &a, &b) {
-            if x.len() + y.len() <= crate::interpreter::MAX_STR_LEN {
-                if let Some(s) = crate::lstr::LStr::concat_all(&[x, y]) {
-                    return Ok(Value::Str(s));
-                }
+    fn add_borrowed(
+        p: &lumen_vm::bytecode::Proto<Self>,
+        after: usize,
+        a: &Value,
+        b: &Value,
+    ) -> Option<Value> {
+        let joined = match (a, b) {
+            (Value::Str(x), Value::Str(y)) if x.len() + y.len() <= crate::interpreter::MAX_STR_LEN => {
+                crate::lstr::LStr::concat_all(&[x, y])
             }
-        }        let mark = th.frames().next().and_then(|f| f.proto.data.mark(f.pc));
+            // The bytecode for ++ and unary numeric conversion also
+            // uses Add. Those sites must first coerce a string to a number.
+            (Value::Str(s), Value::Num(n)) if p.data.mark(after).is_none() => s.concat_integer(*n, true),
+            (Value::Num(n), Value::Str(s)) if p.data.mark(after).is_none() => s.concat_integer(*n, false),
+            _ => None,
+        };
+        joined.map(Value::Str)
+    }
+
+    fn arith_slow(&mut self, th: &mut JsThread, op: ArithOp, a: Value, b: Value) -> Result<Value, Value> {
+        let mark = th.frames().next().and_then(|f| f.proto.data.mark(f.pc));
         if let Some(m) = mark {
             let kind = match m {
                 Mark::Inc => UpdKind::PreInc,
@@ -312,16 +332,6 @@ impl Lang for JsLang {
             };
             let r = crate::bytecode::step_value(&mut self.0, kind, a, |_, _| Ok(()));
             return self.lift(r).map(|v| v.unwrap_or_default());
-        }
-        if op == ArithOp::Add {
-            let joined = match (&a, &b) {
-                (Value::Str(s), Value::Num(n)) => concat_int(s, *n, true),
-                (Value::Num(n), Value::Str(s)) => concat_int(s, *n, false),
-                _ => None,
-            };
-            if let Some(s) = joined {
-                return Ok(Value::Str(s));
-            }
         }
         let r = self.0.binary(binary_name(op), a, b);
         self.lift(r)
@@ -490,13 +500,20 @@ impl Lang for JsLang {
     }
 
     fn call_other(&mut self, th: &mut JsThread, call: NativeCall) -> Result<CallOther, Value> {
-        let callee = th.slot(call.func).clone();
+        let callee = th.slot(call.func);
         let this = th.slot(call.func - 1).clone();
         let site = th.frames().next().and_then(|f| Some((f.proto.data.call_site(f.pc.checked_sub(1)?)?, f.proto.data.chunk)));
         if let Some((jpc, _)) = site {
             self.0.cur_site = crate::interpreter::frames::SITE_PC | jpc as u32;
         }
-        match self.0.call(callee.clone(), this, th.args(&call)) {
+        // Consult the actual callee on each invocation, including at a JIT call site.
+        // The native wrapper knows its argument layouts even for an aliased op.
+        let result = if let Some(f) = self.0.leaf_native(callee) {
+            self.0.call_native_fast(f, this, th.args(&call))
+        } else {
+            self.0.call(callee.clone(), this, th.args(&call))
+        };
+        match result {
             Ok(v) => {
                 th.push(v);
                 Ok(CallOther::Return(1))
@@ -504,7 +521,7 @@ impl Lang for JsLang {
             Err(e) => {
                 let e = match site {
                     // SAFETY: the chunk owns the running prototype.
-                    Some((jpc, chunk)) => crate::bytecode::call_error(&mut self.0, unsafe { &*chunk }, jpc, &callee, e),
+                    Some((jpc, chunk)) => crate::bytecode::call_error(&mut self.0, unsafe { &*chunk }, jpc, callee, e),
                     None => e,
                 };
                 Err(self.abrupt(e))
@@ -513,6 +530,60 @@ impl Lang for JsLang {
     }
 
     const FRAME_HOOKS: bool = true;
+
+    const DIRECT_LEAVES: bool = true;
+
+    #[inline]
+    fn direct_leaf(
+        &mut self,
+        closure: &lumen_vm::bytecode::Closure<Self>,
+        callee: &Value,
+        args: &[Value],
+        budget: lumen_vm::bytecode::CallBudget,
+    ) -> Option<(Value, u32)> {
+        let i = &mut self.0;
+        let data = &closure.proto.data;
+        // A normal direct entry first establishes the function flags. The
+        // direct callee lookup has already checked realms and reflection.
+        let flags = data.fn_flags.get();
+        if flags & super::translate::FN_PLAIN == 0
+            || i.vm_shared.construct_next || i.vm_shared.debug.attached() || i.cpu_prof.is_some()
+            || i.depth + 1 >= i.depth_limit || i.depth >= i.max_depth
+        {
+            return None;
+        }
+        #[cfg(feature = "profiler")]
+        if i.call_trace.is_some() {
+            return None;
+        }
+        let chunk = data.chunk();
+        if chunk.uses_this() {
+            return None;
+        }
+        let params = chunk.n_params.min(chunk.n_slots);
+        let depth = (i.depth_limit - i.depth - 1).min(i.max_depth - i.depth);
+        let budget = budget.limit(i.leaf_ticks_left(), depth);
+        let result = lumen_vm::bytecode::NumericLeaf::direct_in(&closure.proto, params, args, budget, |load| {
+            if load.opcode() != ext::LOAD_NAME_CALL { return false; }
+            let Some(crate::bytecode::Op::LoadNameForCall(_, cache)) = chunk.ops.get(load.aux as usize) else {
+                return false;
+            };
+            let Value::Obj(o) = callee else { return false };
+            let b = o.borrow();
+            let crate::value::Callable::User(u) = &b.call else { return false };
+            // A plain function does not install an activation. Prove each
+            // name still denotes this exact function in its live environment.
+            matches!(chunk.name_ic_hit(i, &u.env, *cache), Some(Value::Obj(v))
+                if crate::value::Gc::as_ptr(o) == crate::value::Gc::as_ptr(&v))
+        })?;
+        if flags & super::translate::FN_ARROW == 0 && !i.class_info.is_empty() {
+            let Value::Obj(o) = callee else { return None };
+            if i.class_info.contains_key(&(crate::value::Gc::as_ptr(o) as usize)) {
+                return None;
+            }
+        }
+        i.try_leaf_ticks(result.1).then_some(result)
+    }
 
     #[inline]
     fn frame_enter(&mut self, th: &mut JsThread, at: FrameEntry) -> Result<(), Value> {
@@ -535,6 +606,18 @@ impl Lang for JsLang {
 
     const CALL_FEEDBACK: bool = true;
 
+    const NATIVE_LEAVES: bool = true;
+
+    #[inline]
+    fn native_leaf(&mut self, callee: &Value, receiver: Option<&Value>, args: &[Value]) -> Option<Value> {
+        let i = &mut self.0;
+        if i.vm_shared.construct_next {
+            return None;
+        }
+        let f = i.leaf_native(callee)?;
+        i.try_native_leaf(f, receiver?, args)
+    }
+
     const MATH: bool = true;
 
     #[inline]
@@ -555,6 +638,9 @@ impl Lang for JsLang {
         let (reads, writes) = match insn.opcode() {
             // The operands leave their registers, the results arrive in the same ones.
             ext::OP | ext::OP_LEAF => ([(a, b), NONE], (a, b.max(c))),
+            // The input state may be materialized on fallback. Only the
+            // resulting (value, more) pair is always overwritten.
+            ext::ITER_STEP => ([(c, a - c), NONE], (c, a - c + 2)),
             ext::LOAD_LOCAL => ([(b, 1), NONE], (a, 1)),
             ext::LOOSE_EQ | ext::LOOSE_NE => ([(b, 1), (c, 1)], (a, 1)),
             op if (ext::BIT..ext::BIT_END).contains(&op) => ([(b, 1), (c, 1)], (a, 1)),
@@ -565,6 +651,10 @@ impl Lang for JsLang {
             _ => return None,
         };
         Some(FoldUses { reads, writes })
+    }
+
+    fn fold_ext_defines(insn: &Insn, reg: usize) -> bool {
+        insn.opcode() == ext::ITER_STEP && (insn.a()..insn.a() + 2).contains(&reg)
     }
 
     fn fold_ext<'a>(insn: &Insn, reg: &dyn Fn(usize) -> Option<&'a Value>) -> Option<Value> {
@@ -587,6 +677,21 @@ impl Lang for JsLang {
             },
             _ => None,
         }
+    }
+
+    fn fold_ext_idle(insn: &Insn, prev: &Insn, known: Option<&Value>) -> bool {
+        use lumen_vm::bytecode::Op as V;
+        if insn.opcode() != ext::APPEND_PROP || prev.a() != insn.a() + 2 {
+            return false;
+        }
+        // Only a pair of existing strings can use the in-place append. Even
+        // with user coercions, these operations produce a number, bigint or
+        // boolean, or throw. Keep the normal Add and SetField in every case.
+        known.is_some_and(|v| !matches!(v, Value::Str(_)))
+            || matches!(prev.op(), Some(
+                V::Sub | V::Mul | V::Div | V::Mod | V::Pow | V::Neg | V::SubK | V::MulK | V::DivK
+                | V::ModK | V::PowK | V::LoadInt | V::Not | V::Eq | V::Ne | V::Lt | V::Le | V::Gt | V::Ge
+            ))
     }
 
     fn fold_moved(data: &mut Data, moved: &Moved) {
@@ -651,6 +756,9 @@ impl Lang for JsLang {
             create: field_create,
         }),
     });
+
+    #[cfg(feature = "jit")]
+    const AOT_SLOT_FIELD: Option<lumen_vm::bytecode::jit::LiveSlotFn> = Some(super::emit::layout::live_field);
 
     #[cfg(feature = "jit")]
     const JIT_SLOT_FIELD: Option<lumen_vm::bytecode::jit::SlotSpec<crate::bytecode::IcState>> = Some(lumen_vm::bytecode::jit::SlotSpec {
@@ -720,7 +828,7 @@ impl Lang for JsLang {
             ext::STORE_NAME => {
                 super::ext::store_leaf(self as *mut Self as *mut u8, p as *const _ as *const u8, pc as u32, regs as *mut u8) == 0
             }
-            ext::OP_LEAF => {
+            ext::OP_LEAF | ext::ITER_STEP => {
                 super::ext::op_leaf(self as *mut Self as *mut u8, p as *const _ as *const u8, pc as u32, regs as *mut u8) == 0
             }
             _ => false,
@@ -1026,43 +1134,4 @@ fn length_key(proto: *const u8, k: usize) -> bool {
 #[cfg(feature = "jit")]
 fn length_get(fb: &mut lumen_codegen::FunctionBuilder<'_>, obj: lumen_codegen::Value, miss: lumen_codegen::Block) -> lumen_codegen::Value {
     super::emit::layout::length(fb, obj, miss)
-}
-
-/// `s + n` or `n + s` for a short string and an integral number: the digits are copied into the
-/// result directly, with no string made for the number. `None` leaves the case to the generic path.
-fn concat_int(s: &crate::lstr::LStr, n: f64, str_first: bool) -> Option<crate::lstr::LStr> {
-    if s.len() >= crate::lstr::CONS_MIN || s.is_cons() {
-        return None;
-    }
-    let (buf, at) = crate::eval::int_str(n)?;
-    // SAFETY: `int_str` writes ASCII digits (and a sign) only.
-    let digits = unsafe { std::str::from_utf8_unchecked(&buf[at..]) };
-    // Digits are ASCII, so no smuggled surrogate pair can form at the seam.
-    Some(if str_first {
-        crate::lstr::LStr::concat2(s.as_str(), digits)
-    } else {
-        crate::lstr::LStr::concat2(digits, s.as_str())
-    })
-}
-
-#[cfg(test)]
-mod concat_int_tests {
-    use super::concat_int;
-    use crate::lstr::LStr;
-
-    #[test]
-    fn joins_digits_on_either_side() {
-        let s = LStr::from("item");
-        assert_eq!(concat_int(&s, 42.0, true).unwrap().as_str(), "item42");
-        assert_eq!(concat_int(&s, -7.0, false).unwrap().as_str(), "-7item");
-        assert_eq!(concat_int(&s, -0.0, true).unwrap().as_str(), "item0");
-    }
-
-    #[test]
-    fn leaves_other_cases_to_the_generic_path() {
-        let s = LStr::from("item");
-        assert!(concat_int(&s, 1.5, true).is_none());
-        assert!(concat_int(&s, f64::NAN, true).is_none());
-        assert!(concat_int(&LStr::from("x".repeat(300)), 1.0, true).is_none());
-    }
 }

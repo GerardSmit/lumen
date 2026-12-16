@@ -59,20 +59,14 @@ fn gc_option(rt: &mut Runtime, o: &str, arg: f64) -> LResult<Value> {
     Ok(match o {
         "collect" => {
             rt.thread_mut().clear_above_top();
-            rt.gc_full();
+            rt.collect_gc()?;
             Value::Num(0.0)
         }
         "count" => Value::Num(rt.heap_bytes() as f64 / 1024.0),
         "step" => {
-            // An incremental step of `arg` KB: the cycle completes (one full collection) once the
-            // steps since the last one covered the heap.
-            rt.gc_work += (arg.max(0.0) as usize).max(1) * 1024;
-            if rt.gc_work < rt.heap_bytes() {
-                return Ok(Value::Bool(false));
-            }
             rt.thread_mut().clear_above_top();
-            rt.gc_full();
-            Value::Bool(true)
+            let work = rt.gc_step_work((arg as usize).max(1));
+            Value::Bool(rt.step_gc(work)?.is_some())
         }
         "isrunning" => Value::Bool(!rt.gc_stopped),
         "stop" => {
@@ -83,7 +77,9 @@ fn gc_option(rt: &mut Runtime, o: &str, arg: f64) -> LResult<Value> {
             rt.gc_stopped = false;
             Value::Num(0.0)
         }
-        "setgoal" | "setstepmul" | "setstepsize" => Value::Num(0.0),
+        "setgoal" => Value::Num(rt.set_gc_goal(arg as usize) as f64),
+        "setstepmul" => Value::Num(rt.set_gc_step_mul(arg as usize) as f64),
+        "setstepsize" => Value::Num(rt.set_gc_step_size(arg as usize) as f64),
         o => {
             return Err(LuauError::rt(format!(
                 "invalid argument #1 to 'collectgarbage' (invalid option '{o}')"

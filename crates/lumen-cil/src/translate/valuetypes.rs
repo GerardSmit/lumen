@@ -167,6 +167,13 @@ impl Translator<'_> {
     fn arg_sig(&self, a: usize) -> Option<SigType> {
         let md = self.rt.ts.method(self.mid);
         let this = md.sig().has_this as usize;
+        if a == 0 && this == 1 {
+            return Some(if self.arg_kinds[0] == Kind::Ptr {
+                SigType::ByRef(Box::new(SigType::Type(md.owner)))
+            } else {
+                SigType::Object
+            });
+        }
         a.checked_sub(this).and_then(|p| md.sig().params.get(p).cloned())
     }
 
@@ -197,11 +204,13 @@ impl Translator<'_> {
         let mut homes = Vec::with_capacity(self.nargs + self.locals.len());
         for a in 0..self.nargs {
             let (kind, ty) = (self.arg_kinds[a], self.arg_sig(a));
-            homes.push(self.home_for(kind, ty.as_ref(), sc.addr_args[a], sc.mutated_args[a], true)?);
+            let spill = a >= self.anchor as usize;
+            homes.push(self.home_for(kind, ty.as_ref(), spill || sc.addr_args[a], sc.mutated_args[a], true)?);
         }
         for l in 0..self.locals.len() {
             let (kind, ty) = (self.local_kinds[l], self.locals[l].clone());
-            homes.push(self.home_for(kind, Some(&ty), sc.addr_locals[l], false, false)?);
+            let spill = self.nargs + l >= self.anchor as usize;
+            homes.push(self.home_for(kind, Some(&ty), spill || sc.addr_locals[l], false, false)?);
         }
         self.homes = homes;
         self.copy_locals = (0..self.locals.len()).map(|l| sc.addr_locals[l] || sc.stores[l] > 1).collect();
@@ -250,22 +259,38 @@ impl Translator<'_> {
         self.b.ext(extops::FRAME, self.anchor, 0, 0);
         self.b.aux(0);
         self.frame_pc = Some(self.b.pc() - 1);
-        for l in 0..self.locals.len() {
+        for l in 0..(self.anchor as usize).saturating_sub(self.nargs) {
             if let Home::Mem { off, .. } = self.homes[self.nargs + l] {
                 let r = self.local_reg(l)?;
                 self.ext2(extops::LEA, r, self.anchor, 0, off);
             }
         }
         let tmp = self.slot(0)?;
+        let resident = self.nargs.min(self.anchor as usize);
+        if resident < self.nargs {
+            if self.w + self.nargs - resident > u16::MAX as usize {
+                return Err("argument area exceeds the VM frame limit".into());
+            }
+            self.b.abc(Op::Varargs, self.reg(self.w)?, 0, 0);
+        }
         for a in 0..self.nargs {
             if let Home::Mem { off, st, ty } = self.homes[a] {
-                let r = self.arg_reg(a)?;
+                let r = if a < resident {
+                    self.arg_reg(a)?
+                } else {
+                    let r = self.slot(1)?;
+                    self.b.abc(Op::MoveFrom, r, 0, 0);
+                    self.b.aux((self.w + a - resident) as u32);
+                    r
+                };
                 self.ext2(extops::LEA, tmp, self.anchor, 0, off);
                 match ty {
                     Some(t) => self.ext2(extops::COPY, tmp, r, 0, t.0),
                     None => self.ext2(extops::STIND, tmp, r, 0, st as u32),
                 }
-                self.b.abc(Op::Move, r, tmp, 0);
+                if a < resident {
+                    self.b.abc(Op::Move, r, tmp, 0);
+                }
             }
         }
         self.last_def = None;
@@ -273,7 +298,16 @@ impl Translator<'_> {
     }
 
     /// The register of a local or argument and its home.
-    fn var(&self, idx: usize) -> Result<(u8, Home)> {
+    fn var(&mut self, idx: usize) -> Result<(u8, Home)> {
+        if idx >= self.homes.len() {
+            return Err("variable index out of range".into());
+        }
+        if idx >= self.anchor as usize {
+            let Home::Mem { off, .. } = self.homes[idx] else { return Err("unallocated spill slot".into()) };
+            let scratch = self.reg(self.w)?;
+            self.ext2(extops::LEA, scratch, self.anchor, 0, off);
+            return Ok((scratch, self.homes[idx]));
+        }
         let r = if idx < self.nargs { self.arg_reg(idx)? } else { self.local_reg(idx - self.nargs)? };
         Ok((r, self.homes[idx]))
     }
@@ -289,7 +323,7 @@ impl Translator<'_> {
                 self.ext2(extops::LDIND, dst, r, 0, st as u32);
             }
             Home::Mem { ty: Some(t), .. } => {
-                let reused = idx < self.nargs || self.copy_locals.get(idx - self.nargs).copied().unwrap_or(false);
+                let reused = idx < self.nargs || idx >= self.anchor as usize || self.copy_locals.get(idx - self.nargs).copied().unwrap_or(false);
                 if reused && self.filter.is_none() {
                     return self.push_copy_of(r, t);
                 }
@@ -343,6 +377,12 @@ impl Translator<'_> {
     }
 
     fn address_of_var(&mut self, idx: usize) -> Result<()> {
+        if idx >= self.anchor as usize {
+            let Home::Mem { off, .. } = self.homes[idx] else { return Err("unallocated spill slot".into()) };
+            let dst = self.push_slot(Kind::Ptr)?;
+            self.ext2(extops::LEA, dst, self.anchor, 0, off);
+            return Ok(());
+        }
         let (r, home) = self.var(idx)?;
         match home {
             Home::Reg if self.arg_or_local_kind(idx) == Kind::Ptr || self.arg_or_local_kind(idx) == Kind::Val => self.push_alias(Kind::Ptr, r),
@@ -366,6 +406,7 @@ impl Translator<'_> {
     pub(super) fn push_temp(&mut self, t: TypeId) -> Result<u8> {
         let (size, refs) = self.facts(t)?;
         let off = self.alloc_mem(size, &refs)?;
+        self.struct_temps.push((off, t));
         let dst = self.push_slot(Kind::Val)?;
         self.ext2(extops::LEA, dst, self.anchor, 0, off);
         Ok(dst)
@@ -675,11 +716,69 @@ impl Translator<'_> {
                 let sig = a.standalone_sig(t)?;
                 self.calli(&sig)?
             }
+            Mkrefany => {
+                let Operand::Type(tok) = ins.operand else { return Err("bad mkrefany operand".into()) };
+                let ty = self.type_operand(tok)?;
+                let tr = self.rt.ts.known_type("System.TypedReference")?;
+                let (size, refs) = self.facts(tr)?;
+                if size != 16 || !refs.is_empty() {
+                    return Err("unsupported TypedReference layout".into());
+                }
+                let (e, src) = self.pop()?;
+                if e.kind != Kind::Ptr {
+                    return Err("mkrefany requires a managed pointer".into());
+                }
+                let tmp = self.reg(self.w)?;
+                self.mov(tmp, src);
+                let dst = self.push_temp(tr)?;
+                self.ext2(extops::MKREFANY, dst, tmp, 0, ty.0);
+            }
+            Refanyval => {
+                let Operand::Type(tok) = ins.operand else { return Err("bad refanyval operand".into()) };
+                let ty = self.type_operand(tok)?;
+                let (e, src) = self.pop()?;
+                if e.kind != Kind::Val {
+                    return Err("refanyval requires a typed reference".into());
+                }
+                let dst = self.push_slot(Kind::Ptr)?;
+                self.ext2(extops::REFANYVAL, dst, src, 0, ty.0);
+            }
+            Refanytype => {
+                let handle = self.rt.ts.known_type("System.RuntimeTypeHandle")?;
+                let (size, refs) = self.facts(handle)?;
+                if size != 8 || refs != [0] {
+                    return Err("unsupported RuntimeTypeHandle layout".into());
+                }
+                let (e, src) = self.pop()?;
+                if e.kind != Kind::Val {
+                    return Err("refanytype requires a typed reference".into());
+                }
+                let tmp = self.reg(self.w)?;
+                self.ext2(extops::REFANYTYPE, tmp, src, 0, 0);
+                let dst = self.push_temp(handle)?;
+                self.ext2(extops::STIND, dst, tmp, 0, Store::Ref as u32);
+            }
             Unbox => {
                 let Operand::Type(tok) = ins.operand else { return Err("bad unbox operand".into()) };
-                let Cls::Struct(t) = self.class_of_token(tok, true)? else { return Ok(false) };
+                let t = self.type_operand(tok)?;
+                if !self.rt.ts.is_value_type(t) {
+                    return Err("unbox requires a value type".into());
+                }
+                self.rt.ts.ensure_layout(t)?;
                 let (e, b) = self.pop()?;
-                self.pin(e, b);
+                // Unlike unbox.any this returns an interior pointer, including
+                // for a primitive. Its source local may be reassigned before
+                // the last access through that pointer.
+                if self.pins_used >= super::pins::MAX_PINS && !self.transfers && self.filter.is_none() {
+                    // Long expressions can keep many unboxed pointers on the
+                    // stack. Do not recycle an earlier box's only owner.
+                    let off = self.alloc_mem(Store::Ref.size() as u32, &[0])?;
+                    let root = self.reg(self.w)?;
+                    self.ext2(extops::LEA, root, self.anchor, 0, off);
+                    self.ext2(extops::STIND, root, b, 0, Store::Ref as u32);
+                } else {
+                    self.pin(Ent::new(e.kind, Loc::Slot), b);
+                }
                 let dst = self.push_slot(Kind::Ptr)?;
                 self.ext2(extops::UNBOXV, dst, b, 0, t.0);
             }
@@ -712,18 +811,20 @@ impl Translator<'_> {
     /// `constrained. T` before `callvirt m`: the receiver is a pointer to a `T`. For a value type
     /// that implements `m` the call is direct and the pointer stays `this` (`Some(target)`);
     /// otherwise the receiver becomes the object (the box, or the reference the pointer holds).
-    pub(super) fn constrained_this(&mut self, ct: TypeId, m: MethodId, this: &mut u8) -> Result<Option<MethodId>> {
+    pub(super) fn constrained_this(&mut self, ct: TypeId, m: Option<MethodId>, this: &mut u8) -> Result<Option<MethodId>> {
         let scratch = self.reg(self.w - 1)?;
         if !self.rt.ts.is_value_type(ct) {
             self.ext2(extops::LDIND, scratch, *this, 0, Store::Ref as u32);
             *this = scratch;
             return Ok(None);
         }
-        self.rt.ts.ensure_dispatch(ct)?;
-        if self.rt.ts.method(m).vslot.get().is_some() {
-            let target = self.rt.ts.virtual_target(ct, m)?;
-            if self.rt.ts.method(target).owner == ct {
-                return Ok(Some(target));
+        if let Some(m) = m {
+            self.rt.ts.ensure_dispatch(ct)?;
+            if self.rt.ts.method(m).vslot.get().is_some() {
+                let target = self.rt.ts.virtual_target(ct, m)?;
+                if self.rt.ts.method(target).owner == ct {
+                    return Ok(Some(target));
+                }
             }
         }
         match self.class_of(ct)? {

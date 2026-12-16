@@ -716,6 +716,17 @@ impl<'a> Compiler<'a, '_> {
         self.stmts(body)?;
         self.finish_body(end)?;
         let (proto, caps) = self.finish_func(p.name.pos)?;
+        // By-reference arguments are cells/references, even for scalar types.
+        // A host can supply a Variant of a different kind: keep the entry guard.
+        let guards: Vec<u64> = sig.params.iter().map(|q| match (q.by_ref(), q.ty.as_deref()) {
+            (false, Some(Type::Int(_) | Type::Enum(_))) => 1 << crate::value::T_INT,
+            (false, Some(Type::Real(_))) => 1 << crate::value::T_FLOAT,
+            (false, Some(Type::Bool)) => 1 << crate::value::T_BOOL,
+            _ => 0,
+        }).collect();
+        if guards.iter().any(|&m| m != 0) {
+            proto.set_param_guards(guards);
+        }
         match slot {
             Slot::Global(s) => {
                 let f = self.rt.new_closure(Closure { proto: Rc::new(proto), upvals: Box::default() });

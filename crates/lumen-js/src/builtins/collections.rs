@@ -21,6 +21,34 @@ use set_methods::install_set_methods;
 use strong::{install_map_like, install_map_methods};
 use weak::install_weak;
 
+fn incompatible(i: &Interp) -> Value {
+    i.make_error("TypeError", "method called on an incompatible receiver")
+}
+
+/// Match the actual native function after the realm and proxy checks.
+/// A brand mismatch takes the regular call path with a real error frame.
+#[cfg(feature = "compiler")]
+#[inline]
+pub(crate) fn try_call(i: &mut Interp, f: NativeFn, this: &Value, args: &[Value]) -> Option<Value> {
+    let addr = f as usize;
+    let id = if addr == lookup::map_get as NativeFn as usize {
+        lookup::MAP_GET
+    } else if addr == insert::map_set as NativeFn as usize {
+        insert::map_set_owned(i, this, super::arg(args, 0), super::arg(args, 1))?;
+        return Some(this.clone());
+    } else if addr == lookup::map_has as NativeFn as usize {
+        lookup::MAP_HAS
+    } else if addr == lookup::set_has as NativeFn as usize {
+        lookup::SET_HAS
+    } else if addr == insert::set_add as NativeFn as usize {
+        insert::set_add_owned(i, this, super::arg(args, 0))?;
+        return Some(this.clone());
+    } else {
+        return None;
+    };
+    lookup::read(i, this, args.first().unwrap_or(&Value::Undefined), id)
+}
+
 pub(super) fn install_collections(it: &mut Interp) {
     // %MapIteratorPrototype% / %SetIteratorPrototype%: distinct iterator prototypes (proto is
     // %IteratorPrototype%) with the right @@toStringTag and a live `next`.

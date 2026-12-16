@@ -6,11 +6,13 @@
 //! natives over the method descriptor because CoreLib's versions go through `RuntimeTypeCache`,
 //! `Signature` and the `RuntimeMethodHandle` internals. One object exists per method.
 
-use super::reflection::{receiver, types_of_array};
+mod property;
+
+use super::reflection::{contains_generic_parameters as open_type, receiver, types_of_array};
 use crate::bind::CilCtx;
 use crate::objects::{chars_of, load_elem, obj_of, read_field, store, write_field};
 use crate::runtime::RtExc;
-use crate::types::{MethodId, Store, TypeId};
+use crate::types::{MethodId, Store, TypeId, TypeKind};
 use crate::value::Value;
 
 type R<T> = Result<T, Value>;
@@ -21,6 +23,7 @@ const INSTANCE: i32 = 4;
 const STATIC: i32 = 8;
 const PUBLIC: i32 = 16;
 const NON_PUBLIC: i32 = 32;
+const FLATTEN_HIERARCHY: i32 = 64;
 
 const ACCESS_MASK: u16 = 7;
 const ACCESS_PUBLIC: u16 = 6;
@@ -46,18 +49,24 @@ pub(super) fn set_named(rt: &mut CilCtx, obj: &Value, t: TypeId, name: &str, v: 
     Ok(())
 }
 
-/// The `RuntimeMethodInfo` of method `m`.
+/// The reflection object of a method or constructor.
 pub(crate) fn method_info(rt: &mut CilCtx, m: MethodId) -> R<Value> {
     if let Some(v) = rt.objs.method_infos.get(&m.0) {
         return Ok(v.clone());
     }
-    let ty = rt.ts.known_type("System.Reflection.RuntimeMethodInfo");
+    let is_ctor = rt.ts.method(m).is_ctor() || rt.ts.method(m).name == ".cctor";
+    let class = if is_ctor { "System.Reflection.RuntimeConstructorInfo" } else { "System.Reflection.RuntimeMethodInfo" };
+    let ty = rt.ts.known_type(class);
     let ty = rt.lift(ty)?;
     let obj = rt.new_object(ty)?;
     let owner = rt.ts.method(m).owner;
     let declaring = rt.type_object(owner)?;
     set_named(rt, &obj, ty, "m_handle", Value::NInt(m.0 as i64 + 1))?;
     set_named(rt, &obj, ty, "m_declaringType", declaring)?;
+    if is_ctor {
+        let flags = rt.ts.method(m).flags;
+        set_named(rt, &obj, ty, "m_methodAttributes", Value::i4(flags as i32))?;
+    }
     rt.objs.method_infos.insert(m.0, obj.clone());
     Ok(obj)
 }
@@ -127,9 +136,6 @@ fn parameter_infos(rt: &mut CilCtx, m: MethodId, member: &Value) -> R<Vec<Value>
 
 fn matches_flags(rt: &CilCtx, m: MethodId, flags: i32, declared: TypeId) -> bool {
     let md = rt.ts.method(m);
-    if md.is_ctor() || md.name == ".cctor" {
-        return false;
-    }
     if flags & DECLARED_ONLY != 0 && md.owner != declared {
         return false;
     }
@@ -149,16 +155,18 @@ fn selected_methods(rt: &mut CilCtx, t: TypeId, flags: i32) -> Vec<MethodId> {
     let mut cur = Some(t);
     while let Some(c) = cur {
         for m in rt.ts.ty(c).methods.clone() {
-            if !matches_flags(rt, m, flags, t) {
+            if rt.ts.method(m).is_ctor() || rt.ts.method(m).name == ".cctor" || !matches_flags(rt, m, flags, t) {
                 continue;
             }
             let md = rt.ts.method(m);
-            if c != t && md.flags & ACCESS_MASK == ACCESS_PRIVATE {
+            if c != t && (md.flags & ACCESS_MASK == ACCESS_PRIVATE || (md.is_static() && flags & FLATTEN_HIERARCHY == 0)) {
                 continue;
             }
             let hidden = out.iter().any(|&o| {
                 let od = rt.ts.method(o);
-                od.name == md.name && od.sig().params.len() == md.sig().params.len() && od.is_static() == md.is_static()
+                // Overloads on the same declaring type never hide one another.
+                od.owner != md.owner && od.name == md.name && od.is_static() == md.is_static()
+                    && od.sig().generic_arity == md.sig().generic_arity && od.sig().params == md.sig().params
             });
             if !hidden {
                 out.push(m);
@@ -207,10 +215,15 @@ fn argument_value(rt: &mut CilCtx, arg: &Value, t: TypeId) -> R<Value> {
     if rt.ts.prim_of_type(t).is_some() {
         return rt.unbox_value(arg, t);
     }
-    match obj_of(arg) {
-        Some(o) => Ok(Value::Ptr(o.body() as usize)),
-        None => rt.null_ref(),
+    // The callee reads the full layout of t from this address. An unrelated
+    // box, even one whose type is assignable to t, cannot provide that storage.
+    // invoke_method keeps the owning argument or receiver live across the call.
+    if let Some(o) = obj_of(arg) {
+        if o.type_id() == t {
+            return Ok(Value::Ptr(o.body() as usize));
+        }
     }
+    Err(rt.exc(RtExc::Other { type_name: "System.ArgumentException".into(), message: "Expected a box of the declared value type.".into() }))
 }
 
 fn return_value(rt: &mut CilCtx, result: Value, ret: TypeId, returns: bool) -> R<Value> {
@@ -419,6 +432,63 @@ pub mod methodinfo {
             return method_info(rt, m);
         }
         Ok(Value::Null)
+    }
+
+    #[op(rename(cil = "override System.RuntimeType::GetPropertyImpl/6"))]
+    pub fn get_property(rt: &mut CilCtx, this: Value, name: Value, flags: i32, _binder: Value, ret: Value, types: Value, _modifiers: Value) -> Result<Value, Value> {
+        property::find(rt, &this, &name, flags, &ret, &types)
+    }
+
+    #[op(rename(cil = "override System.Reflection.RuntimePropertyInfo::get_PropertyType()"))]
+    pub fn property_type(rt: &mut CilCtx, this: Value) -> Result<Value, Value> {
+        property::property_type(rt, &this)
+    }
+
+    #[op(rename(cil = "override System.RuntimeType::GetConstructors/1"))]
+    pub fn constructors(rt: &mut CilCtx, this: Value, flags: i32) -> Result<Value, Value> {
+        let t = receiver(rt, &this)?;
+        let mut infos = Vec::new();
+        // Constructors are never inherited.
+        for m in rt.ts.ty(t).methods.clone() {
+            let md = rt.ts.method(m);
+            if (md.is_ctor() || md.name == ".cctor") && matches_flags(rt, m, flags, t) {
+                infos.push(method_info(rt, m)?);
+            }
+        }
+        let et = rt.ts.known_type("System.Reflection.ConstructorInfo");
+        let et = rt.lift(et)?;
+        let arr = rt.new_array_of(et, infos.len() as i64)?;
+        store_elems(&arr, &infos);
+        Ok(arr)
+    }
+
+    #[op(rename(cil = "override System.Reflection.RuntimeConstructorInfo::GetParameters()"))]
+    pub fn ctor_parameters(rt: &mut CilCtx, this: Value) -> Result<Value, Value> {
+        parameters(rt, this)
+    }
+
+    #[op(rename(cil = "override System.Reflection.RuntimeConstructorInfo::Invoke/4"))]
+    pub fn invoke_constructor(rt: &mut CilCtx, this: Value, _flags: i32, _binder: Value, args: Value, _culture: Value) -> Result<Value, Value> {
+        let m = method_of(rt, &this)?;
+        let md = rt.ts.method(m);
+        if !md.is_ctor() || md.is_static() {
+            return Err(rt.exc(RtExc::Other { type_name: "System.MemberAccessException".into(), message: "Expected an instance constructor.".into() }));
+        }
+        let owner = md.owner;
+        let ty = rt.ts.ty(owner);
+        const ABSTRACT: u32 = 0x80;
+        let abstract_type = ty.def.is_some_and(|d| rt.ts.universe.get(d.asm).type_flags(d.rid) & ABSTRACT != 0);
+        if abstract_type || open_type(rt, owner) {
+            return Err(rt.exc(RtExc::Other { type_name: "System.MemberAccessException".into(), message: "Cannot construct an abstract or open type.".into() }));
+        }
+        if !matches!(ty.kind, TypeKind::Struct | TypeKind::Class) || ty.name.as_ref() == "System.String"
+            || rt.ts.is_byref_like(owner) || rt.ts.is_nullable(owner)
+        {
+            return Err(rt.exc(RtExc::Other { type_name: "System.NotSupportedException".into(), message: "This type needs a specialized constructor.".into() }));
+        }
+        let instance = rt.new_object(owner)?;
+        invoke_method(rt, m, &instance, &args)?;
+        Ok(instance)
     }
 
     #[op(rename(cil = "override System.RuntimeType::GetMethods/1"))]

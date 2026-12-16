@@ -4,7 +4,7 @@
 use crate::obj::Obj;
 use lumen_vm::heap::Gc;
 use lumen_vm::string::ByteStr;
-use lumen_vm::value::{num_word, PackLayoutInfo, PackSpec, Packed, CANON_NAN, PAYLOAD_MASK, TAG_SHIFT};
+use lumen_vm::value::{handle_payload, num_word, PackLayoutInfo, PackSpec, Packed, CANON_NAN, PAYLOAD_MASK, TAG_SHIFT};
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
 
@@ -297,12 +297,29 @@ fn gc_tag(tag: u64) -> Option<u64> {
 
 #[inline]
 fn value_words_of(v: &Value) -> [u64; 2] {
-    // SAFETY: `Value` is 16 bytes; the caller only boxes variants without handles.
-    unsafe { std::mem::transmute_copy::<Value, [u64; 2]>(v) }
+    // Copy only initialized fields. Padding in these two repr(u8) variants
+    // cannot be read as a u64. The tag word uses low-byte-first numbering
+    // while the payload word has the target's native byte order.
+    let mut bytes = [0; 16];
+    bytes[0] = v.tag();
+    match v {
+        Value::Vector(vec) => {
+            bytes[4..8].copy_from_slice(&vec.z.to_ne_bytes());
+            bytes[8..12].copy_from_slice(&vec.x.to_ne_bytes());
+            bytes[12..].copy_from_slice(&vec.y.to_ne_bytes());
+        }
+        Value::LightUserdata(tag, word) => {
+            bytes[1] = *tag;
+            let offset = std::mem::size_of::<usize>();
+            bytes[offset..2 * offset].copy_from_slice(&word.to_ne_bytes());
+        }
+        _ => unreachable!(),
+    }
+    [u64::from_le_bytes(bytes[..8].try_into().unwrap()), u64::from_ne_bytes(bytes[8..].try_into().unwrap())]
 }
 
 // SAFETY: every tag is valid (checked above); handle words own one reference of a `Gc<Obj>`,
-// a `ByteStr` or the box `Rc`, released exactly once by `drop_handle` / `value_words`.
+// a `ByteStr` or the box `Rc`, released or moved by `drop_handle` / `take_value_words`.
 unsafe impl PackSpec for LuauPack {
     type Value = Value;
     const HOLE: u64 = T_NIL;
@@ -359,25 +376,37 @@ unsafe impl PackSpec for LuauPack {
     }
 
     #[inline]
-    fn value_words(bits: u64) -> (u64, u64) {
+    fn is_native_handle(bits: u64) -> bool {
+        bits & !PAYLOAD_MASK != T_BOXED && Self::is_handle(bits)
+    }
+
+    #[inline]
+    unsafe fn value_words(bits: u64) -> (u64, u64) {
         let tag = bits & !PAYLOAD_MASK;
         match tag {
             T_NIL => (0, 0),
             T_BOOL => (1 | (bits & 1) << 8, 0),
-            T_STR => (4, bits & PAYLOAD_MASK),
+            T_STR => (4, handle_payload(bits & PAYLOAD_MASK)),
             T_BOXED => {
-                // Read only: `Packed::get` reaches here with a borrowed word, so the box is not
-                // released (a slot moved out with `Packed::into_value` leaks its box; this crate
-                // only uses `unpack`).
                 // SAFETY: the word holds a live box.
                 let b = ManuallyDrop::new(unsafe { lumen_vm::value::read_word::<Boxed>(bits) });
                 (b[0], b[1])
             }
             _ => match gc_tag(tag) {
-                Some(t) => (t, bits & PAYLOAD_MASK),
+                Some(t) => (t, handle_payload(bits & PAYLOAD_MASK)),
                 None => (2, bits),
             },
         }
+    }
+
+    #[inline]
+    unsafe fn take_value_words(bits: u64) -> (u64, u64) {
+        let words = unsafe { Self::value_words(bits) };
+        if bits & !PAYLOAD_MASK == T_BOXED {
+            // These variants contain no handles after unpacking.
+            lumen_vm::value::drop_word::<Boxed>(bits);
+        }
+        words
     }
 
     #[inline]
@@ -386,13 +415,13 @@ unsafe impl PackSpec for LuauPack {
         match tag {
             T_NIL => (0, 0),
             T_BOOL => (1 | (bits & 1) << 8, 0),
-            T_STR => (4, lumen_vm::value::clone_bits::<ByteStr>(bits)),
+            T_STR => (4, handle_payload(lumen_vm::value::clone_bits::<ByteStr>(bits))),
             T_BOXED => {
                 let b = ManuallyDrop::new(lumen_vm::value::read_word::<Boxed>(bits));
                 (b[0], b[1])
             }
             _ => match gc_tag(tag) {
-                Some(t) => (t, lumen_vm::value::clone_bits::<Gc<Obj>>(bits)),
+                Some(t) => (t, handle_payload(lumen_vm::value::clone_bits::<Gc<Obj>>(bits))),
                 None => (2, bits),
             },
         }
@@ -427,4 +456,21 @@ pub fn slot_obj(s: &Slot) -> Option<ManuallyDrop<Gc<Obj>>> {
     let tag = s.tag();
     // SAFETY: an object tag's payload is a live `Gc<Obj>` owned by the slot.
     gc_tag(tag).map(|_| unsafe { lumen_vm::value::read_word::<Gc<Obj>>(s.bits()) }).map(ManuallyDrop::new)
+}
+
+#[test]
+fn boxed_slots_release_only_when_consumed() {
+    for v in [Value::Vector(Vec3::new(1.0, -2.0, 3.5)), Value::LightUserdata(37, usize::MAX)] {
+        let slot = Slot::pack(v.clone());
+        // SAFETY: both variants are held by an auxiliary Rc under T_BOXED.
+        let weak = {
+            let boxed = unsafe { slot.handle::<Boxed>(T_BOXED) }.unwrap();
+            Rc::downgrade(&boxed)
+        };
+        assert!(slot.get().raw_eq(&v));
+        assert!(slot.unpack().raw_eq(&v));
+        assert_eq!(weak.strong_count(), 1);
+        assert!(slot.into_value().raw_eq(&v));
+        assert_eq!(weak.strong_count(), 0);
+    }
 }

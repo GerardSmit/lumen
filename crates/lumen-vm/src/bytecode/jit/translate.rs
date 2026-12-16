@@ -22,9 +22,12 @@ mod facts;
 pub(super) use facts::plain_regs;
 mod inline;
 mod math;
+pub(super) use math::math_inline;
 mod memory;
 mod params;
+mod record;
 mod scalar;
+pub(super) use scalar::{float_compare, int_binary, int_cast, int_result, narrow64, negate, scalar_repr};
 mod splice;
 mod table;
 
@@ -167,6 +170,9 @@ struct Tr<'a, 'f, L: Lang> {
     loose: Vec<u32>,
     /// The destination of the typed read being lowered (written boxed, then unboxed).
     typed: Option<(usize, Block)>,
+    /// Dynamic record probes are sizeable. When a backedge triggered compilation,
+    /// keep the cold setup and epilogue on the normal subscript helper.
+    record_indices: std::ops::Range<usize>,
     speculate: bool,
     cells: Vec<Box<[super::CallCell<L>; super::CALL_WAYS]>>,
     /// Prototypes run in place of a call: held weakly so the address the code compares stays theirs.
@@ -193,7 +199,7 @@ struct Tr<'a, 'f, L: Lang> {
 /// The analysis of `p` under `h`, and the sorted pcs it widens, runs on integers and runs on
 /// numbers.
 #[allow(clippy::type_complexity)]
-fn assumed<L: Lang>(p: &Proto<L>, spec: &JitSpec, h: &Hints<'_, L::Value>) -> Result<(Analysis, Vec<u32>, Vec<u32>, Vec<u32>), String> {
+pub(super) fn assumed<L: Lang>(p: &Proto<L>, spec: &JitSpec, h: &Hints<'_, L::Value>) -> Result<(Analysis, Vec<u32>, Vec<u32>, Vec<u32>), String> {
     let mut widen = h.widen_pcs.clone();
     widen.sort_unstable();
     let mut ints = h.int_pcs.clone();
@@ -205,15 +211,16 @@ fn assumed<L: Lang>(p: &Proto<L>, spec: &JitSpec, h: &Hints<'_, L::Value>) -> Re
     let assume = Assume {
         regs: h.regs,
         header: h.header,
-        widen_pcs: &widen,
+        widen_pcs: &mut widen,
         int_pcs: &ints,
         num_pcs: &nums,
         num_regs: RegSet::from_bits(h.num_regs),
         widen_regs: RegSet::from_bits(h.widen_regs),
         hole_regs: RegSet::from_bits(h.hole_regs),
         speculate: h.speculate,
+        aot: h.aot,
     };
-    let an = analyze::analyze(p, spec, &assume)?;
+    let an = analyze::analyze(p, spec, assume)?;
     Ok((an, widen, ints, nums))
 }
 
@@ -310,6 +317,7 @@ pub(super) fn build_region<L: Lang>(
         fact_exits: Vec::new(),
         loose: h.loose_pcs.clone(),
         typed: None,
+        record_indices: 0..p.code.len(),
         speculate: h.speculate,
         cells: Vec::new(),
         inlined: Vec::new(),
@@ -333,7 +341,7 @@ pub(super) fn build_region<L: Lang>(
         // This payload has a single OSR entry. Use the original header index
         // for dataflow facts and guard bounds, but publish it as entry 1.
         let h = region.header;
-        let e = tr.an.headers.binary_search(&h).map_err(|_| "missing trace header")? + 1;
+        let e = tr.an.headers.binary_search_by_key(&h, |l| l.pc).map_err(|_| "missing trace header")? + 1;
         loops.push((h as u32, region.back as u32));
         (vec![h as u32], vec![Vec::new(), tr.entry_at(e, h)])
     } else {
@@ -341,10 +349,9 @@ pub(super) fn build_region<L: Lang>(
             .an
             .headers
             .iter()
-            .map(|&h| {
-                let back = analyze::loop_back(&tr.an, h).unwrap_or(h);
-                let exits = h_exit_pcs.iter().any(|&x| (h..=back).contains(&(x as usize)));
-                if exits || analyze::exits_each_iteration(p, &tr.an, h) {
+            .map(|header| {
+                let (h, back) = (header.pc, header.back);
+                if header.exits || h_exit_pcs.iter().any(|&x| (h..=back).contains(&(x as usize))) {
                     return u32::MAX;
                 }
                 loops.push((h as u32, back as u32));
@@ -355,6 +362,13 @@ pub(super) fn build_region<L: Lang>(
         let entries = tr.entries(&enter);
         (osr, entries)
     };
+    if L::JIT_RECORD_INDEX.is_some() && h.header.is_some() {
+        // Use the span of all loops with native entries. Calls that reach
+        // the entry threshold independently can specialize the whole body.
+        if let Some((lo, hi)) = loops.iter().copied().reduce(|(lo, hi), (a, b)| (lo.min(a), hi.max(b))) {
+            tr.record_indices = lo as usize..hi as usize + 1;
+        }
+    }
     tr.body(region)?;
     if let Some(e) = tr.failed.take() {
         return Err(e);
@@ -414,7 +428,7 @@ fn classify(func: &mut Function, lay: &Layout) {
         Field { offset: lay.jf_interp, class: AliasClass(9), notrap: true },
         Field { offset: i32::MIN, class: AliasClass(13), notrap: true },
     ];
-    crate::exec::mem_class::classify(
+    crate::exec::mem_class::classify_with_writebacks(
         func,
         &Origins {
             header: AliasClass::FRAME,
@@ -423,6 +437,7 @@ fn classify(func: &mut Function, lay: &Layout) {
             marked: &[],
             inward: 0,
         },
+        &[AliasClass::FRAME, fields[0].class],
     );
     // A register is a tag over a payload.
     func.set_cell(AliasClass(10), VS as u8);
@@ -573,16 +588,15 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
     /// `helper(frame, pc[, x]) -> u32`, reloading the slots after it.
     fn call_pc(&mut self, addr: usize, pc: usize, extra: Option<u32>) -> V {
-        let mut params = vec![PTR, Type::I32];
         let pcv = self.i32c(pc as i64);
-        let mut args = vec![self.frame, pcv];
-        if let Some(x) = extra {
-            params.push(Type::I32);
+        let r = if let Some(x) = extra {
             let xv = self.i32c(x as i64);
-            args.push(xv);
-        }
-        let f = self.helper(addr, &params, Some(Type::I32));
-        let r = self.fb.call_fn(f, &args)[0];
+            let f = self.helper(addr, &[PTR, Type::I32, Type::I32], Some(Type::I32));
+            self.fb.call_fn(f, &[self.frame, pcv, xv])[0]
+        } else {
+            let f = self.helper(addr, &[PTR, Type::I32], Some(Type::I32));
+            self.fb.call_fn(f, &[self.frame, pcv])[0]
+        };
         self.reload();
         r
     }
@@ -1120,6 +1134,17 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.switch_to_block(cont);
     }
 
+    /// Join the fallback with a fast path that already wrote its result.
+    /// A fallback can instead leave native code permanently at this op.
+    fn generic_join(&mut self, pc: usize, insn: &Insn, join: Block) -> Result<(), String> {
+        self.generic(pc, insn)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
+        Ok(())
+    }
+
     /// Run the op at `pc` through `h_op` (its operands synced first).
     fn generic(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
         let op = insn.op().ok_or("extension op")?;
@@ -1317,7 +1342,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// `enter[i]` is whether loop header `i` gets an entry; the others dispatch to one block
     /// that fails the entry.
     fn entries(&mut self, enter: &[bool]) -> Vec<Vec<(u8, Kind)>> {
-        let pcs: Vec<usize> = std::iter::once(0).chain(self.an.headers.iter().copied()).collect();
+        let pcs: Vec<usize> = std::iter::once(0).chain(self.an.headers.iter().map(|h| h.pc)).collect();
         let has_entry: Vec<bool> = std::iter::once(true).chain(enter.iter().copied()).collect();
         let nope = if has_entry.iter().all(|&l| l) { None } else { Some(self.fb.create_block()) };
         let mut blocks: Vec<Block> = Vec::with_capacity(pcs.len());
@@ -1502,6 +1527,9 @@ impl<L: Lang> Tr<'_, '_, L> {
                     self.fb.jump(b, &[]);
                 }
                 self.fb.switch_to_block(b);
+                if L::BRANCH_FEEDBACK && self.an.incoming.get(k) == Some(&super::profile::Incoming::Rare) {
+                    self.fb.mark_cold();
+                }
                 self.enter(k);
             } else if self.fb.is_filled() {
                 continue;
@@ -1517,7 +1545,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 self.exit(pc, EXIT_RESUME);
                 continue;
             }
-            if self.an.leader[k] && self.an.headers.binary_search(&pc).is_ok() {
+            if self.an.leader[k] && self.an.headers.binary_search_by_key(&pc, |h| h.pc).is_ok() {
                 self.poll_check(pc);
             }
             if self.spec.num_ints {
@@ -1588,6 +1616,11 @@ impl<L: Lang> Tr<'_, '_, L> {
                 }
                 // A checked move copies its source's kind (`analyze::writes`), as `Op::Move` does.
                 ExtJit::Move { src, .. } => s.insert(src as usize),
+                ExtJit::LeafBranch { idle: Some(_), writes: Some((first, count)), .. } => {
+                    for r in first as usize..(first as usize + count as usize).min(self.n()) {
+                        s.insert(r);
+                    }
+                }
                 // The registers it leaves as they are keep their kinds.
                 ExtJit::Pass { reg, writes, .. } => {
                     s.insert(reg as usize);
@@ -1755,11 +1788,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 self.fb.jump(join, &[]);
                 self.fb.switch_to_block(slow);
                 self.fb.mark_cold();
-                self.generic(pc, insn)?;
-                if !self.fb.is_filled() {
-                    self.fb.jump(join, &[]);
-                }
-                self.fb.switch_to_block(join);
+                self.generic_join(pc, insn, join)?;
             }
             Op::GetIndex | Op::GetField if self.def_kind(a) == Kind::Num => self.typed_read(pc, insn, next)?,
             Op::GetIndex if self.get_index_inlines(insn) => self.get_index_inline(pc, insn)?,
@@ -1772,9 +1801,26 @@ impl<L: Lang> Tr<'_, '_, L> {
             Op::GetField if self.ic_field_inlines(insn) => self.ic_field_get(pc, insn)?,
             Op::SetField if self.set_field_inlines(insn) => self.set_field_inline(pc, insn)?,
             Op::SetField if self.ic_field_set_inlines(insn) => self.ic_field_set(pc, insn)?,
+            Op::GetField | Op::SetField | Op::GetIndex | Op::SetIndex if self.record_inlines(pc, insn) => self.record_access(pc, insn)?,
             Op::GetField if self.slot_field_inlines(insn) => self.slot_field_get(pc, insn)?,
             Op::SetField if self.slot_field_set_inlines(insn) => self.slot_field_set(pc, insn)?,
             Op::GetGlobal if self.slot_global_inlines() => self.slot_global_get(pc, insn)?,
+            // Only the handler stack changes. Ordinary calls and throws
+            // still materialize the catch's live registers at their own pc.
+            Op::PushHandler if L::jit_helper(op) => {
+                let f = self.helper(
+                    helpers::h_push_handler::<L> as helpers::HPushHandler<L> as usize,
+                    &[PTR, Type::I32, Type::I32],
+                    None,
+                );
+                let target = self.i32c(insn.target(pc).ok_or("handler target")? as i64);
+                let reg = self.i32c(a as i64);
+                self.fb.call_fn(f, &[self.th, target, reg]);
+            }
+            Op::PopHandler if L::jit_helper(op) => {
+                let f = self.helper(helpers::h_pop_handler::<L> as helpers::HPopHandler<L> as usize, &[PTR], None);
+                self.fb.call_fn(f, &[self.th]);
+            }
             Op::GetUpvalCell | Op::SetUpvalCell | Op::NewCell | Op::GetCell | Op::SetCell | Op::NewClosure
             | Op::GetGlobal | Op::SetGlobal | Op::GetIndex | Op::SetIndex | Op::GetField | Op::SetField
             | Op::Method | Op::Len | Op::Concat | Op::PushHandler | Op::PopHandler => {
@@ -1803,14 +1849,30 @@ impl<L: Lang> Tr<'_, '_, L> {
                     }
                     return self.generic(pc, insn);
                 }
-                let x = self.num_in(b, pc);
                 if op == Op::Neg {
+                    let x = self.num_in(b, pc);
                     let z = self.fb.unary(UnaryOp::Fneg, x);
                     return self.store_num(a, z);
                 }
-                let y = if analyze::is_k(op) {
+                // Boxed output lets both paths meet in the same slot. A
+                // tag miss calls the language operation exactly once and
+                // continues in this image, with normal exception handling.
+                let k = analyze::is_k(op);
+                let fallback = if self.aot && self.def_kind(a) == Kind::Boxed
+                    && analyze::split_numeric::<L>(&self.spec, insn, &self.kv)
+                {
+                    let (fast, slow) = self.num_pair_split(b, if k { b } else { c });
+                    self.fb.switch_to_block(fast);
+                    Some(slow)
+                } else {
+                    None
+                };
+                let x = if fallback.is_some() { self.num_unguarded(b) } else { self.num_in(b, pc) };
+                let y = if k {
                     let k = L::num(&self.p.consts[c]).ok_or("constant operand")?;
                     self.fb.f64const(k)
+                } else if fallback.is_some() {
+                    self.num_unguarded(c)
                 } else {
                     self.num_in(c, pc)
                 };
@@ -1830,6 +1892,12 @@ impl<L: Lang> Tr<'_, '_, L> {
                     self.num_helper(pc, aop, x, y)
                 };
                 self.store_num(a, z)?;
+                if let Some(slow) = fallback {
+                    let join = self.fb.create_block();
+                    self.fb.jump(join, &[]);
+                    self.fb.switch_to_block(slow);
+                    self.generic_join(pc, insn, join)?;
+                }
             }
             Op::Not => {
                 let t = self.truth(b, pc);
@@ -1871,12 +1939,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                         self.fb.jump(join, &[]);
                         self.fb.switch_to_block(slow);
                     }
-                    self.generic(pc, insn)?;
-                    if !self.fb.is_filled() {
-                        self.fb.jump(join, &[]);
-                    }
-                    self.fb.switch_to_block(join);
-                    return Ok(());
+                    return self.generic_join(pc, insn, join);
                 }
                 if widened || self.unboxed_other(b) || self.unboxed_other(c) {
                     return self.generic(pc, insn);
@@ -1890,11 +1953,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 self.store_bool(a, z)?;
                 self.fb.jump(join, &[]);
                 self.fb.switch_to_block(slow);
-                self.generic(pc, insn)?;
-                if !self.fb.is_filled() {
-                    self.fb.jump(join, &[]);
-                }
-                self.fb.switch_to_block(join);
+                self.generic_join(pc, insn, join)?;
             }
             Op::Jump | Op::JumpBack | Op::JumpX => self.goto(insn.target(pc).ok_or("jump target")?),
             Op::JumpIf | Op::JumpIfNot => {
@@ -1995,7 +2054,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 }
             }
             Op::TailCall | Op::Varargs | Op::Yield => self.exit(pc, EXIT_RESUME),
-            Op::MoveFrom | Op::MoveTo => return Err("wide register".into()),
+            Op::MoveFrom | Op::MoveTo | Op::CallWide => return Err("wide register".into()),
             Op::ForNPrep if analyze::int_loop(&self.kv, a, !self.widened(pc), self.int_fb(pc)) && self.int_index(a + 2, pc) => {
                 let lim = self.int_in(a, pc);
                 let step = self.int_in(a + 1, pc);
@@ -2368,12 +2427,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.jump(join, &[]);
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
-        self.generic(pc, insn)?;
-        if !self.fb.is_filled() {
-            self.fb.jump(join, &[]);
-        }
-        self.fb.switch_to_block(join);
-        Ok(())
+        self.generic_join(pc, insn, join)
     }
 
     /// `step > 0 ? i <= lim : i >= lim` as I32.
@@ -2388,23 +2442,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// Split on whether registers `x` and `y` (each a number or boxed) both hold numbers:
     /// `(fast, slow)`; the current block ends.
     fn num_pair_split(&mut self, x: usize, y: usize) -> (Block, Block) {
-        let mut ok = None;
-        for r in [x, y] {
-            if self.var(r).is_none() {
-                let t = self.tag(r);
-                let is = self.is_tag(t, self.spec.num_tag);
-                ok = Some(match ok {
-                    None => is,
-                    Some(o) => self.fb.binary(BinaryOp::Band, o, is),
-                });
-            }
-        }
-        let fast = self.fb.create_block();
-        let slow = self.fb.create_block();
-        match ok {
-            Some(ok) => self.fb.brif(ok, fast, &[], slow, &[]),
-            None => self.fb.jump(fast, &[]),
-        }
+        let (fast, slow) = self.pair_split(x, y, self.spec.num_tag);
         // Operands that are not numbers are the rare case: off the hot path, so a loop of
         // numbers keeps its invariant guards hoistable.
         self.fb.switch_to_block(slow);
@@ -2421,11 +2459,17 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// Blocks for "every boxed one of `x`, `y` holds an integer" and the rest.
     fn int_pair_split(&mut self, x: usize, y: usize) -> (Block, Block) {
+        self.pair_split(x, y, self.int_tag())
+    }
+
+    /// Only boxed inputs need a tag check. A constant right operand or
+    /// repeated register needs one check even before value numbering.
+    fn pair_split(&mut self, x: usize, y: usize, tag: u8) -> (Block, Block) {
         let mut ok = None;
-        for r in [x, y] {
+        for r in std::iter::once(x).chain((y != x).then_some(y)) {
             if self.var(r).is_none() {
                 let t = self.tag(r);
-                let is = self.is_tag(t, self.int_tag());
+                let is = self.is_tag(t, tag);
                 ok = Some(match ok {
                     None => is,
                     Some(o) => self.fb.binary(BinaryOp::Band, o, is),
@@ -2628,12 +2672,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
         }
         self.fb.switch_to_block(slow);
-        self.generic(pc, insn)?;
-        if !self.fb.is_filled() {
-            self.fb.jump(join, &[]);
-        }
-        self.fb.switch_to_block(join);
-        Ok(())
+        self.generic_join(pc, insn, join)
     }
 
     /// A register known (on this path) to hold a number.
@@ -2735,13 +2774,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             ExtJit::Leaf { writes, leaf } => self.ext_leaf(pc, insn, writes, leaf)?,
             ExtJit::State { writes } => self.ext_state(pc, insn, writes)?,
             ExtJit::LeafBranch { idle, writes, .. } if analyze::idles(idle, &self.kv) => {
-                // A register whose value goes on as a boxed one must be in its slot.
-                let (first, count) = writes.unwrap_or_default();
-                for r in first as usize..(first as usize + count as usize).min(self.n()) {
-                    if self.def_kind(r) == Kind::Boxed {
-                        self.boxed(r)?;
-                    }
-                }
+                self.preserve_written(writes)?;
                 self.keep_tags = true;
             }
             ExtJit::LeafBranch { writes, leaf, branch, idle: None } => self.ext_leaf_branch(pc, insn, writes, leaf, branch)?,
@@ -2765,6 +2798,35 @@ impl<L: Lang> Tr<'_, '_, L> {
             ExtJit::Move { dst, src, deny } => self.ext_move(pc, insn, dst as usize, src as usize, deny)?,
             ExtJit::I32 { op, dst, x, y, leaf } => self.i32_op(pc, insn, op, dst as usize, x as usize, y as usize, leaf)?,
         }
+        Ok(())
+    }
+
+    /// A tag mismatch on a typed add, subtract or multiply can resume
+    /// at the instruction itself. No store or release has run on that edge.
+    /// Keep the successful path's payloads in SSA across the arithmetic
+    /// chain instead of joining it with an opaque helper after every lane.
+    /// Integer division and remainder still need their exception paths.
+    fn arithmetic_join(
+        &mut self,
+        pc: usize,
+        insn: &Insn,
+        miss: Block,
+        before: facts::Facts,
+        slow: impl FnOnce(&mut Self) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let simple = matches!(insn.op(), Some(
+            Op::AddF32 | Op::SubF32 | Op::MulF32 | Op::DivF32 | Op::AddI32 | Op::SubI32 | Op::MulI32
+        ));
+        if !self.aot || !L::JIT_FACTS || self.outer.is_some() || !simple {
+            return self.memory_join(miss, pc + insn.len as usize, before, slow);
+        }
+        let next = self.fb.create_block();
+        self.fb.jump(next, &[]);
+        self.fb.switch_to_block(miss);
+        self.fb.mark_cold();
+        self.exit(pc, EXIT_RESUME);
+        self.guarded.push(pc as u32);
+        self.fb.switch_to_block(next);
         Ok(())
     }
 
@@ -2800,7 +2862,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         };
         let z = self.fb.binary(bop, a, b);
         self.memory_result(dst as u8, tag, MemKind::F32, z);
-        self.memory_join(miss, pc + insn.len as usize, before, |t| t.generic(pc, insn))?;
+        self.arithmetic_join(pc, insn, miss, before, |t| t.generic(pc, insn))?;
         self.keep_tags = true;
         Ok(())
     }
@@ -2863,15 +2925,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 self.fb.binary(bop, a, n)
             }
             I32Op::Add | I32Op::Sub | I32Op::Mul | I32Op::And | I32Op::Or | I32Op::Xor => {
-                let bop = match op {
-                    I32Op::Add => BinaryOp::Iadd,
-                    I32Op::Sub => BinaryOp::Isub,
-                    I32Op::Mul => BinaryOp::Imul,
-                    I32Op::And => BinaryOp::Band,
-                    I32Op::Or => BinaryOp::Bor,
-                    _ => BinaryOp::Bxor,
-                };
-                self.fb.binary(bop, a, b)
+                self.fb.binary(int_binary(op).unwrap(), a, b)
             }
             _ => {
                 let cc = int_cc(op);
@@ -2879,7 +2933,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
         };
         self.memory_result(dst as u8, tag, MemKind::I32, z);
-        self.memory_join(miss, pc + insn.len as usize, before, |t| t.i32_slow(pc, insn, dst, leaf))?;
+        self.arithmetic_join(pc, insn, miss, before, |t| t.i32_slow(pc, insn, dst, leaf))?;
         self.keep_tags = true;
         Ok(())
     }
@@ -2977,7 +3031,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             Int64Op::Shl => BinaryOp::Ishl,
             Int64Op::Shr => BinaryOp::Sshr,
             Int64Op::Narrow(w) => {
-                let z = self.narrow64(xv, w);
+                let z = narrow64(&mut self.fb, xv, w);
                 return self.store_int(dst, z);
             }
         };
@@ -3292,6 +3346,26 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.jump(done, &[r]);
     }
 
+    /// The extension is a no-op, but the outgoing definition of a live
+    /// register can have a different representation after a control-flow
+    /// join. Carry each incoming value into its outgoing representation.
+    fn preserve_written(&mut self, writes: Option<(u8, u8)>) -> Result<(), String> {
+        if let Some((first, count)) = writes {
+            for r in first as usize..(first as usize + count as usize).min(self.n()) {
+                let kind = self.an.kind_in(self.cur, r);
+                if kind != self.def_kind(r) {
+                    if let Some(var) = self.var_of(r, kind) {
+                        let v = self.fb.use_var(var);
+                        self.store_as(r, kind, v)?;
+                    } else {
+                        self.boxed(r)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// An [`ExtJit::Pass`]: nothing when `R(reg)`'s tag is in `tags`, else the helper.
     fn pass(&mut self, pc: usize, insn: &Insn, reg: usize, tags: u64, writes: Option<(u8, u8)>) -> Result<(), String> {
         let written = writes.map_or(0..0, |(f, c)| f as usize..(f as usize + c as usize).min(self.n()));
@@ -3303,15 +3377,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                     _ => <L::Value as VmValue>::BOOL_TAG,
                 };
                 if tags >> t & 1 != 0 {
-                    // Nothing happens: the written registers keep their values.
-                    for r in written {
-                        if let Some(var) = self.var(r) {
-                            let v = self.fb.use_var(var);
-                            let k = self.kind(r);
-                            self.store_as(r, k, v)?;
-                        }
-                    }
-                    return Ok(());
+                    return self.preserve_written(writes);
                 }
                 self.ext_call(pc, insn, writes, None)
             }
@@ -3423,15 +3489,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let join = self.fb.create_block();
         self.fb.switch_to_block(fast);
         let (xi, yi) = (self.int32_unguarded(x), self.int32_unguarded(y));
-        let bop = match op {
-            Int32Op::And => BinaryOp::Band,
-            Int32Op::Or => BinaryOp::Bor,
-            Int32Op::Xor => BinaryOp::Bxor,
-            Int32Op::Shl => BinaryOp::Ishl,
-            Int32Op::Shr => BinaryOp::Sshr,
-            Int32Op::UShr => BinaryOp::Ushr,
-        };
-        let zi = self.fb.binary(bop, xi, yi);
+        let zi = self.fb.binary(int32_binary(op), xi, yi);
         if self.spec.num_ints {
             let ext = if op == Int32Op::UShr { ConvOp::Uext } else { ConvOp::Sext };
             let z = self.fb.convert(ext, Type::I64, zi);
@@ -3639,6 +3697,12 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// An [`ExtJit::State`].
     fn ext_state(&mut self, pc: usize, insn: &Insn, writes: Option<(u8, u8)>) -> Result<(), String> {
+        // A saved body cannot embed a process-local frame layout index.
+        // h_ext reads the live instruction at this pc and tries the same
+        // ext_fast_state path before entering the full extension.
+        if self.aot && L::EXT_FAST {
+            return self.ext_call(pc, insn, writes, None);
+        }
         self.before_leaf(insn, writes)?;
         let f = self.helper(helpers::h_state::<L> as helpers::HState<L> as usize, &[PTR, PTR, Type::I32, Type::I32, PTR], Some(Type::I32));
         let (word, aux) = (self.i32c(insn.word as i32 as i64), self.i32c(insn.aux as i32 as i64));
@@ -3726,8 +3790,8 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 }
 
-/// The helper running core op `op`: a small one of its own for the common table, global and
-/// length ops, else `h_op`.
+/// Small helpers for common core operations, including dynamic addition
+/// (for example, string concatenation). Other operations share `h_op`.
 fn op_helper<L: Lang>(op: Op) -> usize {
     macro_rules! one {
         ($($o:ident),*) => {
@@ -3737,7 +3801,7 @@ fn op_helper<L: Lang>(op: Op) -> usize {
             }
         };
     }
-    one!(GetIndex, SetIndex, GetField, SetField, Method, GetGlobal, SetGlobal, Len, Concat, GetUpvalCell, SetUpvalCell)
+    one!(GetIndex, SetIndex, GetField, SetField, Method, GetGlobal, SetGlobal, Len, Concat, Add, GetUpvalCell, SetUpvalCell)
 }
 
 /// The fast-hook leaf of `op` ([`Lang::JIT_FAST_HOOKS`]).
@@ -3765,7 +3829,18 @@ enum Fallback {
     Move(usize, usize),
 }
 
-fn int_cc(op: I32Op) -> IntCC {
+pub(super) fn int32_binary(op: Int32Op) -> BinaryOp {
+    match op {
+        Int32Op::And => BinaryOp::Band,
+        Int32Op::Or => BinaryOp::Bor,
+        Int32Op::Xor => BinaryOp::Bxor,
+        Int32Op::Shl => BinaryOp::Ishl,
+        Int32Op::Shr => BinaryOp::Sshr,
+        Int32Op::UShr => BinaryOp::Ushr,
+    }
+}
+
+pub(super) fn int_cc(op: I32Op) -> IntCC {
     match op {
         I32Op::Eq => IntCC::Eq,
         I32Op::Ne => IntCC::Ne,
@@ -3780,7 +3855,7 @@ fn int_cc(op: I32Op) -> IntCC {
     }
 }
 
-fn icc(c: CmpOp) -> IntCC {
+pub(super) fn icc(c: CmpOp) -> IntCC {
     match c {
         CmpOp::Eq => IntCC::Eq,
         CmpOp::Ne => IntCC::Ne,
@@ -3791,7 +3866,7 @@ fn icc(c: CmpOp) -> IntCC {
     }
 }
 
-fn fcc(c: CmpOp) -> FloatCC {
+pub(super) fn fcc(c: CmpOp) -> FloatCC {
     match c {
         CmpOp::Eq => FloatCC::Eq,
         CmpOp::Ne => FloatCC::Ne,
@@ -3865,9 +3940,7 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// Continue in a fresh block when `ok`, else jump to `bad`.
     fn guard_or(&mut self, ok: V, bad: Block) {
-        let cont = self.fb.create_block();
-        self.fb.brif(ok, cont, &[], bad, &[]);
-        self.fb.switch_to_block(cont);
+        self.fb.guard(ok, bad);
     }
 
     /// Write the unboxed registers below `a` back to their slots.
@@ -4050,6 +4123,24 @@ impl<L: Lang> Tr<'_, '_, L> {
         let z = self.ptrc(0);
         let has = self.fb.icmp(IntCC::Ne, entry, z);
         self.guard_or(has, slow);
+        // A small conditional function may call itself. Compare live
+        // prototype identities, including in relocatable AOT code. The
+        // helper proves the actual captured callee and both poll budgets.
+        if L::DIRECT_LEAVES && self.outer.is_none() && c == 2
+            && nargs.is_some_and(|n| crate::bytecode::NumericLeaf::may_recur(self.p, n))
+        {
+            let current = self.fb.load(PTR_MEM, self.frame, jf_chunk);
+            let same = self.fb.icmp(IntCC::Eq, p, current);
+            let attempt = self.fb.create_block();
+            let call = self.fb.create_block();
+            self.fb.brif(same, attempt, &[], call, &[]);
+            self.fb.switch_to_block(attempt);
+            let helper = self.helper(helpers::h_self_call::<L> as helpers::H1<L> as usize, &[PTR, Type::I32], Some(Type::I32));
+            let at = self.i32c(pc as i64);
+            let done = self.fb.call_fn(helper, &[self.frame, at])[0];
+            self.fb.brif(done, join, &[], call, &[]);
+            self.fb.switch_to_block(call);
+        }
         // The spliced body stands for the callee's code as it was compiled last.
         let splice = splice.map(|s| {
             let want = self.ptrc(Rc::as_ptr(&s.q) as i64);

@@ -88,19 +88,28 @@ it, never the reverse. `lumen-bind` stays the native declaration layer every hos
   (`GcBox::get`), the way `Rc<T>` does; the contract is that nothing borrows such a box mutably
   (`Gc::get_mut`, which needs the sole handle, stays allowed). `GcBox::get_mut` reaches the payload
   of an exclusively borrowed box.
-- `Heap<T>`: the slab (256 KiB size-aligned chunks, one class-wide free list per slot class,
+- `Heap<T>`: the slab (256 KiB size-aligned chunks by default, one class-wide free list per slot class,
   trim / release, Windows reserve / commit, `absorb`, live enumeration, purge after refcount
   frees) and its `RealmCounters` (`LiveCount`, chunks, coroutine time; `HeapStats` reads them
   from any thread). `unsafe fn new`: a heap must not move once it allocated.
+- [Console profiles](console-gc.md) select 32 KiB or 8 KiB chunks. `try_alloc` and
+  `try_alloc_box` provide fallible slab growth with a caller-supplied ceiling. Without
+  the default `runtime` feature the heap, collectors and packed values need only
+  `core` and `alloc`. The counters and drop queue then belong to one thread.
 - `thread_state!`: declares the per-thread binding of a language's heap state type (`with`,
   `try_with` (never creates a state: for destructors), `take` / `put` so Python can move it with
   the GIL, `swap` so JS coroutine workers enter their driver's heap, `handle`, `alive`).
 - Deferred drop: bounded recursion depth, one pending queue for every payload type. Below the
-  nesting limit (64) an object is torn down in place the moment its count reaches zero, so
+  nesting limit (64 by default, 16 embedded, 4 minimal) an object is torn down in place the moment its count reaches zero, so
   refcount death stays deterministic (Python's `__del__` / weakref-callback timing); only a
   teardown nested deeper is queued and runs as the outermost drop returns.
 
 ### `collect`
+- For counted strong and weak edges, `collect::compact::Workspace<T>` offers
+  `collect` and `step` with optional fixed candidate storage. A step spreads the
+  reachability estimate across polls and verifies the current candidate graph
+  atomically before sweeping. Luau uses this path. Hosts with special roots,
+  guarded edges or finalizers keep the general collector below.
 - `fn collect<T: GcPayload, H: CollectHost<T>>(heap: &Heap<T>, host: &mut H) -> Stats`: the whole
   heap. `fn collect_set(heap, set: &mut Vec<Gc<T>>, host) -> Stats`: the same phases over an
   explicit candidate set (scratch bit `in set`; references from outside the set count as
@@ -704,7 +713,7 @@ the JS emitters the shared JIT calls in `shared/emit{.rs,/layout.rs,/mem.rs}`.
 
 - **Front end.** The JS compiler is unchanged: each compiled `Chunk` is translated to a
   `Proto<JsLang>` on its first run (`shared::closure`, cached in `Chunk::shared`). A chunk that
-  does not translate (generators, async functions, derived constructors, more than 250
+  does not translate (generators, async functions, more than 250
   registers, the `f.arguments` reflection) runs on the JS stack VM (`bytecode::drive_vm`);
   `LUMEN_JS_LOOP_LOG=1` prints why.
 - **Registers.** Slots `0..n_slots`, then `this`, then the operand stack: stack depth `d` is
@@ -825,7 +834,7 @@ translates and every op has a native mapping; the compiler and `Chunk` stay as t
 
 ### Remaining work
 
-- Generators, async functions and derived constructors (need `Yield` / resumable frames mapped
+- Generators and async functions (need `Yield` / resumable frames mapped
   to the shared coroutine support).
 - Performance: the rows marked "no" or "partial" in the table above. In payoff order on
   v8-v7: the cost of a call that is not run in place (a

@@ -81,16 +81,23 @@ fn param_mask(t: crate::compile::ParamType) -> u64 {
 /// code for `@native` functions, a `--!native` module, or `all` (compiled now, as upstream's
 /// `CodeGen::compile` does when a module loads).
 fn native_hints(rt: &mut Runtime, p: &Proto<Runtime>, all: bool) {
-    if !p.data.param_masks.is_empty() {
-        p.set_param_guards(p.data.param_masks.clone());
-    }
-    if all || p.data.native {
-        p.request_native();
+    if apply_hints(p, all) {
         bc::jit::compile_now(rt, p);
     }
     for c in p.protos.iter() {
         native_hints(rt, c, all);
     }
+}
+
+fn apply_hints(p: &Proto<Runtime>, all: bool) -> bool {
+    if !p.data.param_masks.is_empty() {
+        p.set_param_guards(p.data.param_masks.clone());
+    }
+    if all || p.data.native {
+        p.request_native();
+        return true;
+    }
+    false
 }
 
 /// An inline-cache cell: the hash position (plus one) a string key was last found at.
@@ -106,6 +113,24 @@ impl IcSlot for Ic {
 fn hint(ic: &Cell<Ic>) -> &Cell<u32> {
     // SAFETY: `Ic` is a transparent `u32`.
     unsafe { &*(ic as *const Cell<Ic> as *const Cell<u32>) }
+}
+
+/// Copy a raw table value. A miss with a metatable must retry through
+/// ordinary indexing, which may call user code.
+#[inline(always)]
+fn table_read(g: &Gc<Obj>, key: &Value, ic: Option<&Cell<Ic>>) -> Option<Value> {
+    // SAFETY: the VM checks for a mutable borrow. Raw equality, hashing,
+    // cache updates and value copies neither mutate the table nor re-enter.
+    let obj = unsafe { g.try_borrow_unguarded() }.ok()?;
+    let ObjKind::Table(t) = &obj.kind else { return None };
+    let v = match ic {
+        Some(ic) => {
+            let Value::Str(k) = key else { return None };
+            t.get_str_hint(k, hint(ic))
+        }
+        None => t.get(key),
+    };
+    (!v.is_nil() || t.meta.is_none()).then_some(v)
 }
 
 /// The payload of `g`, without a borrow guard.
@@ -424,9 +449,23 @@ impl Runtime {
 
     /// Compile `src` to its main prototype without loading it.
     pub fn compile_proto(&mut self, src: &[u8], chunk: &str) -> LResult<Rc<Proto<Runtime>>> {
+        self.compile_proto_inner(src, chunk, bc::jit::llvm::enabled())
+    }
+
+    fn compile_proto_inner(&self, src: &[u8], chunk: &str, llvm: bool) -> LResult<Rc<Proto<Runtime>>> {
         let body = crate::parser::parse(src, chunk).map_err(|e| compile_error(chunk, e.line, &e.msg))?;
         let interned = InternScope::new();
-        let p = compile_with::<Runtime>(&body, chunk, &self.compile_opts)
+        // Keep ordinary Luau compile options unchanged. LLVM can also use
+        // annotated parameters outside --!native modules, guarded at entry.
+        let mut opts;
+        let opts = if llvm && self.compile_opts.type_info_level == 0 {
+            opts = self.compile_opts.clone();
+            opts.type_info_level = 1;
+            &opts
+        } else {
+            &self.compile_opts
+        };
+        let p = compile_with::<Runtime>(&body, chunk, opts)
             .map_err(|e| compile_error(chunk, e.line, &e.msg))?;
         drop(interned);
         Ok(p)
@@ -436,6 +475,23 @@ impl Runtime {
     pub fn compile_image(&mut self, src: &[u8], chunk: &str) -> LResult<Vec<u8>> {
         let p = self.compile_proto(src, chunk)?;
         crate::image::encode(&p, chunk).map_err(LuauError::rt)
+    }
+
+    /// Apply the same type hints as loading the module, without compiling it
+    /// with the host JIT or evaluating its imports.
+    pub fn compile_llvm(&mut self, src: &[u8], chunk: &str, compiler: &mut bc::jit::llvm::Compiler) -> Result<(), String> {
+        let root = self.compile_proto_inner(src, chunk, true).map_err(|e| e.message())?;
+        for p in bc::jit::aot::tree(&root) {
+            apply_hints(&p, self.native_all);
+            // The one non-dynamic guard accepted by this binding is BcType::Table.
+            compiler.add_with_fields(self, &p, 0..usize::from(p.nparams), 1 << 5, |i, fields| {
+                fields.keyed(i, |k| {
+                    let Value::Str(key) = p.consts.get(k)? else { return None };
+                    std::str::from_utf8(key.as_bytes()).ok()
+                })
+            })?;
+        }
+        Ok(())
     }
 
     /// Load a bytecode image as a function in the current global environment; also returns
@@ -962,6 +1018,7 @@ impl Lang for Runtime {
     type Ic = Ic;
     type ProtoData = ProtoInfo;
 
+    const DYNAMIC_NUMBER_PARAMS: bool = true;
     const JIT: Option<JitSpec> = Some(JitSpec {
         num_tag: 2,
         nil_tag: 0,
@@ -1244,14 +1301,8 @@ impl Lang for Runtime {
 
     #[inline]
     fn get_index_fast(&mut self, obj: &Value, key: &Value) -> Option<Value> {
-        if let Value::Table(g) = obj {
-            let t = table(g);
-            let v = t.get(key);
-            if !v.is_nil() || t.meta.is_none() {
-                return Some(v);
-            }
-        }
-        None
+        let Value::Table(g) = obj else { return None };
+        table_read(g, key, None)
     }
 
     fn get_index_slow(&mut self, th: &mut VmThread, obj: Value, key: Value) -> Result<Value, Value> {
@@ -1280,14 +1331,8 @@ impl Lang for Runtime {
 
     #[inline]
     fn get_field_fast(&mut self, obj: &Value, name: &Value, ic: &Cell<Ic>) -> Option<Value> {
-        if let (Value::Table(g), Value::Str(k)) = (obj, name) {
-            let t = table(g);
-            let v = t.get_str_hint(k, hint(ic));
-            if !v.is_nil() || t.meta.is_none() {
-                return Some(v);
-            }
-        }
-        None
+        let Value::Table(g) = obj else { return None };
+        table_read(g, name, Some(ic))
     }
 
     fn get_field_slow(&mut self, th: &mut VmThread, obj: Value, name: &Value, _: &Cell<Ic>) -> Result<Value, Value> {
@@ -1357,8 +1402,7 @@ impl Lang for Runtime {
     }
 
     fn get_global_fast(&mut self, name: &Value, ic: &Cell<Ic>) -> Option<Value> {
-        let g = self.globals.clone();
-        self.get_field_fast(&Value::Table(g), name, ic)
+        table_read(&self.globals, name, Some(ic))
     }
 
     fn get_global_slow(&mut self, th: &mut VmThread, name: &Value, ic: &Cell<Ic>) -> Result<Value, Value> {
@@ -1444,18 +1488,39 @@ impl Lang for Runtime {
     }
 
     fn new_closure(&mut self, c: Closure<Self>) -> Value {
-        self.gc_debt(64);
+        self.gc_object();
         let env = Some(self.globals.clone());
         Value::Function(alloc(ObjKind::Closure(LuauFn { cl: c, env })))
     }
 
     fn new_closure_in(&mut self, parent: &Closure<Self>, c: Closure<Self>) -> Value {
-        self.gc_debt(64);
+        self.gc_object();
         let env = env_of(parent).cloned().or_else(|| Some(self.globals.clone()));
         Value::Function(alloc(ObjKind::Closure(LuauFn { cl: c, env })))
     }
 
     // ---- calls ----------------------------------------------------------------------------------
+
+    const DIRECT_LEAVES: bool = true;
+
+    #[inline]
+    fn direct_leaf(
+        &mut self, closure: &bc::Closure<Self>, _: &Value, args: &[Value], budget: bc::CallBudget,
+    ) -> Option<(Value, u32)> {
+        let p = &closure.proto;
+        if self.debug.attached() || p.data.builtin {
+            return None;
+        }
+        bc::NumericLeaf::direct_in(p, p.nparams as usize, args, budget, |load| {
+            let Some(u) = closure.upvals.get(load.b()) else { return false };
+            let value = match load.op() {
+                Some(bc::Op::GetUpval) => u.clone(),
+                Some(bc::Op::GetUpvalCell) => Self::cell_get(u),
+                _ => return false,
+            };
+            matches!(Self::callee(&value), Callee::Closure(c) if std::ptr::eq(c, closure))
+        })
+    }
 
     #[inline(always)]
     fn callee(v: &Value) -> Callee<'_, Self> {
@@ -1645,8 +1710,8 @@ impl Lang for Runtime {
             extops::TRAP => return lumen_vm::bytecode::debug::trap_op(self, th, &cx),
             extops::NEW_TABLE => {
                 let (na, nh) = ((i.aux >> 16) as usize, (i.aux & 0xffff) as usize);
-                self.gc_debt(64 + 16 * (na + nh));
-                th.set_slot(r(i.a()), crate::obj::new_table(Table::with_capacity(na, nh)));
+                let table = self.script_table(na, nh, &Value::Nil);
+                th.set_slot(r(i.a()), self.lr(table)?);
                 self.gc_check();
             }
             extops::SET_LIST => {
@@ -1656,7 +1721,8 @@ impl Lang for Runtime {
                 let n = if i.c() == 0 { th.top() - r(i.b()) } else { i.c() - 1 };
                 if n > 0 {
                     let vals = (0..n).map(|j| th.slot(r(i.b()) + j).clone());
-                    table_mut(&t).set_list(i.aux as usize, vals);
+                    let result = table_mut(&t).set_list(i.aux as usize, vals);
+                    self.lr(result.map_err(crate::table::KeyError::error))?;
                 }
             }
             extops::TO_STRING => {

@@ -19,8 +19,9 @@
 //! the top 16 bits over a 48-bit payload: nothing for an immediate, the `bool` in bit 0, or a
 //! handle's address. A language lists its tags once with [`pack_spec!`](crate::pack_spec).
 
-use std::marker::PhantomData;
-use std::mem::{ManuallyDrop, MaybeUninit};
+use alloc::vec::Vec;
+use core::marker::PhantomData;
+use core::mem::{ManuallyDrop, MaybeUninit};
 
 /// Size of every language's `Value`.
 pub const VALUE_SIZE: usize = 16;
@@ -61,7 +62,7 @@ pub const VALUE_LAYOUT: ValueLayoutInfo = ValueLayoutInfo {
     tag_offset: VALUE_TAG_OFFSET,
     payload_offset: VALUE_PAYLOAD_OFFSET,
     bool_offset: VALUE_BOOL_OFFSET,
-    handle_size: std::mem::size_of::<usize>(),
+    handle_size: core::mem::size_of::<usize>(),
 };
 
 /// A language's packed-word encoding as a JIT front end reads it.
@@ -104,14 +105,17 @@ pub unsafe trait VmValue: Sized {
 macro_rules! assert_value_layout {
     ($V:ty, num: $num:expr, bool: $bool:expr $(,)?) => {
         const _: () = {
-            assert!(::std::mem::size_of::<$V>() == $crate::value::VALUE_SIZE);
-            assert!(::std::mem::align_of::<$V>() == 8);
+            assert!(::core::mem::size_of::<$V>() == $crate::value::VALUE_SIZE);
+            assert!(::core::mem::align_of::<$V>() == 8);
             // SAFETY: `$V` is 16 bytes (checked above); the probes only read initialised bytes.
             let (num, bool): ($V, $V) = ($num, $bool);
-            let n = unsafe { ::std::mem::transmute::<$V, [::std::mem::MaybeUninit<u8>; 16]>(num) };
-            let b = unsafe { ::std::mem::transmute::<$V, [::std::mem::MaybeUninit<u8>; 16]>(bool) };
+            let n =
+                unsafe { ::core::mem::transmute::<$V, [::core::mem::MaybeUninit<u8>; 16]>(num) };
+            let b =
+                unsafe { ::core::mem::transmute::<$V, [::core::mem::MaybeUninit<u8>; 16]>(bool) };
             assert!($crate::value::probe_num(&n) == (-1.5f64).to_bits());
-            let (tag, set) = $crate::value::probe_bool(&b, <$V as $crate::value::VmValue>::BOOL_OFFSET);
+            let (tag, set) =
+                $crate::value::probe_bool(&b, <$V as $crate::value::VmValue>::BOOL_OFFSET);
             assert!(tag == <$V as $crate::value::VmValue>::BOOL_TAG && set);
         };
     };
@@ -120,14 +124,14 @@ macro_rules! assert_value_layout {
 /// The payload word of a `Value` probe holding the number `-1.5` (see [`assert_value_layout!`]).
 #[doc(hidden)]
 pub const fn probe_num(bytes: &[MaybeUninit<u8>; 16]) -> u64 {
-    let mut w = 0u64;
+    let mut payload = [0; 8];
     let mut i = 0;
     while i < 8 {
         // SAFETY: a number's payload bytes are initialised.
-        w |= (unsafe { bytes[VALUE_PAYLOAD_OFFSET + i].assume_init() } as u64) << (8 * i);
+        payload[i] = unsafe { bytes[VALUE_PAYLOAD_OFFSET + i].assume_init() };
         i += 1;
     }
-    w
+    u64::from_ne_bytes(payload)
 }
 
 /// The tag and `bool` of a `Value` probe holding `true` (see [`assert_value_layout!`]).
@@ -142,33 +146,68 @@ pub const fn probe_bool(bytes: &[MaybeUninit<u8>; 16], offset: usize) -> (u8, bo
     }
 }
 
-/// A `Value` from its two words: the tag byte (plus a `bool` payload in byte 1) and the payload
-/// (a handle's pointer zero-extended, or a number's bits).
+/// Put a packed pointer in the first pointer-width bytes of the native payload
+/// word. On a big-endian 32-bit target those are the high four bytes.
+#[inline(always)]
+pub const fn handle_payload(word: u64) -> u64 {
+    if cfg!(all(target_endian = "big", target_pointer_width = "32")) {
+        word << 32
+    } else {
+        word
+    }
+}
+
+/// An immediate `Value` from its tag in bits 0..8 (plus a `bool` in bit 8)
+/// and native payload word. Use [`from_handle_words`] for a counted handle.
 ///
 /// # Safety
-/// `tag`/`payload` must spell a valid `V` whose payload handle (if any) the caller owns.
+/// `tag`/`payload` must spell a valid `V` without any pointer fields.
 #[inline(always)]
 pub unsafe fn from_words<V: VmValue>(tag: u64, payload: u64) -> V {
-    const { assert!(cfg!(target_endian = "little") && std::mem::size_of::<V>() == VALUE_SIZE) };
-    // 32-bit hosts keep a `bool` at byte 8 with every other payload.
-    #[cfg(target_pointer_width = "32")]
-    let (tag, payload) = if tag & 0xff == V::BOOL_TAG as u64 {
-        (V::BOOL_TAG as u64, (tag >> 8) & 1)
+    const { assert!(core::mem::size_of::<V>() == VALUE_SIZE) };
+    // repr(C, u8) has its boolean in the union. Luau's repr(u8) keeps
+    // byte 1 even on 32-bit hosts. Both tags start at the lowest address.
+    let (tag, payload) = if V::BOOL_OFFSET == VALUE_PAYLOAD_OFFSET && tag as u8 == V::BOOL_TAG {
+        ((V::BOOL_TAG as u64).to_le(), ((tag >> 8) & 1).to_le())
     } else {
-        (tag, payload)
+        (tag.to_le(), payload)
     };
     // One vector register: wherever the value is then stored (a returned `Value`, a push), it
     // is one 16-byte store. Two word stores make the next full-width load miss forwarding.
     #[cfg(target_arch = "x86_64")]
     {
-        use std::arch::x86_64::_mm_set_epi64x;
-        std::mem::transmute_copy::<std::arch::x86_64::__m128i, V>(&_mm_set_epi64x(
+        use core::arch::x86_64::_mm_set_epi64x;
+        core::mem::transmute_copy::<core::arch::x86_64::__m128i, V>(&_mm_set_epi64x(
             payload as i64,
             tag as i64,
         ))
     }
     #[cfg(not(target_arch = "x86_64"))]
-    std::mem::transmute_copy::<[u64; 2], V>(&[tag, payload])
+    core::mem::transmute_copy::<[u64; 2], V>(&[tag, payload])
+}
+
+/// Construct a value with a counted pointer at the native payload offset.
+///
+/// # Safety
+/// The tag and payload must encode a valid handle variant of `V`. Its
+/// address was exposed by [`into_word`] and placed by [`handle_payload`].
+/// The caller owns a reference or borrows one for a non-dropping view.
+#[inline(always)]
+pub unsafe fn from_handle_words<V: VmValue>(tag: u64, payload: u64) -> V {
+    const { assert!(core::mem::size_of::<V>() == VALUE_SIZE) };
+    #[cfg(all(target_endian = "big", target_pointer_width = "32"))]
+    let payload = payload >> 32;
+    let pointer = core::ptr::with_exposed_provenance_mut::<()>(payload as usize);
+    // Transmuting integers to pointers would lose their provenance. Write
+    // the recovered pointer as a pointer, including on 32-bit big endian.
+    let mut out = MaybeUninit::<V>::zeroed();
+    let bytes = out.as_mut_ptr().cast::<u8>();
+    bytes.write(tag as u8);
+    bytes
+        .add(VALUE_PAYLOAD_OFFSET)
+        .cast::<*mut ()>()
+        .write(pointer);
+    out.assume_init()
 }
 
 /// Move the `Value` out of `*p` (leaving tag 0) with two word loads. JIT code stores a value's
@@ -179,15 +218,16 @@ pub unsafe fn from_words<V: VmValue>(tag: u64, payload: u64) -> V {
 /// `p` must point to a valid, owned `V`.
 #[inline(always)]
 pub unsafe fn take_words<V: VmValue>(p: *mut V) -> V {
-    const { assert!(std::mem::size_of::<V>() == VALUE_SIZE) };
-    let w = p as *mut u64;
+    const { assert!(core::mem::size_of::<V>() == VALUE_SIZE) };
+    // Padding between the tag and payload need not be initialized.
+    let w = p.cast::<MaybeUninit<u64>>();
     let (tag, payload) = (
-        std::ptr::read_volatile(w),
-        std::ptr::read_volatile(w.add(1)),
+        core::ptr::read_volatile(w),
+        core::ptr::read_volatile(w.add(1)),
     );
-    std::ptr::write_volatile(w, 0);
-    // Raw words, not `from_words`: on 32-bit hosts a `bool` is already at byte 8.
-    std::mem::transmute_copy::<[u64; 2], V>(&[tag, payload])
+    core::ptr::write_volatile(w, MaybeUninit::new(0));
+    // Raw words already have the target's byte order and bool offset.
+    core::mem::transmute_copy::<[MaybeUninit<u64>; 2], V>(&[tag, payload])
 }
 
 /// `out.push(v)` as one full-width store. `Vec::push` keeps the value in a stack temporary
@@ -196,10 +236,10 @@ pub unsafe fn take_words<V: VmValue>(p: *mut V) -> V {
 /// retire (about 7 ns). Moving the bits out first lets them stay in registers.
 #[inline(always)]
 pub fn push<V: VmValue>(out: &mut Vec<V>, v: V) {
-    const { assert!(std::mem::size_of::<V>() == VALUE_SIZE) };
+    const { assert!(core::mem::size_of::<V>() == VALUE_SIZE) };
     // SAFETY: `V` is 16 bytes; the bits keep the value's ownership and are written back below.
     let bits: MaybeUninit<[u64; 2]> =
-        unsafe { std::mem::transmute_copy::<V, MaybeUninit<[u64; 2]>>(&ManuallyDrop::new(v)) };
+        unsafe { core::mem::transmute_copy::<V, MaybeUninit<[u64; 2]>>(&ManuallyDrop::new(v)) };
     if out.len() == out.capacity() {
         grow(out);
     }
@@ -239,8 +279,28 @@ pub unsafe trait PackSpec: Sized + 'static {
     fn is_tag(tag: u64) -> bool;
     /// Whether `bits` holds a counted handle.
     fn is_handle(bits: u64) -> bool;
-    /// The `Value` words of `bits`, the handle's ownership moving to them.
-    fn value_words(bits: u64) -> (u64, u64);
+    /// Does the unpacked value itself contain a pointer? An encoding
+    /// boxing immediates must exclude their auxiliary storage here.
+    #[inline(always)]
+    fn is_native_handle(bits: u64) -> bool {
+        Self::is_handle(bits)
+    }
+    /// Borrowed native value words. The tag is in the low byte, any pointer
+    /// is placed with [`handle_payload`]. This does not consume the slot.
+    ///
+    /// # Safety
+    /// `bits` is a live word. Some encodings read auxiliary storage through
+    /// the pointer in that word.
+    unsafe fn value_words(bits: u64) -> (u64, u64);
+    /// Move ownership to the resulting words. A packed representation with
+    /// auxiliary storage can release it here after copying the value out.
+    ///
+    /// # Safety
+    /// `bits` owns its handle and will not be used again.
+    #[inline(always)]
+    unsafe fn take_value_words(bits: u64) -> (u64, u64) {
+        unsafe { Self::value_words(bits) }
+    }
     /// The `Value` words of `bits` with the handle cloned for them.
     ///
     /// # Safety
@@ -258,13 +318,30 @@ pub unsafe trait PackSpec: Sized + 'static {
     unsafe fn drop_handle(bits: u64);
 }
 
+/// An encoding that can borrow the bits of a value without creating a slot.
+///
+/// # Safety
+/// Packing transfers existing bits without any auxiliary allocation, release
+/// or change to the original handle. The borrowed word stays valid for the
+/// lifetime of the value. Implemented automatically by [`pack_spec!`](crate::pack_spec).
+pub unsafe trait DirectPack: PackSpec {}
+
 /// The packed word of the number `v` (NaN canonicalised).
 #[inline(always)]
 pub fn num_word(v: f64) -> u64 {
-    if v.is_nan() {
+    let bits = v.to_bits();
+    // On freestanding targets the caller can enable FP exceptions. In
+    // particular, a legacy MIPS FPU treats the usual quiet bit as signaling.
+    // Packing arbitrary NaNs must not execute a floating-point comparison.
+    let nan = if cfg!(feature = "runtime") {
+        v.is_nan()
+    } else {
+        bits & 0x7fff_ffff_ffff_ffff > f64::INFINITY.to_bits()
+    };
+    if nan {
         CANON_NAN
     } else {
-        v.to_bits()
+        bits
     }
 }
 
@@ -277,7 +354,8 @@ pub fn num_word(v: f64) -> u64 {
 #[inline(always)]
 pub unsafe fn into_word<T>(value: T) -> u64 {
     const { assert!(handle_sized::<T>()) };
-    let word = std::mem::transmute_copy::<T, usize>(&ManuallyDrop::new(value)) as u64;
+    let ptr = core::mem::transmute_copy::<T, *mut ()>(&ManuallyDrop::new(value));
+    let word = ptr.expose_provenance() as u64;
     debug_assert_eq!(
         word & !PAYLOAD_MASK,
         0,
@@ -293,18 +371,18 @@ pub unsafe fn into_word<T>(value: T) -> u64 {
 #[inline(always)]
 pub unsafe fn read_word<T>(bits: u64) -> T {
     const { assert!(handle_sized::<T>()) };
-    let word = (bits & PAYLOAD_MASK) as usize;
-    if std::mem::size_of::<T>() == std::mem::size_of::<usize>() {
-        return std::mem::transmute_copy::<usize, T>(&word);
+    let ptr = core::ptr::with_exposed_provenance_mut::<()>((bits & PAYLOAD_MASK) as usize);
+    if core::mem::size_of::<T>() == core::mem::size_of::<usize>() {
+        return core::mem::transmute_copy::<*mut (), T>(&ptr);
     }
-    let mut out = std::mem::MaybeUninit::<T>::zeroed();
-    out.as_mut_ptr().cast::<usize>().write(word);
+    let mut out = core::mem::MaybeUninit::<T>::zeroed();
+    out.as_mut_ptr().cast::<*mut ()>().write(ptr);
     out.assume_init()
 }
 
 const fn handle_sized<T>() -> bool {
-    let n = std::mem::size_of::<T>();
-    n == std::mem::size_of::<usize>() || (cfg!(not(target_pointer_width = "64")) && n == 8)
+    let n = core::mem::size_of::<T>();
+    n == core::mem::size_of::<usize>() || (cfg!(not(target_pointer_width = "64")) && n == 8)
 }
 
 /// A clone of the `T` handle in `bits`.
@@ -323,8 +401,7 @@ pub unsafe fn clone_word<T: Clone>(bits: u64) -> T {
 /// `bits` holds a live `T` handle.
 #[inline(always)]
 pub unsafe fn clone_bits<T: Clone>(bits: u64) -> u64 {
-    let value = ManuallyDrop::new(clone_word::<T>(bits));
-    std::mem::transmute_copy::<T, usize>(&value) as u64
+    into_word(clone_word::<T>(bits))
 }
 
 /// Release the `T` handle in `bits`.
@@ -436,6 +513,9 @@ macro_rules! pack_spec {
             );
         };
 
+        // Every variant below is an immediate or a direct handle.
+        unsafe impl $crate::value::DirectPack for $name {}
+
         unsafe impl $crate::value::PackSpec for $name {
             type Value = $V;
             const HOLE: u64 = $hole;
@@ -473,11 +553,11 @@ macro_rules! pack_spec {
             }
 
             #[inline(always)]
-            fn value_words(bits: u64) -> (u64, u64) {
+            unsafe fn value_words(bits: u64) -> (u64, u64) {
                 match bits & !$crate::value::PAYLOAD_MASK {
                     $( $imm_pack => ($imm_tag, 0), )*
                     $bool_pack => ($bool_tag | (bits & 1) << 8, 0),
-                    $( $h_pack => ($h_tag, bits & $crate::value::PAYLOAD_MASK), )*
+                    $( $h_pack => ($h_tag, $crate::value::handle_payload(bits & $crate::value::PAYLOAD_MASK)), )*
                     _ => ($num_tag, bits),
                 }
             }
@@ -487,7 +567,7 @@ macro_rules! pack_spec {
                 match bits & !$crate::value::PAYLOAD_MASK {
                     $( $imm_pack => ($imm_tag, 0), )*
                     $bool_pack => ($bool_tag | (bits & 1) << 8, 0),
-                    $( $h_pack => ($h_tag, unsafe { $crate::value::clone_bits::<$T>(bits) }), )*
+                    $( $h_pack => ($h_tag, $crate::value::handle_payload(unsafe { $crate::value::clone_bits::<$T>(bits) })), )*
                     _ => ($num_tag, bits),
                 }
             }
@@ -495,7 +575,7 @@ macro_rules! pack_spec {
             #[inline(always)]
             unsafe fn clone_handle(bits: u64) {
                 match bits & !$crate::value::PAYLOAD_MASK {
-                    $( $h_pack => ::std::mem::forget(unsafe {
+                    $( $h_pack => ::core::mem::forget(unsafe {
                         $crate::value::clone_word::<$T>(bits)
                     }), )*
                     _ => {}
@@ -514,11 +594,22 @@ macro_rules! pack_spec {
 }
 
 /// An 8-byte NaN-boxed value: a number's bits or a tagged immediate / handle (see [`PackSpec`]).
-/// It owns its handle: dropping the word releases it, cloning counts a reference.
+/// It owns its handle. Dropping the word releases it and cloning counts a
+/// reference. Preserve the value's thread restrictions even in packed form.
 #[repr(transparent)]
-pub struct Packed<P: PackSpec>(u64, PhantomData<fn() -> P>);
+pub struct Packed<P: PackSpec>(u64, PhantomData<P::Value>);
 
 impl<P: PackSpec> Packed<P> {
+    /// Decode words returned by the same live pack specification.
+    #[inline(always)]
+    unsafe fn decode(bits: u64, tag: u64, payload: u64) -> P::Value {
+        if P::is_native_handle(bits) {
+            from_handle_words(tag, payload)
+        } else {
+            from_words(tag, payload)
+        }
+    }
+
     /// The word `bits`, taking over the handle it holds.
     ///
     /// # Safety
@@ -552,11 +643,12 @@ impl<P: PackSpec> Packed<P> {
     /// The number held, if any (no handle is touched).
     #[inline(always)]
     pub fn as_num(&self) -> Option<f64> {
-        if P::is_tag(self.tag()) {
-            None
-        } else {
-            Some(f64::from_bits(self.0))
-        }
+        // num_word canonicalizes NaNs. valid_tags requires every immediate
+        // and handle to be above that boundary for either sign. A packed
+        // record can therefore check each coordinate with one comparison.
+        let number = (self.0 >> TAG_SHIFT) & 0x7fff <= CANON_NAN >> TAG_SHIFT;
+        debug_assert_eq!(number, !P::is_tag(self.tag()));
+        number.then(|| f64::from_bits(self.0))
     }
 
     /// The handle held under `tag`, borrowed (no refcount traffic).
@@ -583,7 +675,7 @@ impl<P: PackSpec> Packed<P> {
         // SAFETY: the words spell a valid value (see `PackSpec`) owning the cloned handle.
         unsafe {
             let (tag, payload) = P::clone_value_words(self.0);
-            from_words(tag, payload)
+            Self::decode(self.0, tag, payload)
         }
     }
 
@@ -592,9 +684,11 @@ impl<P: PackSpec> Packed<P> {
     #[inline(always)]
     pub fn into_value(self) -> P::Value {
         let this = ManuallyDrop::new(self);
-        let (tag, payload) = P::value_words(this.0);
         // SAFETY: as `unpack`; the payload's ownership moves out of `this`.
-        unsafe { from_words(tag, payload) }
+        unsafe {
+            let (tag, payload) = P::take_value_words(this.0);
+            Self::decode(this.0, tag, payload)
+        }
     }
 
     /// Whether this is the hole word.
@@ -611,17 +705,23 @@ impl<P: PackSpec> Packed<P> {
 
     /// The word `pack` would produce for `value`, leaving `value` the owner of its handle.
     #[inline(always)]
-    pub fn bits_of(value: &P::Value) -> u64 {
+    pub fn bits_of(value: &P::Value) -> u64
+    where
+        P: DirectPack,
+    {
         // SAFETY: `pack` moves the bitwise copy's handle into the word without a refcount
         // change, and `ManuallyDrop` keeps that duplicate from being released.
-        ManuallyDrop::new(Self::pack(unsafe { std::ptr::read(value) })).0
+        ManuallyDrop::new(Self::pack(unsafe { core::ptr::read(value) })).0
     }
 
     /// A `Value` view of this slot that borrows its handle rather than counting a reference.
     #[inline(always)]
     pub fn get(&self) -> PackedRef<'_, P> {
+        // SAFETY: this live slot owns its encoded representation.
+        let (tag, payload) = unsafe { P::value_words(self.0) };
+        // SAFETY: the live slot retains ownership for the view's lifetime.
         PackedRef(
-            ManuallyDrop::new(Packed::<P>(self.0, PhantomData).into_value()),
+            ManuallyDrop::new(unsafe { Self::decode(self.0, tag, payload) }),
             PhantomData,
         )
     }
@@ -656,7 +756,7 @@ impl<P: PackSpec> Drop for Packed<P> {
 /// See [`Packed::get`]. Cloning through the `Deref` counts a reference as usual.
 pub struct PackedRef<'a, P: PackSpec>(ManuallyDrop<P::Value>, PhantomData<&'a Packed<P>>);
 
-impl<P: PackSpec> std::ops::Deref for PackedRef<'_, P> {
+impl<P: PackSpec> core::ops::Deref for PackedRef<'_, P> {
     type Target = P::Value;
     #[inline(always)]
     fn deref(&self) -> &P::Value {
@@ -667,7 +767,14 @@ impl<P: PackSpec> std::ops::Deref for PackedRef<'_, P> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::rc::Rc;
+    use alloc::rc::Rc;
+    use alloc::string::{String, ToString};
+
+    // Exercise both the pointer-sized string and a padded handle. The
+    // latter keeps the union at offset 8 even on 32-bit x86 SysV.
+    #[derive(Clone, Debug)]
+    #[repr(C, align(8))]
+    struct Aligned(Rc<Vec<i32>>);
 
     #[derive(Clone, Debug, Default)]
     #[cfg_attr(target_pointer_width = "64", repr(u8))]
@@ -679,7 +786,7 @@ mod tests {
         Bool(bool) = 2,
         Num(f64) = 3,
         Str(Rc<String>) = 4,
-        Obj(Rc<Vec<i32>>) = 5,
+        Obj(Aligned) = 5,
     }
 
     unsafe impl VmValue for Toy {
@@ -700,7 +807,7 @@ mod tests {
             immediates: { Nil = 0 => T_NIL, Hole = 1 => T_HOLE },
             bool: Bool = 2 => T_BOOL,
             number: Num = 3,
-            handles: { Str(Rc<String>) = 4 => T_STR, Obj(Rc<Vec<i32>>) = 5 => T_OBJ },
+            handles: { Str(Rc<String>) = 4 => T_STR, Obj(Aligned) = 5 => T_OBJ },
         }
     }
 
@@ -711,7 +818,7 @@ mod tests {
             immediates: { Nil = 0 => T_NIL, Hole = 1 => T_HOLE },
             bool: Bool = 2 => T_BOOL,
             number: Num = 3,
-            handles: { Str(Rc<String>) = 4 => T_STR, Obj(Rc<Vec<i32>>) = 5 => T_OBJ },
+            handles: { Str(Rc<String>) = 4 => T_STR, Obj(Aligned) = 5 => T_OBJ },
             is_handle: |bits| { bits >> 48 == T_STR >> 48 || bits >> 48 == T_OBJ >> 48 },
         }
     }
@@ -724,7 +831,7 @@ mod tests {
             (Toy::Bool(x), Toy::Bool(y)) => x == y,
             (Toy::Num(x), Toy::Num(y)) => x.to_bits() == y.to_bits(),
             (Toy::Str(x), Toy::Str(y)) => Rc::ptr_eq(x, y),
-            (Toy::Obj(x), Toy::Obj(y)) => Rc::ptr_eq(x, y),
+            (Toy::Obj(x), Toy::Obj(y)) => Rc::ptr_eq(&x.0, &y.0),
             _ => false,
         }
     }
@@ -742,11 +849,11 @@ mod tests {
             Toy::Num(f64::NEG_INFINITY),
             Toy::Num(f64::MIN_POSITIVE),
             Toy::Str(s.clone()),
-            Toy::Obj(o.clone()),
+            Toy::Obj(Aligned(o.clone())),
         ]
     }
 
-    fn round_trips<S: PackSpec<Value = Toy>>() {
+    fn round_trips<S: DirectPack<Value = Toy>>() {
         let s = Rc::new("s".to_string());
         let o = Rc::new(vec![1, 2]);
         assert_eq!(std::mem::size_of::<Packed<S>>(), 8);
@@ -780,16 +887,27 @@ mod tests {
         assert_eq!(P::pack(Toy::Bool(true)).bits(), T_BOOL | 1);
         assert_eq!(P::pack(Toy::Bool(false)).bits(), T_BOOL);
         let o = Rc::new(vec![]);
-        let p = P::pack(Toy::Obj(o.clone()));
+        let p = P::pack(Toy::Obj(Aligned(o.clone())));
         assert_eq!(p.tag(), T_OBJ);
-        let word = unsafe { std::mem::transmute_copy::<Rc<Vec<i32>>, usize>(&o) } as u64;
+        let word = unsafe { std::mem::transmute_copy::<Rc<Vec<i32>>, *mut ()>(&o) }.addr() as u64;
         assert_eq!(p.payload(), word);
         assert!(p.holds_word(T_OBJ, word));
         assert!(!p.holds_word(T_STR, word));
-        let h = unsafe { p.handle::<Rc<Vec<i32>>>(T_OBJ) }.unwrap();
-        assert!(Rc::ptr_eq(&h, &o));
+        let h = unsafe { p.handle::<Aligned>(T_OBJ) }.unwrap();
+        assert!(Rc::ptr_eq(&h.0, &o));
         assert!(unsafe { p.handle::<Rc<String>>(T_STR) }.is_none());
         assert_eq!(Rc::strong_count(&o), 2);
+    }
+
+    #[test]
+    fn packed_number_cutoff_covers_both_signs() {
+        for high in 0..=u16::MAX {
+            for low in [0, PAYLOAD_MASK] {
+                let n = f64::from_bits((u64::from(high) << TAG_SHIFT) | low);
+                let word = P::pack(Toy::Num(n));
+                assert_eq!(word.as_num().map(f64::to_bits), Some(num_word(n)));
+            }
+        }
     }
 
     #[test]
@@ -850,7 +968,7 @@ mod tests {
     #[test]
     fn word_helpers() {
         let s = Rc::new("w".to_string());
-        let v: Toy = unsafe { from_words(4, into_word(s.clone())) };
+        let v: Toy = unsafe { from_handle_words(4, handle_payload(into_word(s.clone()))) };
         assert!(matches!(&v, Toy::Str(x) if Rc::ptr_eq(x, &s)));
         let b: Toy = unsafe { from_words(2 | 1 << 8, 0) };
         assert!(matches!(b, Toy::Bool(true)));

@@ -685,8 +685,17 @@ fn check(f: &Function, args: &[u64]) {
         );
     }
 
-    let mut opt = f.clone();
-    crate::opt::optimize(&mut opt);
+    use crate::opt::{optimize_with_level, OptLevel};
+    let optimized = |level| {
+        let mut opt = f.clone();
+        optimize_with_level(&mut opt, level);
+        crate::verify::verify(&opt).unwrap_or_else(|e| panic!("{level:?} {e}\n{opt}"));
+        opt
+    };
+    let opt = optimized(OptLevel::Balanced);
+    let fast = optimized(OptLevel::Fast);
+    let size = optimized(OptLevel::Size);
+    let speed = optimized(OptLevel::Speed);
     let mut baseline = config();
     baseline.features = Features {
         popcnt: true,
@@ -696,7 +705,10 @@ fn check(f: &Function, args: &[u64]) {
     let host = config();
     for (label, func, cfg) in [
         ("unoptimized", f, &host),
-        ("optimized", &opt, &host),
+        ("balanced", &opt, &host),
+        ("fast", &fast, &host),
+        ("size", &size, &host),
+        ("speed", &speed, &host),
         ("baseline ISA", &opt, &baseline),
     ] {
         let mut mem = seed_mem.clone();

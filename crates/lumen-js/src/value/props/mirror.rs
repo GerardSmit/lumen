@@ -71,19 +71,19 @@ impl Props {
         self.mirror_sync(n, slot, false); // freshly appended: never a pre-existing hole
     }
 
-    /// One-load dense element read: `Some(f)` is the element's Num value; `None` means the
-    /// mirror can't answer (off, out of range, or a hole) — fall back to the classic path,
-    /// which is always correct.
-    #[inline]
-    pub(crate) fn mirror_get(&self, n: u32) -> Option<f64> {
-        if self.elems.mirror_flags() & MIRROR_OK == 0 {
-            return None;
+    /// Own plain value in packed or classic storage. Accessors, holes
+    /// and sparse properties take the ordinary property path.
+    #[inline(always)]
+    pub(crate) fn read_index(&self, n: u32) -> Option<Value> {
+        use lumen_vm::table::dense::DenseRead;
+        match self.elems.read(n as usize)? {
+            DenseRead::Packed(word) => Some(word.unpack()),
+            DenseRead::Number(x) => Some(Value::Num(x)),
+            DenseRead::Slot(slot) => {
+                let p = &self.entries[slot as usize];
+                (!p.accessor()).then(|| p.value())
+            }
         }
-        let f = *self.elems.mirror_get(n as usize)?;
-        if f.to_bits() == MIRROR_HOLE {
-            return None;
-        }
-        Some(f)
     }
 
     /// Overwrite dense element `n`'s value keeping the mirror coherent. `Err` hands the value

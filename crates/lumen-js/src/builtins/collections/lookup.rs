@@ -1,5 +1,5 @@
 //! Borrowed collection reads behind the native Map/Set lookup methods.
-use crate::builtins::collection_data::{CollectionData, CollectionKind};
+use crate::builtins::collection_data::CollectionKind;
 use crate::interpreter::Interp;
 use crate::value::Gc;
 use crate::value::Value;
@@ -8,34 +8,14 @@ pub(crate) const MAP_GET: u8 = 13;
 pub(crate) const MAP_HAS: u8 = 14;
 pub(crate) const SET_HAS: u8 = 15;
 
-fn data<'a>(
-    i: &'a Interp,
-    this: &Value,
-    kind: CollectionKind,
-) -> Result<&'a CollectionData, Value> {
-    let err = || i.make_error("TypeError", "method called on an incompatible receiver");
-    let object = this.as_obj().ok_or_else(err)?;
-    let data = i
-        .map_data
-        .get(&(Gc::as_ptr(object) as usize))
-        .ok_or_else(err)?;
-    if data.kind() != kind {
-        return Err(err());
+pub(super) fn read(i: &Interp, this: &Value, key: &Value, id: u8) -> Option<Value> {
+    let object = this.as_obj()?;
+    let entries = i.map_data.get(&(Gc::as_ptr(object) as usize))?;
+    let kind = if id == SET_HAS { CollectionKind::Set } else { CollectionKind::Map };
+    if entries.kind() != kind {
+        return None;
     }
-    Ok(data)
-}
-
-fn read(i: &Interp, this: &Value, key: &Value, id: u8) -> Result<Value, Value> {
-    let entries = data(
-        i,
-        this,
-        if id == SET_HAS {
-            CollectionKind::Set
-        } else {
-            CollectionKind::Map
-        },
-    )?;
-    Ok(if id == MAP_GET {
+    Some(if id == MAP_GET {
         entries.lookup(key).unwrap_or(Value::Undefined)
     } else {
         Value::Bool(entries.contains(key))
@@ -43,15 +23,15 @@ fn read(i: &Interp, this: &Value, key: &Value, id: u8) -> Result<Value, Value> {
 }
 
 pub(super) fn map_get(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
-    read(i, &this, args.first().unwrap_or(&Value::Undefined), MAP_GET)
+    read(i, &this, args.first().unwrap_or(&Value::Undefined), MAP_GET).ok_or_else(|| super::incompatible(i))
 }
 
 pub(super) fn map_has(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
-    read(i, &this, args.first().unwrap_or(&Value::Undefined), MAP_HAS)
+    read(i, &this, args.first().unwrap_or(&Value::Undefined), MAP_HAS).ok_or_else(|| super::incompatible(i))
 }
 
 pub(super) fn set_has(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
-    read(i, &this, args.first().unwrap_or(&Value::Undefined), SET_HAS)
+    read(i, &this, args.first().unwrap_or(&Value::Undefined), SET_HAS).ok_or_else(|| super::incompatible(i))
 }
 
 #[cfg(test)]

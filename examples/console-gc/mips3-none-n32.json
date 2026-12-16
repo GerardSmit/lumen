@@ -1,0 +1,18 @@
+{
+  "llvm-target": "mips64-unknown-none-gnuabin32",
+  "arch": "mips64",
+  "cpu": "mips3",
+  "abi": "abin32",
+  "llvm-abiname": "n32",
+  "features": "+mips3,-ptr64,+noabicalls,+soft-float",
+  "llvm-args": ["-mno-check-zero-division"],
+  "data-layout": "E-m:e-p:32:32-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128",
+  "target-pointer-width": 32,
+  "target-endian": "big",
+  "max-atomic-width": 0,
+  "os": "none",
+  "relocation-model": "static",
+  "panic-strategy": "abort",
+  "linker-flavor": "gnu-lld",
+  "linker": "rust-lld"
+}

@@ -10,7 +10,7 @@ use crate::bytecode::insn::{a_of, b_of, c_of, Insn};
 use crate::bytecode::step;
 use crate::bytecode::lang::{Callee, ExtCtx, ExtFlow, IterStep, NativeRet, VmError};
 use crate::bytecode::op::{ArithOp, Aux, CmpOp, Op};
-use crate::bytecode::run::{finish_native, math, native, pop_return, suspend_values};
+use crate::bytecode::run::{builtin, finish_native, native, pop_return, suspend_values};
 use crate::bytecode::thread::{call_at, Thread};
 use crate::bytecode::{Closure, Lang, Proto};
 use crate::exec::{STATUS_OK, STATUS_THROW};
@@ -309,6 +309,24 @@ pub(super) unsafe extern "C" fn h_move<L: Lang>(f: *mut Frame<L>, dst: u32, src:
     STATUS_OK
 }
 
+/// Handler changes cannot call the language, move the register stack or
+/// throw. Only the handler vector itself may grow. The native caller has
+/// already decoded the catch target and the frame-relative exception slot.
+pub(super) unsafe extern "C" fn h_push_handler<L: Lang>(th: *mut Thread<L>, target: u32, reg: u32) {
+    // SAFETY: the active VM frame is the native caller's frame.
+    let th = &mut *th;
+    let (base, _) = window(th);
+    step::push_handler(th, target as usize, base + reg as usize);
+}
+
+pub(super) unsafe extern "C" fn h_pop_handler<L: Lang>(th: *mut Thread<L>) {
+    // SAFETY: the active frame owns the innermost handlers.
+    step::pop_handler(&mut *th);
+}
+
+pub(super) type HPushHandler<L> = unsafe extern "C" fn(*mut Thread<L>, u32, u32);
+pub(super) type HPopHandler<L> = unsafe extern "C" fn(*mut Thread<L>);
+
 /// Run the op at `pc` with the interpreter's semantics (ops native code leaves to the language:
 /// tables, globals, cells, closures, generic arithmetic and comparisons, handlers, boxed moves).
 pub(super) unsafe extern "C" fn h_op<L: Lang>(f: *mut Frame<L>, pc: u32) -> u32 {
@@ -508,6 +526,23 @@ pub(super) unsafe extern "C" fn h_truthy<L: Lang>(f: *mut Frame<L>, pc: u32, r: 
     }
 }
 
+/// Attempt a fixed-arity self call in a bounded numeric expression.
+/// Only a hit consumes the call window. All missed guards, polls and
+/// depth checks fall through to ordinary native entry at the same pc.
+pub(super) unsafe extern "C" fn h_self_call<L: Lang>(f: *mut Frame<L>, pc: u32) -> u32 {
+    let (lang, th) = parts(f);
+    let p = proto(f);
+    let w = p.code[pc as usize];
+    let func = window(th).0 + a_of(w);
+    let cl = match L::callee(&th.stack[func]) {
+        Callee::Closure(c) if std::ptr::eq(&*c.proto, p) => c as *const Closure<L>,
+        _ => return 0,
+    };
+    // SAFETY: translation checked the Call's arity and synchronized its
+    // arguments. The live function slot owns cl until direct_leaf succeeds.
+    crate::bytecode::run::direct_leaf(lang, th, cl, func, b_of(w) - 1) as u32
+}
+
 /// The `Call` at `pc`: the callee runs to completion (a bytecode callee in a nested dispatch
 /// loop, its native code if it has some), results placed as the interpreter places them. On a
 /// coroutine thread only natives run here, and only from the coroutine's own loop: a native
@@ -524,9 +559,9 @@ pub(super) unsafe extern "C" fn h_call<L: Lang>(f: *mut Frame<L>, pc: u32) -> u3
     if L::INLINE_CALLS {
         p.note_call(pc as usize, (nargs != 0).then(|| &th.stack[func + 1]));
     }
-    if L::MATH
+    if (L::MATH || L::NATIVE_LEAVES)
         && !matches!(L::callee(&th.stack[func]), Callee::Closure(_))
-        && math(lang, th, p, pc as usize, func, nargs, want)
+        && builtin(lang, th, p, pc as usize, func, nargs, want)
     {
         return STATUS_OK;
     }

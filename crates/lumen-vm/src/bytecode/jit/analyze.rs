@@ -5,7 +5,7 @@
 
 use super::{ExtJit, Int32Op, JitSpec};
 use crate::bytecode::insn::Insn;
-use crate::bytecode::op::{flags, Op, RegType, CAPTURE_REG};
+use crate::bytecode::op::{flags, ArithOp, Op, RegType, CAPTURE_REG};
 use crate::bytecode::{Lang, Proto};
 use crate::value::VmValue;
 
@@ -174,6 +174,15 @@ pub(crate) fn arith_numeric<L: Lang>(p: &Proto<L>, spec: &JitSpec, insn: &Insn, 
     }
 }
 
+/// A numeric fast path with a language helper on a tag miss. Only needed
+/// for an unknown operand. The caller has already checked `arith_numeric`.
+pub(super) fn split_numeric<L: Lang>(spec: &JitSpec, i: &Insn, kinds: &[Kind]) -> bool {
+    let Some(op) = i.op() else { return false };
+    ArithOp::of(op).is_some_and(|op| spec.is_ieee(op))
+        && (kinds[i.b()] == Kind::Boxed || (!is_k(op) && kinds[i.c()] == Kind::Boxed))
+        && L::jit_helper(op)
+}
+
 /// Arithmetic pcs whose register operands all hold integers in `regs` (the frame's values when
 /// the compile starts) or that say so themselves: they speculate on integers rather than numbers
 /// from the start.
@@ -252,6 +261,14 @@ pub(crate) fn cmp_unboxed(spec: &JitSpec, insn: &Insn, kinds: &[Kind]) -> bool {
     (x == y || spec.num_ints) && matches!(x, Kind::Num | Kind::Int) && matches!(y, Kind::Num | Kind::Int)
 }
 
+/// The span of all backedges to one OSR entry. Computed while the
+/// decoded control-flow edges are available and reused by translation.
+pub(crate) struct LoopHeader {
+    pub pc: usize,
+    pub back: usize,
+    pub exits: bool,
+}
+
 pub(crate) struct Analysis {
     /// Every instruction, in order.
     pub insns: Vec<(usize, Insn)>,
@@ -261,8 +278,10 @@ pub(crate) struct Analysis {
     pub reachable: Vec<bool>,
     /// Starts a basic block.
     pub leader: Vec<bool>,
+    /// Entry hints for native layout. Empty without JIT branch feedback.
+    pub(super) incoming: Vec<super::profile::Incoming>,
     /// Loop headers (OSR entries), by pc.
-    pub headers: Vec<usize>,
+    pub headers: Vec<LoopHeader>,
     /// Registers live before each instruction (interpreter semantics).
     pub live_in: Vec<RegSet>,
     /// Unboxed kinds before each instruction (`[Num, Int, Bool]`): of its live registers, or of
@@ -494,40 +513,6 @@ pub(super) fn flow<L: Lang>(p: &Proto<L>, pc: usize, insn: &Insn) -> (Vec<usize>
     (succ, exits)
 }
 
-/// Whether every iteration of the loop headed at `h` passes an instruction where native code
-/// exits (straight-line from the header: no branch before it skips it within the loop).
-pub(crate) fn exits_each_iteration<L: Lang>(p: &Proto<L>, an: &Analysis, h: usize) -> bool {
-    let Some(back) = an
-        .insns
-        .iter()
-        .filter(|(pc, i)| i.op().is_some_and(|op| op.has(flags::BACK)) && i.target(*pc) == Some(h))
-        .map(|(pc, _)| *pc)
-        .max()
-    else {
-        return false;
-    };
-    for (pc, i) in an.insns.iter().filter(|(pc, _)| (h..=back).contains(pc)) {
-        let (succ, exits) = flow(p, *pc, i);
-        if exits {
-            return true;
-        }
-        let next = pc + i.len as usize;
-        if succ.iter().any(|&s| s != next && s > *pc && s <= back) {
-            return false;
-        }
-    }
-    false
-}
-
-/// The last backedge to loop header `h`.
-pub(crate) fn loop_back(an: &Analysis, h: usize) -> Option<usize> {
-    an.insns
-        .iter()
-        .filter(|(pc, i)| i.op().is_some_and(|op| op.has(flags::BACK)) && i.target(*pc) == Some(h))
-        .map(|(pc, _)| *pc)
-        .max()
-}
-
 /// Registers an instruction reads and those it surely overwrites (interpreter semantics, with
 /// unknowns read rather than written).
 fn use_kill<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> (RegSet, RegSet) {
@@ -668,7 +653,7 @@ fn op_use_kill<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> (RegSet, RegSet)
             u.insert(a);
             u.insert((insn.aux & 0xff) as usize);
         }
-        Op::Call | Op::TailCall => {
+        Op::Call | Op::CallWide | Op::TailCall => {
             if L::CALL_RECEIVER && a > 0 {
                 u.insert(a - 1);
             }
@@ -677,7 +662,7 @@ fn op_use_kill<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> (RegSet, RegSet)
             } else {
                 u.range(a, a + b);
             }
-            if op == Op::Call && c > 0 {
+            if op != Op::TailCall && c > 0 {
                 k.range(a, a + c - 1);
             }
         }
@@ -785,10 +770,7 @@ fn writes<L: Lang>(
     insn: &Insn,
     spec: &JitSpec,
     kinds: &[Kind],
-    widen: &[u32],
-    ints: &[u32],
-    nums: &[u32],
-    speculate: bool,
+    assume: &Assume<'_, L::Value>,
     live_out: &RegSet,
     out: &mut Vec<(usize, Kind)>,
 ) {
@@ -889,6 +871,8 @@ fn writes<L: Lang>(
         return;
     };
     let (a, b, c) = (insn.a(), insn.b(), insn.c());
+    let (widen, ints, nums) = (&*assume.widen_pcs, assume.int_pcs, assume.num_pcs);
+    let speculate = assume.speculate;
     let widened = widen.binary_search(&(pc as u32)).is_ok();
     let int_fb = ints.binary_search(&(pc as u32)).is_ok();
     let num_fb = nums.binary_search(&(pc as u32)).is_ok();
@@ -940,7 +924,16 @@ fn writes<L: Lang>(
             let k = if arith_int(p, spec, insn, kinds, widened, int_fb, num_fb) {
                 Kind::Int
             } else if arith_numeric(p, spec, insn, kinds, widened, speculate, int_fb) {
-                Kind::Num
+                // A direct return must box the value anyway. Let an AOT
+                // callee return other types without losing its native entry
+                // on a polymorphic call site. Keep intermediate values in SSA.
+                if assume.aot && split_numeric::<L>(spec, insn, kinds)
+                    && p.insn(pc + insn.len as usize).is_some_and(|r| r.op() == Some(Op::Return) && r.a() == a && r.b() == 2)
+                {
+                    Kind::Boxed
+                } else {
+                    Kind::Num
+                }
             } else {
                 Kind::Boxed
             };
@@ -953,7 +946,7 @@ fn writes<L: Lang>(
             let unboxed = cmp_unboxed(spec, insn, kinds) && !widened;
             out.push((a, if unboxed { Kind::Bool } else { Kind::Boxed }));
         }
-        Op::Call => {
+        Op::Call | Op::CallWide => {
             if c == 0 {
                 boxed_range(out, a, n);
             } else {
@@ -987,13 +980,72 @@ fn writes<L: Lang>(
     }
 }
 
+/// A literal outside both numeric representations will immediately fail a
+/// numeric guard. Prefer the normal language operation at its consumers,
+/// including a chain of additions (commonly concatenation). This is only
+/// a prediction: the generic path accepts numbers and rechecks both inputs.
+/// Use the forward edges and register kills already computed for liveness.
+/// Take the union at a join, since either incoming value can fail the guard.
+/// No fixpoint or extra per-instruction storage is needed for a prediction.
+fn predict_boxed_arithmetic<L: Lang>(
+    p: &Proto<L>,
+    spec: &JitSpec,
+    insns: &[(usize, Insn)],
+    flows: &[(Vec<usize>, bool)],
+    at: &[u32],
+    use_kills: &[(RegSet, RegSet)],
+    pending: &mut [RegSet],
+    widen: &mut Vec<u32>,
+) {
+    let old = widen.len();
+    let literal = |k: usize| L::num(&p.consts[k]).is_none() && int_const::<L>(spec, &p.consts[k]).is_none();
+    for (k, &(pc, i)) in insns.iter().enumerate() {
+        let mut boxed = std::mem::take(&mut pending[k]);
+        let predict = match i.op() {
+            Some(Op::LoadK) => literal(i.du()),
+            Some(Op::LoadKX) => literal(i.aux as usize),
+            Some(Op::Move) => boxed.contains(i.b()),
+            // Even when a comparison runs through a language helper and
+            // leaves a boxed result, it typically produces a boolean.
+            Some(Op::LoadBool | Op::Not | Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Concat) => true,
+            Some(op) if op == Op::Neg || ArithOp::of(op).is_some() => {
+                let rhs = op != Op::Neg && if is_k(op) { literal(i.c()) } else { boxed.contains(i.c()) };
+                let generic = boxed.contains(i.b()) || rhs;
+                if generic {
+                    widen.push(pc as u32);
+                }
+                generic && matches!(op, Op::Add | Op::AddK)
+            }
+            _ => false,
+        };
+        boxed = boxed.minus(&use_kills[k].1);
+        if predict {
+            boxed.insert(i.a());
+        }
+        if boxed != RegSet::default() && !flows[k].1 {
+            for &succ in &flows[k].0 {
+                if succ > pc {
+                    let slot = &mut pending[at[succ] as usize];
+                    *slot = slot.union(&boxed);
+                }
+            }
+        }
+    }
+    // Both sequences are already in pc order. Only a recompile can have both.
+    if old != 0 && widen.len() > old {
+        widen.sort_unstable();
+        widen.dedup();
+    }
+}
+
 /// Entry assumptions: the registers' current values for those live at the entry that asked
 /// (`header`, or pc 0), parameters by their current values, other registers live at pc 0 boxed
 /// (nil), and `widen_regs` boxed.
 pub(crate) struct Assume<'a, V> {
     pub regs: &'a [V],
     pub header: Option<usize>,
-    pub widen_pcs: &'a [u32],
+    /// Dynamic guard failures, extended with local arithmetic predictions.
+    pub widen_pcs: &'a mut Vec<u32>,
     /// Pcs that speculate on integers (sorted).
     pub int_pcs: &'a [u32],
     /// Pcs whose integers compute as numbers (sorted; `JitSpec::num_ints`).
@@ -1005,9 +1057,11 @@ pub(crate) struct Assume<'a, V> {
     pub hole_regs: RegSet,
     /// Guard operands of unknown kinds as numbers (`arith_numeric`).
     pub speculate: bool,
+    /// An image has no interpreter feedback and cannot widen by recompiling.
+    pub aot: bool,
 }
 
-pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: &Assume<'_, L::Value>) -> Result<Analysis, String> {
+pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: Assume<'_, L::Value>) -> Result<Analysis, String> {
     let n = p.max_stack as usize;
     let mut insns: Vec<(usize, Insn)> = p.insns().collect();
     // Remember each `NewClosure`'s pc for its capture words (see `insn_pc_after`).
@@ -1038,14 +1092,11 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: &Assume<'_,
         }
     }
 
-    let mut headers: Vec<usize> = insns
-        .iter()
-        .filter(|(_, i)| i.op().is_some_and(|op| op.has(flags::BACK)))
-        .filter_map(|(pc, i)| i.target(*pc))
-        .collect();
-    headers.sort_unstable();
-    headers.dedup();
-
+    let mut headers = Vec::new();
+    let mut catches = Vec::new();
+    use super::profile::Incoming;
+    let profile = L::BRANCH_FEEDBACK && !assume.aot && p.jit.fb.get().is_some();
+    let mut incoming = if profile { vec![Incoming::None; count] } else { Vec::new() };
     let mut leader = vec![false; count];
     if count > 0 {
         leader[0] = true;
@@ -1053,8 +1104,26 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: &Assume<'_,
     for (k, (pc, i)) in insns.iter().enumerate() {
         let next = pc + i.len as usize;
         let (succ, exits) = &flows[k];
+        if profile {
+            Incoming::observe(&mut incoming, &p.jit, *pc, *i, &at, succ);
+        }
+        let target = i.target(*pc);
+        if i.op() == Some(Op::PushHandler) {
+            let catch = target.and_then(|t| at.get(t)).copied().unwrap_or(u32::MAX) as usize;
+            if catch >= count {
+                return Err(format!("invalid catch target at {pc}"));
+            }
+            if catches.is_empty() {
+                catches.resize(count, false);
+            }
+            catches[catch] = true;
+        } else if i.op().is_some_and(|op| op.has(flags::BACK)) {
+            if let Some(head) = target {
+                headers.push(LoopHeader { pc: head, back: *pc, exits: false });
+            }
+        }
         // A jump to the next instruction still ends its block.
-        let ends = *exits || succ.len() != 1 || succ.first() != Some(&next) || i.target(*pc).is_some();
+        let ends = *exits || succ.len() != 1 || succ.first() != Some(&next) || target.is_some();
         for &s in succ {
             if s != next || ends {
                 leader[at[s] as usize] = true;
@@ -1064,13 +1133,37 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: &Assume<'_,
             leader[at[next] as usize] = true;
         }
     }
-    for &h in &headers {
-        leader[at[h] as usize] = true;
+    if let Some(first) = incoming.first_mut() {
+        *first = Incoming::Normal;
+    }
+    // Keep the last backedge to each header. A straight-line exit at
+    // every iteration makes OSR pointless. A branch that could bypass
+    // that exit means the loop remains eligible.
+    headers.sort_unstable_by_key(|h| (h.pc, std::cmp::Reverse(h.back)));
+    headers.dedup_by_key(|h| h.pc);
+    for h in &mut headers {
+        let k = at[h.pc] as usize;
+        for j in k..=at[h.back] as usize {
+            let (succ, exits) = &flows[j];
+            if *exits {
+                h.exits = true;
+                break;
+            }
+            let (pc, i) = &insns[j];
+            let next = *pc + i.len as usize;
+            if succ.iter().any(|&s| s != next && s > *pc && s <= h.back) {
+                break;
+            }
+        }
+        leader[k] = true;
+        if profile {
+            incoming[k] = Incoming::Normal;
+        }
     }
 
     // Native reachability from the entries.
     let mut reachable = vec![false; count];
-    let mut work: Vec<usize> = std::iter::once(0).chain(headers.iter().map(|&h| at[h] as usize)).collect();
+    let mut work: Vec<usize> = std::iter::once(0).chain(headers.iter().map(|h| at[h.pc] as usize)).collect();
     while let Some(k) = work.pop() {
         if k >= count || reachable[k] {
             continue;
@@ -1083,34 +1176,41 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: &Assume<'_,
     }
 
     // Liveness (interpreter semantics). A throw anywhere may continue at a catch pc.
-    let catches: Vec<usize> = insns
-        .iter()
-        .filter(|(_, i)| i.op() == Some(Op::PushHandler))
-        .filter_map(|(pc, i)| i.target(*pc))
-        .collect();
+    // A catch contributes to every possible throw. Its live set can
+    // only grow, so accumulate each change once instead of scanning
+    // every handler at every throwing instruction. A function without
+    // handlers allocates no bitmap.
+    let mut catch_live = RegSet::default();
     let uk: Vec<(RegSet, RegSet)> = insns.iter().map(|(_, i)| use_kill(p, i, n)).collect();
     let mut live_in = vec![RegSet::default(); count];
-    let live_out_of = |k: usize, live_in: &[RegSet]| {
+    if assume.speculate || !assume.int_pcs.is_empty() {
+        // Forward propagation consumes each pending set, leaving this
+        // buffer empty for the backwards liveness calculation.
+        predict_boxed_arithmetic(p, spec, &insns, &flows, &at, &uk, &mut live_in, assume.widen_pcs);
+        debug_assert!(live_in.iter().all(|s| *s == RegSet::default()));
+    }
+    let live_out_of = |k: usize, live_in: &[RegSet], catch_live: &RegSet| {
         let mut out = RegSet::default();
         for &s in &flows[k].0 {
             out = out.union(&live_in[at[s] as usize]);
         }
         let i = &insns[k].1;
         if !catches.is_empty() && i.op().is_none_or(|op| op.has(flags::SLOW) || op.has(flags::CALL)) {
-            for &c in &catches {
-                out = out.union(&live_in[at[c] as usize]);
-            }
+            out = out.union(catch_live);
         }
         out
     };
     loop {
         let mut changed = false;
         for k in (0..count).rev() {
-            let out = live_out_of(k, &live_in);
+            let out = live_out_of(k, &live_in, &catch_live);
             let (u, kill) = &uk[k];
             let inn = u.union(&out.minus(kill));
             if inn != live_in[k] {
                 live_in[k] = inn;
+                if !catches.is_empty() && catches[k] {
+                    catch_live = catch_live.union(&inn);
+                }
                 changed = true;
             }
         }
@@ -1118,7 +1218,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: &Assume<'_,
             break;
         }
     }
-    let live_out: Vec<RegSet> = (0..count).map(|k| live_out_of(k, &live_in)).collect();
+    let live_out: Vec<RegSet> = (0..count).map(|k| live_out_of(k, &live_in, &catch_live)).collect();
 
     // Values: each register write, and each register live at an entry. Values that meet where
     // their register is live form a web; each web gets one kind.
@@ -1131,7 +1231,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: &Assume<'_,
         }
         let (pc, i) = &insns[k];
         w.clear();
-        writes(p, *pc, i, spec, &all_boxed, assume.widen_pcs, assume.int_pcs, assume.num_pcs, assume.speculate, &live_out[k], &mut w);
+        writes(p, *pc, i, spec, &all_boxed, &assume, &live_out[k], &mut w);
         for &(r, _) in &w {
             if r < n {
                 defs[k].insert(r);
@@ -1142,7 +1242,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: &Assume<'_,
     for k in 0..count {
         def_base[k + 1] = def_base[k] + defs[k].count();
     }
-    let entry_ks: Vec<usize> = std::iter::once(0).chain(headers.iter().map(|&h| at[h] as usize)).collect();
+    let entry_ks: Vec<usize> = std::iter::once(0).chain(headers.iter().map(|h| at[h.pc] as usize)).collect();
     let mut entry_base = Vec::with_capacity(entry_ks.len());
     let mut next_id = def_base[count];
     for &ek in &entry_ks {
@@ -1318,7 +1418,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: &Assume<'_,
                 kv[r as usize] = kw[id as usize];
             }
             w.clear();
-            writes(p, *pc, i, spec, &kv, assume.widen_pcs, assume.int_pcs, assume.num_pcs, assume.speculate, &live_out[k], &mut w);
+            writes(p, *pc, i, spec, &kv, &assume, &live_out[k], &mut w);
             for &(r, kind) in &w {
                 if r < n && defs[k].contains(r) {
                     let id = droot[k][rank(&defs[k], r) as usize] as usize;
@@ -1524,19 +1624,18 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: &Assume<'_,
     // unboxed later (at pc 0, only those written unboxed inside a loop; others release at the
     // write).
     let unboxed_any = var_kinds[0].union(&var_kinds[1]).union(&var_kinds[2]);
-    let mut loops: Vec<(usize, usize)> = Vec::new();
-    for (pc, i) in &insns {
-        if i.op().is_some_and(|op| op.has(flags::BACK)) {
-            if let Some(t) = i.target(*pc) {
-                loops.push((t, *pc));
-            }
-        }
-    }
+    // The spans are sorted by start. Visit their union once, including
+    // the backedge instruction, even when loops overlap or nest.
     let mut loop_unboxed = RegSet::default();
-    for (k, (pc, _)) in insns.iter().enumerate() {
-        if loops.iter().any(|&(h, e)| h <= *pc && *pc <= e) {
-            let u = kdef[k][0].union(&kdef[k][1]).union(&kdef[k][2]);
-            loop_unboxed = loop_unboxed.union(&u);
+    let mut covered = 0;
+    for h in &headers {
+        let start = covered.max(at[h.pc] as usize);
+        let end = at[h.back] as usize + 1;
+        if start < end {
+            for def in &kdef[start..end] {
+                loop_unboxed = loop_unboxed.union(&def[0]).union(&def[1]).union(&def[2]);
+            }
+            covered = end;
         }
     }
     let mut entry_drop = Vec::with_capacity(entry_ks.len());
@@ -1599,6 +1698,7 @@ pub(crate) fn analyze<L: Lang>(p: &Proto<L>, spec: &JitSpec, assume: &Assume<'_,
         at,
         reachable,
         leader,
+        incoming,
         headers,
         live_in,
         kin,

@@ -313,11 +313,40 @@ impl Interp {
     /// Compiles the file at `path` to a bytecode image (AOT-BC); the module runs under the
     /// path's absolute form, as [`Interp::run_file`] runs it.
     pub fn compile_image(&mut self, path: &str) -> Result<Vec<u8>, String> {
+        let (filename, code) = self.compile_file_code(path)?;
+        crate::image::encode(self, &code, &filename)
+    }
+
+    fn compile_file_code(&mut self, path: &str) -> Result<(String, Rc<crate::bytecode::Code>), String> {
         let bytes = self.platform.borrow_mut().read_file(path).map_err(|e| format!("{path}: {e}"))?;
         let src = self.decode_source(&bytes, path).map_err(|e| self.exc_message(&e))?;
         let filename = self.platform.borrow_mut().canonicalize(path);
         let code = self.compile_source(&src, &filename).map_err(|e| self.format_exception(&e))?;
-        crate::image::encode(self, &code, &filename)
+        Ok((filename, code))
+    }
+
+    /// Translate the module and nested code objects, without running imports.
+    pub fn compile_llvm(&mut self, path: &str, compiler: &mut lumen_vm::bytecode::jit::llvm::Compiler) -> Result<(), String> {
+        use crate::shared::CodeSlot;
+        let (_, module) = self.compile_file_code(path)?;
+        let mut pending = vec![module];
+        while let Some(code) = pending.pop() {
+            if let Some(p) = CodeSlot::proto(&code) {
+                compiler.add_with_fields(self, p, 0..usize::from(p.nparams), 0, |i, fields| {
+                    fields.keyed(i, |k| p.consts.get(k)?.as_str())
+                })?;
+            } else {
+                compiler.skipped.push((code.qualname.to_string(), CodeSlot::why(&code)));
+            }
+            for value in code.consts.iter().rev() {
+                if let Value::Obj(o) = value {
+                    if let Kind::Code(child) = &o.kind {
+                        pending.push(child.clone());
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn run_main_code(&mut self, filename: &str, code: impl FnOnce(&mut Self) -> R<Rc<crate::bytecode::Code>>) -> i32 {

@@ -7,8 +7,12 @@ Start with the [top-level README](../README.md).
 
 - [architecture.md](architecture.md): crate map, what is shared and what is per language, how a
   value, string, table and call flow through the core, how a language is added.
+- [Shared IR optimization](ir-optimizer.md) covers optimization levels, pass statistics and memory contracts.
+- [Comparing JavaScript execution modes](js-benchmark.md) covers interpreter and native image measurements against QuickJS-ng.
 - [lumen-vm.md](lumen-vm.md): the shared VM core in full (heap, collector, values, strings,
   tables, exec, bytecode, JIT, performance gate).
+- [Console garbage collection](console-gc.md) covers small heaps, native LLVM roots,
+  allocation limits and the CPU tests for consoles and handhelds.
 - [roadmap.md](roadmap.md): what is next, by language.
 
 ## Guides
@@ -42,6 +46,7 @@ JIT, [lumen-vm.md](lumen-vm.md)); read them as design background.
 - [async-design.md](async-design.md): async functions without promise plumbing.
 - [sync-callbacks.md](sync-callbacks.md): sync non-escaping callbacks.
 - [aot.md](aot.md): ahead-of-time compilation and native images.
+- [LLVM](llvm.md) covers bitcode, native libraries and cross-target C functions.
 - [performance-roadmap.md](performance-roadmap.md): JS against node (a dated snapshot).
 
 ## Runtime and host APIs

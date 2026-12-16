@@ -18,7 +18,10 @@
 //! end:
 //! ```
 //!
-//! `map` is the running example.
+//! For a small arithmetic expression over numeric arguments, a prepared
+//! callback can walk packed storage directly using the shared VM's numeric
+//! evaluator. In that case the compiler leaves the ordinary method call
+//! intact. The method lookup and all runtime guards still apply.
 //!
 //! ## The guard ([`Op::ArrayCbGuard`], evaluated once, after the arguments)
 //! The fast path runs only when the receiver is an ordinary Array (not a proxy, no exotic
@@ -690,6 +693,11 @@ impl Compiler {
         if !disabled_check() || !self.arrow_ok(f) {
             return false;
         }
+        if matches!(m, CbMethod::Map | CbMethod::Filter | CbMethod::Reduce)
+            && prefer_prepared(f)
+        {
+            return false;
+        }
         let kind = if m == CbMethod::Reduce && extra.is_none() {
             CbMethod::ReduceNoInit
         } else {
@@ -1157,6 +1165,30 @@ impl Compiler {
         }
         Ok(seed_fail)
     }
+}
+
+/// Cost heuristic only. A compact expression over the first two arguments
+/// is usually cheaper as a prepared call than duplicating the whole loop
+/// and its fallback. Only NumericLeaf decides if the shortcut is legal.
+#[cfg(feature = "compiler")]
+fn prefer_prepared(f: &Function) -> bool {
+    fn small(e: &Expr, f: &Function, depth: u8, outer: bool) -> bool {
+        match e {
+            Expr::Num(_) => true,
+            Expr::Ident(n) => f.params.iter().take(2).any(|p| {
+                matches!(&p.pattern, Pattern::Ident(name) if name == n)
+            }),
+            Expr::Binary { op, left, right } if depth != 0 => {
+                let plain = matches!(*op, "+" | "-" | "*" | "/" | "%");
+                let test = outer && matches!(*op, "===" | "!==" | "<" | ">" | "<=" | ">=");
+                (plain || test)
+                    && small(left, f, depth - 1, false)
+                    && small(right, f, depth - 1, false)
+            }
+            _ => false,
+        }
+    }
+    matches!(f.body().as_slice(), [Stmt::Return(Some(e))] if small(e, f, 2, true))
 }
 
 /// `LUMEN_INLINE_CB=0` turns the lowering off (A/B measurements, bisecting).

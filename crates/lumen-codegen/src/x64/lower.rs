@@ -229,26 +229,12 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
 
     let entry = f.entry();
     let pre_entry = !cfg.preds[entry.index()].is_empty();
-    let order = crate::cfg::sink_cold(
-        f,
-        cfg,
-        rotate_loops(
-            f,
-            cfg,
-            f.layout
-                .iter()
-                .copied()
-                .filter(|&b| cfg.is_reachable(b))
-                .collect(),
-        ),
-    );
-    // Slow paths: their calls save live caller-saved registers instead of keeping values out of
-    // them (16-byte vectors would need wider save slots, so not with vectors).
-    let cold = if f.values.iter().any(|v| v.ty == Type::V128) {
-        vec![false; f.blocks.len()]
-    } else {
-        crate::cfg::marked_cold(f, cfg, &order)
-    };
+    let (order, mut cold) = crate::cfg::native_layout(f, cfg);
+    // Cold calls can save live caller-saved registers, except for vectors
+    // which would need wider save slots.
+    if f.values.iter().any(|v| v.ty == Type::V128) {
+        cold.fill(false);
+    }
     let mut bmap = vec![usize::MAX; f.blocks.len()];
     for (i, &b) in order.iter().enumerate() {
         bmap[b.index()] = i + pre_entry as usize;
@@ -397,70 +383,6 @@ fn bit_test_parts(
         } => Some((x, shift)),
         _ => None,
     }
-}
-
-/// Loop rotation by layout: a loop header that ends in a conditional branch moves to just after
-/// its last latch, so the back edge falls through into the exit test (`cmp; jcc body`) and each
-/// iteration takes one branch instead of two. Entry jumps to the test once.
-fn rotate_loops(f: &Function, cfg: &Cfg, mut order: Vec<Block>) -> Vec<Block> {
-    let is_brif = |b: Block| {
-        f.terminator(b)
-            .is_some_and(|t| matches!(f.inst(t), InstData::Brif { .. }))
-    };
-    let is_jump_to = |b: Block, h: Block| {
-        f.terminator(b)
-            .is_some_and(|t| matches!(f.inst(t), InstData::Jump { dest } if dest.block == h))
-    };
-    // A header that only jumps on to its sole successor's test (the test block has no other
-    // predecessor) rotates together with that block.
-    let test_of = |h: Block| -> Option<Block> {
-        if is_brif(h) {
-            return Some(h);
-        }
-        let t = f.terminator(h)?;
-        let InstData::Jump { dest } = f.inst(t) else { return None };
-        let next = dest.block;
-        (next != h && cfg.preds[next.index()] == [h] && is_brif(next)).then_some(next)
-    };
-    let headers: Vec<Block> = order
-        .iter()
-        .copied()
-        .filter(|&h| h != f.entry() && test_of(h).is_some())
-        .collect();
-    for h in headers {
-        let pos = |order: &[Block], b: Block| order.iter().position(|&x| x == b);
-        // Only a loop header has a latch: skip the linear searches for every other branch.
-        if !cfg.preds[h.index()].iter().any(|&p| cfg.dominates(h, p)) {
-            continue;
-        }
-        let Some(hp) = pos(&order, h) else { continue };
-        // The back edge from the latest block in layout (a latch the header dominates).
-        let latch = cfg.preds[h.index()]
-            .iter()
-            .copied()
-            .filter(|&p| cfg.dominates(h, p))
-            .filter_map(|p| pos(&order, p).map(|i| (i, p)))
-            .max();
-        let Some((lp, l)) = latch else { continue };
-        if lp <= hp || !is_jump_to(l, h) {
-            continue;
-        }
-        let test = test_of(h).expect("rotation candidate");
-        if test == h {
-            order.remove(hp);
-            order.insert(lp, h);
-            continue;
-        }
-        // The pair moves only when the test block directly follows the header.
-        if pos(&order, test) != Some(hp + 1) || lp <= hp + 1 {
-            continue;
-        }
-        order.remove(hp + 1);
-        order.remove(hp);
-        order.insert(lp - 1, h);
-        order.insert(lp, test);
-    }
-    order
 }
 
 impl Lower<'_> {

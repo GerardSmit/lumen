@@ -1,0 +1,1100 @@
+use super::*;
+use crate::{
+    interp::{self, BufferEnv},
+    verify, FunctionBuilder,
+};
+use BinaryOp::*;
+use Type::*;
+
+const LEVELS: [OptLevel; 4] = [
+    OptLevel::Fast,
+    OptLevel::Balanced,
+    OptLevel::Speed,
+    OptLevel::Size,
+];
+
+fn build(
+    params: &[Type],
+    results: &[Type],
+    emit: impl FnOnce(&mut FunctionBuilder, &[Value]),
+) -> Function {
+    let mut f = Function::new(
+        "opt-test",
+        Signature::new(params.to_vec(), results.to_vec()),
+    );
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let args = b.block_params(entry).to_vec();
+    emit(&mut b, &args);
+    b.finish();
+    verify::verify(&f).unwrap();
+    f
+}
+
+fn count(f: &Function, pred: impl Fn(&InstData) -> bool) -> usize {
+    f.layout
+        .iter()
+        .flat_map(|b| &f.blocks[b.index()].insts)
+        .filter(|&&i| pred(f.inst(i)))
+        .count()
+}
+
+fn run(f: &Function, args: &[u64]) -> (Result<Vec<u64>, u32>, Vec<u8>) {
+    let mut env = BufferEnv {
+        mem: (0..256).map(|i| (i * 43) as u8).collect(),
+    };
+    (interp::run(f, &mut env, args), env.mem)
+}
+
+fn optimized(f: &Function, level: OptLevel, inputs: &[Vec<u64>]) -> Function {
+    let mut out = f.clone();
+    optimize_for_target(&mut out, level, true);
+    verify::verify(&out).unwrap_or_else(|e| panic!("{level:?} {e}\n{out}"));
+    for args in inputs {
+        assert_eq!(
+            run(&out, args),
+            run(f, args),
+            "{level:?} {args:?}\n{f}\n{out}"
+        );
+    }
+    out
+}
+
+fn all(f: &Function, inputs: &[Vec<u64>]) {
+    for level in LEVELS {
+        optimized(f, level, inputs);
+    }
+}
+
+#[test]
+fn independent_decodes_compare_all_optimizer_inputs() {
+    fn decode() -> Function {
+        let mut f = build(&[I64], &[I64], |b, a| b.ret(&[a[0]]));
+        f.import_function(Signature::new(vec![I64], vec![]), 4);
+        f
+    }
+
+    let f = decode();
+    assert_eq!(f, decode());
+    let mut other = decode();
+    other.set_cell(AliasClass::STACK, 16);
+    assert_ne!(f, other);
+    let mut other = decode();
+    other.set_func_effects(FuncRef(0), CallEffects::READONLY);
+    assert_ne!(f, other);
+    let mut other = decode();
+    other.sigs[0].params[0] = F64;
+    assert_ne!(f, other);
+}
+
+#[test]
+fn levels_and_loop_growth() {
+    for (name, level) in ["fast", "balanced", "speed", "size"]
+        .into_iter()
+        .zip(LEVELS)
+    {
+        assert_eq!(name.parse::<OptLevel>(), Ok(level));
+    }
+    assert!("unknown".parse::<OptLevel>().is_err());
+    assert_eq!(OptLevel::default(), OptLevel::Balanced);
+    let f = build(&[I32], &[I32], |b, a| {
+        let header = b.create_block();
+        let body = b.create_block();
+        let exit = b.create_block();
+        let i = b.append_block_param(header, I32);
+        let x = b.append_block_param(header, I32);
+        let zero = b.iconst(I32, 0);
+        let one = b.iconst(I32, 1);
+        let n = b.iconst(I32, 4);
+        b.jump(header, &[zero, a[0]]);
+        b.switch_to_block(header);
+        let test = b.icmp(IntCC::Ult, i, n);
+        b.brif(test, body, &[], exit, &[]);
+        b.switch_to_block(body);
+        let next = b.binary(Iadd, i, one);
+        let y = b.binary(Bxor, x, i);
+        b.jump(header, &[next, y]);
+        b.switch_to_block(exit);
+        b.ret(&[x]);
+    });
+    for level in LEVELS {
+        let out = optimized(&f, level, &[vec![0], vec![7]]);
+        assert_eq!(
+            Cfg::new(&out).natural_loops().is_empty(),
+            matches!(level, OptLevel::Balanced | OptLevel::Speed)
+        );
+    }
+}
+
+#[test]
+fn parallel_edges_to_a_join_do_not_assume_either_condition() {
+    let f = build(&[I32, I32, I32], &[I32], |b, a| {
+        let join = b.create_block();
+        let value = b.append_block_param(join, I32);
+        b.brif(a[0], join, &[a[1]], join, &[a[2]]);
+        b.switch_to_block(join);
+        b.trap_if(a[0], 42);
+        b.ret(&[value]);
+    });
+    all(&f, &[vec![0, 7, 9], vec![1, 8, 3], vec![2, 4, 6]]);
+}
+
+#[test]
+fn repeated_guards_keep_first_trap_and_scope() {
+    let f = build(&[I32, I32], &[I32], |b, a| {
+        let left = b.create_block();
+        let right = b.create_block();
+        b.brif(a[0], left, &[], right, &[]);
+        b.switch_to_block(left);
+        b.trap_if(a[1], 11);
+        b.trap_if(a[1], 12);
+        let v = b.select(a[1], a[1], a[0]);
+        b.ret(&[v]);
+        b.switch_to_block(right);
+        b.trap_if(a[1], 13);
+        b.ret(&[a[0]]);
+    });
+    for level in LEVELS {
+        let out = optimized(&f, level, &[vec![0, 0], vec![0, 1], vec![2, 0], vec![2, 7]]);
+        assert_eq!(count(&out, |d| matches!(d, InstData::TrapIf { .. })), 2);
+        assert_eq!(count(&out, |d| matches!(d, InstData::Select { .. })), 0);
+    }
+}
+
+#[test]
+fn adjacent_guards_share_bounds_on_every_level() {
+    let f = build(&[I32, I32], &[I32], |b, a| {
+        let small = b.create_block();
+        let other = b.create_block();
+        let limit = b.iconst(I32, 99);
+        let inside = b.icmp(IntCC::Uge, limit, a[0]);
+        b.brif(inside, small, &[], other, &[]);
+        b.switch_to_block(small);
+        let wide = b.iconst(I32, 256);
+        let outside = b.icmp(IntCC::Uge, a[0], wide);
+        b.trap_if(outside, 7);
+        let ordered = b.icmp(IntCC::Slt, a[0], a[1]);
+        b.trap_if(ordered, 8);
+        let redundant = b.icmp(IntCC::Sgt, a[1], a[0]);
+        b.trap_if(redundant, 9);
+        b.ret(&[a[0]]);
+        b.switch_to_block(other);
+        // The fallthrough proves x > 99. A smaller cutoff cannot succeed.
+        let cutoff = b.iconst(I32, 20);
+        let lower = b.icmp(IntCC::Ule, a[0], cutoff);
+        b.ret(&[lower]);
+    });
+    let args = [
+        vec![0, 0],
+        vec![98, 99],
+        vec![99, 99],
+        vec![100, 0],
+        vec![u32::MAX as u64, 0],
+    ];
+    for level in LEVELS {
+        let out = optimized(&f, level, &args);
+        assert_eq!(
+            count(&out, |d| matches!(d, InstData::TrapIf { .. })),
+            1,
+            "{out}"
+        );
+        assert_eq!(
+            count(&out, |d| matches!(d, InstData::IntCmp { .. })),
+            2,
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn adjacent_guard_implications_match_each_signed_and_unsigned_order() {
+    use IntCC::*;
+    const TESTS: [IntCC; 10] = [Eq, Ne, Ult, Ule, Ugt, Uge, Slt, Sle, Sgt, Sge];
+    for ty in [I32, I64] {
+        let max = eval::norm(ty, u64::MAX);
+        let sign = (max >> 1) + 1;
+        let points = [0, 1, 2, 7, 8, sign - 1, sign, sign + 1, max - 1, max];
+        for known in TESTS {
+            for &k in &points {
+                let mut operands = None;
+                let f = build(&[ty], &[I32], |b, a| {
+                    let c = b.iconst(ty, k as i64);
+                    let cond = b.icmp(known, a[0], c);
+                    let bounds = points.map(|q| b.iconst(ty, q as i64));
+                    operands = Some((a[0], cond, bounds));
+                    b.ret(&[cond]);
+                });
+                let (a, cond, bounds) = operands.unwrap();
+                for (q, c) in points.into_iter().zip(bounds) {
+                    for want in TESTS {
+                        for taken in [false, true] {
+                            let Some(proved) = ranges::adjacent(&f, cond, taken, want, a, c) else {
+                                continue;
+                            };
+                            for &x in &points {
+                                if (eval::icmp(known, ty, x, k) != 0) == taken {
+                                    assert_eq!(
+                                        proved,
+                                        eval::icmp(want, ty, x, q) != 0,
+                                        "{ty:?} {x} {known:?} {k} is {taken}, {x} {want:?} {q}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn signed_induction_removes_unsigned_bounds_guard_only_when_proven() {
+    for start in [-1, 0] {
+        let f = build(&[I32], &[I32], |b, a| {
+            let header = b.create_block();
+            let body = b.create_block();
+            let exit = b.create_block();
+            let i = b.append_block_param(header, I32);
+            let sum = b.append_block_param(header, I32);
+            let initial = b.iconst(I32, start);
+            let one = b.iconst(I32, 1);
+            let scale = b.iconst(I32, 13);
+            b.jump(header, &[initial, a[0]]);
+            b.switch_to_block(header);
+            let more = b.icmp(IntCC::Slt, i, a[0]);
+            b.brif(more, body, &[], exit, &[]);
+            b.switch_to_block(body);
+            let oob = b.icmp(IntCC::Uge, i, a[0]);
+            b.trap_if(oob, 9);
+            let scaled = b.binary(Imul, i, scale);
+            let total = b.binary(Iadd, sum, scaled);
+            let next = b.binary(Iadd, i, one);
+            b.jump(header, &[next, total]);
+            b.switch_to_block(exit);
+            b.ret(&[sum]);
+        });
+        let inputs = &[vec![0], vec![1], vec![57], vec![u32::MAX as u64]];
+        all(&f, inputs);
+        let out = optimized(&f, OptLevel::Speed, inputs);
+        assert_eq!(
+            count(&out, |d| matches!(d, InstData::TrapIf { .. })),
+            usize::from(start < 0),
+            "{out}"
+        );
+        assert_eq!(
+            count(&out, |d| matches!(d, InstData::Binary { op: Imul, .. })),
+            0
+        );
+    }
+}
+
+#[test]
+fn mask_ranges_and_unsigned_strength_reduction() {
+    for ty in [I32, I64] {
+        let f = build(&[ty], &[ty], |b, a| {
+            let eight = b.iconst(ty, 8);
+            let mask = b.iconst(ty, 255);
+            let low = b.binary(Urem, a[0], eight);
+            let and = b.binary(Band, low, mask);
+            let outside = b.icmp(IntCC::Uge, and, eight);
+            b.trap_if(outside, 8);
+            let div = b.binary(Udiv, a[0], eight);
+            let x = b.binary(Imul, div, eight);
+            let result = b.binary(Bor, x, and);
+            b.ret(&[result]);
+        });
+        for level in LEVELS {
+            let out = optimized(
+                &f,
+                level,
+                &[vec![0], vec![7], vec![8], vec![1u64 << 63], vec![u64::MAX]],
+            );
+            assert_eq!(
+                count(&out, |d| matches!(
+                    d,
+                    InstData::Binary {
+                        op: Imul | Udiv | Urem,
+                        ..
+                    }
+                )),
+                0
+            );
+            if matches!(level, OptLevel::Speed | OptLevel::Size) {
+                assert_eq!(
+                    count(&out, |d| matches!(d, InstData::TrapIf { .. })),
+                    0,
+                    "{out}"
+                );
+            }
+            assert_eq!(
+                count(&out, |d| matches!(d, InstData::Binary { op: Band, .. })),
+                1
+            );
+        }
+    }
+}
+
+#[test]
+fn index_conversion_rejects_nonintegral_and_overflowing_inputs() {
+    for ty in [I32, I64] {
+        let f = build(&[F64], &[ty], |b, a| {
+            let miss = b.create_block();
+            let i = b.index_from_f64(a[0], ty, miss);
+            b.ret(&[i]);
+            b.switch_to_block(miss);
+            b.trap(4);
+        });
+        let inputs: Vec<_> = [
+            f64::NAN,
+            f64::INFINITY,
+            -1.5,
+            0.0,
+            -0.0,
+            -1.,
+            1.,
+            1.5,
+            2147483648.,
+            i64::MAX as f64,
+            i64::MIN as f64,
+        ]
+        .map(|n| vec![n.to_bits()])
+        .into();
+        all(&f, &inputs);
+        for &idx in &[0, 1, 2, 7, 9] {
+            assert_eq!(run(&f, &inputs[idx]).0, Err(4));
+        }
+        assert_eq!(run(&f, &inputs[8]).0.is_ok(), ty == I64);
+    }
+}
+
+#[test]
+fn different_guards_on_a_diamond_do_not_leak() {
+    for ty in [I32, I64] {
+        for cc in [
+            IntCC::Ult,
+            IntCC::Slt,
+            IntCC::Sge,
+            IntCC::Uge,
+            IntCC::Eq,
+            IntCC::Ne,
+        ] {
+            let f = build(&[ty, ty], &[I32], |b, a| {
+                let left = b.create_block();
+                let right = b.create_block();
+                let join = b.create_block();
+                let test = b.icmp(cc, a[0], a[1]);
+                b.brif(test, left, &[], right, &[]);
+                b.switch_to_block(left);
+                let lt = b.icmp(IntCC::Ult, a[0], a[1]);
+                b.trap_if(lt, 5);
+                b.jump(join, &[]);
+                b.switch_to_block(right);
+                let gt = b.icmp(IntCC::Sgt, a[1], a[0]);
+                b.trap_if(gt, 6);
+                b.jump(join, &[]);
+                b.switch_to_block(join);
+                b.ret(&[test]);
+            });
+            let sign = 1u64 << (ty.bits() - 1);
+            let vals = [0, 1, 47, sign - 1, sign, sign + 1, u64::MAX];
+            let inputs: Vec<_> = vals
+                .into_iter()
+                .flat_map(|a| vals.map(|b| vec![a, b]))
+                .collect();
+            all(&f, &inputs);
+        }
+    }
+}
+
+#[test]
+fn vector_copy_reads_every_source_before_writing() {
+    for bytes in [4, 12, 16, 20, 32, 48, 128] {
+        for clear in [false, true] {
+            let f = build(&[I64, I64], &[], |b, a| {
+                b.copy_words(a[0], 1, (!clear).then_some((a[1], 1)), bytes);
+                b.ret(&[]);
+            });
+            let inputs = &[
+                vec![0, 0],
+                vec![8, 0],
+                vec![0, 12],
+                vec![19, 21],
+                vec![33, 64],
+            ];
+            all(&f, inputs);
+            let out = optimized(&f, OptLevel::Speed, inputs);
+            let vectors = |d: &InstData| {
+                matches!(
+                    d,
+                    InstData::Store {
+                        kind: MemKind::V128,
+                        ..
+                    }
+                )
+            };
+            assert_eq!(count(&out, vectors), bytes as usize / 16, "{out}");
+            let mut scalar = f.clone();
+            optimize_for_target(&mut scalar, OptLevel::Speed, false);
+            assert_eq!(count(&scalar, vectors), 0);
+            crate::aarch64::compile(&out, &crate::aarch64::Config::host(None)).unwrap();
+            crate::x64::compile(&out, &crate::x64::Config::host(None)).unwrap();
+            #[cfg(target_arch = "x86_64")]
+            {
+                let code = crate::x64::compile(&out, &crate::x64::Config::host(None)).unwrap();
+                let (_keep, addrs) = crate::x64::load(&[code], |_, _| None).unwrap();
+                // SAFETY: this test emits a host-ABI function taking two pointers,
+                // both valid for the copied range, with code kept live by _keep.
+                let copy: extern "C" fn(*mut u8, *const u8) =
+                    unsafe { std::mem::transmute(addrs[0] as usize) };
+                let mut mem: Vec<u8> = (0..256).map(|i| (i * 43) as u8).collect();
+                copy(mem.as_mut_ptr().wrapping_add(8), mem.as_ptr());
+                assert_eq!(mem, run(&f, &[8, 0]).1);
+            }
+        }
+    }
+}
+
+fn lane_add(src_offset: i32, packed: bool, observer: bool) -> Function {
+    build(&[I64, I32], &[], |b, a| {
+        let flags = if packed {
+            MemFlags::DEFAULT.packable()
+        } else {
+            MemFlags::DEFAULT
+        };
+        for i in 0..4 {
+            let v = b.load_with(MemKind::I32, a[0], src_offset + i * 4, flags);
+            let x = b.binary(Iadd, v, a[1]);
+            b.store_with(MemKind::I32, a[0], x, i * 4, flags);
+            if observer && i == 1 {
+                let y = b.load_with(MemKind::I32, a[0], 4, flags);
+                b.store(MemKind::I32, a[0], y, 80);
+            }
+        }
+        b.ret(&[]);
+    })
+}
+
+#[test]
+fn vector_arithmetic_respects_memory_dependencies_and_opt_in() {
+    for (offset, packed, observer, expect) in [
+        (0, true, false, 1),
+        (32, true, false, 1),
+        (-4, true, false, 0),
+        (0, false, false, 0),
+        (0, true, true, 0),
+    ] {
+        let f = lane_add(offset, packed, observer);
+        let inputs = &[vec![8, 0], vec![13, 1], vec![40, u32::MAX as u64]];
+        let out = optimized(&f, OptLevel::Speed, inputs);
+        assert_eq!(
+            count(&out, |d| matches!(
+                d,
+                InstData::VectorBinary {
+                    op: VectorOp::I32x4Add,
+                    ..
+                }
+            )),
+            expect,
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn unchanged_writebacks_require_explicit_permission_and_exact_bits() {
+    let slot = MemFlags::new(AliasClass::STACK).notrap();
+    for level in LEVELS {
+        for permit in [false, true] {
+            let f = build(&[I64, I64], &[I64], |b, a| {
+                let v = b.load_with(MemKind::I64, a[0], 8, slot);
+                let eight = b.iconst(I64, 8);
+                let addr = b.binary(Iadd, a[0], eight);
+                let store = if permit { slot.writeback() } else { slot };
+                b.store_with(MemKind::I64, addr, v, 0, store);
+                b.store_with(MemKind::I64, a[0], a[1], 16, store);
+                b.store_with(MemKind::I64, a[0], a[1], 16, store);
+                b.ret(&[v]);
+            });
+            let out = optimized(&f, level, &[vec![8, 24], vec![16, 15]]);
+            assert_eq!(
+                count(&out, |d| matches!(d, InstData::Store { .. })),
+                if permit { 1 } else { 3 },
+                "{out}"
+            );
+        }
+        let f = build(&[I64, F64, F64, I32], &[], |b, a| {
+            let wb = slot.writeback();
+            b.store_with(MemKind::F64, a[0], a[1], 0, wb);
+            b.store_with(MemKind::F64, a[0], a[1], 0, wb);
+            b.trap_if(a[3], 10);
+            b.store_with(MemKind::F64, a[0], a[2], 0, wb);
+            b.ret(&[]);
+        });
+        let out = optimized(
+            &f,
+            level,
+            &[
+                vec![8, 0, (-0.0f64).to_bits(), 0],
+                vec![8, (-0.0f64).to_bits(), 0, 1],
+                vec![16, f64::NAN.to_bits(), f64::NAN.to_bits() + 1, 0],
+            ],
+        );
+        assert_eq!(count(&out, |d| matches!(d, InstData::Store { .. })), 2);
+    }
+}
+
+#[test]
+fn private_tag_overwrites_stop_at_observations() {
+    for barrier in 0..=3 {
+        let f = build(&[I64, I32, I64], &[I32], |b, a| {
+            let wb = MemFlags::new(AliasClass::STACK).writeback();
+            let old = b.iconst(I32, 7);
+            let new = b.iconst(I32, 2);
+            b.store_with(MemKind::I32U8, a[0], old, 0, wb);
+            b.store_with(MemKind::I64, a[0], a[2], 8, wb);
+            let result = match barrier {
+                1 => {
+                    b.trap_if(a[1], 19);
+                    a[1]
+                }
+                2 => b.load(MemKind::I32, a[0], 0),
+                _ => a[1],
+            };
+            let flags = if barrier == 3 { MemFlags::DEFAULT } else { wb };
+            b.store_with(MemKind::I32U8, a[0], new, 0, flags);
+            b.ret(&[result]);
+        });
+        for level in LEVELS {
+            let out = optimized(&f, level, &[vec![0, 0, 1], vec![16, 1, 80]]);
+            assert_eq!(
+                count(&out, |d| matches!(d, InstData::Store { .. })),
+                if barrier == 0 { 2 } else { 3 },
+                "{out}"
+            );
+        }
+    }
+}
+
+#[test]
+fn aliasing_stores_cells_and_callbacks_invalidate_writebacks() {
+    let slot = MemFlags::new(AliasClass::STACK);
+    for level in LEVELS {
+        for offset in [0, 4, 8, 16] {
+            let mut f = build(&[I64, I32], &[], |b, a| {
+                let x = b.load_with(MemKind::I64, a[0], 0, slot);
+                b.store_with(MemKind::I32, a[0], a[1], offset, slot);
+                b.store_with(MemKind::I64, a[0], x, 0, slot.writeback());
+                b.ret(&[]);
+            });
+            f.set_cell(AliasClass::STACK, 16);
+            let out = optimized(&f, level, &[vec![0, 4], vec![8, 300]]);
+            assert_eq!(
+                count(&out, |d| matches!(d, InstData::Store { .. })),
+                if offset < 16 { 2 } else { 1 }
+            );
+        }
+        let mut f = build(&[I64], &[], |b, a| {
+            let callee = b.func.import_function(Signature::new(vec![I64], vec![]), 0);
+            let v = b.load_with(MemKind::I64, a[0], 0, slot);
+            b.call_fn(callee, &[a[0]]);
+            b.store_with(MemKind::I64, a[0], v, 0, slot.writeback());
+            b.ret(&[]);
+        });
+        optimize_verified(&mut f, level, true).unwrap();
+        assert_eq!(count(&f, |d| matches!(d, InstData::Store { .. })), 1);
+    }
+}
+
+#[test]
+fn adjusted_pointers_keep_their_own_cell_boundaries() {
+    for shift in [-8, 0, 3, 8, 16] {
+        for tag in [0, 16] {
+            let mut f = build(&[I64, I32], &[I64], |b, a| {
+                let delta = b.iconst(I64, shift);
+                let slot = b.binary(Iadd, a[0], delta);
+                let flags = MemFlags::new(AliasClass::STACK);
+                let x = b.load_with(MemKind::I64, slot, 8, flags);
+                b.store_with(MemKind::I32U8, slot, a[1], tag, flags);
+                let y = b.load_with(MemKind::I64, slot, 8, flags);
+                let sum = b.binary(Iadd, x, y);
+                b.ret(&[sum]);
+            });
+            f.set_cell(AliasClass::STACK, 16);
+            for level in LEVELS {
+                let out = optimized(&f, level, &[vec![8, 0], vec![16, 345]]);
+                let loads = count(&out, |d| matches!(d, InstData::Load { .. }));
+                assert_eq!(
+                    loads,
+                    if tag == 0 { 2 } else { 1 },
+                    "{level:?} {shift} {tag}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn canonical_addresses_and_whole_cells_block_unsafe_forwarding() {
+    for offset in [0, 4, 6, 8, 16] {
+        for cell in [1, 16] {
+            let mut f = build(&[I64, I64], &[I64], |b, a| {
+                let flags = MemFlags::new(AliasClass::STACK);
+                b.store_with(MemKind::I64, a[0], a[1], 0, flags);
+                let delta = b.iconst(I64, offset);
+                let addr = b.binary(Iadd, a[0], delta);
+                let data = b.iconst(I32, -1);
+                b.store_with(MemKind::I32, addr, data, 0, flags);
+                let out = b.load_with(MemKind::I64, a[0], 0, flags);
+                b.ret(&[out]);
+            });
+            f.set_cell(AliasClass::STACK, cell);
+            let out = optimized(&f, OptLevel::Speed, &[vec![8, 0], vec![16, 345]]);
+            assert_eq!(
+                count(&out, |d| matches!(d, InstData::Load { .. })),
+                usize::from(offset < 8.max(cell as i64))
+            );
+        }
+    }
+    assert!(!memory::disjoint(
+        I32,
+        i32::MAX as i64,
+        4,
+        1,
+        i32::MIN as i64,
+        8
+    ));
+    assert!(!memory::disjoint(I64, i64::MAX, 8, 1, i64::MIN, 8));
+    assert!(memory::disjoint(I64, -8, 8, 1, 0, 8));
+}
+
+#[test]
+fn private_fields_become_ssa_across_merges_and_loops() {
+    let f = build(&[I64, I32, I32], &[I32], |b, a| {
+        let left = b.create_block();
+        let right = b.create_block();
+        let header = b.create_block();
+        let body = b.create_block();
+        let end = b.create_block();
+        let remaining = b.append_block_param(header, I32);
+        let one = b.iconst(I32, 1);
+        let scratch = MemFlags::DEFAULT.scratch();
+        b.brif(a[1], left, &[], right, &[]);
+        b.switch_to_block(left);
+        b.store_with(MemKind::I32, a[0], a[1], 0, scratch);
+        b.jump(header, &[a[2]]);
+        b.switch_to_block(right);
+        b.store_with(MemKind::I32, a[0], one, 0, scratch);
+        b.jump(header, &[a[2]]);
+        b.switch_to_block(header);
+        let x = b.load(MemKind::I32, a[0], 0);
+        b.brif(remaining, body, &[], end, &[]);
+        b.switch_to_block(body);
+        let next = b.binary(Iadd, x, one);
+        b.store_with(MemKind::I32, a[0], next, 0, scratch);
+        let n = b.binary(Isub, remaining, one);
+        b.jump(header, &[n]);
+        b.switch_to_block(end);
+        b.store(MemKind::I32, a[0], x, 12);
+        b.ret(&[x]);
+    });
+    for level in LEVELS {
+        let mut out = f.clone();
+        optimize_with_level(&mut out, level);
+        verify::verify(&out).unwrap();
+        for args in [[0, 0, 0], [0, 9, 0], [0, 0, 10], [0, 23, 42]] {
+            let (want, before) = run(&f, &args);
+            let (got, after) = run(&out, &args);
+            assert_eq!(want, got);
+            assert_eq!(before[4..], after[4..]);
+        }
+        let accesses = count(&out, |d| {
+            matches!(
+                d,
+                InstData::Store { offset: 0, .. } | InstData::Load { offset: 0, .. }
+            )
+        });
+        assert_eq!(
+            accesses == 0,
+            matches!(level, OptLevel::Speed | OptLevel::Size)
+        );
+    }
+}
+
+#[test]
+fn scratch_escape_partial_overlap_and_uninitialized_paths_preserve_memory() {
+    for case in 0..4 {
+        let f = build(&[I64, I32], &[I64], |b, a| {
+            let write = b.create_block();
+            let join = b.create_block();
+            b.brif(a[1], write, &[], join, &[]);
+            b.switch_to_block(write);
+            let nine = b.iconst(I64, 9);
+            b.store_with(MemKind::I64, a[0], nine, 0, MemFlags::DEFAULT.scratch());
+            b.jump(join, &[]);
+            b.switch_to_block(join);
+            let result = match case {
+                0 => a[0],
+                1 => b.load(MemKind::I64, a[0], 4),
+                2 => b.load(MemKind::I64, a[0], 0),
+                _ => {
+                    b.store(MemKind::I64, a[0], a[0], 16);
+                    nine
+                }
+            };
+            b.ret(&[result]);
+        });
+        let out = optimized(&f, OptLevel::Speed, &[vec![16, 0], vec![8, 1]]);
+        assert!(count(&out, |d| matches!(d, InstData::Store { offset: 0, .. })) > 0);
+    }
+}
+
+#[test]
+fn forward_join_values_without_losing_visible_stores() {
+    // Check an early load, a potentially overlapping clobber in the join,
+    // a missing predecessor value, and a second read of the same field.
+    for case in 0..3 {
+        let f = build(&[I64, I64, I32, I32], &[I32], |b, a| {
+            let left = b.create_block();
+            let right = b.create_block();
+            let join = b.create_block();
+            b.brif(a[2], left, &[], right, &[]);
+            b.switch_to_block(left);
+            b.store(MemKind::I32, a[0], a[2], 0);
+            b.jump(join, &[]);
+            b.switch_to_block(right);
+            if case != 2 {
+                b.store(MemKind::I32, a[0], a[3], 0);
+            }
+            b.jump(join, &[]);
+            b.switch_to_block(join);
+            if case == 1 {
+                b.store(MemKind::I32, a[1], a[3], 0);
+            }
+            let x = b.load(MemKind::I32, a[0], 0);
+            let y = b.load(MemKind::I32, a[0], 0);
+            let total = b.binary(Iadd, x, y);
+            b.ret(&[total]);
+        });
+        let inputs = &[vec![8, 8, 0, 3], vec![8, 10, 1, 23], vec![8, 16, 2, 1]];
+        all(&f, inputs);
+        let speed = optimized(&f, OptLevel::Speed, inputs);
+        assert_eq!(
+            count(&speed, |d| matches!(d, InstData::Load { .. })),
+            usize::from(case != 0),
+            "{speed}"
+        );
+    }
+}
+
+#[test]
+fn pointers_exposed_to_helpers_are_not_scratch() {
+    let mut f = build(&[I64, I32], &[], |b, a| {
+        let callee = b.func.import_function(Signature::new(vec![I64], vec![]), 0);
+        b.store_with(MemKind::I32, a[0], a[1], 0, MemFlags::DEFAULT.scratch());
+        b.call_fn(callee, &[a[0]]);
+        b.ret(&[]);
+    });
+    optimize_verified(&mut f, OptLevel::Speed, true).unwrap();
+    assert_eq!(count(&f, |i| matches!(i, InstData::Store { .. })), 1);
+}
+
+#[test]
+fn skip_induction_for_different_values_on_parallel_backedges() {
+    let f = build(&[I32], &[I32], |b, a| {
+        let header = b.create_block();
+        let latch = b.create_block();
+        let end = b.create_block();
+        let iv = b.append_block_param(header, I32);
+        let zero = b.iconst(I32, 0);
+        let one = b.iconst(I32, 1);
+        let two = b.iconst(I32, 2);
+        let n = b.iconst(I32, 31);
+        let scale = b.iconst(I32, 13);
+        b.jump(header, &[zero]);
+        b.switch_to_block(header);
+        let more = b.icmp(IntCC::Ult, iv, n);
+        b.brif(more, latch, &[], end, &[]);
+        b.switch_to_block(latch);
+        let next = b.binary(Iadd, iv, one);
+        let alt = b.binary(Iadd, iv, two);
+        b.brif(a[0], header, &[next], header, &[alt]);
+        b.switch_to_block(end);
+        let result = b.binary(Imul, iv, scale);
+        b.ret(&[result]);
+    });
+    let cfg = Cfg::new(&f);
+    let lp = &cfg.natural_loops()[0];
+    assert!(induction::Edges::new(&f, &cfg, lp.header).is_none());
+    all(&f, &[vec![0], vec![1]]);
+}
+
+#[test]
+fn signed_induction_may_wrap_past_the_limit() {
+    let f = build(&[], &[I32], |b, _| {
+        let header = b.create_block();
+        let body = b.create_block();
+        let exit = b.create_block();
+        let i = b.append_block_param(header, I32);
+        let start = b.iconst(I32, i32::MAX as i64 - 1);
+        let limit = b.iconst(I32, i32::MAX as i64);
+        let step = b.iconst(I32, 2);
+        b.jump(header, &[start]);
+        b.switch_to_block(header);
+        let more = b.icmp(IntCC::Slt, i, limit);
+        b.brif(more, body, &[], exit, &[]);
+        b.switch_to_block(body);
+        let oob = b.icmp(IntCC::Uge, i, limit);
+        b.trap_if(oob, 42);
+        let next = b.binary(Iadd, i, step);
+        b.jump(header, &[next]);
+        b.switch_to_block(exit);
+        b.ret(&[i]);
+    });
+    assert_eq!(run(&f, &[]).0, Err(42));
+    all(&f, &[vec![]]);
+}
+
+#[test]
+fn explicit_slow_paths_follow_the_normal_return_in_acyclic_code() {
+    let f = build(&[I32, I64], &[I64], |b, a| {
+        let slow = b.create_block();
+        let rare = b.create_block();
+        let fast = b.create_block();
+        let five = b.iconst(I64, 5);
+        let plus = b.binary(Iadd, a[1], five);
+        b.brif(a[0], slow, &[], fast, &[]);
+        b.switch_to_block(slow);
+        b.mark_cold();
+        b.jump(rare, &[]);
+        b.switch_to_block(rare);
+        b.ret(&[plus]);
+        b.switch_to_block(fast);
+        b.ret(&[a[1]]);
+    });
+    let (order, cold) = crate::cfg::native_layout(&f, &Cfg::new(&f));
+    assert_eq!(order, [Block(0), Block(3), Block(1), Block(2)]);
+    assert_eq!(cold, [false, true, true, false]);
+    let out = optimized(&f, OptLevel::Balanced, &[vec![0, 12], vec![1, 12]]);
+    assert!(!out.blocks[out.entry().index()]
+        .insts
+        .iter()
+        .any(|&i| matches!(out.inst(i), InstData::Binary { op: Iadd, .. })));
+}
+
+#[test]
+fn shared_loop_placement_rotates_a_header_and_its_private_test() {
+    let f = build(&[I32], &[I32], |b, a| {
+        let header = b.create_block();
+        let test = b.create_block();
+        let body = b.create_block();
+        let done = b.create_block();
+        let i = b.append_block_param(header, I32);
+        let one = b.iconst(I32, 1);
+        let zero = b.iconst(I32, 0);
+        b.jump(header, &[zero]);
+        b.switch_to_block(header);
+        b.jump(test, &[]);
+        b.switch_to_block(test);
+        let cond = b.icmp(IntCC::Ult, i, a[0]);
+        b.brif(cond, body, &[], done, &[]);
+        b.switch_to_block(body);
+        let n = b.binary(Iadd, i, one);
+        b.jump(header, &[n]);
+        b.switch_to_block(done);
+        b.ret(&[i]);
+    });
+    let cfg = Cfg::new(&f);
+    let (order, _) = crate::cfg::native_layout(&f, &cfg);
+    assert_eq!(order, [Block(0), Block(3), Block(1), Block(2), Block(4)]);
+    assert_eq!(
+        crate::cfg::cold_blocks(&f, &cfg, &order),
+        [false, false, false, false, true]
+    );
+    all(&f, &[vec![0], vec![11]]);
+}
+
+#[test]
+fn forward_values_and_convert_integer_diamonds_without_changing_nonzero_truth() {
+    for work in [false, true] {
+        let f = build(&[I32, I64, I64], &[I64], |b, a| {
+            let yes = b.create_block();
+            let no = b.create_block();
+            let join = b.create_block();
+            let val = b.append_block_param(join, I64);
+            b.brif(a[0], yes, &[], no, &[]);
+            b.switch_to_block(yes);
+            let x = if work {
+                b.binary(Iadd, a[1], a[2])
+            } else {
+                a[1]
+            };
+            b.jump(join, &[x]);
+            b.switch_to_block(no);
+            let y = if work {
+                b.binary(Bxor, a[1], a[2])
+            } else {
+                a[2]
+            };
+            b.jump(join, &[y]);
+            b.switch_to_block(join);
+            b.ret(&[val]);
+        });
+        for level in LEVELS {
+            let out = optimized(
+                &f,
+                level,
+                &[
+                    vec![0, 12, 4],
+                    vec![2, 20, 6],
+                    vec![u32::MAX as u64, u64::MAX, 1],
+                ],
+            );
+            let convert = level == OptLevel::Speed || (!work && level != OptLevel::Fast);
+            assert_eq!(
+                count(&out, |d| matches!(d, InstData::Select { .. })),
+                usize::from(convert),
+                "{level:?}\n{out}"
+            );
+            if convert {
+                assert_eq!(out.layout.len(), 1, "{level:?}\n{out}");
+            }
+        }
+    }
+}
+
+#[test]
+fn control_flow_cleanup_never_speculates_a_division_or_a_cold_arm() {
+    for cold in [false, true] {
+        let f = build(&[I32, I64, I64], &[I64], |b, a| {
+            let arm = b.create_block();
+            let join = b.create_block();
+            let val = b.append_block_param(join, I64);
+            b.brif(a[0], arm, &[], join, &[a[1]]);
+            b.switch_to_block(arm);
+            if cold {
+                b.mark_cold();
+            }
+            let x = b.binary(if cold { Isub } else { Udiv }, a[1], a[2]);
+            b.jump(join, &[x]);
+            b.switch_to_block(join);
+            b.ret(&[val]);
+        });
+        for level in LEVELS {
+            let out = optimized(&f, level, &[vec![0, 12, 0], vec![1, 15, 3], vec![3, 4, 2]]);
+            assert_eq!(
+                count(&out, |d| matches!(d, InstData::Brif { .. })),
+                1,
+                "{level:?}\n{out}"
+            );
+        }
+    }
+}
+
+#[test]
+fn branch_tables_keep_the_first_occurrence_per_predecessor() {
+    let f = build(&[I32, I32], &[I32], |b, a| {
+        let left = b.create_block();
+        let right = b.create_block();
+        b.brif(a[0], left, &[], right, &[]);
+        let arms: Vec<_> = (0..256).map(|_| b.create_block()).collect();
+        for src in [left, right] {
+            b.switch_to_block(src);
+            let targets: Vec<_> = arms
+                .iter()
+                .cycle()
+                .take(1024)
+                .map(|&arm| (arm, vec![]))
+                .collect();
+            b.br_table(a[1], &targets, (arms[15], &[]));
+        }
+        for (i, &arm) in arms.iter().enumerate() {
+            b.switch_to_block(arm);
+            let v = b.iconst(I32, i as i64);
+            b.ret(&[v]);
+        }
+    });
+    let cfg = Cfg::new(&f);
+    let sources = &cfg.succs[f.entry().index()];
+    assert_eq!(sources.len(), 2);
+    let arms = &cfg.succs[sources[0].index()];
+    assert_eq!(arms.len(), 256);
+    assert_eq!(arms, &cfg.succs[sources[1].index()]);
+    for arm in arms {
+        assert_eq!(cfg.preds[arm.index()].len(), 2);
+    }
+    all(
+        &f,
+        &[vec![0, 0], vec![1, 257], vec![0, 1023], vec![1, 1024]],
+    );
+}
+
+#[test]
+fn forwarding_retains_table_arguments_and_empty_cycles() {
+    let f = build(&[I32, I32, I32], &[I32], |b, a| {
+        let x = b.create_block();
+        let y = b.create_block();
+        let z = b.create_block();
+        let join = b.create_block();
+        let val = b.append_block_param(join, I32);
+        b.br_table(a[0], &[(x, vec![]), (y, vec![]), (x, vec![])], (z, &[]));
+        b.switch_to_block(x);
+        b.jump(join, &[a[1]]);
+        b.switch_to_block(y);
+        b.jump(join, &[a[2]]);
+        b.switch_to_block(z);
+        b.jump(x, &[]);
+        b.switch_to_block(join);
+        b.ret(&[val]);
+    });
+    all(
+        &f,
+        &[
+            vec![0, 12, 4],
+            vec![1, 20, 6],
+            vec![2, 9, 7],
+            vec![10, 5, 8],
+        ],
+    );
+    let f = build(&[], &[], |b, _| {
+        let a = b.create_block();
+        let c = b.create_block();
+        b.jump(a, &[]);
+        b.switch_to_block(a);
+        b.jump(c, &[]);
+        b.switch_to_block(c);
+        b.jump(a, &[]);
+    });
+    for level in LEVELS {
+        let out = optimized(&f, level, &[]);
+        assert!(!Cfg::new(&out).natural_loops().is_empty());
+    }
+}
+
+#[test]
+fn parameter_chains_in_reverse_layout_are_compressed() {
+    let mut params = Vec::new();
+    let mut f = build(&[I32], &[I32], |b, a| {
+        let mut v = a[0];
+        for _ in 0..2048 {
+            let block = b.create_block();
+            let p = b.append_block_param(block, I32);
+            b.jump(block, &[v]);
+            b.switch_to_block(block);
+            b.icmp(IntCC::Ult, p, a[0]);
+            params.push(p);
+            v = p;
+        }
+        b.ret(&[v]);
+    });
+    let x = f.blocks[f.entry().index()].params[0];
+    f.layout[1..].reverse();
+    verify::verify(&f).unwrap();
+    assert!(simplify_params(&mut f));
+    verify::verify(&f).unwrap();
+    assert!(!f.has_pending_aliases());
+    for p in params {
+        assert_eq!(f.values[p.index()].def, ValueDef::Alias(x));
+    }
+    assert_eq!(run(&f, &[19]).0, Ok(vec![19]));
+}
