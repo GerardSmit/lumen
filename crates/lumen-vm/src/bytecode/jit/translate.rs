@@ -2734,7 +2734,16 @@ impl<L: Lang> Tr<'_, '_, L> {
             ExtJit::Store { reg, store } => self.ext_store(pc, insn, reg as usize, store)?,
             ExtJit::Leaf { writes, leaf } => self.ext_leaf(pc, insn, writes, leaf)?,
             ExtJit::State { writes } => self.ext_state(pc, insn, writes)?,
-            ExtJit::LeafBranch { idle, .. } if analyze::idles(idle, &self.kv) => self.keep_tags = true,
+            ExtJit::LeafBranch { idle, writes, .. } if analyze::idles(idle, &self.kv) => {
+                // A register whose value goes on as a boxed one must be in its slot.
+                let (first, count) = writes.unwrap_or_default();
+                for r in first as usize..(first as usize + count as usize).min(self.n()) {
+                    if self.def_kind(r) == Kind::Boxed {
+                        self.boxed(r)?;
+                    }
+                }
+                self.keep_tags = true;
+            }
             ExtJit::LeafBranch { writes, leaf, branch, idle: None } => self.ext_leaf_branch(pc, insn, writes, leaf, branch)?,
             ExtJit::LeafBranch { writes, leaf, branch, idle: Some((x, y)) } => {
                 let (run, join) = (self.fb.create_block(), self.fb.create_block());

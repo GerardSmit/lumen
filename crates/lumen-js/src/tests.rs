@@ -12710,3 +12710,36 @@ fn appends_to_fields_and_maybe_uninitialized_bindings_survive_compilation() {
     })()"#;
     assert_eq!(same_when_hot(src), "3000,3000,3000x,3001,ReferenceError");
 }
+
+#[test]
+fn compiled_number_appends_leave_their_operands_readable() {
+    // `+=` on a property is an append that does nothing for numbers; the registers it could
+    // have written must still hold what the addition after it reads.
+    let src = r#"(function () {
+        var seed = 1;
+        function rnd() { return (seed = (seed * 16807) % 2147483647) / 2147483647; }
+        function run() {
+            var b = []; seed = 1;
+            for (var i = 0; i < 5; i++) b.push({ x: rnd(), y: rnd(), vx: 0, vy: 0, m: rnd() + 1 });
+            for (var n = 0; n < 2000; n++) {
+                for (var i = 0; i < 5; i++) {
+                    var a = b[i];
+                    for (var j = i + 1; j < 5; j++) {
+                        var c = b[j];
+                        var dx = a.x - c.x, dy = a.y - c.y;
+                        var d = dx * dx + dy * dy + 0.01;
+                        var m = 0.001 / (d * Math.sqrt(d));
+                        a.vx -= dx * c.m * m; a.vy -= dy * c.m * m;
+                        c.vx += dx * a.m * m; c.vy += dy * a.m * m;
+                    }
+                }
+                for (var i = 0; i < 5; i++) { var a = b[i]; a.x += a.vx * 0.001; a.y += a.vy * 0.001; }
+            }
+            return b[0].x.toFixed(9) + ' ' + b[4].vy.toFixed(9);
+        }
+        var out = [];
+        for (var k = 0; k < 4; k++) out.push(run());
+        return out.join();
+    })()"#;
+    same_when_hot(src);
+}

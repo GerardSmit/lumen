@@ -774,6 +774,10 @@ pub(super) fn idles(idle: Option<(u8, u8)>, kinds: &[Kind]) -> bool {
     idle.is_some_and(|(x, y)| [x, y].iter().any(|&r| matches!(kinds.get(r as usize), Some(Kind::Num | Kind::Int))))
 }
 
+fn undecided(idle: (u8, u8), kinds: &[Kind]) -> bool {
+    [idle.0, idle.1].iter().any(|&r| kinds.get(r as usize) == Some(&Kind::Undef))
+}
+
 /// Register writes of an instruction with their kinds, given the current kinds.
 fn writes<L: Lang>(
     p: &Proto<L>,
@@ -791,7 +795,17 @@ fn writes<L: Lang>(
     let n = kinds.len();
     let Some(op) = insn.op() else {
         match L::jit_ext(insn) {
-            ExtJit::LeafBranch { idle, .. } if idles(idle, kinds) => {}
+            // Doing nothing, the registers keep what they held. While a kind that could
+            // decide that is not computed yet, say nothing about them.
+            ExtJit::LeafBranch { idle: Some(idle), writes: Some((first, count)), .. }
+                if idles(Some(idle), kinds) || undecided(idle, kinds) =>
+            {
+                if idles(Some(idle), kinds) {
+                    for r in first as usize..(first as usize + count as usize).min(n) {
+                        out.push((r, kinds[r]));
+                    }
+                }
+            }
             ExtJit::Call {
                 writes: Some((first, count)),
                 ..
