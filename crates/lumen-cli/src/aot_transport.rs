@@ -276,7 +276,7 @@ fn read_byte(port: &mut dyn serialport::SerialPort, deadline: Instant) -> Result
                     std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
                 ) =>
             {
-                ()
+                
             }
             Err(error) => return Err(format!("serial read: {error}")),
         }

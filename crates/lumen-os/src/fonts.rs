@@ -228,9 +228,9 @@ mod tests {
         };
         let all = list_font_files(&[root.clone(), root.join("a")], 6, 100);
         assert_eq!(names(all), ["a/b/c/three.ttf", "a/b/two.ttf", "a/one.ttc", "a.otf", "z.ttf"]);
-        let shallow = list_font_files(&[root.clone()], 1, 100);
+        let shallow = list_font_files(std::slice::from_ref(&root), 1, 100);
         assert_eq!(names(shallow), ["a/one.ttc", "a.otf", "z.ttf"]);
-        assert_eq!(list_font_files(&[root.clone()], 6, 2).len(), 2);
+        assert_eq!(list_font_files(std::slice::from_ref(&root), 6, 2).len(), 2);
         let _ = std::fs::remove_dir_all(&root);
     }
 

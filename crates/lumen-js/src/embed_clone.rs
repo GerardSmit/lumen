@@ -294,7 +294,7 @@ impl Interp {
         let end = length
             .checked_mul(size)
             .and_then(|bytes| bytes.checked_add(byte_offset));
-        if byte_offset % size != 0 || end.is_none_or(|end| end > available) {
+        if !byte_offset.is_multiple_of(size) || end.is_none_or(|end| end > available) {
             return Err(self.make_error("RangeError", "typed array window is out of bounds"));
         }
         let object = Object::new(self.extra_protos.get(kind.name()).cloned());

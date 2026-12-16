@@ -65,7 +65,7 @@ class P {
     assert_eq!(rt.run_entry(asm).unwrap(), 2);
     let def = rt.ts.universe.find_in(asm, "", "Item").unwrap();
     let ty = rt.ts.type_from_def(def).unwrap();
-    let method = rt.ts.ty(ty).methods.iter().copied().find(|&m| &*rt.ts.method(m).name == "Get").unwrap();
+    let method = rt.ts.ty(ty).methods.iter().copied().find(|&m| rt.ts.method(m).name == "Get").unwrap();
     rt.bind_method(method, |_, _| Ok(Value::i4(31)));
     assert_eq!(rt.run_entry(asm).unwrap(), 31);
 }

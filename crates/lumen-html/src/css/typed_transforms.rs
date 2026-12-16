@@ -674,6 +674,25 @@ pub(crate) fn combine_resolved(from:&[Transform],to:&[Transform],operation:regis
     })
 }
 
+fn matched_rotation_arguments(mut a:[f64;4],mut b:[f64;4])->Option<([f64;4],[f64;4])>{
+    let axis=|value:[f64;4]|{let length=libm::sqrt(value[0]*value[0]+value[1]*value[1]+value[2]*value[2]);if length==0.0{[0.0;3]}else{[value[0]/length,value[1]/length,value[2]/length]}};
+    let aa=axis(a);let bb=axis(b);
+    if aa==[0.0;3]{a[3]=0.0;}if bb==[0.0;3]{b[3]=0.0;}
+    if aa!=bb&&a[3]!=0.0&&b[3]!=0.0{return None;}
+    let chosen=if a[3]!=0.0{aa}else if b[3]!=0.0{bb}else{[0.0,0.0,1.0]};
+    a[..3].copy_from_slice(&chosen);b[..3].copy_from_slice(&chosen);Some((a,b))
+}
+/// Individual rotate and transform rotate3d use the same primitive matching
+/// and maintained homogeneous quaternion algorithms. Resolved individual
+/// endpoints take the fixed-size numeric path without string round trips.
+pub(super) fn combine_rotation_arguments(a:[f64;4],b:[f64;4],operation:registered_properties::ComputedValueOperation)->Option<[f64;4]>{
+    use registered_properties::ComputedValueOperation as Op;
+    if let Some((a,b))=matched_rotation_arguments(a,b){return Some([a[0],a[1],a[2],combine_scalar(a[3],b[3],operation,0.0)?]);}
+    let matrix=|v:[f64;4]|lumen_common::dom_geometry::Matrix::default().rotated_axis(v[0],v[1],v[2],v[3]);
+    let left=matrix(a);let right=matrix(b);
+    match operation{Op::Interpolate(p)=>left.interpolate_rotation(right,p),Op::Add=>left.accumulated_rotation(right,1.0),Op::Accumulate(n)=>left.accumulated_rotation(right,n)}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -803,23 +822,4 @@ mod tests {
         }
         assert!(function_tokens(&"rotate(1deg)".repeat(33)).is_none());
     }
-}
-
-fn matched_rotation_arguments(mut a:[f64;4],mut b:[f64;4])->Option<([f64;4],[f64;4])>{
-    let axis=|value:[f64;4]|{let length=libm::sqrt(value[0]*value[0]+value[1]*value[1]+value[2]*value[2]);if length==0.0{[0.0;3]}else{[value[0]/length,value[1]/length,value[2]/length]}};
-    let aa=axis(a);let bb=axis(b);
-    if aa==[0.0;3]{a[3]=0.0;}if bb==[0.0;3]{b[3]=0.0;}
-    if aa!=bb&&a[3]!=0.0&&b[3]!=0.0{return None;}
-    let chosen=if a[3]!=0.0{aa}else if b[3]!=0.0{bb}else{[0.0,0.0,1.0]};
-    a[..3].copy_from_slice(&chosen);b[..3].copy_from_slice(&chosen);Some((a,b))
-}
-/// Individual rotate and transform rotate3d use the same primitive matching
-/// and maintained homogeneous quaternion algorithms. Resolved individual
-/// endpoints take the fixed-size numeric path without string round trips.
-pub(super) fn combine_rotation_arguments(a:[f64;4],b:[f64;4],operation:registered_properties::ComputedValueOperation)->Option<[f64;4]>{
-    use registered_properties::ComputedValueOperation as Op;
-    if let Some((a,b))=matched_rotation_arguments(a,b){return Some([a[0],a[1],a[2],combine_scalar(a[3],b[3],operation,0.0)?]);}
-    let matrix=|v:[f64;4]|lumen_common::dom_geometry::Matrix::default().rotated_axis(v[0],v[1],v[2],v[3]);
-    let left=matrix(a);let right=matrix(b);
-    match operation{Op::Interpolate(p)=>left.interpolate_rotation(right,p),Op::Add=>left.accumulated_rotation(right,1.0),Op::Accumulate(n)=>left.accumulated_rotation(right,n)}
 }

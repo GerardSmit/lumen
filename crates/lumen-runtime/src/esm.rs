@@ -769,7 +769,7 @@ impl LoaderCache {
         if lumen_js::memstats::enabled() {
             let lookups = self.diagnostic_lookups.get().wrapping_add(1);
             self.diagnostic_lookups.set(lookups);
-            if lookups % 4096 == 0 {
+            if lookups.is_multiple_of(4096) {
                 let keys = self.keys.borrow();
                 let sources = self.sources.borrow();
                 let memo = self.memo.borrow();

@@ -402,7 +402,7 @@ impl Host for Pas {
         match e.kind {
             ErrorKind::ZeroDivision => ops::throw(DIVIDE_BY_ZERO, ""),
             ErrorKind::Index => ops::throw(OUT_OF_RANGE, ""),
-            _ => ops::throw(CUSTOM_ERROR, &e.message.to_string()),
+            _ => ops::throw(CUSTOM_ERROR, e.message.as_ref()),
         }
     }
 

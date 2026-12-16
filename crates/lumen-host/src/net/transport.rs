@@ -201,49 +201,6 @@ impl NativeIdentityOwner for TransportOwner {
     }
 }
 
-#[cfg(test)]
-mod ownership_tests {
-    use super::*;
-
-    #[test]
-    fn specification_http_transport_retains_live_request_handles_and_releases_retired_realms() {
-        for reinstall in [false,true] {
-        let mut engine=lumen_js::Engine::new();
-        let child=engine.ctx().create_host_realm();
-        let weak_global=engine.ctx().weak_value(&child.global()).expect("child global");
-        let transport=engine.ctx().with_host_realm(&child,|ctx| {
-            let global=ctx.global_object();
-            let request=ctx.eval_in_realm(&global,"({request(){return globalThis}})").ok().expect("request module");
-            let policy=ctx.eval_in_realm(&global,"({requestSync(){return globalThis}})").ok().expect("policy module");
-            Transport::install(ctx,request,policy.clone(),policy).expect("install captured modules");
-            let first=Transport::current(ctx).expect("installed transport");
-            let again=Transport::current(ctx).expect("same captured transport");
-            assert!(Rc::ptr_eq(&first,&again));
-            assert_eq!(first.sync.object_identity(),first.policy.object_identity(),"two physical captured handles may own the same policy object");
-            drop(again);
-            if reinstall {
-                ctx.freeze_native_object(&global);
-                Transport::install(ctx,Value::Undefined,Value::Undefined,Value::Undefined).expect("reinstall internal transport on frozen global");
-                let replacement=Transport::current(ctx).expect("replacement transport");
-                assert!(!Rc::ptr_eq(&first,&replacement),"reinstallation replaces only the installed lookup, preserving live requests");
-            }
-            first
-        }).expect("enter child realm");
-        engine.ctx().dispose_host_realm(&child).expect("dispose inactive realm");
-        drop(child);
-        engine.ctx().collect_garbage_for_host();
-        assert!(weak_global.upgrade().is_some(),"a live request handle retains its original transport realm");
-        let function=transport.callable_member(engine.ctx(),&transport.request,"request").expect("original request method");
-        let origin=engine.ctx().invoke(function,transport.request.clone(),&[]).ok().expect("retained request remains usable");
-        assert_eq!(origin.object_identity(),weak_global.upgrade().and_then(|value|value.object_identity()));
-        drop(origin);
-        drop(transport);
-        engine.ctx().collect_garbage_for_host();
-        assert!(weak_global.upgrade().is_none(),"installed lookup alone must not root a retired realm");
-        }
-    }
-}
-
 impl Transport {
     /// Register the transport of the current realm. `request` has `request()`; `sync` has
     /// `requestSync()`; `policy` (the same object or another) may have `policyHandledByHost` and
@@ -624,4 +581,47 @@ pub fn read_chunk(
         .member_get(&promise, "then")
         .and_then(|then| ctx.invoke(then, promise.clone(), &[on_chunk, on_error]));
     let _ = attached;
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+
+    #[test]
+    fn specification_http_transport_retains_live_request_handles_and_releases_retired_realms() {
+        for reinstall in [false,true] {
+        let mut engine=lumen_js::Engine::new();
+        let child=engine.ctx().create_host_realm();
+        let weak_global=engine.ctx().weak_value(&child.global()).expect("child global");
+        let transport=engine.ctx().with_host_realm(&child,|ctx| {
+            let global=ctx.global_object();
+            let request=ctx.eval_in_realm(&global,"({request(){return globalThis}})").ok().expect("request module");
+            let policy=ctx.eval_in_realm(&global,"({requestSync(){return globalThis}})").ok().expect("policy module");
+            Transport::install(ctx,request,policy.clone(),policy).expect("install captured modules");
+            let first=Transport::current(ctx).expect("installed transport");
+            let again=Transport::current(ctx).expect("same captured transport");
+            assert!(Rc::ptr_eq(&first,&again));
+            assert_eq!(first.sync.object_identity(),first.policy.object_identity(),"two physical captured handles may own the same policy object");
+            drop(again);
+            if reinstall {
+                ctx.freeze_native_object(&global);
+                Transport::install(ctx,Value::Undefined,Value::Undefined,Value::Undefined).expect("reinstall internal transport on frozen global");
+                let replacement=Transport::current(ctx).expect("replacement transport");
+                assert!(!Rc::ptr_eq(&first,&replacement),"reinstallation replaces only the installed lookup, preserving live requests");
+            }
+            first
+        }).expect("enter child realm");
+        engine.ctx().dispose_host_realm(&child).expect("dispose inactive realm");
+        drop(child);
+        engine.ctx().collect_garbage_for_host();
+        assert!(weak_global.upgrade().is_some(),"a live request handle retains its original transport realm");
+        let function=transport.callable_member(engine.ctx(),&transport.request,"request").expect("original request method");
+        let origin=engine.ctx().invoke(function,transport.request.clone(),&[]).ok().expect("retained request remains usable");
+        assert_eq!(origin.object_identity(),weak_global.upgrade().and_then(|value|value.object_identity()));
+        drop(origin);
+        drop(transport);
+        engine.ctx().collect_garbage_for_host();
+        assert!(weak_global.upgrade().is_none(),"installed lookup alone must not root a retired realm");
+        }
+    }
 }

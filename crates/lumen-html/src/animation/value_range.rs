@@ -98,10 +98,7 @@ pub fn add_text_indent(base: &str, value: &str, delta: Option<(&str, u64)>) -> O
 pub fn add_components(base: &str, value: &str, delta: Option<(&str, u64)>) -> Option<String> {
     let (list_base, list_value) = (crate::css::css_list_items(base), crate::css::css_list_items(value));
     if list_base.is_empty() || list_value.is_empty() { return None; }
-    let list_delta = match delta {
-        Some((delta, count)) => Some((crate::css::css_list_items(delta), count)),
-        None => None,
-    };
+    let list_delta = delta.map(|(delta, count)| (crate::css::css_list_items(delta), count));
     let mut count = if list_base.len() == list_value.len() { list_base.len() }
         else { lcm(list_base.len(), list_value.len())? };
     if let Some((items, _)) = &list_delta {

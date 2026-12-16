@@ -478,7 +478,7 @@ impl Drain {
         }
         let reader = self.reader.borrow().clone();
         if let Some(reader) = reader {
-            if let Ok(promise) = call(ctx, &reader, "cancel", &[reason.clone()]) {
+            if let Ok(promise) = call(ctx, &reader, "cancel", std::slice::from_ref(&reason)) {
                 swallow(ctx, &promise);
             }
         }

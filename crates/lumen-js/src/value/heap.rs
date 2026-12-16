@@ -184,7 +184,7 @@ pub(super) fn inline_dense(b: *mut GcBox) -> *mut DenseBuffers {
 }
 
 const _: () = assert!(CLASSES <= lumen_vm::heap::MAX_CLASSES);
-const _: () = assert!(lumen_vm::heap::SLOTS_OFF % SLOT_ALIGN_ALL == 0);
+const _: () = assert!(lumen_vm::heap::SLOTS_OFF.is_multiple_of(SLOT_ALIGN_ALL));
 const _: () = assert!(SlotClass::Inline6 as usize + 1 == CLASSES);
 // Inline storage must stay within `EntryVec`'s reach check (see `props::entries`).
 const _: () = assert!(INLINE_OFF <= 224);

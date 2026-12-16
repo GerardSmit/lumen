@@ -323,7 +323,7 @@ fn parse_source_rules_with_top(text: &str, parent_context: &[NestingContext<'_>]
     for context in parent_context {
         if matches!(context, NestingContext::StartingStyle) { starting_context = true; continue; }
         parent = Some(match context {
-            NestingContext::Style(selector) => resolve_selectors(selector, 0, parent.as_ref(), &namespaces)?,
+            NestingContext::Style(selector) => resolve_selectors(selector, 0, parent.as_ref(), namespaces)?,
             NestingContext::Scope(prelude) => scoped_parent(prelude, 0, parent.as_ref(), namespaces)?.0,
             NestingContext::StartingStyle => unreachable!(),
         });
@@ -908,7 +908,7 @@ fn parse_body(
             declaration_ranges: Vec::new(),
             children: Vec::new(),
             scope_prelude: scope_parent.as_ref().map(|value| Box::new(value.1.clone())),
-            css_scope: scope_parent.as_ref().map(|value| value.0.scope.clone()).flatten()
+            css_scope: scope_parent.as_ref().and_then(|value| value.0.scope.clone())
                 .or_else(|| parent.and_then(|value| value.scope.clone())),
             selectors: resolved.as_ref().map(|value| value.selectors.clone()),
         };

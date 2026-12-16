@@ -152,7 +152,7 @@ impl<E: DenseSlot> Drop for DenseStorage<E> {
 /// The element slots trailing in-box buffers at `slot`.
 #[inline(always)]
 fn in_box_slots<E: DenseSlot>(slot: *mut DenseBuffers<E>) -> *mut E {
-    const { assert!(std::mem::size_of::<DenseBuffers<E>>() % std::mem::align_of::<E>() == 0) };
+    const { assert!(std::mem::size_of::<DenseBuffers<E>>().is_multiple_of(std::mem::align_of::<E>())) };
     unsafe { slot.add(1).cast::<E>() }
 }
 

@@ -576,7 +576,7 @@ impl Translator<'_> {
                 self.skip = 1;
                 Ok(())
             }
-            _ => Err(format!("ldtoken is only supported as typeof(T) and array data (next: {:?})", next.map(|n| (n.opcode, n.operand))).into()),
+            _ => Err(format!("ldtoken is only supported as typeof(T) and array data (next: {:?})", next.map(|n| (n.opcode, n.operand)))),
         }
     }
 }

@@ -12,7 +12,7 @@ fn group(digits: &str, sep: char) -> String {
     let n = digits.len();
     let mut out = String::with_capacity(n + n / 3);
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (n - i) % 3 == 0 {
+        if i > 0 && (n - i).is_multiple_of(3) {
             out.push(sep);
         }
         out.push(c);
@@ -483,7 +483,7 @@ mod tests {
 
     #[test]
     fn floats() {
-        assert_eq!(fmt("%.2f|%8.3f|%f", &[Value::Float(3.14159), Value::Float(-2.5), Value::Float(1.0)]), "3.14|  -2.500|1.00");
+        assert_eq!(fmt("%.2f|%8.3f|%f", &[Value::Float(2.71459), Value::Float(-2.5), Value::Float(1.0)]), "2.71|  -2.500|1.00");
         assert_eq!(fmt("%n", &[Value::Float(1234567.891)]), "1,234,567.89");
         assert_eq!(fmt("%m", &[Value::Float(-1234.5)]), "-$1,234.50");
         assert_eq!(fmt("%e", &[Value::Float(12345.0)]), "1.23450000000000E+004");
@@ -508,7 +508,7 @@ mod tests {
     #[test]
     fn float_patterns() {
         let f = Formats::default();
-        assert_eq!(format_float("0.00", 3.14159, &f), "3.14");
+        assert_eq!(format_float("0.00", 2.71459, &f), "2.71");
         assert_eq!(format_float("#,##0.00", 1234567.891, &f), "1,234,567.89");
         assert_eq!(format_float("#.##", 0.5, &f), ".5");
         assert_eq!(format_float("#.##", 2.0, &f), "2");

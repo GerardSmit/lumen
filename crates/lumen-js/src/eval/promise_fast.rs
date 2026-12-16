@@ -882,7 +882,7 @@ impl Interp {
         let _ = if which == HOOK_INIT {
             self.call(f, Value::Undefined, &[promise.clone(), parent.clone()])
         } else {
-            self.call(f, Value::Undefined, &[promise.clone()])
+            self.call(f, Value::Undefined, std::slice::from_ref(promise))
         };
         if let Some(h) = self.promise_hooks.as_ref() {
             h.running.set(false);

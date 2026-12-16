@@ -231,7 +231,7 @@ lumen_vm::pack_spec! {
         is_handle: |bits| {
             // PACK_BIGINT/STR/SYM are 0x7ffd..=0x7fff in the top 16 bits; PACK_OBJ is 0xfff9.
             let top = bits >> 48;
-            top >= (PACK_BIGINT >> 48) && top <= (PACK_SYM >> 48) || top == PACK_OBJ >> 48
+            ((PACK_BIGINT >> 48)..=(PACK_SYM >> 48)).contains(&top) || top == PACK_OBJ >> 48
         },
     }
 }
@@ -1713,9 +1713,7 @@ impl Property {
         enumerable: bool,
         configurable: bool,
     ) -> Property {
-        let meta = (writable as usize) * PROP_WRITABLE
-            | (enumerable as usize) * PROP_ENUMERABLE
-            | (configurable as usize) * PROP_CONFIGURABLE;
+        let meta = ((writable as usize) * PROP_WRITABLE) | ((enumerable as usize) * PROP_ENUMERABLE) | ((configurable as usize) * PROP_CONFIGURABLE);
         Property {
             packed: PackedValue::pack(value),
             meta,
@@ -1728,9 +1726,7 @@ impl Property {
         enumerable: bool,
         configurable: bool,
     ) -> Property {
-        let flags = PROP_ACCESSOR
-            | (enumerable as usize) * PROP_ENUMERABLE
-            | (configurable as usize) * PROP_CONFIGURABLE;
+        let flags = PROP_ACCESSOR | ((enumerable as usize) * PROP_ENUMERABLE) | ((configurable as usize) * PROP_CONFIGURABLE);
         let ptr = Accessors::boxed(get, set);
         Property {
             packed: PackedValue::pack(Value::Undefined),

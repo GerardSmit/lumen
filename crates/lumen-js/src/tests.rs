@@ -2633,7 +2633,8 @@ fn compiled_parameterless_arguments_object() {
       function strictArgs() { "use strict"; try { return arguments.callee; } catch (e) { return e.constructor.name; } }
       collect("a", "b", "c") + "|" + (fresh() !== fresh()) + "|" + strictArgs();
     "#;
-    for tier in [crate::bytecode::Tier::Bytecode] {
+    {
+        let tier = crate::bytecode::Tier::Bytecode;
         let mut e = Engine::new();
         e.interp.tier = tier;
         e.interp.tier_threshold = 0;
@@ -2719,7 +2720,8 @@ fn jit_construct_arguments_apply_forwarder_preserves_live_guards() {
 
 #[test]
 fn compiled_typeof_unresolved_name() {
-    for tier in [crate::bytecode::Tier::Bytecode] {
+    {
+        let tier = crate::bytecode::Tier::Bytecode;
         let mut e = Engine::new();
         e.interp.tier = tier;
         e.interp.tier_threshold = 0;
@@ -2754,7 +2756,8 @@ fn compiled_update_free_name() {
       var bump = outer();
       bump() + "|" + bump();
     "#;
-    for tier in [crate::bytecode::Tier::Bytecode] {
+    {
+        let tier = crate::bytecode::Tier::Bytecode;
         let mut e = Engine::new();
         e.interp.tier = tier;
         e.interp.tier_threshold = 0;
@@ -2774,7 +2777,7 @@ fn compiled_regexp_literal_is_fresh() {
       a.lastIndex = 7;
       (a !== b) + ":" + b.lastIndex + ":" + b.source + ":" + b.flags;
     "#;
-    let stmts = crate::parser::parse_script(src, false).ok().expect("parse");
+    let stmts = crate::parser::parse_script(src, false).expect("parse");
     let func = stmts
         .iter()
         .find_map(|s| match s {
@@ -2783,7 +2786,8 @@ fn compiled_regexp_literal_is_fresh() {
         })
         .expect("function declaration");
     assert!(crate::bytecode::compile(&func).is_some());
-    for tier in [crate::bytecode::Tier::Bytecode] {
+    {
+        let tier = crate::bytecode::Tier::Bytecode;
         let mut e = Engine::new();
         e.interp.tier = tier;
         e.interp.tier_threshold = 0;
@@ -2800,7 +2804,7 @@ fn bytecode_compiles_labelled_loops() {
     // Labelled loops used to bail out of the compiler (falling back to the interpreter). They now
     // compile to the fast tier: assert `compile` actually produces a chunk rather than `None`.
     fn compiles(src: &str) -> bool {
-        let stmts = crate::parser::parse_script(src, false).ok().expect("parse");
+        let stmts = crate::parser::parse_script(src, false).expect("parse");
         let func = stmts
             .iter()
             .find_map(|s| match s {

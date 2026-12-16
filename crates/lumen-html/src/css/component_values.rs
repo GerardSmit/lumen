@@ -97,10 +97,10 @@ fn parse_inner(
     Ok(result)
 }
 
-fn parse_var_arguments<'a>(
-    body: &'a str,
+fn parse_var_arguments(
+    body: &str,
     base_offset: usize,
-) -> Result<(String, Option<&'a str>, usize), CssError> {
+) -> Result<(String, Option<&str>, usize), CssError> {
     let comma = top_level_comma(body, base_offset)?;
     let name_end = comma.unwrap_or(body.len());
     let name_slice = &body[..name_end];

@@ -78,7 +78,7 @@ fn color_is_context_free(color: &str) -> bool {
     }
     let mut word = String::new();
     let flush = |word: &mut String| {
-        let blocked = super::color_scheme::is_system_color(&word);
+        let blocked = super::color_scheme::is_system_color(word);
         word.clear();
         !blocked
     };

@@ -168,6 +168,7 @@ impl fmt::Display for CompileError {
 impl std::error::Error for CompileError {}
 
 #[derive(Clone, Debug)]
+#[derive(Default)]
 pub struct Options {
     /// Compile `return f(...)` as a tail call. Off by default: upstream Luau never does (stack
     /// traces and `error` levels keep every frame).
@@ -183,11 +184,6 @@ pub struct Options {
     pub userdata_types: Vec<Rc<str>>,
 }
 
-impl Default for Options {
-    fn default() -> Self {
-        Options { tail_calls: false, coverage_level: 0, type_info_level: 0, userdata_types: Vec::new() }
-    }
-}
 
 /// Compile a parsed chunk (the main function of `parser::parse`).
 pub fn compile<L: CompileTarget>(

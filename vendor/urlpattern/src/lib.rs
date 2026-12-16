@@ -202,8 +202,8 @@ impl UrlPatternInit {
     if let Some(pathname) = &self.pathname {
       result.pathname = Some(pathname.clone());
 
-      if let Some(base_url) = base_url {
-        if !base_url.cannot_be_a_base()
+      if let Some(base_url) = base_url
+        && !base_url.cannot_be_a_base()
           && !is_absolute_pathname(pathname, &kind)
         {
           let baseurl_path = url::quirks::pathname(base_url);
@@ -214,7 +214,6 @@ impl UrlPatternInit {
               Some(format!("{}{}", new_pathname, result.pathname.unwrap()));
           }
         }
-      }
 
       result.pathname = Some(canonicalize_and_process::process_pathname_init(
         &result.pathname.unwrap(),
@@ -327,14 +326,13 @@ impl<R: RegExp> UrlPattern<R> {
     )?;
 
     //  If processedInit["protocol"] is a special scheme and processedInit["port"] is its corresponding default port
-    if let Some(protocol) = &processed_init.protocol {
-      if is_special_scheme(protocol) {
+    if let Some(protocol) = &processed_init.protocol
+      && is_special_scheme(protocol) {
         let default_port = special_scheme_default_port(protocol);
         if default_port == processed_init.port.as_deref() {
           processed_init.port = Some(String::new())
         }
       }
-    }
 
     let protocol = Component::compile(
       processed_init.protocol.as_deref(),

@@ -115,7 +115,7 @@ impl Chunk {
                 }
             }
         }
-        if self.caches.len() != 0 && b.ic_filled == 0 {
+        if !self.caches.is_empty() && b.ic_filled == 0 {
             b.ic_idle_chunks = 1;
             b.ic_idle_bytes = parts[0];
         }
@@ -137,7 +137,7 @@ mod tests {
     use std::mem::size_of;
 
     fn chunk_of(src: &str) -> std::rc::Rc<super::super::Chunk> {
-        let stmts = crate::parser::parse_script(src, false).ok().expect("parse");
+        let stmts = crate::parser::parse_script(src, false).expect("parse");
         let func = stmts
             .iter()
             .find_map(|s| match s {

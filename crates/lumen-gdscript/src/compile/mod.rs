@@ -687,10 +687,7 @@ impl<'r> Compiler<'r> {
             .iter()
             .filter_map(|m| match m {
                 Member::Const(c) => Some(c.name.clone()),
-                Member::Enum(e) => match &e.name {
-                    Some(n) => Some(n.clone()),
-                    None => None,
-                },
+                Member::Enum(e) => e.name.as_ref().map(|n| n.clone()),
                 _ => None,
             })
             .collect();
@@ -870,11 +867,10 @@ impl<'r> Compiler<'r> {
                 return false;
             }
         }
-        if !parent.ret.is_variant() && !m.ret.is_variant() && !types::assignable(&m.ret, &parent.ret) {
-            if !(matches!(parent.ret, TypeSpec::Void) && matches!(m.ret, TypeSpec::Void)) {
+        if !parent.ret.is_variant() && !m.ret.is_variant() && !types::assignable(&m.ret, &parent.ret)
+            && !(matches!(parent.ret, TypeSpec::Void) && matches!(m.ret, TypeSpec::Void)) {
                 return false;
             }
-        }
         if matches!(parent.ret, TypeSpec::Void) != matches!(m.ret, TypeSpec::Void) && !m.ret.is_variant() {
             return false;
         }
@@ -888,14 +884,11 @@ impl<'r> Compiler<'r> {
             ConstState::Done(v, _) => Some(v),
             ConstState::Failed => None,
             ConstState::Evaluating => {
-                let line = match self.classes[id].ast.members.iter().find_map(|m| match m {
+                let line = self.classes[id].ast.members.iter().find_map(|m| match m {
                     Member::Const(c) if &*c.name == name => Some(c.line),
                     Member::Enum(e) if e.name.as_deref() == Some(name) => Some(e.line),
                     _ => None,
-                }) {
-                    Some(l) => l,
-                    None => 1,
-                };
+                }).unwrap_or(1);
                 self.error(line, format!("Could not resolve member \"{name}\": Cyclic reference."));
                 self.classes[id].consts.insert(name.into(), ConstState::Failed);
                 None
@@ -1672,15 +1665,14 @@ impl<'r> Compiler<'r> {
                     "SHADOWED_VARIABLE_BASE_CLASS",
                     format!("The local {} \"{}\" is shadowing an already-declared {} in the base class \"{}\".", what_word(what), name, kind, class_display(&b)),
                 );
-            } else if !k.is_script || k.native.as_ref() != "RefCounted" {
-                if k.natives.contains_key(name) {
+            } else if (!k.is_script || k.native.as_ref() != "RefCounted")
+                && k.natives.contains_key(name) {
                     self.warn(
                         line,
                         "SHADOWED_VARIABLE_BASE_CLASS",
                         format!("The local {} \"{}\" is shadowing an already-declared method in the base class \"{}\".", what_word(what), name, k.native),
                     );
                 }
-            }
         }
         if crate::builtins::is_global_name(self.rt, name) {
             let kind = crate::builtins::global_kind(self.rt, name);

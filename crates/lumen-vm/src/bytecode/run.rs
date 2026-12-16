@@ -811,8 +811,8 @@ fn dispatch_loop<L: Lang>(
                     }};
                 }
                 let mut op = op_of(w);
-                if op >= EXT_BASE {
-                    if op == BREAK {
+                if op >= EXT_BASE
+                    && op == BREAK {
                         let at = pc!() - 1;
                         save!(at);
                         match on_break(lang, th, at) {
@@ -832,7 +832,6 @@ fn dispatch_loop<L: Lang>(
                             }
                         }
                     }
-                }
                 // Constants, moves and successful fast extensions all fall
                 // through. Consume arbitrary mixtures in order, then dispatch
                 // the already fetched word (including calls and all widths

@@ -213,11 +213,10 @@ pub(super) fn operands(c: &Chunk) -> Result<(), String> {
                 }
             }
             Op::ImportCall(phase, _) => check(phase as usize, 3)?,
-            Op::ArrayCbGuard(kind) => {
-                if super::inline_callback::CbMethod::from_u8(kind).is_none() {
+            Op::ArrayCbGuard(kind)
+                if super::inline_callback::CbMethod::from_u8(kind).is_none() => {
                     return Err("bytecode: invalid callback kind".into());
                 }
-            }
             _ => {}
         }
     }
@@ -289,11 +288,10 @@ pub(super) fn validate(c: &Chunk) -> Result<usize, String> {
         let mut edges: Vec<(usize, usize, Vec<(usize, usize)>)> = Vec::new();
         match *op {
             Op::PushHandler(t) => h_after.push((t as usize, d)),
-            Op::PopHandler => {
-                if h_after.pop().is_none() {
+            Op::PopHandler
+                if h_after.pop().is_none() => {
                     return Err(format!("PopHandler at {pc} pops a handler it did not push"));
                 }
-            }
             _ => {}
         }
         if !matches!(

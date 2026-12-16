@@ -552,123 +552,6 @@ fn receive_after_quiet_trim<T>(
     }
 }
 
-#[cfg(test)]
-mod idle_tests {
-    use super::*;
-
-    #[test]
-    fn idle_pool_never_offers_more_than_its_warm_limit() {
-        let mut pool = IdlePool::new();
-        for _ in 0..MAX_IDLE_WORKERS {
-            let (tx, _) = channel::<()>();
-            assert!(pool.offer(std::sync::Arc::new(()), tx));
-        }
-        let (tx, _) = channel::<()>();
-        assert!(!pool.offer(std::sync::Arc::new(()), tx));
-        assert_eq!(pool.entries.len(), MAX_IDLE_WORKERS);
-    }
-
-    #[test]
-    fn quiet_pool_worker_exits_and_removes_its_exact_offer() {
-        let pool = std::sync::Arc::new(Mutex::new(IdlePool::new()));
-        let identity = std::sync::Arc::new(());
-        let (tx, rx) = channel::<()>();
-        assert!(pool.lock().unwrap().offer(identity.clone(), tx.clone()));
-        let other = std::sync::Arc::new(());
-        assert!(!pool.lock().unwrap().retire(&other));
-        let owner = pool.clone();
-        let worker = std::thread::spawn(move || {
-            receive_after_quiet_trim(&rx, || owner.lock().unwrap().retire(&identity)).is_err()
-        });
-        assert!(worker.join().unwrap());
-        assert!(pool.lock().unwrap().take().is_none());
-        assert!(tx.send(()).is_err());
-    }
-
-    #[test]
-    fn checked_out_worker_survives_timeout_before_job_dispatch() {
-        let pool = std::sync::Arc::new(Mutex::new(IdlePool::new()));
-        let identity = std::sync::Arc::new(());
-        let (tx, rx) = channel::<u8>();
-        assert!(pool.lock().unwrap().offer(identity.clone(), tx));
-        let reservation = pool.lock().unwrap().take().unwrap();
-        let (timeout_tx, timeout_rx) = channel();
-        let worker = std::thread::spawn(move || {
-            receive_after_quiet_trim(&rx, || {
-                let retired = pool.lock().unwrap().retire(&identity);
-                timeout_tx.send(retired).unwrap();
-                retired
-            })
-            .unwrap()
-        });
-        // Dispatch deliberately follows the worker's timeout; an absent offer is reserved,
-        // not eligible for exit. No speculative resend or second worker is needed.
-        assert!(!timeout_rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .unwrap());
-        reservation.send(42).unwrap();
-        assert_eq!(worker.join().unwrap(), 42);
-    }
-
-    #[test]
-    fn suspended_activation_resumes_after_the_quiet_trim_deadline() {
-        let mut engine = crate::Engine::new();
-        let first = engine
-            .eval(
-                r#"
-            let suspended = (function* (value) {
-                "use strict";
-                const text = "a captured string";
-                const next = yield value + arguments.length;
-                return value + next + (text === "a captured string" ? 1 : 0);
-            })(40);
-            suspended.next().value;
-        "#,
-                false,
-            )
-            .unwrap();
-        assert!(matches!(first, crate::Completion::Value(value) if value == "41"));
-        std::thread::sleep(std::time::Duration::from_millis(1500));
-        let resumed = engine
-            .eval("$262.gc(); suspended.next(8).value;", false)
-            .unwrap();
-        assert!(matches!(resumed, crate::Completion::Value(value) if value == "49"));
-    }
-
-    #[test]
-    fn silent_coroutine_pool_wait_releases_native_cache_before_reuse() {
-        let (job_tx, job_rx) = channel::<()>();
-        let (ready_tx, ready_rx) = channel();
-        let worker = std::thread::spawn(move || {
-            use std::alloc::{GlobalAlloc, Layout};
-            let allocator = crate::fastalloc::ClassAlloc;
-            let layout = Layout::from_size_align(112, 16).unwrap();
-            let blocks: Vec<_> = (0..20_000)
-                .map(|_| {
-                    // The library leaves global allocator selection to its embedder. Exercise
-                    // its cache explicitly with matching allocation/deallocation layouts.
-                    let block = unsafe { allocator.alloc(layout) };
-                    assert!(!block.is_null());
-                    block
-                })
-                .collect();
-            for block in blocks {
-                unsafe {
-                    allocator.dealloc(block, layout);
-                }
-            }
-            let cached = crate::fastalloc::cached_bytes_for_test();
-            ready_tx.send(cached).unwrap();
-            receive_after_quiet_trim(&job_rx, || false).unwrap();
-            crate::fastalloc::cached_bytes_for_test()
-        });
-        assert!(ready_rx.recv().unwrap() >= 2_000_000);
-        std::thread::sleep(std::time::Duration::from_millis(1500));
-        job_tx.send(()).unwrap();
-        assert!(worker.join().unwrap() < 64 * 1024);
-    }
-}
-
 struct RestoreDriverTables(*const ());
 
 impl Drop for RestoreDriverTables {
@@ -807,4 +690,121 @@ pub fn spawn_coroutine(interp: *mut Interp, body: SendBody) -> std::io::Result<C
         views: crate::lstr::view_registry_handle(),
         frame: Default::default(),
     }))
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+
+    #[test]
+    fn idle_pool_never_offers_more_than_its_warm_limit() {
+        let mut pool = IdlePool::new();
+        for _ in 0..MAX_IDLE_WORKERS {
+            let (tx, _) = channel::<()>();
+            assert!(pool.offer(std::sync::Arc::new(()), tx));
+        }
+        let (tx, _) = channel::<()>();
+        assert!(!pool.offer(std::sync::Arc::new(()), tx));
+        assert_eq!(pool.entries.len(), MAX_IDLE_WORKERS);
+    }
+
+    #[test]
+    fn quiet_pool_worker_exits_and_removes_its_exact_offer() {
+        let pool = std::sync::Arc::new(Mutex::new(IdlePool::new()));
+        let identity = std::sync::Arc::new(());
+        let (tx, rx) = channel::<()>();
+        assert!(pool.lock().unwrap().offer(identity.clone(), tx.clone()));
+        let other = std::sync::Arc::new(());
+        assert!(!pool.lock().unwrap().retire(&other));
+        let owner = pool.clone();
+        let worker = std::thread::spawn(move || {
+            receive_after_quiet_trim(&rx, || owner.lock().unwrap().retire(&identity)).is_err()
+        });
+        assert!(worker.join().unwrap());
+        assert!(pool.lock().unwrap().take().is_none());
+        assert!(tx.send(()).is_err());
+    }
+
+    #[test]
+    fn checked_out_worker_survives_timeout_before_job_dispatch() {
+        let pool = std::sync::Arc::new(Mutex::new(IdlePool::new()));
+        let identity = std::sync::Arc::new(());
+        let (tx, rx) = channel::<u8>();
+        assert!(pool.lock().unwrap().offer(identity.clone(), tx));
+        let reservation = pool.lock().unwrap().take().unwrap();
+        let (timeout_tx, timeout_rx) = channel();
+        let worker = std::thread::spawn(move || {
+            receive_after_quiet_trim(&rx, || {
+                let retired = pool.lock().unwrap().retire(&identity);
+                timeout_tx.send(retired).unwrap();
+                retired
+            })
+            .unwrap()
+        });
+        // Dispatch deliberately follows the worker's timeout; an absent offer is reserved,
+        // not eligible for exit. No speculative resend or second worker is needed.
+        assert!(!timeout_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap());
+        reservation.send(42).unwrap();
+        assert_eq!(worker.join().unwrap(), 42);
+    }
+
+    #[test]
+    fn suspended_activation_resumes_after_the_quiet_trim_deadline() {
+        let mut engine = crate::Engine::new();
+        let first = engine
+            .eval(
+                r#"
+            let suspended = (function* (value) {
+                "use strict";
+                const text = "a captured string";
+                const next = yield value + arguments.length;
+                return value + next + (text === "a captured string" ? 1 : 0);
+            })(40);
+            suspended.next().value;
+        "#,
+                false,
+            )
+            .unwrap();
+        assert!(matches!(first, crate::Completion::Value(value) if value == "41"));
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let resumed = engine
+            .eval("$262.gc(); suspended.next(8).value;", false)
+            .unwrap();
+        assert!(matches!(resumed, crate::Completion::Value(value) if value == "49"));
+    }
+
+    #[test]
+    fn silent_coroutine_pool_wait_releases_native_cache_before_reuse() {
+        let (job_tx, job_rx) = channel::<()>();
+        let (ready_tx, ready_rx) = channel();
+        let worker = std::thread::spawn(move || {
+            use std::alloc::{GlobalAlloc, Layout};
+            let allocator = crate::fastalloc::ClassAlloc;
+            let layout = Layout::from_size_align(112, 16).unwrap();
+            let blocks: Vec<_> = (0..20_000)
+                .map(|_| {
+                    // The library leaves global allocator selection to its embedder. Exercise
+                    // its cache explicitly with matching allocation/deallocation layouts.
+                    let block = unsafe { allocator.alloc(layout) };
+                    assert!(!block.is_null());
+                    block
+                })
+                .collect();
+            for block in blocks {
+                unsafe {
+                    allocator.dealloc(block, layout);
+                }
+            }
+            let cached = crate::fastalloc::cached_bytes_for_test();
+            ready_tx.send(cached).unwrap();
+            receive_after_quiet_trim(&job_rx, || false).unwrap();
+            crate::fastalloc::cached_bytes_for_test()
+        });
+        assert!(ready_rx.recv().unwrap() >= 2_000_000);
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        job_tx.send(()).unwrap();
+        assert!(worker.join().unwrap() < 64 * 1024);
+    }
 }

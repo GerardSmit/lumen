@@ -130,7 +130,7 @@ impl<T: Pod> View<'_, T> {
 /// `bytes` as `[T]`: borrowed when aligned, else copied. `None` when the length does not fit.
 pub fn cast_slice<T: Pod>(bytes: &[u8]) -> Option<Cow<'_, [T]>> {
     let size = std::mem::size_of::<T>();
-    if size == 0 || bytes.len() % size != 0 {
+    if size == 0 || !bytes.len().is_multiple_of(size) {
         return None;
     }
     let n = bytes.len() / size;
@@ -148,7 +148,7 @@ pub fn cast_slice<T: Pod>(bytes: &[u8]) -> Option<Cow<'_, [T]>> {
 /// `bytes` as `&mut [T]` in place. `None` when the length or the address does not fit `T`.
 pub fn cast_slice_mut<T: Pod>(bytes: &mut [u8]) -> Option<&mut [T]> {
     let size = std::mem::size_of::<T>();
-    if size == 0 || bytes.len() % size != 0 || !(bytes.as_ptr() as usize).is_multiple_of(std::mem::align_of::<T>()) {
+    if size == 0 || !bytes.len().is_multiple_of(size) || !(bytes.as_ptr() as usize).is_multiple_of(std::mem::align_of::<T>()) {
         return None;
     }
     // SAFETY: aligned, in bounds, exclusively borrowed, and `T: Pod` accepts any bits written.

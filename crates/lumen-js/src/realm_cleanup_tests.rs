@@ -72,7 +72,7 @@ fn disposed_realm_collection_preserves_external_handles() {
         ));
         assert!(
             matches!(object.borrow().props.get("self").unwrap().value(), Value::Obj(other)
-            if crate::value::Gc::as_ptr(&other) == crate::value::Gc::as_ptr(&object))
+            if crate::value::Gc::as_ptr(&other) == crate::value::Gc::as_ptr(object))
         );
         drop(value);
         collect_disposed_realms();

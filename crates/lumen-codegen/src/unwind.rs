@@ -102,7 +102,7 @@ pub fn arm_save(reg: u8, float: bool, offset: u32) -> Vec<u8> {
 
 impl ArmWindows {
     pub fn finish(&self, function_len: usize) -> Result<Vec<u8>, String> {
-        if function_len % 4 != 0
+        if !function_len.is_multiple_of(4)
             || function_len / 4 >= 1 << 18
             || self.epilogues.len() > u16::MAX as usize
         {

@@ -272,11 +272,11 @@ fn condition(tokens: &[Token<'_>], scope: &IfScope<'_>) -> Truth {
         return head;
     }
     let all = container_query::keyword(&tokens[1], "and");
-    if tokens.len() % 2 == 0 || !(all || container_query::keyword(&tokens[1], "or")) {
+    if tokens.len().is_multiple_of(2) || !(all || container_query::keyword(&tokens[1], "or")) {
         return Truth::Unknown;
     }
     let mut result = head;
-    for pair in tokens[1..].chunks_exact(2) {
+    for pair in tokens[1..].as_chunks::<2>().0 {
         if !container_query::keyword(&pair[0], if all { "and" } else { "or" }) {
             return Truth::Unknown;
         }

@@ -253,7 +253,7 @@ fn run_thread_body(rt: &mut CilCtx, thread: &Value) -> R<()> {
 fn run_thread_start(rt: &mut CilCtx, thread: &Value) -> R<()> {
     let helper = ref_field(rt, thread, "_startHelper");
     let Some(ht) = Runtime::obj_type(&helper) else { return Ok(()) };
-    let run = rt.ts.ty(ht).methods.iter().copied().find(|&m| &*rt.ts.method(m).name == "Run" && rt.ts.method(m).sig().params.is_empty());
+    let run = rt.ts.ty(ht).methods.iter().copied().find(|&m| rt.ts.method(m).name == "Run" && rt.ts.method(m).sig().params.is_empty());
     let Some(run) = run else { return rt.bad_program("Thread.StartHelper.Run is missing") };
     let f = rt.method_value(run);
     let previous = rt.threads.current.replace(thread.clone());

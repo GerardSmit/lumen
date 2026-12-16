@@ -239,7 +239,7 @@ impl Brackets {
             None if prev == Prev::Punct(Punct::RParen) => {
                 // A body after `)` — either a function body (classified by `pending_fn`) or a
                 // control block / method (statement position).
-                self.pending_fn.pop().map_or(true, |is_expr| !is_expr)
+                self.pending_fn.pop().is_none_or(|is_expr| !is_expr)
             }
             None if prev == Prev::Start && self.expr_start => false,
             None => prev.block_follows(),
@@ -408,7 +408,7 @@ impl LexScratch {
     /// Keep the allocation of `tokens`, which the caller is done with, for the next lex.
     pub(crate) fn recycle(&mut self, tokens: TokVec) {
         if let Some(chunk) = tokens.into_first_chunk() {
-            if self.chunk.as_ref().map_or(true, |c| c.capacity() < chunk.capacity()) {
+            if self.chunk.as_ref().is_none_or(|c| c.capacity() < chunk.capacity()) {
                 self.chunk = Some(chunk);
             }
         }
@@ -444,8 +444,8 @@ pub(crate) fn give_lazy_scratch(mut scratch: LexScratch) {
     let _ = LAZY_SCRATCH.try_with(|c| c.set(Some(scratch)));
 }
 
-pub(crate) fn tokenize_pieces<'a>(
-    pieces: &[&'a str],
+pub(crate) fn tokenize_pieces(
+    pieces: &[&str],
     html_comments: bool,
     line: u32,
     opts: LexOpts,
@@ -453,8 +453,8 @@ pub(crate) fn tokenize_pieces<'a>(
     tokenize_pieces_with(pieces, html_comments, line, opts, &mut LexScratch::default())
 }
 
-pub(crate) fn tokenize_pieces_with<'a>(
-    pieces: &[&'a str],
+pub(crate) fn tokenize_pieces_with(
+    pieces: &[&str],
     html_comments: bool,
     line: u32,
     opts: LexOpts,
@@ -2692,7 +2692,7 @@ mod tests {
                 ..LexOpts::default()
             };
             let skimmed = tokenize_opts(&src, true, 1, opts).err().expect("error");
-            let full = tokenize_goal(&src, true).err().expect("error");
+            let full = tokenize_goal(&src, true).expect_err("error");
             assert_eq!((skimmed.message, skimmed.line, skimmed.at_eof), (full.message, full.line, full.at_eof), "{body:?}");
         }
     }
@@ -2844,7 +2844,7 @@ mod tests {
         let hints = tokenize_opts(&src, true, 1, opts).unwrap().skim_hints;
         assert_eq!(hints.len(), 2);
         let close_a = src.find("\n}").unwrap() + 1;
-        assert_eq!(hints[0], (src.find("{ /*").unwrap() as u32 + 0, (close_a as u32) << 1 | 1));
+        assert_eq!(hints[0], ((src.find("{ /*").unwrap() as u32), (close_a as u32) << 1 | 1));
         let close_b = src.rfind("} }").unwrap();
         assert_eq!(hints[1].1, (close_b as u32) << 1);
     }

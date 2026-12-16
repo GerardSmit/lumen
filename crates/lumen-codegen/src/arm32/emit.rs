@@ -48,7 +48,7 @@ impl Frame {
         let pushed = 4 * push_mask.count_ones() + 8 * fp_count as u32;
         let slot_base = outgoing;
         let mut size = outgoing + 8 * alloc.num_slots;
-        if (pushed + size) % 8 != 0 {
+        if !(pushed + size).is_multiple_of(8) {
             size += 4;
         }
         if size > MAX_FRAME {

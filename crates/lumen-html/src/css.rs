@@ -641,7 +641,7 @@ fn list_style_type(raw: &str) -> Option<ListStyleType> {
         _ if raw.get(..8).is_some_and(|head| head.eq_ignore_ascii_case("symbols(")) => {
             ListStyleType::Unsupported(parse_counter_style(raw)?)
         }
-        _ => ListStyleType::Unsupported(Arc::from(parse_counter_ident(raw)?)),
+        _ => ListStyleType::Unsupported(parse_counter_ident(raw)?),
     })
 }
 
@@ -4950,7 +4950,7 @@ impl Style {
         if !supports_property_value(property,value) {return Ok(None);}
         let mut eligibility=EffectEligibility::all();
         eligibility.registrations=registrations;
-        eligibility.baseline_inherited=[0;(PROPERTY_COUNT+63)/64];
+        eligibility.baseline_inherited=[0;PROPERTY_COUNT.div_ceil(64)];
         eligibility.root=pseudo.is_none() && document.parent(node).ok().flatten()
             .is_some_and(|parent|matches!(document.kind(parent),Ok(NodeKind::Document)));
         eligibility.set_query_context(query);
@@ -6315,7 +6315,7 @@ impl AttributeSelector {
                     false
                 } else if ascii_insensitive {
                     let needle = expected.as_bytes();
-                    actual.as_bytes().len() >= needle.len()
+                    actual.len() >= needle.len()
                         && actual
                             .as_bytes()
                             .windows(needle.len())
@@ -8186,12 +8186,12 @@ struct RuleBuckets {
 impl RuleBuckets {
     #[cfg(test)]
     fn new(rules: &[Rule], keep: impl Fn(&Rule) -> bool) -> Self {
-        Self::index(rules.iter().enumerate().filter(|(_, rule)| keep(rule)), rules.len(), false, |order| SelectorCandidate::bare(order))
+        Self::index(rules.iter().enumerate().filter(|(_, rule)| keep(rule)), rules.len(), false, SelectorCandidate::bare)
     }
 
     /// Like `new` over only the rules at `orders`, which must be ascending.
     fn of_orders(rules: &[Rule], orders: &[usize], keep: impl Fn(&Rule) -> bool) -> Self {
-        Self::index(orders.iter().map(|&order| (order, &rules[order])).filter(|(_, rule)| keep(rule)), orders.len(), false, |order| SelectorCandidate::bare(order))
+        Self::index(orders.iter().map(|&order| (order, &rules[order])).filter(|(_, rule)| keep(rule)), orders.len(), false, SelectorCandidate::bare)
     }
 
     /// Adds the buckets of the rules at `orders`, which must all follow the ones already held.
@@ -9667,11 +9667,10 @@ fn rule_media_matches(&self, order: usize) -> bool {
             let hit = self.effect_parse_cache.get(&key).filter(|entry| entry.0 == source);
             let cached = match hit {
                 Some(hit) => Some(hit.1.clone()),
-                None => declarations(&source, 0).ok().map(|fresh| {
+                None => declarations(&source, 0).ok().inspect(|fresh| {
                     if source.len() <= 1024 {
                         self.effect_parse_cache.insert(key, Arc::new((source, fresh.clone())));
                     }
-                    fresh
                 }),
             };
             if let Some(mut parsed_pair) = cached {
@@ -12026,7 +12025,7 @@ fn context_length_value(slot: usize, raw: &str, context: LengthContext, nonnegat
     if matches!(slot,214|215) {
         return decoration_length_with_context(raw,context,query).map(|value|Value::DecorationLength(slot,value));
     }
-    if matches!(slot,228|229|230) {return border_images::parse_component(slot,raw,context,query,Style::initial().color).map(|value|Value::BorderImage(slot,Arc::new(value)));}
+    if matches!(slot,228..=230) {return border_images::parse_component(slot,raw,context,query,Style::initial().color).map(|value|Value::BorderImage(slot,Arc::new(value)));}
     if slot == 26 {
         return border_spacing_with_query(raw, Some(context), query).map(Value::BorderSpacing);
     }
@@ -12839,7 +12838,8 @@ fn color_depth(input: &str, depth: u8) -> Option<Rgba> {
     let (r, g, b, a) = match value {
         "transparent" => (0, 0, 0, 0),
         _ => {
-            if let Some(hex) = value.strip_prefix('#') {
+            {
+                let hex = value.strip_prefix('#')?;
                 if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                     return None;
                 }
@@ -12862,7 +12862,7 @@ fn color_depth(input: &str, depth: u8) -> Option<Rgba> {
                 } else {
                     return None;
                 }
-            } else {return None;}
+            }
         }
     };
     Some(Rgba { r, g, b, a })
@@ -13229,10 +13229,9 @@ fn parse_supports_condition(input: &str, nesting: usize, namespaces: &NamespaceM
 
     let (operator, mut operand) = if let Some(end) = condition_keyword(input, position, "and") {
         (false, end)
-    } else if let Some(end) = condition_keyword(input, position, "or") {
-        (true, end)
     } else {
-        return None;
+        let end = condition_keyword(input, position, "or")?;
+        (true, end)
     };
     skip_css_space_comments(input, &mut operand)?;
     if operand == position {
@@ -13258,10 +13257,9 @@ fn parse_supports_condition(input: &str, nesting: usize, namespaces: &NamespaceM
         }
         let (next_operator, end) = if let Some(end) = condition_keyword(input, position, "and") {
             (false, end)
-        } else if let Some(end) = condition_keyword(input, position, "or") {
-            (true, end)
         } else {
-            return None;
+            let end = condition_keyword(input, position, "or")?;
+            (true, end)
         };
         if next_operator != operator {
             return None;
@@ -13469,7 +13467,7 @@ pub fn serialize_color_scheme_declaration(raw: &str) -> Option<String> {
 
 /// Parse one `var()` function body. The caller supplies the byte index of its
 /// opening parenthesis; the returned end is exclusive and includes `)`.
-fn variable_reference<'a>(input: &'a str, open: usize) -> Option<(usize, String, Option<&'a str>)> {
+fn variable_reference(input: &str, open: usize) -> Option<(usize, String, Option<&str>)> {
     let end = matching_css_block(input, open)?;
     let body = input.get(open + 1..end.checked_sub(1)?)?;
     let mut position = 0;
@@ -15758,7 +15756,7 @@ pub fn parse_animation_shadows(property:&str,input:&str,style:&Style,viewport:Me
 /// Dependencies use the same bounded CSS component grammar and typed numeric
 /// expression parser as computed shadow lengths.
 pub fn animation_shadow_query_dependent(input:&str)->bool {
-    if !input.as_bytes().iter().any(|&b|b==b'\\') && !input.as_bytes().windows(2).any(|w|w[0].eq_ignore_ascii_case(&b'c')&&w[1].eq_ignore_ascii_case(&b'q')) {return false;}
+    if !input.as_bytes().contains(&b'\\') && !input.as_bytes().windows(2).any(|w|w[0].eq_ignore_ascii_case(&b'c')&&w[1].eq_ignore_ascii_case(&b'q')) {return false;}
     comma_components(input,64).is_some_and(|shadows|shadows.iter().any(|shadow|
         components(shadow).is_some_and(|tokens|tokens.iter().any(|token|contains_container_unit(token)))))
 }
@@ -16173,10 +16171,8 @@ fn parse_shadows_with_query(raw:&str,current_color:Rgba,context:Option<LengthCon
 fn shadow_color_source(raw:&str,current:&SourceColor,context:LengthContext,query:ContainerUnitContext)->Option<SourceColor> {
     let value=color_values::endpoint_with_current(raw,0,current.value,context,query)?;
     let computed=if color_values::uses_current_color(raw){Some(color_values::serialize_computed(raw,context,query)?)}else{None};
-    let expression=if let Some(computed)=computed.filter(|computed|color_values::uses_current_color(computed)) {
-        Some(Arc::new(ColorExpression{raw:Arc::from(computed),context,query,
-            origin:None,sampled_current:current.value}))
-    }else{None};
+    let expression=computed.filter(|computed|color_values::uses_current_color(computed)).map(|computed| Arc::new(ColorExpression{raw:Arc::from(computed),context,query,
+            origin:None,sampled_current:current.value}));
     Some(SourceColor{value,color_function:color_values::color_function_in_scheme(raw,context.viewport.color_schemes.page().scheme,current.color_function),expression})
 }
 
@@ -18322,7 +18318,7 @@ fn parse_quotes(raw: &str) -> Option<Quotes> {
     }
     let mut pairs = Vec::new();
     pairs.try_reserve_exact(parts.len() / 2).ok()?;
-    for pair in parts.chunks_exact(2) {
+    for pair in parts.as_chunks::<2>().0 {
         pairs.push((
             Arc::from(css_string(pair[0])?),
             Arc::from(css_string(pair[1])?),
@@ -18601,7 +18597,7 @@ pub fn serialize_cssom_property_value(name: &str, value: &str) -> Option<String>
             return Some(raw.into_owned());
         }
         typed_declarations("box-decoration-break",&raw,0).ok()?.iter().find_map(|declaration|
-            if let Value::BoxDecorationBreak(value)=declaration.value {Some(value.serialize().into())}else{None})
+            if let Value::BoxDecorationBreak(value)=declaration.value {Some(value.serialize())}else{None})
     } else if name.eq_ignore_ascii_case("field-sizing") {
         FieldSizing::parse(value.trim()).map(|value|value.as_str().into())
     } else if name.eq_ignore_ascii_case("appearance") || name.eq_ignore_ascii_case("-webkit-appearance") {
@@ -19324,7 +19320,7 @@ impl typed_numeric::NumericExpressionContext for FontAngleContext {
                 return typed_numeric::NumericExpressionBuilder::value(&mut length, value).map(|(value, _)| f64::from(value));
             }
         };
-        Some(value.value * f64::from(scale))
+        Some(value.value * scale)
     }
     fn add(&mut self, left:f64, right:f64) -> Option<f64> { Some(left + right) }
     fn multiply(&mut self, left:f64, right:f64) -> Option<f64> { Some(left * right) }
@@ -19466,7 +19462,7 @@ fn font_shorthand(raw: &str) -> Option<Vec<Value>> {
             return None;
         }
     }
-    let size_and_height = top_level_split(*tokens.get(index)?, b'/', 2)?;
+    let size_and_height = top_level_split(tokens.get(index)?, b'/', 2)?;
     let size = *size_and_height.first()?;
     let mut height = size_and_height.get(1).copied();
     index += 1;
@@ -20026,7 +20022,7 @@ fn append_closed_declaration_pair_values(name:&str,raw:&str,offset:usize,defer_v
         if name.starts_with("--") {
             if name.len() > 256 || raw.len() > MAX_VARIABLE_BYTES {
                 return Err(CssError {
-                    offset: offset,
+                    offset,
                     message: "custom property too large",
                 });
             }
@@ -20107,7 +20103,7 @@ fn append_closed_declaration_pair_values(name:&str,raw:&str,offset:usize,defer_v
             };
             if out.len() + values.len() > MAX_DECLARATIONS {
                 return Err(CssError {
-                    offset: offset,
+                    offset,
                     message: TOO_MANY_DECLARATIONS,
                 });
             }
@@ -20121,7 +20117,7 @@ fn append_closed_declaration_pair_values(name:&str,raw:&str,offset:usize,defer_v
             && !["inherit", "initial", "unset", "revert", "revert-layer"].iter().any(|keyword| raw.eq_ignore_ascii_case(keyword)) {
             let Some(values) = transition_values(name, raw) else { continue; };
             if out.len().checked_add(values.len()).is_none_or(|len|len>MAX_DECLARATIONS) {
-                return Err(CssError { offset: offset, message: TOO_MANY_DECLARATIONS });
+                return Err(CssError { offset, message: TOO_MANY_DECLARATIONS });
             }
             out.extend(values.into_iter().map(|value|Declaration {value,important}));
             continue;
@@ -21238,10 +21234,9 @@ fn css_time_ms(input: &str) -> Option<f64> {
     let input = input.trim();
     let (number, scale) = if let Some(number) = input.strip_suffix("ms") {
         (number, 1.0)
-    } else if let Some(number) = input.strip_suffix('s') {
-        (number, 1000.0)
     } else {
-        return None;
+        let number = input.strip_suffix('s')?;
+        (number, 1000.0)
     };
     let value = number.trim().parse::<f64>().ok()? * scale;
     value.is_finite().then_some(value)
@@ -22370,7 +22365,7 @@ fn typed_declarations_legacy(name: &str, raw: &str, offset: usize) -> Result<Vec
             };
             if valid {
                 out.push(Declaration {
-                    value: grid_value(slots(&name)[0], raw),
+                    value: grid_value(slots(name)[0], raw),
                     important,
                 });
             }
@@ -22507,7 +22502,7 @@ fn typed_declarations_legacy(name: &str, raw: &str, offset: usize) -> Result<Vec
                 .unwrap();
                 nonnegative_length(raw).map(|v| Value::PaddingSide(side, v))
             }
-            "display" => grid_display(raw).or_else(|| ruby_display(raw)).or_else(|| display_components(raw)).or_else(|| match raw {
+            "display" => grid_display(raw).or_else(|| ruby_display(raw)).or_else(|| display_components(raw)).or(match raw {
                 "block" => Some(Value::Display(Display::Block)),
                 "flow-root" => Some(Value::Display(Display::FlowRoot)),
                 "inline" => Some(Value::Display(Display::Inline)),
@@ -24753,14 +24748,14 @@ pub fn parse_keyframes_rule(input: &str) -> Result<Option<KeyframesRuleText>, Cs
     let name = if (raw_name.starts_with('\'') && raw_name.ends_with('\''))
         || (raw_name.starts_with('"') && raw_name.ends_with('"'))
     {
-        css_string(raw_name).filter(|name| !name.is_empty()).ok_or_else(|| CssError {
+        css_string(raw_name).filter(|name| !name.is_empty()).ok_or(CssError {
             offset: 0,
             message: "invalid keyframes name",
         })?
     } else {
         let mut position = 0;
         let name =
-            consume_selector_identifier(raw_name, &mut position).ok_or_else(|| CssError {
+            consume_selector_identifier(raw_name, &mut position).ok_or(CssError {
                 offset: 0,
                 message: "invalid keyframes name",
             })?;
@@ -27317,7 +27312,7 @@ struct RegisteredQuerySources {
     pseudo: Option<PseudoElement>,
     environment: MediaEnvironment,
     query_axes: u8,
-    query_slots: [u64; (PROPERTY_COUNT + 63) / 64],
+    query_slots: [u64; PROPERTY_COUNT.div_ceil(64)],
     query_custom: Arc<[String]>,
 }
 fn registered_query_axes(raw: &str) -> u8 {
@@ -27386,15 +27381,15 @@ struct SnapshotShare {
 /// styles carry no extra mask or custom-name allocation.
 #[derive(Clone, Debug)]
 pub struct EffectEligibility {
-    slots: [u64; (PROPERTY_COUNT + 63) / 64],
-    inherited: [u64; (PROPERTY_COUNT + 63) / 64],
+    slots: [u64; PROPERTY_COUNT.div_ceil(64)],
+    inherited: [u64; PROPERTY_COUNT.div_ceil(64)],
     protected_custom: Vec<Arc<str>>,
     dependent: Vec<SnapshotDeclaration>,
     sources: Option<Arc<[SnapshotDeclaration]>>,
     registrations: Option<Arc<[registered_properties::RegisteredCustomProperty]>>,
     baseline: Option<Arc<Style>>,
     box_parent: BoxParentContext,
-    baseline_inherited: [u64; (PROPERTY_COUNT + 63) / 64],
+    baseline_inherited: [u64; PROPERTY_COUNT.div_ceil(64)],
     baseline_font_scale: Option<f32>,
     baseline_font_smaller: bool,
     baseline_bolder: bool,
@@ -27410,7 +27405,7 @@ pub struct EffectEligibility {
     measured: Option<usize>,
 }
 impl Default for EffectEligibility {
-    fn default() -> Self { Self { slots: [0; (PROPERTY_COUNT + 63) / 64], inherited: [0; (PROPERTY_COUNT + 63) / 64], protected_custom: Vec::new(), dependent: Vec::new(), sources: None, registrations: None, baseline: None, box_parent: BoxParentContext::Flow,
+    fn default() -> Self { Self { slots: [0; PROPERTY_COUNT.div_ceil(64)], inherited: [0; PROPERTY_COUNT.div_ceil(64)], protected_custom: Vec::new(), dependent: Vec::new(), sources: None, registrations: None, baseline: None, box_parent: BoxParentContext::Flow,
         baseline_inherited: core::array::from_fn(|word| {
             let mut flags = 0; for bit in 0..64 { let slot = word * 64 + bit; if slot < PROPERTY_COUNT && inherited_property(slot) { flags |= 1 << bit; } } flags
         }), baseline_font_scale: None, baseline_font_smaller: false, baseline_bolder: false, root: false,
@@ -27532,7 +27527,7 @@ impl EffectEligibility {
     /// An entry captured without provenance; nothing replays effects over it.
     pub fn light() -> Self { Self { light: true, ..Self::default() } }
     pub fn is_light(&self) -> bool { self.light }
-    pub fn all() -> Self { Self { slots: [u64::MAX; (PROPERTY_COUNT + 63) / 64], ..Self::default() } }
+    pub fn all() -> Self { Self { slots: [u64::MAX; PROPERTY_COUNT.div_ceil(64)], ..Self::default() } }
     pub fn allows(&self, property: &str) -> bool {
         if property.starts_with("--") {
             return is_valid_custom_property_name(property) && !self.protected_custom.iter().any(|name| name.as_ref() == property);
@@ -27823,7 +27818,7 @@ fn html_flow_list_defaults(kind:&NodeKind,context:Option<(&Document,NodeId)>,par
         }
         else if matches!(tag,"dir"|"menu"|"ol"|"ul") && item && depth==0 {
             style.list_style_position=ListStylePosition::Outside;
-            if let Some(provenance)=provenance.as_deref_mut(){provenance.ua_override(&[173]);}
+            if let Some(provenance)=provenance{provenance.ua_override(&[173]);}
         }
     }
     if block_em.is_some() {style.logical_margin_block=[Some(Some(0.0));2];}
@@ -28438,7 +28433,7 @@ fn cascade_custom_layer(
     baseline: Option<&Style>,
     candidates: &[RuleCandidate<'_>],
     registrations: &[registered_properties::RegisteredCustomProperty],
-    mut provenance: Option<&mut EffectEligibility>,
+    provenance: Option<&mut EffectEligibility>,
     compute_context: &CustomContext,
     sibling: (usize, usize),
     blocked: &[String],
@@ -28532,7 +28527,7 @@ fn cascade_custom_layer(
         };
         draft.set_shared(name, value);
     }
-    if let Some(provenance) = provenance.as_deref_mut() { record_custom_sources(provenance, candidates, &custom_sources)?; }
+    if let Some(provenance) = provenance { record_custom_sources(provenance, candidates, &custom_sources)?; }
     for name in blocked {
         if draft.current(name).is_some() { draft.set(name, None); }
     }
@@ -28662,7 +28657,7 @@ fn cascade_custom_properties(
     baseline: Option<&Style>,
     candidates: &[RuleCandidate<'_>],
     registrations: &[registered_properties::RegisteredCustomProperty],
-    mut provenance: Option<&mut EffectEligibility>,
+    provenance: Option<&mut EffectEligibility>,
     compute_context: (LengthContext, ContainerUnitContext, SourceColor),
     sibling:(usize,usize),
     blocked: &[String],
@@ -28697,7 +28692,7 @@ fn cascade_custom_properties(
             .find(|(context, at, _)| !typed || (*context == compute_context && *at == sibling))
             .map(|(_, _, map)| map.clone()))
     };
-    if let Some(provenance) = provenance.as_deref_mut() { record_custom_provenance(provenance, candidates)?; }
+    if let Some(provenance) = provenance { record_custom_provenance(provenance, candidates)?; }
     if let Some(map) = hit { return Ok(map); }
     let computed = cascade_custom_properties_uncached(parent, baseline, candidates, registrations, None,
         compute_context.clone(), sibling, blocked, None, settled_epoch, tables)?;
@@ -28864,7 +28859,7 @@ fn cascade_custom_properties_uncached(
             }
         }
     }
-    if let Some(provenance) = provenance.as_deref_mut() { record_custom_sources(provenance, candidates, &custom_sources)?; }
+    if let Some(provenance) = provenance { record_custom_sources(provenance, candidates, &custom_sources)?; }
     if let Some(sources) = raw_sources { *sources = Some(Arc::from(custom_properties.clone())); }
     for name in blocked {
         if let Some(position) = custom_index.find(&custom_properties, name) {
@@ -31260,7 +31255,7 @@ fn compute_for_named_registered_inner(
     box_parent: Option<BoxParentContext>,
     starting_style: bool,
     include_transitions: bool,
-    mut incoming_eligibility: Option<&mut EffectEligibility>,
+    incoming_eligibility: Option<&mut EffectEligibility>,
     style_seed: Option<(&Style, &EffectEligibility)>,
     registration_override: Option<&[registered_properties::RegisteredCustomProperty]>,
     registered_query: Option<ContainerUnitContext>,
@@ -31275,7 +31270,7 @@ fn compute_for_named_registered_inner(
         .then(|| index.registration_epoch.borrow_mut().bind(&registration_snapshot));
     let mut owned_registered_provenance = (!registrations.is_empty() && registered_query.is_none()
         && incoming_eligibility.is_none() && lazy_provenance.is_none()).then(EffectEligibility::default);
-    let mut eligibility = incoming_eligibility.as_deref_mut().or(owned_registered_provenance.as_mut());
+    let mut eligibility = incoming_eligibility.or(owned_registered_provenance.as_mut());
     if registration_override.is_none() && !registration_snapshot.is_empty() {
         if let Some(provenance)=eligibility.as_deref_mut(){provenance.registrations=Some(registration_snapshot.clone());}
     }
@@ -32275,8 +32270,8 @@ fn compute_for_named_registered_inner(
             candidates.push((priority, CandidateDeclaration::Borrowed(declaration), source_url.clone()));
         }
     }
-    if pseudo_target.is_none() && style_seed.is_none() {
-        if matches!(kind, NodeKind::Element { .. }) {
+    if pseudo_target.is_none() && style_seed.is_none()
+        && matches!(kind, NodeKind::Element { .. }) {
             let inline = if let Some((document, node)) = context {
                 document
                     .get_attribute_ns_ref(node, None, "style")
@@ -32316,7 +32311,6 @@ fn compute_for_named_registered_inner(
                 }
             }
         }
-    }
     candidates.extend(index.snapshot_declarations.iter().map(|snapshot|
         (snapshot.priority, CandidateDeclaration::Borrowed(&snapshot.declaration), snapshot.source_url.clone())));
     let mut snapshot_targets = Vec::new();
@@ -32344,7 +32338,7 @@ fn compute_for_named_registered_inner(
             }
         }
     }
-    candidates.sort_by(|left, right| left.0.cmp(&right.0));
+    candidates.sort_by_key(|left| left.0);
     let appearance_base = candidates.iter().rev().find_map(|(_, declaration, _)| match &declaration.value {
         // `base-select` opts only drop-down boxes out of the native look.
         Value::Appearance(value) => Some(*value == Appearance::Base || *value == Appearance::BaseSelect && form_ua_select),
@@ -32606,7 +32600,7 @@ fn compute_for_named_registered_inner(
         if pass == 4 && registered_query.is_some() {
             style.resolve_query_context_with_text(query, text);
         }
-        if matches!(pass, 4 | 5 | 6) && !registrations.is_empty() {
+        if matches!(pass, 4..=6) && !registrations.is_empty() {
             let context: CustomContext = (style_length_context(text, &style, index.environment, None), query, style.resolved_source_color(1, style.color));
             match custom_memo.as_ref().filter(|(known, blocked, _)| *known == context && *blocked == blocked_registered) {
                 Some((_, _, custom)) => style.custom = custom.clone(),
@@ -32837,7 +32831,7 @@ fn compute_for_named_registered_inner(
                         }
                         if current_color {style.set_image_color_origin(227,Some(&SourceColor{value:color_values::from_rgba(style.color),color_function:false,expression:None}));}
                     }
-                    if matches!(*slot,228|229|230) && (animation_shadow_query_dependent(raw)||style.font_query_context_pending() && has_contextual_length_unit(raw)) {
+                    if matches!(*slot,228..=230) && (animation_shadow_query_dependent(raw)||style.font_query_context_pending() && has_contextual_length_unit(raw)) {
                         let current_font_pending=style.font_query_context_pending();
                         style.relative_expressions.push(RelativeExpression{ source_url:None,slot:*slot,raw:Arc::from(raw.as_str()),context,nonnegative:true,query_dependent:true,parent_font_pending:false,current_font_pending});
                     }
@@ -33112,7 +33106,7 @@ fn compute_for_named_registered_inner(
                     if uses_container || pending_parent || pending_current {
                         style.relative_expressions.push(RelativeExpression { source_url:if slot==233{source_url.clone()}else{None},
                             slot,
-                            raw: Arc::from(raw.as_ref()),
+                            raw: Arc::from(raw),
                             context,
                             nonnegative: *nonnegative,
                             query_dependent: true,
@@ -33137,7 +33131,7 @@ fn compute_for_named_registered_inner(
                         if comparison_function(raw) {
                             style.relative_expressions.push(RelativeExpression { source_url:None,
                                 slot,
-                                raw: Arc::from(raw.as_ref()),
+                                raw: Arc::from(raw),
                                 context,
                                 nonnegative: *nonnegative,
                                 query_dependent: false,
@@ -33530,7 +33524,7 @@ fn compute_for_named_registered_inner(
                 Value::Custom(_, raw) if animation_shadow_query_dependent(raw)))
             || style.font_query_context_pending()) {
         if let (None, Some(lazy)) = (eligibility.as_deref(), lazy_provenance) { lazy.set(true); }
-        if let Some(provenance) = eligibility.as_deref_mut() {
+        if let Some(provenance) = eligibility {
             if !provenance.dependent.is_empty() {
                 provenance.sources = Some(core::mem::take(&mut provenance.dependent).into());
             }
@@ -33564,7 +33558,7 @@ fn compute_for_named_registered_inner(
                 }
             }
             let sources = registered_raw_sources.as_deref().unwrap_or(&[]);
-            let mut query_slots = [0; (PROPERTY_COUNT + 63) / 64];
+            let mut query_slots = [0; PROPERTY_COUNT.div_ceil(64)];
             let query_custom: Arc<[String]> = sources.iter().filter_map(|(name, raw)| {
                 let raw = raw.as_deref()?;
                 let expanded = if needs_expansion(raw) { expand_variables(raw, sources)? } else { raw.to_string() };
@@ -40373,7 +40367,7 @@ mod tests {
             .unwrap()
             .first()
             .map(|image| match image {
-                BackgroundImage::Gradient(gradient) => gradient.kind.clone(),
+                BackgroundImage::Gradient(gradient) => gradient.kind,
                 _ => panic!("expected gradient background image"),
             })
             .unwrap(),

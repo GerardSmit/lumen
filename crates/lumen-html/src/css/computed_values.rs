@@ -367,7 +367,7 @@ fn size(
     if let Some(value) = relative(style, if horizontal { 3 } else { 4 }) {
         return value;
     }
-    if let Some(value) = style.intrinsic_size_keywords(horizontal)[0] { return intrinsic(value).into(); }
+    if let Some(value) = style.intrinsic_size_keywords(horizontal)[0] { return intrinsic(value); }
     (if horizontal { used.width } else { used.height }).map_or_else(|| "auto".into(), px)
 }
 fn font_adjust(style: &Style, metric: Option<f32>) -> String {
@@ -607,7 +607,7 @@ impl Style {
                         == (self.writing_mode == WritingMode::HorizontalTb) =>
             {
                 relative(self, 23).unwrap_or_else(|| {
-                    if let Some(value) = self.min_width_intrinsic { intrinsic(value).into() }
+                    if let Some(value) = self.min_width_intrinsic { intrinsic(value) }
                     else if self.min_width_auto {
                         "auto".into()
                     } else {
@@ -621,7 +621,7 @@ impl Style {
                         == (self.writing_mode == WritingMode::HorizontalTb) =>
             {
                 relative(self, 24)
-                    .unwrap_or_else(|| self.max_width_intrinsic.map_or_else(|| used.max_width.map_or_else(|| "none".into(), px), |value| intrinsic(value).into()))
+                    .unwrap_or_else(|| self.max_width_intrinsic.map_or_else(|| used.max_width.map_or_else(|| "none".into(), px), intrinsic))
             }
             "min-height" | "min-inline-size" | "min-block-size" => relative(self, 51)
                 .unwrap_or_else(|| {
@@ -633,14 +633,14 @@ impl Style {
                                 px(used.min_height)
                             }
                         },
-                        |value| intrinsic(value).into(),
+                        intrinsic,
                     )
                 }),
             "max-height" | "max-inline-size" | "max-block-size" => relative(self, 52)
                 .unwrap_or_else(|| {
                     self.max_height_intrinsic.map_or_else(
                         || used.max_height.map_or_else(|| "none".into(), px),
-                        |value| intrinsic(value).into(),
+                        intrinsic,
                     )
                 }),
             "margin" => four(core::array::from_fn(|edge| {
@@ -829,7 +829,7 @@ impl Style {
                             self.flex_basis.map_or_else(|| "auto".into(), px)
                         }
                     },
-                    |value| intrinsic(value).into(),
+                    intrinsic,
                 )
             }),
             "flex" => alloc::format!(

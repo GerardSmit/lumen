@@ -53,10 +53,9 @@ impl LineClamp {
         {
             return None;
         }
-        let (remaining, ellipsis) = if let Some(lines) = css::extra_props::keyword(style, "max-lines").and_then(parse_lines) {
+        let (remaining, ellipsis) = {
+            let lines = css::extra_props::keyword(style, "max-lines").and_then(parse_lines)?;
             (lines, ellipsis_text(css::extra_props::keyword(style, "block-ellipsis")))
-        } else {
-            return None;
         };
         Some(LineClamp { remaining, exhausted: false, height_based: false, ellipsis, style: style.clone(), tail: None, ellipsis_done: false })
     }

@@ -2012,7 +2012,7 @@ impl FontSet {
                 &features,
                 &mut glyphs,
                 &mut x,
-                advances.as_deref_mut(),
+                advances,
             )?;
         }
         let run = ShapedRun {
@@ -3726,7 +3726,7 @@ variation_advances: VariationGlyphCache::new(),
                     text,
                     size * size_scale,
                     Some(rtl),
-                    advances.as_deref_mut(),
+                    advances,
                 )?
             } else {
                 self.shape_with_direction(text, size * size_scale, Some(rtl))?

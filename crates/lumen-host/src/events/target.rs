@@ -331,7 +331,7 @@ impl TargetData {
     pub fn event_names(&self) -> Vec<Rc<str>> {
         let mut names: Vec<Rc<str>> = Vec::new();
         for listener in self.listeners.borrow().iter() {
-            if !listener.cell.removed.get() && !names.iter().any(|name| *name == listener.kind) {
+            if !listener.cell.removed.get() && !names.contains(&listener.kind) {
                 names.push(listener.kind.clone());
             }
         }
@@ -424,9 +424,9 @@ impl TargetData {
         }
     }
 
-    fn remove_where(&self, mut matches: impl FnMut(&Listener) -> bool) -> Option<Listener> {
+    fn remove_where(&self, matches: impl FnMut(&Listener) -> bool) -> Option<Listener> {
         let mut listeners = self.listeners.borrow_mut();
-        let index = listeners.iter().position(|listener| matches(listener))?;
+        let index = listeners.iter().position(matches)?;
         let listener = listeners.remove(index);
         listener.cell.removed.set(true);
         release_slack(&mut listeners);
@@ -708,7 +708,7 @@ impl EventTarget {
         {
             let mut listeners = data.listeners.borrow_mut();
             listeners.retain(|listener| {
-                let remove = kind.map_or(true, |kind| &*listener.kind == kind);
+                let remove = kind.is_none_or(|kind| &*listener.kind == kind);
                 if remove {
                     listener.cell.removed.set(true);
                 }
@@ -1307,7 +1307,7 @@ fn call_listener(
             }
             return Ok(None);
         }
-        let result = function.call(ctx, current.clone(), &[event_value.clone()])?;
+        let result = function.call(ctx, current.clone(), std::slice::from_ref(&event_value))?;
         if listener.handler == HandlerKind::Html {
             if let Some(hooks) = data.hooks.clone() {
                 if hooks.handle_html_return(ctx, &listener.kind, &event_value, &result)? {
@@ -1385,7 +1385,7 @@ pub fn report_exception(ctx: &mut Ctx, exception: Value) {
             next_tick.is_callable().then_some((process, next_tick))
         })
     {
-        if ctx.invoke(next_tick, process, &[rethrow.clone()]).is_ok() {
+        if ctx.invoke(next_tick, process, std::slice::from_ref(&rethrow)).is_ok() {
             return;
         }
     }

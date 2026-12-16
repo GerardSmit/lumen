@@ -327,7 +327,7 @@ pub fn function(
                 if ldr & 0xff00_001f != 0x5800_0010
                     || blr != 0xd63f_0200
                     || literal != symbols[&call.func_id] as i64
-                    || code.len() % 4 != 0
+                    || !code.len().is_multiple_of(4)
                 {
                     return Err("aarch64: unsupported direct-call sequence".into());
                 }

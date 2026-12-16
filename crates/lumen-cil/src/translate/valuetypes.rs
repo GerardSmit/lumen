@@ -747,7 +747,7 @@ impl Translator<'_> {
             return Ok(false);
         }
         match self.rt.ts.resolve_callee_in(self.asm, m, &self.g.args)? {
-            CallTarget::Method(m) => Ok(&*self.rt.ts.method(m).name == "CreateSpan"),
+            CallTarget::Method(m) => Ok(self.rt.ts.method(m).name == "CreateSpan"),
             _ => Ok(false),
         }
     }

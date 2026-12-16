@@ -323,7 +323,7 @@ pub(super) fn covers(raw:&str,longhand:&str)->bool {
             let canonical=declaration_block::canonical_alias(name);
             let longhands=declaration_block::longhands(canonical);
             if longhands.is_empty() {canonical==longhand && registry_index(canonical).is_some()}
-            else {longhands.iter().any(|name|*name==longhand)}
+            else {longhands.contains(&longhand)}
         }
     }
 }

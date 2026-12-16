@@ -218,7 +218,7 @@ impl Translator<'_> {
             OpCode::Callvirt => {
                 let Callee::Method(m) = self.rt.ts.resolve_callee_in(self.asm, t, &self.g.args)? else { return Ok(false) };
                 let md = self.rt.ts.method(m);
-                if !self.rt.is_delegate_type(md.owner) || &*md.name != "Invoke" {
+                if !self.rt.is_delegate_type(md.owner) || md.name != "Invoke" {
                     return Ok(false);
                 }
                 let (sig, sig_asm) = (md.sig().clone(), md.asm);

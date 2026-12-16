@@ -268,7 +268,7 @@ impl Asm {
 
     /// Pad with `udf` words to a multiple of `n` bytes (`n` a multiple of 4).
     pub fn align(&mut self, n: usize) {
-        while self.buf.len() % n != 0 {
+        while !self.buf.len().is_multiple_of(n) {
             self.word(0xe7f0_00f0);
         }
     }
@@ -324,7 +324,7 @@ impl Asm {
             Op2::Imm(v) => (1 << 25) | encode_imm(v).expect("arm32: unencodable immediate"),
             Op2::Reg(m) => r(m),
             Op2::RegShiftImm(m, s, n) => {
-                debug_assert!(n >= 1 && n <= 32);
+                debug_assert!((1..=32).contains(&n));
                 let n = (n & 31) as u32;
                 n << 7 | (s as u32) << 5 | r(m)
             }
@@ -618,12 +618,12 @@ impl Asm {
 
     /// `vpush {d_first .. d_first+count-1}`
     pub fn vpush(&mut self, first: u8, count: u8) {
-        self.word(Cond::Al.bits() | 0x0d2d_0b00 | (first as u32) << 12 | 2 * count as u32);
+        self.word(Cond::Al.bits() | 0x0d2d_0b00 | (first as u32) << 12 | (2 * count as u32));
     }
 
     /// `vpop {d_first .. d_first+count-1}`
     pub fn vpop(&mut self, first: u8, count: u8) {
-        self.word(Cond::Al.bits() | 0x0cbd_0b00 | (first as u32) << 12 | 2 * count as u32);
+        self.word(Cond::Al.bits() | 0x0cbd_0b00 | (first as u32) << 12 | (2 * count as u32));
     }
 }
 

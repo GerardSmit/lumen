@@ -423,7 +423,7 @@ fn records_and_views() {
     let mut ctx = MockCtx::default();
     let m = <Mock as Host>::module_object::<rec::Module>(&mut ctx).unwrap();
     let rec = V::Map(vec![("width".into(), V::Num(3.0)), ("height".into(), V::Num(4.0))]);
-    assert_eq!(invoke(&mut ctx, &m.get("area"), &V::Nil, &[rec.clone()], &[]).unwrap().num(), 12.0);
+    assert_eq!(invoke(&mut ctx, &m.get("area"), &V::Nil, std::slice::from_ref(&rec), &[]).unwrap().num(), 12.0);
     let partial = V::Map(vec![("height".into(), V::Num(4.0))]);
     assert_eq!(invoke(&mut ctx, &m.get("area"), &V::Nil, &[partial], &[]).unwrap().num(), 0.0);
     let doubled = invoke(&mut ctx, &m.get("doubled"), &V::Nil, &[rec], &[]).unwrap();

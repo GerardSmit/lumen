@@ -333,7 +333,7 @@ impl ImageResolver for NodeImages<'_> {
     }
     fn generation(&self) -> u64 {
         self.fallback
-            .map_or(0, |images| ImageResolver::generation(images))
+            .map_or(0, ImageResolver::generation)
     }
     fn pending_mark(&self) -> usize {
         self.pending.entries.borrow().len()
@@ -2809,7 +2809,7 @@ impl RenderSession {
         let mut changes=Vec::new();changes.try_reserve(prepared.len()).map_err(|_|LayoutError::InvalidTree)?;
         for (_,path,source) in prepared {
             let Some(rule)=import_rule_mut(&mut self.stylesheet_sources[index].source,&path) else {continue};
-            let previous=core::mem::replace(&mut rule.source,Some(source));changes.push((path,previous));
+            let previous=rule.source.replace(source);changes.push((path,previous));
         }
         if changes.is_empty() {return Ok(0)}
         let index=self.stylesheet_sources.iter().position(|entry|entry.owner==owner).ok_or(LayoutError::InvalidTree)?;
@@ -3087,13 +3087,12 @@ impl RenderSession {
             }
         };
         for removed in children {
-            if removed != text_node {
-                if self.document.destroy_subtree(removed).is_err() {
+            if removed != text_node
+                && self.document.destroy_subtree(removed).is_err() {
                     self.reclaim_stale_stylesheet_sources();
                     self.stylesheet_owned_write = previous_owned_write;
                     return Err(LayoutError::InvalidTree);
                 }
-            }
         }
         self.reclaim_stale_stylesheet_sources();
         self.stylesheet_owned_write = previous_owned_write;
@@ -8850,7 +8849,7 @@ mod tests {
         let find = |selector| crate::selector::query_selector(&document, document.root(), selector).unwrap().unwrap();
         let (a, b) = (find("#a"), find("#b"));
         let mut session = RenderSession::new(document);
-        let bitmap = |value: u8| Arc::new(ImageData { width: 1700, height: 1600, pixels: alloc::vec![value; 1700 * 1600 * 4].into() });
+        let bitmap = |value: u8| Arc::new(ImageData { width: 1700, height: 1600, pixels: alloc::vec![value; 1700 * 1600 * 4] });
         session.set_node_bitmap(a, Some(bitmap(1))).unwrap();
         session.set_node_bitmap(b, Some(bitmap(2))).unwrap();
         let list = session.display_list(100, 100, &NoText).unwrap();
@@ -9004,7 +9003,7 @@ mod tests {
         let red = Arc::new(ImageData {
             width: 2,
             height: 1,
-            pixels: alloc::vec![255, 0, 0, 255, 255, 0, 0, 255].into(),
+            pixels: alloc::vec![255, 0, 0, 255, 255, 0, 0, 255],
         });
         session.set_node_bitmap(node, Some(red.clone())).unwrap();
         let revision = session.paint_revision();
@@ -9022,7 +9021,7 @@ mod tests {
         let blue = Arc::new(ImageData {
             width: 2,
             height: 1,
-            pixels: alloc::vec![0, 0, 255, 255, 0, 0, 255, 255].into(),
+            pixels: alloc::vec![0, 0, 255, 255, 0, 0, 255, 255],
         });
         session.set_node_bitmap(node, Some(blue.clone())).unwrap();
         assert_ne!(session.paint_revision(), revision);
@@ -9036,7 +9035,7 @@ mod tests {
         let find = |document: &Document, selector: &str| crate::selector::query_selector(document, document.root(), selector).unwrap().unwrap();
         let (a, b) = (find(&document, "#a"), find(&document, "#b"));
         let mut session = RenderSession::new(document);
-        let pixels = Arc::new(ImageData { width: 1, height: 1, pixels: alloc::vec![1, 2, 3, 255].into() });
+        let pixels = Arc::new(ImageData { width: 1, height: 1, pixels: alloc::vec![1, 2, 3, 255] });
         session.set_node_bitmap(a, Some(pixels.clone())).unwrap();
         session.set_node_bitmap(b, Some(pixels)).unwrap();
         session.display_list(10, 10, &NoText).unwrap();
@@ -10292,9 +10291,9 @@ mod tests {
         state.checked.set(true);
         state.generation.set(2);
         let after = session.display_list(20, 20, &NoText).unwrap();
-        assert!(has_fill(&after, 255, 0), "the unchecked sibling stays red");
+        assert!(has_fill(after, 255, 0), "the unchecked sibling stays red");
         assert!(
-            has_fill(&after, 0, 255),
+            has_fill(after, 0, 255),
             "the live checked control turns blue"
         );
         assert_eq!(session.document().version(), before_version);
@@ -10371,7 +10370,7 @@ mod tests {
         state.rtl.set(true);
         state.generation.set(2);
         let after = session.display_list(20, 20, &NoText).unwrap();
-        assert!(has_fill(&after, 0, 255));
+        assert!(has_fill(after, 0, 255));
         assert_eq!(session.document().version(), before_version);
         assert_ne!(session.paint_revision(), revision);
         assert_eq!(session.computed_style(target).unwrap().background.b, 255);
@@ -10490,7 +10489,7 @@ mod tests {
                 .unwrap()
                 .pointer_events_auto
         );
-        assert!(session.client_rects(inner).first().is_some());
+        assert!(!session.client_rects(inner).is_empty());
         let mut hits = Vec::new();
         session.for_each_hit_test(2.0, 2.0, |node| {
             hits.push(node);
@@ -11138,7 +11137,7 @@ mod tests {
         let expected = visible_solid_boxes(&direct.display_list(width, height, &Mono).unwrap().0, width, height);
         assert!(expected.iter().any(|painted| painted.contains("0 0 200 20")), "the fixed header paints at {offset}");
         assert!(expected.iter().any(|painted| painted.contains("text Rgba { r: 255, g: 255, b: 255")), "the fixed header text paints at {offset}: {expected:?}");
-        assert_eq!(expected.iter().filter(|painted| painted.contains("rounded")).count() >= 2, true, "widgets paint at {offset}: {expected:?}");
+        assert!(expected.iter().filter(|painted| painted.contains("rounded")).count() >= 2, "widgets paint at {offset}: {expected:?}");
         for color in ["g: 255, b: 255", "g: 255, b: 0", "g: 192, b: 203"] {
             assert!(expected.iter().any(|painted| painted.contains(color)), "an inline background with {color} paints at {offset}: {expected:?}");
         }
@@ -11346,7 +11345,7 @@ mod tests {
             let root = root_node(&direct);
             direct.set_scroll_offset(root, 0.0, y).unwrap();
             let expected = layers(direct.display_list(15, 10, &Mono).unwrap());
-            filled |= expected.iter().any(|rect| *rect == Rect { x: 0.0, y: 0.0, width: 15.0, height: 10.0 });
+            filled |= expected.contains(&Rect { x: 0.0, y: 0.0, width: 15.0, height: 10.0 });
             assert_eq!(moved, expected, "layers at {y}");
         }
         assert!(filled, "a content layer coincides with the viewport");
@@ -11687,7 +11686,7 @@ mod tests {
         let document = crate::html::parse(&source, 4096).unwrap();
         let node = find(&document, "#c");
         let mut session = RenderSession::new(document);
-        let frame = |blue: u8| Arc::new(ImageData { width: 2, height: 1, pixels: alloc::vec![0, 0, blue, 255, 0, 0, blue, 255].into() });
+        let frame = |blue: u8| Arc::new(ImageData { width: 2, height: 1, pixels: alloc::vec![0, 0, blue, 255, 0, 0, blue, 255] });
         session.set_node_bitmap(node, Some(frame(1))).unwrap();
         session.display_list(200, 4000, &NoText).unwrap();
         let next = frame(2);
@@ -12153,7 +12152,7 @@ mod tests {
         session.set_verify_incremental(true);
         session.display_list(200, 400, &Mono).unwrap();
         let replayed = session.invalidation_stats().fragments_replayed;
-        let bitmap = Arc::new(ImageData { width: 10, height: 10, pixels: alloc::vec![255; 400].into() });
+        let bitmap = Arc::new(ImageData { width: 10, height: 10, pixels: alloc::vec![255; 400] });
         session.set_node_bitmap(image, Some(bitmap)).unwrap();
         let list = session.display_list(200, 400, &Mono).unwrap().clone();
         assert!(list.0.iter().any(|command| matches!(command, crate::paint::Command::Image { .. })), "the arrived bitmap paints");

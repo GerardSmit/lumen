@@ -169,7 +169,7 @@ const _: () = {
     assert!(std::mem::size_of::<DenseStorage>() == std::mem::size_of::<usize>());
     assert!(std::mem::size_of::<Option<Box<Classic>>>() == std::mem::size_of::<usize>());
     // In-box element slots follow the buffers directly.
-    assert!(std::mem::size_of::<DenseBuffers>() % std::mem::align_of::<PackedValue>() == 0);
+    assert!(std::mem::size_of::<DenseBuffers>().is_multiple_of(std::mem::align_of::<PackedValue>()));
     // The JIT reads these at fixed offsets (`bytecode::shared::emit::layout`).
     assert!(lumen_vm::table::entry_vec::ENTRY_VEC_PTR == 0);
     assert!(lumen_vm::table::entry_vec::ENTRY_VEC_LEN == std::mem::size_of::<usize>());

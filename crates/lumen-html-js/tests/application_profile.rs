@@ -930,7 +930,7 @@ fn assert_pixels_equal(actual: &[u8], expected: &[u8], context: &str) {
         .filter(|(actual, expected)| actual != expected)
         .count();
     let mismatched_pixels = actual
-        .chunks_exact(4)
+        .as_chunks::<4>().0.iter()
         .zip(expected.chunks_exact(4))
         .filter(|(actual, expected)| actual != expected)
         .count();

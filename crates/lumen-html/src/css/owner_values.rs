@@ -697,17 +697,17 @@ fn probe(raw: &str, depth: usize) -> Option<Admission> {
                 };
                 attr_head(head)?;
                 checked = false;
-                out.push_str("0");
+                out.push('0');
             }
             Kind::RandomItem => {
                 random_item_arguments(text)?;
                 checked = false;
-                out.push_str("0");
+                out.push('0');
             }
             Kind::Ident => {
                 ident_arguments(text)?;
                 checked = false;
-                out.push_str("0");
+                out.push('0');
             }
             Kind::Random => {
                 let arguments = random_arguments(text)?;

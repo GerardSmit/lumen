@@ -221,10 +221,7 @@ impl Runtime {
     pub fn new_object(&mut self, t: TypeId) -> R<Value> {
         let r = self.ts.ensure_layout(t);
         self.lift(r)?;
-        match self.ts.ty(t).kind {
-            TypeKind::Interface => return self.bad_program(format!("cannot create an instance of the interface {}", self.ts.ty(t).name)),
-            _ => {}
-        }
+        if self.ts.ty(t).kind == TypeKind::Interface { return self.bad_program(format!("cannot create an instance of the interface {}", self.ts.ty(t).name)) }
         Ok(Value::Obj(alloc_object(&self.ts.ty(t).mt)))
     }
 
@@ -649,7 +646,7 @@ impl Runtime {
     pub fn corelib_method(&mut self, owner: &'static str, name: &str, nparams: usize) -> R<MethodId> {
         let r = self.ts.known_type(owner);
         let t = self.lift(r)?;
-        let found = self.ts.ty(t).methods.iter().copied().find(|&m| &*self.ts.method(m).name == name && self.ts.method(m).sig().params.len() == nparams);
+        let found = self.ts.ty(t).methods.iter().copied().find(|&m| self.ts.method(m).name == name && self.ts.method(m).sig().params.len() == nparams);
         match found {
             Some(m) => Ok(m),
             None => self.bad_program(format!("{owner}::{name} is missing")),

@@ -1038,7 +1038,7 @@ pub fn meter_state(document: &Document, node: NodeId) -> Option<MeterState> {
 
 fn nonnegative_integer_digits(value: &str) -> Option<&str> {
     let value = value
-        .trim_start_matches(|character| matches!(character, '\t' | '\n' | '\u{000C}' | '\r' | ' '));
+        .trim_start_matches(['\t', '\n', '\u{000C}', '\r', ' ']);
     let negative = value.starts_with('-');
     let value = value.strip_prefix(['+', '-']).unwrap_or(value);
     let digits = value.bytes().take_while(u8::is_ascii_digit).count();
@@ -1088,7 +1088,7 @@ pub fn reflected_unsigned_long_setter_value(value: u32, default: u32) -> u32 {
     if value <= i32::MAX as u32 { value } else { default }
 }
 
-fn element<'a>(document: &'a Document, node: NodeId) -> Option<(&'a str, &'a [(Name, String)])> {
+fn element(document: &Document, node: NodeId) -> Option<(&str, &[(Name, String)])> {
     html_element_parts(document, node).ok().flatten()
 }
 
@@ -1712,11 +1712,9 @@ pub fn for_each_select_item(
             index += 1;
         } else if is_html_element_named(document, id, "optgroup")?
             && !option_walk_prunes_subtree(document, select, id)?
-        {
-            if !visit(SelectItem::Group(id)) {
+            && !visit(SelectItem::Group(id)) {
                 return Ok(());
             }
-        }
         node = if option_walk_prunes_subtree(document, select, id)? {
             crate::selector::next_after_subtree(document, select, id)?
         } else {
@@ -2358,14 +2356,14 @@ pub fn placeholder_shown(
         }
         _ => return false,
     }
-    let value_empty = value_override.map_or_else(
+    
+    value_override.map_or_else(
         || {
             let value = control_value(document, node, name);
             value.is_empty()
         },
         str::is_empty,
-    );
-    value_empty
+    )
 }
 
 #[cfg(test)]
@@ -2545,7 +2543,7 @@ pub fn option_is_selected_by(
     for_each_selected_option_by(
         document,
         select,
-        |candidate| selectedness(candidate),
+        selectedness,
         |candidate, _, _| {
             is_selected |= candidate == option;
             true
@@ -3246,9 +3244,7 @@ fn aligned_step_index(quotient: f64, round_up: bool) -> Option<f64> {
 }
 
 fn decimal_precision(value: &str) -> Option<u32> {
-    if parse_html_float(value).is_none() {
-        return None;
-    }
+    parse_html_float(value)?;
     let unsigned = value.strip_prefix('-').unwrap_or(value);
     let (mantissa, exponent) = unsigned
         .split_once('e')
@@ -3578,7 +3574,7 @@ pub fn validity_with_view(
             if let Some(pattern) = attribute(document, node, "pattern") {
                 state.pattern_mismatch = pattern_mismatch(
                     pattern,
-                    &value,
+                    value,
                     type_name == "email" && attribute(document, node, "multiple").is_some(),
                 );
             }
@@ -3592,10 +3588,10 @@ pub fn validity_with_view(
                             !valid_email_address(address.trim_matches(is_ascii_whitespace))
                         })
                     } else {
-                        !valid_email_address(&value)
+                        !valid_email_address(value)
                     }
                 }
-                "url" => !valid_absolute_url(&value),
+                "url" => !valid_absolute_url(value),
                 _ => false,
             }
         } else {
@@ -3607,7 +3603,7 @@ pub fn validity_with_view(
                 "number" | "range" | "date" | "month" | "week" | "time" | "datetime-local"
             )
         {
-            let parsed = input_value_number(&value, type_name);
+            let parsed = input_value_number(value, type_name);
             if parsed.is_none() {
                 // The JS value setter sanitizes these types. A raw invalid
                 // markup value is not a numeric value and has no numeric constraints.
@@ -3739,7 +3735,7 @@ fn input_value_number(value: &str, kind: &str) -> Option<f64> {
         let y = year(y)?;
         let m: u8 = m.parse().ok()?;
         let d: u8 = d.parse().ok()?;
-        (m >= 1 && m <= 12 && d >= 1 && d <= days_in_month(y, m))
+        ((1..=12).contains(&m) && d >= 1 && d <= days_in_month(y, m))
             .then(|| days_from_civil(y, m as i64, d as i64))
     }
     fn month(s: &str) -> Option<i64> {
@@ -3749,7 +3745,7 @@ fn input_value_number(value: &str, kind: &str) -> Option<f64> {
         }
         let y = year(y)?;
         let m: u8 = m.parse().ok()?;
-        (m >= 1 && m <= 12).then_some((y - 1970) * 12 + m as i64 - 1)
+        (1..=12).contains(&m).then_some((y - 1970) * 12 + m as i64 - 1)
     }
     fn time(s: &str) -> Option<f64> {
         let mut parts = s.split(':');
@@ -4378,7 +4374,7 @@ mod tests {
         assert!(validity(&document, input("email"), "").type_mismatch);
         let numeric = validity(&document, input("number"), "");
         assert!(numeric.step_mismatch);
-        assert!(numeric.valid() == false);
+        assert!(!numeric.valid());
     }
 
     #[test]

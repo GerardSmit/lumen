@@ -535,7 +535,7 @@ pub(super) fn supports(name: &str, raw: &str) -> bool {
 }
 
 fn push_entry(entries: &mut Vec<Entry>, entry: Entry) -> Result<(), CssError> {
-    if entries.len() >= MAX_ENTRIES * 2 + 1 || !matches!(entry.value, Specified::All(_)) && entries.len() >= MAX_ENTRIES && entries.iter().filter(|entry| !matches!(entry.value, Specified::All(_))).count() >= MAX_ENTRIES {
+    if entries.len() > MAX_ENTRIES * 2 || !matches!(entry.value, Specified::All(_)) && entries.len() >= MAX_ENTRIES && entries.iter().filter(|entry| !matches!(entry.value, Specified::All(_))).count() >= MAX_ENTRIES {
         return Err(limit());
     }
     entries.try_reserve(1).map_err(|_| limit())?;
@@ -1634,7 +1634,7 @@ impl DeclarationBlock {
             let mut serialized = false;
             for &shorthand in core::iter::once(&"all").chain(SHORTHANDS.iter()) {
                 let targets=if shorthand=="all"{all_targets.as_slice()}else{longhands(shorthand)};
-                if !targets.contains(&entry.name.as_ref()) {
+                if !targets.contains(&entry.name) {
                     continue;
                 }
                 let Some((value, important)) = (if shorthand=="all" {all_value.clone()}else{self.value(shorthand)}) else {
@@ -2487,7 +2487,7 @@ mod tests {
         );
         pending.remove("grid-template").unwrap();
         assert!(pending.value("grid-template-rows").is_none());
-        assert_eq!(pending.value("grid-auto-flow").unwrap().1, true);
+        assert!(pending.value("grid-auto-flow").unwrap().1);
     }
 
     #[test]

@@ -97,7 +97,8 @@ pub fn connect_cancellable(
         let result = (host.as_str(), port).to_socket_addrs().map(|addresses| addresses.collect::<Vec<_>>());
         let _ = sender.send(result);
     })?;
-    let addresses = loop {
+    
+    loop {
         if cancellation.is_cancelled() { return Err(interrupted()); }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() { return Err(std::io::ErrorKind::TimedOut.into()); }
@@ -106,8 +107,7 @@ pub fn connect_cancellable(
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {},
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(std::io::Error::other("resolver stopped without a result")),
         }
-    };
-    addresses
+    }
     };
     if addresses.is_empty() { return Err(std::io::Error::other("DNS returned no addresses")); }
     let mut last_error = std::io::Error::from(std::io::ErrorKind::TimedOut);

@@ -127,7 +127,7 @@ fn parameter_infos(rt: &mut CilCtx, m: MethodId, member: &Value) -> R<Vec<Value>
 
 fn matches_flags(rt: &CilCtx, m: MethodId, flags: i32, declared: TypeId) -> bool {
     let md = rt.ts.method(m);
-    if md.is_ctor() || &*md.name == ".cctor" {
+    if md.is_ctor() || md.name == ".cctor" {
         return false;
     }
     if flags & DECLARED_ONLY != 0 && md.owner != declared {
@@ -397,7 +397,7 @@ pub mod methodinfo {
         let m = method_of(rt, &this)?;
         let Some(w) = rt.type_of_type_object(&attribute) else { return rt.null_ref() };
         let found = crate::corelib::natives::attributes::method_attributes(rt, m, Some(w))?;
-        Ok(obj_of(&found).is_some_and(|o| o.len() > 0))
+        Ok(obj_of(&found).is_some_and(|o| !o.is_empty()))
     }
 
     #[op(rename(cil = "override System.RuntimeType::GetMethodImplCommon/7"))]

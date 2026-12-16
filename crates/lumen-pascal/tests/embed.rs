@@ -340,7 +340,7 @@ fn an_endless_loop_is_interrupted() {
         std::thread::sleep(Duration::from_millis(50));
         handle.interrupt();
     });
-    let e = rt.call(&program, "Run", &[]).err().expect("the loop ends with an error");
+    let e = rt.call(&program, "Run", &[]).expect_err("the loop ends with an error");
     stopper.join().unwrap();
     assert!(rt.interrupted());
     assert!(rt.error_text(&e).contains("interrupted"), "{}", rt.error_text(&e));
@@ -367,7 +367,7 @@ fn a_script_error_in_an_event_reaches_the_host() {
     let (mut rt, _) = runtime();
     let src = "program Bad;\nprocedure OnReport;\nvar\n  z: Integer;\nbegin\n  z := 0;\n  z := 1 div z;\nend;\nbegin\nend.\n";
     let program = rt.load("bad", src).unwrap();
-    let e = rt.fire(&program, "OnReport", ()).err().expect("the event fails");
+    let e = rt.fire(&program, "OnReport", ()).expect_err("the event fails");
     let text = rt.error_text(&e);
     assert!(text.starts_with("[OnReport] (7:"), "{text}");
     assert!(text.contains("divide by Zero"), "{text}");

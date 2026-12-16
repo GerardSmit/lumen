@@ -6,9 +6,9 @@ impl Style {
     /// The writing mode, direction, colour scheme and compositing state that a
     /// captured element lends to its `::view-transition-group()`.
     pub fn adopt_captured_group_properties(&mut self, captured: &Style) {
-        self.writing_mode = captured.writing_mode.clone();
-        self.direction = captured.direction.clone();
-        self.text_orientation = captured.text_orientation.clone();
+        self.writing_mode = captured.writing_mode;
+        self.direction = captured.direction;
+        self.text_orientation = captured.text_orientation;
         self.color_scheme = captured.color_scheme.clone();
         for property in PROPERTIES {
             if matches!(property.name, "mix-blend-mode" | "backdrop-filter") {

@@ -152,7 +152,7 @@ impl Features {
         }
         attributes.iter().any(|(key, value)| {
             let key = key.as_str();
-            let value: &str = &**value;
+            let value: &str = value;
             (!self.ids.is_empty() && key.eq_ignore_ascii_case("id") && self.ids.contains(value))
                 || (!self.classes.is_empty()
                     && key.eq_ignore_ascii_case("class")
@@ -780,7 +780,7 @@ impl InvalidationSets {
         let current = |attribute: &str| document.get_attribute_ns_ref(node, None, attribute).ok().flatten();
         let mut reach = SELF;
         match name {
-            "class" => reach |= self.class_reach(replaced.map_or(None, |value| Some(value.unwrap_or(""))), current("class"), spread),
+            "class" => reach |= self.class_reach(replaced.map(|value| value.unwrap_or("")), current("class"), spread),
             "id" => {
                 reach |= self.id_key(current("id"), spread)
                     | spread.narrow(self.attribute_state, Some(&self.attribute_state_subjects))

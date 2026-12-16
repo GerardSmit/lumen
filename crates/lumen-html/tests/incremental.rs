@@ -118,7 +118,7 @@ fn mv(s: &mut RenderSession, node: &str, parent: &str, before: Option<&str>) {
     s.document_mut().insert_before(parent, node, before).unwrap();
 }
 
-fn render<'a>(s: &'a mut RenderSession) -> &'a DisplayList {
+fn render(s: &mut RenderSession) -> &DisplayList {
     s.display_list(VIEW.0, VIEW.1, &Shaper).unwrap()
 }
 
@@ -636,19 +636,19 @@ diff!(
     [
         |s| {
             let node = q(s, "#i");
-            let image = Arc::new(ImageData { width: 4, height: 2, pixels: vec![255; 4 * 2 * 4].into() });
+            let image = Arc::new(ImageData { width: 4, height: 2, pixels: vec![255; 4 * 2 * 4] });
             s.set_node_bitmap(node, Some(image)).unwrap();
         },
         |s| attr(s, "#i", "class", "small"),
         |s| {
             let node = q(s, "#j");
-            let image = Arc::new(ImageData { width: 8, height: 8, pixels: vec![128; 8 * 8 * 4].into() });
+            let image = Arc::new(ImageData { width: 8, height: 8, pixels: vec![128; 8 * 8 * 4] });
             s.set_node_bitmap(node, Some(image)).unwrap();
         },
         |s| attr(s, "#j", "width", "80"),
         |s| {
             let node = q(s, "#i");
-            let image = Arc::new(ImageData { width: 10, height: 30, pixels: vec![10; 10 * 30 * 4].into() });
+            let image = Arc::new(ImageData { width: 10, height: 30, pixels: vec![10; 10 * 30 * 4] });
             s.set_node_bitmap(node, Some(image)).unwrap();
         },
         |s| {

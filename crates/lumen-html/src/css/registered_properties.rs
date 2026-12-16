@@ -462,7 +462,7 @@ pub(super) fn resolve_computed(
                 let mut at = 0;
                 let decoded =
                     consume_selector_identifier(name, &mut at).filter(|_| at == name.len())?;
-                if !names.iter().any(|other| *other == decoded) {
+                if !names.contains(&decoded) {
                     if names.len() >= MAX_CUSTOM_PROPERTIES {
                         return None;
                     }
@@ -639,7 +639,7 @@ pub fn parse_rules(prelude: &str, input: &str) -> Result<Vec<RegisteredCustomPro
             "syntax" => if let Some(value) = css_string(raw).filter(|value| value == "*" || valid_typed_syntax(value)) { syntax_descriptor = Some(value); },
             "inherits" => match raw.to_ascii_lowercase().as_str() { "true" => inherits_descriptor = Some(true), "false" => inherits_descriptor = Some(false), _ => {} },
             "initial-value" => {
-                initial_bytes=initial_bytes.checked_add(raw.len()).unwrap_or(usize::MAX);
+                initial_bytes=initial_bytes.saturating_add(raw.len());
                 if initial_bytes>MAX_CSS_BYTES{return Ok(Vec::new());}
                 initials.try_reserve(1).map_err(|_|syntax::error(start,"too many property descriptors"))?;
                 initials.push(raw.to_string());

@@ -288,16 +288,15 @@ pub fn validate_show_dialog(
         };
     }
 
-    if mode == DialogMode::Modal {
-        if !is_connected(document, node)?
+    if mode == DialogMode::Modal
+        && (!is_connected(document, node)?
             || matches!(
                 popover_visibility(document, node),
                 PopoverVisibility::Showing
-            )
+            ))
         {
             return Err(StateError::InvalidState);
         }
-    }
     Ok(true)
 }
 

@@ -42,7 +42,7 @@ mod windows {
             let resource = FindResourceW(module, NAME.as_ptr(), RCDATA);
             if resource.is_null() {
                 let error = std::io::Error::last_os_error();
-                return if matches!(error.raw_os_error(), Some(1812 | 1813 | 1814)) {
+                return if matches!(error.raw_os_error(), Some(1812..=1814)) {
                     Ok(None)
                 } else {
                     Err(error.to_string())
@@ -101,7 +101,7 @@ mod windows {
                 if UpdateResourceW(
                     update,
                     14usize as *const u16,
-                    1usize as *const u16,
+                    std::ptr::dangling::<u16>(),
                     0,
                     group.as_ptr(),
                     group.len() as u32,
@@ -143,7 +143,7 @@ mod windows {
 pub fn blob() -> Result<Option<&'static [u8]>, String> {
     #[cfg(windows)]
     {
-        return windows::blob();
+        windows::blob()
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
@@ -244,13 +244,12 @@ pub fn package(
     let icon = icon
         .map(|path| std::fs::read(path).map_err(|e| format!("{}: {e}", path.display())))
         .transpose()?;
-    if pe {
-        if executable::pe_is_signed(&bytes)? {
+    if pe
+        && executable::pe_is_signed(&bytes)? {
             return Err(
                 "signed PE stubs must be supplied unsigned and signed after app embedding".into(),
             );
         }
-    }
     let packed = if pe {
         bytes
     } else if macho {

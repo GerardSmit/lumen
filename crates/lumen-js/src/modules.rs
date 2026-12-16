@@ -1792,7 +1792,8 @@ impl Interp {
                     let result = i.run_stmt_list(&body, &env);
                     i.import_meta = saved_meta;
                     i.strict = saved_strict;
-                    let completion = match result {
+                    
+                    match result {
                         Ok(_) => {
                             i.finish_dynamic_module(&module_key, None);
                             crate::coroutine::Suspend::Done(Value::Undefined)
@@ -1802,8 +1803,7 @@ impl Interp {
                             i.finish_dynamic_module(&module_key, Some(v.clone()));
                             crate::coroutine::Suspend::Throw(v)
                         }
-                    };
-                    completion
+                    }
                 });
             let ptr = self as *mut Interp;
             let top = match top {

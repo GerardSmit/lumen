@@ -764,7 +764,7 @@ fn rounding_mode(mode: &str) -> Mode {
 fn increment_tail(rem: u128, inc: u128, frac: Tail) -> Tail {
     let half_inc = inc / 2;
     let half = match rem.cmp(&half_inc) {
-        Ordering::Equal if inc % 2 == 0 => {
+        Ordering::Equal if inc.is_multiple_of(2) => {
             if frac.nonzero {
                 Ordering::Greater
             } else {

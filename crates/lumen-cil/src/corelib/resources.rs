@@ -65,7 +65,7 @@ pub fn parse_strings(blob: &[u8]) -> Option<HashMap<String, String>> {
         let p = u32::from_le_bytes(blob.get(positions_at + i * 4..positions_at + i * 4 + 4)?.try_into().ok()?) as usize;
         let mut e = Reader { b: blob, at: names_start + p };
         let n = e.varint()? as usize;
-        let units: Vec<u16> = e.take(n)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let units: Vec<u16> = e.take(n)?.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         let off = e.u32()? as usize;
         let mut d = Reader { b: blob, at: data_start + off };
         if d.varint()? != STRING_TYPE_CODE {

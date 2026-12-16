@@ -1188,7 +1188,7 @@ fn loop_entries_release_the_slots_of_registers_unboxed_later() {
     for n1 in [0.0, 7.0] {
         let args = [num(n1), arg.clone(), num(10_000.0)];
         let want = run_fn(&mut off, f.clone(), &args);
-        assert!(matches!(want, Ok(_)));
+        assert!(want.is_ok());
         for mode in [JitMode::On, JitMode::Eager] {
             let mut t = toy(mode);
             assert_eq!(run_fn(&mut t, f.clone(), &args), want, "{mode:?} {n1}");
@@ -1221,11 +1221,11 @@ fn many_counted_registers_are_released_together() {
         let f = many_live_strings(clear);
         let text = Rc::new("kept".to_string());
         let arg = Value::Str(text.clone());
-        let want = run_fn(&mut toy(JitMode::Off), f.clone(), &[arg.clone()]);
-        assert!(matches!(want, Ok(_)));
+        let want = run_fn(&mut toy(JitMode::Off), f.clone(), std::slice::from_ref(&arg));
+        assert!(want.is_ok());
         for mode in [JitMode::On, JitMode::Eager] {
             let mut t = toy(mode);
-            assert_eq!(run_fn(&mut t, f.clone(), &[arg.clone()]), want, "{mode:?} {clear}");
+            assert_eq!(run_fn(&mut t, f.clone(), std::slice::from_ref(&arg)), want, "{mode:?} {clear}");
         }
         assert!(proto_of(&f).jit.has_code());
         drop(arg);

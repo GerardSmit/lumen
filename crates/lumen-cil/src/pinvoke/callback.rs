@@ -32,7 +32,7 @@ pub(crate) struct Callback {
 
 /// The plan of the `Invoke` method of delegate type `ty`.
 fn delegate_plan(rt: &mut Runtime, ty: TypeId) -> Result<Plan, String> {
-    let invoke = rt.ts.ty(ty).methods.iter().copied().find(|&m| &*rt.ts.method(m).name == "Invoke").ok_or_else(|| format!("'{}' has no Invoke method", rt.ts.ty(ty).name))?;
+    let invoke = rt.ts.ty(ty).methods.iter().copied().find(|&m| rt.ts.method(m).name == "Invoke").ok_or_else(|| format!("'{}' has no Invoke method", rt.ts.ty(ty).name))?;
     let (asm, rid, sig) = {
         let md = rt.ts.method(invoke);
         (md.asm, md.rid, md.sig().clone())

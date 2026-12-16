@@ -345,7 +345,7 @@ impl Primitives for Cng {
 
     fn generate(&self, bits: u32, e: &[u8]) -> Option<Native<RsaPrivateKey>> {
         let provider = self.rsa.as_ref()?;
-        if trim_be(e) != PUBLIC_EXPONENT || !(512..=16384).contains(&bits) || bits % 64 != 0 {
+        if trim_be(e) != PUBLIC_EXPONENT || !(512..=16384).contains(&bits) || !bits.is_multiple_of(64) {
             return None;
         }
         Some((|| {

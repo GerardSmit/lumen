@@ -316,7 +316,7 @@ fn text_fit(raw: &str) -> Option<String> {
     let first = iter.next()?;
     let rest: Vec<String> = iter.collect();
     if first == "none" {
-        return rest.is_empty().then(|| first);
+        return rest.is_empty().then_some(first);
     }
     if first != "grow" && first != "shrink" {
         return None;

@@ -382,7 +382,7 @@ impl<'a> Emitter<'a> {
                     .enumerate()
                     .any(|(from, b)| from >= bi && b.succs.contains(&bi))
             {
-                while self.a.pos() % self.loop_alignment != 0 {
+                while !self.a.pos().is_multiple_of(self.loop_alignment) {
                     self.a.word(0xd503201f);
                 }
             }

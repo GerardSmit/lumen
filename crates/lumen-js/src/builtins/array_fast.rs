@@ -1401,7 +1401,7 @@ pub(super) fn flatten_into_out(
         }
         if depth > 0 && json_is_array(i, &element)? {
             let el_len = match &element {
-                Value::Obj(eo) if !matches!(proxy_pair(i, &element), Some(_)) => len_of(i, eo)?,
+                Value::Obj(eo) if !proxy_pair(i, &element).is_some() => len_of(i, eo)?,
                 _ => {
                     let len_val = ab(i.get_member(&element, "length"))?;
                     to_length_val(i, &len_val)?

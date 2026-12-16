@@ -384,6 +384,23 @@ pub(crate) fn progress_range_parts(raw:&str)->Option<[(crate::animation::Progres
     Some([parsed_progress_endpoint(&values[0].1,true)?,parsed_progress_endpoint(&values[1].1,false)?])
 }
 
+pub(super) fn timeline_shorthand(values:&[&str])->Option<String>{
+    let names=top_level_split(values.first()?,b',',64)?;let axes=top_level_split(values.get(1)?,b',',64)?;
+    let insets=match values.get(2){Some(value)=>Some(top_level_split(value,b',',64)?),None=>None};
+    if names.len()!=axes.len()||insets.as_ref().is_some_and(|values|values.len()!=names.len()){return None;}
+    Some(names.into_iter().zip(axes).enumerate().map(|(index,(name,axis))|{
+        let mut value=String::from(name);
+        if axis!="block"{value.push(' ');value.push_str(axis);}
+        if let Some(insets)=&insets{if insets[index]!="auto"&&insets[index]!="auto auto"{value.push(' ');value.push_str(insets[index]);}}
+        value
+    }).collect::<Vec<_>>().join(", "))
+}
+
+/// Conservative retained heap payload for sampled progress offsets.
+pub fn checked_progress_offset_bytes(offsets:&[DecorationLength])->Option<usize>{
+    offsets.iter().try_fold(0usize,|bytes,value|bytes.checked_add(value.retained_bytes()?))
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -476,21 +493,4 @@ mod tests{
         assert_eq!(values.iter().find(|(slot,_)|*slot==206).unwrap().1,"view(inline 10px 20px), scroll(self x)");
         assert_eq!(values.iter().find(|(slot,_)|*slot==222).unwrap().1,"normal");
     }
-}
-
-pub(super) fn timeline_shorthand(values:&[&str])->Option<String>{
-    let names=top_level_split(values.first()?,b',',64)?;let axes=top_level_split(values.get(1)?,b',',64)?;
-    let insets=match values.get(2){Some(value)=>Some(top_level_split(value,b',',64)?),None=>None};
-    if names.len()!=axes.len()||insets.as_ref().is_some_and(|values|values.len()!=names.len()){return None;}
-    Some(names.into_iter().zip(axes).enumerate().map(|(index,(name,axis))|{
-        let mut value=String::from(name);
-        if axis!="block"{value.push(' ');value.push_str(axis);}
-        if let Some(insets)=&insets{if insets[index]!="auto"&&insets[index]!="auto auto"{value.push(' ');value.push_str(insets[index]);}}
-        value
-    }).collect::<Vec<_>>().join(", "))
-}
-
-/// Conservative retained heap payload for sampled progress offsets.
-pub fn checked_progress_offset_bytes(offsets:&[DecorationLength])->Option<usize>{
-    offsets.iter().try_fold(0usize,|bytes,value|bytes.checked_add(value.retained_bytes()?))
 }

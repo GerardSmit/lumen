@@ -156,11 +156,10 @@ fn clips_at(commands: &[Command], wanted: &[usize]) -> Vec<Option<Rect>> {
                 }
                 layers.push(*clip);
             }
-            Command::PopLayer => {
-                if layers.pop() == Some(true) {
+            Command::PopLayer
+                if layers.pop() == Some(true) => {
                     clips.pop();
                 }
-            }
             _ => {}
         }
         if wanted.binary_search(&index).is_ok() {

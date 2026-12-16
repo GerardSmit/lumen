@@ -4272,10 +4272,7 @@ impl Interp {
         // Sequential growth is the common case and `try_append_element` only needs to
         // validate the dense frontier. Keep the more general hole/padding machinery as
         // the fallback for out-of-order writes.
-        let prop = match b.props.try_append_element(n, Property::plain(v)) {
-            Ok(()) => None,
-            Err(prop) => Some(prop),
-        };
+        let prop = b.props.try_append_element(n, Property::plain(v)).err();
         let result = match prop {
             None => Ok(()),
             Some(prop) => b.props.try_define_dense_element(n, prop),
@@ -4606,9 +4603,9 @@ impl Interp {
                         {
                             return None;
                         }
-                        match mb.proto.as_ref() {
-                            Some(p) => hp = Gc::as_ptr(p),
-                            None => return None,
+                        {
+                            let p = mb.proto.as_ref()?;
+                            hp = Gc::as_ptr(p)
                         }
                     }
                     let hb = (*hp).borrow();

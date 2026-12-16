@@ -364,7 +364,7 @@ pub(crate) fn open_coll_iter(i: &Interp, v: &Value) -> Option<(f64, Value)> {
         _ => return None,
     };
     let idx = match b.props.get("__ci_index")?.value() {
-        Value::Num(n) if n >= 0.0 && n < STRIDE => n,
+        Value::Num(n) if (0.0..STRIDE).contains(&n) => n,
         _ => return None,
     };
     let kind = match b.props.get("__ci_kind")?.value() {

@@ -159,7 +159,7 @@ fn parse_hval(token: &str, by: bool, horizontal: bool, env: Env) -> Option<HVal>
         &["top", "center", "bottom", "y-start", "y-end"]
     };
     if let Some(found) = table.iter().find(|candidate| **candidate == keyword.as_ref()) {
-        return if by { None } else { Some(HVal::Kw(*found)) };
+        return if by { None } else { Some(HVal::Kw(found)) };
     }
     Some(HVal::Len(parse_len(token, env, false)?))
 }

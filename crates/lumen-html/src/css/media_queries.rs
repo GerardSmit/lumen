@@ -130,7 +130,7 @@ fn condition(raw:&str,environment:MediaEnvironment,depth:usize)->Option<Truth> {
     if parts.len()%2==0{return None;}
     let and=decoded_css_keyword(parts[1],"and");if !and&&!decoded_css_keyword(parts[1],"or"){return None;}
     let mut value=condition(parts[0],environment,depth+1)?;
-    for pair in parts[1..].chunks_exact(2){
+    for pair in parts[1..].as_chunks::<2>().0{
         if !decoded_css_keyword(pair[0],if and{"and"}else{"or"}){return None;}
         let next=condition(pair[1],environment,depth+1)?;value=if and{value.and(next)}else{value.or(next)};
     }

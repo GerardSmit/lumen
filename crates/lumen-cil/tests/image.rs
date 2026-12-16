@@ -279,10 +279,7 @@ fn an_image_of_other_assemblies_is_not_used_but_runs_right() {
 #[test]
 fn damaged_images_are_refused_or_harmless() {
     let Some((dll, expected, image)) = program() else { return };
-    let check = |bytes: Vec<u8>, what: String| match run(&dll, Mode::Load(bytes), &|_| false, 0) {
-        Ok(r) => assert_eq!(r.output, expected, "{what}"),
-        Err(_) => {}
-    };
+    let check = |bytes: Vec<u8>, what: String| if let Ok(r) = run(&dll, Mode::Load(bytes), &|_| false, 0) { assert_eq!(r.output, expected, "{what}") };
     let mut cuts: Vec<usize> = (0..image.len().min(256)).collect();
     let mut at = 256;
     while at < image.len() {

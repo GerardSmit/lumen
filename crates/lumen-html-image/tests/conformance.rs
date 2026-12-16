@@ -55,7 +55,7 @@ fn assert_matches_chromium(name: &str, html: &str, reference: &[u8]) {
     };
     for ((actual, expected), diff) in actual
         .pixels
-        .chunks_exact(4)
+        .as_chunks::<4>().0.iter()
         .zip(expected.pixels.chunks_exact(4))
         .zip(difference.pixels.chunks_exact_mut(4))
     {

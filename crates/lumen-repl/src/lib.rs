@@ -101,7 +101,7 @@ impl Repl {
 
         let (evaluated, interrupted) = self.runtime.with_sigint_break(|runtime| {
             let evaluated = runtime.engine().eval_value(&src);
-            if matches!(evaluated, Ok(_)) {
+            if evaluated.is_ok() {
                 runtime.run_to_completion();
             }
             evaluated

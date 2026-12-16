@@ -127,7 +127,7 @@ pub fn load_aligned(
     }
     let mut result = Ok(Vec::new());
     let mem = crate::jitmem::ExecMemory::with_len(len, |buf, base| {
-        if base as usize % alignment != 0 {
+        if !(base as usize).is_multiple_of(alignment) {
             result = Err("arm32: executable allocator did not honor entry alignment".into());
             return;
         }

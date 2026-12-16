@@ -211,7 +211,7 @@ pub fn install_scope(ctx: &mut Ctx, install: ScopeInstall) -> OpResult<()> {
         }
         ScopeKind::Service => {
             for (property, kind) in service_scope::HANDLERS {
-                handler_accessor(ctx, &global, *property, *kind)?;
+                handler_accessor(ctx, &global, property, kind)?;
             }
             listen_control(ctx, &global, &state, service_scope::wake)?;
         }

@@ -120,6 +120,38 @@ pub(super) fn default_expr_safe(e: &Expr, banned: &std::collections::HashSet<&st
     }
 }
 
+/// Whether the rest parameter `name` of `func` is provably never read, so its array need not
+/// be built: the only identifier-bounded mention of `name` in the function's source text is the
+/// declaration itself. Textual and conservative — any other mention (a property name, a string,
+/// a comment, a nested function) counts as a use — and no dynamic reach: no `eval` anywhere in
+/// the text, and no `\` (a unicode-escaped identifier could spell the name).
+pub(super) fn rest_unused(func: &Function, name: &str) -> bool {
+    // A precompiled function's text is compressed (kept only for `toString`); decompressing it
+    // for this would hold a whole store block for the process's life.
+    if matches!(func.source, crate::ast::FnSource::Kept { .. }) {
+        return false;
+    }
+    let Some(src) = func.source.as_str() else {
+        return false;
+    };
+    if src.contains("eval") || src.contains('\\') {
+        return false;
+    }
+    let is_id = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let mut mentions = 0;
+    for (at, _) in src.match_indices(name) {
+        let before = src[..at].chars().next_back();
+        let after = src[at + name.len()..].chars().next();
+        if !before.is_some_and(is_id) && !after.is_some_and(is_id) {
+            mentions += 1;
+            if mentions > 1 {
+                return false;
+            }
+        }
+    }
+    mentions == 1
+}
+
 #[cfg(test)]
 mod tests {
     use crate::ast::Stmt;
@@ -173,36 +205,4 @@ mod tests {
         assert_eq!(out[0], "1,2,0,1|1,7,0,1|2,4,2,2");
         assert_eq!(out[0], out[1]);
     }
-}
-
-/// Whether the rest parameter `name` of `func` is provably never read, so its array need not
-/// be built: the only identifier-bounded mention of `name` in the function's source text is the
-/// declaration itself. Textual and conservative — any other mention (a property name, a string,
-/// a comment, a nested function) counts as a use — and no dynamic reach: no `eval` anywhere in
-/// the text, and no `\` (a unicode-escaped identifier could spell the name).
-pub(super) fn rest_unused(func: &Function, name: &str) -> bool {
-    // A precompiled function's text is compressed (kept only for `toString`); decompressing it
-    // for this would hold a whole store block for the process's life.
-    if matches!(func.source, crate::ast::FnSource::Kept { .. }) {
-        return false;
-    }
-    let Some(src) = func.source.as_str() else {
-        return false;
-    };
-    if src.contains("eval") || src.contains('\\') {
-        return false;
-    }
-    let is_id = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
-    let mut mentions = 0;
-    for (at, _) in src.match_indices(name) {
-        let before = src[..at].chars().next_back();
-        let after = src[at + name.len()..].chars().next();
-        if !before.is_some_and(is_id) && !after.is_some_and(is_id) {
-            mentions += 1;
-            if mentions > 1 {
-                return false;
-            }
-        }
-    }
-    mentions == 1
 }

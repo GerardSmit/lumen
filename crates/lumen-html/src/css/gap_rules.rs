@@ -375,7 +375,7 @@ fn expand_rule(raw: &str) -> Option<Vec<String>> {
             }
             if decoded_css_keyword(head, "auto") {
                 autos += 1;
-            } else if extra::integer(head, static_length_context()).map_or(true, |times| times < 1) {
+            } else if extra::integer(head, static_length_context()).is_none_or(|times| times < 1) {
                 return None;
             }
             count = Some(String::from(*head));

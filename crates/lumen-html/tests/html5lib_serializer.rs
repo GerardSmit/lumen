@@ -147,7 +147,7 @@ fn optional_tag(name: &str) -> bool {
     )
 }
 
-fn token_name<'a>(fields: &'a [Value], namespaced: bool) -> Option<&'a str> {
+fn token_name(fields: &[Value], namespaced: bool) -> Option<&str> {
     match (namespaced, fields.len()) {
         (true, 4) => {
             if fields.get(1).and_then(Value::as_str) != Some(XHTML_NAMESPACE) {
@@ -160,7 +160,7 @@ fn token_name<'a>(fields: &'a [Value], namespaced: bool) -> Option<&'a str> {
     }
 }
 
-fn attributes_value<'a>(fields: &'a [Value], namespaced: bool) -> Option<&'a Value> {
+fn attributes_value(fields: &[Value], namespaced: bool) -> Option<&Value> {
     match (namespaced, fields.len()) {
         (true, 4) => Some(&fields[3]),
         (false, 3) => Some(&fields[2]),

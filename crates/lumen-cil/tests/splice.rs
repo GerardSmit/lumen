@@ -150,7 +150,7 @@ class P {
     let def = rt.ts.universe.find_in(asm, "", "P").unwrap();
     let ty = rt.ts.type_from_def(def).unwrap();
     let mut spliced = |name: &str| {
-        let m = rt.ts.ty(ty).methods.iter().copied().find(|&m| &*rt.ts.method(m).name == name).unwrap();
+        let m = rt.ts.ty(ty).methods.iter().copied().find(|&m| rt.ts.method(m).name == name).unwrap();
         let f = rt.method_value(m);
         let Callee::Closure(c) = Runtime::callee(&f) else { panic!("{name} never ran") };
         let calls = c.proto.insns().filter(|(_, i)| i.op() == Some(Op::Call)).count();

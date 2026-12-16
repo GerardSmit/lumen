@@ -2766,7 +2766,7 @@ pub fn is_form_associated_custom_element(&self,node:NodeId)->bool {
             source_node.alive = false;
             if source_node.generation < u32::MAX {
                 source_node.generation += 1;
-                source.free.push(source_id.index as u32);
+                source.free.push(source_id.index);
             }
             source.live_nodes -= 1;
             source.node_retirements += 1;
@@ -4116,9 +4116,8 @@ pub fn is_form_associated_custom_element(&self,node:NodeId)->bool {
             // earlier roots: its final occurrence moves all of them again.
             if nodes[index + 1..].contains(&node) { continue; }
             for &candidate in self.inserting_nodes(node)?.as_slice() {
-                if parent.is_some() && (Some(candidate) == parent || self.can_be_ancestor(candidate)) {
-                    if self.is_host_including_inclusive_ancestor(candidate, parent.unwrap())? { return Err(Error::Hierarchy); }
-                }
+                if parent.is_some() && (Some(candidate) == parent || self.can_be_ancestor(candidate))
+                    && self.is_host_including_inclusive_ancestor(candidate, parent.unwrap())? { return Err(Error::Hierarchy); }
                 if nodes.len() > 1 {
                     if let Some(index) = inserting.iter().position(|&id| id == candidate) {
                         inserting.remove(index);
@@ -4285,9 +4284,8 @@ pub fn is_form_associated_custom_element(&self,node:NodeId)->bool {
             return Err(Error::Hierarchy);
         }
         source.kind(child)?;
-        if child == parent || source.can_be_ancestor(child) {
-            if ancestor(child, parent)? { return Err(Error::Hierarchy); }
-        }
+        if (child == parent || source.can_be_ancestor(child))
+            && ancestor(child, parent)? { return Err(Error::Hierarchy); }
         if let Some(before) = before {
             if before.document != self.id || self.parent(before)? != Some(parent) {
                 return Err(Error::NotFound);
@@ -4845,11 +4843,10 @@ pub fn is_form_associated_custom_element(&self,node:NodeId)->bool {
                 };
                 let (key, old) = &mut attributes[index];
                 let changed = old.as_str() != value || cssom_changed;
-                if !changed {
-                    if !observing {
+                if !changed
+                    && !observing {
                         return Ok(());
                     }
-                }
                 let old_value = if observing {
                     Some(core::mem::replace(old, String::from(value)))
                 } else {
@@ -5435,6 +5432,23 @@ fn split_qualified_name(name: &str) -> (&str, &str) {
 
 #[cfg(test)]
 mod type_sizes_tests;
+
+/// Most elements keep one or two attributes, so an empty list reserves exactly one slot
+/// instead of the default capacity of four; later growth stays amortized.
+fn push_attribute(attributes: &mut Vec<(Name, String)>, attribute: (Name, String)) -> Result<(), Error> {
+    reserve_attribute(attributes)?;
+    attributes.push(attribute);
+    Ok(())
+}
+
+fn reserve_attribute(attributes: &mut Vec<(Name, String)>) -> Result<(), Error> {
+    if attributes.capacity() == 0 {
+        attributes.try_reserve_exact(1)
+    } else {
+        attributes.try_reserve(1)
+    }
+    .map_err(|_| Error::LimitExceeded)
+}
 
 #[cfg(test)]
 mod tests {
@@ -7053,21 +7067,4 @@ mod tests {
         let NodeKind::Element { attributes, .. } = &doc.node(img).unwrap().kind else { panic!() };
         assert_eq!(attributes.len(), 3);
     }
-}
-
-/// Most elements keep one or two attributes, so an empty list reserves exactly one slot
-/// instead of the default capacity of four; later growth stays amortized.
-fn push_attribute(attributes: &mut Vec<(Name, String)>, attribute: (Name, String)) -> Result<(), Error> {
-    reserve_attribute(attributes)?;
-    attributes.push(attribute);
-    Ok(())
-}
-
-fn reserve_attribute(attributes: &mut Vec<(Name, String)>) -> Result<(), Error> {
-    if attributes.capacity() == 0 {
-        attributes.try_reserve_exact(1)
-    } else {
-        attributes.try_reserve(1)
-    }
-    .map_err(|_| Error::LimitExceeded)
 }

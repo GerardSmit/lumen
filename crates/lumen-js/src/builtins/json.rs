@@ -60,7 +60,7 @@ pub(super) fn install_json(it: &mut Interp) {
         // that many spaces (clamped 0..10), a String its first 10 code units, else no indentation.
         let mut space = arg(args, 2);
         if let Value::Obj(o) = &space {
-            let exotic = o.borrow().exotic.clone();
+            let exotic = o.borrow().exotic;
             match exotic {
                 Exotic::NumWrap => space = Value::Num(ab(i.to_number(&space))?),
                 Exotic::StrWrap => space = Value::Str(ab(i.to_string(&space))?),

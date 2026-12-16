@@ -604,7 +604,7 @@ pub fn instantiate(rt: &mut Runtime, class: &Gc<Obj>, args: &[Value]) -> R<Value
             rt.call_fn(&m.func, &full)?;
         }
     } else if !args.is_empty() {
-        return Err(err(format!("Invalid call to function 'new' in base 'GDScript'. Expected 0 arguments.")));
+        return Err(err("Invalid call to function 'new' in base 'GDScript'. Expected 0 arguments.".to_string()));
     }
     Ok(obj)
 }

@@ -104,7 +104,7 @@ impl Translator<'_> {
             let md = self.rt.ts.method(m);
             (md.owner, md.name)
         };
-        if &*name != "get_Default" {
+        if name != "get_Default" {
             return Ok(false);
         }
         let Some(def) = self.rt.ts.ty(owner).generic_def else { return Ok(false) };
@@ -128,7 +128,7 @@ impl Translator<'_> {
         let cildec::Operand::Method(eq) = insns[i + 3].instruction.operand else { return Ok(false) };
         let Ok(CallTarget::Method(em)) = self.rt.ts.resolve_callee_in(self.asm, eq, &self.g.args) else { return Ok(false) };
         let md = self.rt.ts.method(em);
-        if &*md.name != "Equals" || md.sig().params.len() != 2 || md.owner != owner {
+        if md.name != "Equals" || md.sig().params.len() != 2 || md.owner != owner {
             return Ok(false);
         }
         self.devirt_equals = Some(i + 3);

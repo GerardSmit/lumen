@@ -45,7 +45,7 @@ impl FunctionTable {
             .get(name)?
             .iter()
             .filter(|(_, rule)| rule.media.iter().all(|query| media_queries::query_matches(query, environment)))
-            .max_by_key(|(order, rule)| (rule.layer.map_or(usize::MAX, |layer| layer), *order))
+            .max_by_key(|(order, rule)| (rule.layer.unwrap_or(usize::MAX), *order))
             .map(|(_, rule)| rule.clone())
     }
 
@@ -111,11 +111,10 @@ impl Collector<'_> {
                 let mut nested = media.to_vec();
                 nested.push(String::from(prelude[6..].trim()));
                 self.collect(&node.children, layer, &nested);
-            } else if nesting::at_rule(prelude, "@supports") {
-                if parse_supports_condition(&prelude[9..], 0, &self.namespaces) == Some(true) {
+            } else if nesting::at_rule(prelude, "@supports")
+                && parse_supports_condition(&prelude[9..], 0, &self.namespaces) == Some(true) {
                     self.collect(&node.children, layer, media);
                 }
-            }
         }
     }
 }
@@ -379,7 +378,7 @@ fn typed(syntax: &str, text: &str, env: &Env<'_>, slot: &str) -> Option<String> 
         return None;
     }
     let (length, query, color) = env.context;
-    registered_properties::compute_value_with_source(syntax, text, *length, query.clone(), color, None)
+    registered_properties::compute_value_with_source(syntax, text, *length, *query, color, None)
 }
 
 fn unwrap_braces(argument: &str) -> &str {

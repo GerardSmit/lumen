@@ -1592,7 +1592,7 @@ mod affine_tests {
     }
     #[test]
     fn image_commands_and_backgrounds_charge_only_their_handle() {
-        let image = Arc::new(ImageData { width: 1024, height: 1024, pixels: alloc::vec![0u8; 1024 * 1024 * 4].into() });
+        let image = Arc::new(ImageData { width: 1024, height: 1024, pixels: alloc::vec![0u8; 1024 * 1024 * 4] });
         let rect = Rect { x: 0.0, y: 0.0, width: 10.0, height: 10.0 };
         assert!(Command::Image { rect, image: image.clone() }.referenced_bytes() < 1024);
         assert!(BackgroundPaint::Image(image).payload_bytes() < 1024);

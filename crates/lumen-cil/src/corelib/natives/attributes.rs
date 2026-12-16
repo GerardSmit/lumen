@@ -400,7 +400,7 @@ pub mod attributes {
         let f = field_of(rt, &this)?;
         let Some(w) = rt.type_of_type_object(&attribute) else { return rt.null_ref() };
         let found = field_attributes(rt, f, Some(w))?;
-        Ok(crate::objects::obj_of(&found).is_some_and(|o| o.len() > 0))
+        Ok(crate::objects::obj_of(&found).is_some_and(|o| !o.is_empty()))
     }
 }
 

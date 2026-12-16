@@ -4639,12 +4639,12 @@ fn class_entry_erased(i: &mut Interp, ty: TypeId, ops: &ClassOps) -> (Value, Gc)
                     .unwrap_or(d.min_pos as usize);
                 i.def_method(&proto, &js, length, m.entry);
                 if webidl {
-                    if let Some(property) = proto.borrow_mut().props.get_mut(&*js) {
+                    if let Some(property) = proto.borrow_mut().props.get_mut(&js) {
                         property.set_enumerable(true);
                     }
                 }
                 if d.hint("js", "also_iterator").is_some() {
-                    let method = proto.borrow().props.get(&*js).map(|property| property.value());
+                    let method = proto.borrow().props.get(&js).map(|property| property.value());
                     if let (Some(method), Some(key)) =
                         (method, crate::builtins::well_known_key(i, "iterator"))
                     {
@@ -4658,7 +4658,7 @@ fn class_entry_erased(i: &mut Interp, ty: TypeId, ops: &ClassOps) -> (Value, Gc)
             Role::Static => {
                 i.def_method(&ctor, &js, d.min_pos as usize, m.entry);
                 if webidl {
-                    if let Some(property) = ctor.borrow_mut().props.get_mut(&*js) {
+                    if let Some(property) = ctor.borrow_mut().props.get_mut(&js) {
                         property.set_enumerable(true);
                     }
                 }
@@ -6697,8 +6697,7 @@ mod tests {
             assert_eq!(cx.class_ref::<NativeReceiverBase>(&second, Slot::THIS).ok().unwrap().marker, 22);
         }
         for instance in [&first, &second] {
-            engine.ctx().with_instance_mut::<NativeReceiverBase, _>(instance, |value| value.marker += 1)
-                .ok().expect("all retained shared borrows released on return");
+            engine.ctx().with_instance_mut::<NativeReceiverBase, _>(instance, |value| value.marker += 1).expect("all retained shared borrows released on return");
         }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let cx = ArgCx::new(engine.ctx(), &first, &[], desc);
@@ -6710,7 +6709,7 @@ mod tests {
         engine.ctx().with_instance_mut::<NativeReceiverBase, _>(&first, |value| {
             assert_eq!(value.marker, 33);
             value.marker = 44;
-        }).ok().expect("native exclusive borrow released on unwind");
+        }).expect("native exclusive borrow released on unwind");
     }
 
     #[test]
@@ -6766,9 +6765,7 @@ mod tests {
         .expect("Set source");
         let values = engine
             .ctx()
-            .iterable_to_list(&set, 2)
-            .ok()
-            .expect("native Set iteration");
+            .iterable_to_list(&set, 2).expect("native Set iteration");
         assert!(matches!(
             values.as_slice(),
             [Value::Num(1.0), Value::Num(2.0)]
@@ -6825,9 +6822,7 @@ mod tests {
             .ok().expect("promise source");
         let coerced = engine
             .ctx()
-            .coerce_promise(promise)
-            .ok()
-            .expect("intrinsic promise coercion");
+            .coerce_promise(promise).expect("intrinsic promise coercion");
         let global = engine.ctx().global_object();
         engine
             .ctx()

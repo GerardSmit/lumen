@@ -248,7 +248,7 @@ pub fn lookup(key: &str) -> Option<NativeEntry> {
                 return rt.new_string_u16(&[]);
             }
             let o = array_obj(rt, &a[0])?;
-            let (base, total) = (o.ref_addr() + 16, o.len() as usize);
+            let (base, total) = (o.ref_addr() + 16, o.len());
             let (start, n) = if a.len() == 3 { (int_arg(&a[1]) as usize, int_arg(&a[2]) as usize) } else { (0, total) };
             if start + n > total {
                 return Err(rt.exc(RtExc::IndexOutOfRange));
@@ -272,7 +272,7 @@ pub fn lookup(key: &str) -> Option<NativeEntry> {
             }
             bool_(str_eq(&a[0], &a[1]))
         },
-        "System.String::IsNullOrEmpty(string)" => |_, a| bool_(chars_of(&a[0]).map_or(true, |c| c.is_empty())),
+        "System.String::IsNullOrEmpty(string)" => |_, a| bool_(chars_of(&a[0]).is_none_or(|c| c.is_empty())),
         "System.String::Substring(i4)" => |rt, a| substring(rt, &a[0], int_arg(&a[1]), None),
         "System.String::Substring(i4,i4)" => |rt, a| substring(rt, &a[0], int_arg(&a[1]), Some(int_arg(&a[2]))),
         "System.String::Intern(string)" => |rt, a| {

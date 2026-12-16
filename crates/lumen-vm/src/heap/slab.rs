@@ -70,7 +70,7 @@ const fn check_classes<T: GcPayload>() {
     assert!(!sizes.is_empty() && sizes.len() <= MAX_CLASSES);
     assert!(T::SLOT_ALIGN.is_power_of_two());
     assert!(T::SLOT_ALIGN >= std::mem::align_of::<GcBox<T>>());
-    assert!(SLOTS_OFF % T::SLOT_ALIGN == 0);
+    assert!(SLOTS_OFF.is_multiple_of(T::SLOT_ALIGN));
     assert!(std::mem::size_of::<ChunkHdr<T>>() <= SLOTS_OFF);
     // The free list's link must sit past the header (see `FREE_LINK_OFF`).
     assert!(

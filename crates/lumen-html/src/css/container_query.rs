@@ -225,7 +225,7 @@ fn serialize_query(tokens: &[Token<'_>], style: bool) -> Option<String> {
     if tokens.len() == 1 {
         return Some(output);
     }
-    if tokens.len() % 2 == 0 {
+    if tokens.len().is_multiple_of(2) {
         return None;
     }
     let connective = if keyword(&tokens[1], "and") {
@@ -235,7 +235,7 @@ fn serialize_query(tokens: &[Token<'_>], style: bool) -> Option<String> {
     } else {
         return None;
     };
-    for pair in tokens[1..].chunks_exact(2) {
+    for pair in tokens[1..].as_chunks::<2>().0 {
         if !keyword(&pair[0], connective) {
             return None;
         }

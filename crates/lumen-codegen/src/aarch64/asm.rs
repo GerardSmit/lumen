@@ -244,7 +244,7 @@ impl Asm {
 
     /// Pad with `udf #0` words to a multiple of `n` bytes (`n` a multiple of 4).
     pub fn align(&mut self, n: usize) {
-        while self.buf.len() % n != 0 {
+        while !self.buf.len().is_multiple_of(n) {
             self.word(0);
         }
     }

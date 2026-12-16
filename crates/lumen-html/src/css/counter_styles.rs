@@ -508,7 +508,7 @@ fn ethiopic(value: u64) -> Option<String> {
             if pair / 10 != 0 {
                 text.push(tens(pair / 10)?);
             }
-            if pair % 10 != 0 {
+            if !pair.is_multiple_of(10) {
                 text.push(ones(pair % 10)?);
             }
         }

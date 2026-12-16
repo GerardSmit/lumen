@@ -147,7 +147,7 @@ fn serialize_nested(content: &str, depth: usize) -> Option<String> {
     } else {
         return None;
     };
-    for pair in tokens[1..].chunks_exact(2) {
+    for pair in tokens[1..].as_chunks::<2>().0 {
         if !container_query::keyword(&pair[0], connective) {
             return None;
         }

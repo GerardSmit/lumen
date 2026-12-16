@@ -39,7 +39,7 @@ class P {
     let def = rt.ts.universe.find_in(asm, "", "P").unwrap();
     let ty = rt.ts.type_from_def(def).unwrap();
     for (name, forwarded) in [("Forward", true), ("Route", true), ("Preserve", false), ("Keep", false)] {
-        let m = rt.ts.ty(ty).methods.iter().copied().find(|&m| &*rt.ts.method(m).name == name).unwrap();
+        let m = rt.ts.ty(ty).methods.iter().copied().find(|&m| rt.ts.method(m).name == name).unwrap();
         let p = translate(&mut rt, m).unwrap();
         let takes = p.insns().any(|(_, i)| i.opcode() == lumen_cil::extops::TAKE);
         assert_ne!(takes, forwarded, "{name}: {}", p.disassemble());

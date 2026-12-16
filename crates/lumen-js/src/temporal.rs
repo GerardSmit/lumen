@@ -4127,7 +4127,7 @@ fn read_date_raw_cal(
 fn setm(o: &Gc, k: &str, v: Value) {
     o.borrow_mut()
         .props
-        .insert(k.to_string(), Property::data(v, true, true, true));
+        .insert(k, Property::data(v, true, true, true));
 }
 
 /// Regulate raw year/month/day into a valid ISO date per `overflow`.

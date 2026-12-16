@@ -410,7 +410,7 @@ impl TypeSystem {
                     }
                     Some(TableId::TypeSpec) => {
                         let array = self.array_parent(asm, info.parent).ok_or_else(|| format!("unsupported member reference parent for {}", info.name))?;
-                        let op = match &*info.name {
+                        let op = match info.name {
                             ".ctor" => ArrayOp::Ctor,
                             "Get" => ArrayOp::Get,
                             "Set" => ArrayOp::Set,

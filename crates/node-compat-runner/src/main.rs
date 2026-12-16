@@ -262,7 +262,7 @@ fn run_all(
                 Outcome::Skip(_) => "SKIP".to_string(),
             };
             println!("[{n}/{total}] {status} {}", test.name);
-        } else if n % 100 == 0 || n == total {
+        } else if n.is_multiple_of(100) || n == total {
             print!("\r{n}/{total}");
             let _ = std::io::stdout().flush();
             if n == total {

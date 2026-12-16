@@ -107,7 +107,7 @@ impl Asm {
     }
 
     pub fn align(&mut self, n: usize, fill: u8) {
-        while self.buf.len() % n != 0 {
+        while !self.buf.len().is_multiple_of(n) {
             self.buf.push(fill);
         }
     }

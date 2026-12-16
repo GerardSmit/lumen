@@ -67,7 +67,7 @@ impl Frame {
         let xmm_off = -(after_slots + 16 * xmms.len() as i32);
         let mut size = (after_slots - base) as u32 + 16 * xmms.len() as u32 + outgoing;
         // rsp is 16-aligned at the call into us minus the return address; rbp is aligned.
-        while (base as u32 + size) % 16 != 0 {
+        while !(base as u32 + size).is_multiple_of(16) {
             size += 8;
         }
         Frame {

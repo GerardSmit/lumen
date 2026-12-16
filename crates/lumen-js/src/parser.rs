@@ -6769,10 +6769,10 @@ mod skimmed_body_tests {
             "function bad() { return \"\\u{zz}\"; }\n",
             "function bad() { return 08n; }\n",
         ] {
-            let small = parse_script_lazy(&format!("var a;\n{bad}")).err().expect("small error");
+            let small = parse_script_lazy(&format!("var a;\n{bad}")).expect_err("small error");
             let src = big_source(bad);
             let before = src[..src.len() - bad.len()].matches('\n').count();
-            let big = parse_script_lazy(&src).err().expect("large error");
+            let big = parse_script_lazy(&src).expect_err("large error");
             assert_eq!(big.message, small.message, "{bad:?}");
             assert_eq!(big.line as usize, small.line as usize - 1 + before, "{bad:?}");
         }
@@ -6824,7 +6824,7 @@ mod skimmed_body_tests {
     fn early_error_line_deep_in_hinted_bodies_is_exact() {
         let src = nested_source("out = function inner() {\n\n let a;\n let a; };");
         let want = src[..src.find("let a;\n let a;").unwrap()].matches('\n').count() as u32 + 1;
-        let err = parse_script_lazy(&src).err().expect("redeclaration");
+        let err = parse_script_lazy(&src).expect_err("redeclaration");
         assert_eq!(err.line, want + 1, "{}", err.message);
     }
 

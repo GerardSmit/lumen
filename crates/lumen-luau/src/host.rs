@@ -68,7 +68,7 @@ fn vector_namecall(rt: &mut LuauCtx, #[varargs] args: &[Value]) -> LResult<Value
         }
         _ => Err(LuauError::rt(format!(
             "{} is not a valid method of vector",
-            args.first().map_or("nil".into(), |v| lumen_luau::ops::default_tostring(v))
+            args.first().map_or("nil".into(), lumen_luau::ops::default_tostring)
         ))),
     }
 }

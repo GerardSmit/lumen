@@ -1209,7 +1209,7 @@ impl Compiler<'_> {
         }
         if let (TypeSpec::Builtin(vt::INT), TypeSpec::Enum(b)) = (from, to) {
             if e.is_some_and(|e| !matches!(e.kind, ExprKind::Lit(_))) {
-                self.warn(line, "INT_AS_ENUM_WITHOUT_CAST", format!("Integer used when an enum value is expected. If this is intended, cast the integer to the enum type using the \"as\" keyword."));
+                self.warn(line, "INT_AS_ENUM_WITHOUT_CAST", "Integer used when an enum value is expected. If this is intended, cast the integer to the enum type using the \"as\" keyword.".to_string());
             }
             let _ = b;
         }

@@ -362,11 +362,11 @@ impl Lang for Runtime {
         // A callback can move the stack: the native gets its arguments elsewhere.
         let v = match th.args(&call) {
             [] => f(self, &[]),
-            [a] => f(self, &[a.clone()]),
+            [a] => f(self, std::slice::from_ref(a)),
             [a, b] => f(self, &[a.clone(), b.clone()]),
             [a, b, c] => f(self, &[a.clone(), b.clone(), c.clone()]),
             [a, b, c, d] => f(self, &[a.clone(), b.clone(), c.clone(), d.clone()]),
-            args => f(self, &args.to_vec()),
+            args => f(self, args),
         }?;
         th.push(v);
         Ok(NativeRet::Return(1))

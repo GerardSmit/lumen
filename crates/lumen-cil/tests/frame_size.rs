@@ -22,7 +22,7 @@ class P {
     let def = rt.ts.universe.find_in(asm, "", "P").unwrap();
     let ty = rt.ts.type_from_def(def).unwrap();
     for name in ["Twice", "Convert", "Wrap"] {
-        let m = rt.ts.ty(ty).methods.iter().copied().find(|&m| &*rt.ts.method(m).name == name).unwrap();
+        let m = rt.ts.ty(ty).methods.iter().copied().find(|&m| rt.ts.method(m).name == name).unwrap();
         let p = translate(&mut rt, m).unwrap();
         // Tiny IL headers reserve eight evaluation slots alone.
         assert!(p.max_stack < 8, "{name} uses {} slots", p.max_stack);

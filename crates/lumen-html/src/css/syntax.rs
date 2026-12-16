@@ -307,6 +307,70 @@ fn trailing_escape(input:&str)->bool {
     input.as_bytes().iter().rev().take_while(|&&byte|byte==b'\\').count()%2!=0
 }
 
+/// Offset of the bracket closing the block opened at `open`, or `None` when the
+/// block is unclosed or `open` is not a bracket.
+pub(super) fn matching_close(input: &str, open: usize) -> Option<usize> {
+    let end = block(input, open).ok()?;
+    end.closed.then_some(end.content_end)
+}
+
+/// Splits `raw` at top-level `separator` bytes (outside blocks, strings and
+/// comments) without trimming. A piece containing a stray closer, a bad string or url,
+/// or an unclosed block is `None`; the whole result is `None` for more than `max`
+/// pieces or input over `max_bytes`.
+pub(super) fn split_top_level_recovering(raw: &str, separator: u8, max: usize, max_bytes: usize) -> Option<Vec<Option<&str>>> {
+    if raw.len() > max_bytes || max == 0 { return None; }
+    let mut cursor = Cursor::new(raw, 0).ok()?;
+    let mut start = 0;
+    let mut bad = false;
+    let mut pieces = Vec::new();
+    while let Some(token) = cursor.next() {
+        match token.kind {
+            TokenKind::Open(_) => match block(raw, token.start) {
+                Ok(end) => cursor.position = end.after,
+                Err(_) => {
+                    bad = true;
+                    break;
+                }
+            },
+            TokenKind::Close(_) | TokenKind::BadString | TokenKind::BadUrl => bad = true,
+            TokenKind::Other if raw.as_bytes()[token.start] == separator => {
+                pieces.push((!bad).then(|| &raw[start..token.start]));
+                if pieces.len() >= max { return None; }
+                start = token.end;
+                bad = false;
+            }
+            _ => {}
+        }
+    }
+    pieces.push((!bad).then(|| &raw[start..]));
+    Some(pieces)
+}
+
+/// Like [`split_top_level_recovering`], but `None` when any piece is malformed.
+pub(super) fn split_top_level(raw: &str, separator: u8, max: usize, max_bytes: usize) -> Option<Vec<&str>> {
+    split_top_level_recovering(raw, separator, max, max_bytes)?.into_iter().collect()
+}
+
+/// Offset of the first top-level `needle` byte. The outer `None` means the text is
+/// malformed (stray or unclosed bracket, bad string or url); `Some(None)` means absent.
+pub(super) fn top_level_find(raw: &str, needle: u8) -> Option<Option<usize>> {
+    let mut cursor = Cursor::new(raw, 0).ok()?;
+    while let Some(token) = cursor.next() {
+        match token.kind {
+            TokenKind::Open(_) => {
+                let end = block(raw, token.start).ok()?;
+                if !end.closed { return None; }
+                cursor.position = end.after;
+            }
+            TokenKind::Close(_) | TokenKind::BadString | TokenKind::BadUrl => return None,
+            TokenKind::Other if raw.as_bytes()[token.start] == needle => return Some(Some(token.start)),
+            _ => {}
+        }
+    }
+    Some(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,68 +458,4 @@ mod tests {
         assert!(unsupported_svg_style_properties("color:red;width:1px").is_empty());
         assert!(unsupported_svg_style_properties("content:'stroke-dasharray';width:1px").is_empty());
     }
-}
-
-/// Offset of the bracket closing the block opened at `open`, or `None` when the
-/// block is unclosed or `open` is not a bracket.
-pub(super) fn matching_close(input: &str, open: usize) -> Option<usize> {
-    let end = block(input, open).ok()?;
-    end.closed.then_some(end.content_end)
-}
-
-/// Splits `raw` at top-level `separator` bytes (outside blocks, strings and
-/// comments) without trimming. A piece containing a stray closer, a bad string or url,
-/// or an unclosed block is `None`; the whole result is `None` for more than `max`
-/// pieces or input over `max_bytes`.
-pub(super) fn split_top_level_recovering(raw: &str, separator: u8, max: usize, max_bytes: usize) -> Option<Vec<Option<&str>>> {
-    if raw.len() > max_bytes || max == 0 { return None; }
-    let mut cursor = Cursor::new(raw, 0).ok()?;
-    let mut start = 0;
-    let mut bad = false;
-    let mut pieces = Vec::new();
-    while let Some(token) = cursor.next() {
-        match token.kind {
-            TokenKind::Open(_) => match block(raw, token.start) {
-                Ok(end) => cursor.position = end.after,
-                Err(_) => {
-                    bad = true;
-                    break;
-                }
-            },
-            TokenKind::Close(_) | TokenKind::BadString | TokenKind::BadUrl => bad = true,
-            TokenKind::Other if raw.as_bytes()[token.start] == separator => {
-                pieces.push((!bad).then(|| &raw[start..token.start]));
-                if pieces.len() >= max { return None; }
-                start = token.end;
-                bad = false;
-            }
-            _ => {}
-        }
-    }
-    pieces.push((!bad).then(|| &raw[start..]));
-    Some(pieces)
-}
-
-/// Like [`split_top_level_recovering`], but `None` when any piece is malformed.
-pub(super) fn split_top_level(raw: &str, separator: u8, max: usize, max_bytes: usize) -> Option<Vec<&str>> {
-    split_top_level_recovering(raw, separator, max, max_bytes)?.into_iter().collect()
-}
-
-/// Offset of the first top-level `needle` byte. The outer `None` means the text is
-/// malformed (stray or unclosed bracket, bad string or url); `Some(None)` means absent.
-pub(super) fn top_level_find(raw: &str, needle: u8) -> Option<Option<usize>> {
-    let mut cursor = Cursor::new(raw, 0).ok()?;
-    while let Some(token) = cursor.next() {
-        match token.kind {
-            TokenKind::Open(_) => {
-                let end = block(raw, token.start).ok()?;
-                if !end.closed { return None; }
-                cursor.position = end.after;
-            }
-            TokenKind::Close(_) | TokenKind::BadString | TokenKind::BadUrl => return None,
-            TokenKind::Other if raw.as_bytes()[token.start] == needle => return Some(Some(token.start)),
-            _ => {}
-        }
-    }
-    Some(None)
 }

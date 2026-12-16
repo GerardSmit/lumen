@@ -495,7 +495,7 @@ pub fn runtime_method(rt: &mut Runtime, m: MethodId) -> Option<Value> {
     if md.imp != MethodImpl::NoBody || !rt.is_delegate_type(md.owner) {
         return None;
     }
-    let f: NativeEntry = match &*md.name {
+    let f: NativeEntry = match md.name {
         ".ctor" => runtime_ctor,
         "BeginInvoke" | "EndInvoke" => not_supported,
         "Invoke" => invoke_native,
@@ -691,7 +691,7 @@ mod tests {
 
         let both = combine_impl(&mut rt, &[one.clone(), two.clone()]).unwrap();
         assert_eq!(invocation_items(&mut rt, &both).len(), 2);
-        assert_eq!(has_single_target(&mut rt, &[both.clone()]).unwrap().as_i4(), Some(0));
+        assert_eq!(has_single_target(&mut rt, std::slice::from_ref(&both)).unwrap().as_i4(), Some(0));
         assert_eq!(call(&mut rt, &both, &[]).unwrap().as_i4(), Some(2));
         assert_eq!(&*out.borrow(), "one\ntwo\n");
 

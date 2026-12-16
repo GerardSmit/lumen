@@ -74,9 +74,9 @@ impl<'a> Layout<'a> {
             own.is_some_and(|alignment| alignment != AlignItems::Stretch)
         };
         let right = (origin.right_edge && !aligned(!container_vertical))
-            .then(|| block.x + block.width - origin.x - scroll.0);
+            .then_some(block.x + block.width - origin.x - scroll.0);
         let bottom = (origin.bottom_edge && !aligned(container_vertical))
-            .then(|| block.y + block.height - origin.y - scroll.1);
+            .then_some(block.y + block.height - origin.y - scroll.1);
         (right, bottom)
     }
 

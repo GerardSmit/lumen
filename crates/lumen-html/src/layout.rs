@@ -581,8 +581,8 @@ pub fn unsupported_svg_features(
             {
                 features.insert(SvgUnsupportedFeature::Length("d".into()));
             }
-            if tag == "use" {
-                if !svg_use_reference_supported(
+            if tag == "use"
+                && !svg_use_reference_supported(
                     document,
                     rules,
                     node,
@@ -594,7 +594,6 @@ pub fn unsupported_svg_features(
                 )? {
                     features.insert(SvgUnsupportedFeature::Element("use-reference".into()));
                 }
-            }
             if in_text && tag != "tspan" {
                 features.insert(SvgUnsupportedFeature::TextLayout);
             }
@@ -944,7 +943,7 @@ fn svg_clip_reference_supported(
                     | "g" | "a" | "use" | "svg" | "text"
             ))
         || crate::svg::attribute(attributes, "transform")
-            .is_some_and(|value| crate::svg::transform_unsupported(value))
+            .is_some_and(crate::svg::transform_unsupported)
     {
         return Ok(false);
     }
@@ -997,7 +996,7 @@ fn svg_clip_reference_supported(
             continue;
         }
         if crate::svg::attribute(attributes, "transform")
-            .is_some_and(|value| crate::svg::transform_unsupported(value))
+            .is_some_and(crate::svg::transform_unsupported)
         {
             return Ok(false);
         }
@@ -1190,10 +1189,9 @@ fn svg_use_target_supported(
             return Ok(false);
         }
     }
-    if matches!(tag,"svg"|"symbol") {
-        if crate::svg::attribute(attributes,"viewBox").is_some_and(|value|crate::svg::parse_view_box(value).is_none())
-            || crate::svg::attribute(attributes,"preserveAspectRatio").is_some_and(|value|!valid_preserve_aspect_ratio(value)) {return Ok(false);}
-    }
+    if matches!(tag,"svg"|"symbol")
+        && (crate::svg::attribute(attributes,"viewBox").is_some_and(|value|crate::svg::parse_view_box(value).is_none())
+            || crate::svg::attribute(attributes,"preserveAspectRatio").is_some_and(|value|!valid_preserve_aspect_ratio(value))) {return Ok(false);}
     if tag == "path"
         && crate::svg::attribute(attributes, "d")
             .is_some_and(|data| data.len() > crate::paint::MAX_SVG_PATH_BYTES)
@@ -1395,7 +1393,7 @@ const MAX_DISPLAY_LIST_BYTES: usize = 64 * 1024 * 1024;
 /// paragraph stays within the bidi limit; a long page holds far more.
 const MAX_RENDERED_TEXT_BYTES: usize = 8 * 1024 * 1024;
 /// Largest charge for one retained fragment.
-const MAX_RETAINED_FRAGMENT_BYTES: usize = 1 * 1024 * 1024;
+const MAX_RETAINED_FRAGMENT_BYTES: usize = 1024 * 1024;
 const DEFAULT_RETAINED_ENTRIES: usize = 16384;
 const DEFAULT_RETAINED_BYTES: usize = 32 * 1024 * 1024;
 /// Styles shared between neighbouring retained fragments.
@@ -3832,7 +3830,7 @@ fn offer_collapsed_border_side(
         if *offered > MAX_COLLAPSED_BORDER_CANDIDATES {
             return Err(LayoutError::CommandLimit);
         }
-        if slot.map_or(true, |current| collapsed_border_wins(candidate, current)) {
+        if slot.is_none_or(|current| collapsed_border_wins(candidate, current)) {
             *slot = Some(candidate);
         }
     }
@@ -4110,7 +4108,7 @@ fn control_source_range(
         return Ok(source_graphemes.get(first).ok_or(LayoutError::Text)?.start..source_graphemes.get(end-1).ok_or(LayoutError::Text)?.end);
     }
     const BULLET_BYTES: usize = '\u{2022}'.len_utf8();
-    if display_range.start % BULLET_BYTES != 0 || display_range.end % BULLET_BYTES != 0 {
+    if !display_range.start.is_multiple_of(BULLET_BYTES) || !display_range.end.is_multiple_of(BULLET_BYTES) {
         return Err(LayoutError::Text);
     }
     let first = display_range.start / BULLET_BYTES;
@@ -5743,14 +5741,13 @@ impl Layout<'_> {
             if visited > self.document.node_count() {
                 return Err(LayoutError::DepthLimit);
             }
-            if matches!(self.document.kind(node).map_err(|_| LayoutError::InvalidTree)?, NodeKind::Element { .. }) {
-                if matches!(
+            if matches!(self.document.kind(node).map_err(|_| LayoutError::InvalidTree)?, NodeKind::Element { .. })
+                && (matches!(
                     self.document.kind(node),
                     Ok(NodeKind::Element { name, namespace: Namespace::Html, .. }) if crate::svg::local_name(name) == "q"
-                ) || self.rules.may_generate_quotes(self.document, node) {
+                ) || self.rules.may_generate_quotes(self.document, node)) {
                     return Ok(true);
                 }
-            }
             let mut children = self.document.rendered_children_iter(node).map_err(|_| LayoutError::InvalidTree)?;
             while let Some(child) = children.next().map_err(|_| LayoutError::InvalidTree)? {
                 stack.try_reserve(1).map_err(|_| LayoutError::CommandLimit)?;
@@ -8158,7 +8155,7 @@ impl Layout<'_> {
         // CSS Transforms §2 excludes the propagated canvas from the root
         // transform. Keep the root effect owner outside it, as HTML does.
         if let Some(matrix)=direct_matrix.filter(|_|!canvas_source){self.push_command(Command::PushTransform(matrix))?;}
-        let hit = self.begin_element_hit(id, &style)?;
+        let hit = self.begin_element_hit(id, style)?;
         self.finish_hit(hit, outer);
         let viewport = Rect {
             x: outer_x + border_left + padding_left,
@@ -8229,8 +8226,7 @@ impl Layout<'_> {
             && (self.source_capture_depth != 0 || style.has_spatial_filters() || self.transform_depth > 0 || viewport.intersection(self.cull).is_some())
             && viewport.width > 0.0
             && viewport.height > 0.0
-        {
-            if view_box.is_none_or(|view|view.width>0.0 && view.height>0.0) {
+            && view_box.is_none_or(|view|view.width>0.0 && view.height>0.0) {
                 let child_canvas_transform=canvas_transform.map(|matrix|if local {
                     // Conjugate only the content transform into the existing
                     // SVG source coordinates; no inverse of the CSS matrix
@@ -8262,7 +8258,6 @@ impl Layout<'_> {
                     return Err(error);
                 }
             }
-        }
         if let Some(inverse)=decoration_transform{self.push_command(Command::PushTransform(inverse))?;}
         if let Some(matrix)=canvas_transform{self.push_command(Command::PushTransform(matrix))?;}
         self.paint_outline(outer, style)?;
@@ -8337,11 +8332,11 @@ impl Layout<'_> {
                 return Ok(());
             }
             let viewport_hit_start=self.geometry.as_deref().map_or(0,|geometry|geometry.hits.len());
-            let node_transform=self.svg_paint_transform(node,&style,transform,user_box,depth+1,use_chain)?;
+            let node_transform=self.svg_paint_transform(node,style,transform,user_box,depth+1,use_chain)?;
             let hit_transform=self.svg_filter_source_transform.map_or(node_transform,|parent|parent.then(node_transform));
             let nested=if matches!(tag,"svg"|"symbol") {
-                let (width,height)=self.svg_used_dimensions(node,&style,attributes,user_box,true,instance_root);
-                let coordinate_context=css::SvgCoordinateContext::for_owner(self.document,node,self.svg_geometry_operation.as_deref().map_or(&[][..],|operation|operation.instance_frames.as_slice()),&style,Some(self.text),self.media_environment(),self.container_units.get());
+                let (width,height)=self.svg_used_dimensions(node,style,attributes,user_box,true,instance_root);
+                let coordinate_context=css::SvgCoordinateContext::for_owner(self.document,node,self.svg_geometry_operation.as_deref().map_or(&[][..],|operation|operation.instance_frames.as_slice()),style,Some(self.text),self.media_environment(),self.container_units.get());
             crate::svg::instance_viewport_with_context(tag,attributes,&style.svg_geometry,Some(width),Some(height),user_box,&coordinate_context)
             }else{None};
             if matches!(tag,"svg"|"symbol") && nested.is_none_or(|(rect,_,_)|rect.width<=0.0 || rect.height<=0.0){return Ok(());}
@@ -8353,7 +8348,7 @@ impl Layout<'_> {
                     return Ok(());
                 }
                 let (paint_transform,paint_viewport,filter_owner)=self.begin_svg_filter_owner(
-                    node,&style,node_transform,viewport,user_box,depth+1,use_chain,opacity)?;
+                    node,style,node_transform,viewport,user_box,depth+1,use_chain,opacity)?;
                 let object_geometry=self.commands.get(filter_owner.map_or(self.commands.len(),|(layer,_,_)|layer)).is_some_and(|command|
                     matches!(command,Command::PushLayer{svg_clip:Some(owner),..} if owner.clip.units==crate::paint::SvgGradientUnits::ObjectBoundingBox));
                 let paint_child_transform=nested.map_or(paint_transform,|(_,projection,_)|paint_transform.then(projection));
@@ -8367,7 +8362,7 @@ impl Layout<'_> {
                 }
                 let result=self.with_svg_geometry_capture(object_geometry,|layout|layout.paint_svg_children(
                     node,
-                    &style,
+                    style,
                     paint_child_transform,
                     paint_viewport,
                     inherited_opacity,
@@ -8402,7 +8397,7 @@ impl Layout<'_> {
             if tag == "use" {
                 self.paint_svg_use(
                     node,
-                    &style,
+                    style,
                     node_transform,
                     viewport,
                     inherited_opacity,
@@ -8421,7 +8416,7 @@ impl Layout<'_> {
                 node,depth+1,use_chain,
                 tag,
                 attributes,
-                &style,
+                style,
                 node_transform,
                 viewport,
                 inherited_opacity,
@@ -8436,16 +8431,16 @@ impl Layout<'_> {
         depth:usize,use_chain:&mut Vec<NodeId>)->Result<(),LayoutError>{
         if !style.visibility_visible && !self.svg_geometry_capture && style.filters.is_none(){return Ok(());}
                     let (paint_transform,_,filter_owner)=self.begin_svg_filter_owner(
-                        node,&style,node_transform,viewport,user_box,depth,use_chain,style.opacity.clamp(0.0,1.0))?;
+                        node,style,node_transform,viewport,user_box,depth,use_chain,style.opacity.clamp(0.0,1.0))?;
                     let mut text = String::new();
-                    self.collect_svg_text(node, &style, &mut text, depth,use_chain.is_empty())?;
+                    self.collect_svg_text(node, style, &mut text, depth,use_chain.is_empty())?;
                     if !text.is_empty() && (style.visibility_visible || self.svg_geometry_capture) {
                         let coordinate_context=css::SvgCoordinateContext::for_owner(self.document,node,self.svg_geometry_operation.as_deref().map_or(&[][..],|operation|operation.instance_frames.as_slice()),style,Some(self.text),self.media_environment(),self.container_units.get());
                         let coordinate=|key,basis|crate::svg::attribute(attributes,key).and_then(|raw|coordinate_context.coordinate(raw,basis)).unwrap_or(0.0);
                         let x=coordinate("x",user_box.width);let y=coordinate("y",user_box.height);
                         let shaped = self.shape_styled_text(
                             &text,
-                            &style,
+                            style,
                             style.used_direction() == Direction::Rtl,
                             Some(node),
                         )?;
@@ -8454,7 +8449,7 @@ impl Layout<'_> {
                                 svg_style_color(&style.svg_fill, style.color, inherited_opacity * style.svg_fill_opacity);
                             if color.a > 0 || self.svg_geometry_capture {
                                 self.push_command(Command::PushTransform(paint_transform))?;
-                                let text_ink=self.begin_text_ink(&style)?;
+                                let text_ink=self.begin_text_ink(style)?;
                                 self.push_command(Command::GlyphRun {
                                     origin_x: x,
                                     baseline_y: y,
@@ -8513,7 +8508,7 @@ impl Layout<'_> {
         };
         let adjust=|owner:NodeId|{
             let spacing=self.document.get_attribute_ns(owner,None,"lengthAdjust").ok().flatten()
-                .map_or(true,|value|value.trim()=="spacing");
+                .is_none_or(|value|value.trim()=="spacing");
             if !spacing {return None;}
             self.document.get_attribute_ns(owner,None,"textLength").ok().flatten()
                 .and_then(|value|crate::svg::coordinate_value(value.trim(),0.0))
@@ -9222,12 +9217,12 @@ fn grid_inline_baseline(
                 (extent - subject.margin_sides[2]).max(0.0)
             }
         });
-    let baseline = if axes.reverse_inline {
+    
+    if axes.reverse_inline {
         extent - physical
     } else {
         physical
-    };
-    baseline
+    }
 }
 
 fn grid_block_baseline(
@@ -13632,7 +13627,7 @@ fn grid_track_sizes(
                     None => contribution.min_content,
                 },
                 gap,
-                &flex_weight,
+                flex_weight,
                 |index| {
                     let minimum = definitions
                         .get(index)
@@ -13655,7 +13650,7 @@ fn grid_track_sizes(
                 span,
                 contribution.min_content,
                 gap,
-                &flex_weight,
+                flex_weight,
                 |index| {
                     index >= start
                         && index < end
@@ -14524,13 +14519,12 @@ fn round_background_tile(
                 tile.height = tile.width / ratio;
             }
         }
-    } else if size.kind == BackgroundSizeKind::Explicit && round_y && !round_x {
-        if size.width.is_none() {
+    } else if size.kind == BackgroundSizeKind::Explicit && round_y && !round_x
+        && size.width.is_none() {
             if let Some(ratio) = original_ratio {
                 tile.width = tile.height * ratio;
             }
         }
-    }
     tile.x =
         area.x + layer.position[0].pixels + layer.position[0].fraction * (area.width - tile.width);
     tile.y = area.y
@@ -17473,7 +17467,8 @@ fn initial_margin_top(&self,id:NodeId,parent:&Style,style:&Style,available:f32,
 
                 states.insert(state_index.unwrap_err(),state);
                 let measured_index=measured.binary_search_by_key(&space.to_bits(),|(key,_)|*key);
-                let size=if let Ok(index)=measured_index{measured[index].1}else{
+                
+                if let Ok(index)=measured_index{measured[index].1}else{
                     let size=self.formatting_box_border_size(source,parent,style,frame,space,physical_width,depth+1)?;
                     if measured.len()==MAX_DISPLAY_COMMANDS{return Err(LayoutError::CommandLimit);}
                     let capacity=if measured.len()==measured.capacity(){measured.capacity().max(2).checked_mul(2).ok_or(LayoutError::CommandLimit)?}else{measured.capacity()};
@@ -17488,8 +17483,7 @@ fn initial_margin_top(&self,id:NodeId,parent:&Style,style:&Style,available:f32,
                         .is_none_or(|bytes|bytes>MAX_DISPLAY_LIST_BYTES){return Err(LayoutError::CommandLimit);}
 
                     measured.insert(measured_index.unwrap_err(),(space.to_bits(),size));size
-                };
-                size
+                }
             };
             if height!=size.1 {height=size.1;continue;}
             if (end>=edge && size.0<=border_space) || !self.floats[start..].iter().any(|(rect,_)| {
@@ -18897,7 +18891,7 @@ fn prepare_generated_float_box(&self,child:&VirtualGeneratedChild,available:f32)
             let mut computed = source.style().clone();
             computed.clear_table_cell_margins();
             cells.try_reserve(1).map_err(|_| LayoutError::CommandLimit)?;
-                let (width, minimum_width, height) = if style.table_fixed && axes.preferred(&style, true).is_some() {
+                let (width, minimum_width, height) = if style.table_fixed && axes.preferred(style, true).is_some() {
                     // Fixed columns do not consume content metrics. The shared
                     // assigned-width flow pass below determines actual wrapping
                     // and height; preserve only the cell's specified minimum.
@@ -19069,7 +19063,7 @@ fn prepare_generated_float_box(&self,child:&VirtualGeneratedChild,available:f32)
                     row,
                     &mut offered,
                 )?;
-                if rows.len() > 0 {
+                if !rows.is_empty() {
                     offer_collapsed_border_rect(
                         &mut vertical[0][row..row + 1],
                         row_style,
@@ -19233,13 +19227,13 @@ fn prepare_generated_float_box(&self,child:&VirtualGeneratedChild,available:f32)
         if columns == 0 {
             for edges in collapsed_x_widths.iter_mut().chain(collapsed_y_widths.iter_mut()) { edges.fill(0.0); }
         }
-        let automatic = !style.table_fixed || axes.preferred(&style, true).is_none();
+        let automatic = !style.table_fixed || axes.preferred(style, true).is_none();
         let mut constrained_columns = [false; 256];
         let mut originating_columns = [false; 256];
         if automatic {
             for cell in &cells {
                 originating_columns[cell.col] = true;
-                if cell.cols == 1 && axes.preferred(&cell.source.style(), true).is_some() && !axes.percentage(&cell.source.style(), true, 0) {
+                if cell.cols == 1 && axes.preferred(cell.source.style(), true).is_some() && !axes.percentage(cell.source.style(), true, 0) {
                     constrained_columns[cell.col] = true;
                 }
             }
@@ -19275,10 +19269,10 @@ fn prepare_generated_float_box(&self,child:&VirtualGeneratedChild,available:f32)
                 let content_minimum=(cell.minimum_width-measured_offsets).max(0.0);
                 let content_maximum=(cell.natural_width-measured_offsets).max(0.0);
                 let adjusted=|value:f32| if source.box_sizing == BoxSizing::BorderBox {(value-offsets).max(0.0)}else{value.max(0.0)};
-                let specified=if axes.percentage(&source, true, 0){0.0}else{axes.preferred(&source, true).map_or(0.0,adjusted)};
-                let specified_minimum=if axes.percentage(&source, true, 1){0.0}else{adjusted(axes.minimum(&source, true))};
+                let specified=if axes.percentage(source, true, 0){0.0}else{axes.preferred(source, true).map_or(0.0,adjusted)};
+                let specified_minimum=if axes.percentage(source, true, 1){0.0}else{adjusted(axes.minimum(source, true))};
                 let minimum_content=content_minimum.max(specified_minimum);
-                let maximum=if axes.percentage(&source, true, 2){f32::MAX}else{axes.maximum(&source, true).map_or(f32::MAX,adjusted)};
+                let maximum=if axes.percentage(source, true, 2){f32::MAX}else{axes.maximum(source, true).map_or(f32::MAX,adjusted)};
                 let preferred=if cell.cols==1&&constrained_columns[cell.col] {specified.max(content_minimum)}else{content_maximum.max(specified)};
                 let content=if minimum{minimum_content}else{preferred.min(maximum).max(minimum_content)};
                 (content+offsets-internal).max(0.0)
@@ -19357,7 +19351,7 @@ fn prepare_generated_float_box(&self,child:&VirtualGeneratedChild,available:f32)
         let insets = axes.insets(style);
         let horizontal_insets = insets[1] + insets[3];
         let vertical_insets = insets[0] + insets[2];
-        if style.table_fixed && axes.preferred(&style, true).is_some() { widths.fill(0.0); }
+        if style.table_fixed && axes.preferred(style, true).is_some() { widths.fill(0.0); }
         let collapsed_edge_sum = collapsed_x_widths.as_ref().map_or(0.0, |edges| {
             (edges.first().copied().unwrap_or(0.0) + edges.last().copied().unwrap_or(0.0)) * 0.5
         });
@@ -19372,9 +19366,9 @@ fn prepare_generated_float_box(&self,child:&VirtualGeneratedChild,available:f32)
         let initial_width = axes.preferred(style, true)
             .map(table_content_width)
             .unwrap_or(initial_used.min(available))
-            .min(axes.maximum(&style, true).map(table_content_width).unwrap_or(f32::MAX))
-            .max(initial_used).max(table_content_width(axes.minimum(&style, true)));
-        if style.table_fixed && axes.preferred(&style, true).is_some() {
+            .min(axes.maximum(style, true).map(table_content_width).unwrap_or(f32::MAX))
+            .max(initial_used).max(table_content_width(axes.minimum(style, true)));
+        if style.table_fixed && axes.preferred(style, true).is_some() {
             // CSS 2.1 §17.5.2.1: in fixed layout, first-row cell widths
             // establish columns that were not already sized by a COL. Column
             // widths take precedence; percentage widths resolve against the
@@ -19431,7 +19425,7 @@ fn prepare_generated_float_box(&self,child:&VirtualGeneratedChild,available:f32)
                             if !explicit_columns[slot] {
                                 widths[slot] = widths[slot].max(per_column);
                                 fixed_specified[slot] = true;
-                                fixed_percentage[slot] = axes.percentage(&cell.source.style(), true, 0);
+                                fixed_percentage[slot] = axes.percentage(cell.source.style(), true, 0);
                             }
                         }
                     }
@@ -19471,7 +19465,7 @@ fn prepare_generated_float_box(&self,child:&VirtualGeneratedChild,available:f32)
             }
             natural_used=natural_used.max((implied.min(f64::from(f32::MAX)*0.125) as f32)+gaps+collapsed_edge_sum);
         }
-        let caption_minimum = if style.table_fixed && axes.preferred(&style, true).is_some() { 0.0 } else {
+        let caption_minimum = if style.table_fixed && axes.preferred(style, true).is_some() { 0.0 } else {
             let mut minimum = 0.0f32;
             for source in &captions {
                 let caption_style=source.style();
@@ -19482,7 +19476,7 @@ fn prepare_generated_float_box(&self,child:&VirtualGeneratedChild,available:f32)
                 // CAPMIN measures a hypothetical cell: a definite specified
                 // caption width raises its minimum, including its box edges.
                 let specified = if axes.percentage(caption_style, true, 0) { 0.0 } else {
-                    axes.preferred(&caption_style, true).map_or(0.0, |width| axes.content_dimension(caption_style, width, true)
+                    axes.preferred(caption_style, true).map_or(0.0, |width| axes.content_dimension(caption_style, width, true)
                         + axes.edges(caption_style, true))
                 };
                 minimum = minimum.max(intrinsic.max(specified));
@@ -19493,14 +19487,14 @@ fn prepare_generated_float_box(&self,child:&VirtualGeneratedChild,available:f32)
         let available_content = (available - horizontal_insets
             - if style.margin_auto[axes.sides[1]] { 0.0 } else { style.margin_sides[axes.sides[1]] }
             - if style.margin_auto[axes.sides[3]] { 0.0 } else { style.margin_sides[axes.sides[3]] }).max(0.0);
-        let specified_minimum=table_content_width(axes.minimum(&style, true));
-        let maximum=axes.maximum(&style, true).map(table_content_width).unwrap_or(f32::MAX);
+        let specified_minimum=table_content_width(axes.minimum(style, true));
+        let maximum=axes.maximum(style, true).map(table_content_width).unwrap_or(f32::MAX);
         let width = if automatic {
-            axes.preferred(&style, true).map(table_content_width)
+            axes.preferred(style, true).map(table_content_width)
                 .unwrap_or(natural_used.min(available_content)).min(maximum)
                 .max(minimum_used).max(caption_minimum).max(specified_minimum)
         } else {
-            axes.preferred(&style, true).map(table_content_width)
+            axes.preferred(style, true).map(table_content_width)
                 .unwrap_or(natural_used).min(maximum).max(natural_used).max(specified_minimum)
         };
         let mut percentage_columns = [false; 256];
@@ -19906,7 +19900,7 @@ fn prepare_generated_float_box(&self,child:&VirtualGeneratedChild,available:f32)
         let collapsed_vertical_sum = collapsed_y_widths.as_ref().map_or(0.0, |edges| {
             (edges.first().copied().unwrap_or(0.0) + edges.last().copied().unwrap_or(0.0)) * 0.5
         });
-        let has_collapsed_rows = (0..rows.len()).any(|row| row_is_collapsed(row));
+        let has_collapsed_rows = (0..rows.len()).any(&row_is_collapsed);
         let original_ys = if has_collapsed_rows {
             let mut positions = Vec::new();
             positions.try_reserve(heights.len() + 1).map_err(|_| LayoutError::CommandLimit)?;
@@ -19963,7 +19957,7 @@ fn prepare_generated_float_box(&self,child:&VirtualGeneratedChild,available:f32)
         let hit = if let Some(generated)=generated {
             self.begin_virtual_hit(id,Some(generated.pseudo),style.pointer_events_auto&&style.visibility_visible)?
         } else if !anonymous_source {
-            self.begin_element_hit(id, &style)?
+            self.begin_element_hit(id, style)?
         } else { None };
         self.finish_hit(hit, rect);
         if let Some(frame)=self.overflow_frames.last_mut(){if let Some(border)=OverflowRect::new(local_ox,local_oy,rect.width,rect.height){frame.include(border);if frame.node==id{frame.border_box=Some(border);}}}
@@ -20452,7 +20446,7 @@ if let (Some(horizontal),Some(vertical),Some(x_edges),Some(y_edges))=(
                     }
                     self.box_content_with_flattened_children(
                         *parent,
-                        &cell_style,
+                        cell_style,
                         Some(computed),
                         Some(cell_style.clone()),
                         cx,
@@ -21940,16 +21934,14 @@ if let (Some(horizontal),Some(vertical),Some(x_edges),Some(y_edges))=(
         let ratio_width = style.width.is_none() && style.height.is_some() && ratio.is_some();
         let ratio_height = style.height.is_none() && style.width.is_some() && ratio.is_some();
         let mut result = size;
-        if contains_width && style.width.is_none() && !ratio_width {
-            if !css::columns::active(style) || GridAxes::new(style).vertical || style.contained_intrinsic_override(true).is_some() {
+        if contains_width && style.width.is_none() && !ratio_width
+            && (!css::columns::active(style) || GridAxes::new(style).vertical || style.contained_intrinsic_override(true).is_some()) {
                 result.0 = constrained_width(style, style.contained_intrinsic_size(true)) + box_edges(style, true);
             }
-        }
-        if contains_height && style.height.is_none() && !ratio_height {
-            if !css::columns::active(style) || !GridAxes::new(style).vertical || style.contained_intrinsic_override(false).is_some() {
+        if contains_height && style.height.is_none() && !ratio_height
+            && (!css::columns::active(style) || !GridAxes::new(style).vertical || style.contained_intrinsic_override(false).is_some()) {
                 result.1 = constrained_height(style, style.contained_intrinsic_size(false)) + box_edges(style, false);
             }
-        }
         result
     }
 
@@ -29005,8 +28997,8 @@ if let (Some(horizontal),Some(vertical),Some(x_edges),Some(y_edges))=(
         let mut command_bytes = self.command_bytes;
         let root_height =
             (extent - style.margin_sides[0] - style.margin_sides[2]).max(0.0);
-        let paints = if has_background(&style) {
-            background_paints(&style)
+        let paints = if has_background(style) {
+            background_paints(style)
         } else {
             0
         } + usize::from(
@@ -29014,7 +29006,7 @@ if let (Some(horizontal),Some(vertical),Some(x_edges),Some(y_edges))=(
                 && style.border_width > 0.0
                 && style.border_color.a != 0),
         );
-        let mut layers = background_layers(&style).map(|layers| {
+        let mut layers = background_layers(style).map(|layers| {
             layers
                 .into_iter()
                 .enumerate()
@@ -29040,7 +29032,7 @@ if let (Some(horizontal),Some(vertical),Some(x_edges),Some(y_edges))=(
                     };
                     stretch_background_mask(
                         command,
-                        &style,
+                        style,
                         root_height,
                         layer,
                         self.images,
@@ -29051,25 +29043,25 @@ if let (Some(horizontal),Some(vertical),Some(x_edges),Some(y_edges))=(
                 Command::StrokeBoxBorder(border) => {
                     border.rect.height = root_height;
                     border.corners =
-                        clipped_corners(border.rect, border.rect, &style).map(|r| *r);
+                        clipped_corners(border.rect, border.rect, style).map(|r| *r);
                 }
                 Command::FillRect { rect, color }
-                    if has_background(&style) && *color == style.background =>
+                    if has_background(style) && *color == style.background =>
                 {
-                    let replacement = stretched_background_color(rect, &style, root_height);
+                    let replacement = stretched_background_color(rect, style, root_height);
                     replace_command_bytes(command, &mut command_bytes, replacement)?;
                 }
                 Command::FillRect { rect, .. }
                 | Command::StrokeBorder { rect, .. }
                 | Command::StrokePatternBorder { rect, .. } => rect.height = root_height,
                 Command::FillRoundedRect { rect, .. } => {
-                    let replacement = stretched_background_color(rect, &style, root_height);
+                    let replacement = stretched_background_color(rect, style, root_height);
                     replace_command_bytes(command, &mut command_bytes, replacement)?;
                 }
                 Command::FillBackground(fill) => {
                     if let Some(mut outer)=border_image_border_box(fill) {
                         outer.height=root_height;
-                        if let Some(replacement)=border_image_command(outer,&style,self.images) {replace_command_bytes(command,&mut command_bytes,replacement)?;}
+                        if let Some(replacement)=border_image_command(outer,style,self.images) {replace_command_bytes(command,&mut command_bytes,replacement)?;}
                         continue;
                     }
 
@@ -29077,7 +29069,7 @@ if let (Some(horizontal),Some(vertical),Some(x_edges),Some(y_edges))=(
                     if let Some((layer_index, layer)) =
                         layers.as_mut().and_then(|layers| layers.next())
                     {
-                        let border = used_border(&style);
+                        let border = used_border(style);
                         let outer = Rect {
                             x: rect.x - border,
                             y: rect.y - border,
@@ -29090,7 +29082,7 @@ if let (Some(horizontal),Some(vertical),Some(x_edges),Some(y_edges))=(
                             &mut command_bytes,
                             background_command(
                                 outer,
-                                &style,
+                                style,
                                 &layer,
                                 layer_index,
                                 &paint,
@@ -29107,7 +29099,7 @@ if let (Some(horizontal),Some(vertical),Some(x_edges),Some(y_edges))=(
                     shadow,
                     ..
                 } => {
-                    stretch_shadow(rect, corners, shadow.inset, root_height, &style);
+                    stretch_shadow(rect, corners, shadow.inset, root_height, style);
                 }
                 _ => {}
             }
@@ -29122,7 +29114,7 @@ if let (Some(horizontal),Some(vertical),Some(x_edges),Some(y_edges))=(
         self.command_bytes = command_bytes;
         self.stretch_item_outline(
             item.first_command..item.last_command,
-            &style,
+            style,
             root_height,
         );
         Ok(())
@@ -29485,34 +29477,31 @@ if let (Some(horizontal),Some(vertical),Some(x_edges),Some(y_edges))=(
             cursor,
             marker_line_height.max(1.0),
         );
-        match marker.marker_image.as_ref() {
-            Some(image) => {
-                let (marker_width,marker_height)=marker_image_dimensions(image,&marker.style,self.images,self.media_environment());
-                let measured_gap = self.measure_styled_text(" ", &marker.style)?.max(0.0);
-                let gap = if measured_gap > 0.0 {
-                    measured_gap
-                } else {
-                    marker.style.font_size * 0.25
-                };
-                let left = if marker.style.used_direction() == Direction::Rtl {
-                    line_left + line_width + gap
-                } else {
-                    line_left - marker_width - gap
-                };
-                let rect = Rect {
-                    x: left,
-                    y: cursor + (self.line_height(&marker.style) - marker_height).max(0.0),
-                    width: marker_width,
-                    height: marker_height,
-                };
-                if marker.style.visibility_visible
-                    && (self.source_capture_depth != 0 || self.transform_depth > 0 || rect.intersection(self.cull).is_some())
-                {
-                    self.push_command(generated_image_command(image,rect,&marker.style,self.images,self.media_environment()))?;
-                }
-                return Ok(());
+        if let Some(image) = marker.marker_image.as_ref() {
+            let (marker_width,marker_height)=marker_image_dimensions(image,&marker.style,self.images,self.media_environment());
+            let measured_gap = self.measure_styled_text(" ", &marker.style)?.max(0.0);
+            let gap = if measured_gap > 0.0 {
+                measured_gap
+            } else {
+                marker.style.font_size * 0.25
+            };
+            let left = if marker.style.used_direction() == Direction::Rtl {
+                line_left + line_width + gap
+            } else {
+                line_left - marker_width - gap
+            };
+            let rect = Rect {
+                x: left,
+                y: cursor + (self.line_height(&marker.style) - marker_height).max(0.0),
+                width: marker_width,
+                height: marker_height,
+            };
+            if marker.style.visibility_visible
+                && (self.source_capture_depth != 0 || self.transform_depth > 0 || rect.intersection(self.cull).is_some())
+            {
+                self.push_command(generated_image_command(image,rect,&marker.style,self.images,self.media_environment()))?;
             }
-            None => {}
+            return Ok(());
         }
         if marker.text.is_empty() {
             return Ok(());
@@ -30966,14 +30955,12 @@ if let (Some(horizontal),Some(vertical),Some(x_edges),Some(y_edges))=(
                     } else {
                         output.ends_with('\u{200b}') && local_breaks.last() == Some(&output.len())
                     };
-                    if !paragraph.text.is_empty()
+                    if (!paragraph.text.is_empty()
                         || !output.is_empty()
-                        || paragraph.has_preceding_content
-                    {
-                        if !previous_is_break {
+                        || paragraph.has_preceding_content)
+                        && !previous_is_break {
                             Self::paragraph_output_push(paragraph, &mut output, ' ')?;
                         }
-                    }
                 }
                 paragraph.collapse_space = true;
             } else {
@@ -31070,12 +31057,12 @@ if let (Some(horizontal),Some(vertical),Some(x_edges),Some(y_edges))=(
 
     /// CSS Text 3 §4.1.2: a collapsible segment break between two wide
     /// non-Hangul characters, or next to a zero width space, is removed.
-    fn segment_break_removed(paragraph: &InlineParagraph, output: &str, first: char, mut rest: core::iter::Peekable<core::str::Chars<'_>>) -> bool {
+    fn segment_break_removed(paragraph: &InlineParagraph, output: &str, first: char, rest: core::iter::Peekable<core::str::Chars<'_>>) -> bool {
         let is_space = |ch: char| matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0c');
         let is_break = |ch: char| matches!(ch, '\n' | '\r');
         let mut has_break = is_break(first);
         let mut next = None;
-        while let Some(ch) = rest.next() {
+        for ch in rest {
             if is_space(ch) {
                 has_break |= is_break(ch);
             } else {
@@ -31413,7 +31400,7 @@ if let (Some(horizontal),Some(vertical),Some(x_edges),Some(y_edges))=(
         paragraph.inline_parent_rtl.set(block_style.used_direction() ==Direction::Rtl);
         let base=if block_style.unicode_bidi==css::UnicodeBidi::Plaintext {None}else{Some(block_style.used_direction() ==Direction::Rtl)};
         let root=match block_style.unicode_bidi {css::UnicodeBidi::BidiOverride|css::UnicodeBidi::IsolateOverride=>css::UnicodeBidi::BidiOverride.controls(block_style.used_direction() ==Direction::Rtl),_=>("","")};
-        let special=root.0.len()>0 || paragraph.frames.iter().any(|frame|frame.style.unicode_bidi!=css::UnicodeBidi::Normal)
+        let special=!root.0.is_empty() || paragraph.frames.iter().any(|frame|frame.style.unicode_bidi!=css::UnicodeBidi::Normal)
             || paragraph.atoms.iter().any(|atom|matches!(atom.style.unicode_bidi,css::UnicodeBidi::Embed|css::UnicodeBidi::BidiOverride));
         if !special && paragraph.hard_breaks.is_empty(){return lumen_common::bidi::resolve(text,base).map_err(|_|LayoutError::Text);}
         let mut items:Vec<(Range<usize>,&[usize],Option<&InlineAtom>)>=Vec::new();
@@ -31806,8 +31793,7 @@ if let (Some(horizontal),Some(vertical),Some(x_edges),Some(y_edges))=(
         let joining=|left:&InlineToken,right:&InlineToken| {
             let (Some(a),Some(b),Some(ar),Some(br))=(&left.style,&right.style,&left.source_range,&right.source_range) else {return false;};
             if left.rtl!=right.rtl || if left.rtl {br.end!=ar.start} else {ar.end!=br.start} {return false;}
-            if [ar,br].iter().any(|range|paragraph.text[(*range).clone()].chars().any(|ch|
-                lumen_common::bidi::is_isolate_control(ch))) {return false;}
+            if [ar,br].iter().any(|range|paragraph.text[(*range).clone()].chars().any(lumen_common::bidi::is_isolate_control)) {return false;}
             if a.writing_mode!=b.writing_mode {return false;}
             let boundary=if left.rtl {ar.start}else{ar.end};
             let at=paragraph.bidi_anchors.partition_point(|anchor|anchor.offset<boundary);
@@ -31978,7 +31964,7 @@ if shared_paint {
             let source=&value[cluster.source.clone()];
 let mut painted=source.char_indices().filter(|&(_,ch)|visible(ch));
 let paint_source=if let Some((start,ch))=painted.next() {
-    let end=painted.last().map_or(start+ch.len_utf8(),|(at,ch)|at+ch.len_utf8());
+    let end=painted.next_back().map_or(start+ch.len_utf8(),|(at,ch)|at+ch.len_utf8());
     cluster.source.start+start..cluster.source.start+end
 }else{cluster.source.end..cluster.source.end};
 paint_sources.push(paint_source);
@@ -33075,7 +33061,7 @@ for (at,unit) in lumen_common::ucd::graphemes(source){
             Ok(lines)
         };
         let lines = count_lines(full)?;
-        if lines < 2 || lines > BALANCE_MAX_LINES || self.line_clamp_remaining().is_some_and(|remaining| lines > remaining) {
+        if !(2..=BALANCE_MAX_LINES).contains(&lines) || self.line_clamp_remaining().is_some_and(|remaining| lines > remaining) {
             return Ok(None);
         }
         let mut widest = 0.0_f32;
@@ -35976,7 +35962,7 @@ fn finish_hit(&mut self, index: Option<usize>, rect: Rect) {
         let border=used_border(style);
         let padding_height=(height-2.0*border).max(0.0);
         let clip_corners=|clip:Rect|{
-            let border_box=Rect{x:clip.x-border,y:clip.y-border,width:clip.width+2.0*border,height:height};
+            let border_box=Rect{x:clip.x-border,y:clip.y-border,width:clip.width+2.0*border,height};
             if overflow_clips_x(style) {clipped_corners(border_box,clip,style)} else {None}
         };
         let updated=match self.commands.get_mut(index) {
@@ -36012,9 +35998,9 @@ fn finish_hit(&mut self, index: Option<usize>, rect: Rect) {
             node,
             generated,
             anonymous_text,
-            &style,
+            style,
         );
-        let item_style = button_style.as_ref().unwrap_or(&style);
+        let item_style = button_style.as_ref().unwrap_or(style);
         let paints = if has_background(item_style) {
             background_paints(item_style)
         } else {
@@ -38804,10 +38790,10 @@ fn finish_hit(&mut self, index: Option<usize>, rect: Rect) {
             let required=len.checked_add(if kind==selected{additional}else{0})?;
             let capacity=if required>capacity{required.checked_mul(2)?.max(4)}else{capacity};capacity.checked_mul(size)
         };
-        let bytes=(||->Option<usize>{Some(reservation(self.pending_escapes.capacity(),self.pending_escapes.len(),0,core::mem::size_of::<StackingEscape>())?
+        let bytes=(||->Option<usize>{reservation(self.pending_escapes.capacity(),self.pending_escapes.len(),0,core::mem::size_of::<StackingEscape>())?
             .checked_add(reservation(self.surface_records.capacity(),self.surface_records.len(),1,core::mem::size_of::<StackingEscape>())?)?
             .checked_add(reservation(self.paint_contexts.capacity(),self.paint_contexts.len(),2,core::mem::size_of::<PaintContext>())?)?
-            .checked_add(reservation(self.completed_stacking_contexts.capacity(),self.completed_stacking_contexts.len(),3,core::mem::size_of::<usize>())?)?)})().ok_or(LayoutError::CommandLimit)?;
+            .checked_add(reservation(self.completed_stacking_contexts.capacity(),self.completed_stacking_contexts.len(),3,core::mem::size_of::<usize>())?)})().ok_or(LayoutError::CommandLimit)?;
         if bytes>MAX_DISPLAY_LIST_BYTES{Err(LayoutError::CommandLimit)}else{Ok(())}
     }
 
@@ -39236,7 +39222,7 @@ fn finish_hit(&mut self, index: Option<usize>, rect: Rect) {
             // A multicol container outside any column flow lays out its
             // columns inside its own fragment and is retained with them;
             // inside an enclosing flow its lines feed the outer plan.
-            || css::columns::active(&style) && self.paragraph_column_flow.is_some()
+            || css::columns::active(style) && self.paragraph_column_flow.is_some()
             || self.paragraph_column_flow.as_ref().is_some_and(|flow|flow.pending || !flow.wrappers.is_empty())
             || style.sibling_position_dependent
             || style.background_attachment.as_ref().is_some_and(|items| {
@@ -41378,7 +41364,7 @@ if !out_of_flow && generated.is_none() && GridAxes::new(style).reverse_block
                     self.fixed_containing_block_node = Some(id);
                 }
             }
-            if overflow_scroll_container(&style) && style.height.is_some() {
+            if overflow_scroll_container(style) && style.height.is_some() {
                 let [top, right, _bottom, left] = border_widths(style);
                 self.sticky_bounds = Some(Rect {
                     x: origin.0 + style.margin_sides[3] + left,
@@ -43548,7 +43534,7 @@ let local=self.overflow_frames.last().and_then(|frame|frame.border_box).map(|rec
                     if multicol_first_height.is_none() {
                         let edges = box_edges(child, false);
                         multicol_first_height = Some(
-                            child.height.map_or_else(|| self.line_height(&child), |height| content_height_dimension(child, height))
+                            child.height.map_or_else(|| self.line_height(child), |height| content_height_dimension(child, height))
                                 + edges,
                         );
                     }
@@ -43891,7 +43877,7 @@ let local=self.overflow_frames.last().and_then(|frame|frame.border_box).map(|rec
                     &mut last_was_block,
                     &mut content_extent_width,
                     &mut positioned,
-                    vertical_block_flow.then(||VerticalBlockContext{cursor:&mut vertical_block_cursor,extent:&mut vertical_content_extent,inline_origin:outer_y+border_top+padding_top-scroll_y}),
+                    vertical_block_flow.then_some(VerticalBlockContext{cursor:&mut vertical_block_cursor,extent:&mut vertical_content_extent,inline_origin:outer_y+border_top+padding_top-scroll_y}),
                     depth + 1,
                 )?;
                 generated_before_pending = false;
@@ -44098,7 +44084,7 @@ let local=self.overflow_frames.last().and_then(|frame|frame.border_box).map(|rec
                         &mut last_was_block,
                         &mut content_extent_width,
                         &mut positioned,
-                    vertical_block_flow.then(||VerticalBlockContext{cursor:&mut vertical_block_cursor,extent:&mut vertical_content_extent,inline_origin:outer_y+border_top+padding_top-scroll_y}),
+                    vertical_block_flow.then_some(VerticalBlockContext{cursor:&mut vertical_block_cursor,extent:&mut vertical_content_extent,inline_origin:outer_y+border_top+padding_top-scroll_y}),
                         depth + 1,
                     )?;
                 }
@@ -44160,7 +44146,7 @@ let local=self.overflow_frames.last().and_then(|frame|frame.border_box).map(|rec
                             &mut last_was_block,
                             &mut content_extent_width,
                             &mut positioned,
-                    vertical_block_flow.then(||VerticalBlockContext{cursor:&mut vertical_block_cursor,extent:&mut vertical_content_extent,inline_origin:outer_y+border_top+padding_top-scroll_y}),
+                    vertical_block_flow.then_some(VerticalBlockContext{cursor:&mut vertical_block_cursor,extent:&mut vertical_content_extent,inline_origin:outer_y+border_top+padding_top-scroll_y}),
                             depth + 1,
                         )?;
                     }
@@ -44545,7 +44531,7 @@ let local=self.overflow_frames.last().and_then(|frame|frame.border_box).map(|rec
                 let multicol_column = ((!inline_fragment_owner && (column_count > 1 || monolithic_plan.is_some()))
                     && computed
                         .as_ref()
-                        .is_some_and(|child| multicol_block_item(child)))
+                        .is_some_and(multicol_block_item))
                 .then(|| {
                     if let Some(sources)=monolithic_plan.as_ref() {
                         if sources[multicol_item_index].fragment_start {planned_monolithic_column+=1;}
@@ -44997,7 +44983,7 @@ let local=self.overflow_frames.last().and_then(|frame|frame.border_box).map(|rec
                         &mut last_was_block,
                         &mut content_extent_width,
                         &mut positioned,
-                    vertical_block_flow.then(||VerticalBlockContext{cursor:&mut vertical_block_cursor,extent:&mut vertical_content_extent,inline_origin:outer_y+border_top+padding_top-scroll_y}),
+                    vertical_block_flow.then_some(VerticalBlockContext{cursor:&mut vertical_block_cursor,extent:&mut vertical_content_extent,inline_origin:outer_y+border_top+padding_top-scroll_y}),
                         depth + 1,
                     )?;
                     paragraph.has_preceding_content = false;
@@ -45057,7 +45043,7 @@ let local=self.overflow_frames.last().and_then(|frame|frame.border_box).map(|rec
                         &mut last_was_block,
                         &mut content_extent_width,
                         &mut positioned,
-                    vertical_block_flow.then(||VerticalBlockContext{cursor:&mut vertical_block_cursor,extent:&mut vertical_content_extent,inline_origin:outer_y+border_top+padding_top-scroll_y}),
+                    vertical_block_flow.then_some(VerticalBlockContext{cursor:&mut vertical_block_cursor,extent:&mut vertical_content_extent,inline_origin:outer_y+border_top+padding_top-scroll_y}),
                         depth + 1,
                     )?;
                 }
@@ -45387,7 +45373,7 @@ let local=self.overflow_frames.last().and_then(|frame|frame.border_box).map(|rec
                     ordered.push((node, child_style, x, y, index));
                 }
             }
-            ordered.extend(positive.drain(..));
+            ordered.append(&mut positive);
             ordered.sort_by_key(|(_, child, ..)| child.z_index.unwrap_or(0));
             for (node, child_style, x, y, order) in ordered {
                 self.paint_positioned_box_source(node,&style,child_style,x,y,content_width,depth + 1,order)?;
@@ -45926,7 +45912,7 @@ pub(crate) fn display_list_with_snapshot_mode_and_timelines(
         timeline_values, scroll_window, at_origin, paint_height)?;
     let root = document.root();
     let root_scroll = scrolls.iter().find(|scroll| scroll.node == root).map_or((0.0, 0.0), |scroll| (scroll.x, scroll.y));
-    let Some(geometry) = geometry.as_deref_mut().filter(|_| at_origin) else {
+    let Some(geometry) = geometry.filter(|_| at_origin) else {
         return Ok(list);
     };
     if geometry.place_root_scroll(&mut list.0, root_scroll) {
@@ -53760,7 +53746,7 @@ for (selector,top) in [("#parent",20.0),("#float",50.0),("#line",50.0)] {
             let list=session.display_list(150,100,&text).unwrap().clone();
             let mut letters=Vec::new();
             for command in &list.0 {if let Command::GlyphRun{origin_x,baseline_y,glyphs,..}=command {
-                for glyph in glyphs.iter().filter(|glyph|matches!(glyph.id,97|98|99)) {
+                for glyph in glyphs.iter().filter(|glyph|matches!(glyph.id,97..=99)) {
                     letters.push((glyph.id,*origin_x+glyph.x,*baseline_y));
                 }
             }}
@@ -57295,7 +57281,7 @@ for (selector,top) in [("#parent",20.0),("#float",50.0),("#line",50.0)] {
                         Command::FillRect {rect,color} if rect.x <= 75.0 && 75.0 < rect.x + rect.width
                             && rect.y <= 75.0 && 75.0 < rect.y + rect.height => Some(*color),
                         _ => None,
-                    }).last().unwrap();
+                    }).next_back().unwrap();
                     let blue = Rgba {r:0,g:0,b:255,a:255};
                     let lime = Rgba {r:0,g:255,b:0,a:255};
                     assert_eq!(color, if expected == Some(content) { lime } else { blue },
@@ -57970,7 +57956,7 @@ for (selector,top) in [("#parent",20.0),("#float",50.0),("#line",50.0)] {
         session.document_mut().set_attribute(origin,"style","color:teal").unwrap();
         let changed=session.display_list(200,200,&text).unwrap().clone();
         let actual=painted(&changed);
-        for character in [b'G',b'H'] {
+        for character in *b"GH" {
             assert_eq!(actual.iter().find(|(id,_)|*id==character as u16).map(|(_,color)|*color),Some((0,128,128)),"real descendant inheritance is recascaded after origin mutation");
         }
         session.invalidate_image_resources();assert_eq!(changed,session.display_list(200,200,&text).unwrap().clone(),"mutated origin retained replay remains exact");
@@ -60511,7 +60497,7 @@ for (selector,top) in [("#parent",20.0),("#float",50.0),("#line",50.0)] {
             assert!(pseudo.virtual_generated && pseudo.rect.width>0.0 && pseudo.rect.height>0.0,"{role}: {:?}",pseudo.rect);
             assert_eq!(geometry.hits.iter().filter(|hit|hit.node==real&&!hit.virtual_generated).count(),1);
             assert!(!geometry.hits.iter().any(|hit|hit.node==source&&!hit.virtual_generated),"display:contents has no fabricated principal box");
-            for letter in [b'A',b'B'] {
+            for letter in *b"AB" {
                 let glyphs=list.0.iter().flat_map(|command|match command {Command::GlyphRun{glyphs,..}=>glyphs.as_ref(),_=>&[]}).filter(|glyph|glyph.id==u16::from(letter)).count();
                 assert_eq!(glyphs,1,"{role} content emitted once from its actual source");
             }
@@ -61405,7 +61391,7 @@ for (selector,top) in [("#parent",20.0),("#float",50.0),("#line",50.0)] {
         assert!(owner_hits.iter().any(|hit|hit.virtual_generated&&hit.rect.width>0.0),"real generated inline keeps its originating event target");
         assert!(geometry.scroll_extents.iter().all(|extent|extent.node!=contents),"boxless owner never becomes a scroll container");
         assert_eq!(geometry.hits.iter().find(|hit|hit.node==item).unwrap().rect.width,37.0,"explicit inherit still reads the boxless computed width");
-        let generated:Vec<_>=list.0.iter().filter_map(|command|match command {Command::GlyphRun{size,color,glyphs,..} if glyphs.iter().any(|glyph|matches!(glyph.id,65|66|67|68))=>Some((*size,*color,glyphs.iter().map(|glyph|glyph.id).collect::<Vec<_>>())),_=>None}).collect();
+        let generated:Vec<_>=list.0.iter().filter_map(|command|match command {Command::GlyphRun{size,color,glyphs,..} if glyphs.iter().any(|glyph|matches!(glyph.id,65..=68))=>Some((*size,*color,glyphs.iter().map(|glyph|glyph.id).collect::<Vec<_>>())),_=>None}).collect();
         assert!(generated.iter().any(|(size,color,glyphs)|*size==12.0&&color.r==128&&color.g==0&&color.b==128&&glyphs==&[65,66]),"anonymous generated text keeps inherited font/color and original order");
         assert!(!list.0.iter().any(|command|matches!(command,Command::FillRect{color,..} if color.b==255&&color.r==0)),"boxless wrapper and pseudo cannot create their own background/border/decoration");
         let atom=geometry.hits.iter().find(|hit|hit.node==atomic&&!hit.virtual_generated).unwrap().rect;
@@ -62388,7 +62374,7 @@ fn specification_margin_collapse_edges_contexts_clearance_and_root_are_boundarie
         }
         session.document_mut().set_attribute(b,"style","fill:cyan").unwrap();
         let list=session.display_list(200,100,&RecordingText::default()).unwrap().clone();
-        assert_eq!(list.0.iter().filter_map(|command|match command {Command::SvgPath{fill:Some(crate::paint::SvgPaint::Color(color)),..}=>Some(*color),_=>None}).last(),Some(Rgba{r:0,g:255,b:255,a:255}),"source mutation updates the instance without a cloned node or stale source style");
+        assert_eq!(list.0.iter().filter_map(|command|match command {Command::SvgPath{fill:Some(crate::paint::SvgPaint::Color(color)),..}=>Some(*color),_=>None}).next_back(),Some(Rgba{r:0,g:255,b:255,a:255}),"source mutation updates the instance without a cloned node or stale source style");
         assert_eq!(display_list(session.document(),200,100,&RecordingText::default()).unwrap(),list);
     }
 
@@ -63851,7 +63837,7 @@ fn specification_margin_collapse_edges_contexts_clearance_and_root_are_boundarie
         let rules=stylesheets(&document).unwrap();let mut geometry=LayoutGeometry::default();
         let list=display_list_with_styles(&document,500,300,&RecordingText::default(),&rules,Some(&images),Some(&mut geometry),&[]).unwrap();
         let ids:Vec<_>=list.0.iter().flat_map(|command|match command {Command::GlyphRun{glyphs,..}=>glyphs.as_ref(),_=>&[]}).map(|glyph|glyph.id).collect();
-        for character in [b'A',b'B',b'C',b'D',b'E'] {assert!(ids.contains(&u16::from(character)),"ordinary/table/legacy inline generated content paints through the real shaper");}
+        for character in *b"ABCDE" {assert!(ids.contains(&u16::from(character)),"ordinary/table/legacy inline generated content paints through the real shaper");}
         assert!(!ids.contains(&u16::from(b'S')),"replacement suppresses generated child boxes, not the document");
         for selector in ["#table","#cell","#inline"] {
             let node=crate::selector::query_selector(&document,document.root(),selector).unwrap().unwrap();

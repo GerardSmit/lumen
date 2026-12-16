@@ -336,7 +336,7 @@ impl ManualFontRegistry {
         self.ensure_owned(face)?;
         let mut data = face.data.borrow_mut();
         match data.status {
-            FontFaceStatus::Loaded | FontFaceStatus::Error => return Ok(None),
+            FontFaceStatus::Loaded | FontFaceStatus::Error => Ok(None),
             FontFaceStatus::Unloaded => {
                 data.status = FontFaceStatus::Loading;
                 data.error = None;
@@ -759,11 +759,7 @@ mod tests {
         registry.add_manual_face(&face).unwrap();
         registry.begin_load(&face).unwrap();
         let decoded = Arc::new(FontFace::new(Arc::from(DEFAULT_FONT_BYTES)).unwrap());
-        let owned = match &decoded.bytes {
-            crate::FontBytes::Owned(owned) => owned,
-            #[cfg(feature = "system-fonts")]
-            crate::FontBytes::External(_) => panic!("decoded web fonts own their bytes"),
-        };
+        let crate::FontBytes::Owned(owned) = &decoded.bytes;
         let decoded_bytes = Arc::downgrade(owned);
         registry.complete_load(&face, Ok(decoded)).unwrap();
         drop(registry.snapshot().unwrap());

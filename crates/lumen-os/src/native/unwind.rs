@@ -44,10 +44,10 @@ pub(super) fn storage_len(arch: Arch, records: &[Record]) -> Result<usize, Strin
         if records.iter().any(|record| record.windows.is_empty()) {
             return Err("missing Windows unwind recipe".into());
         }
-        return records.iter().try_fold(0usize, |sum, record| {
+        records.iter().try_fold(0usize, |sum, record| {
             sum.checked_add(record.windows.len())
                 .ok_or_else(|| "unwind storage overflow".into())
-        });
+        })
     }
     #[cfg(not(windows))]
     {

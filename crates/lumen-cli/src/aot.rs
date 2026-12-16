@@ -630,14 +630,13 @@ pub fn compile(args: &[String]) -> Result<(), String> {
     if !executable && (stub.is_some() || windows_gui || icon.is_some()) {
         return Err("--stub, --icon and --windows-subsystem require --exe".into());
     }
-    if executable && profile.as_deref().is_some_and(|p| p != "full") && stub.is_none() {
-        if mode != "link" || runtime_lib.is_none() {
+    if executable && profile.as_deref().is_some_and(|p| p != "full") && stub.is_none()
+        && (mode != "link" || runtime_lib.is_none()) {
             return Err(
                 "the nojit standalone profile requires an explicitly built --stub or --runtime-lib"
                     .into(),
             );
         }
-    }
     if mode == "link" {
         if stub.is_some() || icon.is_some() {
             return Err("link mode uses --runtime-lib and does not accept --stub/--icon".into());

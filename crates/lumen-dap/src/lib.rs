@@ -190,7 +190,7 @@ impl Bp {
         match op {
             ">=" => self.hits >= n,
             ">" => self.hits > n,
-            "%" => n != 0 && self.hits % n == 0,
+            "%" => n != 0 && self.hits.is_multiple_of(n),
             _ => self.hits == n,
         }
     }

@@ -170,7 +170,7 @@ fn fused_adoption_respects_pending_owners_debugger_and_side_entries() {
     assert!(vm.retained.is_empty());
 
     vm.retained.push(object());
-    assert_eq!(run_fn(&mut vm, f.clone(), &[dst.clone()]), Err(Value::str("multiple owners")));
+    assert_eq!(run_fn(&mut vm, f.clone(), std::slice::from_ref(&dst)), Err(Value::str("multiple owners")));
     assert_eq!(vm.adoption_helpers, 1);
     assert!(vm.retained.is_empty());
 
@@ -178,12 +178,12 @@ fn fused_adoption_respects_pending_owners_debugger_and_side_entries() {
     let prior = object();
     vm.retained.push(prior.clone());
     assert_eq!(run_fn(&mut vm, branch.clone(), &[dst.clone(), Value::Nil, Value::Bool(true)]), Ok(vec![prior]));
-    assert_eq!(run_fn(&mut vm, branch, &[dst.clone()]), Ok(vec![dst.clone()]));
+    assert_eq!(run_fn(&mut vm, branch, std::slice::from_ref(&dst)), Ok(vec![dst.clone()]));
     assert_eq!(vm.adoption_helpers, 3);
     assert!(vm.retained.is_empty());
 
     assert!(debug::set_breakpoint(&getter, 0));
-    assert_eq!(run_fn(&mut vm, f, &[dst.clone()]), Ok(vec![dst]));
+    assert_eq!(run_fn(&mut vm, f, std::slice::from_ref(&dst)), Ok(vec![dst]));
     assert_eq!(vm.adoption_helpers, 4);
     assert!(vm.retained.is_empty());
     assert!(getter.tier.calls.get() > 0);

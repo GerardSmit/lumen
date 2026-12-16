@@ -41,7 +41,7 @@ pub(crate) fn longhands(name: &str) -> &'static [&'static str] {
     short(name).map_or(&[], |short| &short.longhands)
 }
 
-fn radii<'a>(part: &'a str) -> Option<[&'a str; 2]> {
+fn radii(part: &str) -> Option<[&str; 2]> {
     match components(part)?.as_slice() {
         [only] => Some([only, only]),
         [first, second] => Some([first, second]),

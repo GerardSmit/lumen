@@ -372,7 +372,7 @@ fn parse_time(s: &str, f: &Formats) -> Option<f64> {
     }
     let ms: i64 = format!("{:0<3}", &frac[..frac.len().min(3)]).parse().ok()?;
     let nums: Vec<i64> = main
-        .split(|c| c == f.time_sep || c == ':')
+        .split([f.time_sep, ':'])
         .map(|x| {
             let x = x.trim();
             (!x.is_empty() && x.chars().all(|c| c.is_ascii_digit())).then(|| x.parse().ok()).flatten()

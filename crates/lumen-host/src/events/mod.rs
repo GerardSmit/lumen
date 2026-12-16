@@ -167,5 +167,5 @@ pub(crate) fn inspect_object(
         .invoke(inspect.clone(), Value::Undefined, &[shown_fields, nested])
         .map_err(OpError::thrown)?;
     let text = ctx.coerce_string(&text).map_err(OpError::thrown)?;
-    Ok(Value::str(&format!("{name} {text}")))
+    Ok(Value::str(format!("{name} {text}")))
 }

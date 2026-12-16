@@ -304,9 +304,8 @@ mod intrinsic_bind_tests {
     #[test]
     fn host_binding_reuses_intrinsic_after_public_bind_is_replaced() {
         let mut engine = crate::Engine::new();
-        let function = engine.eval_value("Function.prototype.bind = function(){throw new Error('author bind')}; (function(){return this.answer})")
-            .ok().expect("parses").ok().expect("function");
-        let receiver = engine.eval_value("({answer:42})").ok().expect("parses").ok().expect("receiver");
+        let function = engine.eval_value("Function.prototype.bind = function(){throw new Error('author bind')}; (function(){return this.answer})").expect("parses").ok().expect("function");
+        let receiver = engine.eval_value("({answer:42})").expect("parses").ok().expect("receiver");
         let bound = engine.ctx().bind_function_this(function, receiver).ok().expect("intrinsic bind");
         let value = engine.call_function(&bound, crate::Value::Undefined, &[])
             .ok().expect("bound callback runs");

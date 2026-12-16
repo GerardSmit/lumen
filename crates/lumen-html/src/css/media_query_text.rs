@@ -189,7 +189,7 @@ fn condition(nodes: &[&Node<'_>], allow_or: bool, depth: usize) -> Option<String
     if nodes.len() == 1 {
         return Some(first);
     }
-    if nodes.len() % 2 == 0 {
+    if nodes.len().is_multiple_of(2) {
         return None;
     }
     let connective = keyword(nodes[1])?;
@@ -197,7 +197,7 @@ fn condition(nodes: &[&Node<'_>], allow_or: bool, depth: usize) -> Option<String
         return None;
     }
     let mut output = first;
-    for pair in nodes[1..].chunks_exact(2) {
+    for pair in nodes[1..].as_chunks::<2>().0 {
         if keyword(pair[0]).as_deref() != Some(connective.as_str()) {
             return None;
         }

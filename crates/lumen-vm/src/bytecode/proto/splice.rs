@@ -721,14 +721,14 @@ type Regs = [u64; 4];
 fn set(s: &mut Regs, r: usize, on: bool) {
     let bit = 1 << (r % 64);
     if on {
-        s[r / 64 & 3] |= bit;
+        s[(r / 64) & 3] |= bit;
     } else {
-        s[r / 64 & 3] &= !bit;
+        s[(r / 64) & 3] &= !bit;
     }
 }
 
 fn has(s: &Regs, r: usize) -> bool {
-    s[r / 64 & 3] >> (r % 64) & 1 != 0
+    s[(r / 64) & 3] >> (r % 64) & 1 != 0
 }
 
 /// Turn the registers live after `i` into the ones live before it.

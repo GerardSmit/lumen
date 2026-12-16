@@ -122,7 +122,7 @@ pub(crate) fn corelib_method(rt: &mut Runtime, namespace: &str, ty: &str, name: 
         .methods
         .iter()
         .copied()
-        .find(|&m| &*rt.ts.method(m).name == name && rt.ts.method(m).sig().params.len() == arity)
+        .find(|&m| rt.ts.method(m).name == name && rt.ts.method(m).sig().params.len() == arity)
         .ok_or_else(|| format!("{namespace}.{ty}.{name} with {arity} parameters is not in {CORELIB}"))
 }
 

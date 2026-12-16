@@ -345,7 +345,7 @@ pub unsafe fn load_linked(
     resolve_import: impl FnMut(&str, &str, u64) -> Option<usize>,
     resolve: impl FnMut(got::Kind, u32, *const u8, &[u8]) -> Option<usize>,
 ) -> Result<LoadedNative, String> {
-    if code.is_null() || got.is_null() || (got as usize) % std::mem::align_of::<usize>() != 0 {
+    if code.is_null() || got.is_null() || !(got as usize).is_multiple_of(std::mem::align_of::<usize>()) {
         return Err("invalid linked native ranges".into());
     }
     load_impl(
@@ -515,7 +515,7 @@ fn load_impl(
         unwind: None,
         locations: None,
     };
-    if linked.is_none() && (base as usize) % page != 0 {
+    if linked.is_none() && !(base as usize).is_multiple_of(page) {
         return Err("native mapping is not page aligned".into());
     }
     if linked.is_some() {

@@ -100,7 +100,7 @@ pub fn memory(i: &Insn) -> Option<lumen_vm::bytecode::jit::MemoryOp> {
     let reg = if store { a } else { b };
     let (base, st) = match i.opcode() {
         extops::COPY | extops::TAKE | extops::ZERO
-            if (1..=128).contains(&i.c()) && i.c() % 4 == 0 && i.aux & (extops::BLOCK | extops::ELEMS) == 0 =>
+            if (1..=128).contains(&i.c()) && i.c().is_multiple_of(4) && i.aux & (extops::BLOCK | extops::ELEMS) == 0 =>
         {
             return Some(MemoryOp::Copy {
                 dst: pointer(a),

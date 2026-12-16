@@ -279,7 +279,7 @@ pub fn trampoline(sig: &Signature, cfg: &Config) -> Result<Vec<u8>, String> {
     let (locs, out) = lower::arg_locs(abi, &sig.params);
     let locals: u32 = if abi.win64 { 256 - 56 } else { 88 - 56 };
     let mut size = locals + out;
-    while (56 + size) % 16 != 0 {
+    while !(56 + size).is_multiple_of(16) {
         size += 8;
     }
     a.alu_imm(true, 5, RM::Reg(asm::RSP), size as i32);

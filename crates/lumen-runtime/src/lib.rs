@@ -2302,7 +2302,7 @@ impl Runtime {
                     if report.as_obj().is_some() {
                         if let Ok(Value::Str(s)) =
                             self.engine
-                                .call_function(&report, Value::Undefined, &[error.clone()])
+                                .call_function(&report, Value::Undefined, std::slice::from_ref(error))
                         {
                             console::write_err_line(self.engine.ctx(), s.to_string());
                             return;
@@ -2317,7 +2317,7 @@ impl Runtime {
                     Ok(f) if f.as_obj().is_some() => {
                         match self
                             .engine
-                            .call_function(&f, Value::Undefined, &[error.clone()])
+                            .call_function(&f, Value::Undefined, std::slice::from_ref(error))
                         {
                             Ok(Value::Str(s)) => Some(s.to_string()),
                             _ => None,

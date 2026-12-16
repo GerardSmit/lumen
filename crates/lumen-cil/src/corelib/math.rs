@@ -187,7 +187,7 @@ mod tests {
     fn c99_specials() {
         assert_eq!(pow(1.0, f64::NAN), 1.0);
         assert_eq!(pow(f64::NAN, 0.0), 1.0);
-        assert_eq!(pow(-8.0, 1.0 / 3.0).is_nan(), true);
+        assert!(pow(-8.0, 1.0 / 3.0).is_nan());
         assert_eq!(pow(0.0, -1.0), f64::INFINITY);
         assert_eq!(atan2(0.0, -0.0), PI);
         assert_eq!(atan2(-0.0, -0.0), -PI);

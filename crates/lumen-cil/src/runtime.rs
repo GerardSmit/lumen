@@ -334,7 +334,7 @@ impl Runtime {
         let (_, sig_key, _) = self.ts.icall_keys(m);
         let md = self.ts.method(m);
         let short_key = format!("{}::{}{}", self.ts.ty(md.owner).name, md.name, md.sig().short_params());
-        let f = crate::corelib::natives::override_for(&self.ts.ty(md.owner).name, &md.name, &sig_key).or_else(|| crate::corelib::lookup(&short_key))?;
+        let f = crate::corelib::natives::override_for(&self.ts.ty(md.owner).name, md.name, &sig_key).or_else(|| crate::corelib::lookup(&short_key))?;
         Some(Value::Func(alloc(NO_TYPE, ObjData::Native(NativeFn { f, name: sig_key.as_str().into() }))))
     }
 

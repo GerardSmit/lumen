@@ -15,7 +15,7 @@ impl Command {
         }
         Self::Unknown
     }
-    pub fn reflected<'a>(value: &'a str) -> &'a str {
+    pub fn reflected(value: &str) -> &str {
         match Self::parse(value) {
             Self::Unknown => "", Self::Custom => value,
             Self::TogglePopover => "toggle-popover", Self::ShowPopover => "show-popover", Self::HidePopover => "hide-popover",

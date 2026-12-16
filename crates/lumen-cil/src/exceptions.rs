@@ -352,7 +352,7 @@ impl Runtime {
         let cur = Self::get_slot(exc, l.stack_trace);
         if let Value::Obj(t) = &cur {
             // SAFETY: the kind of an object never changes.
-            if unsafe { payload(t) }.is_managed() == false && matches!(unsafe { payload(t).data() }, ObjData::Trace(_)) {
+            if !unsafe { payload(t) }.is_managed() && matches!(unsafe { payload(t).data() }, ObjData::Trace(_)) {
                 return Some(t.clone());
             }
         }
@@ -663,7 +663,7 @@ impl Runtime {
         while let Some(c) = cur {
             for m in self.ts.ty(c).methods.clone() {
                 let md = self.ts.method(m);
-                if &*md.name == name && !md.is_static() && md.sig().params.is_empty() {
+                if md.name == name && !md.is_static() && md.sig().params.is_empty() {
                     return Some(m);
                 }
             }

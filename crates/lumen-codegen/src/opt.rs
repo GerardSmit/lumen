@@ -948,8 +948,8 @@ fn assume(
     if func.value_type(cond) != Type::I32 {
         return;
     }
-    if !facts.contains_key(&cond) {
-        facts.insert(cond, truth);
+    if let std::collections::hash_map::Entry::Vacant(e) = facts.entry(cond) {
+        e.insert(truth);
         log.push(cond);
     }
     if let ValueDef::Result(inst, 0) = func.values[cond.index()].def {
@@ -957,8 +957,8 @@ fn assume(
             if (*op == BinaryOp::Band && truth) || (*op == BinaryOp::Bor && !truth) {
                 for &a in args {
                     let a = func.resolve(a);
-                    if !facts.contains_key(&a) {
-                        facts.insert(a, truth);
+                    if let std::collections::hash_map::Entry::Vacant(e) = facts.entry(a) {
+                        e.insert(truth);
                         log.push(a);
                     }
                 }

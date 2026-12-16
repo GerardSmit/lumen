@@ -462,7 +462,7 @@ impl Parser {
                     let anns = self.take_annotations("function")?;
                     let is_static = self.eat_kw(Kw::Static);
                     if !self.is_kw(Kw::Func) {
-                        return err(format!("Expected \"func\" or \"var\" after \"static\"."), self.line());
+                        return err("Expected \"func\" or \"var\" after \"static\".".to_string(), self.line());
                     }
                     let mut f = self.func(false)?;
                     f.is_static = is_static;
@@ -562,7 +562,7 @@ impl Parser {
         }
         self.check_error()?;
         if !self.eat_p(P::Colon) {
-            return err(format!("Expected \":\" after class declaration."), self.line());
+            return err("Expected \":\" after class declaration.".to_string(), self.line());
         }
         if !self.is_eol() {
             // A single-line body (`class A: pass`).
@@ -719,7 +719,7 @@ impl Parser {
                 self.bump();
                 "null".into()
             }
-            _ => return err(format!("Expected type specifier after \":\"."), line),
+            _ => return err("Expected type specifier after \":\".".to_string(), line),
         };
         let mut path = vec![first];
         while self.is_p(P::Period) && matches!(self.peek_tok(1), Tok::Ident(_)) {
@@ -745,8 +745,8 @@ impl Parser {
     fn var_decl(&mut self, is_static: bool, member: bool) -> PResult<VarDecl> {
         let line = self.line();
         let anns = if member {
-            let a = self.take_annotations("variable")?;
-            a
+            
+            self.take_annotations("variable")?
         } else {
             self.take_annotations("statement")?
         };
@@ -1283,7 +1283,7 @@ impl Parser {
                 }
                 self.check_error()?;
                 if !self.eat_kw(Kw::In) {
-                    return err(format!("Expected \"in\" after \"for\" variable name."), self.line());
+                    return err("Expected \"in\" after \"for\" variable name.".to_string(), self.line());
                 }
                 let iter = self.expr_noassign("Expected iterable after \"in\".")?;
                 self.check_error()?;
@@ -1373,7 +1373,7 @@ impl Parser {
                 self.bump();
                 self.check_error()?;
                 if !self.eat_p(P::Colon) {
-                    return err(format!("Expected \":\" after \"else\"."), self.line());
+                    return err("Expected \":\" after \"else\".".to_string(), self.line());
                 }
                 other = Some(self.suite("\"else\" block")?);
                 break;
@@ -1388,7 +1388,7 @@ impl Parser {
         let subject = self.expr_noassign("Expected expression to test after \"match\".")?;
         self.check_error()?;
         if !self.eat_p(P::Colon) {
-            return err(format!("Expected \":\" after \"match\" expression."), self.line());
+            return err("Expected \":\" after \"match\" expression.".to_string(), self.line());
         }
         if !self.is_eol() {
             return err("Expected a newline after \"match\" statement.", self.line());
@@ -1431,7 +1431,7 @@ impl Parser {
                 }
                 self.check_error()?;
                 if !self.eat_p(P::Colon) {
-                    return err(format!("Expected \":\" after \"match\" patterns."), self.line());
+                    return err("Expected \":\" after \"match\" patterns.".to_string(), self.line());
                 }
                 self.push_block();
                 let mut binds = Vec::new();
@@ -1768,7 +1768,7 @@ impl Parser {
                         e
                     }
                 })?);
-                if let Some(_) = self.assign_op() {
+                if self.assign_op().is_some() {
                     return err("Assignment is not allowed inside an expression.", self.line());
                 }
                 if !self.eat_p(P::Comma) {

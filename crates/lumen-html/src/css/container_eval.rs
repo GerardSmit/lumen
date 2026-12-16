@@ -140,11 +140,11 @@ fn parse_query(tokens: &[Token<'_>], mode: Mode) -> Option<Node> {
         return Some(head);
     }
     let all = container_query::keyword(&tokens[1], "and");
-    if tokens.len() % 2 == 0 || !(all || container_query::keyword(&tokens[1], "or")) {
+    if tokens.len().is_multiple_of(2) || !(all || container_query::keyword(&tokens[1], "or")) {
         return Some(Node::Unknown);
     }
     let mut nodes = alloc::vec![head];
-    for pair in tokens[1..].chunks_exact(2) {
+    for pair in tokens[1..].as_chunks::<2>().0 {
         if !container_query::keyword(&pair[0], if all { "and" } else { "or" }) {
             return Some(Node::Unknown);
         }
@@ -796,7 +796,7 @@ fn style_range(text: &str, spans: &[(usize, usize)], subject: &Subject<'_>) -> T
     bounds.push(text.len());
     let mut operands = Vec::new();
     let mut unevaluable = false;
-    for pair in bounds.chunks_exact(2) {
+    for pair in bounds.as_chunks::<2>().0 {
         let raw = &text[pair[0]..pair[1]];
         if !style_operand_syntax(raw) {
             return Truth::Unknown;

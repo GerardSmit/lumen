@@ -176,7 +176,7 @@ pub mod gd_utility {
     pub fn range(#[varargs] args: &[Value]) -> R<Value> {
         let mut v = [0i64; 3];
         if args.is_empty() || args.len() > 3 {
-            return Err(err(format!("Invalid call to function 'range' in base 'GDScript'. Expected 1 to 3 arguments.")));
+            return Err(err("Invalid call to function 'range' in base 'GDScript'. Expected 1 to 3 arguments.".to_string()));
         }
         for (k, a) in args.iter().enumerate() {
             v[k] = match a {

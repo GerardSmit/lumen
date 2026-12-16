@@ -49,7 +49,7 @@ pub fn platform_errno_to_pal(errno: i32) -> i32 {
         e if e == -ERROR_EHOSTNOTFOUND => ERROR_EHOSTNOTFOUND,
         e if e == -ERROR_ESOCKETERROR => ERROR_ESOCKETERROR,
         e => errno::code_of_errno(e)
-            .and_then(|code| pal_of_code(code))
+            .and_then(pal_of_code)
             .unwrap_or(ERROR_ENONSTANDARD),
     }
 }

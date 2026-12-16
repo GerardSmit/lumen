@@ -276,7 +276,7 @@ const WORKER_BASE_MB: f64 = 4.0;
 
 impl WorkerLimits {
     fn fits_a_realm(&self) -> bool {
-        self.max_old_mb.map_or(true, |mb| mb > WORKER_BASE_MB)
+        self.max_old_mb.is_none_or(|mb| mb > WORKER_BASE_MB)
     }
 
     fn live_object_limit(&self) -> Option<i64> {

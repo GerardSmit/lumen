@@ -365,45 +365,6 @@ const _: () = {
     assert!(std::mem::align_of::<Value>() == 8);
 };
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn full_width_writes_match_the_enum() {
-        let mut v = Value::Undefined;
-        unsafe { write_num(&mut v, 2.5) };
-        assert!(matches!(v, Value::Num(x) if x == 2.5));
-        unsafe { write_bool(&mut v, true) };
-        assert!(matches!(v, Value::Bool(true)));
-        unsafe { write_bool(&mut v, false) };
-        assert!(matches!(v, Value::Bool(false)));
-        let mut s = Value::str("x");
-        set_num(&mut s, -1.0);
-        assert!(matches!(s, Value::Num(x) if x == -1.0));
-    }
-
-    #[test]
-    fn stack_view_round_trips() {
-        let mut vec: Vec<Value> = vec![Value::Num(1.0)];
-        {
-            let mut s = unsafe { VmStack::new(&mut vec) };
-            for k in 0..100 {
-                s.push_num(k as f64);
-            }
-            s.push(Value::str("a"));
-            assert_eq!(s.len(), 102);
-            assert!(matches!(s.pop_val(), Value::Str(_)));
-            s.truncate(50);
-            assert!(matches!(s[49], Value::Num(x) if x == 48.0));
-            let tail = s.split_off(40);
-            assert_eq!(tail.len(), 10);
-            assert_eq!(s.len(), 40);
-        }
-        assert_eq!(vec.len(), 40);
-    }
-}
-
 /// Dynamic op / op-pair counts for superinstruction selection (scratch builds only:
 /// `RUSTFLAGS="--cfg lumen_op_stats"`; written to `LUMEN_OP_STATS` every 2^22 ops).
 #[cfg(lumen_op_stats)]
@@ -483,5 +444,44 @@ pub(super) fn set_slot(slot: &mut Value, v: Value) {
             std::ptr::drop_in_place(slot);
         }
         std::ptr::write(slot, v);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_width_writes_match_the_enum() {
+        let mut v = Value::Undefined;
+        unsafe { write_num(&mut v, 2.5) };
+        assert!(matches!(v, Value::Num(x) if x == 2.5));
+        unsafe { write_bool(&mut v, true) };
+        assert!(matches!(v, Value::Bool(true)));
+        unsafe { write_bool(&mut v, false) };
+        assert!(matches!(v, Value::Bool(false)));
+        let mut s = Value::str("x");
+        set_num(&mut s, -1.0);
+        assert!(matches!(s, Value::Num(x) if x == -1.0));
+    }
+
+    #[test]
+    fn stack_view_round_trips() {
+        let mut vec: Vec<Value> = vec![Value::Num(1.0)];
+        {
+            let mut s = unsafe { VmStack::new(&mut vec) };
+            for k in 0..100 {
+                s.push_num(k as f64);
+            }
+            s.push(Value::str("a"));
+            assert_eq!(s.len(), 102);
+            assert!(matches!(s.pop_val(), Value::Str(_)));
+            s.truncate(50);
+            assert!(matches!(s[49], Value::Num(x) if x == 48.0));
+            let tail = s.split_off(40);
+            assert_eq!(tail.len(), 10);
+            assert_eq!(s.len(), 40);
+        }
+        assert_eq!(vec.len(), 40);
     }
 }

@@ -205,21 +205,6 @@ fn number(value: f64) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn normalizes() {
-        assert_eq!(canonicalize("palette-mix(in oklab, light 30%, dark)", false).unwrap(), "palette-mix(light 30%, dark 70%)");
-        assert_eq!(canonicalize("palette-mix(in srgb, light 50%, dark 50%)", false).unwrap(), "palette-mix(in srgb, light, dark)");
-        assert_eq!(canonicalize("palette-mix(in srgb, dark 100%)", false).unwrap(), "palette-mix(in srgb, dark)");
-        assert_eq!(canonicalize("palette-mix(in hsl shorter hue, light, dark 90%)", false).unwrap(), "palette-mix(in hsl, light 10%, dark 90%)");
-        assert!(canonicalize("palette-mix(in oklab dark 60%, light 40%)", false).is_none());
-        assert!(canonicalize("palette-mix(in oklab, dark -10%, light 40%)", false).is_none());
-    }
-}
-
 /// Interpolation of two plain palettes: before the start or after the end the
 /// nearest endpoint is kept, in between the result is an `oklab` palette mix.
 pub fn interpolate(from: &str, to: &str, progress: f64) -> Option<String> {
@@ -238,4 +223,19 @@ pub fn interpolate(from: &str, to: &str, progress: f64) -> Option<String> {
     }
     let percent = crate::animation::serialize_numeric(progress * 100.0, "%")?;
     Some(format!("palette-mix(in oklab, {from}, {to} {percent})"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes() {
+        assert_eq!(canonicalize("palette-mix(in oklab, light 30%, dark)", false).unwrap(), "palette-mix(light 30%, dark 70%)");
+        assert_eq!(canonicalize("palette-mix(in srgb, light 50%, dark 50%)", false).unwrap(), "palette-mix(in srgb, light, dark)");
+        assert_eq!(canonicalize("palette-mix(in srgb, dark 100%)", false).unwrap(), "palette-mix(in srgb, dark)");
+        assert_eq!(canonicalize("palette-mix(in hsl shorter hue, light, dark 90%)", false).unwrap(), "palette-mix(in hsl, light 10%, dark 90%)");
+        assert!(canonicalize("palette-mix(in oklab dark 60%, light 40%)", false).is_none());
+        assert!(canonicalize("palette-mix(in oklab, dark -10%, light 40%)", false).is_none());
+    }
 }

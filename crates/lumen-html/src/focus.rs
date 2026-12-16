@@ -57,7 +57,7 @@ pub fn idl_tabindex(document: &Document, node: NodeId) -> i32 {
 
 fn positive_digits(raw: &str) -> Option<&str> {
     if lumen_common::html_numbers::parse_integer_sign(raw) != Some(Ordering::Greater) { return None; }
-    let raw = raw.trim_start_matches(|c| matches!(c,'\t'|'\n'|'\x0c'|'\r'|' ')).trim_start_matches('+');
+    let raw = raw.trim_start_matches(['\t', '\n', '\x0c', '\r', ' ']).trim_start_matches('+');
     let end = raw.bytes().take_while(u8::is_ascii_digit).count();
     Some(raw[..end].trim_start_matches('0'))
 }

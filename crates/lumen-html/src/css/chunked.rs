@@ -787,11 +787,8 @@ mod tests {
             for threads in [2, 3, 7] {
                 let root = source(text);
                 let sequential = parse_graph(&root, MediaEnvironment::default());
-                match try_parse(&root, &Inline(threads), 0, 1) {
-                    Some(parallel) => {
-                        assert_eq!(dump(&parallel), dump(&sequential.expect("sequential parse")), "{text:.80}")
-                    }
-                    None => {}
+                if let Some(parallel) = try_parse(&root, &Inline(threads), 0, 1) {
+                    assert_eq!(dump(&parallel), dump(&sequential.expect("sequential parse")), "{text:.80}")
                 }
             }
         }

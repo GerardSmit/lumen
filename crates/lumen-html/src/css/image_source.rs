@@ -209,7 +209,7 @@ fn image(raw:&str,depth:u8,computed:Option<Computation<'_>>)->Option<String>{
             }
             items.push(output.join(" "));
         }
-        return Some(alloc::format!("{}({})",&name,items.join(", ")));
+        return Some(alloc::format!("{}({})",name,items.join(", ")));
     }
     if name=="image" {
         if let Some(computed)=computed {

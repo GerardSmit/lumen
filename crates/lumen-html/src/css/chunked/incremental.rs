@@ -379,7 +379,7 @@ mod tests {
                 end += 1;
             }
             parser.feed(&text[at..end]);
-            if next(&mut seed) % 2 == 0 {
+            if next(&mut seed).is_multiple_of(2) {
                 parser.parse_ready();
             }
             at = end;

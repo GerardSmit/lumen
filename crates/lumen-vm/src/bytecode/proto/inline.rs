@@ -127,9 +127,9 @@ impl<L: Lang> Builder<L> {
                 Some(Op::Move | Op::Neg | Op::Not) => Some(LeafOp::Unary),
                 Some(Op::Add | Op::Sub | Op::Mul | Op::Div | Op::IDiv | Op::Mod | Op::Pow
                     | Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge) => Some(LeafOp::Binary),
-                None => match extension(&i) {
-                    Some(shape) => Some(shape),
-                    None => return None,
+                None => {
+                    let shape = extension(&i)?;
+                    Some(shape)
                 },
                 _ => return None,
             };

@@ -890,7 +890,7 @@ fn decode_inner(bytes: &[u8], src: crate::srctext::Src, collect: bool) -> R<Deco
     }
     r.src = src;
     let body = dec_stmts(&mut r)?;
-    crate::interpreter::stack_trace::note_parsed_source(r.src.clone().into(), None);
+    crate::interpreter::stack_trace::note_parsed_source(r.src.clone(), None);
     Ok((body, r.funcs))
 }
 
@@ -2256,7 +2256,7 @@ fn dec_fnsource(r: &mut Reader) -> R<FnSource> {
         2 => {
             let (start, end) = r.range()?;
             FnSource::Range {
-                src: r.src.clone().into(),
+                src: r.src.clone(),
                 start,
                 end,
             }
@@ -2347,7 +2347,7 @@ fn dec_lazy(r: &mut Reader) -> R<LazyBody> {
         in_field_init: bits & 512 != 0,
     };
     Ok(LazyBody {
-        src: r.src.clone().into(),
+        src: r.src.clone(),
         start,
         end,
         line,

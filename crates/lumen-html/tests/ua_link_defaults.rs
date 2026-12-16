@@ -38,10 +38,10 @@ fn link_pseudo_classes_match_hyperlinks_and_override_the_ua_defaults() {
     let (color, line) = style_of(&format!("{sheet}<a href=x>link</a>"), "a");
     assert!(color.contains("r: 0") && color.contains("b: 0"), "{color}");
     assert_eq!(line.as_deref(), Some("none"));
-    let (color, line) = style_of(&format!("<style>a:any-link{{color:#112233}}</style><a href=x>link</a>"), "a");
+    let (color, line) = style_of("<style>a:any-link{color:#112233}</style><a href=x>link</a>", "a");
     assert!(color.contains("r: 17"), "{color}");
     assert_eq!(line.as_deref(), Some("underline"));
-    let (_, line) = style_of(&format!("<style>:link{{text-decoration:overline}}</style><a>anchor</a><area href=y>"), "a");
+    let (_, line) = style_of("<style>:link{text-decoration:overline}</style><a>anchor</a><area href=y>", "a");
     assert_eq!(line.as_deref(), Some("none"));
     let (color, _) = style_of(&format!("{sheet}<a href=x>link</a>"), "a");
     assert!(!color.contains("r: 255"), "{color}");

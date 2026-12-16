@@ -260,7 +260,7 @@ impl<E: DenseSlot> PackedVec<E> {
     /// may reallocate).
     fn with_vec<R>(&mut self, min_cap: usize, f: impl FnOnce(&mut Vec<E>) -> R) -> R {
         let (plain, flat) = (self.plain.get(), self.flat.get());
-        let taken = std::mem::replace(self, Self::default());
+        let taken = std::mem::take(self);
         let mut v = taken.into_vec(min_cap);
         let r = f(&mut v);
         *self = Self::from(v);
@@ -341,7 +341,7 @@ impl<E: DenseSlot> PackedVec<E> {
             let slack = n.max(self.len as usize).max(4);
             let mut fresh: Vec<E> = Vec::with_capacity(slack + self.cap as usize);
             let base = fresh.as_mut_ptr();
-            let old = std::mem::replace(self, Self::default());
+            let old = std::mem::take(self);
             let (len, plain, flat) = (old.len as usize, old.plain.get(), old.flat.get());
             let mut old = old.into_vec(0);
             unsafe {

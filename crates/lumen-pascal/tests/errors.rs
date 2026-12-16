@@ -157,7 +157,7 @@ fn a_finally_block_does_not_hide_the_error() {
 fn calling_a_missing_procedure() {
     let mut rt = quiet();
     let program = rt.load("t", "program T;\nbegin\nend.\n").unwrap();
-    let e = rt.call(&program, "Nothing", &[]).err().expect("an error");
+    let e = rt.call(&program, "Nothing", &[]).expect_err("an error");
     assert!(rt.error_text(&e).contains("Could not call proc"), "{}", rt.error_text(&e));
     assert!(rt.fire(&program, "Nothing", ()).unwrap().is_none());
 }

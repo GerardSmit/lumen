@@ -127,7 +127,7 @@ impl TypeSystem {
             }
         }
 
-        let has_finalizer = vtable.iter().any(|&m| &*self.method(m).name == "Finalize" && &*self.ty(self.method(m).owner).name != "System.Object");
+        let has_finalizer = vtable.iter().any(|&m| self.method(m).name == "Finalize" && &*self.ty(self.method(m).owner).name != "System.Object");
         // CoreLib indexes this vector with an eight-byte stride on every host.
         let iface_mts: Vec<u64> = all.iter().map(|&i| &*self.ty(i).mt as *const super::MethodTable as u64).collect();
         let td = &mut self.types[t.0 as usize];
@@ -276,7 +276,7 @@ impl TypeSystem {
             let asm = self.universe.get(def.asm).clone();
             for &(body, decl) in asm.method_impls(def.rid) {
                 let Some((b, d)) = self.impl_pair(j, def.asm, body, decl) else { continue };
-                if d == im && best.map_or(true, |(bt, _)| self.is_assignable(j, bt)) {
+                if d == im && best.is_none_or(|(bt, _)| self.is_assignable(j, bt)) {
                     best = Some((j, b));
                 }
             }

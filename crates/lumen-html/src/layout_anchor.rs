@@ -312,7 +312,7 @@ impl Layout<'_> {
             let alignment = match towards_far {
                 None => AlignItems::Center,
                 Some(far) => {
-                    let start_far = container_style.map_or(false, |container| {
+                    let start_far = container_style.is_some_and(|container| {
                         let sides = container.logical_sides();
                         let start = if (sides[0] == 1 || sides[0] == 3) == horizontal { sides[0] } else { sides[2] };
                         start == 1 || start == 2
@@ -619,7 +619,7 @@ impl Layout<'_> {
                     continue;
                 }
                 let space = available[usize::from(!horizontal)];
-                if best.as_ref().map_or(true, |(most, _, _)| space > *most + 0.01) {
+                if best.as_ref().is_none_or(|(most, _, _)| space > *most + 0.01) {
                     best = Some((space, index, candidate));
                 }
             }

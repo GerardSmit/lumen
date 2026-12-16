@@ -80,7 +80,7 @@ impl TypeSystem {
         while let Some(t) = cur {
             if let Some(m) = self.ty(t).methods.iter().copied().find(|&m| {
                 let md = self.method(m);
-                &*md.name == name && md.sig().params.len() == params
+                md.name == name && md.sig().params.len() == params
             }) {
                 return Some(m);
             }

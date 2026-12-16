@@ -153,7 +153,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut sum = 0u64;
         for ((a, b), d) in actual
             .pixels
-            .chunks_exact(4)
+            .as_chunks::<4>().0.iter()
             .zip(reference.pixels.chunks_exact(4))
             .zip(diff.pixels.chunks_exact_mut(4))
         {
@@ -269,7 +269,7 @@ fn jixr_diff(
     let (mut changed, mut maximum, mut sum) = (0usize, 0u8, 0u64);
     for ((a, b), d) in actual
         .pixels
-        .chunks_exact(4)
+        .as_chunks::<4>().0.iter()
         .zip(reference.pixels.chunks_exact(4))
         .zip(diff.pixels.chunks_exact_mut(4))
     {

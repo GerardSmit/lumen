@@ -360,7 +360,7 @@ impl GrammarParser<'_> {
                 let end = self.at + self.text[self.at..].iter().position(|byte| *byte == b'}').unwrap_or(0);
                 let spec = core::str::from_utf8(&self.text[self.at + 1..end]).unwrap_or("");
                 self.at = end + 1;
-                let (min, max) = spec.split_once(',').map_or((spec, spec), |parts| parts);
+                let (min, max) = spec.split_once(',').unwrap_or((spec, spec));
                 Node::Repeat { node: Box::new(atom), min: min.parse().unwrap_or(1), max: max.parse().unwrap_or(1), comma: false }
             }
             _ => atom,

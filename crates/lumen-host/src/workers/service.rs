@@ -749,7 +749,7 @@ pub mod bindings {
                     .map_err(OpError::from)?;
                 Ok(self.space.track(ctx, job))
             })();
-            started.unwrap_or_else(|error| Promise::rejected(error))
+            started.unwrap_or_else(Promise::rejected)
         }
 
         fn unregister(&self, ctx: &mut Ctx) -> Promise<bool> {
@@ -826,7 +826,7 @@ pub mod container_bindings {
             script_url: Passed<Value>,
             #[default(Value::Undefined)] options: Value,
         ) -> Promise<Value> {
-            register_job(ctx, &self.space, script_url.0, options).unwrap_or_else(|error| Promise::rejected(error))
+            register_job(ctx, &self.space, script_url.0, options).unwrap_or_else(Promise::rejected)
         }
 
         #[method(name = "getRegistration")]

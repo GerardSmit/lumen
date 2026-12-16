@@ -258,7 +258,7 @@ impl Enc {
         Ok(())
     }
 
-    fn sorted<'a, T>(m: &'a HashMap<Rc<str>, T>) -> Vec<(&'a Rc<str>, &'a T)> {
+    fn sorted<T>(m: &HashMap<Rc<str>, T>) -> Vec<(&Rc<str>, &T)> {
         let mut v: Vec<_> = m.iter().collect();
         v.sort_by(|a, b| a.0.cmp(b.0));
         v

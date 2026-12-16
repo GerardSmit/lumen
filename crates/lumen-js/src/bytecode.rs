@@ -2360,7 +2360,7 @@ fn run_vm_frames<const ONE: bool>(
                 let name = &chunk.names[n as usize];
                 let old = {
                     let b = env.borrow();
-                    let bd = b.vars.get(&**name).expect("captured binding missing");
+                    let bd = b.vars.get(name).expect("captured binding missing");
                     if !bd.initialized {
                         let msg = format!("cannot access '{name}' before initialization");
                         drop(b);
@@ -3374,7 +3374,7 @@ fn run_vm_frames<const ONE: bool>(
                 })?
             }
             Op::CopyDataProps => stack.with_vec(|s| ext_ops::copy_data_props(i, s))?,
-            Op::SetProtoLit => stack.with_vec(|s| ext_ops::set_proto_lit(s)),
+            Op::SetProtoLit => stack.with_vec(ext_ops::set_proto_lit),
             Op::MakeClass(cidx, n) => {
                 let name = (n != u32::MAX).then(|| &*chunk.names[n as usize]);
                 stack.with_vec(|s| {
@@ -4104,7 +4104,7 @@ impl Chunk {
             if b.with_obj().is_some() {
                 return None;
             }
-            if let Some(bd) = b.vars.get(&*self.names[n as usize]) {
+            if let Some(bd) = b.vars.get(&self.names[n as usize]) {
                 if !bd.initialized || bd.import {
                     return None;
                 }
@@ -4130,7 +4130,7 @@ impl Chunk {
                 if let Some(p) = &b.parent {
                     let pb = p.borrow();
                     if pb.with_obj().is_none() {
-                        if let Some(bd) = pb.vars.get(&*self.names[n as usize]) {
+                        if let Some(bd) = pb.vars.get(&self.names[n as usize]) {
                             if bd.initialized && !bd.import {
                                 let v = bd.value.clone();
                                 self.name_caches[c as usize].set(NameIc {

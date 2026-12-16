@@ -170,7 +170,7 @@ fn bind(rt: &mut Runtime, m: MethodId) -> R<Stub> {
     }
     let dir = asm.path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
     let lib = load_library(rt, dir.as_deref(), module)?;
-    let entry = if entry.is_empty() { &*name } else { entry };
+    let entry = if entry.is_empty() { name } else { entry };
     let Some(target) = entry_names(entry, flags).iter().find_map(|n| lib.symbol(n)).filter(|p| !p.is_null()) else {
         return Err(throw(rt, "System.EntryPointNotFoundException", &format!("Unable to find an entry point named '{entry}' in DLL '{module}'.")));
     };

@@ -673,6 +673,27 @@ pub(crate) fn planned(i: &mut Interp, callee: &Value, new_target: &Value) -> Opt
     Some((plan, proto))
 }
 
+/// `if (<test>) …` (no `else`) whose side-effect-free test is false whenever `new.target` is an
+/// object: `!new.target`, `new.target == null`, `new.target === undefined` (either operand order).
+fn new_target_guard(s: &Stmt) -> bool {
+    let Stmt::If {
+        test, alt: None, ..
+    } = s
+    else {
+        return false;
+    };
+    match test {
+        Expr::Unary { op: "!", arg } => matches!(**arg, Expr::NewTarget),
+        Expr::Binary { op, left, right } if matches!(*op, "==" | "===") => {
+            let nullish =
+                |e: &Expr| matches!(e, Expr::Undefined) || (*op == "==" && matches!(e, Expr::Null));
+            (matches!(**left, Expr::NewTarget) && nullish(right))
+                || (matches!(**right, Expr::NewTarget) && nullish(left))
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::bytecode::Tier;
@@ -794,26 +815,5 @@ mod tests {
         for src in cases {
             run(src);
         }
-    }
-}
-
-/// `if (<test>) …` (no `else`) whose side-effect-free test is false whenever `new.target` is an
-/// object: `!new.target`, `new.target == null`, `new.target === undefined` (either operand order).
-fn new_target_guard(s: &Stmt) -> bool {
-    let Stmt::If {
-        test, alt: None, ..
-    } = s
-    else {
-        return false;
-    };
-    match test {
-        Expr::Unary { op: "!", arg } => matches!(**arg, Expr::NewTarget),
-        Expr::Binary { op, left, right } if matches!(*op, "==" | "===") => {
-            let nullish =
-                |e: &Expr| matches!(e, Expr::Undefined) || (*op == "==" && matches!(e, Expr::Null));
-            (matches!(**left, Expr::NewTarget) && nullish(right))
-                || (matches!(**right, Expr::NewTarget) && nullish(left))
-        }
-        _ => false,
     }
 }

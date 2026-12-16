@@ -178,7 +178,7 @@ pub fn host_page_size() -> u32 {
         let mut info = core::mem::MaybeUninit::<SystemInfo>::uninit();
         unsafe {
             GetSystemInfo(info.as_mut_ptr());
-            return info.assume_init().page_size;
+            info.assume_init().page_size
         }
     }
     #[cfg(unix)]

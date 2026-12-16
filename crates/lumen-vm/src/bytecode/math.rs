@@ -148,7 +148,7 @@ impl MathFn {
         if !self.to_int {
             return Some(L::from_num(z));
         }
-        (z >= INT_MIN && z < -INT_MIN).then(|| L::from_int(z as i64))
+        (INT_MIN..-INT_MIN).contains(&z).then(|| L::from_int(z as i64))
     }
 }
 

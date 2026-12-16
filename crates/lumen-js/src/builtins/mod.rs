@@ -405,7 +405,7 @@ pub(crate) fn proxy_own_keys(
             if !configurable && !result_set.contains(target_key.as_str()) {
                 return Err(i.make_error(
                     "TypeError",
-                    &format!("'ownKeys' on proxy: trap result did not include '{target_key}'"),
+                    format!("'ownKeys' on proxy: trap result did not include '{target_key}'"),
                 ));
             }
         }
@@ -414,7 +414,7 @@ pub(crate) fn proxy_own_keys(
                 if !result_set.contains(target_key.as_str()) {
                     return Err(i.make_error(
                         "TypeError",
-                        &format!("'ownKeys' on proxy: trap result did not include '{target_key}'"),
+                        format!("'ownKeys' on proxy: trap result did not include '{target_key}'"),
                     ));
                 }
             }
@@ -2097,12 +2097,10 @@ fn uri_encode(s: &str, keep: &str) -> Option<String> {
     while let Some(mut c) = chars.next() {
         if crate::jstr::smuggled(c).is_some() {
             // A smuggled pair encodes a real smuggle-range character; a lone one is malformed.
-            match chars.peek().and_then(|&n| crate::jstr::paired_char(c, n)) {
-                Some(real) => {
-                    chars.next();
-                    c = real;
-                }
-                None => return None,
+            {
+                let real = chars.peek().and_then(|&n| crate::jstr::paired_char(c, n))?;
+                chars.next();
+                c = real;
             }
         }
         if c.is_ascii()
@@ -4971,21 +4969,21 @@ pub(crate) fn nf_array_pop(i: &mut Interp, this: Value, _args: &[Value]) -> Resu
 }
 
 fn install_array_rest(it: &mut Interp, ap: &Gc) {
-    it.def_method(&ap, "shift", 0, array_fast::array_shift);
-    it.def_method(&ap, "unshift", 1, array_fast::array_unshift);
-    it.def_method(&ap, "slice", 2, array_fast::array_slice);
-    it.def_method(&ap, "indexOf", 1, array_fast::array_index_of);
-    it.def_method(&ap, "includes", 1, array_fast::array_includes);
-    it.def_method(&ap, "join", 1, array_fast::array_join);
-    it.def_method(&ap, "concat", 1, array_fast::array_concat);
-    it.def_method(&ap, "forEach", 1, array_fast::array_for_each);
-    it.def_method(&ap, "map", 1, array_fast::array_map);
-    it.def_method(&ap, "filter", 1, array_fast::array_filter);
-    it.def_method(&ap, "reduce", 1, |i, this, args| {
+    it.def_method(ap, "shift", 0, array_fast::array_shift);
+    it.def_method(ap, "unshift", 1, array_fast::array_unshift);
+    it.def_method(ap, "slice", 2, array_fast::array_slice);
+    it.def_method(ap, "indexOf", 1, array_fast::array_index_of);
+    it.def_method(ap, "includes", 1, array_fast::array_includes);
+    it.def_method(ap, "join", 1, array_fast::array_join);
+    it.def_method(ap, "concat", 1, array_fast::array_concat);
+    it.def_method(ap, "forEach", 1, array_fast::array_for_each);
+    it.def_method(ap, "map", 1, array_fast::array_map);
+    it.def_method(ap, "filter", 1, array_fast::array_filter);
+    it.def_method(ap, "reduce", 1, |i, this, args| {
         array_fast::array_reduce(i, this, args, false)
     });
-    it.def_method(&ap, "reverse", 0, array_fast::array_reverse);
-    it.def_method(&ap, "toString", 0, |i, this, _args| {
+    it.def_method(ap, "reverse", 0, array_fast::array_reverse);
+    it.def_method(ap, "toString", 0, |i, this, _args| {
         let ov = Value::Obj(arr_to_object(i, &this)?);
         let join = ab(i.get_member(&ov, "join"))?;
         if join.is_callable() {
@@ -5009,7 +5007,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
             Ok(Value::str(format!("[object {tag}]")))
         }
     });
-    it.def_method(&ap, "toLocaleString", 0, |i, this, args| {
+    it.def_method(ap, "toLocaleString", 0, |i, this, args| {
         let o = arr_to_object(i, &this)?;
         array_fast::with_join_guard(&o.clone(), || {
         let ov = Value::Obj(o.clone());
@@ -5033,33 +5031,33 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         Ok(Value::from_string(out))
         })
     });
-    it.def_method(&ap, "at", 1, array_fast::array_at);
-    it.def_method(&ap, "find", 1, |i, this, args| {
+    it.def_method(ap, "at", 1, array_fast::array_at);
+    it.def_method(ap, "find", 1, |i, this, args| {
         array_find(i, this, args, true, false)
     });
-    it.def_method(&ap, "findIndex", 1, |i, this, args| {
+    it.def_method(ap, "findIndex", 1, |i, this, args| {
         array_find(i, this, args, false, false)
     });
-    it.def_method(&ap, "findLast", 1, |i, this, args| {
+    it.def_method(ap, "findLast", 1, |i, this, args| {
         array_find(i, this, args, true, true)
     });
-    it.def_method(&ap, "findLastIndex", 1, |i, this, args| {
+    it.def_method(ap, "findLastIndex", 1, |i, this, args| {
         array_find(i, this, args, false, true)
     });
-    it.def_method(&ap, "some", 1, |i, this, args| {
+    it.def_method(ap, "some", 1, |i, this, args| {
         array_some_every(i, this, args, false)
     });
-    it.def_method(&ap, "every", 1, |i, this, args| {
+    it.def_method(ap, "every", 1, |i, this, args| {
         array_some_every(i, this, args, true)
     });
-    it.def_method(&ap, "fill", 1, array_fast::array_fill);
-    it.def_method(&ap, "lastIndexOf", 1, array_fast::array_last_index_of);
-    it.def_method(&ap, "flat", 0, array_fast::array_flat);
-    it.def_method(&ap, "flatMap", 1, array_fast::array_flat_map);
-    it.def_method(&ap, "splice", 2, array_splice);
-    it.def_method(&ap, "sort", 1, array_fast::array_sort);
+    it.def_method(ap, "fill", 1, array_fast::array_fill);
+    it.def_method(ap, "lastIndexOf", 1, array_fast::array_last_index_of);
+    it.def_method(ap, "flat", 0, array_fast::array_flat);
+    it.def_method(ap, "flatMap", 1, array_fast::array_flat_map);
+    it.def_method(ap, "splice", 2, array_splice);
+    it.def_method(ap, "sort", 1, array_fast::array_sort);
     // ----- change-array-by-copy (return a new Array, leave the receiver untouched) -----
-    it.def_method(&ap, "toReversed", 0, |i, this, _| {
+    it.def_method(ap, "toReversed", 0, |i, this, _| {
         let o = arr_to_object(i, &this)?;
         let ov = Value::Obj(o.clone());
         let len = ab(i.checked_array_len(&o))?;
@@ -5070,7 +5068,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         }
         Ok(i.make_array(items))
     });
-    it.def_method(&ap, "toSorted", 1, |i, this, args| {
+    it.def_method(ap, "toSorted", 1, |i, this, args| {
         // The comparator is validated before the receiver is read.
         let cmp = arg(args, 0);
         if !matches!(cmp, Value::Undefined) && !cmp.is_callable() {
@@ -5086,7 +5084,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         merge_sort(i, &mut items, &cmp)?;
         Ok(i.make_array(items))
     });
-    it.def_method(&ap, "with", 2, |i, this, args| {
+    it.def_method(ap, "with", 2, |i, this, args| {
         let o = arr_to_object(i, &this)?;
         let ov = Value::Obj(o.clone());
         let len = ab(i.checked_array_len(&o))? as i64;
@@ -5112,7 +5110,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         }
         Ok(i.make_array(items))
     });
-    it.def_method(&ap, "toSpliced", 2, |i, this, args| {
+    it.def_method(ap, "toSpliced", 2, |i, this, args| {
         let o = arr_to_object(i, &this)?;
         let ov = Value::Obj(o.clone());
         let len = ab(i.to_length(&o))? as u64;
@@ -5146,10 +5144,10 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         }
         Ok(i.make_array(items))
     });
-    it.def_method(&ap, "reduceRight", 1, |i, this, args| {
+    it.def_method(ap, "reduceRight", 1, |i, this, args| {
         array_fast::array_reduce(i, this, args, true)
     });
-    it.def_method(&ap, "copyWithin", 2, |i, this, args| {
+    it.def_method(ap, "copyWithin", 2, |i, this, args| {
         let o = arr_to_object(i, &this)?;
         i.materialize(&o);
         let ov = Value::Obj(o.clone());
@@ -5184,15 +5182,15 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         }
         Ok(ov)
     });
-    it.def_method(&ap, "values", 0, |i, this, _| {
+    it.def_method(ap, "values", 0, |i, this, _| {
         arr_require_coercible(i, &this)?;
         Ok(make_array_iterator(i, this, 0))
     });
-    it.def_method(&ap, "keys", 0, |i, this, _| {
+    it.def_method(ap, "keys", 0, |i, this, _| {
         arr_require_coercible(i, &this)?;
         Ok(make_array_iterator(i, this, 1))
     });
-    it.def_method(&ap, "entries", 0, |i, this, _| {
+    it.def_method(ap, "entries", 0, |i, this, _| {
         arr_require_coercible(i, &this)?;
         Ok(make_array_iterator(i, this, 2))
     });

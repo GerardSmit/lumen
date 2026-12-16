@@ -76,7 +76,7 @@ impl Translator<'_> {
         }
         let sig = md.sig();
         let mut math = 0;
-        let (op, kind) = match (&*self.rt.ts.ty(md.owner).name, &*md.name, sig.params.as_slice(), &sig.ret) {
+        let (op, kind) = match (&*self.rt.ts.ty(md.owner).name, md.name, sig.params.as_slice(), &sig.ret) {
             ("System.Math" | "System.MathF", "Abs", [R4], R4) => (AOp::Abs, Kind::R4),
             ("System.Math", "Abs", [R8], R8) => (AOp::Abs, Kind::R8),
             ("System.Math" | "System.MathF", "Min" | "Max", [x, y], ret) if x == y && x == ret => {
@@ -87,7 +87,7 @@ impl Translator<'_> {
                     I8 => Kind::I8,
                     _ => return Ok(false),
                 };
-                (if &*md.name == "Min" { AOp::Min } else { AOp::Max }, k)
+                (if md.name == "Min" { AOp::Min } else { AOp::Max }, k)
             }
             ("System.Math", name, [R8], R8) | ("System.MathF", name, [R4], R4) => {
                 let Some(k) = crate::arith::MATH.iter().position(|f| f.name == name) else { return Ok(false) };
@@ -123,7 +123,7 @@ impl Translator<'_> {
             (self.rt.ts.ty(md.owner).name.clone(), md.name)
         };
         let targs: Vec<TypeId> = self.rt.ts.method_inst(m).map(|mi| mi.args.method.clone()).unwrap_or_default();
-        match (&*owner, &*name) {
+        match (&*owner, name) {
             // The CoreLib implementation recursively calls the JIT intrinsic for primitive targets.
             ("System.Single" | "System.Double", "ConvertToIntegerNative" | "ConvertToInteger") if targs.len() == 1 => {
                 use crate::extops::conv;
@@ -217,8 +217,8 @@ impl Translator<'_> {
                 self.last_def = None;
             }
             ("System.Enum", "HasFlag") => return self.has_flag(),
-            (INTERLOCKED, "CompareExchange" | "Exchange" | "Increment" | "Decrement" | "Add") => return self.interlocked(m, &name, &targs),
-            (UNSAFE, _) => return self.unsafe_intrinsic(&name, &targs),
+            (INTERLOCKED, "CompareExchange" | "Exchange" | "Increment" | "Decrement" | "Add") => return self.interlocked(m, name, &targs),
+            (UNSAFE, _) => return self.unsafe_intrinsic(name, &targs),
             _ => return Ok(false),
         }
         Ok(true)

@@ -91,7 +91,7 @@ impl Url {
     }
     let mut encoded = String::with_capacity(path.len());
     for byte in path.bytes() {
-      if byte < 0x20 || byte > 0x7e {
+      if !(0x20..=0x7e).contains(&byte) {
         encoded.push_str(&format!("%{byte:02X}"));
       } else {
         encoded.push(byte as char);

@@ -7,37 +7,6 @@ use crate::blob::{self, BlobSnapshot, Bytes};
 use crate::clone_transfer;
 use lumen_js::embed::{Ctx, OpError, OpResult, TaKind, Value};
 use lumen_common::bigint::BigInt;
-
-#[cfg(test)]
-mod signed_bigint_tests {
-    use super::*;
-    use super::super::{deserialize_for_storage,serialize_for_storage,structured_clone};
-
-    #[test]
-    fn signed_bigint_storage_and_transport_preserve_boxed_aliases_and_reject_malformed_signs() {
-        let mut engine=lumen_js::Engine::new();
-        let value=engine.eval_value("const boxed=Object(-12345678901234567890n);[-12345678901234567890n,-1n,0n,1n,12345678901234567890n,boxed,boxed]").unwrap().ok().expect("signed BigInt fixture");
-        let ctx=engine.ctx();
-        let stored=serialize_for_storage(ctx,&value,4096).ok().expect("storage serialization");
-        let storage=deserialize_for_storage(ctx,&stored).ok().expect("signed storage decoding");
-        let transport=structured_clone(ctx,&value,Vec::new()).ok().expect("signed transport decoding");
-        for clone in [storage,transport] {
-            for (index,expected) in ["-12345678901234567890","-1","0","1","12345678901234567890"].into_iter().enumerate() {
-                let number=ctx.member_get(&clone,&index.to_string()).ok().expect("cloned element");
-                assert!(matches!(number,Value::BigInt(ref number) if number.to_string_radix(10)==expected));
-            }
-            let boxed=ctx.member_get(&clone,"5").ok().expect("cloned box");let alias=ctx.member_get(&clone,"6").ok().expect("cloned alias");
-            assert_eq!(boxed.object_identity(),alias.object_identity());
-            assert!(matches!(ctx.clone_brand(&boxed),lumen_js::embed::CloneBrand::BigInt(Value::BigInt(ref number)) if number.to_string_radix(10)=="-12345678901234567890"));
-            assert_ne!(boxed.object_identity(),ctx.member_get(&value,"5").ok().expect("original box").object_identity());
-        }
-        for text in ["","-","--1","+1","-x"] {
-            let mut sink=Sink::with_limit(64);sink.u8(T_BIGINT);sink.str(text);
-            let error=match deserialize_for_storage(ctx,&sink.bytes) {Err(error)=>error,Ok(_)=>panic!("malformed signed BigInt admitted")};
-            assert_eq!(error.class(),"DataCloneError");
-        }
-    }
-}
 use std::collections::HashMap;
 
 const TRANSFER_DESERIALIZE: &str = "lumen.transferable.deserialize";
@@ -386,5 +355,36 @@ impl<'a> Reader<'a> {
         };
         self.memory[slot] = value.clone();
         Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod signed_bigint_tests {
+    use super::*;
+    use super::super::{deserialize_for_storage,serialize_for_storage,structured_clone};
+
+    #[test]
+    fn signed_bigint_storage_and_transport_preserve_boxed_aliases_and_reject_malformed_signs() {
+        let mut engine=lumen_js::Engine::new();
+        let value=engine.eval_value("const boxed=Object(-12345678901234567890n);[-12345678901234567890n,-1n,0n,1n,12345678901234567890n,boxed,boxed]").unwrap().ok().expect("signed BigInt fixture");
+        let ctx=engine.ctx();
+        let stored=serialize_for_storage(ctx,&value,4096).expect("storage serialization");
+        let storage=deserialize_for_storage(ctx,&stored).expect("signed storage decoding");
+        let transport=structured_clone(ctx,&value,Vec::new()).expect("signed transport decoding");
+        for clone in [storage,transport] {
+            for (index,expected) in ["-12345678901234567890","-1","0","1","12345678901234567890"].into_iter().enumerate() {
+                let number=ctx.member_get(&clone,&index.to_string()).ok().expect("cloned element");
+                assert!(matches!(number,Value::BigInt(ref number) if number.to_string_radix(10)==expected));
+            }
+            let boxed=ctx.member_get(&clone,"5").ok().expect("cloned box");let alias=ctx.member_get(&clone,"6").ok().expect("cloned alias");
+            assert_eq!(boxed.object_identity(),alias.object_identity());
+            assert!(matches!(ctx.clone_brand(&boxed),lumen_js::embed::CloneBrand::BigInt(Value::BigInt(ref number)) if number.to_string_radix(10)=="-12345678901234567890"));
+            assert_ne!(boxed.object_identity(),ctx.member_get(&value,"5").ok().expect("original box").object_identity());
+        }
+        for text in ["","-","--1","+1","-x"] {
+            let mut sink=Sink::with_limit(64);sink.u8(T_BIGINT);sink.str(text);
+            let error=match deserialize_for_storage(ctx,&sink.bytes) {Err(error)=>error,Ok(_)=>panic!("malformed signed BigInt admitted")};
+            assert_eq!(error.class(),"DataCloneError");
+        }
     }
 }

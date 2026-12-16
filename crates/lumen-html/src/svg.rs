@@ -887,8 +887,8 @@ coordinate_value(value,basis)
             number_list_each(attribute(attributes,"points")?,MAX_POINTS*2,|value|{
                 if points.push(value){true}else{*allocation_failed=true;false}
             })?;
-            if points.as_slice().len()<(if bounding{2}else{4}) || points.as_slice().len()%2!=0{return None;}
-            for (index,pair) in points.as_slice().chunks_exact(2).enumerate(){
+            if points.as_slice().len()<(if bounding{2}else{4}) || !points.as_slice().len().is_multiple_of(2){return None;}
+            for (index,pair) in points.as_slice().as_chunks::<2>().0.iter().enumerate(){
                 let (x,y)=(pair[0],pair[1]);
                 write!(out,"{}{x} {y}",if index==0{'M'}else{'L'}).ok()?;
             }
@@ -979,7 +979,7 @@ mod tests {
         assert!(path.contains("A20 10"),"auto uses the other absolute radius before per-axis half-size caps");
         geometry[8]=Some(alloc::sync::Arc::from("calc(10% - 30px)"));
         assert!(super::shape_path_with_computed_geometry("circle",&attributes,viewport,&geometry,None,None).is_none(),"negative mixed radius calculation clamps to zero at used value");
-        assert_eq!(super::shape_path_with_geometry("rect",&attributes,viewport,&core::array::from_fn(|_|None),Some(40.0),Some(20.0)).unwrap().starts_with("M90 60"),true,"attribute-only public helper retains its original XML authority");
+        assert!(super::shape_path_with_geometry("rect",&attributes,viewport,&core::array::from_fn(|_|None),Some(40.0),Some(20.0)).unwrap().starts_with("M90 60"),"attribute-only public helper retains its original XML authority");
     }
 
     #[test]

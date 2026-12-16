@@ -381,7 +381,7 @@ pub mod internals {
                 ctx.member_set(&descriptor, key, value)
                     .map_err(OpError::thrown)?;
             }
-            ctx.define_property_value(&target, Value::str(&format!("on{name}")), &descriptor)
+            ctx.define_property_value(&target, Value::str(format!("on{name}")), &descriptor)
                 .map_err(OpError::thrown)
         }
 

@@ -2328,6 +2328,72 @@ fn css_whitespace(character: char) -> bool {
     matches!(character, '\t' | '\n' | '\u{c}' | '\r' | ' ')
 }
 
+/// CSS Values range checks apply to the top-level calculation. Keep IEEE
+/// values inside the tree; censor NaN/signed zero and bound the final scalar
+/// to the implementation's existing f32 storage range only after evaluation.
+pub(crate) fn computed_f32(value:f64)->f32 {
+    if value.is_nan()||value==0.0{0.0}else{value.clamp(-f64::from(f32::MAX),f64::from(f32::MAX)) as f32}
+}
+
+/// Whether tokenizing `input` could find a sibling-context function: an escape
+/// can spell the name, otherwise the name appears literally.
+pub(super) fn may_name_sibling_function(input:&str)->bool {
+    let bytes=input.as_bytes();
+    bytes.contains(&b'\\')||bytes.windows(8).any(|window|window.eq_ignore_ascii_case(b"sibling-"))
+}
+
+/// Resolve the same numeric tree functions inside any CSS component value.
+/// Syntax owns strings/comments/URLs, escaped names and block bounds. Ordinary
+/// values stay borrowed; output allocates only after a real owner dependency.
+pub(super) fn substitute_sibling_functions(input:&str,index:usize,count:usize)->Option<(alloc::borrow::Cow<'_,str>,bool)> {
+    use super::syntax::{Cursor,TokenKind};
+    if input.len()>super::MAX_VARIABLE_BYTES{return None;}
+    if !may_name_sibling_function(input){return Some((alloc::borrow::Cow::Borrowed(input),false));}
+    let mut cursor=Cursor::new(input,0).ok()?;let mut output=String::new();let mut copied=0;let mut changed=false;
+    while let Some(token)=cursor.next(){
+        if token.kind!=TokenKind::Other||input.as_bytes().get(token.end)!=Some(&b'('){continue;}
+        let mut at=token.start;let Some(name)=super::consume_selector_identifier(input,&mut at).filter(|_|at==token.end)else{continue;};
+        let function=if name.eq_ignore_ascii_case("sibling-index"){MathFunction::SiblingIndex}else if name.eq_ignore_ascii_case("sibling-count"){MathFunction::SiblingCount}else{continue;};
+        let block=super::syntax::block(input,token.end).ok()?;if !block.closed{return None;}
+        let expression=parse_numeric_expression(&input[token.start..block.after])?;
+        if expression.numeric_type()!=Some(NumericType::default()){return None;}
+        let value=match function{MathFunction::SiblingIndex=>index,MathFunction::SiblingCount=>count,_=>unreachable!()};
+        if !changed{output.try_reserve(input.len()).ok()?;}
+        output.push_str(&input[copied..token.start]);
+        // Tree functions are math expressions, even when their computed result
+        // is an integer. Preserve that boundary so consuming grammar applies
+        // computed-value range clamping rather than literal admission rules.
+        output.push_str("calc(");output.push_str(&value.to_string());output.push(')');
+        if output.len()>super::MAX_VARIABLE_BYTES{return None;}
+        copied=block.after;cursor.position=block.after;changed=true;
+    }
+    if !changed{return Some((alloc::borrow::Cow::Borrowed(input),false));}
+    output.push_str(&input[copied..]);
+    (output.len()<=super::MAX_VARIABLE_BYTES).then_some((alloc::borrow::Cow::Owned(output),true))
+}
+
+/// Resolve numeric leaves with the same dimensional authority used by lengths.
+/// Absolute dimensions retain their f64 precision; only contextual metrics use
+/// the layout's existing f32 length resolver.
+pub(super) fn computed_numeric_value(value: NumericValue, context: super::LengthContext, query: super::ContainerUnitContext) -> Option<NumericValue> {
+    if let Some((unit, factor)) = value.unit.canonical_unit_and_factor() {
+        let value = NumericValue { unit, value: value.value * factor };
+        return Some(value);
+    }
+    if value.unit.dimension() != NumericDimension::Length { return Some(value); }
+    let mut resolver = super::LengthValueBuilder { context: Some(context), query,
+        allow_viewport: true, scalar: false, sign_input_depth: 0, context_dependent: false };
+    let (pixels, dimension) = resolver.value(value)?;
+    dimension.then_some(NumericValue { unit: NumericUnit::Px, value: f64::from(pixels) })
+}
+
+/// Units whose basis cannot be changed by an authored CSS property.
+pub(super) fn computationally_independent_unit(unit:NumericUnit)->bool {
+    use NumericUnit::*;
+    matches!(unit,Number|Percent|Px|In|Cm|Mm|Q|Pt|Pc|Deg|Grad|Rad|Turn|S|Ms|Hz|KHz|Dpi|Dpcm|Dppx
+        |Vw|Vh|Vi|Vb|Vmin|Vmax|Svw|Svh|Svi|Svb|Svmin|Svmax|Lvw|Lvh|Lvi|Lvb|Lvmin|Lvmax|Dvw|Dvh|Dvi|Dvb|Dvmin|Dvmax)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -2557,10 +2623,9 @@ mod tests {
         let invalid_type = parse_numeric_expression("calc(1px + 1s)").unwrap();
         assert_eq!(invalid_type.numeric_type(), None);
         assert!(
-            parse_numeric_expression("calc(1px + 1s)")
+            !parse_numeric_expression("calc(1px + 1s)")
                 .unwrap()
                 .contains_sign()
-                == false
         );
 
         let percent_length = parse_numeric_expression("calc(1px + 2%)").unwrap();
@@ -2632,70 +2697,4 @@ mod tests {
         let inverse_time = NumericType::from_unit(NumericUnit::S).invert();
         assert_eq!(inverse_time.time, -1);
     }
-}
-
-/// CSS Values range checks apply to the top-level calculation. Keep IEEE
-/// values inside the tree; censor NaN/signed zero and bound the final scalar
-/// to the implementation's existing f32 storage range only after evaluation.
-pub(crate) fn computed_f32(value:f64)->f32 {
-    if value.is_nan()||value==0.0{0.0}else{value.clamp(-f64::from(f32::MAX),f64::from(f32::MAX)) as f32}
-}
-
-/// Whether tokenizing `input` could find a sibling-context function: an escape
-/// can spell the name, otherwise the name appears literally.
-pub(super) fn may_name_sibling_function(input:&str)->bool {
-    let bytes=input.as_bytes();
-    bytes.contains(&b'\\')||bytes.windows(8).any(|window|window.eq_ignore_ascii_case(b"sibling-"))
-}
-
-/// Resolve the same numeric tree functions inside any CSS component value.
-/// Syntax owns strings/comments/URLs, escaped names and block bounds. Ordinary
-/// values stay borrowed; output allocates only after a real owner dependency.
-pub(super) fn substitute_sibling_functions(input:&str,index:usize,count:usize)->Option<(alloc::borrow::Cow<'_,str>,bool)> {
-    use super::syntax::{Cursor,TokenKind};
-    if input.len()>super::MAX_VARIABLE_BYTES{return None;}
-    if !may_name_sibling_function(input){return Some((alloc::borrow::Cow::Borrowed(input),false));}
-    let mut cursor=Cursor::new(input,0).ok()?;let mut output=String::new();let mut copied=0;let mut changed=false;
-    while let Some(token)=cursor.next(){
-        if token.kind!=TokenKind::Other||input.as_bytes().get(token.end)!=Some(&b'('){continue;}
-        let mut at=token.start;let Some(name)=super::consume_selector_identifier(input,&mut at).filter(|_|at==token.end)else{continue;};
-        let function=if name.eq_ignore_ascii_case("sibling-index"){MathFunction::SiblingIndex}else if name.eq_ignore_ascii_case("sibling-count"){MathFunction::SiblingCount}else{continue;};
-        let block=super::syntax::block(input,token.end).ok()?;if !block.closed{return None;}
-        let expression=parse_numeric_expression(&input[token.start..block.after])?;
-        if expression.numeric_type()!=Some(NumericType::default()){return None;}
-        let value=match function{MathFunction::SiblingIndex=>index,MathFunction::SiblingCount=>count,_=>unreachable!()};
-        if !changed{output.try_reserve(input.len()).ok()?;}
-        output.push_str(&input[copied..token.start]);
-        // Tree functions are math expressions, even when their computed result
-        // is an integer. Preserve that boundary so consuming grammar applies
-        // computed-value range clamping rather than literal admission rules.
-        output.push_str("calc(");output.push_str(&value.to_string());output.push(')');
-        if output.len()>super::MAX_VARIABLE_BYTES{return None;}
-        copied=block.after;cursor.position=block.after;changed=true;
-    }
-    if !changed{return Some((alloc::borrow::Cow::Borrowed(input),false));}
-    output.push_str(&input[copied..]);
-    (output.len()<=super::MAX_VARIABLE_BYTES).then_some((alloc::borrow::Cow::Owned(output),true))
-}
-
-/// Resolve numeric leaves with the same dimensional authority used by lengths.
-/// Absolute dimensions retain their f64 precision; only contextual metrics use
-/// the layout's existing f32 length resolver.
-pub(super) fn computed_numeric_value(value: NumericValue, context: super::LengthContext, query: super::ContainerUnitContext) -> Option<NumericValue> {
-    if let Some((unit, factor)) = value.unit.canonical_unit_and_factor() {
-        let value = NumericValue { unit, value: value.value * factor };
-        return Some(value);
-    }
-    if value.unit.dimension() != NumericDimension::Length { return Some(value); }
-    let mut resolver = super::LengthValueBuilder { context: Some(context), query,
-        allow_viewport: true, scalar: false, sign_input_depth: 0, context_dependent: false };
-    let (pixels, dimension) = resolver.value(value)?;
-    dimension.then_some(NumericValue { unit: NumericUnit::Px, value: f64::from(pixels) })
-}
-
-/// Units whose basis cannot be changed by an authored CSS property.
-pub(super) fn computationally_independent_unit(unit:NumericUnit)->bool {
-    use NumericUnit::*;
-    matches!(unit,Number|Percent|Px|In|Cm|Mm|Q|Pt|Pc|Deg|Grad|Rad|Turn|S|Ms|Hz|KHz|Dpi|Dpcm|Dppx
-        |Vw|Vh|Vi|Vb|Vmin|Vmax|Svw|Svh|Svi|Svb|Svmin|Svmax|Lvw|Lvh|Lvi|Lvb|Lvmin|Lvmax|Dvw|Dvh|Dvi|Dvb|Dvmin|Dvmax)
 }

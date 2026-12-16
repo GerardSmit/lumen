@@ -86,7 +86,7 @@ fn method_instantiations_keep_their_context() {
     let int = ts.prim_type(Prim::I4).unwrap();
     let string = generic(&mut ts, "System", "String");
     let li = ts.instantiate_type(list, &[int]).unwrap();
-    let convert = ts.ty(li).methods.iter().copied().find(|&m| &*ts.method(m).name == "ConvertAll").unwrap();
+    let convert = ts.ty(li).methods.iter().copied().find(|&m| ts.method(m).name == "ConvertAll").unwrap();
     let m = ts.instantiate_method(convert, &[string]).unwrap();
     let mi = ts.method_inst(m).unwrap().clone();
     assert_eq!(*mi.args, GenericArgs { class: vec![int], method: vec![string] });
@@ -120,8 +120,8 @@ fn variance_follows_the_declaration() {
     assert!(!ts.is_assignable(cs, co));
 
     let ls = {
-        let l = ts.instantiate_type(list, &[string]).unwrap();
-        l
+        
+        ts.instantiate_type(list, &[string]).unwrap()
     };
     assert!(ts.is_assignable(ls, eo), "List<string> implements IEnumerable<object> through covariance");
     assert!(ts.is_assignable(ls, es));
@@ -149,7 +149,7 @@ fn static_abstract_members_resolve_to_the_implementing_type() {
     let int = ts.prim_type(Prim::I4).unwrap();
     let add = generic(&mut ts, "System.Numerics", "IAdditionOperators`3");
     let add_int = ts.instantiate_type(add, &[int, int, int]).unwrap();
-    let decl = ts.ty(add_int).methods.iter().copied().find(|&m| &*ts.method(m).name == "op_Addition").unwrap();
+    let decl = ts.ty(add_int).methods.iter().copied().find(|&m| ts.method(m).name == "op_Addition").unwrap();
     let imp = ts.resolve_implementation(int, decl).expect("Int32 implements op_Addition");
     assert_eq!(ts.method(imp).owner, int);
     assert_ne!(imp, decl);
@@ -167,9 +167,9 @@ fn instantiations_get_vtables_and_interface_maps() {
     ts.ensure_dispatch(li).unwrap();
     assert!(ts.ty(li).obj.all_interfaces.borrow().contains(&ili));
     assert!(ts.ty(li).interface_map.iter().any(|(i, m)| *i == ili && !m.is_empty()));
-    let add = ts.ty(ili).methods.iter().copied().find(|&m| &*ts.method(m).name == "Insert").unwrap();
+    let add = ts.ty(ili).methods.iter().copied().find(|&m| ts.method(m).name == "Insert").unwrap();
     ts.ensure_dispatch(ili).unwrap();
     let target = ts.virtual_target(li, add).unwrap();
     assert_eq!(ts.ty(ts.method(target).owner).id, li);
-    assert_eq!(&*ts.method(target).name, "Insert");
+    assert_eq!(ts.method(target).name, "Insert");
 }

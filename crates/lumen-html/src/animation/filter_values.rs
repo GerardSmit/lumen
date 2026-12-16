@@ -13,7 +13,7 @@ impl Function {
     fn kind(&self) -> &'static str {
         match self {
             Function::Blur(_) => "blur",
-            Function::Amount(name, _) => *name,
+            Function::Amount(name, _) => name,
             Function::HueRotate(_) => "hue-rotate",
             Function::DropShadow { .. } => "drop-shadow",
         }
@@ -22,7 +22,7 @@ impl Function {
     fn identity(&self) -> Function {
         match self {
             Function::Blur(_) => Function::Blur(0.0),
-            Function::Amount(name, _) => Function::Amount(*name, 1.0),
+            Function::Amount(name, _) => Function::Amount(name, 1.0),
             Function::HueRotate(_) => Function::HueRotate(0.0),
             Function::DropShadow { .. } => Function::DropShadow { color: "rgba(0, 0, 0, 0)".into(), x: 0.0, y: 0.0, blur: 0.0 },
         }
@@ -122,7 +122,7 @@ fn interpolate_function(a: &Function, b: &Function, progress: f64) -> Option<Fun
         (Function::Amount(name, a), Function::Amount(_, b)) => {
             let value = mix(*a, *b, progress).max(0.0);
             let bounded = matches!(*name, "grayscale" | "invert" | "opacity" | "sepia");
-            Function::Amount(*name, if bounded { value.min(1.0) } else { value })
+            Function::Amount(name, if bounded { value.min(1.0) } else { value })
         }
         (Function::DropShadow { color: ca, x: xa, y: ya, blur: ba }, Function::DropShadow { color: cb, x: xb, y: yb, blur: bb }) => {
             let current = lumen_common::color::Color::rgba8([0, 0, 0, 255]);

@@ -1040,7 +1040,7 @@ impl TaskRegistry {
             let keep = entry
                 .owner
                 .as_ref()
-                .map_or(true, |owner| !owner.same_realm(realm));
+                .is_none_or(|owner| !owner.same_realm(realm));
             if !keep && entry.unref {
                 unref_removed += 1;
             }

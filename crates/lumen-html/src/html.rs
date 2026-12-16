@@ -18,16 +18,13 @@ fn normalized_input(input: &str) -> Cow<'_, str> {
     let mut run = 0;
     let mut index = 0;
     while index < bytes.len() {
-        match bytes[index] {
-            b'\r' => {
-                out.push_str(&input[run..index]);
-                out.push('\n');
-                if bytes.get(index + 1) == Some(&b'\n') {
-                    index += 1;
-                }
-                run = index + 1;
+        if bytes[index] == b'\r' {
+            out.push_str(&input[run..index]);
+            out.push('\n');
+            if bytes.get(index + 1) == Some(&b'\n') {
+                index += 1;
             }
-            _ => {}
+            run = index + 1;
         }
         index += 1;
     }
@@ -1534,7 +1531,9 @@ enum SerializationStep {
     ShadowEnd,
 }
 
+#[derive(Default)]
 enum SelectedShadowRoots<'a> {
+    #[default]
     None,
     Borrowed(&'a [NodeId]),
     SortedKeys(&'a [u128]),
@@ -1558,11 +1557,6 @@ impl SelectedShadowRoots<'_> {
     }
 }
 
-impl Default for SelectedShadowRoots<'_> {
-    fn default() -> Self {
-        Self::None
-    }
-}
 
 #[derive(Default)]
 struct ShadowSerialization<'a> {
@@ -3604,8 +3598,8 @@ impl<'a, D: crate::parser_documents::ParserDocument + ?Sized> Parser<'a, '_, D> 
                 self.scaffold_attached |= 1;
             }
         }
-        if Some(parent) == self.head || parent == self.body {
-            if self.scaffold_attached & 2 == 0 {
+        if (Some(parent) == self.head || parent == self.body)
+            && self.scaffold_attached & 2 == 0 {
                 if let Some(head) = self.head {
                     if self.pending_element.as_ref().is_some_and(|pending| pending.node == head) {
                         self.pending_element.as_mut().unwrap().insertion = Some((html, None));
@@ -3613,7 +3607,6 @@ impl<'a, D: crate::parser_documents::ParserDocument + ?Sized> Parser<'a, '_, D> 
                 }
                 self.scaffold_attached |= 2;
             }
-        }
         if parent == self.body && self.scaffold_attached & 4 == 0 {
             if self.pending_element.as_ref().is_some_and(|pending| pending.node == parent) {
                 self.pending_element.as_mut().unwrap().insertion = Some((html, None));
@@ -4300,7 +4293,8 @@ impl<'a, D: crate::parser_documents::ParserDocument + ?Sized> Parser<'a, '_, D> 
         let Some(mode) = self.table_insertion_mode() else {
             return false;
         };
-        let ignored = match mode {
+        
+        match mode {
             Tag::Table => matches!(
                 tag,
                 Tag::Body
@@ -4364,8 +4358,7 @@ impl<'a, D: crate::parser_documents::ParserDocument + ?Sized> Parser<'a, '_, D> 
                 Tag::Body | Tag::Caption | Tag::Col | Tag::Colgroup | Tag::Html
             ),
             _ => false,
-        };
-        ignored
+        }
     }
 
     fn template_content(&self, template: NodeId) -> Option<NodeId> {
@@ -4523,7 +4516,7 @@ impl<'a, D: crate::parser_documents::ParserDocument + ?Sized> Parser<'a, '_, D> 
                 .enumerate()
                 .rev()
                 .find(|(index, open)| {
-                    open.tag == Tag::Table && template.map_or(true, |boundary| *index >= boundary)
+                    open.tag == Tag::Table && template.is_none_or(|boundary| *index >= boundary)
                 })
                 .map(|(_, open)| open);
             if let Some(table) = table {
@@ -5030,7 +5023,7 @@ impl<'a, D: crate::parser_documents::ParserDocument + ?Sized> Parser<'a, '_, D> 
         if selected_content.is_empty() {
             return Ok(());
         }
-        let source = selected.or_else(|| if display_size == 1 { first_enabled } else { None });
+        let source = selected.or(if display_size == 1 { first_enabled } else { None });
         let mut source_children = Vec::new();
         if let Some(source) = source {
             let mut child = self
@@ -5563,7 +5556,7 @@ impl<'a, D: crate::parser_documents::ParserDocument + ?Sized> Parser<'a, '_, D> 
                 self.scratch.push((Name::new(&attr), value.into_owned()));
             }
         }
-        let attributes: Vec<(Name, String)> = self.scratch.drain(..).collect();
+        let attributes: Vec<(Name, String)> = core::mem::take(&mut self.scratch);
         if self.conformance_tokens.is_some() {
             self.emit_conformance_token(ConformanceToken::StartTag {
                 name: name.to_string(),
@@ -5885,7 +5878,7 @@ impl<'a, D: crate::parser_documents::ParserDocument + ?Sized> Parser<'a, '_, D> 
             let table_in_scope = self.stack.iter().enumerate().any(|(index, open)| {
                 open.tag == Tag::Table
                     && index < select_index
-                    && template.map_or(true, |boundary| index >= boundary)
+                    && template.is_none_or(|boundary| index >= boundary)
             });
             if table_in_scope && (tag == Tag::Table || tag.is_table_part()) {
                 self.close_open(Tag::Select);
@@ -5955,8 +5948,8 @@ impl<'a, D: crate::parser_documents::ParserDocument + ?Sized> Parser<'a, '_, D> 
         if matches!(
             tag,
             Tag::H1 | Tag::H2 | Tag::H3 | Tag::H4 | Tag::H5 | Tag::H6
-        ) {
-            if self.stack.last().is_some_and(|open| {
+        )
+            && self.stack.last().is_some_and(|open| {
                 matches!(
                     open.tag,
                     Tag::H1 | Tag::H2 | Tag::H3 | Tag::H4 | Tag::H5 | Tag::H6
@@ -5964,7 +5957,6 @@ impl<'a, D: crate::parser_documents::ParserDocument + ?Sized> Parser<'a, '_, D> 
             }) {
                 self.pop_open_element();
             }
-        }
         if tag.closes_paragraph()
             && !(tag == Tag::Table && self.document.document_mode() == crate::DocumentMode::Quirks)
         {

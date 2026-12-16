@@ -416,7 +416,7 @@ mod storage_tests {
         let mut engine = lumen_js::Engine::new();
         let shared = engine.eval_value("new SharedArrayBuffer(4)").unwrap().ok().expect("shared buffer fixture");
         let ctx = engine.ctx();
-        let bytes = serialize(ctx, &shared, &[], true, &Value::Null).ok().expect("transport fixture");
+        let bytes = serialize(ctx, &shared, &[], true, &Value::Null).expect("transport fixture");
         let message = clone_transfer::take_message(ctx, bytes);
         let _outer_bytes = clone_transfer::install_message(ctx, message);
         assert!(matches!(deserialize_for_storage(ctx, &[wire::T_NULL]), Ok(Value::Null)));

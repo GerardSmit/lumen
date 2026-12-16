@@ -222,7 +222,7 @@ impl PathData {
     pub(super) fn to_shape_fn(&self, evenodd: bool) -> Option<ShapeFn> {
         let mut iterator = self.segs.iter();
         let first = iterator.next()?;
-        if first.cmd.to_ascii_uppercase() != b'M' {
+        if !first.cmd.eq_ignore_ascii_case(&b'M') {
             return None;
         }
         let point = |x: f64, y: f64| Pos::from_lens(Len::pixels(x), Len::pixels(y));

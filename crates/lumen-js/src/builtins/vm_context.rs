@@ -490,11 +490,10 @@ impl Interp {
                 other => other,
             }
         })
-        .map_err(|e| {
+        .inspect_err(|e| {
             if display_errors {
-                self.vm_decorate_runtime_error(&e, src, filename, line_offset, column_offset);
+                self.vm_decorate_runtime_error(e, src, filename, line_offset, column_offset);
             }
-            e
         })
     }
 

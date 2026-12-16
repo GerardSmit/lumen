@@ -1704,7 +1704,7 @@ fn note_bail_reason(why: impl FnOnce() -> String) {
 /// The Debug variant name of an AST node (the text before its first delimiter).
 fn node_kind(node: &dyn std::fmt::Debug) -> String {
     let s = format!("{node:?}");
-    s.split(|c: char| c == '(' || c == ' ' || c == '{')
+    s.split(['(', ' ', '{'])
         .next()
         .unwrap_or("")
         .to_string()

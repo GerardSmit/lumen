@@ -482,7 +482,7 @@ impl Api {
             name.push_str(if lib == 20 { "SSL_" } else { "OSSL_" });
             if lib != 20 {
                 let prefix = lib_prefix(lib);
-                if prefix != "" {
+                if !prefix.is_empty() {
                     name.push_str(prefix);
                 }
             }
@@ -2057,7 +2057,7 @@ impl Session {
             } else {
                 cstr(unsafe { (api.SSL_CIPHER_get_name)(cipher) })
             };
-            if name.map_or(true, |name| name.contains("PSK")) {
+            if name.is_none_or(|name| name.contains("PSK")) {
                 return None;
             }
             1
@@ -2070,7 +2070,7 @@ impl Session {
         }
         let reason =
             cstr(unsafe { (api.X509_verify_cert_error_string)(result) }).unwrap_or_default();
-        Some((result as i32, reason))
+        Some((result, reason))
     }
 
     pub fn protocol(&self) -> Option<String> {
@@ -2247,7 +2247,7 @@ impl Session {
             for index in 0..unsafe { (api.OPENSSL_sk_num)(stack) } {
                 let cert = unsafe { (api.OPENSSL_sk_value)(stack, index) };
                 let der = api.der_of(cert);
-                if !chain.iter().any(|existing| *existing == der) {
+                if !chain.contains(&der) {
                     chain.push(der);
                 }
             }

@@ -194,7 +194,7 @@ impl Values {
 }
 
 pub(crate) fn is_extra(slot: usize) -> bool {
-    slot >= BASE && slot < BASE + COUNT
+    (BASE..BASE + COUNT).contains(&slot)
 }
 
 const fn is_white_space_name(name: &str) -> bool {

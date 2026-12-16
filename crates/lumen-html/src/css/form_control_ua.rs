@@ -26,7 +26,7 @@ impl Saved {
         Self {
             font_size: style.font_size,
             font: style.font.clone(),
-            line_height: style.line_height.clone(),
+            line_height: style.line_height,
             padding_sides: style.padding_sides,
             border_width: style.border_width,
             border_style: style.border_style,
